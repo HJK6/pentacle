@@ -37,7 +37,7 @@ import type {
   MdInline,
   ChatAttachment,
 } from 'pentacle-chat-core';
-import { buildDesignPath, formatAssistantActivity, parseMarkdown, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
+import { buildDesignPath, formatAssistantActivity, localizeUtcInText, parseMarkdown, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
 import { validVoiceMetadata } from './voice_metadata';
 
 // Chrome colors are a DESKTOP concern (legacy `chat_ui_state.js#hostChrome`),
@@ -206,39 +206,67 @@ function parseAssistantBlocks(text: string): AssistantBlock[] {
 // substrings and never HTML, so this is the single escape boundary that keeps a
 // `<script>` payload inert. Link hrefs are already safe-scheme filtered by the
 // parser; we still escape the attribute value.
-function renderMarkdownInlineHtml(nodes: MdInline[]): string {
+function inlinePlainText(nodes: MdInline[]): string {
+  return nodes.map((node) => {
+    switch (node.type) {
+      case 'text':
+      case 'code':
+        return node.value;
+      case 'strong':
+      case 'em':
+      case 'link':
+        return inlinePlainText(node.children);
+      case 'break':
+        return '\n';
+      default:
+        return '';
+    }
+  }).join('');
+}
+
+// `before` is the plain text that precedes these nodes on the same line (the
+// caller's earlier siblings). A UTC time is localized with that context, so a
+// date or range start in a neighbouring node (`Dec 15 at **02:00 UTC**`) is seen.
+function renderMarkdownInlineHtml(nodes: MdInline[], context?: string, before = ''): string {
+  let preceding = before;
   return nodes
     .map((node) => {
-      switch (node.type) {
-        case 'text':
-          return escapeHtml(node.value);
-        case 'strong':
-          return `<strong>${renderMarkdownInlineHtml(node.children)}</strong>`;
-        case 'em':
-          return `<em>${renderMarkdownInlineHtml(node.children)}</em>`;
-        case 'code':
-          return `<code class="slot-chat-md-icode">${escapeHtml(node.value)}</code>`;
-        case 'link':
-          return `<a class="slot-chat-md-link" href="${escapeHtml(node.href)}" target="_blank" rel="noopener noreferrer">${renderMarkdownInlineHtml(node.children)}</a>`;
-        case 'break':
-          return '<br>';
-        default:
-          return '';
-      }
+      const html = renderMarkdownInlineNodeHtml(node, context, preceding);
+      preceding = (preceding + inlinePlainText([node])).slice(-120);
+      return html;
     })
     .join('');
+}
+
+function renderMarkdownInlineNodeHtml(node: MdInline, context: string | undefined, before: string): string {
+  switch (node.type) {
+    case 'text':
+      return escapeHtml(localizeUtcInText(node.value, context, undefined, before));
+    case 'strong':
+      return `<strong>${renderMarkdownInlineHtml(node.children, context, before)}</strong>`;
+    case 'em':
+      return `<em>${renderMarkdownInlineHtml(node.children, context, before)}</em>`;
+    case 'code':
+      return `<code class="slot-chat-md-icode">${escapeHtml(node.value)}</code>`;
+    case 'link':
+      return `<a class="slot-chat-md-link" href="${escapeHtml(node.href)}" target="_blank" rel="noopener noreferrer">${renderMarkdownInlineHtml(node.children, context, before)}</a>`;
+    case 'break':
+      return '<br>';
+    default:
+      return '';
+  }
 }
 
 // Render shared-core markdown block tokens to desktop `slot-chat-*` HTML.
 // Paragraphs reuse `.slot-chat-line` so prose looks identical to the pre-
 // markdown renderer; headings/lists/code/hr get dedicated `.slot-chat-md-*`
 // classes styled in renderer/styles.css.
-function renderMarkdownBlocksHtml(blocks: MdBlock[]): string {
+function renderMarkdownBlocksHtml(blocks: MdBlock[], context?: string): string {
   return blocks
     .map((block) => {
       switch (block.type) {
         case 'heading':
-          return `<div class="slot-chat-md-heading slot-chat-md-h${block.level}">${renderMarkdownInlineHtml(block.children)}</div>`;
+          return `<div class="slot-chat-md-heading slot-chat-md-h${block.level}">${renderMarkdownInlineHtml(block.children, context)}</div>`;
         case 'paragraph':
           // The reference treats leading milestone words as metadata, while
           // the rest of the paragraph keeps the normal escaped markdown path.
@@ -247,15 +275,15 @@ function renderMarkdownBlocksHtml(blocks: MdBlock[]): string {
           if (match && first?.type === 'text') {
             const status = match[1].toUpperCase();
             const children: MdInline[] = [{ ...first, value: first.value.slice(match[0].length) }, ...block.children.slice(1)];
-            return `<div class="slot-chat-line"><span class="slot-chat-v3-status is-${status.toLowerCase()}">${status}</span>${renderMarkdownInlineHtml(children)}</div>`;
+            return `<div class="slot-chat-line"><span class="slot-chat-v3-status is-${status.toLowerCase()}">${status}</span>${renderMarkdownInlineHtml(children, context)}</div>`;
           }
-          return `<div class="slot-chat-line">${renderMarkdownInlineHtml(block.children)}</div>`;
+          return `<div class="slot-chat-line">${renderMarkdownInlineHtml(block.children, context)}</div>`;
         case 'code_block':
           return `<pre class="slot-chat-md-code"${block.lang ? ` data-lang="${escapeHtml(block.lang)}"` : ''}>${renderCopyButton(block.text, 'Copy code block', 'slot-chat-code-copy')}<code>${escapeHtml(block.text)}</code></pre>`;
         case 'list': {
           const tag = block.ordered ? 'ol' : 'ul';
           const items = block.items
-            .map((item) => `<li>${renderMarkdownInlineHtml(item)}</li>`)
+            .map((item) => `<li>${renderMarkdownInlineHtml(item, context)}</li>`)
             .join('');
           return `<${tag} class="slot-chat-md-list">${items}</${tag}>`;
         }
@@ -264,17 +292,20 @@ function renderMarkdownBlocksHtml(blocks: MdBlock[]): string {
             const align = block.align[idx];
             return align ? ` style="text-align:${align}"` : '';
           };
+          // A cell reads the earlier cells of its row as text before it, joined by an
+          // en dash so an unmarked range start in one cell is seen by the next.
+          const rowBefore = (row: MdInline[][], idx: number) => row.slice(0, idx).map((cell) => `${inlinePlainText(cell)} \u2013 `).join('').slice(-120);
           const header = block.header
-            .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell)}</th>`)
+            .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell, context, rowBefore(block.header, idx))}</th>`)
             .join('');
           // A cell showing 18 characters or fewer is short: a layout may keep it on one line.
-          const cellHtml = (cell: string, idx: number) => {
-            const inner = renderMarkdownInlineHtml(cell);
+          const cellHtml = (row: MdInline[][]) => (cell: MdInline[], idx: number) => {
+            const inner = renderMarkdownInlineHtml(cell, context, rowBefore(row, idx));
             const shown = inner.replace(/<[^>]*>/g, '').replace(/&[#\w]+;/g, '_').trim();
             return `<td${shown.length <= 18 ? ' class="is-short"' : ''}${alignStyle(idx)}>${inner}</td>`;
           };
           const rows = block.rows
-            .map((row) => `<tr>${row.map(cellHtml).join('')}</tr>`)
+            .map((row) => `<tr>${row.map(cellHtml(row)).join('')}</tr>`)
             .join('');
           return `<div class="slot-chat-md-table-wrap"><table class="slot-chat-md-table"><thead><tr>${header}</tr></thead><tbody>${rows}</tbody></table></div>`;
         }
@@ -298,7 +329,7 @@ function shouldShowTurnDuration(options: TranscriptRenderOptions = {}): boolean 
   return options.showTurnDuration === true;
 }
 
-function renderChatBody(text: string, options: TranscriptRenderOptions = {}): string {
+function renderChatBody(text: string, options: TranscriptRenderOptions = {}, context?: string): string {
   const raw = String(text || '');
   if (/[─│┌┐└┘├┤┬┴┼━┃┏┓┗┛┣┫┳┻╋]/.test(raw) && !/^(Explored|Ran|Viewed Image|Edited|Read|Search|Searched|Updated|Monitor|Waited for background terminal)\n/i.test(raw)) return renderCodeBody(raw);
   const commandMatch = raw.match(/^Ran ([^\n]+)(?:\n|$)/);
@@ -323,7 +354,7 @@ function renderChatBody(text: string, options: TranscriptRenderOptions = {}): st
     if (!prose.length) return;
     const chunk = prose.join('\n').replace(/^\n+/, '').replace(/\n+$/, '');
     prose = [];
-    if (chunk.trim()) rendered.push(renderMarkdownBlocksHtml(parseMarkdown(chunk)));
+    if (chunk.trim()) rendered.push(renderMarkdownBlocksHtml(parseMarkdown(chunk), context));
   };
 
   for (const line of lines) {
@@ -458,9 +489,9 @@ function renderCodeBody(text: string): string {
   return `<pre class="slot-chat-md-code">${renderCopyButton(text, 'Copy code block', 'slot-chat-code-copy')}<code>${escapeHtml(text)}</code></pre>`;
 }
 
-function renderAnswerBody(text: string): string {
+function renderAnswerBody(text: string, context?: string): string {
   const answer = parsePentacleQuestionAnswerText(text);
-  if (!answer) return escapeHtml(text);
+  if (!answer) return escapeHtml(localizeUtcInText(text, context));
   return answer.items.map(item => `<section class="slot-chat-answer-item"><b>${escapeHtml(item.header)}</b><div>${escapeHtml(item.selectedLabels?.join(', ') || item.text || '')}</div>${item.note ? `<p class="slot-chat-answer-note">${escapeHtml(item.note)}</p>` : ''}</section>`).join('');
 }
 
@@ -517,13 +548,13 @@ const LANE_UPDATE_KIND_LABEL: Record<string, string> = {
 // Typed lane-update card (spec_pentacle__first_class_work_lanes_2026_10 D6/D8). The daemon
 // publishes it into the primary assistant's timeline; `summary` is also the event text, so clients that
 // do not branch on publish_kind 'lane_update' still show the prose.
-function renderLaneUpdateCard(update: NonNullable<PentacleTranscriptItem['laneUpdate']>): string {
+function renderLaneUpdateCard(update: NonNullable<PentacleTranscriptItem['laneUpdate']>, context?: string): string {
   const label = LANE_UPDATE_KIND_LABEL[update.kind] || update.kind;
   const title = update.title ? `<span class="lane-update-title">${escapeHtml(update.title)}</span>` : '';
   return `<article class="slot-chat-row slot-chat-lane-update is-${escapeHtml(update.kind)}" aria-label="${escapeHtml(`Lane update: ${label}`)}" data-copy-kind="message" data-lane-id="${escapeHtml(update.lane_id)}" data-update-id="${escapeHtml(update.update_id)}" data-update-kind="${escapeHtml(update.kind)}">
     <div class="lane-update-card">
       <div class="lane-update-head"><span class="lane-update-kind">${escapeHtml(label)}</span>${title}</div>
-      <p class="lane-update-summary">${escapeHtml(update.summary)}</p>
+      <p class="lane-update-summary">${escapeHtml(localizeUtcInText(update.summary, context))}</p>
     </div>
   </article>`;
 }
@@ -599,7 +630,7 @@ function renderTranscriptItemBodyHtml(
     const seconds = voice ? Math.floor(voice.duration_s) : 0;
     const duration = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
     const voiceCaption = voice && item.text.trim() ? `<div class="slot-chat-voice-caption" aria-label="Transcribed from voice, ${duration}"><svg class="voice-mic-glyph" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg><span>${duration}</span></div>` : '';
-    return `<article class="slot-chat-row is-user${rowClass}" aria-label="User message" data-copy-kind="message">${attachments}${item.text.trim() ? `<div class="slot-chat-user-bubble">${renderAnswerBody(item.text)}</div>${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}` : voiceAnswersCount}${voiceCaption}${status}${voiceAnswersStatus}${activityStatus}</article>`;
+    return `<article class="slot-chat-row is-user${rowClass}" aria-label="User message" data-copy-kind="message">${attachments}${item.text.trim() ? `<div class="slot-chat-user-bubble">${renderAnswerBody(item.text, item.timestamp)}</div>${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}` : voiceAnswersCount}${voiceCaption}${status}${voiceAnswersStatus}${activityStatus}</article>`;
   }
   if (rule === 'terminal:divider' || rule === 'activity:turn-summary') {
     if (!shouldShowTurnDuration(options)) return '';
@@ -608,7 +639,7 @@ function renderTranscriptItemBodyHtml(
   if (rule === 'system:compacted') {
     return `<article class="slot-chat-compacted" aria-label="Compacted transcript"><span>↘</span>${escapeHtml(item.text)}</article>`;
   }
-  if (item.laneUpdate) return renderLaneUpdateCard(item.laneUpdate);
+  if (item.laneUpdate) return renderLaneUpdateCard(item.laneUpdate, item.timestamp);
   if (rule === 'bubble:agent' || item.tone === 'agent') {
     return `<article class="slot-chat-row is-agent" aria-label="${escapeHtml(`Subagent${item.label ? ` · ${item.label}` : ''}`)}">${renderDisclosure(item, options, `Subagent${item.label ? ` · ${item.label}` : ''}`, `Show full ${item.label || 'subagent'} output`)}</article>`;
   }
@@ -646,7 +677,7 @@ function renderTranscriptItemBodyHtml(
       if (block.type === 'command') {
         return `<div class="slot-chat-command-card" style="--machine:${escapeHtml(chrome.accent)};--machine-surface:${escapeHtml(chrome.surface)};--machine-border:${escapeHtml(chrome.border)};"><b>${escapeHtml(block.command)}</b>${block.output ? `<pre>${escapeHtml(block.output)}</pre>` : ''}</div>`;
       }
-      return renderChatBody(block.text, options);
+      return renderChatBody(block.text, options, item.timestamp);
     }).join('')}${assistantAttachments}
   </div>${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}</article>`;
 }
@@ -694,7 +725,7 @@ function renderSubagent(item: PentacleTranscriptItem, options: TranscriptRenderO
       <span class="slot-chat-v3-dot is-${escapeHtml(status.toLowerCase() || 'neutral')}"></span>
       <span class="slot-chat-v3-agent-id">${escapeHtml(id)}</span>
       ${status ? `<span class="slot-chat-v3-agent-status is-${status.toLowerCase()}">${status}</span>` : ''}
-      <span class="slot-chat-v3-agent-summary">${escapeHtml(firstLine)}</span>
+      <span class="slot-chat-v3-agent-summary">${escapeHtml(localizeUtcInText(firstLine, item.timestamp))}</span>
       <time>${escapeHtml(exactTime(item))}</time><span class="slot-chat-v3-chevron" aria-hidden="true">›</span>
     </summary><div class="slot-chat-v3-subagent-body"><pre>${escapeHtml(item.disclosure?.expandedText ?? item.text)}</pre>${renderCopyButton(item.disclosure?.expandedText ?? item.text, 'Copy message', 'slot-chat-message-copy')}</div>
   </details>`;

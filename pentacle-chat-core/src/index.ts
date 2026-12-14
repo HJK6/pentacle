@@ -13,6 +13,7 @@ export * from './services/optimisticMatch';
 export * from './services/pentacleStreamReducer';
 export * from './services/pentacleChatModel';
 export * from './services/markdown';
+export * from './services/utcProse';
 export * from './services/questionAnswerFormat';
 export * from './services/questionSnooze';
 export * from './services/questionAnswerFormat.examples';

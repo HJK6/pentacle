@@ -1,0 +1,145 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
+import { ChatStoreController } from '../renderer/src/chat_store_controller';
+import { renderTranscriptTimelineHtml } from '../renderer/src/shared_transcript_view';
+
+const streamId = 'example:assistant';
+const TEXT = 'Deploy at 18:30 UTC, see `18:30 UTC` and https://x.test/?t=18:30Z';
+
+function render(timestamp: string) {
+  const controller = new ChatStoreController();
+  controller.applyFrame({ type: 'snapshot', connected: true, sessions: [{
+    host: 'example', session_name: 'assistant', stream_id: streamId,
+    session_kind: 'assistant_composite', provider: 'composite', visibility: 'visible',
+    capabilities: { pane: false, terminal: false, assistant_composite_v1: true },
+  }], events: [{
+    host: 'example', session_name: 'assistant', session_id: 'assistant', stream_id: streamId,
+    kind: 'ASSIST_TEXT', provider: 'composite', daemon_seq: 1, timestamp: '2026-12-14T18:10:00Z', message_id: 'message-0', text: 'Earlier note.',
+  }, {
+    host: 'example', session_name: 'assistant', session_id: 'assistant', stream_id: streamId,
+    kind: 'ASSIST_TEXT', provider: 'composite', daemon_seq: 2, timestamp, message_id: 'message-1', text: TEXT,
+  }] });
+  const dom = new JSDOM(renderTranscriptTimelineHtml(controller.selectSessionDetail(streamId)));
+  controller.dispose();
+  return dom;
+}
+
+function under(zone: string, fn: () => void) {
+  const saved = process.env.TZ;
+  process.env.TZ = zone;
+  try { fn(); } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+}
+
+test('the same message shows each device zone for the divider clock and prose, keeping code, URLs and copy text', () => {
+  const seen: string[] = [];
+  for (const [zone, clock, prose] of [
+    ['America/Chicago', /12:30\s?PM/, 'Deploy at 12:30 PM CST,'],
+    ['Asia/Kolkata', /12:00\s?AM/, 'Deploy at 12:00 AM GMT+5:30,'],
+  ] as const) under(zone, () => {
+    const dom = render('2026-12-14T18:30:00Z');
+    try {
+      const doc = dom.window.document;
+      assert.match(doc.querySelector('.slot-chat-timestamp')?.textContent || '', clock);
+      const text = doc.body.textContent || '';
+      assert.ok(text.includes(prose), `${zone}: ${text}`);
+      assert.equal(doc.querySelector('code')?.textContent, '18:30 UTC');
+      assert.ok(text.includes('https://x.test/?t=18:30Z'));
+      assert.ok(doc.body.innerHTML.includes('18:30 UTC'), 'original UTC stays reachable');
+      assert.ok([...doc.querySelectorAll('[data-copy-text]')].every((el) => !/CST|GMT/.test(el.getAttribute('data-copy-text') || '')));
+      seen.push(text);
+    } finally { dom.window.close(); }
+  });
+  assert.notEqual(seen[0], seen[1]);
+});
+
+test('chat-core timestamp labels follow the device zone and are rebuilt after a zone change', () => {
+  const labels: string[] = [];
+  for (const zone of ['America/Chicago', 'Asia/Kolkata']) under(zone, () => {
+    const controller = new ChatStoreController();
+    controller.applyFrame({ type: 'snapshot', connected: true, sessions: [{
+      host: 'example', session_name: 'assistant', stream_id: streamId,
+      session_kind: 'assistant_composite', provider: 'composite', visibility: 'visible',
+      capabilities: { pane: false, terminal: false, assistant_composite_v1: true },
+    }], events: [{
+      host: 'example', session_name: 'assistant', session_id: 'assistant', stream_id: streamId,
+      kind: 'ASSIST_TEXT', provider: 'composite', daemon_seq: 1, timestamp: '2026-12-14T18:30:00Z', message_id: 'message-1', text: 'Hello',
+    }] });
+    labels.push(String(controller.selectSessionDetail(streamId)?.transcriptItems.at(-1)?.timestampLabel));
+    controller.dispose();
+  });
+  assert.match(labels[0], /12:30\s?PM/);
+  assert.match(labels[1], /12:00\s?AM/);
+});
+
+function proseOf(markdown: string, zone = 'America/Chicago'): string {
+  let out = '';
+  under(zone, () => {
+    const controller = new ChatStoreController();
+    controller.applyFrame({ type: 'snapshot', connected: true, sessions: [{
+      host: 'example', session_name: 'assistant', stream_id: streamId,
+      session_kind: 'assistant_composite', provider: 'composite', visibility: 'visible',
+      capabilities: { pane: false, terminal: false, assistant_composite_v1: true },
+    }], events: [{
+      host: 'example', session_name: 'assistant', session_id: 'assistant', stream_id: streamId,
+      kind: 'ASSIST_TEXT', provider: 'composite', daemon_seq: 1, timestamp: '2026-12-14T20:00:00Z', message_id: 'message-1', text: markdown,
+    }] });
+    const dom = new JSDOM(renderTranscriptTimelineHtml(controller.selectSessionDetail(streamId)));
+    out = (dom.window.document.querySelector('.slot-chat-line')?.textContent || '').replace(/\s+/g, ' ').trim();
+    dom.window.close();
+    controller.dispose();
+  });
+  return out;
+}
+
+test('a time inside emphasis, code or a link sees the text before it, across inline nodes', () => {
+  // A written date or range start in another node keeps the clock as written.
+  for (const markdown of [
+    'Dec 15 at **02:00 UTC**', 'Dec 15 at *02:00 UTC*', 'Dec 15 at `x` 02:00 UTC', 'see [Dec 15](https://x.test) at 02:00 UTC',
+    '18:00 to **19:00 UTC**', '**Dec 15** 02:00 UTC', 'tomorrow, **02:00 UTC**',
+  ]) assert.equal(proseOf(markdown), markdown.replace(/\*+|`|\[|\]\(https:\/\/x\.test\)/g, ''), markdown);
+  // Plain emphasis and a fully marked range still convert.
+  assert.equal(proseOf('ok **18:30 UTC**'), 'ok 12:30 PM CST');
+  assert.equal(proseOf('**Due** 18:30 UTC'), 'Due 12:30 PM CST');
+  assert.equal(proseOf('18:00 UTC to **19:00 UTC**'), '12:00 PM CST to 1:00 PM CST');
+  assert.equal(proseOf('**18:00 UTC**–**19:00 UTC**'), '12:00 PM CST–1:00 PM CST');
+  // Another zone converts the same markdown differently.
+  assert.equal(proseOf('ok **18:30 UTC**', 'Asia/Kolkata'), 'ok 12:00 AM GMT+5:30');
+});
+
+test('a line break resets the text before a clock', () => {
+  assert.equal(proseOf('Dec 15  \nok **18:30 UTC**'), 'Dec 15ok 12:30 PM CST');
+});
+
+function rowsOf(markdown: string, zone = 'America/Chicago'): string[] {
+  let out: string[] = [];
+  under(zone, () => {
+    const controller = new ChatStoreController();
+    controller.applyFrame({ type: 'snapshot', connected: true, sessions: [{
+      host: 'example', session_name: 'assistant', stream_id: streamId,
+      session_kind: 'assistant_composite', provider: 'composite', visibility: 'visible',
+      capabilities: { pane: false, terminal: false, assistant_composite_v1: true },
+    }], events: [{
+      host: 'example', session_name: 'assistant', session_id: 'assistant', stream_id: streamId,
+      kind: 'ASSIST_TEXT', provider: 'composite', daemon_seq: 1, timestamp: '2026-12-14T20:00:00Z', message_id: 'message-1', text: markdown,
+    }] });
+    const dom = new JSDOM(renderTranscriptTimelineHtml(controller.selectSessionDetail(streamId)));
+    out = [...dom.window.document.querySelectorAll('tbody tr')].map((tr) => [...tr.querySelectorAll('td')].map((td) => td.textContent?.trim()).join(' | '));
+    dom.window.close();
+    controller.dispose();
+  });
+  return out;
+}
+
+test('a table cell sees the earlier cells of its row, and rows do not leak into each other', () => {
+  // A date or range start in an earlier cell keeps the clock as written.
+  assert.deepEqual(rowsOf('| Date | Time |\n|---|---|\n| Dec 15 | 02:00 UTC |'), ['Dec 15 | 02:00 UTC']);
+  assert.deepEqual(rowsOf('| Date | Time |\n|---|---|\n| Dec 15 | 02:00 UTC |', 'Asia/Kolkata'), ['Dec 15 | 02:00 UTC']);
+  assert.deepEqual(rowsOf('| Day | From | To |\n|---|---|---|\n| 2026-12-15 | 18:00 | 19:00 UTC |'), ['2026-12-15 | 18:00 | 19:00 UTC']);
+  assert.deepEqual(rowsOf('| From | To |\n|---|---|\n| 18:00 | 19:00 UTC |'), ['18:00 | 19:00 UTC']);
+  assert.deepEqual(rowsOf('| When |\n|---|\n| **Dec 15** |'), ['Dec 15']);
+  // Independent cells and marked ranges convert.
+  assert.deepEqual(rowsOf('| Task | Due |\n|---|---|\n| Deploy | 18:30 UTC |'), ['Deploy | 12:30 PM CST']);
+  assert.deepEqual(rowsOf('| From | To |\n|---|---|\n| 18:00 UTC | 19:00 UTC |'), ['12:00 PM CST | 1:00 PM CST']);
+  assert.deepEqual(rowsOf('| Date | Time |\n|---|---|\n| Dec 15 | 02:00 UTC |\n| ok | 18:30 UTC |'), ['Dec 15 | 02:00 UTC', 'ok | 12:30 PM CST']);
+});
