@@ -143,7 +143,9 @@ try:
 except (ValueError, IndexError):
     result = {}
 rc = int(sys.argv[1])
-status = "PASS" if rc == 0 else "PARTIAL" if rc == 2 and result.get("status") == "PARTIAL" else "failed"
+# PARTIAL passes only for offline optional hosts; a quota-limited canary skipped the zero-gaps proof.
+partial = rc == 2 and result.get("status") == "PARTIAL" and not result.get("quota_exhausted")
+status = "PASS" if rc == 0 else "PARTIAL" if partial else "failed"
 print(status, *(["pending:", *result["pending"]] if result.get("pending") else []))
 print(json.dumps({**result, "status": status, "exit_code": rc}))
 ' "$rc" "$out")
@@ -280,6 +282,8 @@ sys.exit(not isinstance(env, dict) or bool(env.get("PENTACLE_PROVIDER_ACCOUNT_PO
 fi
 OLD_PID=$(pid_of)
 [[ -n "$OLD_PID" ]] || refuse "no running daemon pid"
+pin_peers
+[[ -z "$PIN_PEERS" ]] || pin_evidence "$TARGET"
 if [[ -n "$CANDIDATE_PLIST" ]]; then
   LAUNCH_STATE=$PREIMAGE_DIR.launchd
   [[ ! -e "$LAUNCH_STATE" && ! -L "$LAUNCH_STATE" ]] || refuse "LaunchAgent preimage already exists"
@@ -291,8 +295,6 @@ if [[ -n "$CANDIDATE_PLIST" ]]; then
       refuse "could not capture the prior and candidate LaunchAgent"
   fi
 fi
-pin_peers
-[[ -z "$PIN_PEERS" ]] || pin_evidence "$TARGET"
 say "preflight ok: prior=$PRIOR target=$TARGET pid=$OLD_PID"
 if [[ "$DRY" == --dry-run ]]; then
   say "DRY RUN: no checkout or restart"

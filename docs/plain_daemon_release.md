@@ -92,8 +92,11 @@ run included, requires `PENTACLE_RELEASE_GATE_EVIDENCE` to be passing merge
 evidence for the exact target and refuses before any change otherwise. After the
 new daemon is proven, the run calls `tools/event_push_pin.py --stage TARGET` with
 the daemon's `--db` and machines configuration, and records its JSON as `pin` in
-the release record. PASS and PARTIAL (an offline optional host, which catches up
-from the pin when it returns) keep exit 0. A failed pin leaves the daemon serving,
+the release record. PASS and PARTIAL for an offline optional host (which catches
+up from the pin when it returns) keep exit 0. A quota-limited canary skips the
+zero-gaps proof, so that PARTIAL counts as a failure. The pin step refuses before
+moving the pin while an online peer reports recovery gaps, because such a peer
+cannot self-update and would have its pushes refused. A failed pin leaves the daemon serving,
 exits 8 and may leave the pin staged; inspect it before any retry. A release whose
 probe failed (exit 6) does not move the pin.
 

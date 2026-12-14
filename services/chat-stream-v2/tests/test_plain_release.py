@@ -308,8 +308,9 @@ if pathlib.Path(sys.argv[1]).name == 'event_push_pin.py':
         return written
     pin.Store.stage_event_push_target_sha = follow(pin.Store.stage_event_push_target_sha)
     pin.Store.rollback_event_push_target_sha = follow(pin.Store.rollback_event_push_target_sha)
-    pin.subprocess.run = lambda command, **kwargs: subprocess.CompletedProcess(command, 0, json.dumps(
-        {'ok': True, 'status': 'PASS', 'failures': [], 'untested': []}), '')
+    quota = [{'class': 'untested', 'reason': 'quota_exhausted'}] if 'FIXTURE_PIN_QUOTA' in os.environ else []
+    pin.subprocess.run = lambda command, **kwargs: subprocess.CompletedProcess(command, 2 if quota else 0, json.dumps(
+        {'ok': not quota, 'status': 'UNTESTED' if quota else 'PASS', 'failures': [], 'untested': quota}), '')
     sys.exit(pin.main(sys.argv[2:]))
 assert pathlib.Path(sys.argv[1]).name == 'welcome_probe.py'
 assert sys.argv[2] == 'ws://127.0.0.1:12345'
@@ -1544,3 +1545,25 @@ def test_interrupt_during_the_pin_still_records_the_release(rig, tmp_path):
     record = only_record(records)
     assert record["outcome"] == "released" and record["pin"]["status"] == "failed"
     assert store_kv(db)[PIN_KEYS[0]] == shas["prior"]
+
+
+def test_a_peer_with_recovery_gaps_keeps_the_old_pin(rig, tmp_path):
+    """A gapped satellite never self-updates; moving the pin would only make it deaf."""
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
+    import time
+    store_kv(db, [("event_push.runtime.peer-a", json.dumps({
+        "sha": shas["prior"], "incarnation": "boot-prior", "admitted": True, "observed_at": "fixture",
+        "observed_at_epoch": time.time(), "recovery_pending": 0, "recovery_gaps": [{"reason": "checkpoint_corrupt"}]}))])
+    result = invoke(env, shas["target"])
+    assert result.returncode == 8 and "recovery gaps" in result.stderr, result
+    assert json.loads(state.read_text())["serving"] == shas["target"]
+    assert store_kv(db) == {PIN_KEYS[0]: shas["prior"], PIN_KEYS[1]: None}
+
+
+def test_quota_only_partial_is_a_pin_failure_without_the_zero_gaps_proof(rig, tmp_path):
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
+    env["FIXTURE_PIN_QUOTA"] = "1"
+    result = invoke(env, shas["target"])
+    assert result.returncode == 8 and "peer pin failed" in result.stdout, result
+    pin = only_record(records)["pin"]
+    assert pin["status"] == "failed" and pin["quota_exhausted"]

@@ -282,3 +282,25 @@ def test_required_satellite_not_pushing_now_refuses_before_stage(tmp_path, monke
         finally:
             store.stop()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('optional', [False, True])
+def test_online_satellite_with_recovery_gaps_refuses_before_stage(tmp_path, monkeypatch, optional):
+    """It refuses to self-update while gapped, and a moved pin would refuse its pushes."""
+    monkeypatch.setattr(event_push_pin, 'SATELLITE_HOSTS', ('workstation',))
+    monkeypatch.setattr(event_push_pin, 'OPTIONAL_SATELLITE_HOSTS', ('workstation',) if optional else ())
+    monkeypatch.setattr(event_push_pin, '_load_gate_evidence', lambda path, sha: {'sha': sha})
+    async def run():
+        db = str(tmp_path / 'sessions.db')
+        seeded = Store(db)
+        seeded.start()
+        await seeded.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+        await seeded.put('event_push.runtime.workstation', json.dumps(
+            {**prior_runtime(PREVIOUS), 'recovery_gaps': [{'stream_id': 'h:s', 'reason': 'source_file_replaced'}]}))
+        seeded.stop()
+        async def forbidden_writer(*args, **kwargs):
+            pytest.fail('pin writer reached with a gapped satellite')
+        monkeypatch.setattr(Store, 'stage_event_push_target_sha', forbidden_writer)
+        with pytest.raises(ValueError, match='workstation reports recovery gaps'):
+            await event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / 'gate.json')
+    asyncio.run(run())

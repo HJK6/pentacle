@@ -142,6 +142,9 @@ async def _participants(store) -> list[dict]:
         if required and not online:
             raise ValueError(f'required satellite {host} has no runtime observation in the last '
                              f'{SATELLITE_ONLINE_SECONDS} s')
+        if online and row.get('recovery_gaps'):
+            # A gapped satellite refuses to self-update, and a moved pin refuses its pushes: it would go deaf.
+            raise ValueError(f'satellite {host} reports recovery gaps; clear them before moving the pin')
         rows.append({'host': host, 'required': required, 'online': online,
                      'previous_incarnation': row.get('incarnation') if online else None})
     return rows
