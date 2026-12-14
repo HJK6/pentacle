@@ -172,6 +172,20 @@ def _current(conn, spec, surface):
     return row[0] if row else 1
 
 
+def _unnamed_surface(conn, spec):
+    """Count an unnamed review with the spec's one named surface, else one default.
+
+    Surfaces carry no closed state, so every recorded surface of the spec counts
+    as open; a `<spec>:` prefix marks a derived default, never a named surface.
+    """
+    named = [
+        r[0]
+        for r in conn.execute("SELECT surface FROM v2_qa_surfaces WHERE spec_id=?", (spec,))
+        if not r[0].startswith(f"{spec}:")
+    ]
+    return named[0] if len(named) == 1 else f"{spec}:unknown"
+
+
 def _rejects(conn, spec, surface, cycle):
     return [
         dict(r)
@@ -722,7 +736,7 @@ class QaStoreMixin:
                     spec = ""
                 named_surface = scope.get("surface")
                 surface = named_surface.strip() if isinstance(named_surface, str) and named_surface.strip() else (
-                    f"{spec}:{reviewer_phase or 'unknown'}" if spec else "")
+                    _unnamed_surface(conn, spec) if spec else "")
                 cycle = _current(conn, spec, surface) if spec or surface else 1
                 if not check_only:
                     prior = conn.execute(

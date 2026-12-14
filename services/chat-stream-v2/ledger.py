@@ -934,6 +934,10 @@ class Ledger:
         # Durable first, announced second: everything below is best-effort and
         # may not fail the ingest the caller was already told to trust.
         if inserted:
+            if row.get("status") == "done" and row.get("qa_verdict") and not qa_grade:
+                from qa_dispatch import warn_unclassified_verdict
+
+                await warn_unclassified_verdict(self.store, row)
             await self._alert_claim_result(
                 row.get("claim_verified"), row.get("ac_claim_mismatch"),
                 report_id=str(row.get("report_id") or report_id),
