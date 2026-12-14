@@ -71,3 +71,42 @@ test('chat-core timestamp labels follow the device zone and are rebuilt after a 
   assert.match(labels[0], /12:30\s?PM/);
   assert.match(labels[1], /12:00\s?AM/);
 });
+
+function proseOf(markdown: string, zone = 'America/Chicago'): string {
+  let out = '';
+  under(zone, () => {
+    const controller = new ChatStoreController();
+    controller.applyFrame({ type: 'snapshot', connected: true, sessions: [{
+      host: 'example', session_name: 'assistant', stream_id: streamId,
+      session_kind: 'assistant_composite', provider: 'composite', visibility: 'visible',
+      capabilities: { pane: false, terminal: false, assistant_composite_v1: true },
+    }], events: [{
+      host: 'example', session_name: 'assistant', session_id: 'assistant', stream_id: streamId,
+      kind: 'ASSIST_TEXT', provider: 'composite', daemon_seq: 1, timestamp: '2026-12-14T20:00:00Z', message_id: 'message-1', text: markdown,
+    }] });
+    const dom = new JSDOM(renderTranscriptTimelineHtml(controller.selectSessionDetail(streamId)));
+    out = (dom.window.document.querySelector('.slot-chat-line')?.textContent || '').replace(/\s+/g, ' ').trim();
+    dom.window.close();
+    controller.dispose();
+  });
+  return out;
+}
+
+test('a time inside emphasis, code or a link sees the text before it, across inline nodes', () => {
+  // A written date or range start in another node keeps the clock as written.
+  for (const markdown of [
+    'Dec 15 at **02:00 UTC**', 'Dec 15 at *02:00 UTC*', 'Dec 15 at `x` 02:00 UTC', 'see [Dec 15](https://x.test) at 02:00 UTC',
+    '18:00 to **19:00 UTC**', '**Dec 15** 02:00 UTC', 'tomorrow, **02:00 UTC**',
+  ]) assert.equal(proseOf(markdown), markdown.replace(/\*+|`|\[|\]\(https:\/\/x\.test\)/g, ''), markdown);
+  // Plain emphasis and a fully marked range still convert.
+  assert.equal(proseOf('ok **18:30 UTC**'), 'ok 12:30 PM CST');
+  assert.equal(proseOf('**Due** 18:30 UTC'), 'Due 12:30 PM CST');
+  assert.equal(proseOf('18:00 UTC to **19:00 UTC**'), '12:00 PM CST to 1:00 PM CST');
+  assert.equal(proseOf('**18:00 UTC**–**19:00 UTC**'), '12:00 PM CST–1:00 PM CST');
+  // Another zone converts the same markdown differently.
+  assert.equal(proseOf('ok **18:30 UTC**', 'Asia/Kolkata'), 'ok 12:00 AM GMT+5:30');
+});
+
+test('a line break resets the text before a clock', () => {
+  assert.equal(proseOf('Dec 15  \nok **18:30 UTC**'), 'Dec 15ok 12:30 PM CST');
+});

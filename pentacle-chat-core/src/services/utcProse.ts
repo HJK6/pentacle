@@ -11,19 +11,21 @@ const PROTECTED = /```[\s\S]*?```|`[^`\n]*`|https?:\/\/[^\s)<>]+/g;
 const ISO_UTC = /(?<![\w.:/-])(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|\+00:?00|\s?UTC)(?![\w:+-]|\s[+-]\d|\.\d)/g;
 // A bare clock time with a UTC marker. Whether the text before it makes the
 // conversion unsafe is decided in `unsafeBefore`.
-const CLOCK_UTC = /(?<![\w.:-])(\d{1,2}):(\d{2})(?::\d{2})?(?:\s?UTC|Z)(?![\w:+-]|\s[+-]\d|\.\d)/g;
+const CLOCK_UTC = /(?<![\w.:-])(\d{1,2}):(\d{2})(?::[0-5]\d)?(?:\s?UTC|Z)(?![\w:+-]|\s[+-]\d|\.\d)/g;
 
 const MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
-const WEEKDAY = '(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?';
+const WEEKDAY = '(?:mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?';
 // How far back on the same line the check looks.
 const LOOKBACK = 30;
 // Written dates and relative days: converting the clock alone would leave the
 // written day beside a time that may belong to another day.
 const DATE_OR_DAY = new RegExp([
-  `\\b${MONTH}\\.?\\s*\\d{1,2}(?:st|nd|rd|th)?\\b`,
-  `\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH}\\b`,
-  '\\b\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}\\b',
-  '\\b\\d{1,2}[./]\\d{1,2}(?:[./]\\d{2,4})?\\b',
+  `\\b${MONTH}\\.?[\\s-]*\\d{1,2}(?:st|nd|rd|th)?\\b`,
+  `\\b\\d{1,2}(?:st|nd|rd|th)?[\\s-]+(?:of\\s+)?${MONTH}\\b`,
+  '\\b\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}\\b',
+  '\\b\\d{1,2}[-./]\\d{1,2}(?:[-./]\\d{2,4})?\\b',
+  '\\b\\d{1,2}(?:st|nd|rd|th)\\b',
+  '\\b(?:19|20)\\d{6}\\b',
   `\\b(?:today|tonight|tomorrow|yesterday|${WEEKDAY})\\b`,
 ].join('|'), 'i');
 // The first end of a range whose second end carries the marker.
@@ -97,8 +99,13 @@ function inRange(hour: number, minute: number) {
   return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59;
 }
 
-function convertSegment(text: string, contextInstant: number, format: () => ZoneFormatter): string {
-  const iso = text.replace(ISO_UTC, (match, y, mo, d, h, mi, s) => {
+// `before` is text that sits before `text` on the same line but was split off by the
+// caller (for example an earlier inline node). It is matched as context only and never
+// rewritten: matches that start inside it are left as they are.
+function convertSegment(text: string, before: string, contextInstant: number, format: () => ZoneFormatter): string {
+  const boundary = before.length;
+  const iso = (before + text).replace(ISO_UTC, (match, y, mo, d, h, mi, s, offset: number) => {
+    if (offset < boundary) return match;
     const hour = Number(h);
     const minute = Number(mi);
     if (!inRange(hour, minute) || Number(s || 0) > 59) return match;
@@ -110,31 +117,35 @@ function convertSegment(text: string, contextInstant: number, format: () => Zone
   // Clock times are rewritten only outside text the ISO pass already produced:
   // an ISO result contains no "UTC"/"Z" marker, so the passes cannot overlap.
   return iso.replace(CLOCK_UTC, (match, h, mi, offset: number, whole: string) => {
+    if (offset < boundary) return match;
     const hour = Number(h);
     const minute = Number(mi);
     if (!inRange(hour, minute) || unsafeBefore(whole, offset)) return match;
     const context = new Date(contextInstant);
     const instant = Date.UTC(context.getUTCFullYear(), context.getUTCMonth(), context.getUTCDate(), hour, minute);
     return format()(instant, contextInstant);
-  });
+  }).slice(boundary);
 }
 
 /**
  * Convert UTC times in `text` to the viewing device's zone. Only runs when a
  * valid `contextTimestamp` (the message's own timestamp) is given; without one
  * the text is returned unchanged. Code spans, fenced code and URLs are kept.
+ * `before` is the text that precedes `text` on the same line when a caller
+ * splits a line into pieces; it informs the date and range checks only.
  */
-export function localizeUtcInText(text: string, contextTimestamp?: string, timeZone?: string): string {
+export function localizeUtcInText(text: string, contextTimestamp?: string, timeZone?: string, before = ''): string {
   const contextInstant = Date.parse(String(contextTimestamp || ''));
   if (!text || !Number.isFinite(contextInstant)) return text;
   let formatter: ZoneFormatter | null = null;
   const format = () => (formatter ||= makeFormatter(timeZone));
   let out = '';
   let last = 0;
+  const pieceBefore = (upTo: number) => (before + text.slice(0, upTo)).slice(-LOOKBACK * 2);
   for (const match of text.matchAll(PROTECTED)) {
     const at = match.index ?? 0;
-    out += convertSegment(text.slice(last, at), contextInstant, format) + match[0];
+    out += convertSegment(text.slice(last, at), pieceBefore(last), contextInstant, format) + match[0];
     last = at + match[0].length;
   }
-  return out + convertSegment(text.slice(last), contextInstant, format);
+  return out + convertSegment(text.slice(last), pieceBefore(last), contextInstant, format);
 }

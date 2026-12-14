@@ -165,3 +165,27 @@ test('a bare GMT or UTC name at a zero offset is left as the engine gave it', ()
 test('an engine that already names the offset is not changed', () => {
   assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'Asia/Kolkata'), 'at 12:00 AM GMT+5:30');
 });
+
+// Round-4 QA: more written-date shapes, invalid seconds, and text that came before the segment.
+const MORE_LEFT_ALONE = [
+  '15-12-2026 02:00 UTC', '12-15-2026 02:00 UTC', '2026.12.15 02:00 UTC', 'the 15th at 02:00 UTC', 'on the 15th, 02:00 UTC',
+  '15-Dec-2026 02:00 UTC', 'Dec-15 02:00 UTC', '15-Dec 02:00 UTC', '20261215 02:00 UTC', 'Weds 02:00 UTC', 'Wednesday at 02:00 UTC',
+  '18:30:99 UTC', '18:30:60Z',
+];
+
+test('round-4 probe table: more date shapes and invalid seconds are left alone', () => {
+  for (const text of MORE_LEFT_ALONE) assert.equal(localizeUtcInText(text, AT, CT), text, text);
+  assert.equal(localizeUtcInText('at 18:30:59 UTC', AT, CT), 'at 12:30 PM CST');
+});
+
+test('text that came before the segment on the same line counts as context', () => {
+  // The segment is what a renderer sees after the date node: the check must look at `before`.
+  assert.equal(localizeUtcInText('02:00 UTC', AT, CT, 'Dec 15 at '), '02:00 UTC');
+  assert.equal(localizeUtcInText('19:00 UTC', AT, CT, '18:00 to '), '19:00 UTC');
+  assert.equal(localizeUtcInText('19:00 UTC', AT, CT, '18:00 UTC to '), '1:00 PM CST');
+  assert.equal(localizeUtcInText('18:30 UTC', AT, CT, 'ok '), '12:30 PM CST');
+  assert.equal(localizeUtcInText('18:30 UTC', AT, CT, 'Dec 15\nok '), '12:30 PM CST');
+  // A preceding word character or colon still blocks a match that starts the segment.
+  assert.equal(localizeUtcInText('18:30 UTC', AT, CT, 'v1.'), '18:30 UTC');
+  assert.equal(localizeUtcInText('18:30 UTC', AT, CT), '12:30 PM CST');
+});

@@ -206,27 +206,55 @@ function parseAssistantBlocks(text: string): AssistantBlock[] {
 // substrings and never HTML, so this is the single escape boundary that keeps a
 // `<script>` payload inert. Link hrefs are already safe-scheme filtered by the
 // parser; we still escape the attribute value.
-function renderMarkdownInlineHtml(nodes: MdInline[], context?: string): string {
+function inlinePlainText(nodes: MdInline[]): string {
+  return nodes.map((node) => {
+    switch (node.type) {
+      case 'text':
+      case 'code':
+        return node.value;
+      case 'strong':
+      case 'em':
+      case 'link':
+        return inlinePlainText(node.children);
+      case 'break':
+        return '\n';
+      default:
+        return '';
+    }
+  }).join('');
+}
+
+// `before` is the plain text that precedes these nodes on the same line (the
+// caller's earlier siblings). A UTC time is localized with that context, so a
+// date or range start in a neighbouring node (`Dec 15 at **02:00 UTC**`) is seen.
+function renderMarkdownInlineHtml(nodes: MdInline[], context?: string, before = ''): string {
+  let preceding = before;
   return nodes
     .map((node) => {
-      switch (node.type) {
-        case 'text':
-          return escapeHtml(localizeUtcInText(node.value, context));
-        case 'strong':
-          return `<strong>${renderMarkdownInlineHtml(node.children, context)}</strong>`;
-        case 'em':
-          return `<em>${renderMarkdownInlineHtml(node.children, context)}</em>`;
-        case 'code':
-          return `<code class="slot-chat-md-icode">${escapeHtml(node.value)}</code>`;
-        case 'link':
-          return `<a class="slot-chat-md-link" href="${escapeHtml(node.href)}" target="_blank" rel="noopener noreferrer">${renderMarkdownInlineHtml(node.children, context)}</a>`;
-        case 'break':
-          return '<br>';
-        default:
-          return '';
-      }
+      const html = renderMarkdownInlineNodeHtml(node, context, preceding);
+      preceding = (preceding + inlinePlainText([node])).slice(-120);
+      return html;
     })
     .join('');
+}
+
+function renderMarkdownInlineNodeHtml(node: MdInline, context: string | undefined, before: string): string {
+  switch (node.type) {
+    case 'text':
+      return escapeHtml(localizeUtcInText(node.value, context, undefined, before));
+    case 'strong':
+      return `<strong>${renderMarkdownInlineHtml(node.children, context, before)}</strong>`;
+    case 'em':
+      return `<em>${renderMarkdownInlineHtml(node.children, context, before)}</em>`;
+    case 'code':
+      return `<code class="slot-chat-md-icode">${escapeHtml(node.value)}</code>`;
+    case 'link':
+      return `<a class="slot-chat-md-link" href="${escapeHtml(node.href)}" target="_blank" rel="noopener noreferrer">${renderMarkdownInlineHtml(node.children, context, before)}</a>`;
+    case 'break':
+      return '<br>';
+    default:
+      return '';
+  }
 }
 
 // Render shared-core markdown block tokens to desktop `slot-chat-*` HTML.
