@@ -103,7 +103,9 @@ commission already holding its report id, else the exact-key commission, else
 the reviewer's single open commission in that generation, else that generation's
 only commission. Otherwise adjudication returns `qa_report_binding_mismatch`
 with `candidate_msg_ids` listing the open candidate message ids in ascending
-order. Retry, void and revalidate of a bound report keep its commission; the
+order. The same error answers a `--surface` that differs from the stored commission
+surface. In zsh, `"$S:unknown"` applies the `:u` modifier, so write
+`"${S}:unknown"` or a literal. Retry, void and revalidate of a bound report keep its commission; the
 stored report row, including its filed message id, is never rewritten.
 
 ```sh
@@ -132,6 +134,35 @@ Mixed-phase rejects share the same counter and require lead/Nexus diagnosis.
 Shared spec tags alone grant no planner assignment or commission ownership. The
 reviewer cannot adjudicate its own report. These permissions grant no product
 implementation authority.
+
+A commissioner that does not carry the spec, such as a front desk, can still
+diagnose its own counted rejects. `qa_dispatch_reject_limit` and `spec-issue show`
+carry `diagnosis_owner`: one recommended owner (`status: resolved`, with
+`stream_id` and `generation`), or `absent` or `ambiguous` with a reason. For each
+counted commission the owner candidates are:
+
+- the open commissioner at its commissioned generation, or the end of its recorded
+  handoff chain (a handoff with an incomplete host transfer does not count);
+- for a closed commissioner with no open eligible successor, the end of a verified
+  host-transfer chain from one of its ancestors.
+
+Ordinary handoffs between ancestors do not count. A seat that has handed off is a
+former owner: without the spec, its retry of an earlier diagnosis is refused
+rather than replayed, and `spec-issue show` still lists that diagnosis. Only open
+lead or Nexus seats qualify, and planners qualify only when assigned this spec
+with every counted reject in the `spec` phase. The owner
+is the single candidate common to every counted commission. Only that seat, at
+that generation, may diagnose this surface and cycle without carrying the spec.
+The planner, phase and lineage checks above still apply, and the exception covers
+nothing else. A caller who carries the spec keeps every existing lineage path,
+so another authorized caller can still diagnose when the recommendation is
+`absent` or `ambiguous`.
+
+When the owner is `absent` or `ambiguous` and no existing spec-carrying caller
+owns every counted reject, the stop stays in place. The front desk records the
+conflict and its next trigger in the spec's Tracking and asks for a custody
+decision through `agent-orch request`. No handoff is invented, no verdict is
+changed and no cycle is reset to clear the stop.
 
 Two paths reach a commission outside the coordinator lineage, so every phase has
 an adjudicator. The bound lead of a live lane whose membership names the spec may

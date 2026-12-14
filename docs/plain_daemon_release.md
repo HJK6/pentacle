@@ -152,3 +152,22 @@ not referenced by current policy, and records each removal in `state.json`.
 Do not discard the run directory during review or recovery.
 After helper success, verify current pin proofs, an account-bound spawn on
 the local and a satellite host, and a delivered tell before lifting the hold.
+
+### Install a helper before updating a host’s CLIs
+
+If an old helper cannot update the installed CLIs, freeze that host and use the
+digest from its current full-host freeze receipt. It must be the only live
+restart window, with ten minutes to seven days remaining. Run the dry run
+first, then repeat without `--dry-run` in a fresh work directory.
+
+```sh
+helper_release.py release "$TARGET" --hosts "$HOST" --work "$WORK" --dry-run \
+  --hold-digest "$HOLD_DIGEST" --override-windows "Install helper before CLI updates"
+```
+
+The installer checks the helper source, Python interpreter and code identity.
+It records CLI verification as pending. Keep the host frozen while updating
+the accounts through normal repins. Check every active binding, including
+unchanged accounts, with the installed helper’s `verify-artifact` against
+the current pin before clearing the freeze for the account-bound smoke tests.
+Stop on any failure. Reconcile any interrupted repin before rolling back.

@@ -317,3 +317,410 @@ def test_lane_lead_adjudicates_final_phase_outside_coordinator_lineage(monkeypat
         finally:
             store.stop()
     asyncio.run(run())
+
+
+# -- Untagged commissioner diagnosis (spec_pentacle__qa_reject_limit_diagnose_deadlock_2026_12) --
+# Live topology: the desk commissions both reviews without carrying the spec;
+# its child lead carries the spec but owns neither commission.
+
+from agent_orch import cli
+from sessions import VerbError
+from store import Store
+from test_qa_dispatch_counter import send_msg as _send_msg
+
+DESK = "localhost:desk"
+DESK_TOKEN = "qa-untagged-desk-token"
+OTHER_SPEC = "spec_pentacle__unrelated_desk_work"
+
+
+async def _cli(server, monkeypatch, argv, *, stream, token):
+    """Build the payload with the real CLI parser, dispatch it on the real server."""
+    captured = {}
+    monkeypatch.setattr(cli, "_coordination_request",
+                        lambda args, payload, **_: captured.update(payload) or 0)
+    args = cli.build_parser().parse_args(argv)
+    assert args.func(args) == 0
+    return (await server._dispatch(json.dumps(
+        {**captured, "from_stream_id": stream, "stream_token": token})))[0]
+
+
+def _diagnose_argv(ident, cycle=1):
+    return ["spec-issue", "diagnose", "--spec-id", SPEC, "--surface", "admission",
+            "--cycle", str(cycle), "--diagnosis-id", ident,
+            "--diagnosis", "review exposed the wrong oracle", "--pivot", "repair the oracle first"]
+
+
+async def _desk_rejects(store, comms, ledger, server, names, *, cycle=1, msg_id=0, prefix="reject"):
+    """Desk-commissioned rejects adjudicated valid through the shipped --ruling path."""
+    for name in names:
+        sent = await comms.send(_send_msg(name, msg_id=msg_id, qa_cycle=cycle,
+                                          from_stream_id=DESK, stream_token=DESK_TOKEN))
+        assert sent["delivery"] == "landed", sent
+        await ledger.ingest(report_msg(name, report_id=f"{prefix}-{name}", msg_id=msg_id))
+        result = await issue(server, "adjudicate", report_id=f"{prefix}-{name}", cycle=cycle,
+                             adjudicated_valid=True, reason="valid", ruling_id=f"ruling-{prefix}-{name}",
+                             from_stream_id=DESK, stream_token=DESK_TOKEN)
+        assert result["type"].endswith(".ok"), result
+
+
+async def untagged_desk():
+    store, sessions, tmux, comms, ledger, server = await state()
+    await sessions.open("localhost", "desk", role="lead", spec_id=OTHER_SPEC, spec_ids=[OTHER_SPEC],
+                        token_hash=_hash(DESK_TOKEN), token_hash_version="sha256:v1")
+    await store.update_session("localhost", "lead", parent_stream_id=DESK)
+
+    async def holder(candidate, generation):
+        return candidate == DESK
+    store.lifecycle_authority_holder = holder
+    return store, sessions, tmux, comms, ledger, server
+
+
+def test_untagged_commissioner_diagnoses_and_child_alone_cannot(monkeypatch):
+
+    async def run():
+        store, _, tmux, comms, ledger, server = await untagged_desk()
+        try:
+            await _desk_rejects(store, comms, ledger, server, ("qa1", "qa2"))
+            before = len(tmux.pastes)
+            with pytest.raises(VerbError) as exc:
+                await comms.send(_send_msg("qa3", from_stream_id=DESK, stream_token=DESK_TOKEN))
+            assert exc.value.code == "qa_dispatch_reject_limit"
+            assert len(tmux.pastes) == before
+            owner = {"status": "resolved", "stream_id": DESK, "generation": await _generation(store, DESK)}
+            assert exc.value.extra["diagnosis_owner"] == owner
+            assert (await issue(server, "show"))["diagnosis_owner"] == owner
+            child = await _cli(server, monkeypatch, _diagnose_argv("child-pivot"), stream=LEAD, token=TOKEN)
+            assert child.get("error_code") == "qa_unauthorized", child
+            desk = await _cli(server, monkeypatch, _diagnose_argv("desk-pivot"), stream=DESK, token=DESK_TOKEN)
+            assert desk["type"] == "coordination.spec_issue.diagnose.ok", desk
+            assert desk["next_cycle"] == 2
+            stored = await store.submit(lambda c: dict(c.execute(
+                "SELECT * FROM v2_qa_diagnoses WHERE diagnosis_id='desk-pivot'").fetchone()))
+            assert stored["actor"] == DESK and stored["actor_generation"] == await _generation(store, DESK)
+            assert json.loads(stored["report_ids"]) == ["reject-qa1", "reject-qa2"]
+            # The next eligible review enters cycle two; a second valid pair stops it again.
+            await _desk_rejects(store, comms, ledger, server, ("qa3", "qa1"), cycle=2, msg_id=1, prefix="cycle2")
+            with pytest.raises(VerbError) as exc:
+                await comms.send(_send_msg("qa2", msg_id=1, qa_cycle=2,
+                                           from_stream_id=DESK, stream_token=DESK_TOKEN))
+            assert exc.value.code == "qa_dispatch_reject_limit"
+            assert exc.value.extra["report_ids"] == ["cycle2-qa1", "cycle2-qa3"]
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+async def _open_untagged(sessions, name, token, **fields):
+    await sessions.open("localhost", name, role=fields.pop("role", "lead"), spec_id=OTHER_SPEC,
+                        spec_ids=[OTHER_SPEC], token_hash=_hash(token), token_hash_version="sha256:v1", **fields)
+
+
+async def _limit_refusal(comms, cycle=1, msg_id=0):
+    with pytest.raises(VerbError) as exc:
+        await comms.send(_send_msg("worker", msg_id=msg_id, qa_cycle=cycle))
+    assert exc.value.code == "qa_dispatch_reject_limit"
+    return exc.value.extra["diagnosis_owner"]
+
+
+async def _verdicts(store):
+    return await store.submit(lambda c: (
+        [tuple(r) for r in c.execute(
+            "SELECT report_id,adjudicated_valid,cycle FROM v2_qa_commissions ORDER BY report_id")],
+        [tuple(r) for r in c.execute("SELECT report_id,adjudicated_valid,ruling_id FROM v2_qa_adjudications ORDER BY id")]))
+
+
+def test_pr5_correctly_quoted_surface_adjudicates_and_ordinary_desk_handoff_stays_stopped(monkeypatch):
+    """PR5 in isolation: a closed lead's reject plus a later desk reject on the derived surface.
+
+    zsh `"$S:unknown"` applies the :u modifier (HARNESS_ERROR, caller input); the
+    correctly quoted surface adjudicates through the normal path.
+    """
+    import shutil
+    import subprocess
+    surface = f"{SPEC}:unknown"
+
+    async def run():
+        store, sessions, _, comms, ledger, server = await untagged_desk()
+        try:
+            await store.update_session("localhost", "lead", status="open")
+            sent = await comms.send(_send_msg("qa1", qa_surface=None))
+            assert sent["delivery"] == "landed", sent
+            await ledger.ingest(report_msg("qa1"))
+            argv = ["spec-issue", "adjudicate", "reject-qa1", "--spec-id", SPEC, "--cycle", "1",
+                    "--valid", "--reason", "in-scope defect", "--surface"]
+            if shutil.which("zsh"):
+                script = 'S=%s; print -r -- "$S:unknown"; print -r -- "${S}:unknown"' % SPEC
+                mangled, quoted = subprocess.run(["zsh", "-fc", script], capture_output=True, text=True,
+                                                 check=True).stdout.splitlines()
+                assert quoted == surface and mangled == SPEC.upper() + "nknown"
+                refused = await _cli(server, monkeypatch, argv + [mangled], stream=LEAD, token=TOKEN)
+                assert refused.get("error_code") == "qa_report_binding_mismatch", refused
+            result = await _cli(server, monkeypatch, argv + [surface], stream=LEAD, token=TOKEN)
+            assert result["type"] == "coordination.spec_issue.adjudicate.ok", result
+            # The commissioning lead closes; its desk reaches the current desk by ordinary handoff.
+            await store.update_session("localhost", "lead", status="closed")
+            await store.update_session("localhost", "desk", status="closed")
+            await _open_untagged(sessions, "desk2", "desk2-token", handoff_from_stream_id=DESK)
+            sent = await comms.send(_send_msg("qa2", qa_surface=None, from_stream_id="localhost:desk2",
+                                              stream_token="desk2-token"))
+            assert sent["delivery"] == "landed", sent
+            await ledger.ingest(report_msg("qa2"))
+            store.lifecycle_authority_holder = lambda candidate, generation: asyncio.sleep(
+                0, candidate == "localhost:desk2")
+            result = await issue(server, "adjudicate", surface=surface, report_id="reject-qa2",
+                                 adjudicated_valid=True, reason="modeled second reject", ruling_id="pr5-r2",
+                                 from_stream_id="localhost:desk2", stream_token="desk2-token")
+            assert result["type"].endswith(".ok"), result
+            shown = await issue(server, "show", surface=surface)
+            assert shown["diagnosis_owner"] == {
+                "status": "absent",
+                "reason": "no open eligible commissioner or verified successor is common to every counted commission",
+                "holders": {"reject-qa1": [], "reject-qa2": ["localhost:desk2"]},
+            }
+            before = await _verdicts(store)
+            for stream, token in (("localhost:desk2", "desk2-token"), (LEAD, TOKEN)):
+                refused = await issue(server, "diagnose", surface=surface, diagnosis_id="pr5-pivot",
+                                      diagnosis="d", pivot="p", from_stream_id=stream, stream_token=token)
+                assert refused["type"].endswith(".error"), refused
+            assert (await issue(server, "show", surface=surface))["cycle"] == 1
+            assert await _verdicts(store) == before
+            # Only a verified host-transfer edge from the ancestor would supply the owner.
+            await _transfer(store, "desk-move", [(DESK, "localhost:desk2")])
+            owner = (await issue(server, "show", surface=surface))["diagnosis_owner"]
+            assert owner["status"] == "resolved" and owner["stream_id"] == "localhost:desk2", owner
+            result = await issue(server, "diagnose", surface=surface, diagnosis_id="pr5-pivot",
+                                 diagnosis="d", pivot="p", from_stream_id="localhost:desk2",
+                                 stream_token="desk2-token")
+            assert result["next_cycle"] == 2, result
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", [
+    "mixed_origins", "absent_successor", "competing_successors", "stale_generation",
+    "unassigned_planner", "planner_wrong_phase", "parent_of_commissioner",
+    "pending_transfer", "failed_transfer",
+])
+def test_diagnose_exception_withheld(monkeypatch, case):
+
+    async def run():
+        store, sessions, _, comms, ledger, server = await untagged_desk()
+        try:
+            caller, token = DESK, DESK_TOKEN
+            if case == "parent_of_commissioner":
+                # The child lead commissions both; its untagged parent desk gets no exception.
+                for name in ("qa1", "qa2"):
+                    await comms.send(_send_msg(name))
+                    await ledger.ingest(report_msg(name))
+                    assert (await issue(server, "adjudicate", report_id=f"reject-{name}",
+                                        adjudicated_valid=True, reason="valid"))["type"].endswith(".ok")
+            elif case == "mixed_origins":
+                await _desk_rejects(store, comms, ledger, server, ("qa1",))
+                await comms.send(_send_msg("qa2"))
+                await ledger.ingest(report_msg("qa2"))
+                assert (await issue(server, "adjudicate", report_id="reject-qa2",
+                                    adjudicated_valid=True, reason="valid"))["type"].endswith(".ok")
+            else:
+                if case.startswith("planner"):
+                    phase = "spec" if case == "unassigned_planner" else "implementation"
+                    for name in ("qa1", "qa2"):
+                        await store.update_session("localhost", name, phase=phase)
+                await _desk_rejects(store, comms, ledger, server, ("qa1", "qa2"))
+            if case == "absent_successor":
+                # A new desk without a recorded handoff is not a successor.
+                await store.update_session("localhost", "desk", status="closed")
+                await _open_untagged(sessions, "desk3", "desk3-token")
+                caller, token = "localhost:desk3", "desk3-token"
+            elif case == "competing_successors":
+                await store.update_session("localhost", "desk", status="closed")
+                for name in ("succ1", "succ2"):
+                    await _open_untagged(sessions, name, f"{name}-token", handoff_from_stream_id=DESK)
+                caller, token = "localhost:succ1", "succ1-token"
+            elif case == "stale_generation":
+                await store.submit(lambda c: (c.execute(
+                    "UPDATE v2_session_generations SET generation='reopened' "
+                    "WHERE host='localhost' AND session_name='desk'"), c.commit()))
+            elif case == "unassigned_planner":
+                await store.update_session("localhost", "desk", role="planner", assigned_spec_id=OTHER_SPEC)
+            elif case == "planner_wrong_phase":
+                await store.update_session("localhost", "desk", role="planner", assigned_spec_id=SPEC)
+            elif case.endswith("_transfer"):
+                # A handoff pointer whose host transfer is unfinished does not move custody.
+                await _open_untagged(sessions, "desk2", "desk2-token", handoff_from_stream_id=DESK)
+                state_ = case.split("_")[0]
+                await _transfer(store, f"desk-{state_}", [(DESK, "localhost:desk2")], state_=state_)
+                if state_ == "failed":
+                    await store.update_session("localhost", "desk", status="closed")
+                caller, token = "localhost:desk2", "desk2-token"
+            owner = (await issue(server, "show"))["diagnosis_owner"]
+            expected = {
+                "competing_successors": "ambiguous",
+                "parent_of_commissioner": "resolved",
+                "pending_transfer": "resolved",
+            }.get(case, "absent")
+            assert owner["status"] == expected, owner
+            if case == "competing_successors":
+                assert owner["candidates"] == ["localhost:succ1", "localhost:succ2"]
+            if case == "parent_of_commissioner":
+                assert owner["stream_id"] == LEAD
+            if case == "pending_transfer":
+                assert owner["stream_id"] == DESK
+            assert await _limit_refusal(comms) == owner
+            before = await _verdicts(store)
+            result = await _cli(server, monkeypatch, _diagnose_argv("withheld"), stream=caller, token=token)
+            assert result["type"].endswith(".error"), result
+            assert result["error_code"] == "qa_spec_mismatch", result
+            shown = await issue(server, "show")
+            assert shown["cycle"] == 1 and shown["diagnoses"] == []
+            assert await _verdicts(store) == before
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_spec_carrying_parent_keeps_existing_path_on_mixed_origins(monkeypatch):
+    """Additive: the shipped ancestor path still diagnoses when no common owner exists."""
+
+    async def run():
+        store, _, _, comms, ledger, server = await untagged_desk()
+        try:
+            await _desk_rejects(store, comms, ledger, server, ("qa1",))
+            await comms.send(_send_msg("qa2"))
+            await ledger.ingest(report_msg("qa2"))
+            assert (await issue(server, "adjudicate", report_id="reject-qa2",
+                                adjudicated_valid=True, reason="valid"))["type"].endswith(".ok")
+            assert (await issue(server, "show"))["diagnosis_owner"]["status"] == "absent"
+            await store.update_session("localhost", "desk", spec_ids=[SPEC], qualified_spec_ids=[SPEC])
+            result = await _cli(server, monkeypatch, _diagnose_argv("parent-pivot"), stream=DESK, token=DESK_TOKEN)
+            assert result["next_cycle"] == 2, result
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_assigned_planner_commissioner_diagnoses_spec_phase(monkeypatch):
+
+    async def run():
+        store, _, _, comms, ledger, server = await untagged_desk()
+        try:
+            for name in ("qa1", "qa2"):
+                await store.update_session("localhost", name, phase="spec")
+            await _desk_rejects(store, comms, ledger, server, ("qa1", "qa2"))
+            await store.update_session("localhost", "desk", role="planner", assigned_spec_id=SPEC)
+            assert (await issue(server, "show"))["diagnosis_owner"]["stream_id"] == DESK
+            result = await _cli(server, monkeypatch, _diagnose_argv("planner-pivot"), stream=DESK, token=DESK_TOKEN)
+            assert result["next_cycle"] == 2, result
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_untagged_commissioner_retry_competing_ids_and_restart(monkeypatch, tmp_path):
+
+    async def run():
+        path = tmp_path / "deadlock.db"
+        store, sessions, _, comms, ledger, server = await state(path)
+        await _open_untagged(sessions, "desk", DESK_TOKEN)
+        await store.update_session("localhost", "lead", parent_stream_id=DESK)
+        store.lifecycle_authority_holder = lambda candidate, generation: asyncio.sleep(0, candidate == DESK)
+        try:
+            await _desk_rejects(store, comms, ledger, server, ("qa1", "qa2"))
+            before = await _verdicts(store)
+            results = await asyncio.gather(*(
+                _cli(server, monkeypatch, _diagnose_argv(ident), stream=DESK, token=DESK_TOKEN)
+                for ident in ("desk-pivot",) * 4 + ("other-pivot",) * 2))
+            winners = {r["diagnosis_id"] for r in results if r["type"].endswith(".ok")}
+            assert len(winners) == 1, results
+            losers = [r for r in results if r["type"].endswith(".error")]
+            assert all(r["error_code"] == "qa_cycle_conflict" for r in losers), losers
+            shown = await issue(server, "show")
+            assert len(shown["diagnoses"]) == 1 and shown["cycle"] == 2
+            assert (await _verdicts(store))[0] == before[0]
+            winner = winners.pop()
+            generation = await _generation(store, DESK)
+        finally:
+            store.stop()
+        reopened = Store(str(path))
+        reopened.set_spec_identity_resolver(lambda value: value if value == SPEC else None)
+        reopened.start()
+        try:
+            msg = {"spec_id": SPEC, "surface": "admission", "cycle": 1, "diagnosis_id": winner,
+                   "diagnosis": "review exposed the wrong oracle", "pivot": "repair the oracle first"}
+            replay = await reopened.qa_issue("diagnose", msg, actor=DESK, actor_generation=generation)
+            assert replay["next_cycle"] == 2
+            with pytest.raises(store_qa.QaError) as exc:
+                await reopened.qa_issue("diagnose", dict(msg, pivot="changed"), actor=DESK,
+                                        actor_generation=generation)
+            assert exc.value.code == "qa_diagnosis_conflict"
+            shown = await reopened.qa_issue("show", {"spec_id": SPEC, "surface": "admission"})
+            assert len(shown["diagnoses"]) == 1 and shown["cycle"] == 2
+        finally:
+            reopened.stop()
+
+    asyncio.run(run())
+
+
+def test_handoff_during_diagnosis_and_former_owner(monkeypatch):
+
+    async def run():
+        store, sessions, _, comms, ledger, server = await untagged_desk()
+        try:
+            await _desk_rejects(store, comms, ledger, server, ("qa1", "qa2"))
+            before = await _verdicts(store)
+
+            async def handoff():
+                await _open_untagged(sessions, "desk2", "desk2-token", handoff_from_stream_id=DESK)
+            first, _ = await asyncio.gather(
+                _cli(server, monkeypatch, _diagnose_argv("desk-pivot"), stream=DESK, token=DESK_TOKEN),
+                handoff())
+            # Either the desk committed first, or the handoff made it a former owner.
+            assert first.get("next_cycle") == 2 or first.get("error_code") == "qa_spec_mismatch", first
+            if first["type"].endswith(".error"):
+                owner = (await issue(server, "show"))["diagnosis_owner"]
+                assert owner["stream_id"] == "localhost:desk2", owner
+                result = await _cli(server, monkeypatch, _diagnose_argv("desk2-pivot"),
+                                    stream="localhost:desk2", token="desk2-token")
+                assert result["next_cycle"] == 2, result
+            shown = await issue(server, "show")
+            assert len(shown["diagnoses"]) == 1 and shown["cycle"] == 2
+            assert (await _verdicts(store))[0] == before[0]
+            # Cycle two: the former desk (still open, handed off) cannot start a new diagnosis.
+            store.lifecycle_authority_holder = lambda candidate, generation: asyncio.sleep(
+                0, candidate in (DESK, "localhost:desk2"))
+            await _desk_rejects(store, comms, ledger, server, ("qa3", "qa1"), cycle=2, msg_id=1, prefix="cycle2")
+            owner = (await issue(server, "show"))["diagnosis_owner"]
+            assert owner["stream_id"] == "localhost:desk2", owner
+            former = await _cli(server, monkeypatch, _diagnose_argv("former-pivot", cycle=2),
+                                stream=DESK, token=DESK_TOKEN)
+            assert former.get("error_code") == "qa_spec_mismatch", former
+            assert (await issue(server, "show"))["cycle"] == 2
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_untagged_owner_cannot_adjudicate_without_ruling(monkeypatch):
+    """The carry exception is diagnose-only: adjudication by the untagged owner is unchanged."""
+
+    async def run():
+        store, _, _, comms, ledger, server = await untagged_desk()
+        try:
+            await _desk_rejects(store, comms, ledger, server, ("qa1", "qa2"))
+            assert (await issue(server, "show"))["diagnosis_owner"]["stream_id"] == DESK
+            before = await _verdicts(store)
+            result = await issue(server, "adjudicate", report_id="reject-qa1", adjudicated_valid=False,
+                                 reason="untagged owner without a ruling", from_stream_id=DESK,
+                                 stream_token=DESK_TOKEN)
+            assert result.get("error_code") == "qa_spec_mismatch", result
+            assert await _verdicts(store) == before
+        finally:
+            store.stop()
+
+    asyncio.run(run())
