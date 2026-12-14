@@ -1,4 +1,4 @@
-"""Accepted report lookup and the publisher's single-verb credential."""
+"""Accepted report lookup and the publisher's read-only credential."""
 import asyncio
 import json
 import os
@@ -39,7 +39,14 @@ def test_report_reader_lookup_and_scope(tmp_path, monkeypatch):
             assert not server._operator_authenticated(peer)
             missing = await rpc("work.report.get", report_id="missing")
             assert missing["error_code"] == "not_found", missing
-            for verb in ("list_sessions", "session_close", "send", "notification.create", "report", "work.owed", "unknown.verb"):
+            absent = await rpc("work.lane.state", lane_id="wl-missing")
+            assert set(absent) == {"type", "request_id", "lane_id", "state", "parked", "version", "observed_at"}
+            assert absent["state"] == "absent" and absent["version"] == 0
+            assert (await rpc("work.lane.state", lane_id="wl-missing", members=True))["error_code"] == "invalid_lane_lookup"
+            from sessions import VerbError
+            with pytest.raises(VerbError, match="publisher reader"):
+                await server._on_work_lane_state({"lane_id": "wl-missing", "_auth_context": {"operator_authenticated": True}})
+            for verb in ("work_lanes.list", "work_lane.set_state", "list_sessions", "session_close", "send", "notification.create", "report", "work.owed", "unknown.verb"):
                 assert (await rpc(verb))["error_code"] == "system_producer_forbidden"
             token.unlink()
             assert (await rpc("work.report.get", report_id="missing"))["error_code"] == "system_producer_auth_required"

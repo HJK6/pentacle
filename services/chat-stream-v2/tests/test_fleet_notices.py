@@ -771,3 +771,37 @@ def test_notice_trim_enqueue_failure_does_not_advance_digest(monkeypatch):
         finally: store.stop()
     monkeypatch.setenv("PENTACLE_TREE_IDLE_S", "0")
     asyncio.run(run())
+
+
+def test_publisher_revision_alert_reaches_front_desk_digest(monkeypatch, tmp_path):
+    from test_work_lane_goals import reconcile, scanner
+
+    monkeypatch.setenv("PENTACLE_LANE_DIGEST_S", "5")
+
+    async def run():
+        store = Store()
+        store.start()
+        try:
+            sessions = assemble_sessions(store, local_host="hosta")
+            root = await sessions.open("hosta", "root", provider="shell", role="assistant", no_watch=True)
+            await store.update_session("hosta", "root", pane_status="pane_alive")
+            binding = ("hosta:root", root["session_generation"])
+            observations = {"hosta:root": _live_root(root)}
+            store.lane_publisher_root = tmp_path
+            (tmp_path / "work").mkdir()
+            source = scanner(tmp_path)
+            await store.evaluate_watch_wake(observations, now=100, root_binding=binding)
+            for sweep in range(1, 5):
+                await reconcile(store, source)
+                await store.evaluate_watch_wake(observations, now=100 + 5 * sweep, root_binding=binding)
+            notices = await store.submit(lambda conn: conn.execute(
+                "SELECT recipient_stream_id, body FROM v2_outbound_notices "
+                "WHERE kind='lane_digest' ORDER BY created_at").fetchall())
+            assert [row[0] for row in notices] == ["hosta:root", "hosta:root"]
+            first, stalled = [match_message_envelope(row[1]) for row in notices]
+            assert "lane_alerts" not in first
+            assert stalled["lane_alerts"] == [{"cause": "publisher_revision_unavailable"}]
+        finally:
+            store.stop()
+
+    asyncio.run(run())

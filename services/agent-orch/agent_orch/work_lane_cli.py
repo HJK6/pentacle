@@ -598,7 +598,7 @@ def add_parser(subparsers: Any) -> None:
     p.add_argument("--reason", required=True, help="reason for the state change")
     p.add_argument("--next-action", help="required resume condition when pausing or blocking a lane")
     p.add_argument("--confirmation-question-id", help=argparse.SUPPRESS)
-    p.add_argument("--parked", action="store_true", help="park a paused lane with a reason")
+    p.add_argument("--parked", action="store_true", help="park a drained lane or reopen Closed into Parked with a reason, without starting work")
     p.set_defaults(func=cmd_set_state)
 
     p = mutator("set-lead", "FD: link the lead (hidden lead/nexus allowed; never resumes)")

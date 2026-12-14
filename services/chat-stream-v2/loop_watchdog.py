@@ -124,17 +124,22 @@ def _check_file(info) -> None:
 def read_json(path: Path) -> dict:
     parent = _parent_fd(path)
     try:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
-            info = os.fstat(fd)
-            _check_file(info)
-            if info.st_size > MAX_BYTES:
-                raise ValueError("oversized_monitor_file")
-            data = os.read(fd, MAX_BYTES + 1)
-            if len(data) > MAX_BYTES:
-                raise ValueError("oversized_monitor_file")
-        finally:
-            os.close(fd)
+        for attempt in range(2):
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                # An atomic publication can unlink this inode after open.
+                if attempt == 0 and info.st_nlink == 0:
+                    continue
+                _check_file(info)
+                if info.st_size > MAX_BYTES:
+                    raise ValueError("oversized_monitor_file")
+                data = os.read(fd, MAX_BYTES + 1)
+                if len(data) > MAX_BYTES:
+                    raise ValueError("oversized_monitor_file")
+                break
+            finally:
+                os.close(fd)
     finally:
         os.close(parent)
     value = json.loads(data)

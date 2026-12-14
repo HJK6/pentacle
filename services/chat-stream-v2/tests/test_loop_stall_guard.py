@@ -128,6 +128,25 @@ def test_wrong_owner_and_hardlink_rejected(tmp_path, monkeypatch):
     with pytest.raises(ValueError): read_json(path)
 
 
+def test_read_reopens_monitor_replaced_after_open(tmp_path, monkeypatch):
+    path = owned_path(tmp_path)
+    write_json(path, progress())
+    original = path.stat()
+    replacement = progress(now=20.0)
+    real_fstat = os.fstat
+
+    def replace_before_stat(fd):
+        info = real_fstat(fd)
+        if (info.st_dev, info.st_ino) == (original.st_dev, original.st_ino):
+            write_json(path, replacement)
+            info = real_fstat(fd)
+            assert info.st_nlink == 0
+        return info
+
+    monkeypatch.setattr(os, 'fstat', replace_before_stat)
+    assert read_json(path) == replacement
+
+
 def test_handoff_identity_shape_and_no_grants():
     h = handoff(recovered=True)
     assert validate_handoff(h, h['instance_id']) == h

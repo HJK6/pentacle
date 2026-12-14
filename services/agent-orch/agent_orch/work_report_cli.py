@@ -20,7 +20,8 @@ async def _read(config, verb, fields, *, timeout):
     """One attempt bounded to twenty seconds, using the launcher's reader identity when present."""
     timeout = min(20.0, max(0.01, timeout))
     deadline = time.monotonic() + timeout
-    request_id = f"work-report-{uuid.uuid4()}" if verb == "work.report.get" else f"work-seats-{uuid.uuid4()}"
+    prefix = {"work.report.get": "work-report", "work.item.seats": "work-seats", "work.lane.state": "work-lane"}[verb]
+    request_id = f"{prefix}-{uuid.uuid4()}"
     try:
         async with asyncio.timeout(timeout):
             explicit = READER if TOKEN_ENV in os.environ else None
@@ -65,3 +66,12 @@ def main(argv) -> int:
 def seats_main(argv) -> int:
     return _main(argv, command="agent-orch work seats", field="spec_id", lookup=get_item_seats,
                  ok_type="work.item.seats.ok")
+
+
+async def get_lane_state(config, lane_id, *, timeout=20.0):
+    return await _read(config, "work.lane.state", {"lane_id": lane_id}, timeout=timeout)
+
+
+def lane_state_main(argv):
+    return _main(argv, command="agent-orch work lane-state", field="lane_id", lookup=get_lane_state,
+                 ok_type="work.lane.state.ok")
