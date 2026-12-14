@@ -67,6 +67,8 @@ def read_work_candidate(folder: Path, status: str, *, now: float, quiet_s: float
     if unsettled:
         return {"spec_id": identity, "quality": "stale", "error": "work_files_unsettled", "path": str(folder)}
     facts = parse_work_facts(*texts, status)
+    if status == "analysis":
+        facts["_analysis_desk"] = fm.get("owner") == "Bart" and load_frontmatter(texts[1]).get("owner") == "Bart"
     facts["title"] = facts["title"] if isinstance(facts["title"], str) else None
     return {"spec_id": identity, "quality": "fresh", "facts": facts,
             "source_hash": digest, "path": str(folder), "error": None,
@@ -101,6 +103,10 @@ def advance_observation(spec_id: str, previous: dict | None, candidate: dict, *,
     change = None
     if quality == "fresh":
         facts = {"estimate_exempt": False, **candidate["facts"]}
+        if facts.pop("_analysis_desk", False):
+            record["analysis_desk"] = True
+        else:
+            record.pop("analysis_desk", None)
         material = old is not None and any(old.get(k) != facts.get(k) for k in MATERIAL_FIELDS)
         rev = record["member"]["obs_rev"] + int(material)
         source_changed = (timestamp(now) if record.get("source_hash") != candidate["source_hash"]

@@ -2288,8 +2288,8 @@ class _RoutingStoreMixin:
                         if not isinstance(basis, list) or not basis or not all(isinstance(v, str) and v for v in basis):
                             raise ValueError("assistant_lane_decision_basis_required")
                         if transition == "cancel":
-                            from store_work_lanes import require_finished_routing_lane_conn
-                            require_finished_routing_lane_conn(conn, lane)
+                            from store_work_lanes import close_routing_lane_conn
+                            close_routing_lane_conn(conn, lane, self)
                         conn.execute(
                             "UPDATE v2_assistant_composite_lanes SET phase=?,version=version+1,updated_at=? WHERE lane_id=?",
                             (requested_to, _routing_iso_now(), audit_lane_id),
@@ -2305,8 +2305,8 @@ class _RoutingStoreMixin:
                             or str(payload.get("completion_disposition") or "") != "accepted"
                         ):
                             raise ValueError("assistant_lane_close_state_invalid")
-                        from store_work_lanes import require_finished_routing_lane_conn
-                        require_finished_routing_lane_conn(conn, lane)
+                        from store_work_lanes import close_routing_lane_conn
+                        close_routing_lane_conn(conn, lane, self)
                         conn.execute(
                             "UPDATE v2_assistant_composite_lanes SET phase='closed',version=version+1,updated_at=? WHERE lane_id=?",
                             (_routing_iso_now(), audit_lane_id),
@@ -2489,6 +2489,10 @@ class _RoutingStoreMixin:
                 raise
 
         async with self.session_graph_lock:
+            if operation == "lane.close" or (operation == "lane.decision" and payload.get("transition") == "cancel"):
+                from lane_publication import ordered
+                replay = ("SELECT 1 FROM v2_assistant_composite_operations WHERE operation_id=?", (operation_id,))
+                return await self.submit(ordered(self, _op, replay=replay))
             return await self.submit(_op)
 
     async def complete_assistant_composite_lane(

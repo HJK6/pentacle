@@ -45,6 +45,10 @@ def test_provisioning_form_matches_lane_admission():
     from store_specs import UNASSIGNED
 
     class Store:
+        async def submit(self, read):
+            # No held lanes in the provisioning truth table.
+            return None
+
         async def lane_provisioning_allowed(self, _auth):
             return True
 

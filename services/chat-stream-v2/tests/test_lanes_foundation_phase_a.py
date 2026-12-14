@@ -1,5 +1,6 @@
 """Regression cases for seat attendance, item tracking and lane lifecycle."""
 from datetime import datetime, timedelta, timezone
+import asyncio
 import json
 import time
 
@@ -141,7 +142,7 @@ def test_case_4_empty_lane_pauses_once_even_with_qualified_lead():
     run(body)
 
 
-def test_case_4_same_working_seat_resumes_both_lanes():
+def test_case_4_only_the_executing_assignment_resumes_its_lane():
     async def body(env):
         first = (await env.adopt("stream:first", state="paused", owner="operator", members=[A]))["lane"]
         second = (await env.adopt("stream:second", state="paused", owner="operator", members=[B]))["lane"]
@@ -150,7 +151,9 @@ def test_case_4_same_working_seat_resumes_both_lanes():
         stream, generation = await env.seat("multi", role="worker", assigned_spec_id=A, spec_ids=[A, B],
             spec_binding_provenance=[grant(B, "spawn_explicit")], pane_status="pane_alive")
         env.store.lane_presence_reader = lambda: [presence(stream, generation, working=True)]
-        assert set((await env.store.reconcile_lane_lifecycle())["resumed"]) == {first["lane_id"], second["lane_id"]}
+        results = await asyncio.gather(*(env.store.reconcile_lane_lifecycle() for _ in range(3)))
+        assert [identity for r in results for identity in r["resumed"]] == [first["lane_id"]]
+        assert (await env.store.get_work_lane(second["lane_id"]))["lane"]["work_state"] == "paused"
     run(body)
 
 
@@ -529,7 +532,7 @@ async def test_stopped_notice_rechecks_current_seat_names_before_input(tmp_path,
 
 
 @pytest.mark.parametrize("conflict", [True, False])
-def test_automatic_reopen_records_the_cleared_binding_once(conflict):
+def test_closed_lane_keeps_historical_binding_after_new_work(conflict):
     async def body(env):
         lead = await env.seat("shared", role="lead")
         first = (await env.adopt("stream:first", state="paused", owner="operator", lead=lead, members=[A]))["lane"]
@@ -540,10 +543,11 @@ def test_automatic_reopen_records_the_cleared_binding_once(conflict):
         await env.store.reconcile_lane_lifecycle()
         await env.store.reconcile_lane_lifecycle()
         shown = await env.store.get_work_lane(first["lane_id"])
-        assert shown["lane"]["work_state"] == "paused"
-        assert shown["lane"]["bound_stream_id"] == (None if conflict else lead[0])
-        event, = [e for e in shown["events"] if e["payload"].get("auto") == "work_added"]
-        assert event["payload"].get("lead_cleared_for_lane") == (second["lane_id"] if conflict else None)
+        assert shown["lane"]["work_state"] == "done"
+        assert shown["lane"]["bound_stream_id"] == lead[0]
+        assert not [e for e in shown["events"] if e["payload"].get("auto") == "work_added"]
+        if conflict:
+            assert (await env.store.get_work_lane(second["lane_id"]))["lane"]["bound_stream_id"] == lead[0]
     run(body)
 
 

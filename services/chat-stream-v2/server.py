@@ -1113,6 +1113,7 @@ class Server:
             "work.unattended": self._on_work_unattended,
             "work.report.get": self._on_work_report_get,
             "work.item.seats": self._on_work_item_seats,
+            "work.lane.state": self._on_work_lane_state,
             "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
             "work_lanes.list": self._on_work_lanes_list,
@@ -2648,7 +2649,7 @@ class Server:
                     else:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif service_auth["service_actor"] == WORK_REPORT_READER:
-                    if verb not in {"work.report.get", "work.item.seats"}:
+                    if verb not in {"work.report.get", "work.item.seats", "work.lane.state"}:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif wmi_brief_producer.is_actor(service_auth["service_actor"]):
                     if verb != "tell":
@@ -2770,7 +2771,7 @@ class Server:
                         return [self._auth_error_frame(verb, request_id, "blob_forbidden")]
             if verb in {
                 "hello", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
-                "work.item.seats",
+                "work.item.seats", "work.lane.state",
                 # Upload verbs carry the owning connection so an interrupted
                 # upload can be torn down when that connection closes.
                 "upload_blob_init", "upload_blob_chunk",
@@ -5594,6 +5595,25 @@ class Server:
     def _work_report_service_reader(self, msg: dict[str, Any]) -> bool:
         auth = msg.get("_auth_context") or {}
         return bool(auth.get("service_authenticated") and auth.get("service_actor") == WORK_REPORT_READER)
+
+    async def _on_work_lane_state(self, msg):
+        if not self._work_report_service_reader(msg):
+            raise VerbError("unauthorized", "Lane state requires the publisher reader")
+        lane_id = msg.get("lane_id")
+        if (not isinstance(lane_id, str) or not lane_id or any(
+                not k.startswith("_") and k not in {"type", "request_id", "lane_id", "from_stream_id", "stream_token"}
+                for k in msg)):
+            raise VerbError("invalid_lane_lookup", "Supply one lane ID")
+
+        def read(conn):
+            row = conn.execute("SELECT work_state,parked_at,version FROM v2_assistant_composite_lanes "
+                               "WHERE lane_id=? AND work_state IS NOT NULL", (lane_id,)).fetchone()
+            if row is None:
+                return {"type": "work.lane.state.ok", "lane_id": lane_id, "state": "absent",
+                        "parked": False, "version": 0, "observed_at": time.time()}
+            return {"type": "work.lane.state.ok", "lane_id": lane_id, "state": row[0],
+                    "parked": bool(row[1]), "version": row[2], "observed_at": time.time()}
+        return await self.store.submit(read)
 
     async def _on_work_item_seats(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_specs import normalize_spec_ids

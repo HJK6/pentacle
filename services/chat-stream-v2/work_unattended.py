@@ -33,7 +33,10 @@ def unattended_work_conn(conn, *, now: float | None = None, spec_id: str | None 
     for lane in conn.execute("SELECT lane_id FROM v2_assistant_composite_lanes "
                              "WHERE work_state IS NOT NULL AND work_state!='done'"):
         referenced.update(membership.get(lane[0], []))
-    items, omitted = [], []
+    from work_attendance import analysis_return, attendance_rows_conn, item_lead_live
+    from store_specs import effective_assignment
+    receiving = {effective_assignment(row) for row in attendance_rows_conn(conn) if item_lead_live(row)}
+    items, omitted, analysis_orphans, analysis_stale = [], [], [], []
     selected = " WHERE spec_id=?" if spec_id is not None else ""
     for raw in conn.execute("SELECT spec_id,record_json FROM v2_work_item_observations" + selected + " ORDER BY spec_id",
                             (spec_id,) if spec_id is not None else ()):
@@ -45,9 +48,13 @@ def unattended_work_conn(conn, *, now: float | None = None, spec_id: str | None 
                     and (record.get("last_good") or {}).get("status") != "in_progress"
                     and raw[0] not in referenced):
                 continue
+            if (record.get("last_good") or {}).get("status") == "analysis":
+                analysis_stale.append(raw[0])
             omitted.append({"spec_id": raw[0], "quality": observation.get("quality", "unknown"),
                             "error": observation.get("error")})
             continue
+        if member.get("status") == "analysis" and raw[0] not in receiving and not analysis_return(record):
+            analysis_orphans.append(raw[0])
         if member.get("status") != "in_progress" or attendance.owners.get(raw[0]):
             continue
         if attendance.uncertain.get(raw[0]):
@@ -63,6 +70,8 @@ def unattended_work_conn(conn, *, now: float | None = None, spec_id: str | None 
     items.sort(key=lambda item: (_epoch(item["source_changed_at"]) is None,
                                 _epoch(item["source_changed_at"]) or 0, item["spec_id"]))
     return {"label": LABEL, "available": bool(state["available"]),
+            **({"analysis_stale": analysis_stale} if analysis_stale else {}),
+            **({"analysis_orphans": analysis_orphans} if analysis_orphans else {}),
             "quality": "unavailable" if not state["available"] else "partial" if omitted else "fresh",
             "error": state.get("error"), "omitted_count": len(omitted), "omitted": omitted,
             "count": len(items), "counts_by_repo": dict(sorted(Counter(i["repo"] for i in items).items())),

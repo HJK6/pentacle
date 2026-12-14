@@ -54,7 +54,7 @@ def test_close_park_repair_and_reopen_before_next_refresh(tmp_path, owner):
         write_goal(root, lid)
         for i in range(8):
             write_item(root, f"n{i}", status="completed")
-        open_dir = write_item(root, "n8", status="in_progress")
+        write_item(root, "n8", status="in_progress")
         await reconcile(env.store, source)
         async with lane_cli(env, tmp_path, source) as (cli, inv):
             close = mutation("set-state", lid, 1, "close", "--to", "done", "--outcome", "Work complete",
@@ -63,39 +63,34 @@ def test_close_park_repair_and_reopen_before_next_refresh(tmp_path, owner):
             preview = next(row for row in listed["lanes"] if row["lane_id"] == lid)
             assert preview["members_total"] == 9
             assert "spec_demo__n8" not in [m["spec_id"] for m in preview["members"]]
-            refused = await cli(*close, expected_status=1)
-            assert refused["error_code"] == "work_lane_close_unfinished"
-            assert (refused["lane_version"], refused["member_count"], refused["goal_count"]) == (1, 1, 1)
-            assert [(m["spec_id"], m["source"], m["epic_id"]) for m in refused["members"]] == [
-                ("spec_demo__n8", "goal", "epic_fixture")]
-            shown = await cli("show", lid, "--members", "--json")
-            assert shown["members_total"] == 9 and shown["members"][-1]["spec_id"] == "spec_demo__n8"
-            assert shown["lane"]["version"] == 1 and all(e["next_state"] != "done" for e in shown["events"])
-            parked = await cli(*mutation("set-state", lid, 1, "park", "--to", "paused", "--parked",
-                                         "--reason", "Waiting for final work"))
-            assert parked["lane"]["version"] == 2
-            shown = await cli("show", lid, "--json")
-            assert shown["projection"]["parked"]["reason"] == "Waiting for final work"
-
-            open_dir.rename(root / "work" / "completed" / open_dir.name)
-            await reconcile(env.store, source)
-            stale = await cli(*close, expected_status=1)
-            assert stale["error_code"] == "assistant_lane_version_conflict"
-            close = mutation("set-state", lid, 2, "finished", "--to", "done", "--outcome", "Work complete",
-                             "--reason", "Verified outcome")
             done = await cli(*close)
-            assert (done["lane"]["work_state"], done["lane"]["work_state_reason"]) == ("done", "goals_done")
-            assert done["event"]["actor_stream_id"] == FD and done["event"]["payload"]["reason"] == "Verified outcome"
+            assert done["lane"]["work_state_reason"] == "fd"
+            assert done["event"]["actor_stream_id"] == FD
             if owner == "operator":
                 assert done["event"]["actor_generation"] == env.gen
-            write_item(root, "after_close", status="in_progress")
+            shown = await cli("show", lid, "--members", "--json")
+            assert shown["members_total"] == 9 and shown["members"][-1]["spec_id"] == "spec_demo__n8"
+            assert shown["lane"]["version"] == 2
+            assert (await cli(*close))["duplicate"]
+            reopen = mutation("set-state", lid, 2, "park", "--to", "paused", "--parked",
+                              "--reason", "Waiting for final work")
+            parked = await cli(*reopen)
+            assert parked["lane"]["version"] == 3
+            shown = await cli("show", lid, "--json")
+            assert shown["projection"]["parked"]["reason"] == "Waiting for final work"
+            stale = await cli(*mutation("set-state", lid, 2, "stale", "--to", "done",
+                                        "--reason", "Idle", "--outcome", "Held"), expected_status=1)
+            assert stale["error_code"] == "assistant_lane_version_conflict"
+            reclose = mutation("set-state", lid, 3, "reclose", "--to", "done", "--outcome", "Retain work",
+                               "--reason", "Idle")
+            done = await cli(*reclose)
             inv._running = True
             await inv.refresh_for_close()
-            replay = await cli(*close)
+            replay = await cli(*reclose)
             assert replay["duplicate"] and replay["event"] == done["event"]
             shown = await cli("show", lid, "--json")
-            assert (shown["lane"]["work_state"], shown["lane"]["work_state_reason"]) == ("paused", "reopened")
-            assert sum(e["next_state"] == "done" for e in shown["events"]) == 1
+            assert (shown["lane"]["work_state"], shown["lane"]["work_state_reason"]) == ("done", "fd")
+            assert sum(e["next_state"] == "done" for e in shown["events"]) == 2
 
     run(body, str(tmp_path / "state.db"))
 
@@ -160,7 +155,7 @@ def test_missing_members_and_source_repair(tmp_path):
             await reconcile(env.store, source)
             shown = await cli("show", lid, "--members", "--json")
             assert shown["projection"]["items_unresolved"] == 0 and shown["lane"]["version"] == 2
-            assert (await cli(*close(2)))["lane"]["work_state_reason"] == "goals_done"
+            assert (await cli(*close(2)))["lane"]["work_state_reason"] == "fd"
 
     run(body, str(tmp_path / "state.db"))
 
@@ -192,16 +187,12 @@ def test_terminal_routing_checks_adopted_lane_and_keeps_phase_effect(tmp_path, o
                 "--composite-stream-id", ASSISTANT, "--dispatch-id", dispatch,
                 "--request-id", "route-final", "--payload", json.dumps(payload)]
         async with lane_cli(env, tmp_path, source) as (cli, _):
-            blocked = await cli(*args, command="assistant", expected_status=1)
-            assert blocked["error_code"] == "work_lane_close_unfinished", blocked
-            assert blocked["member_count"] == 0 and blocked["goals"][0]["epic_id"] == "epic_fixture"
-            actual = await env.store.get_work_lane(lid)
-            assert actual["lane"] == before["lane"] and actual["events"] == before["events"]
-            write_item(root, "resolved", status="completed")
+            write_item(root, "unfinished", status="in_progress")
             await reconcile(env.store, source)
             ok = await cli(*args, command="assistant")
             assert ok["lane"]["phase"] == target
-            assert (await cli("show", lid, "--json"))["lane"]["work_state"] == "paused"
+            shown = (await cli("show", lid, "--json"))["lane"]
+            assert (shown["work_state"], shown["work_state_reason"]) == ("done", "fd")
 
     run(body, str(tmp_path / "state.db"))
 
@@ -228,18 +219,36 @@ def test_second_open_membership_and_empty_transferred_goal(tmp_path):
         close = mutation("set-state", original, 1, "final", "--to", "done",
                          "--outcome", "Work moved", "--reason", "Transfer checked")
         async with lane_cli(env, tmp_path, source) as (cli, _):
-            blocked = await cli(*close, expected_status=1)
-            assert blocked["members"][0]["spec_id"] == spec
-            assert blocked["error_code"] == "work_lane_close_unfinished"
+            assert (await cli(*close))["lane"]["work_state_reason"] == "fd"
             # The authoritative pair moves the continuing item and supersedes its old explicit entry.
             write_item(root, "continuing", status="in_progress", epic="epic_elsewhere")
             await reconcile(env.store, source)
-            empty = await cli(*close, expected_status=1)
-            assert empty["member_count"] == 0 and [g["epic_id"] for g in empty["goals"]] == ["epic_fixture"]
+            assert (await cli("show", original, "--json"))["lane"]["work_state"] == "done"
             write_goal(root, other["lane_id"])
             await reconcile(env.store, source)
-            assert (await cli(*close))["lane"]["work_state_reason"] == "goals_done"
+            assert (await cli(*close))["duplicate"]
             destination = await cli("show", other["lane_id"], "--members", "--json")
             assert destination["lane"]["members"] == [spec] and destination["members"][0]["status"] == "in_progress"
 
     run(body, str(tmp_path / "state.db"))
+
+
+def test_append_to_closed_refuses_after_version_check(tmp_path, monkeypatch):
+    from test_work_lane_completion import build_lane
+    root = tmp_path / "memory"
+    async def body(env):
+        lane = await build_lane(env, root, key="stream:append")
+        lid = lane["lane_id"]
+        write_item(root, "incoming", epic=None)
+        await reconcile(env.store, scanner(root))
+        await env.op("set_state", {"to": "done", "reason": "Drain", "outcome": "Idle"}, lane=lid, version=1)
+        before = await env.store.get_work_lane(lid)
+        with pytest.raises(ValueError, match="assistant_lane_version_conflict"):
+            await env.op("set_members", {"append_member": "spec_demo__incoming"}, lane=lid, version=1)
+        monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(root))
+        async with lane_cli(env, tmp_path, scanner(root)) as (cli, _):
+            error = await cli("add-member", lid, "spec_demo__incoming", expected_status=1)
+            assert error["error_code"] == "work_lane_closed"
+        after = await env.store.get_work_lane(lid)
+        assert before["lane"] == after["lane"] and before["events"] == after["events"]
+    run(body)

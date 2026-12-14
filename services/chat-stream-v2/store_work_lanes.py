@@ -195,35 +195,38 @@ class WorkLaneCloseBlocked(ValueError):
         self.details = {"lane_id": lane["lane_id"], "lane_version": lane["version"], "index_available": available,
                         "members": affected_members, "member_count": len(affected_members),
                         "goals": affected_goals, "goal_count": len(affected_goals)}
-        instruction = ("Finish or transfer the listed work and empty goals to their visible destination."
-                       if work_status == "unfinished" else
-                       "Verify the exact source ID before correcting an explicit entry. Restore unreadable sources "
-                       "and retry after a fresh sweep.")
-        super().__init__(f"{instruction} Read agent-orch work-lane show <lane> --members --json. "
-                         "For explicit membership, use set-members with the current version and the full ordered list. "
-                         "For goal membership, update the spec/summary pair or charter through the publisher. "
-                         "To retain the work here, use set-state --to paused --parked --reason.")
+        self.details["retryable"] = True
+        super().__init__("Verify unresolved members and goals, then retry after a fresh sweep.")
 
 
-def require_finished_lane(lane):
-    status = lane_work_status(lane["_goals"], lane["_members"], lane["_work_index_available"])
-    if status != "finished":
-        raise WorkLaneCloseBlocked(lane, status)
+def require_drained(conn, lane, reader, age_reader):
+    if lane_work_status(lane["_goals"], lane["_members"], lane["_work_index_available"]) == "uncertain":
+        raise WorkLaneCloseBlocked(lane, "uncertain")
+    _, specs, packets, unavailable = _LaneActivitySnapshot(conn, reader, age_reader).work(lane, drain=True)
+    if unavailable:
+        raise WorkLanePauseRefused(retryable=True, source=unavailable)
+    if specs or packets:
+        raise WorkLanePauseRefused(retryable=False, specs=specs, packets=packets)
 
 
-def require_finished_routing_lane_conn(conn, lane):
-    if lane.get("work_state") is None:
+def close_routing_lane_conn(conn, lane, store):
+    if lane.get("work_state") is None or lane["work_state"] == "done":
         return
-    ids = effective_membership_ids_conn(conn)
-    snapshot = effective_membership_conn(conn, spec_ids=effective_member_ids(conn, lane, ids), snapshot=ids)
-    facts = {**lane, "_members": members_conn(conn, lane, snapshot), "_work_index_available": ids["state"]["available"],
-             "_goals": {epic: record for epic, record in ids["goals"].items()
-                        if record["facts"]["lane_id"] == lane["lane_id"]}}
-    require_finished_lane(facts)
+    try:
+        facts, = work_lane_rows_conn(conn, include_done=True, lane_id=lane["lane_id"],
+                                    external_config=getattr(store, "external_work_config", None), activity_inputs=True)
+    except _ACTIVITY_READ_ERRORS:
+        raise WorkLanePauseRefused(retryable=True, source="membership_or_assignment") from None
+    require_drained(conn, facts, getattr(store, "lane_presence_reader", None),
+                    getattr(store, "lane_capture_age_reader", None))
+    # The enclosing routing operation owns the version increment and audit receipt.
+    conn.execute("UPDATE v2_assistant_composite_lanes SET work_state='done', work_state_reason='fd', "
+                 "done_at=?, parked_at=NULL, parked_reason=NULL, blocker=NULL WHERE lane_id=?", (_now(), lane["lane_id"]))
+    repair_hues_conn(conn)
 
 
 class WorkLanePauseRefused(ValueError):
-    """Ordinary pause: current work or incomplete evidence, before any write."""
+    """Pause, park or close refused before any write."""
 
     def __init__(self, *, retryable, specs=(), packets=(), source=None):
         self.code = "work_lane_pause_activity_unavailable" if retryable else "work_lane_pause_working"
@@ -853,6 +856,10 @@ class _WorkLanesStoreMixin:
                 conn.rollback()
                 raise
         async with self.session_graph_lock:
+            if operation == "set_state" and (payload.get("to") == "done" or payload.get("parked")):
+                from lane_publication import ordered
+                replay = ("SELECT 1 FROM v2_work_lane_events WHERE event_id=?", (request_id,))
+                return await self.submit(ordered(self, _op, replay=replay))
             return await self.submit(_op)
 
 
@@ -977,6 +984,8 @@ class _WorkLanesStoreMixin:
                 if not prev or not prev.get("session_generation") or not succ or not succ.get("session_generation"):
                     conn.commit()
                     return []
+                from work_attendance import require_analysis_custody
+                require_analysis_custody(conn, prev, succ)
                 moved = []
                 for lane in [dict(r) for r in conn.execute(
                         "SELECT * FROM v2_assistant_composite_lanes WHERE work_state IN ('active','paused','blocked') "
@@ -1031,14 +1040,7 @@ class _WorkLanesStoreMixin:
         return await self.submit(_op)
 
     async def reconcile_lane_lifecycle(self) -> dict[str, Any]:
-        """Complete, settle and reopen lanes from their goals (spec §2 and §3, option A).
-
-        Runs after the work index is reconciled and before the inventory frame is
-        built. Every transition is certain: an uncertain lane is never completed
-        or reopened in either direction. The feature reader first asks whether any
-        lane would change, with presence frozen for this pass; only a certain no
-        skips the writer, and a reader failure runs it.
-        """
+        """Reconcile certain idle, working and completed lanes without changing explicit holds."""
         config, reader = getattr(self, "external_work_config", None), getattr(self, "lane_presence_reader", None)
         try:
             presence = _presence_snapshot(reader and (lambda: copy.deepcopy(reader())),
@@ -1062,7 +1064,8 @@ class _WorkLanesStoreMixin:
             except BaseException:
                 conn.rollback()
                 raise
-        return await self.submit(_op)
+        from lane_publication import ordered
+        return await self.submit(ordered(self, _op, automatic=True))
 
     async def lane_id_for(self, adoption_key: str, composite_stream_id: str) -> str:
         """The lane id a new adopt of ``adoption_key`` would assign; writes nothing."""
@@ -1188,14 +1191,15 @@ class _LaneActivitySnapshot:
         self.conn = conn
         self.reader = reader
         self.capture_age_reader = capture_age_reader
-        self.assignments = None
+        self.assignments = {}
+        self.claims = None
         self.presence = presence
 
     def _assignments(self, *, automatic):
         from store_specs import effective_assignment
-        from work_attendance import attendance_desk_conn, attendance_ids, attendance_rows_conn, item_seat
+        from work_attendance import attendance_desk_conn, attendance_rows_conn, item_seat
 
-        if self.assignments is None:
+        if automatic not in self.assignments:
             desk = attendance_desk_conn(self.conn) if automatic else None
             grouped = {}
             for row in attendance_rows_conn(self.conn):
@@ -1203,14 +1207,11 @@ class _LaneActivitySnapshot:
                     if (not item_seat(row, row["stream_id"], desk) or row["pane_status"] == "pane_dead"
                             or row["offline_since_ts"] is not None):
                         continue
-                    identities = attendance_ids(row)
-                else:
-                    assigned = effective_assignment(row) if row["provider"] != "composite" else None
-                    identities = (assigned,) if assigned else ()
-                for identity in identities:
-                    grouped.setdefault(identity, []).append(row)
-            self.assignments = grouped
-        return self.assignments
+                assigned = effective_assignment(row) if row["provider"] != "composite" else None
+                if assigned:
+                    grouped.setdefault(assigned, []).append(row)
+            self.assignments[automatic] = grouped
+        return self.assignments[automatic]
 
     def _presence(self):
         if self.presence is None:
@@ -1220,7 +1221,7 @@ class _LaneActivitySnapshot:
             raise ValueError("activity presence unavailable")
         return self.presence
 
-    def work(self, lane, *, automatic=False):
+    def work(self, lane, *, automatic=False, drain=False):
         from work_attendance import WORKING_STATUSES
 
         # Placement may be retained from a last-good epic after a newer
@@ -1238,9 +1239,15 @@ class _LaneActivitySnapshot:
         working_members = ({row["spec_id"] for row in lane["_members"] if row.get("status") in WORKING_STATUSES}
                            if automatic else members)
         packets = [row for row in lane["_external_packets"]["packets"] if row["spec_id"] in members]
-        working_specs = {row["spec_id"] for row in packets if row["state"] == "working"}
+        blocking = {"working", "queued"} if drain else {"working"}
+        working_specs = {row["spec_id"] for row in packets if row["state"] in blocking}
         has_seats = False
         try:
+            if drain:
+                from lane_execution import pending_specs
+                if self.claims is None:
+                    self.claims = pending_specs(self.conn)
+                working_specs.update(members & self.claims)
             assignments = self._assignments(automatic=automatic)
             for identity in sorted(working_members):
                 for row in assignments.get(identity, ()):
@@ -1275,7 +1282,7 @@ class _LaneActivitySnapshot:
                         working_specs.add(identity)
         except _ACTIVITY_READ_ERRORS:
             return False, (), (), "assignment_or_presence"
-        working_packets = tuple(sorted(row["tag"] for row in packets if row["state"] == "working"))
+        working_packets = tuple(sorted(row["tag"] for row in packets if row["state"] in blocking))
         return bool(has_seats or packets), tuple(sorted(working_specs)), working_packets, None
 
 
@@ -1366,14 +1373,13 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
         lane = lane_row_conn(conn, lane_id)
         if lane is None or lane["stream_id"] != stream_id or lane.get("work_state") is None:
             raise ValueError("work_lane_not_found")
-        ordinary_pause = (operation == "set_state" and payload.get("to") == "paused"
-                          and not payload.get("parked"))
+        needs_activity = operation == "set_state" and payload.get("to") in ("paused", "done")
         if operation == "set_state":
             try:
                 enriched = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id,
-                    external_config=external_config, activity_inputs=ordinary_pause)), None)
+                    external_config=external_config, activity_inputs=needs_activity)), None)
             except _ACTIVITY_READ_ERRORS:
-                if ordinary_pause:
+                if needs_activity:
                     raise WorkLanePauseRefused(retryable=True, source="membership_or_assignment") from None
                 raise
             if enriched:
@@ -1392,16 +1398,13 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             if set(payload) - allowed or payload.get("to") not in WORK_STATES:
                 raise ValueError("work_lane_payload_invalid")
             to = payload["to"]
-            # Manual reopening is the only other way into the open inventory. It
-            # refuses unless the lane certainly has unfinished work, and reports
-            # uncertainty rather than opening a lane on stale data.
-            if prior_state == "done" and to in OPEN_WORK_STATES:
+            parking = _parking_reason(payload)
+            if prior_state == "done" and to in OPEN_WORK_STATES and parking is None:
                 reopen_status = _lane_work_status_conn(conn, lane["lane_id"])
                 if reopen_status == "finished":
                     raise ValueError("work_lane_goal_required")
                 if reopen_status == "uncertain":
                     raise ValueError("work_lane_goal_unresolved")
-            parking = _parking_reason(payload)
             was_parked = prior_state == "paused" and bool(lane.get("parked_at"))
             park_changed = to == "paused" and was_parked != (parking is not None)
             if to == prior_state and not park_changed:
@@ -1415,6 +1418,8 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                     raise WorkLanePauseRefused(retryable=True, source=unavailable)
                 if specs:
                     raise WorkLanePauseRefused(retryable=False, specs=specs, packets=packets)
+            if parking is not None:
+                require_drained(conn, lane, activity_reader, capture_age_reader)
             changes.update(parked_at=stamp if parking is not None else None, parked_reason=parking)
             changes["work_state"] = to
             changes["work_state_reason"] = "reopened" if prior_state == "done" else "fd"
@@ -1441,8 +1446,8 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             if to == "done":
                 outcome = _text(payload.get("outcome"), UPDATE_TEXT_MAX, "work_lane_outcome_required",
                                 required=True)
-                require_finished_lane(lane)
-                changes.update(done_at=stamp, work_state_reason="goals_done")
+                require_drained(conn, lane, activity_reader, capture_age_reader)
+                changes.update(done_at=stamp, work_state_reason="fd")
                 update = ("lane_completed", "transition", outcome)
             elif prior_state == "blocked" and to in ("active", "paused"):
                 resolution = _text(payload.get("resolution"), UPDATE_TEXT_MAX, "work_lane_payload_invalid")
@@ -1504,6 +1509,9 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                 membership_changed = True
             else:
                 legacy, event_payload, membership_changed = _replace_members_conn(conn, lane, payload)
+            if prior_state == "done" and set(legacy).difference(member_ids(lane)):
+                from sessions import VerbError
+                raise VerbError("work_lane_closed", f"{lane_id} is Closed. Reopen into Parked or choose an open lane.")
             changes.update(members_json=_canonical(legacy), no_spec_reason=event_payload["no_spec_reason"])
             if membership_changed:
                 conn.execute("UPDATE v2_work_lane_episodes SET cleared_at=? "
@@ -1792,51 +1800,6 @@ def _complete_lane_conn(conn, lane: dict[str, Any], stamp: str) -> None:
     repair_hues_conn(conn)
 
 
-def _settle_lane_conn(conn, lane: dict[str, Any], stamp: str) -> None:
-    """A hand-closed lane with no unfinished work is marked settled; state and done_at stay."""
-    new_version = int(lane["version"]) + 1
-    cur = conn.execute(
-        "UPDATE v2_assistant_composite_lanes SET work_state_reason='goals_done', version=? "
-        "WHERE lane_id=? AND version=?", (new_version, lane["lane_id"], lane["version"]))
-    if cur.rowcount != 1:
-        raise ValueError("assistant_lane_version_conflict")
-    event_id = f"lifecycle:settled:{lane['lane_id']}:{new_version}"
-    _insert_event(conn, event_id=event_id, lane=lane, operation="set_state", source_id=event_id,
-                  actor=DAEMON_ACTOR, generation=None, prior="done", nxt="done",
-                  expected=None, payload={"to": "done", "auto": "settled"}, stamp=stamp)
-
-
-def _reopen_lane_conn(conn, lane: dict[str, Any], stamp: str) -> bool:
-    """A settled lane with unfinished work moves done to paused; never active or parked.
-
-    A member conflict leaves the lane done and is logged for the front desk."""
-    members = [member["spec_id"] for member in lane.get("_members") or []]
-    conflicts = member_conflicts_conn(conn, lane["stream_id"], members, lane["lane_id"])
-    if conflicts:
-        log.info("work lane reopen deferred lane_id=%s member_conflict=%s", lane["lane_id"], conflicts[0])
-        return False
-    new_version = int(lane["version"]) + 1
-    binding_changes, other = reopen_lead_changes(conn, lane)
-    binding_sql = "".join(f", {column}=?" for column in binding_changes)
-    cur = conn.execute(
-        "UPDATE v2_assistant_composite_lanes SET work_state='paused', work_state_reason='reopened',"
-        f" blocker=NULL, version=?, updated_at=?{binding_sql} WHERE lane_id=? AND version=?",
-        (new_version, stamp, *binding_changes.values(), lane["lane_id"], lane["version"]))
-    if cur.rowcount != 1:
-        raise ValueError("assistant_lane_version_conflict")
-    event_id = f"lifecycle:reopen:{lane['lane_id']}:{new_version}"
-    payload = {"to": "paused", "auto": "work_added"}
-    if other:
-        payload["lead_cleared_for_lane"] = other
-    _insert_event(conn, event_id=event_id, lane=lane, operation="set_state", source_id=event_id,
-                  actor=DAEMON_ACTOR, generation=None, prior="done", nxt="paused", expected=None,
-                  payload=payload, stamp=stamp)
-    enter_open_conn(conn, lane["lane_id"])
-    prepare_hues_conn(conn, [lane["lane_id"]])
-    repair_hues_conn(conn)
-    return True
-
-
 def repair_duplicate_lane_leads(conn):
     stamp = _now()
     if not conn.execute("INSERT OR IGNORE INTO kv(k,v) VALUES ('work_lane_duplicate_leads_repaired',?)",
@@ -1883,19 +1846,16 @@ def _lifecycle_lane_rows_conn(conn, external_config=None) -> list[dict[str, Any]
 
 
 def _lifecycle_change(lane: dict[str, Any], activity: _LaneActivitySnapshot) -> str | None:
-    """The transition this lane is due: complete, resume, settle, reopen or None.
-
-    The writer pass and the reader's would-change question both decide here; the
-    writer alone rechecks member conflicts, allocates and repairs hues."""
-    # Spec F's reversible archive mark is skipped by settling and reopening.
-    if lane.get("archived_at"):
+    """Automatic completion and verified work transitions never lift an explicit hold."""
+    if lane.get("archived_at") or lane.get("parked_at") or lane["work_state"] == "done":
         return None
     status = lane_work_status(lane.get("_goals") or {}, lane.get("_members") or [],
                               bool(lane.get("_work_index_available")))
     state = lane["work_state"]
     if state in OPEN_WORK_STATES:
         if status == "finished":
-            return "complete"
+            _, working, packets, unknown = activity.work(lane, drain=True)
+            return None if working or packets or unknown else "complete"
         if state in {"active", "paused"} and not lane.get("parked_at"):
             present, working, _, unavailable = activity.work(lane, automatic=True)
             if not unavailable:
@@ -1909,14 +1869,6 @@ def _lifecycle_change(lane: dict[str, Any], activity: _LaneActivitySnapshot) -> 
                     except _ACTIVITY_READ_ERRORS:
                         return None
                     return "pause"
-    elif state == "done":
-        if lane.get("work_state_reason") != "goals_done":
-            # Hand-closed: settle once it certainly has no unfinished work.
-            if status == "finished":
-                return "settle"
-        elif status == "unfinished":
-            # Settled: reopen the moment it certainly has unfinished work.
-            return "reopen"
     return None
 
 
@@ -1958,11 +1910,6 @@ def _reconcile_lane_lifecycle_conn(conn, external_config=None, activity_reader=N
                           payload={"to": state, "auto": reason}, stamp=stamp)
             if change == "resume":
                 resumed.append(lane["lane_id"])
-        elif change == "settle":
-            _settle_lane_conn(conn, lane, stamp)
-            settled.append(lane["lane_id"])
-        elif change == "reopen" and _reopen_lane_conn(conn, lane, stamp):
-            reopened.append(lane["lane_id"])
     return {"completed": completed, "settled": settled, "reopened": reopened, "resumed": resumed}
 
 

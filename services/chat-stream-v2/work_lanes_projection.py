@@ -535,6 +535,9 @@ class WorkLanesInventory:
         self._watcher_start: asyncio.Task[None] | None = None
         path = getattr(store, "path", None)
         root = getattr(specs, "memory_root", None)
+        from lane_publication import publisher_root
+        if root is not None:
+            store.lane_publisher_root = publisher_root(root)
         self.worked = WorkedCache(Path(path).parent if path and path != ":memory:" else None,
                                   Path(root) / "work" if root else None, changed=self.request_emit)
 
@@ -667,7 +670,12 @@ class WorkLanesInventory:
             self._index_dirty = False
             started = time.monotonic()
             try:
+                from lane_publication import scan_revision
+                root = getattr(store, "lane_publisher_root", None)
+                revision = await asyncio.to_thread(scan_revision, root) if root else None
                 scan = await asyncio.to_thread(specs.scan_work_observations)
+                if root and revision and revision == await asyncio.to_thread(scan_revision, root):
+                    scan["publisher_revision"] = revision
                 log.info("work index phase=worktree_sweep duration_s=%.6f", time.monotonic() - started)
                 # A worker cannot be cancelled once scanning. Its late result
                 # belongs only to the Store/lifecycle that requested it.

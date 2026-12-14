@@ -393,12 +393,12 @@ def test_periodic_drain_and_session_inventory_emit_trigger_episodes():
                 while not sink.committed:
                     await asyncio.sleep(0.005)
             assert len(sink.committed) == 1
-            # The lane auto-completed and settled; adding unfinished work reopens it
-            # through the running drain, so finishing it again recurs a second episode.
+            # A second completion episode requires a deliberate reopen.
             await seed_observations(env.store, [obs("in_progress")])
-            async with asyncio.timeout(3):
-                while (await env.store.get_work_lane(lane["lane_id"]))["lane"]["work_state"] == "done":
-                    await asyncio.sleep(0.005)
+            closed = (await env.store.get_work_lane(lane["lane_id"]))["lane"]
+            assert closed["work_state"] == "done"
+            await env.op("set_state", {"to": "paused", "reason": "More work", "next_action": "Verify"},
+                         lane=lane["lane_id"], version=closed["version"])
             await seed_observations(env.store, [obs()])
         finally:
             await inv.stop()

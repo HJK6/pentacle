@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable
 import recurrence
 from sessions import VerbError
 from store_specs import effective_assignment, normalize_spec_ids
+from lane_execution import held_specs, schedule_spec
 
 
 RESOURCE_RE = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,127}\Z")
@@ -259,6 +260,30 @@ _RECURRING_SELECT = (
     "LEFT JOIN v2_schedules s ON s.schedule_id=r.last_schedule_id "
     "LEFT JOIN v2_schedule_dispatches d ON d.schedule_id=s.schedule_id AND d.generation=s.generation "
 )
+
+
+def lane_deferral(conn, row, held):
+    reason = held.get(schedule_spec(conn, row)) if held else None
+    return "work_lane_" + reason[1] if reason else None
+
+
+def due_schedules(conn, now):
+    """Apply eligibility before the eight-fire budget. Return changed holds separately."""
+    ready, changed = [], []
+    held = None
+    for row in conn.execute("SELECT * FROM v2_schedules WHERE state IN ('pending','retry_pending') "
+                            "AND fires_at_utc<=? ORDER BY fires_at_utc,schedule_id", (now,)):
+        if held is None:
+            held = held_specs(conn)
+        reason = lane_deferral(conn, row, held)
+        if reason:
+            if row["last_error_code"] != reason:
+                changed.append(row["schedule_id"])
+        elif len(ready) < 8:
+            ready.append(row["schedule_id"])
+        if len(ready) == 8:
+            break
+    return ready, changed
 
 
 class WindowSchedule:
@@ -1073,7 +1098,7 @@ class WindowSchedule:
         }
 
     async def _fire_schedule(
-        self, schedule_id: str, *, operation_request_id: str | None = None,
+        self, schedule_id: str, *, operation_request_id: str | None = None, defer_only=False,
         operation_msg: dict[str, Any] | None = None,
         operation_actor: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -1081,7 +1106,39 @@ class WindowSchedule:
         operation_msg = operation_msg or {"type": "schedule.run", "request_id": operation_request_id or ""}
         digest = _payload_sha(operation_msg)
 
-        def prepare(conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any], str, str, str]:
+        def defer(conn, row, reason, *, unwind=False):
+            changed = row["last_error_code"] != reason
+            if changed or unwind:
+                conn.execute("UPDATE v2_schedules SET state=?,last_error_code=?,updated_at=? WHERE schedule_id=?",
+                             (pending_state, reason, timestamp, schedule_id))
+            conn.commit()
+            return {"type": "schedule.run.deferred", "error_code": reason, "schedule_id": schedule_id,
+                    "state": pending_state, "changed": changed}
+
+        async def announce(result):
+            if not result.pop("changed"):
+                return result
+            await self._broadcast_schedule_lifecycle("deferred", schedule_id)
+            try:
+                current = await self._schedule_target(schedule_id)
+                owner = current.get("owner_stream_id")
+                if (owner and not current.get("owner_service_actor")
+                        and current["state"] == result["state"]
+                        and current.get("last_error_code") == result["error_code"]):
+                    await self.comms.tell({
+                        "stream_id": owner, "from_stream_id": "daemon:scheduler",
+                        "tell_id": "schedule-deferred-" + uuid.uuid4().hex,
+                        "message": f'Schedule {schedule_id} remains pending ({result["error_code"]}). '
+                                   'It will be reconsidered when the lane is eligible.',
+                    })
+            except Exception:
+                log.exception("deferred schedule owner notification failed for %s", schedule_id)
+            return result
+
+        pending_state = None
+
+        def prepare(conn: sqlite3.Connection):
+            nonlocal pending_state
             conn.execute("BEGIN IMMEDIATE")
             try:
                 schedule = _row(conn.execute("SELECT * FROM v2_schedules WHERE schedule_id=?", (schedule_id,)).fetchone())
@@ -1089,6 +1146,13 @@ class WindowSchedule:
                     raise VerbError("not_found", "schedule not found")
                 if schedule["state"] not in {"pending", "retry_pending"}:
                     raise VerbError("invalid_transition", "schedule already claimed")
+                pending_state = schedule["state"]
+                if reason := lane_deferral(conn, schedule, held_specs(conn)):
+                    return defer(conn, schedule, reason)
+                if defer_only:
+                    # A hold cleared after selection. Use the next due budget.
+                    conn.commit()
+                    return {"changed": False}
                 owner_kind = "service" if schedule.get("owner_service_actor") else "seat"
                 owner_id = str(schedule.get("owner_service_actor") or schedule.get("owner_stream_id"))
                 receipt_kind, receipt_actor = operation_actor or (owner_kind, owner_id)
@@ -1120,7 +1184,10 @@ class WindowSchedule:
                 conn.rollback()
                 raise
 
-        schedule, dispatch, op_id, receipt_kind, receipt_actor = await self.store.submit(prepare)
+        prepared = await self.store.submit(prepare)
+        if isinstance(prepared, dict):
+            return await announce(prepared)
+        schedule, dispatch, op_id, receipt_kind, receipt_actor = prepared
         await self._broadcast_schedule_lifecycle("firing", schedule_id)
         claimed_at = _now()
         def claim(conn: sqlite3.Connection) -> None:
@@ -1280,6 +1347,23 @@ class WindowSchedule:
             response["measured_spawn_outcome"] = durable_outcome
         response["measured_admitted_sessions"] = admitted
         durable_rejection = response.get("type") == "spawn.error" and admitted == []
+        if durable_rejection and response.get("error_code") in {"work_lane_closed", "work_lane_parked"}:
+            # No launch was admitted. Revert only this generation's claim.
+            def unwind(conn):
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    deleted = conn.execute("DELETE FROM v2_schedule_dispatches WHERE schedule_id=? "
+                                           "AND generation=? AND phase='dispatch_claimed'",
+                                           (schedule_id, schedule["generation"]))
+                    if deleted.rowcount != 1:
+                        raise VerbError("invalid_transition", "dispatch claim lost")
+                    conn.execute("DELETE FROM v2_operation_receipts WHERE request_id=? AND target_id=? "
+                                 "AND phase='dispatch_claimed'", (op_id, schedule_id))
+                    return defer(conn, schedule, response["error_code"], unwind=True)
+                except BaseException:
+                    conn.rollback()
+                    raise
+            return await announce(await self.store.submit(unwind))
         final_state = "fired" if delivered else ("failed" if durable_rejection else "indeterminate")
         dispatch_phase = "spawn_delivered" if delivered else final_state
         terminal_at = _now()
@@ -2454,20 +2538,15 @@ class WindowSchedule:
             except Exception:
                 log.exception("recurring materialise pass failed")
             now = _now()
-            def due(conn: sqlite3.Connection) -> list[str]:
-                return [str(row[0]) for row in conn.execute(
-                    "SELECT schedule_id FROM v2_schedules WHERE state IN ('pending','retry_pending') "
-                    "AND fires_at_utc<=? ORDER BY fires_at_utc,schedule_id LIMIT 8", (now,)
-                ).fetchall()]
-            # Each selected id is only a hint: _fire_schedule re-checks its state in its transaction.
             try:
-                due_ids = await self.store.read_feature(due)
+                due_ids, changed = await self.store.read_feature(lambda conn: due_schedules(conn, now))
             except Exception:
                 log.exception("scheduled due read failed")
-                due_ids = []
-            for schedule_id in due_ids:
+                due_ids, changed = [], []
+            changed = set(changed)
+            for schedule_id in [*due_ids, *sorted(changed)]:
                 try:
-                    await self._fire_schedule(schedule_id)
+                    await self._fire_schedule(schedule_id, defer_only=schedule_id in changed)
                 except VerbError:
                     pass
                 except Exception:

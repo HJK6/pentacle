@@ -531,11 +531,25 @@ def _initial_admission_paused(conn: sqlite3.Connection) -> bool:
 SpawnCommissionerCheck = Callable[[sqlite3.Connection, float], str]
 
 
+def _claim_transaction(operation):
+    """Roll back even when a pre-insert admission hook raises."""
+    def transaction(conn):
+        with conn:
+            return operation(conn)
+    return transaction
+
+
+def _prune_execution_claims(conn):
+    conn.execute("DELETE FROM kv WHERE k GLOB 'lane.claim:*' AND NOT EXISTS "
+                 "(SELECT 1 FROM v2_stream_reservations WHERE k='lane.claim:'||host||':'||session_name)")
+
+
 def _insert_stream_reservation(
     conn: sqlite3.Connection, *, host: str, session_name: str, request_id: str,
     expires_at: float, nonce: str, owner_instance_id: str,
     idempotency_key: str, request_payload_hash: str, now: float,
     commissioner_check: SpawnCommissionerCheck | None,
+    execution_spec: str | None = None,
 ) -> None:
     """Write the one canonical stream-reservation row for both claim paths."""
     if _spawn_cancelled(conn, host, session_name, request_id):
@@ -557,6 +571,10 @@ def _insert_stream_reservation(
          owner_instance_id or None, idempotency_key or None,
          request_payload_hash or None, commissioner),
     )
+    if execution_spec:
+        # Keep a bare claim visible until the durable intent carries its assignment.
+        conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)",
+                     (f"lane.claim:{host}:{session_name}", execution_spec))
 
 
 def _upsert_spawn_outcome(
@@ -5115,6 +5133,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 from work_attendance import departure_conn
                 current = _session_for_stream_conn(conn, f"{host}:{session_name}")
                 if current:
+                    if attendance_gate in {"assign", "unassign", "detach"}:
+                        from work_attendance import require_analysis_custody
+                        require_analysis_custody(conn, current, {**current, **cols})
                     if attendance_admission:
                         from work_item_admission import require_working_assignment_conn
                         require_working_assignment_conn(conn, current, cols, *attendance_admission)
@@ -6091,6 +6112,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         admission_provider: str | None = None,
         upgrade_canary: dict[str, Any] | None = None,
         upgrade_canary_admits: Callable[..., Any] | None = None,
+        execution_spec: str | None = None,
     ) -> bool:
         """Atomically claim `host:session_name`. False if a live session holds
         it, an unexpired reservation exists, OR (with `refuse_if_held`, the
@@ -6111,6 +6133,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if _initial_admission_paused(conn):
                 conn.commit()
                 return False
+            if execution_spec:
+                conn.execute("BEGIN IMMEDIATE")
+                from lane_execution import require_start
+                require_start(conn, execution_spec)
             # The keyless path is always a NEW admission (no replay), so a live
             # hold refuses it in this same serialized txn.
             if refuse_if_held and _admission_held(conn, host, now, admission_provider):
@@ -6127,6 +6153,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "DELETE FROM v2_stream_reservations "
                 "WHERE expires_at < ? AND tmux_created = 0 AND payload IS NULL", (now,)
             )
+            _prune_execution_claims(conn)
             live = conn.execute(
                 "SELECT 1 FROM sessions WHERE host=? AND session_name=? AND status='open'",
                 (host, session_name),
@@ -6141,7 +6168,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     owner_instance_id=owner_instance_id,
                     idempotency_key=idempotency_key,
                     request_payload_hash=request_payload_hash, now=now,
-                    commissioner_check=commissioner_check,
+                    commissioner_check=commissioner_check, execution_spec=execution_spec,
                 )
             except sqlite3.IntegrityError:
                 conn.commit()
@@ -6152,7 +6179,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.commit()
             return True
 
-        return await self.submit(_op)
+        return await self.submit(_claim_transaction(_op))
 
     async def release_stream_id_fenced(
         self, host: str, session_name: str, request_id: str, *, cleanup_confirmed: bool = False,
@@ -6170,6 +6197,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "WHERE host=? AND session_name=? AND COALESCE(request_id, '')=?",
                 (host, session_name, request_id),
             )
+            _prune_execution_claims(conn)
             conn.commit()
             return cursor.rowcount > 0
 
@@ -6321,6 +6349,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 from store_work_lanes import fd_backend_conn, _session_conn
                 from work_lane_progress import seat_live
                 context = dict(lane_admission)
+                if not context.get("provisioning"):
+                    from lane_execution import require_start
+                    require_start(conn, effective_assignment(payload.get("open_fields")))
+                conn.execute("DELETE FROM kv WHERE k=?", (f"lane.claim:{host}:{session_name}",))
                 auth = context.pop("provisioning_auth", None)
                 if context.get("provisioning"):
                     actor = _session_conn(conn, auth["stream_id"]) if auth else None
@@ -7153,6 +7185,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 nonce=row.get("nonce"),
                 reason="cancelled_before_bind",
             )
+            _prune_execution_claims(conn)
             conn.commit()
             return {
                 "status": "cancelled",
@@ -7360,6 +7393,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         admission_provider: str | None = None,
         upgrade_canary: dict[str, Any] | None = None,
         upgrade_canary_admits: Callable[..., Any] | None = None,
+        execution_spec: str | None = None,
     ) -> dict[str, Any]:
         """Atomically resolve a keyed spawn in ONE single-writer op — closing the
         lookup-then-reserve race that let concurrent / re-fired same-key spawns
@@ -7379,7 +7413,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         idempotency_key = str(idempotency_key or "").strip()
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
-            if qualification_message is not None:
+            if qualification_message is not None or execution_spec:
                 conn.execute("BEGIN IMMEDIATE")
             now = time.time()
             if idempotency_key:
@@ -7422,6 +7456,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         or qualification_message["session_name"] != session_name):
                     conn.commit()
                     return {"status": "frozen"}
+            if execution_spec:
+                from lane_execution import require_start
+                require_start(conn, execution_spec)
             canary = None
             if refuse_if_held and qualification is None and _admission_held(conn, host, now, admission_provider):
                 canary = _canary_admitted(conn, upgrade_canary_admits, upgrade_canary, now, host, session_name)
@@ -7435,6 +7472,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "DELETE FROM v2_stream_reservations "
                 "WHERE expires_at < ? AND tmux_created = 0 AND payload IS NULL", (now,)
             )
+            _prune_execution_claims(conn)
             live = conn.execute(
                 "SELECT 1 FROM sessions WHERE host=? AND session_name=? AND status='open'",
                 (host, session_name),
@@ -7449,7 +7487,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     owner_instance_id=owner_instance_id,
                     idempotency_key=idempotency_key,
                     request_payload_hash=request_payload_hash, now=now,
-                    commissioner_check=commissioner_check,
+                    commissioner_check=commissioner_check, execution_spec=execution_spec,
                 )
             except sqlite3.IntegrityError:
                 conn.commit()
@@ -7462,7 +7500,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.commit()
             return {"status": "claimed"}
 
-        return await self.submit(_op)
+        return await self.submit(_claim_transaction(_op))
 
     # -- operator-designated lifecycle authority ---------------------------
 
