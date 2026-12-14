@@ -1319,7 +1319,7 @@ class Server:
 
         # A cancelled turn-end close leaves its intent for the sweep after restart.
         self._turn_end_closing = True
-        turn_end = tuple(self._turn_end_closes.values())
+        turn_end = tuple(getattr(self, '_turn_end_closes', {}).values())
         for task in turn_end:
             task.cancel()
         await settle(turn_end, cap=1.0)
