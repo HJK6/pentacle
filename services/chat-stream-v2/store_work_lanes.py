@@ -1052,11 +1052,11 @@ class _WorkLanesStoreMixin:
         if due is False:
             return {"completed": [], "settled": [], "reopened": [], "resumed": []}
 
-        def _op(conn):
+        def _op(conn, *, allow_completion=True):
             conn.execute("BEGIN IMMEDIATE")
             try:
                 result = _reconcile_lane_lifecycle_conn(
-                    conn, external_config=getattr(self, "external_work_config", None),
+                    conn, allow_completion=allow_completion, external_config=getattr(self, "external_work_config", None),
                     activity_reader=getattr(self, "lane_presence_reader", None),
                     capture_age_reader=getattr(self, "lane_capture_age_reader", None))
                 conn.commit()
@@ -1879,7 +1879,8 @@ def _lifecycle_would_change_conn(conn, external_config, presence) -> bool:
     return any(_lifecycle_change(lane, activity) for lane in lanes)
 
 
-def _reconcile_lane_lifecycle_conn(conn, external_config=None, activity_reader=None, capture_age_reader=None) -> dict[str, Any]:
+def _reconcile_lane_lifecycle_conn(conn, external_config=None, activity_reader=None, capture_age_reader=None,
+                                   *, allow_completion=True) -> dict[str, Any]:
     stamp = _now()
     completed: list[str] = []
     settled: list[str] = []
@@ -1893,7 +1894,7 @@ def _reconcile_lane_lifecycle_conn(conn, external_config=None, activity_reader=N
     activity = _LaneActivitySnapshot(conn, activity_reader, capture_age_reader)
     for lane in lanes:
         change = _lifecycle_change(lane, activity)
-        if change == "complete":
+        if change == "complete" and allow_completion:
             _complete_lane_conn(conn, lane, stamp)
             completed.append(lane["lane_id"])
         elif change in {"resume", "pause"}:

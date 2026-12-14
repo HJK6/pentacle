@@ -75,6 +75,8 @@ def ordered(store, function, *, automatic=False, replay=None):
             if acquired:
                 raise
         if automatic:
-            return {"completed": [], "settled": [], "reopened": [], "resumed": []}
+            # Verified activity can still pause or resume a lane. Only a
+            # completion changes placement eligibility and requires ordering.
+            return function(conn, allow_completion=False)
         raise WorkLanePauseRefused(retryable=True, source="publisher_refresh")
     return run

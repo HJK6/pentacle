@@ -61,11 +61,14 @@ def lane_alerts(conn, observations):
     """Include unexpected arrivals and surviving execution in the desk digest."""
     from store_work_index import _state_conn
     from work_attendance import attendance_rows_conn
+    state = _state_conn(conn)
+    alerts = []
+    if state.get("publisher_missed_sweeps", 0) >= 3:
+        alerts.append({"cause": "publisher_revision_unavailable"})
     held = held_specs(conn)
     if not held:
-        return []
-    alerts = []
-    for lane, specs in _state_conn(conn).get("closed_arrivals", {}).items():
+        return alerts
+    for lane, specs in state.get("closed_arrivals", {}).items():
         for spec in specs:
             if held.get(spec) == (lane, "closed"):
                 alerts.append({"lane_id": lane, "spec_id": spec, "cause": "closed_arrival"})

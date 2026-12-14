@@ -191,7 +191,25 @@ For an explicit ID typo, compare the exact declared source ID, including hyphens
 
 The publisher reader uses `agent-orch work lane-state <lane_id>` for a fresh single-lane lookup. A definite absent result permits publishing the bootstrap charter. Failed or stale reads require a retry. For analysis, keep an accountable desk or current receiver, or put a return plan in the summary, such as “**Next action** — When the reviewer replies, Bart will record the decision.”
 
-**Rollback.** Freeze placement and state changes. Keep a reviewed fallback with reconciliation suspended at startup and on every refresh. Retain execution guards at claim and defer Closed and Parked schedules before dispatch, including retries and manual runs. A global spawn freeze may cause terminal failures. Verify lane state, history and pending schedules before restoring the previous publisher, reader and client pointers. Keep the enforcing daemon if these protections cannot be verified.
+**Publisher availability.** A busy publisher or an unverified source revision
+defers automatic completion. Verified activity still resumes a plain Paused lane
+and the existing idle rule still pauses an active lane. After three consecutive
+full sweeps without a verified publisher revision, the front desk digest shows
+`publisher_revision_unavailable`. Check the publisher lock, unfinished recovery
+and local drafts under the goals and work items. A verified scan clears the alert.
+
+**Cross-store test.** From this service directory, point `PUBLISHER` at an isolated
+checkout of the companion memory publisher with its test fixtures. Run this
+explicit integration suite with the service interpreter and publisher test
+dependencies. The test creates disposable Git repositories and a loopback
+daemon. It covers both save and close orderings, transfers, replay and recovery.
+
+```sh
+PYTHONPATH="$PWD:$PWD/tests:$PWD/..:$PWD/../agent-orch:$PWD/../_shared:$PUBLISHER/scripts/tests:$PUBLISHER/scripts" \
+  python3 -m pytest -q -rA --import-mode=importlib tools/lane_publication_integration.py
+```
+
+**Rollback.** Freeze placement and state changes. Keep a reviewed fallback with reconciliation suspended at startup and on every refresh. Retain execution guards at claim and defer Closed and Parked schedules before dispatch, including retries and manual runs. A global spawn freeze may cause terminal failures. Restore the publisher first while the enforcing daemon stays in place. Verify lane state, history and pending schedules before reverting the reader and client pointers and selecting the guarded fallback. Keep the enforcing daemon if these protections cannot be verified.
 
 ## File-derived work (increment 1)
 

@@ -226,3 +226,54 @@ def test_close_requires_materialized_publisher_revision_and_lock(tmp_path):
             fcntl.flock(writer, fcntl.LOCK_EX)
             assert (await close())["duplicate"]
     run(body)
+
+
+@pytest.mark.parametrize("blocked_by", ["lock", "dirty"])
+def test_publisher_stall_blocks_only_completion_and_alerts_after_three_sweeps(tmp_path, blocked_by):
+    import fcntl
+    from lane_execution import lane_alerts
+    from test_work_lane_completion import lane_lifecycle_events
+    root = tmp_path / "publisher"
+    root.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(root), "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.com", *args], check=True, capture_output=True)
+
+    git("init", "-q")
+    lock = root / ".git/memory_commit.lock"
+    lock.touch()
+
+    async def body(env):
+        live = await build_lane(env, root, key="stream:live", goal="live", items=[("busy", "in_progress")])
+        finished = await build_lane(env, root, key="stream:end", goal="end", items=[("end", "completed")])
+        git("add", "work", "epics")
+        git("commit", "-qm", "materialized")
+        row = await env.store.open_session("host-a", "worker", role="worker", assigned_spec_id="spec_demo__busy")
+        target = ("host-a:worker", row["session_generation"])
+        env.store.lane_presence_reader = lambda: [_lane_activity(*target, working=True)]
+        draft = root / "epics/stray.txt"
+
+        async def alerts():
+            return await env.store.submit(lambda c: lane_alerts(c, {}))
+
+        with lock.open("rb") as writer:
+            if blocked_by == "lock":
+                fcntl.flock(writer, fcntl.LOCK_EX)
+            else:
+                draft.write_text("unpublished")
+            for sweep in range(1, 5):
+                await refresh(env, root, RecordingSink())
+                assert (await lane_now(env, live["lane_id"]))["work_state"] == "active"
+                assert (await lane_now(env, finished["lane_id"]))["work_state"] == "paused"
+                assert await alerts() == ([{"cause": "publisher_revision_unavailable"}] if sweep >= 3 else [])
+            events = await lane_lifecycle_events(env, live["lane_id"])
+            assert [event["payload"]["auto"] for event in events] == ["work_started"]
+            env.store.lane_presence_reader = lambda: [_lane_activity(*target, dead=True)]
+            await refresh(env, root, RecordingSink())
+            assert (await lane_now(env, live["lane_id"]))["work_state"] == "paused"
+        draft.unlink(missing_ok=True)
+        await refresh(env, root, RecordingSink())
+        assert (await lane_now(env, finished["lane_id"]))["work_state"] == "done"
+        assert await alerts() == []
+    run(body)

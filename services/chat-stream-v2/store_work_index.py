@@ -451,6 +451,10 @@ class WorkIndexStoreMixin:
                         if transition["prior"]["status"] == "blocked" and transition["next"]["status"] != "blocked":
                             conn.execute("DELETE FROM v2_work_item_deferrals WHERE spec_id=?", (spec_id,))
                 state["publisher_revision"] = scan.get("publisher_revision")
+                if state["publisher_revision"] or not getattr(self, "lane_publisher_root", None):
+                    state.pop("publisher_missed_sweeps", None)
+                elif sweep:
+                    state["publisher_missed_sweeps"] = min(3, state.get("publisher_missed_sweeps", 0) + 1)
                 state.update(available=scan["available"], root_configured=scan["root_configured"],
                              error=scan.get("error"), _last_scan_at=now,
                              goal_observations=goals, goal_source_errors=scan.get("goal_errors", {}),
