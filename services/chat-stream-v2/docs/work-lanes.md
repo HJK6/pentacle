@@ -189,7 +189,7 @@ For an explicit ID typo, compare the exact declared source ID, including hyphens
 
 **Placement and reopening.** Closed lanes reject new explicit entries, goal charters and derived placements, including terminal items and whole goals. Retained work can still receive status and evidence updates. Choose an eligible destination or ask the front desk to reopen into Parked with `set-state --to paused --parked --reason <why>`, even when empty. Only a deliberate transition can lift the hold. A plain Paused lane resumes once on verified work. Adding or assigning work and scheduling a start leave it paused.
 
-The publisher reader uses `agent-orch work lane-state <lane_id>` for a fresh single-lane lookup. A definite absent result permits publishing the bootstrap charter. Failed or stale reads require a retry. For analysis, keep an accountable desk or current receiver, or put a return plan in the summary, such as “**Next action** — When the reviewer replies, Bart will record the decision.”
+The publisher reader uses `agent-orch work lane-state <lane_id>` for a fresh single-lane lookup. A definite absent result permits publishing the bootstrap charter. Failed or stale reads require a retry. For analysis, keep an accountable desk or current receiver, or put a return plan in the summary, such as “**Next action** — When the reviewer replies, front desk will record the decision.”
 
 **Publisher availability.** A busy publisher or an unverified source revision
 defers automatic completion. Verified activity still resumes a plain Paused lane

@@ -100,7 +100,7 @@ def test_analysis_assignment_handoff_needs_receiver_or_return(tmp_path, plan):
         spec = "spec_demo__waiting"
         folder = write_item(root, "waiting", status="analysis", epic=None)
         if plan:
-            (folder / "summary.md").write_text("**Status** — Waiting.\n\n**Next action** — When data arrives, Bart will review it.\n")
+            (folder / "summary.md").write_text("**Status** — Waiting.\n\n**Next action** — When data arrives, front desk will review it.\n")
         await reconcile(env.store, scanner(root))
         prev = await env.seat("prior", role="lead", assigned_spec_id=spec)
         succ = await env.seat("next", role="lead")
@@ -167,6 +167,56 @@ def test_atomic_start_and_close_have_one_winner(keyed):
     run(body)
 
 
+def _analysis_item(root, spec_owner, summary_owner):
+    folder = write_item(root, "waiting", status="analysis", epic=None)
+    for name, owner in (("spec.md", spec_owner), ("summary.md", summary_owner)):
+        if owner is not None:
+            source = folder / name
+            source.write_text(source.read_text().replace("---\n", f"---\nowner: {owner}\n", 1))
+
+
+@pytest.mark.parametrize("spec_owner,summary_owner,accepted", [
+    ("Iris", "Iris", True), ("Iris", "Ash", False), ("Ash", "Ash", False),
+    ("Iris", None, False), (None, "Iris", False), (None, None, False),
+])
+def test_analysis_desk_requires_both_owners(tmp_path, monkeypatch, spec_owner, summary_owner, accepted):
+    monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "iris")
+    _analysis_item(tmp_path, spec_owner, summary_owner)
+    item, = scanner(tmp_path).scan_work_observations()["candidates"]["spec_demo__waiting"]
+    assert item["facts"]["_analysis_desk"] is accepted
+
+
+def test_analysis_desk_change_with_unchanged_files_and_restart(tmp_path, monkeypatch):
+    from work_unattended import unattended_work_conn
+    root, path = tmp_path / "memory", str(tmp_path / "state.db")
+    _analysis_item(root, "Iris", "Iris")
+
+    async def check(env, source, expected):
+        await reconcile(env.store, source)
+        report = await env.store.submit(unattended_work_conn)
+        assert report["quality"] == "fresh"
+        assert report.get("analysis_orphans", []) == expected
+
+    async def change_config(env):
+        source = scanner(root)
+        monkeypatch.delenv("PENTACLE_ASSISTANT_PRIMARY_NAME", raising=False)
+        await check(env, source, ["spec_demo__waiting"])
+        monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "iris")
+        await check(env, source, [])
+
+    async def restarted(env):
+        source = scanner(root)
+        await check(env, source, ["spec_demo__waiting"])
+        monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "iris")
+        await check(env, source, [])
+        monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "ash")
+        await check(env, source, ["spec_demo__waiting"])
+
+    run(change_config, path)
+    monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "ash")
+    run(restarted, path)
+
+
 def test_analysis_orphan_visible_and_cleared_by_accepted_plan(tmp_path):
     from work_unattended import unattended_work_conn
     root = tmp_path / "memory"
@@ -174,7 +224,7 @@ def test_analysis_orphan_visible_and_cleared_by_accepted_plan(tmp_path):
         folder = write_item(root, "waiting", status="analysis", epic=None)
         await reconcile(env.store, scanner(root))
         assert (await env.store.submit(unattended_work_conn))["analysis_orphans"] == ["spec_demo__waiting"]
-        (folder / "summary.md").write_text("**Next action** — When the reply arrives, Bart will resume.\n")
+        (folder / "summary.md").write_text("**Next action** — When the reply arrives, front desk will resume.\n")
         await reconcile(env.store, scanner(root))
         assert "analysis_orphans" not in await env.store.submit(unattended_work_conn)
     run(body)
