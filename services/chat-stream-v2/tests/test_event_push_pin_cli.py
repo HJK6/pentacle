@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from pin_fixtures import pin_wall_clock, preflight, runtime
+from pin_fixtures import follow, pin_wall_clock, prior_runtime, runtime
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("event_push_pin", SERVICE_DIR / "tools" / "event_push_pin.py")
@@ -39,7 +39,7 @@ def seed(db, *, previous=PREVIOUS, stage=False):
             if stage:
                 await store.stage_event_push_target_sha(TARGET)
             for host in event_push_pin.SATELLITE_HOSTS:
-                await store.put(f"event_push.runtime.{host}", json.dumps(runtime(PREVIOUS if stage else TARGET)))
+                await store.put(f"event_push.runtime.{host}", json.dumps(runtime(TARGET) if stage else prior_runtime(PREVIOUS)))
         finally:
             store.stop()
     asyncio.run(go())
@@ -65,8 +65,8 @@ def test_stage_uses_local_evidence_and_never_queries_remote_tags(tmp_path, monke
         }), "")
 
     monkeypatch.setattr(event_push_pin.subprocess, "run", smoke_only)
-    assert event_push_pin.main(["--db", str(db), "--stage", TARGET, "--gate-evidence", str(gate),
-                                "--satellite-preflight", str(preflight(tmp_path, TARGET))]) == 0
+    follow(monkeypatch, event_push_pin.Store, ("workstation",))
+    assert event_push_pin.main(["--db", str(db), "--stage", TARGET, "--gate-evidence", str(gate)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["previous"] == PREVIOUS and result["readback"] == TARGET
     assert pins(db) == {"event_push.target_sha": TARGET, "event_push.target_sha.previous": PREVIOUS}
@@ -106,8 +106,8 @@ def test_nonempty_rollback_requires_evidence_for_captured_previous_sha(tmp_path,
     seed(db, stage=True)
     gate = tmp_path / "previous-gate.json"
     gate.write_text(json.dumps(evidence(PREVIOUS)))
-    assert event_push_pin.main(["--db", str(db), "--rollback", "--gate-evidence", str(gate),
-                                "--satellite-preflight", str(preflight(tmp_path, PREVIOUS))]) == 0
+    follow(monkeypatch, event_push_pin.Store, ("workstation",))
+    assert event_push_pin.main(["--db", str(db), "--rollback", "--gate-evidence", str(gate)]) == 0
     assert json.loads(capsys.readouterr().out)["readback"] == PREVIOUS
     assert pins(db)["event_push.target_sha"] == PREVIOUS
 

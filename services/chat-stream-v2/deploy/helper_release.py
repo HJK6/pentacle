@@ -308,13 +308,15 @@ def release(args):
     # The put-back subprocess may have updated the state file.
     state = read(work / "state.json")
     state["plain_release_exit"] = code
-    # 7: the target serves but the override record or fact is incomplete.
-    if code in (0, 6, 7):
+    # 7: the target serves but the override record or fact is incomplete; 8: the peers' pin did not move.
+    if code in (0, 6, 7, 8):
         state["phase"] = "released"
     save(work, state)
     if code == 7:
         say("WARNING: released, but the --override-windows record or fact is incomplete; see the release record")
-    if code in (0, 6, 7):
+    if code == 8:
+        say("WARNING: released, but the peers' pin step failed; see the release record")
+    if code in (0, 6, 7, 8):
         if "hold_digest" in state:
             say("RELEASED daemon and helper. Keep the host frozen until CLI repin and verification finish.")
             return code

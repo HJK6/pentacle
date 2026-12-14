@@ -180,99 +180,62 @@ working heartbeat uses the daemon's existing five-second tracker constant.
 coordinator-side kill switch: `--disable-event-push-ingest` makes `event.push` return
 `ingest_disabled`; the satellite backs off and keeps its offsets (no loss).
 
-## Serialized deploy-window pin step
+## Pin step: the last step of the daemon release
 
-Only in a Nexus-authorized deploy window, after the new coordinator daemon has passed
-its health readbacks, stage the exact deployed 40-character SHA and retain the
-JSON output as the durable readback:
-
-Before enforcement, verify that every participating satellite's configured checkout
-fetches the release repository, can resolve the accepted public release SHA, has
-the required dependencies, and either already runs the target or permits auto-update.
-If auto-update is disabled, install and restart the peer explicitly in the serialized
-window before staging the pin. Record each running SHA and PID,
-checkout state and rollback preimage. A moved checkout HEAD does not establish that
-its satellite process restarted. The target is the public release SHA used by the
-daemon and peers; a private integration SHA is not a satellite release.
+The plain daemon release moves the pin itself as its last step
+(`docs/plain_daemon_release.md`). It runs the command below with the daemon's own
+machines configuration, after the new daemon is proven, and records the JSON output
+in the release record. By hand, run it only in an authorized deploy window:
 
 ```
+PENTACLE_MACHINES_FILE=<the daemon's machines file> \
 /opt/homebrew/opt/python@3.13/bin/python3.13 services/chat-stream-v2/tools/event_push_pin.py \
   --db /path/to/sessions.db --stage <exact-40-character-deployed-sha> \
   --gate-evidence /path/to/public-release-merge-gate.json \
-  --satellite-preflight /path/to/satellite-preflight.json \
   --url ws://coordinator.example:7791
 ```
 
-The command uses the deployer's canonical local merge-evidence validator: the
-artifact must name the exact public release SHA, clean source before and after,
-and passing unit and smoke tiers. Generate it on the actual public candidate;
-never relabel private-candidate evidence. Missing or invalid evidence refuses
-before the pin changes. Remote workflow tags are not used by the pin writer.
+The gate evidence must be canonical local merge evidence, with clean source before
+and after and passing unit and smoke tiers, for the exact public release SHA or for
+a parent of it with the identical Git tree (an up-to-date PR head and its merge
+commit). The output's `gate` records the gated and release commits and, for a
+parent, both tree ids and the limit: "same gate" means the same gate kind, tiers and
+validator, because canonical evidence names no profile or runner. Any other
+evidence refuses before the pin changes; run an exact gate instead.
+
+Participants come from the configuration and each host's live
+`event_push.runtime.<host>` row, read just before the pin moves. A host that is not
+`smoke_optional` is required and must have pushed in the last 60 seconds, or the
+command refuses before the pin changes. Its current incarnation is recorded as the
+one the update must replace. An offline optional host stays pending (PARTIAL,
+exit 2) and catches up from the pin when it returns. The satellite's own updater
+checks its dedicated clone, origin, venv and candidate imports, and restores the
+previous checkout if they fail (section 1).
+
 The command retains the preceding pin once; repeating the same target resumes
 observation without replacing that rollback preimage. It waits up to 420 seconds
-for required participants' fresh target incarnation and admitted telemetry,
-runs the existing URL/HOST Codex promptless send/reply/history canary for each
-ready participant, then observes useful accepted events and zero pending
-recovery/gaps. PID and HEAD are insufficient; exec preserves PID. The canary
-keeps its existing protocol deadlines and finally cleanup rather than being
-killed at the end of the checkout deadline. No default full fleet/provider
-matrix is launched by this operation.
-
-The preflight JSON names `candidate` (the exact gate/source SHA), a fresh
-`observed_at_epoch` (at most 900 seconds old), and `participants` covering every
-configured satellite. Each participant has `host`, `required` and `online`.
-Only a configured `smoke_optional` host can be non-required. Offline optional
-participants stay pending/PARTIAL; quota-only UNTESTED also stays PARTIAL
-(exit 2). Neither establishes useful delivery. A required boot/drain timeout or
-failed/malformed canary is an error after staging, with the pin left staged.
-Inspect the pin and evidence before authorized recovery; do not blindly restage.
-
-Each online/required participant's receipt records:
-
-- `checkout`, `script`, `interpreter` and exact `python_version`; script and
-  interpreter must be the dedicated checkout's satellite and `.venv/bin/python`.
-- `installed_source_sha`: actual running satellite/emitter source commit bound
-  to process/incarnation/import readback, rather than checkout HEAD.
-- `previous_incarnation`: original boot identity captured before candidate boot.
-- `installed_helpers_sha256`: SHA256 of the exact retained per-host configured
-  helper identity manifest bytes. `installed_helpers_manifest` binds its absolute
-  path and matching SHA256. The manifest retains actual mixed Git roots/commits,
-  immutable releases, configured absence, invocation/import/config/dependency
-  identities, local immutable provenance bindings and explicit unresolved limits.
-  It identifies configured disk/invocation scope; missing loaded-module provenance
-  remains missing. The former 40-character `installed_helpers_sha` is historical
-  metadata only and never satisfies strict preflight. Bind the manifest and all
-  referenced files in both installed/candidate satellite external-input file sets.
-- `installed_cli_version` and `installed_cli_sha256`: exact installed CLI release
-  and digest of its retained identity receipt.
-- `dependency_digest`, `configuration_sha256`, `consumer_payload_sha256`: SHA256
-  of retained interpreter/dependency inventory, canonical service/configuration
-  identity manifest, and frozen authenticated installed-consumer replay evidence.
-  Hash service/env-file bytes; keep secret values outside receipts and source.
-- `imports_passed`, `compatibility_passed`, `recovery_ready`: true only after
-  candidate import/dependency checks, installed-old/candidate-new daemon replay,
-  and verified live-issued source checkpoints. Retain exact commands/results
-  behind these claims. A version/configuration change invalidates affected proof.
-
-The pin tool consumes this fixed deploy-window receipt; it does not provision,
-SSH-update, restart or enable hosts. Keep the single exact global pin and daemon
-equality policy. During transition, mismatched old satellites remain rejected;
-retained original-source replay repairs that window after convergence.
+for each required host's fresh target incarnation and admitted telemetry, runs the
+existing URL/HOST Codex promptless canary for each ready host, then waits for
+useful accepted events with zero pending recovery and zero gaps. A satellite with
+any recovery gap refuses to self-update, so clear gaps before relying on the pin.
+Quota-only UNTESTED stays PARTIAL. A required boot or drain timeout, or a failed
+canary, is an error after staging, with the pin left staged. Inspect the pin
+before any recovery; do not blindly restage.
 
 ## Rollback
 
-In the same Nexus-authorized serialized window, restore the captured prior pin
-with a readback before rolling coordinator back to its prior accepted SHA:
+The plain release's no-PID put-back does this itself, one release back, once the
+put-back daemon serves again (the satellites need a daemon to report to). By hand,
+in an authorized window, restore the captured prior pin with a readback:
 
 ```
 /opt/homebrew/opt/python@3.13/bin/python3.13 services/chat-stream-v2/tools/event_push_pin.py \
   --db /path/to/sessions.db --rollback \
-  --gate-evidence /path/to/previous-public-release-merge-gate.json \
-  --satellite-preflight /path/to/previous-satellite-preflight.json
+  --gate-evidence /path/to/previous-public-release-merge-gate.json
 ```
 
 Nonempty rollback waits for fresh restored incarnation, the affected Codex
-canary, useful events and drained history under the same receipt contract.
+canary, useful events and drained history, the same as a stage.
 If the captured previous pin was absent, rollback restores the existing no-pin
 admission behavior. It does not direct satellites back to an earlier artifact;
 restore their separately captured running artifacts and restart them in the
