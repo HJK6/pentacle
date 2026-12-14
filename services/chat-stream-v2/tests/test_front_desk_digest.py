@@ -848,7 +848,11 @@ def test_canonical_composite_dispatch_carries_held_items(tmp_path, monkeypatch):
     _canonical_composite_dispatch(tmp_path, monkeypatch, "on")
 
 
-def _canonical_composite_dispatch(tmp_path, monkeypatch, mode):
+def test_dispatch_carried_digest_settles_from_its_trigger(tmp_path, monkeypatch):
+    _canonical_composite_dispatch(tmp_path, monkeypatch, "on", settle=True)
+
+
+def _canonical_composite_dispatch(tmp_path, monkeypatch, mode, settle=False):
     from notification_answer_fixture import fixture
     from server import Server
     from main import assemble_server
@@ -885,6 +889,19 @@ def _canonical_composite_dispatch(tmp_path, monkeypatch, mode):
             # The provider counterpart emits the real normalized USER shape so
             # the mirror can correlate the eventual final to this dispatch.
             async def user(text):
+                if settle:
+                    # Production intake projects the attached input to its trigger.
+                    from ingest import append_ingested_event
+
+                    async def discard(_frame):
+                        pass
+                    event, = normalize_codex_rollout_record({
+                        'type':'response_item', 'timestamp':iso_now(),
+                        'payload':{'type':'message', 'id':'dispatch-user', 'role':'user',
+                                   'content':[{'type':'input_text', 'text':text}]}},
+                        host='fixture-host', session_name='v2-test', session_id='dispatch-transcript')
+                    await append_ingested_event(store, discard, event, recent_limit=100)
+                    return
                 await ingest('user', text, 'dispatch-user')
             provider.user = user
             try:
@@ -902,6 +919,7 @@ def _canonical_composite_dispatch(tmp_path, monkeypatch, mode):
                     await comms.tell({'stream_id': target, 'message': 'receipt: candidate ready',
                                       'tell_id': 'held-member'})
                     await composite.front_desk_digest.tick()
+                    batch_id, = composite.front_desk_digest.offers
                 await server._on_send({'stream_id':'fixture-host:assistant', 'text':'Original operator question',
                     'msg_id':'logical-direct', 'request_id':'transport-direct',
                     '_auth_context':{'operator_authenticated':True, 'operator_principal':'operator:fixture'}})
@@ -920,6 +938,20 @@ def _canonical_composite_dispatch(tmp_path, monkeypatch, mode):
                     tail = await store.fetch_session_event_tail(target, limit=50)
                     source = next(event for event in tail if event['kind'] == 'USER')
                     assert source['raw']['input_provenance']['kind'] == 'operator'
+                    if settle:
+                        # Ingest keeps only the trigger, not the held tail; the
+                        # dispatch's native USER event is still the proof.
+                        assert source['text'] == envelope['wire_body'] != submission
+                        proofs = []
+                        real = FrontDeskDigest._recipient_proof
+                        monkeypatch.setattr(FrontDeskDigest, '_recipient_proof', staticmethod(
+                            lambda conn, attempt: proofs.append(attempt) or real(conn, attempt)))
+                        for later in (0, 5, 3605):
+                            await composite.front_desk_digest.tick(now=time.time() + later)
+                        batch = await store.outbound_notice_for_dedupe(batch_id)
+                        assert batch['delivered_at'], f're-proved {len(proofs)} times, still held'
+                        assert len(proofs) == 1
+                        return
                     await composite.front_desk_digest.tick()
                 else:
                     assert submission == envelope['wire_body']
