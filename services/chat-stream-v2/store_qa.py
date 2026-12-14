@@ -734,15 +734,22 @@ class QaStoreMixin:
                     spec = canonical(hint_ids[0])
                 else:
                     spec = ""
-                named_surface = scope.get("surface")
-                surface = named_surface.strip() if isinstance(named_surface, str) and named_surface.strip() else (
-                    _unnamed_surface(conn, spec) if spec else "")
-                cycle = _current(conn, spec, surface) if spec or surface else 1
+                prior = None
                 if not check_only:
                     prior = conn.execute(
                         "SELECT * FROM v2_qa_commissions WHERE reviewer=? AND generation=? AND msg_id=?",
                         (reviewer, generation, msg_id),
                     ).fetchone()
+                named_surface = scope.get("surface")
+                if isinstance(named_surface, str) and named_surface.strip():
+                    surface = named_surface.strip()
+                elif prior and prior["spec_id"] == spec:
+                    # A replay keeps the surface it was first commissioned on.
+                    surface = prior["surface"]
+                else:
+                    surface = _unnamed_surface(conn, spec) if spec else ""
+                cycle = _current(conn, spec, surface) if spec or surface else 1
+                if not check_only:
                     if prior:
                         expected = (actor, actor_generation, spec, surface, payload_hash)
                         actual = tuple(prior[k] for k in ("coordinator", "coordinator_generation", "spec_id", "surface", "payload_hash"))

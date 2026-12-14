@@ -8,6 +8,7 @@ import pytest
 
 from sessions import VerbError
 from store import Store
+import qa_dispatch
 from test_qa_dispatch_counter import LEAD, SPEC, SHA, issue, report_msg, send_msg, state
 
 NAMED = 'admission'
@@ -104,6 +105,7 @@ def test_existing_default_rows_keep_their_surface_and_cycle():
                 [tuple(r) for r in conn.execute('SELECT * FROM v2_qa_commissions ORDER BY reviewer')]))
             await comms.send(send_msg('qa1'))
             await comms.send(send_msg('qa2', **UNNAMED))
+            assert dict((r, s) for r, s, _ in await surfaces(store))['localhost:qa2'] == NAMED
             after = await store.submit(lambda conn: (
                 [tuple(r) for r in conn.execute('SELECT * FROM v2_qa_surfaces ORDER BY surface')],
                 [tuple(r) for r in conn.execute("SELECT * FROM v2_qa_commissions WHERE reviewer='localhost:old'")]))
@@ -179,6 +181,27 @@ def test_worker_seat_commissioned_with_qa_fields_does_not_warn(caplog):
             with caplog.at_level(logging.WARNING, logger='chat_streamd_v2.qa_dispatch'):
                 await ledger.ingest(worker_verdict())
             assert unclassified_warnings(caplog) == []
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_unnamed_replay_keeps_its_surface_after_a_named_surface_appears():
+    async def run():
+        store, _, _, comms, _, _ = await state()
+        try:
+            msg = {'stream_token': 'qa-counter-test-token', 'from_stream_id': LEAD, 'qa_spec_id': SPEC,
+                   'initial_prompt': 'Review the change'}
+            row = {'role': 'qa', 'spec_ids': [SPEC]}
+            target = await store.fetch_session('localhost', 'qa2')
+            call = dict(row=row, reviewer='localhost:qa2', generation=target['session_generation'], msg_id=5)
+            first = await qa_dispatch.admit(store, msg, **call)
+            assert first['surface'] == DEFAULT
+            await comms.send(send_msg('qa1'))
+            replay = await qa_dispatch.admit(store, msg, **call)
+            assert replay['surface'] == DEFAULT
+            assert len([1 for r, s, _ in await surfaces(store) if r == 'localhost:qa2']) == 1
         finally:
             store.stop()
 
