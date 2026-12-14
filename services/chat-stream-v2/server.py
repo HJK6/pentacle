@@ -6583,6 +6583,9 @@ class Server:
                 "type": "close.failed", "ok": False, "host": host, "session_name": name,
                 "error_code": "close_failed", "error": result.get("reason"),
                 "reason": result.get("reason"), "session": result.get("session"),
+                **{k: result[k] for k in (
+                    "fenced", "fence_cause", "capture_liveness", "working",
+                    "working_label", "retry_when") if k in result},
             }
         # `already_closed` is still a non-error reply: a repeated close succeeds.
         kind = "close.already_closed" if result["already_closed"] else "close.ok"

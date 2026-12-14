@@ -902,6 +902,8 @@ def test_reap_fenced_on_wedged_unknown() -> None:
             result = await sessions.reap_idle(HOST, "wedged")
             assert result["failed"] is True
             assert result["fenced"] is True
+            assert result["fence_cause"] == "capture_unproven"
+            assert "could not prove" in result["reason"] and "still working" not in result["reason"]
             assert tmux.kills == 0
             assert alerts.emitted[-1][0] == "reap_fenced"
         finally:
@@ -924,10 +926,14 @@ def test_reap_fenced_on_transport_unknown() -> None:
             result = await sessions.reap_idle(HOST, "transport")
             assert result["failed"] is True
             assert result["fenced"] is True
+            assert result["fence_cause"] == "capture_unproven"
+            assert "could not prove" in result["reason"] and "still working" not in result["reason"]
             assert tmux.kills == 0
             assert alerts.emitted[-1][0] == "reap_fenced"
         finally:
             store.stop()
+
+    asyncio.run(go())
 
 
 def test_idle_capture_permits_reap() -> None:
