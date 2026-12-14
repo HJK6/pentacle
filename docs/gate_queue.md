@@ -164,6 +164,8 @@ host's runner: combined with `--host` naming a peer, the add is refused as
 `gate_quiet_owner_peer` and nothing is created. Existing unowned quiet windows
 and peer runner windows stay under administrative control.
 
+The seat that asked for a request may also cancel that request.
+
 An approval skips that named check for one request. A hold on an individual
 request defers it without changing its place. Cancelling a running request
 asks its launcher to stop the command on the next poll. The runner's

@@ -9,11 +9,17 @@ SHA does not reset the count. Two pending rejects require adjudication before an
 
 A QA spawn creates a commission without requiring caller role, spec matching,
 cycle or QA form fields. Supply a named surface when it is known. Otherwise the
-daemon derives a `<spec_id>:<phase>` surface from the reviewer's or parent's
-unambiguous spec and phase. That fallback has its own counter: omitting a locked
-named surface can permit up to two more reviews before the fallback also locks.
+daemon counts the review on the spec's one named surface when exactly one exists,
+so a named and an unnamed review of that spec share one reject cycle. With no
+named surface, or several, it uses one default `<spec_id>:unknown` surface per
+spec. Rows and cycles recorded under earlier derived surfaces are not migrated.
 If neither a surface nor a spec can be derived, the spawn is admitted with an
 unknown-scope warning. QA handoffs continue the original commission.
+
+A done report carrying a `qa_verdict` from a seat that is neither a QA seat nor
+commissioned with QA fields cannot be counted. The daemon accepts it and logs a
+`qa_verdict_unclassified_seat` warning once per report. Commission every review
+with `--role qa` or `--qa-spec-id`.
 
 A send is a commission when it carries explicit QA metadata; untagged sends are
 ordinary messages. The daemon does not infer commissions from prose.

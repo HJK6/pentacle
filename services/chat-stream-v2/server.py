@@ -2827,8 +2827,9 @@ class Server:
             else:
                 if self._rejected_rpc(websocket, verb):
                     return [self._auth_error_frame(verb, request_id, "authentication_required")]
-                if websocket is not None and handler == self._on_send:
-                    reply = await self._on_send(
+                if websocket is not None and (handler == self._on_send
+                                              or getattr(handler, "takes_operator_admission", False) is True):
+                    reply = await handler(
                         dispatch_msg, admit_operator=lambda: self._registered_operator_admission(websocket, auth),
                     )
                 else:
@@ -5337,12 +5338,15 @@ class Server:
             self.handlers[verb] = self.error_alerts.request
         for verb, adapter in (("transcribe_blob", self.error_alerts.transcribe), ("send", self.error_alerts.send)):
             handler = self.handlers[verb]
-            async def wrapped(msg, adapter=adapter, handler=handler):
+            async def wrapped(msg, adapter=adapter, handler=handler, **options):
+                # Dispatch's admission callback reaches the inner send unchanged.
+                inner = functools.partial(handler, **options) if options else handler
                 try:
-                    return await adapter(msg, handler)
+                    return await adapter(msg, inner)
                 except ValueError as exc:
                     code = str(exc) if str(exc) in {"operator_required", "credential_revoked", "invalid_request", "operation_forbidden", "blob_forbidden", "origin_mismatch", "event_conflict"} else "invalid_request"
                     raise VerbError(code, code) from None
+            wrapped.takes_operator_admission = verb == "send" and handler == self._on_send
             self.handlers[verb] = wrapped
         from outbound_finisher import OutboundFinisher
         # Composed after the wrapped send so server-owned sends bind receipts.

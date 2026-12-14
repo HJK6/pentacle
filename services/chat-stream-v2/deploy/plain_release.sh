@@ -87,6 +87,85 @@ old_pid_gone() {
   ! ps -p "$OLD_PID" >/dev/null 2>&1
 }
 release_launchd() { "$PY" "$SCRIPT_DIR/release_launchd.py" "$@"; }
+# Peers follow the release: when the installed LaunchAgent's machines configuration names remote
+# satellites, the event-push pin moves last, on merge gate evidence for the exact commit this run ends on.
+PIN_EVIDENCE=${PENTACLE_RELEASE_GATE_EVIDENCE:-}
+PIN_DB= PIN_PEERS= PIN_RECORD= PIN_BACK=
+PIN_ENV=(-u PENTACLE_MACHINES_FILE -u PENTACLE_MACHINES_JSON -u PENTACLE_SATELLITE_HOSTS)
+pin_peers() {
+  local out
+  out=$("$PY" -c '
+import os, pathlib, plistlib, sys
+plist = pathlib.Path(sys.argv[1])
+job = plistlib.loads(plist.read_bytes()) if plist.is_file() else {}
+keys = ("PENTACLE_MACHINES_FILE", "PENTACLE_MACHINES_JSON", "PENTACLE_SATELLITE_HOSTS")
+env = {k: v for k, v in (job.get("EnvironmentVariables") or {}).items() if k in keys}
+for key in keys:
+    os.environ.pop(key, None)
+os.environ.update(env)
+sys.path[:0] = [sys.argv[2], str(pathlib.Path(sys.argv[2]).parent)]
+from machines import configured_host_names
+peers = configured_host_names("PENTACLE_SATELLITE_HOSTS", remote_only=True)
+if peers:
+    argv = job["ProgramArguments"]
+    print(argv[argv.index("--db") + 1], ",".join(peers), *(f"{k}={v}" for k, v in env.items()), sep="\n")
+' "$PLIST" "${SCRIPT_DIR:h}") || refuse "cannot read the satellites and --db of the installed LaunchAgent $PLIST"
+  [[ -n "$out" ]] || return 0
+  local lines=("${(@f)out}")
+  PIN_DB=$lines[1] PIN_PEERS=$lines[2] PIN_ENV+=("${(@)lines[3,-1]}")
+}
+pin_evidence() {
+  [[ -n "$PIN_EVIDENCE" ]] ||
+    refuse "peers $PIN_PEERS follow this release: set PENTACLE_RELEASE_GATE_EVIDENCE to the merge gate evidence for $1"
+  env "${PIN_ENV[@]}" PYTHONPATH="${SCRIPT_DIR:h}:${SCRIPT_DIR:h:h}" "$PY" -c '
+import pathlib, sys
+from tools.event_push_pin import DeployError, _load_gate_evidence
+try:
+    _load_gate_evidence(pathlib.Path(sys.argv[1]), sys.argv[2])
+except DeployError as exc:
+    sys.exit(f"{exc}: {sys.argv[1]}")
+' "$PIN_EVIDENCE" "$1" || refuse "peer pin needs passing merge gate evidence for $1"
+  say "peers: $PIN_PEERS follow $1 (gate evidence ok)"
+}
+# Stage or roll back the pin once. It never restarts or puts back the daemon; failure is reported (exit 8).
+# A signal stops only the pin tool, so the record is still written.
+pin_move() {
+  local out rc summary
+  say "peers: moving the pin ($*) for $PIN_PEERS"
+  trap : INT TERM HUP
+  out=$(env "${PIN_ENV[@]}" "$PY" "${SCRIPT_DIR:h}/tools/event_push_pin.py" --db "$PIN_DB" "$@" \
+    --gate-evidence "$PIN_EVIDENCE" --url "$DAEMON_URL"); rc=$?
+  trap 'exit 130' INT TERM HUP
+  PIN_RECORD=$("$PY" -c '
+import json, sys
+try:
+    result = json.loads(sys.argv[2].splitlines()[-1])
+except (ValueError, IndexError):
+    result = {}
+rc = int(sys.argv[1])
+# PARTIAL passes only for offline optional hosts; a quota-limited canary skipped the zero-gaps proof.
+partial = rc == 2 and result.get("status") == "PARTIAL" and not result.get("quota_exhausted")
+status = "PASS" if rc == 0 else "PARTIAL" if partial else "failed"
+print(status, *(["pending:", *result["pending"]] if result.get("pending") else []))
+print(json.dumps({**result, "status": status, "exit_code": rc}))
+' "$rc" "$out")
+  summary=${PIN_RECORD%%$'\n'*} PIN_RECORD=${PIN_RECORD#*$'\n'}
+  say "peer pin $summary"
+  [[ $summary != failed* ]] && return 0
+  say "peer pin failed (rc=$rc); the daemon keeps serving and the pin may be staged: inspect it before any retry"
+  return 8
+}
+pin_back_due() {
+  local pins
+  pins=$("$PY" -c '
+import pathlib, sqlite3, sys
+keys = ("event_push.target_sha", "event_push.target_sha.previous")
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
+rows = dict(db.execute("SELECT k, v FROM kv WHERE k IN (?, ?)", keys))
+print(*(rows.get(key) or "-" for key in keys))
+' "$PIN_DB") || refuse "cannot read the peer pin from $PIN_DB"
+  [[ "$pins" == "$PRIOR $TARGET" ]]
+}
 # Restart preflight: read live claims before any mutation. Point-in-time; see docs/plain_daemon_release.md.
 WINDOWS_OUTCOME= WINDOWS_JSON=
 check_windows() {
@@ -160,11 +239,17 @@ if [[ -z "$OLD_PID" && -z "$PUTBACK_WORK" ]]; then
   git -C "$RT" diff --quiet "$PRIOR" "$TARGET" -- services/chat-stream-v2/requirements.txt ||
     refuse "requirements changed"
   say "no running daemon pid: put back $TARGET over $PRIOR"
+  pin_peers
+  [[ -n "$PIN_PEERS" ]] && pin_back_due && { pin_evidence "$TARGET"; PIN_BACK=1; }
   if [[ "$DRY" == --dry-run ]]; then
     say "DRY RUN: no checkout or start"
     exit 0
   fi
-  start_prior "$TARGET" && { say "PUT BACK: pid $(pid_of) serves $TARGET"; exit 0; }
+  if start_prior "$TARGET"; then
+    say "PUT BACK: pid $(pid_of) serves $TARGET"
+    [[ -z "$PIN_BACK" ]] || pin_move --rollback || exit 8
+    exit 0
+  fi
   human "put back $TARGET is not serving (serving='$(serving)', pid='$(pid_of)')"
 fi
 [[ "$(serving)" == "$PRIOR" ]] || refuse "daemon is not serving the checked-out commit $PRIOR"
@@ -197,6 +282,8 @@ sys.exit(not isinstance(env, dict) or bool(env.get("PENTACLE_PROVIDER_ACCOUNT_PO
 fi
 OLD_PID=$(pid_of)
 [[ -n "$OLD_PID" ]] || refuse "no running daemon pid"
+pin_peers
+[[ -z "$PIN_PEERS" ]] || pin_evidence "$TARGET"
 if [[ -n "$CANDIDATE_PLIST" ]]; then
   LAUNCH_STATE=$PREIMAGE_DIR.launchd
   [[ ! -e "$LAUNCH_STATE" && ! -L "$LAUNCH_STATE" ]] || refuse "LaunchAgent preimage already exists"
@@ -286,7 +373,11 @@ finish() {
     fi
   fi
   [[ -n "$recovered" ]] && code=$recovered
-  case $code in 0|6) outcome=released;; 2) outcome=refused;; 4) outcome=put_back;; *) outcome=needs_human;; esac
+  # Last step: only a proven forward release moves the peers' pin.
+  if [[ -n "$PIN_PEERS" ]] && (( code == 0 )); then
+    pin_move --stage "$TARGET" || code=8
+  fi
+  case $code in 0|6|8) outcome=released;; 2) outcome=refused;; 4) outcome=put_back;; *) outcome=needs_human;; esac
   if [[ -n "$NEW_PID" ]]; then
   BOOT_ID=$(launchctl print "$LABEL" | "$PY" -c '
 import json, pathlib, re, sys
@@ -307,7 +398,7 @@ except (OSError, ValueError, AttributeError, KeyError): pass
     # A signal during the clone exits before PREIMAGE_OUT is read; the log still holds the result.
     [[ -n "$PREIMAGE_DIR" && -z "$PREIMAGE_OUT" && -f "$PREIMAGE_DIR.log" ]] && PREIMAGE_OUT=$(<"$PREIMAGE_DIR.log")
     [[ -n "$PREIMAGE_DIR" ]] && preimage=("$PREIMAGE_DIR" "$PREIMAGE_RC" "$PREIMAGE_OUT" "$PREIMAGE_RECOVERY")
-    PENTACLE_RELEASE_WINDOWS_RECORD=$(windows_record) "$PY" -c '
+    PENTACLE_RELEASE_WINDOWS_RECORD=$(windows_record) PENTACLE_RELEASE_PIN_RECORD=$PIN_RECORD "$PY" -c '
 import json, os, pathlib, sys, tempfile
 keys = ("target", "prior", "outcome", "exit_code", "preflight", "stop", "serving", "old_pid", "new_pid", "boot_id", "probe_verdict", "probe_path", "probe_wait_s")
 values = [v or None for v in sys.argv[2:15]]
@@ -315,6 +406,7 @@ for i in (3, 7, 8, 12): values[i] = int(values[i]) if values[i] is not None else
 path = pathlib.Path(sys.argv[1]) / (values[4] + "-" + values[0][:12] + ".json")
 record = dict(zip(keys, values))
 record["restart_windows"] = json.loads(os.environ["PENTACLE_RELEASE_WINDOWS_RECORD"])
+record["pin"] = json.loads(os.environ["PENTACLE_RELEASE_PIN_RECORD"] or "null")
 if len(sys.argv) > 15:
     directory, rc, output, recovery = sys.argv[15:]
     try:
