@@ -27,7 +27,7 @@ async def warn_unclassified_verdict(store, report):
     A seat commissioned with QA fields has a commission row and is counted.
     """
     try:
-        commissioned = await store.submit(lambda conn: conn.execute(
+        commissioned = await store.read_feature(lambda conn: conn.execute(
             "SELECT 1 FROM v2_qa_commissions WHERE reviewer=? AND generation=? LIMIT 1",
             (report.get("from_stream_id"), report.get("session_generation"))).fetchone())
     except Exception:  # noqa: BLE001 - a warning never fails the ingest
