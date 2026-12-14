@@ -304,36 +304,43 @@ class QuestionGuard:
                 raise
         return await self.write(op)
 
+    async def _copy(self, key: str, binding: dict[str, Any], question: dict[str, Any] | None) -> int:
+        """Copy one derived decision; a refused write re-reads the binding once (handoff or race)."""
+        decision = derive(binding, question)
+        if decision is None:
+            return 0
+        if await self._write_decision(key, decision):
+            return 1
+        current = await self._binding(key)
+        if current is None or current.get("decision") is not None:
+            return 0
+        decision = derive(current, await self._question_for(current["question_id"]))
+        return int(decision is not None and await self._write_decision(key, decision))
+
     async def reconcile_question(self, question_id: str) -> int:
         """Copy the committed answer's decision onto each undecided binding; returns writes."""
         written = 0
         for key, binding in await self.bindings_for(question_id):
-            if binding.get("decision") is not None:
-                continue
-            for _attempt in range(2):
-                question = await self._question_for(question_id)
-                decision = derive(binding, question)
-                if decision is None:
-                    break
-                if await self._write_decision(key, decision):
-                    written += 1
-                    break
-                # A handoff or a concurrent copy moved the binding: re-read once.
-                binding = await self._binding(key)
-                if binding is None or binding.get("decision") is not None:
-                    break
+            if binding.get("decision") is None:
+                written += await self._copy(key, binding, await self._question_for(question_id))
         return written
 
     async def reconcile_pending(self) -> int:
+        """The periodic pass: candidates come from a feature-read snapshot, so an
+        unresolved binding costs no writer turn; only an actual copy writes, and it
+        revalidates everything in its own transaction."""
         def op(conn):
-            rows = conn.execute(
-                "SELECT v FROM kv WHERE (k GLOB ? OR k GLOB ?) AND json_extract(v,'$.decision') IS NULL",
-                (SCHEDULE_PREFIX + "*", SPAWN_PREFIX + "*")).fetchall()
-            return sorted({json.loads(row[0])["question_id"] for row in rows})
+            return [(row[0], json.loads(row[1])) for row in conn.execute(
+                "SELECT k,v FROM kv WHERE (k GLOB ? OR k GLOB ?) AND json_extract(v,'$.decision') IS NULL "
+                "ORDER BY k", (SCHEDULE_PREFIX + "*", SPAWN_PREFIX + "*")).fetchall()]
+        candidates: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for key, binding in await self.store.read_feature(op):
+            candidates.setdefault(binding["question_id"], []).append((key, binding))
         written = 0
-        # Candidates only: each copy revalidates the binding in its own write.
-        for question_id in await self.store.read_feature(op):
-            written += await self.reconcile_question(question_id)
+        for question_id, bindings in sorted(candidates.items()):
+            question = await self._question_for(question_id)
+            for key, binding in bindings:
+                written += await self._copy(key, binding, question)
         return written
 
     # -- enforcement -------------------------------------------------------

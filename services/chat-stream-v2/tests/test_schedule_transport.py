@@ -600,3 +600,68 @@ def test_handoff_at_the_copy_barrier_reconciles_once_for_the_successor(tmp_path)
             await qg.one_due_pass(s.surface)
             assert qg.fired(s.spawn) == [f"schedule:{sid}:1"]
     _run(go())
+
+
+# ---- advisor 09e71215: the periodic path finds candidates off-writer ----
+
+def _count_guard_writes(guard):
+    calls = []
+    original = guard.write
+
+    async def counted(op):
+        calls.append(op)
+        return await original(op)
+    guard.write = counted
+    return calls
+
+
+def test_repeated_polls_with_unresolved_bindings_take_no_guard_writer_turns(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            assert s.guard is not None, "question guard is not wired"
+            for _ in range(9):
+                question = await qg.seed_question(s.notify)
+                await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            calls = _count_guard_writes(s.guard)
+            for _ in range(3):
+                assert await s.guard.reconcile_pending() == 0
+                await qg.one_due_pass(s.surface)
+            assert calls == [] and s.spawn.calls == []
+    _run(go())
+
+
+def test_a_committed_answer_is_copied_exactly_once_across_polls(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            assert s.guard is not None, "question guard is not wired"
+            question = await qg.seed_question(s.notify)
+            held = await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            sid = held["schedule"]["schedule_id"]
+            await _answer_without_copy(s, question, "approve")
+            calls = _count_guard_writes(s.guard)
+            assert [await s.guard.reconcile_pending() for _ in range(3)] == [1, 0, 0]
+            assert len(calls) == 1
+            assert (await _decision_of(s.store, sid))["decision"] == "permit"
+    _run(go())
+
+
+def test_a_stale_poll_snapshot_cannot_permit_for_the_old_owner(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            assert s.guard is not None, "question guard is not wired"
+            question = await qg.seed_question(s.notify)
+            held = await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            sid = held["schedule"]["schedule_id"]
+            await _answer_without_copy(s, question, "approve")
+            read_done, release, _readers = _barrier(s.guard)
+            poll = asyncio.create_task(s.guard.reconcile_pending())
+            await read_done.wait()
+            assert await s.guard.transfer_bindings(
+                {"stream_id": qg.OWNER, "session_generation": qg.GENERATION},
+                {"stream_id": "hosta:successor", "session_generation": "gen-successor-1"}) == 1
+            release.set()
+            assert await poll == 1
+            decision = await _decision_of(s.store, sid)
+            # The old snapshot was refused; the copy was re-derived once for the verified successor.
+            assert decision["owner_stream_id"] == "hosta:successor" and decision["owner_epoch"] == 2
+    _run(go())
