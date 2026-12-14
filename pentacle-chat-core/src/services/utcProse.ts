@@ -6,15 +6,41 @@
 // Spans that are never rewritten: fenced code, inline code and URLs.
 const PROTECTED = /```[\s\S]*?```|`[^`\n]*`|https?:\/\/[^\s)<>]+/g;
 
+const MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const WEEKDAY = '(?:mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?';
+// A weekday written just before a date, as in `Tue Dec 15` or `Tuesday, 2026-12-15`.
+const WEEKDAY_PREFIX = `(?:(${WEEKDAY})\\.?,?\\s+)?`;
+// The ISO pattern stays case-sensitive (`T`, `Z`, `UTC`), so its weekday spells out both cases.
+const anyCase = (pattern: string) => pattern.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`);
+
 // An ISO date and time, with `T` or a space between them, ending in a UTC
 // marker. An explicit offset after the marker (`UTC+5`, `UTC +5`) is not UTC.
-const ISO_UTC = /(?<![\w.:/-])(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|\+00:?00|\s?UTC)(?![\w:+-]|\s[+-]\d|\.\d)/g;
+const ISO_UTC = new RegExp(`(?<![\\w.:/-])(?:(${anyCase(WEEKDAY)})\\.?,?\\s+)?(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d+)?)?(?:Z|\\+00:?00|\\s?UTC)(?![\\w:+-]|\\s[+-]\\d|\\.\\d)`, 'g');
 // A bare clock time with a UTC marker. Whether the text before it makes the
 // conversion unsafe is decided in `unsafeBefore`.
 const CLOCK_UTC = /(?<![\w.:-])(\d{1,2}):(\d{2})(?::[0-5]\d)?(?:\s?UTC|Z)(?![\w:+-]|\s[+-]\d|\.\d)/g;
 
-const MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
-const WEEKDAY = '(?:mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?';
+// A written date with a marked UTC clock: `Dec 15 at 02:00 UTC`, `Tue, 15 Dec 2026 02:00Z`,
+// or a range on that date, `Dec 15 02:00–03:00 UTC`. The date and clock are one instant, so the
+// whole phrase is rewritten. Numeric dates (`12/15`, `15-12-2026`) stay ambiguous and never match.
+const RANGE_JOIN = '\\s*(?:–|—|-{1,2}|~|→)\\s*|\\s+(?:to|until|till|through|thru)\\s+';
+const DATE_PHRASE_UTC = new RegExp([
+  `(?<![\\w.:/-])${WEEKDAY_PREFIX}`,
+  `(?:(${MONTH})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH})\\.?)`,
+  '(?:,?\\s+(\\d{4})(?!:))?',
+  '(?:(?:\\s*,\\s*|\\s+)(?:at\\s+|@\\s*)?|\\s*@\\s*)',
+  '(\\d{1,2}):(\\d{2})(?::(\\d{2}))?',
+  // The first clock's own marker, unless an offset follows it (`UTC+5`, `UTC-05:00`).
+  '((?:\\s?UTC|Z)(?![\\w:+]|-\\d|\\s[+-]\\d|\\.\\d))?',
+  `(?:(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::(\\d{2}))?(?:\\s?UTC|Z)(?![\\w:+-]|\\s[+-]\\d|\\.\\d))?`,
+  // A range whose far end has no marker is not converted at all.
+  `(?!(?:${RANGE_JOIN})\\d)`,
+].join(''), 'gi');
+// A relative day or weekday in the line before a dated phrase (`tomorrow, Dec 15 …`,
+// `Tue: 2026-12-15T…`) would sit beside a shifted date, so the phrase is left as written.
+const DAY_WORD_IN = new RegExp(`\\b(?:today|tonight|tomorrow|yesterday|${WEEKDAY})\\b`, 'i');
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 // How far back on the same line the check looks.
 const LOOKBACK = 30;
 // Written dates and relative days: converting the clock alone would leave the
@@ -46,7 +72,9 @@ function unsafeBefore(text: string, at: number): boolean {
   return RANGE_START.test(before) || DATE_OR_DAY.test(before);
 }
 
-type ZoneFormatter = (instant: number, contextInstant: number) => string;
+// `dated` always prints the date; `weekday` and `year` add those to a printed date.
+type DateParts = { dated?: boolean; weekday?: boolean; year?: boolean };
+type ZoneFormatter = (instant: number, contextInstant: number, show?: DateParts) => string;
 
 function validZone(timeZone?: string): string | undefined {
   if (!timeZone) return undefined;
@@ -66,6 +94,7 @@ function makeFormatter(timeZone?: string): ZoneFormatter {
     timeZone: zone, hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short',
   });
   const day = new Intl.DateTimeFormat('en-US', { timeZone: zone, year: 'numeric', month: 'short', day: 'numeric' });
+  const weekday = new Intl.DateTimeFormat('en-US', { timeZone: zone, weekday: 'short' });
   // The zone's wall clock, to the second, read without relying on a zone name.
   const wall = new Intl.DateTimeFormat('en-US', {
     timeZone: zone, hour12: false, year: 'numeric', month: 'numeric', day: 'numeric',
@@ -90,15 +119,15 @@ function makeFormatter(timeZone?: string): ZoneFormatter {
     const parts = day.formatToParts(instant);
     return parts.map((part) => part.value).join('');
   };
-  return (instant, contextInstant) => {
+  return (instant, contextInstant, show = {}) => {
     const parts = clock.formatToParts(instant);
     const part = (type: string) => parts.find((p) => p.type === type)?.value || '';
     const time = `${part('hour')}:${part('minute')} ${part('dayPeriod').toUpperCase()} ${zoneName(instant, part('timeZoneName'))}`;
-    if (dayKey(instant) === dayKey(contextInstant)) return time;
+    if (!show.dated && dayKey(instant) === dayKey(contextInstant)) return time;
     const dayParts = day.formatToParts(instant);
-    const month = dayParts.find((p) => p.type === 'month')?.value || '';
-    const date = dayParts.find((p) => p.type === 'day')?.value || '';
-    return `${month} ${date}, ${time}`;
+    const dayPart = (type: string) => dayParts.find((p) => p.type === type)?.value || '';
+    const name = show.weekday ? `${weekday.formatToParts(instant).find((p) => p.type === 'weekday')?.value || ''}, ` : '';
+    return `${name}${dayPart('month')} ${dayPart('day')}${show.year ? `, ${dayPart('year')}` : ''}, ${time}`;
   };
 }
 
@@ -106,31 +135,77 @@ function inRange(hour: number, minute: number) {
   return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59;
 }
 
+// The UTC instant of a written date and clock, or NaN when the date does not exist.
+function utcInstant(year: number, month: number, day: number, hour: number, minute: number, second: number): number {
+  if (!inRange(hour, minute) || second > 59) return NaN;
+  const instant = Date.UTC(year, month, day, hour, minute, second);
+  const check = new Date(instant);
+  return check.getUTCFullYear() === year && check.getUTCMonth() === month && check.getUTCDate() === day ? instant : NaN;
+}
+
+// A written weekday must name the written date's own (UTC) day.
+function weekdayMatches(written: string | undefined, instant: number): boolean {
+  return !written || WEEKDAYS.indexOf(written.slice(0, 3).toLowerCase()) === new Date(instant).getUTCDay();
+}
+
+// True when a relative day or weekday sits in the line just before `at`: a rewritten date would
+// sit beside it and could name another day.
+function dayWordBefore(text: string, at: number): boolean {
+  const lineStart = text.lastIndexOf('\n', at - 1) + 1;
+  return DAY_WORD_IN.test(text.slice(Math.max(lineStart, at - LOOKBACK), at));
+}
+
 // `before` is text that sits before `text` on the same line but was split off by the
 // caller (for example an earlier inline node). It is matched as context only and never
 // rewritten: matches that start inside it are left as they are.
-function convertSegment(text: string, before: string, contextInstant: number, format: () => ZoneFormatter): string {
+// `held` is true when a written-date phrase already appeared earlier on this line, before the
+// truncated `before` (for example ahead of a code span or URL): later marked clocks stay as written.
+function convertSegment(text: string, before: string, contextInstant: number, format: () => ZoneFormatter, held = false): string {
   const boundary = before.length;
-  const iso = (before + text).replace(ISO_UTC, (match, y, mo, d, h, mi, s, offset: number) => {
-    if (offset < boundary) return match;
-    const hour = Number(h);
-    const minute = Number(mi);
-    if (!inRange(hour, minute) || Number(s || 0) > 59) return match;
-    const instant = Date.UTC(Number(y), Number(mo) - 1, Number(d), hour, minute, Number(s || 0));
-    const check = new Date(instant);
-    if (!Number.isFinite(instant) || check.getUTCDate() !== Number(d) || check.getUTCMonth() !== Number(mo) - 1) return match;
-    return format()(instant, contextInstant);
+  const iso = (before + text).replace(ISO_UTC, (match, wk, y, mo, d, h, mi, s, offset: number, whole: string) => {
+    if (offset < boundary || dayWordBefore(whole, offset)) return match;
+    const instant = utcInstant(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s || 0));
+    if (!Number.isFinite(instant) || !weekdayMatches(wk, instant)) return match;
+    return format()(instant, contextInstant, wk ? { dated: true, weekday: true } : {});
   });
+  // A marked clock later on the line than a written-date phrase belongs to that date (or is its
+  // range end), however long the phrase, so it is never converted against the message date.
+  const phraseStarts = [...iso.matchAll(DATE_PHRASE_UTC)].map((match) => match.index ?? 0);
+  const afterPhrase = (offset: number) => (held && !iso.slice(0, offset).includes('\n'))
+    || phraseStarts.some((start) => start < offset && !iso.slice(start, offset).includes('\n'));
   // Clock times are rewritten only outside text the ISO pass already produced:
   // an ISO result contains no "UTC"/"Z" marker, so the passes cannot overlap.
-  return iso.replace(CLOCK_UTC, (match, h, mi, offset: number, whole: string) => {
+  const clocks = iso.replace(CLOCK_UTC, (match, h, mi, offset: number, whole: string) => {
     if (offset < boundary) return match;
     const hour = Number(h);
     const minute = Number(mi);
-    if (!inRange(hour, minute) || unsafeBefore(whole, offset)) return match;
+    if (!inRange(hour, minute) || unsafeBefore(whole, offset) || afterPhrase(offset)) return match;
     const context = new Date(contextInstant);
     const instant = Date.UTC(context.getUTCFullYear(), context.getUTCMonth(), context.getUTCDate(), hour, minute);
     return format()(instant, contextInstant);
+  });
+  return clocks.replace(DATE_PHRASE_UTC, (match, ...groups) => {
+    const [wk, monthA, dayA, dayB, monthB, year, h, mi, s, marker, join, h2, mi2, s2] = groups as Array<string | undefined>;
+    const offset = groups[groups.length - 2] as number;
+    const whole = groups[groups.length - 1] as string;
+    if (offset < boundary || (!marker && !join) || dayWordBefore(whole, offset)) return match;
+    const month = MONTHS.indexOf(String(monthA || monthB).slice(0, 3).toLowerCase());
+    const day = Number(dayA || dayB);
+    const at = (y: number) => utcInstant(y, month, day, Number(h), Number(mi), Number(s || 0));
+    // No year written: the real date nearest the message, across the new year either way.
+    const contextYear = new Date(contextInstant).getUTCFullYear();
+    const start = year ? at(Number(year)) : [contextYear - 1, contextYear, contextYear + 1].map(at)
+      .filter(Number.isFinite).sort((a, b) => Math.abs(a - contextInstant) - Math.abs(b - contextInstant))[0];
+    if (start === undefined || !Number.isFinite(start) || !weekdayMatches(wk, start)) return match;
+    const show = { dated: true, weekday: Boolean(wk), year: Boolean(year) };
+    const first = format()(start, contextInstant, show);
+    if (!join) return first;
+    const startDate = new Date(start);
+    let end = utcInstant(startDate.getUTCFullYear(), startDate.getUTCMonth(), startDate.getUTCDate(), Number(h2), Number(mi2), Number(s2 || 0));
+    if (!Number.isFinite(end)) return match;
+    // An end before the start is on the next UTC day.
+    if (end < start) end += 24 * 60 * 60 * 1000;
+    return `${first}${join}${format()(end, start, { weekday: show.weekday, year: show.year })}`;
   }).slice(boundary);
 }
 
@@ -149,10 +224,15 @@ export function localizeUtcInText(text: string, contextTimestamp?: string, timeZ
   let out = '';
   let last = 0;
   const pieceBefore = (upTo: number) => (before + text.slice(0, upTo)).slice(-LOOKBACK * 2);
+  // Whether a date phrase sits earlier on the current line, however far back.
+  const heldBefore = (upTo: number) => {
+    const line = before + text.slice(0, upTo);
+    return line.slice(line.lastIndexOf('\n') + 1).search(DATE_PHRASE_UTC) >= 0;
+  };
   for (const match of text.matchAll(PROTECTED)) {
     const at = match.index ?? 0;
-    out += convertSegment(text.slice(last, at), pieceBefore(last), contextInstant, format) + match[0];
+    out += convertSegment(text.slice(last, at), pieceBefore(last), contextInstant, format, heldBefore(last)) + match[0];
     last = at + match[0].length;
   }
-  return out + convertSegment(text.slice(last), pieceBefore(last), contextInstant, format);
+  return out + convertSegment(text.slice(last), pieceBefore(last), contextInstant, format, heldBefore(last));
 }
