@@ -229,9 +229,10 @@ class BootReadyOutcome(NamedTuple):
     reason: str | None = None
 
 
-def _boot_not_ready(message: str, observation: list[str]) -> VerbError:
+def _boot_not_ready(message: str, observation: list[str], readiness_reason: str | None = None) -> VerbError:
     pane_text = observation[0] if observation else ""
-    return VerbError("boot_not_ready", message, last_screen=redacted_boot_screen(pane_text))
+    extra = {"readiness_reason": readiness_reason} if readiness_reason else {}
+    return VerbError("boot_not_ready", message, last_screen=redacted_boot_screen(pane_text), **extra)
 
 
 class TranscriptInconclusive(Exception):
@@ -1552,10 +1553,10 @@ class SpawnCtl:
                 elif predicate(pane_text):
                     return _outcome(True)
             if await self._session_state_for_wait(name, tmux) == "gone":
-                return _outcome(False)
+                return _outcome(False, reason="pane_exited")
             if now >= deadline:
                 if final_probe:
-                    return _outcome(False)
+                    return _outcome(False, reason="timeout")
                 final_probe = True
                 continue
             await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
@@ -2897,8 +2898,8 @@ class SpawnCtl:
                     }
                     if isinstance(exc, VerbError) and exc.code == "boot_not_ready":
                         log.warning(
-                            "boot_not_ready screen for %s:%s attempt %d/%d: %r",
-                            host, name, attempt + 1, total_attempts,
+                            "boot_not_ready %s screen for %s:%s attempt %d/%d: %r",
+                            exc.extra.get("readiness_reason", "unknown"), host, name, attempt + 1, total_attempts,
                             exc.extra.get("last_screen", "[unavailable]"),
                         )
                     if isinstance(exc, VerbError) and exc.code == CODEX_RESET_BLOCKED:
@@ -3106,6 +3107,7 @@ class SpawnCtl:
                     delivery_receipt = {
                         **delivery_receipt,
                         "last_screen": exc.extra.get("last_screen", "[unavailable]"),
+                        **{k: exc.extra[k] for k in ("readiness_reason",) if k in exc.extra},
                     }
                     outcome_fields["delivery_receipt"] = delivery_receipt
                 # Admission owns the pane, but a missing proof is not proof that it
@@ -3240,7 +3242,8 @@ class SpawnCtl:
                     # admission already happened. Flag it so a consumer can tell this
                     # apart from a genuine boot/registration failure without parsing
                     # `reason` prose (AC3).
-                    readiness_timed_out=(reason == "boot_not_ready"),
+                    readiness_timed_out=(reason == "boot_not_ready"
+                                         and delivery_receipt.get("readiness_reason") != "pane_exited"),
                     **outcome_fields,
                 )
                 await self._publish_spawn_state(
@@ -3741,7 +3744,7 @@ class SpawnCtl:
                     f"{provider} TUI not ready after {outcome.elapsed_s:.1f}s "
                     f"(budget {BOOT_READY_HARD_DEADLINE_S:.0f}s; {outcome.polls} polls; "
                     f"attempt {attempt + 1}/{total_attempts})",
-                    boot_observation,
+                    boot_observation, outcome.reason,
                 )
         elif not await self._await_marker(
             name,
