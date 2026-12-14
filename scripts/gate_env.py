@@ -5,6 +5,8 @@ child's own execution context, then run one closed-mapping target.
     python3 scripts/gate_env.py prepare --profile pentacle --workspace OWNED_ROOT --evidence-dir E ...
     python3 scripts/gate_env.py run --profile pentacle --workspace OWNED_ROOT --evidence-dir E \
         --target v2-unit --spec SPEC --series ID --purpose acceptance --attempt-manifest PATH
+    python3 scripts/gate_env.py queue --profile pentacle --workspace OWNED_ROOT \
+        --target v2-merge --spec SPEC --expect-seconds 900
 
 Profiles and targets come only from scripts/gate-env.json (closed mapping, no
 shell strings). The child environment is built from an allow-list; nothing is
@@ -798,8 +800,8 @@ def classify_web(summary: Path, returncode: int, timed_out: bool) -> Tuple[str, 
 def source_identity(checkout: Path) -> Dict[str, Any]:
     env = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(checkout), capture_output=True, text=True, timeout=15, env=env).stdout.strip()
-        dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(checkout), capture_output=True, text=True, timeout=60, env=env).stdout.strip())
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(checkout), check=True, capture_output=True, text=True, timeout=15, env=env).stdout.strip()
+        dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(checkout), check=True, capture_output=True, text=True, timeout=60, env=env).stdout.strip())
         return {"sha": sha or UNKNOWN, "dirty": dirty}
     except (OSError, subprocess.SubprocessError):
         return {"sha": UNKNOWN, "dirty": None}
@@ -810,7 +812,8 @@ UNKNOWN = ga.UNKNOWN
 
 def harness_identity() -> str:
     h = hashlib.sha256()
-    for p in (Path(__file__), HERE / "lib" / "gate_attempts.py", HERE / "lib" / "instruction_snapshot.py", CONFIG_PATH):
+    for p in (Path(__file__), HERE / "lib" / "gate_attempts.py", HERE / "lib" / "instruction_snapshot.py",
+              HERE / "lib" / "gate_prelease.py", CONFIG_PATH):
         h.update(p.read_bytes())
     return h.hexdigest()
 
@@ -888,9 +891,26 @@ class Cancelled(BaseException):
     pass
 
 
+def require_queued_source(source, expected=None):
+    sha = source["sha"]
+    if source["dirty"] is not False or not re.fullmatch(r"[0-9a-f]{40}", sha) or (expected and sha != expected):
+        raise SetupFailure([fail("prelease_source", f"need clean checked-out HEAD {expected or sha}; found {sha}")])
+    return sha
+
+
+def require_live_quarantine(checkout):
+    from quarantine_list import load_quarantine
+
+    try:
+        load_quarantine(checkout)
+    except (OSError, ValueError) as exc:
+        raise SetupFailure([fail("quarantine_invalid", str(exc))]) from exc
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("prepare", "run"))
+    parser.add_argument("command", choices=("prepare", "run", "queue"))
     parser.add_argument("--profile", required=True)
     parser.add_argument("--workspace", required=True, type=Path)
     parser.add_argument("--evidence-dir", type=Path)
@@ -898,6 +918,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--select", action="append", default=[], help="run only: test files/nodes; required for pytest targets (never defaults to the full suite)")
     parser.add_argument("--changed-tests", action="store_true")
     parser.add_argument("--base-pin", type=Path, help="authoritative base pin created before booking a queued gate")
+    parser.add_argument("--expect-seconds", type=int, help="queue: expected full gate runtime")
+    parser.add_argument("--max-seconds", type=int, default=8400, help="queue: full gate runtime limit")
+    parser.add_argument("--queued-commit", help=argparse.SUPPRESS)
+    parser.add_argument("--queued-home-bytes", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--shard-index", type=int)
     parser.add_argument("--shard-count", type=int)
     parser.add_argument("--pass-env", action="append", default=[], metavar="NAME")
@@ -912,6 +936,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument("--checkout", type=Path, default=REPO_ROOT, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    queuing = args.command == "queue"
+    if queuing and argv[0] != "queue":
+        parser.error("place queue before wrapper options")
+    if args.queued_commit is not None or args.queued_home_bytes is not None:
+        if args.command != "run" or not args.queued_commit or not args.queued_home_bytes:
+            parser.error("invalid queue handoff")
 
     workspace = args.workspace.resolve()
     checkout = args.checkout.resolve()
@@ -961,7 +991,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     missing_identity = [n for n, v in (("spec", args.spec), ("series", args.series), ("purpose", args.purpose)) if not v]
     identity = {
-        "spec_id": args.spec or UNKNOWN, "series_id": args.series or UNKNOWN, "purpose": args.purpose or UNKNOWN,
+        "spec_id": args.spec or UNKNOWN, "series_id": (args.series + ".prelease" if queuing and args.series else args.series or UNKNOWN),
+        "purpose": args.purpose or UNKNOWN,
         "prior_attempt_id": args.prior_attempt, "command": args.command, "profile": args.profile, "target": args.target,
         "host": socket.gethostname().split(".")[0],
         "owner_stream_id": os.environ.get("AGENT_ORCH_STREAM_ID") or UNKNOWN,
@@ -991,11 +1022,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     resolved_selection: Optional[List[str]] = None
     instruction_input = None
     scratch_allocated = False
+    queue_command = None
     try:
         if args.history_complete and (missing_identity or args.prior_attempt):
             raise SetupFailure([fail("identity_args", "--history-complete requires full identity and no prior attempt")])
-        if args.command == "run" and not args.target:
-            raise SetupFailure([fail("identity_args", "run needs --target")])
+        if args.command in ("run", "queue") and not args.target:
+            raise SetupFailure([fail("identity_args", f"{args.command} needs --target")])
         config = load_config(CONFIG_PATH)
         child_umask = int(config["umask"], 8)
         run_child = partial(subprocess.run, umask=child_umask)
@@ -1008,7 +1040,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if target is None:
                 raise SetupFailure([fail("config", "unknown target %r" % args.target, "choose one of %s" % sorted(profile["targets"]))])
         if args.shard_index is not None or args.shard_count is not None:
-            if (args.command != "run" or not target or not target.get("shardable")
+            if (args.command not in ("run", "queue") or not target or not target.get("shardable")
                     or args.shard_index is None or args.shard_count is None
                     or not 0 <= args.shard_index < args.shard_count):
                 raise SetupFailure([fail("selection", "sharding requires a shardable target and 0 <= index < count")])
@@ -1021,8 +1053,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         if target is None:  # prepare without a target: the union of every target's needs
             target = {"kind": "prepare", "needs": sorted({n for t in profile["targets"].values() for n in t.get("needs", [])}),
                       "npm_ci": any(t.get("npm_ci") for t in profile["targets"].values()), "timeout_s": 600, "max_timeout_s": 600}
-        if args.base_pin is not None and (target["kind"] != "run_gate" or not (target.get("gate") == "merge" or args.changed_tests)):
-            raise SetupFailure([fail("selection", "--base-pin requires the daemon merge gate or --changed-tests")])
+        needs_base = target["kind"] == "run_gate" and (target.get("gate") == "merge" or args.changed_tests)
+        if args.base_pin is not None and (queuing or not (args.queued_commit or needs_base)):
+            raise SetupFailure([fail("selection", "--base-pin requires run with the daemon merge gate or --changed-tests; queue creates its own pin")])
+        if queuing or args.queued_commit:
+            if checkout != REPO_ROOT:
+                raise SetupFailure([fail("prelease_source", "use gate_env.py from the queue candidate's own checkout")])
+            sys.path.insert(0, str(HERE))
+            if args.queued_commit:
+                require_queued_source(identity["identities"]["source"], args.queued_commit)
+                if len(os.fsencode(home)) != args.queued_home_bytes:
+                    raise SetupFailure([fail("prelease_ssh_path", "gate HOME byte length changed while waiting")])
+                require_live_quarantine(checkout)
+            else:
+                if args.profile != "pentacle" or not (target.get("gate") in ("merge", "unit") or args.target == "cli-pytest"):
+                    raise SetupFailure([fail("selection", "queue supports daemon merge/unit and cli-pytest")])
+                if (not args.spec or not args.expect_seconds
+                        or not 0 < args.expect_seconds <= args.max_seconds <= 14400):
+                    raise SetupFailure([fail("identity_args", "queue needs --spec and positive --expect-seconds within --max-seconds")])
+                queued_sha = require_queued_source(identity["identities"]["source"])
+                sys.path.insert(0, str(checkout / "services/chat-stream-v2/tools"))
+                from gate_base import BaseError, BASE_TIMEOUT_S, fetch_pin
+                try:
+                    queued_pin = fetch_pin(checkout, queued_sha, BASE_TIMEOUT_S)
+                except BaseError as exc:
+                    state["extra"]["base_pin"] = exc.evidence
+                    raise SetupFailure([fail(exc.reason, str(exc))]) from exc
         identity["identities"]["config"] = ga.digest_of(config)
         identity["identities"]["profile"] = ga.digest_of(profile)
         timeout_s = args.timeout_seconds if args.timeout_seconds is not None else target["timeout_s"]
@@ -1034,6 +1090,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             warn_default("--timeout-seconds", args.timeout_seconds, timeout_s)
         selection = validate_selection(target, args.select, checkout) if target["kind"] != "prepare" else []
         resolved_selection = list(selection)  # retained even when setup fails before prepared
+        if queuing:
+            # Reuse the full gate's venv key. The admission checks do not probe tmux or launch tiers.
+            target = dict(target, kind="prepare", capabilities=None, preflight_script=None,
+                          needs=[name for name in target["needs"] if name != "tmux"])
         # This explicitly selected integration file boots the same fixture as web-gate.
         # Reuse its declared prerequisites before preparing the exact child context.
         selected_files = set()
@@ -1091,9 +1151,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                                              loopback=target.get("gate") in ("contract", "merge", "smoke", "soak"))
             if failures:
                 raise SetupFailure(failures)
-        _, failures = check_host_tools(run_child, config, target, env, system=system)
-        if failures:
-            raise SetupFailure(failures)
+        if not queuing:
+            _, failures = check_host_tools(run_child, config, target, env, system=system)
+            if failures:
+                raise SetupFailure(failures)
         log = lambda m: print("[gate-env] " + m, flush=True)  # noqa: E731
         log("Python bytecode writes disabled for disposable fixtures")
         venv = None
@@ -1116,6 +1177,45 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         env = build_env(config, profile, target, checkout=checkout, toolchain=toolchain, venv=venv, home=home, tmp=tmp, locale_name=locale_name,
                         evidence=evidence, attempt_id=attempt_id, pass_env=pass_env, ambient=dict(os.environ))
+        if queuing:
+            from gate_prelease import check_selectors, check_ssh_path, notify_owners, quarantine_checks
+
+            log_dir = evidence / ("prelease-" + attempt_id)
+            log_dir.mkdir()
+            python = venv / "bin" / "python"
+            checked_quarantine = quarantine_checks(checkout, queued_pin["target_tip"], args.expect_seconds)
+            errors = checked_quarantine["errors"]
+            if errors.get("main"):
+                log("main quarantine warning: " + errors["main"])
+            checks = [check_ssh_path(python, checkout / profile["service_dir"], env, log_dir)]
+            # Pytest's quarantine hooks also refuse a bad candidate inventory. Keep that refusal distinct.
+            if errors.get("candidate"):
+                failures.append(fail("quarantine_invalid", errors["candidate"]))
+            else:
+                checks.extend(check_selectors(python, checkout, env, basetemp, log_dir))
+            state["extra"].update(base_pin=queued_pin, prelease_checks=checks, quarantine=checked_quarantine,
+                                  deliveries=notify_owners(checked_quarantine["warnings"]))
+            state["evidence"] = evidence_refs(log_dir)
+            failures.extend(fail("prelease_" + row["check"], row["detail"] + "; see " + row["log"],
+                                 "use a shorter --workspace" if row["check"] == "ssh-path" else "")
+                            for row in checks if not row["passed"])
+            if failures:
+                raise SetupFailure(failures)
+            require_queued_source(source_identity(checkout), queued_sha)
+            require_live_quarantine(checkout)
+            # Carry this admission's authoritative pin through the wait.
+            frozen_pin = log_dir / "base-pin.json"
+            with frozen_pin.open("x", encoding="utf-8") as output:
+                json.dump(queued_pin, output)
+            child_args = ["run", *argv[1:], "--workspace", str(workspace), "--tmp-root", str(tmp_root),
+                          "--evidence-dir", str(evidence), "--base-pin", str(frozen_pin),
+                          "--queued-commit", queued_sha, "--queued-home-bytes", str(len(os.fsencode(home)))]
+            if args.attempt_manifest:
+                child_args += ["--attempt-manifest", str(args.attempt_manifest.resolve())]
+            queue_command = ["agent-orch", "gate", "run", "--spec", args.spec, "--commit", queued_sha,
+                             "--expect-seconds", str(args.expect_seconds), "--max-seconds", str(args.max_seconds),
+                             "--", sys.executable, str(Path(__file__).resolve()), *child_args]
+            state["evidence"] = evidence_refs(log_dir)
         if runner_preflight:
             env["PENTACLE_GATE_PREFLIGHT_DONE"] = str(os.getpid())
             window = os.environ.get("PENTACLE_GATE_WINDOW", "")
@@ -1125,9 +1225,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Preflight from the child's own context; every independent fault in one pass.
         failures += check_scratch(evidence, home, tmp, config["min_free_mb"], timeout_s, config["reserve_s"])
         failures += check_node_npm(run_child, toolchain, env)
-        verified_tools, tool_fail = check_host_tools(run_child, config, target, env, system=system)
-        failures += tool_fail
-        toolchain.update(verified_tools)
+        if not queuing:
+            verified_tools, tool_fail = check_host_tools(run_child, config, target, env, system=system)
+            failures += tool_fail
+            toolchain.update(verified_tools)
         if browser_needed:
             chrome, tool_fail = check_chrome(run_child, checkout, env, config["tools"]["chrome"]["minimum_major"])
             failures += tool_fail
@@ -1184,11 +1285,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         if target["kind"] == "prepare":
             state.update(outcome="pass", first_failure=None)
         else:
+            if args.queued_commit:
+                require_queued_source(source_identity(checkout), args.queued_commit)
+                require_live_quarantine(checkout)
             command, results = build_command(config, target, venv, checkout, service_dir, evidence, basetemp, selection, timeout_s, env,
                                              **({"changed_tests": True} if args.changed_tests else {}),
                                              **({"shard_index": args.shard_index, "shard_count": args.shard_count}
                                                 if args.shard_index is not None else {}))
-            if args.base_pin is not None:
+            if args.base_pin is not None and needs_base:
                 command.extend(("--base-pin", str(args.base_pin.absolute())))
             if target["kind"] == "pytest_files":  # establish ownership before claiming a subject start
                 owner = OwnedProcesses(service_dir, basetemp / ".owned.json")
@@ -1214,7 +1318,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             state["extra"] = {"subject_elapsed_s": round(time.monotonic() - t_start, 3), "returncode": proc.returncode}
             if outcome == "pass" and state["secondary"].get("cleanup") == "failed":
                 state["outcome"] = "cleanup_failure"
-        state["evidence"] = evidence_refs(evidence / "gate")
+        if not queuing:
+            state["evidence"] = evidence_refs(evidence / "gate")
     except SetupFailure as exc:
         state.update(outcome="setup_failure", first_failure={"stage": "setup", "code": exc.failures[0]["code"]},
                      extra=dict(state["extra"], failures=exc.failures))
@@ -1297,7 +1402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print("[gate-env] could not write terminal receipt: %s" % exc, file=sys.stderr)
         try:
             ga.write_index(evidence)
-            if args.attempt_manifest:
+            if args.attempt_manifest and not queuing:
                 ga.register_in_manifest(args.attempt_manifest, {"attempt_id": attempt_id, "spec_id": identity["spec_id"], "series_id": identity["series_id"],
                                                                 "evidence_root": str(evidence), "host": identity["host"]})
         except (OSError, ga.AttemptError) as exc:
@@ -1308,7 +1413,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("[gate-env] SETUP FAILURE %s: %s" % (f["code"], f["detail"]) + (" -> " + f["remediation"] if f["remediation"] else ""), file=sys.stderr)
     if missing_identity:
         print("[gate-env] note: missing %s; attempt recorded as unknown history and excluded from acceptance denominators" % ", ".join(missing_identity), file=sys.stderr)
-    print("[gate-env] outcome=%s attempt=%s" % (state["outcome"], attempt_id))
+    print("[gate-env] outcome=%s attempt=%s" % (state["outcome"], attempt_id), flush=True)
+    if queue_command and state["outcome"] == "pass":
+        try:
+            os.chdir(checkout)
+            os.execvp(queue_command[0], queue_command)
+        except OSError as exc:
+            print(f"[gate-env] cannot start agent-orch gate: {exc}", file=sys.stderr)
+            return 127 if isinstance(exc, FileNotFoundError) else 126
     return EXIT.get(state["outcome"], 1)
 
 
