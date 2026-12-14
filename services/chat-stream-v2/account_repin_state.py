@@ -113,9 +113,17 @@ def origin(a,value):
     default=a.conn.execute("SELECT * FROM v2_account_defaults WHERE host=? AND provider=?",(binding.host,binding.provider)).fetchone()
     failure=a.conn.execute("SELECT * FROM v2_account_failures WHERE binding_key=?",(binding.key,)).fetchone()
     validations=[dict(r) for r in a.conn.execute("SELECT * FROM v2_account_health_revalidations WHERE binding_key=? ORDER BY operation_id",(binding.key,))]
-    return json.loads(canonical({"binding":asdict(binding),"health":row["health"],"health_revision":row["health_revision"],
+    origin_value={"binding":asdict(binding),"health":row["health"],"health_revision":row["health_revision"],
         "default":dict(default) if default else None,"policy":a.policy,"failure":dict(failure) if failure else None,
-        "health_revalidations":validations}))
+        "health_revalidations":validations}
+    if failure and failure["kind"]=="auth":
+        # Only an auth failure carries its relogin receipts, so other origins keep their digest.
+        recovery=a.conn.execute("SELECT data FROM v2_account_recovery WHERE binding_key=?",(binding.key,)).fetchone()
+        receipts=(json.loads(recovery[0]) if recovery else {}).get("receipts") or {}
+        origin_value["auth_relogin_receipts"]=[{"operation_id":key,"health_revision":receipt.get("health_revision")}
+            for key,receipt in sorted(receipts.items())
+            if isinstance(receipt,dict) and receipt.get("outcome")=="healthy" and receipt.get("relogin_probe")=="ok"]
+    return json.loads(canonical(origin_value))
 
 
 def hold(a,value,now):
@@ -136,6 +144,10 @@ def healthy_origin(value):
     failure=value.get("failure")
     if failure and failure["kind"] in {"auth","identity"}:
         cleared=False
+        if failure["kind"]=="auth":
+            # A same-generation relogin receipt written at the current health revision
+            # postdates this failure: a later failure advances the revision past it.
+            cleared=any(row["health_revision"]==value["health_revision"] for row in value.get("auth_relogin_receipts",[]))
         if failure["kind"]=="identity":
             for row in value["health_revalidations"]:
                 data=json.loads(row["data"]);result=data.get("result",{})
