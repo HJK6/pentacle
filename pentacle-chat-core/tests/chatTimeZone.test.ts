@@ -322,3 +322,15 @@ test('an overnight range at the end of a month and year moves the end to the nex
   assert.equal(localizeUtcInText('Dec 31, 2026 23:00–01:00 UTC', lateDec, KO), 'Jan 1, 2027, 4:30 AM GMT+5:30–6:30 AM GMT+5:30');
   assert.equal(localizeUtcInText('Nov 30 23:30 to 00:30 UTC', '2026-11-30T12:00:00Z', 'UTC'), 'Nov 30, 11:30 PM UTC to Dec 1, 12:30 AM UTC');
 });
+
+// Spec QA round 2: a long phrase must not push its date out of a later clock's check.
+test('a later clock or range end after a long date phrase still belongs to that date', () => {
+  const early = '2026-12-10T12:00:00Z';
+  assert.equal(localizeUtcInText('Tuesday, December 15, 2026 at 02:00 UTC, then 03:00 UTC', early, CT), 'Mon, Dec 14, 2026, 8:00 PM CST, then 03:00 UTC');
+  assert.equal(localizeUtcInText('Tuesday, December 15, 2026 at 02:00 UTC, then 03:00 UTC', early, KO), 'Tue, Dec 15, 2026, 7:30 AM GMT+5:30, then 03:00 UTC');
+  assert.equal(localizeUtcInText('December 15, 2026 at 22:00 UTC until 03:00 UTC', early, CT), 'Dec 15, 2026, 4:00 PM CST until 9:00 PM CST');
+  assert.equal(localizeUtcInText('December 15, 2026 at 22:00 UTC until 03:00 UTC', early, KO), 'Dec 16, 2026, 3:30 AM GMT+5:30 until 8:30 AM GMT+5:30');
+  // A phrase left as written (wrong weekday) still holds back the later clock; a new line does not.
+  assert.equal(localizeUtcInText('Monday, December 15, 2026 at 02:00 UTC, then a long pause and 03:00 UTC', early, CT), 'Monday, December 15, 2026 at 02:00 UTC, then a long pause and 03:00 UTC');
+  assert.equal(localizeUtcInText('December 15, 2026 at 02:00 UTC\nthen 18:30 UTC', AT, CT), 'Dec 14, 2026, 8:00 PM CST\nthen 12:30 PM CST');
+});

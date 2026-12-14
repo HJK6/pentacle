@@ -164,14 +164,17 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
     if (!Number.isFinite(instant) || !weekdayMatches(wk, instant)) return match;
     return format()(instant, contextInstant, wk ? { dated: true, weekday: true } : {});
   });
+  // A marked clock later on the line than a written-date phrase belongs to that date (or is its
+  // range end), however long the phrase, so it is never converted against the message date.
+  const phraseStarts = [...iso.matchAll(DATE_PHRASE_UTC)].map((match) => match.index ?? 0);
+  const afterPhrase = (offset: number) => phraseStarts.some((start) => start < offset && !iso.slice(start, offset).includes('\n'));
   // Clock times are rewritten only outside text the ISO pass already produced:
   // an ISO result contains no "UTC"/"Z" marker, so the passes cannot overlap.
-  // This pass runs before written dates are rewritten, so its check still sees them.
   const clocks = iso.replace(CLOCK_UTC, (match, h, mi, offset: number, whole: string) => {
     if (offset < boundary) return match;
     const hour = Number(h);
     const minute = Number(mi);
-    if (!inRange(hour, minute) || unsafeBefore(whole, offset)) return match;
+    if (!inRange(hour, minute) || unsafeBefore(whole, offset) || afterPhrase(offset)) return match;
     const context = new Date(contextInstant);
     const instant = Date.UTC(context.getUTCFullYear(), context.getUTCMonth(), context.getUTCDate(), hour, minute);
     return format()(instant, contextInstant);
