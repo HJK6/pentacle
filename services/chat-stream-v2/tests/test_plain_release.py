@@ -62,7 +62,22 @@ if mode == 'busy_then_clear' and reads > 2:
     mode = 'clear'
 live = {'resource': 'readback:restart', 'owner_stream': 'fixture:desk', 'reason': 'preflight readback',
         'expires_at': '2099-01-01T00:00:00Z'}
+owned = {'host': 'host-a', 'held_until': 1797248425.5, 'reason': 'owned hold', 'provider': None}
+ok = 'restart.windows.ok'
 replies = {
+    'owned': (3, {'type': ok, 'live': 1, 'read_at': 1.5, 'admission': [owned], 'holds': [], 'screen': [],
+                  'counts': {'admission': 1, 'holds': 0, 'screen': 0}}),
+    'owned_plus_lease': (3, {'type': ok, 'live': 2, 'read_at': 1.5, 'admission': [owned], 'holds': [live], 'screen': [],
+                             'counts': {'admission': 1, 'holds': 1, 'screen': 0}}),
+    'owned_plus_screen': (3, {'type': ok, 'live': 2, 'read_at': 1.5, 'admission': [owned], 'holds': [],
+                              'screen': [{'host': 'host-a', 'holder_stream_id': 'fixture:desk', 'expires_at': '2099-01-01T00:00:00Z'}],
+                              'counts': {'admission': 1, 'holds': 0, 'screen': 1}}),
+    'other_row': (3, {'type': ok, 'live': 1, 'read_at': 1.5, 'admission': [dict(owned, host='host-b')], 'holds': [],
+                      'screen': [], 'counts': {'admission': 1, 'holds': 0, 'screen': 0}}),
+    'changed_row': (3, {'type': ok, 'live': 1, 'read_at': 1.5, 'admission': [dict(owned, held_until=1797248999.5)], 'holds': [],
+                        'screen': [], 'counts': {'admission': 1, 'holds': 0, 'screen': 0}}),
+    'two_rows': (3, {'type': ok, 'live': 2, 'read_at': 1.5, 'admission': [owned, dict(owned, host='host-b')], 'holds': [],
+                     'screen': [], 'counts': {'admission': 2, 'holds': 0, 'screen': 0}}),
     'clear': (0, {'type': 'restart.windows.ok', 'live': 0, 'read_at': 1.5, 'admission': [], 'holds': [], 'screen': [],
                   'counts': {'admission': 0, 'holds': 0, 'screen': 0}}),
     'live': (3, {'type': 'restart.windows.ok', 'live': 1, 'read_at': 1.5, 'admission': [], 'holds': [live], 'screen': [],

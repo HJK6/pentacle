@@ -31,6 +31,13 @@ const DATE_OR_DAY = new RegExp([
 // The first end of a range whose second end carries the marker.
 const RANGE_START = /\d{1,2}:\d{2}(?::\d{2})?\s*(?:(?:to|and|or|until|till|through|thru)\s+|-{1,2}\s*|\s*[–—~→]\s*)$/i;
 
+// True when `text` is, or ends in, something that makes a later marked clock unsafe to convert
+// alone: a written date, a relative day, or a bare clock that may start a range. A caller that
+// has to drop most of a long row (table cells) keeps only the pieces this accepts.
+export function isDateOrRangeStartText(text: string): boolean {
+  return DATE_OR_DAY.test(text) || /\d{1,2}:\d{2}(?::\d{2})?\s*$/.test(text);
+}
+
 // True when the text before a marked clock makes converting it alone unsafe.
 function unsafeBefore(text: string, at: number): boolean {
   const lineStart = text.lastIndexOf('\n', at - 1) + 1;

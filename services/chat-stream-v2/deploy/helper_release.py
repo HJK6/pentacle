@@ -83,6 +83,14 @@ def environment(label):
     return (Path(policy), machine_file, Path(argv[argv.index("--db") + 1]))
 
 
+def held_snapshot(args):
+    if not args.hosts or len(args.hosts) != 1 or not args.override_windows:
+        raise Invalid("--hold-digest requires one explicit host and --override-windows REASON")
+    policy, _, database = environment(args.label)
+    return cr.Runtime.account_snapshot(None, read(policy), str(database), scope={"included_hosts": args.hosts},
+                                       hold_digest=args.hold_digest)
+
+
 def prepare(args, work):
     if not SHA.fullmatch(args.target) or run(("git", "rev-parse", "HEAD"), SERVICE).stdout.strip() != args.target:
         raise Invalid("run from a tooling worktree checked out at exactly TARGET")
@@ -96,12 +104,15 @@ def prepare(args, work):
     if not hosts or len(set(hosts)) != len(hosts) or set(hosts) - (set(policy["executors"]) & set(machines)):
         raise Invalid("each selected host must be distinct and have a policy executor and machine record")
     # Read-only ledger preflight, with the coordinated scope fence.
-    accounts = cr.Runtime.account_snapshot(None, policy, str(database), scope={"included_hosts": hosts})
+    accounts = cr.Runtime.account_snapshot(None, policy, str(database), scope={"included_hosts": hosts},
+                                           hold_digest=getattr(args, "hold_digest", None))
     installer = cr.load_installer(SERVICE.parents[1])
     identity = cr.code_identity_at(args.runtime, args.target, run)
     state = {"target": args.target, "identity": identity,
              "policy": {"path": str(policy_path), "sha256": digest(policy_bytes)},
              "hosts": {}, "phase": "prepared"}
+    if "owned_hold" in accounts:
+        state.update(hold_digest=args.hold_digest, cli_verification="pending", snapshot=cr.digest(accounts))
     save(work, state)
     say("preflight ok:", "hosts", hosts, "identity", identity[:16], "pin", accounts["pin_digest"][:16])
 
@@ -223,6 +234,9 @@ def unstage(work):
 def plain(args, *, dry_run=False, work=None):
     env = os.environ.copy()
     env.pop(PREFIX + "PUTBACK_WORK", None)
+    env.pop(PREFIX + "ONLY_WINDOW", None)
+    if getattr(args, "owned_window", None):
+        env[PREFIX + "ONLY_WINDOW"] = json.dumps(args.owned_window)
     if work is not None:
         env[PREFIX + "PUTBACK_WORK"] = str(work)
     argv = [str(PLAIN), args.target]
@@ -244,9 +258,12 @@ def plain(args, *, dry_run=False, work=None):
 def release(args):
     work = args.work
     try:
+        if getattr(args, "hold_digest", None) is not None:
+            hold = held_snapshot(args)["owned_hold"]
+            args.owned_window = {key: hold[key] for key in ("host", "held_until", "reason")}
         preflight = plain(args, dry_run=True, work=work)
-    except OSError as exc:
-        say("REFUSED: could not invoke plain release:", diagnostic(exc))
+    except Exception as exc:
+        say("REFUSED: release preflight failed:", diagnostic(exc))
         return 2
     if preflight:
         say("REFUSED by plain release preflight; no helper was staged")
@@ -270,6 +287,8 @@ def release(args):
         say("DRY RUN: policy unchanged; staged copies are inert")
         return 0
     try:
+        if "hold_digest" in state and cr.digest(held_snapshot(args)) != state["snapshot"]:
+            raise Invalid("account state changed during helper installation")
         rewrite(work, state, policy)
     except Exception as exc:
         say("FAILED at the policy write:", diagnostic(exc))
@@ -296,6 +315,9 @@ def release(args):
     if code == 7:
         say("WARNING: released, but the --override-windows record or fact is incomplete; see the release record")
     if code in (0, 6, 7):
+        if "hold_digest" in state:
+            say("RELEASED daemon and helper. Keep the host frozen until CLI repin and verification finish.")
+            return code
         say("RELEASED with new helpers. Verify the target welcome and single listener PID; "
             "confirm current pin proofs with code identity", state["identity"],
             "on released hosts; verify one local and one satellite account-bound spawn "
@@ -352,6 +374,7 @@ def main():
             sub.add_argument("--hosts", nargs="+")
         if name == "release":
             sub.add_argument("--dry-run", action="store_true")
+            sub.add_argument("--hold-digest", help="install the helper on one frozen host before CLI catch-up")
             sub.add_argument("--override-windows", metavar="REASON",
                              help="restart over live holds, gate or screen leases and spawn freezes; logged")
     args = parser.parse_args()

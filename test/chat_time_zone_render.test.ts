@@ -143,3 +143,21 @@ test('a table cell sees the earlier cells of its row, and rows do not leak into 
   assert.deepEqual(rowsOf('| From | To |\n|---|---|\n| 18:00 UTC | 19:00 UTC |'), ['12:00 PM CST | 1:00 PM CST']);
   assert.deepEqual(rowsOf('| Date | Time |\n|---|---|\n| Dec 15 | 02:00 UTC |\n| ok | 18:30 UTC |'), ['Dec 15 | 02:00 UTC', 'ok | 12:30 PM CST']);
 });
+
+test('a table row checks every earlier date-like cell, not just the nearest 30 characters', () => {
+  // A date or weekday column far from the time column still keeps the clock as written.
+  for (const row of [
+    '| Dec 15 | Deploy payments service | 02:00 UTC |',
+    '| Dec 15 | Rotate the database credentials | 02:00 UTC |',
+    '| Tue | Database failover drill | 02:00 UTC |',
+    '| 2026-12-15 | Run the nightly reconciliation job | 18:00 | 19:00 UTC |',
+  ]) {
+    const cells = row.split('|').slice(1, -1).map((cell) => cell.trim());
+    const table = `| ${cells.map((_, i) => `C${i}`).join(' | ')} |\n|${cells.map(() => '---').join('|')}|\n${row}`;
+    assert.deepEqual(rowsOf(table), [cells.join(' | ')], row);
+  }
+  // A long description with no date still converts, and so does the next row.
+  assert.deepEqual(rowsOf('| What | When |\n|---|---|\n| Deploy the payments service everywhere | 18:30 UTC |'), ['Deploy the payments service everywhere | 12:30 PM CST']);
+  assert.deepEqual(rowsOf('| A | B | C |\n|---|---|---|\n| Dec 15 | Deploy payments service | 02:00 UTC |\n| x | Deploy payments service | 18:30 UTC |'),
+    ['Dec 15 | Deploy payments service | 02:00 UTC', 'x | Deploy payments service | 12:30 PM CST']);
+});
