@@ -13,8 +13,11 @@ publisher uses the fixed `work-report-reader` service principal. Configure the
 daemon's `PENTACLE_WORK_REPORT_READER_TOKEN_FILE` with its own private mode-0600
 file owned by the daemon user. This uses the existing file-principal verifier:
 the credential cannot be shared with another service, is rechecked on every
-request, and removal or rotation revokes existing connections. Its only business
-verb is `work.report.get`; its RPC hello cannot request a snapshot, and it
+request, and removal or rotation revokes existing connections. It permits only `work.report.get`, `work.item.seats`
+and `work.lane.state`. The last lookup accepts a single lane ID and returns
+state, park flag, version and observation time. An absent product lane returns
+version zero. Reader failure never establishes absence.
+Its RPC hello cannot request a snapshot, and it
 receives no broadcasts. It has no seat or operator authority.
 
 The privileged publisher launcher provisions the same credential in root-owned
@@ -78,8 +81,9 @@ activation. Refresh it as the paired step of each subsequent CLI release.
 It verifies the copied manifest/archive before importing, installs root-owned
 read-only modules and bundled dependencies, probes them as the publisher, and
 atomically selects `releases/<SHA>` through `active`; `previous` retains the
-rollback target. The wrapper accepts only `report get`, requires its dedicated
-credential and URL, and strips seat/operator variables before dispatch.
+rollback target. The wrapper accepts only `report get`, `work seats` and
+`work lane-state`. It requires its dedicated credential and URL and strips
+seat and operator variables before dispatch.
 
 The fixed publisher launcher reads `reader.json` in that prefix before clearing
 its environment. The file has exactly `token` and `ws_url`, owner root:wheel,

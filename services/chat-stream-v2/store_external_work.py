@@ -373,6 +373,10 @@ class _ExternalWorkStoreMixin:
                 raise PacketError("invalid_request")
             if op == "open" and target not in {"working", "queued"} or op == "set" and target not in OPEN_PACKET_STATES:
                 raise PacketError("invalid_request")
+            if target in {"working", "queued"} and (not opened or old["state"] != target):
+                from lane_execution import held_specs
+                if reason := held_specs(conn).get(identity):
+                    raise PacketError("work_lane_" + reason[1])
             if old is None:
                 conn.execute("INSERT INTO v2_external_work_packets VALUES (?,?,?,?,?,?,?,NULL)",
                              (config.watch_id, tag, identity, target, now, now, now))

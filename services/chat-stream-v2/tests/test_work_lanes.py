@@ -712,6 +712,8 @@ def test_parked_legacy_confirmation_ignored_and_unqualified_lead():
 
 def test_park_record_survives_other_mutations_and_preserves_membership_and_hue():
     async def body(env):
+        from test_work_owed import observe
+        await observe(env.store, "in_progress", "spec_demo__parked", 100, identity="spec_demo__parked")
         lane = (await env.adopt(members=["spec_demo__parked"]))["lane"]
         lid = lane["lane_id"]
         hue_before = await env.store.submit(lambda conn: tuple(conn.execute(
@@ -739,6 +741,8 @@ def test_park_record_survives_other_mutations_and_preserves_membership_and_hue()
 
 def test_parking_done_lane_preserves_reopen_member_conflict_guard():
     async def body(env):
+        from test_work_owed import observe
+        await observe(env.store, "in_progress", "spec_demo__parked", 100, identity="spec_demo__parked")
         lane = (await env.adopt(members=["spec_demo__parked"]))["lane"]
         await seed_lane_work(env.store, lane["lane_id"])
         await env.op("set_state", {"to": "done", "outcome": "Complete", "reason": "Work finished"}, lane=lane["lane_id"], version=1)
@@ -1091,9 +1095,14 @@ def test_actual_work_never_auto_resumes_operator_park():
         lane, ids = await _actual_work_fixture(env)
         worker, gen = await env.seat("actual-park-busy", role="worker", assigned_spec_id=ids[0])
         env.store.lane_presence_reader = lambda: [_lane_activity(worker, gen, working=True)]
+        with pytest.raises(ValueError, match="work_lane_pause_working"):
+            await env.op("set_state", {"to": "paused", "parked": True, "reason": "Hold"},
+                         lane=lane["lane_id"], version=lane["version"])
+        env.store.lane_presence_reader = lambda: [_lane_activity(worker, gen)]
         parked = (await env.op("set_state", {"to": "paused", "parked": True,
               "reason": "Explicit deliberate hold"}, lane=lane["lane_id"], version=lane["version"]))["lane"]
         assert parked["parked_at"] and parked["work_state"] == "paused"
+        env.store.lane_presence_reader = lambda: [_lane_activity(worker, gen, working=True)]
         assert (await env.store.reconcile_lane_lifecycle())["resumed"] == []
         assert (await env.store.get_work_lane(lane["lane_id"]))["lane"] == parked
     run(scenario)

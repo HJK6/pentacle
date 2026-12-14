@@ -1604,3 +1604,69 @@ def test_scheduled_commission_checks_its_link_at_insert_and_orders_the_assignmen
         assert inserted["schedule"]["owner_spec_ids"][0] == SPEC
     finally:
         store.stop()
+
+
+@pytest.mark.parametrize("state", ["done", "paused"])
+def test_lane_defers_manual_and_due_fire_before_claim(tmp_path, state):
+    from test_work_lane_assignment import lane
+    from window_schedule import due_schedules
+    store, _, comms, spawn, surface = harness(tmp_path)
+    try:
+        ids = [schedule_insert(surface)["schedule"]["schedule_id"] for _ in range(9)]
+        run(lane(store, "wl-held", SPEC, state=state))
+
+        def seed(conn):
+            if state == "paused":
+                conn.execute("UPDATE v2_assistant_composite_lanes SET parked_at='now' WHERE lane_id='wl-held'")
+            conn.execute("UPDATE v2_schedules SET fires_at_utc='2025-01-01T00:00:00Z'")
+            conn.execute("UPDATE v2_schedules SET owner_spec_ids_json=?,fires_at_utc='2025-01-02T00:00:00Z' "
+                         "WHERE schedule_id=?", ('["spec_demo__free"]', ids[-1]))
+            conn.commit()
+            return due_schedules(conn, "2030")
+        ready, held = run(store.submit(seed))
+        assert ready == [ids[-1]] and set(held) == set(ids[:-1])
+        for sid in held:
+            reply = run(surface.schedule_run(message("schedule.run", "hosta:requester", schedule_id=sid)))
+            assert reply["type"] == "schedule.run.deferred" and reply["state"] == "pending"
+        assert not spawn.calls
+        assert run(store.submit(lambda c: c.execute("SELECT COUNT(*) FROM v2_schedule_dispatches").fetchone()[0])) == 0
+        assert run(store.submit(lambda c: due_schedules(c, "2030"))) == (ready, [])
+        run(surface._fire_schedule(held[0]))
+        assert len(comms.calls) == len(held)
+        assert all(call["stream_id"] == "hosta:requester" for call in comms.calls)
+        assert run(surface._fire_schedule(ready[0]))["schedule"]["state"] == "fired"
+        assert len(spawn.calls) == 1
+    finally:
+        store.stop()
+
+
+@pytest.mark.parametrize("pending", ["pending", "retry_pending"])
+def test_lost_admission_race_releases_dispatch_without_attempt(tmp_path, pending):
+    pushes = []
+    async def push(frame):
+        pushes.append(frame)
+    store, _, _, spawn, surface = harness(tmp_path, broadcast=push,
+        spawn_response={"type": "spawn.error", "error_code": "work_lane_parked"})
+    try:
+        sid = schedule_insert(surface)["schedule"]["schedule_id"]
+        def prepare(conn):
+            with conn:
+                conn.execute("UPDATE v2_schedules SET state=? WHERE schedule_id=?", (pending, sid))
+        run(store.submit(prepare))
+        def identity(conn):
+            return tuple(conn.execute("SELECT state,generation,fires_at_utc,request_id FROM v2_schedules").fetchone())
+        before = run(store.submit(identity))
+        result = run(surface._fire_schedule(sid))
+        assert (result["type"], result["state"]) == ("schedule.run.deferred", pending)
+        assert before == run(store.submit(identity))
+        assert run(surface._fire_schedule(sid))["state"] == pending
+        assert before == run(store.submit(identity))
+        assert [p["event"] for p in pushes].count("deferred") == 1
+        assert not run(store.submit(lambda c: c.execute("SELECT 1 FROM v2_schedule_dispatches").fetchone()))
+        assert not run(store.submit(lambda c: c.execute(
+            "SELECT 1 FROM v2_operation_receipts WHERE phase='dispatch_claimed'").fetchone()))
+        spawn.response = {"type": "spawn.ok", "stream_id": "hosta:scheduled-child",
+                          "initial_prompt_delivery": {"state": "not_requested"}}
+        assert run(surface._fire_schedule(sid))["schedule"]["state"] == "fired"
+    finally:
+        store.stop()

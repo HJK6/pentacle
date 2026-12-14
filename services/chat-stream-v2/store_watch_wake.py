@@ -925,9 +925,18 @@ def _evaluate_fleet_conn(conn, observations, root_binding, now):
     from work_item_tracking import active
     sections = {}
     facts = {"lanes": digest_lanes}
+    from lane_execution import lane_alerts
+    alerts = lane_alerts(conn, observations)
+    if alerts:
+        sections["lane_alerts"] = facts["lane_alerts"] = alerts
     owes = False
-    if not active(conn):
-        unattended = unattended_work_conn(conn, now=now)
+    unattended = unattended_work_conn(conn, now=now)
+    if active(conn):
+        # Analysis custody is separate from in-progress hourly notices.
+        for field in ("analysis_orphans", "analysis_stale"):
+            if field in unattended:
+                sections[field] = facts[field] = unattended[field]
+    else:
         owed = owed_dispositions_conn(conn, now=now, root_binding=(root_sid, root_gen))
         facts.update(unattended_work=unattended_signature(unattended), owed_dispositions=owed)
         sections["unattended_work"] = {**{k: v for k, v in unattended.items() if k != "omitted"},

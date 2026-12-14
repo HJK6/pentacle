@@ -62,7 +62,7 @@ def test_fd_done_with_reason_real_cli(tmp_path):
                 rc, result = await cli(*args)
                 assert rc == 0, result
                 assert result["lane"]["work_state"] == "done"
-                assert result["lane"]["work_state_reason"] == "goals_done"
+                assert result["lane"]["work_state_reason"] == "fd"
                 assert result["event"]["payload"]["reason"] == "FD closes completed work"
                 assert result["event"]["actor_generation"] == row["session_generation"]
                 rc, replay = await cli(*args)

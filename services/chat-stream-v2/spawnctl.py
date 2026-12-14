@@ -886,17 +886,16 @@ class SpawnCtl:
         return {**tmux_transport.open_fields(msg), "role": role}
 
     def _provisioning_form(self, msg, role):
-        """The request form ``_lane_admission`` provisions: a promptless,
-        commandless lead. Its ``provision`` line is frozen, so this mirrors it;
-        a test pins the two equal."""
+        """Only a new promptless, commandless lead can be provisioned."""
         return (role in {"lead", "nexus"} and not self._prompt_requested(msg)
+                and not msg.get("resume_session_id") and not msg.get("handoff_from_stream_id")
                 and not str(msg.get("command") or "").strip())
 
     def _provisioning_applies(self, msg, binding, role):
         """``_lane_admission`` decides provisioning only for an assigned binding."""
         return bool(effective_assignment(binding)) and self._provisioning_form(msg, role)
 
-    async def _lane_admission(self, msg, binding, role):
+    async def _lane_admission(self, msg, binding, role, *, scheduling=False):
         """The same guard covers new work, supporting work, resume and scheduled fire."""
         spec = effective_assignment(binding)
         if not spec:
@@ -905,9 +904,11 @@ class SpawnCtl:
             return
         # Provision only: a verified current FD may create an ordinary lead
         # without any task input. Binding and activation remain explicit ops.
-        provision = (role in {"lead", "nexus"} and not self._prompt_requested(msg)
-                     and not str(msg.get("command") or "").strip()
-                     and await self.store.lane_provisioning_allowed(msg.get("_auth_context") or {}))
+        may_provision = self._provisioning_form(msg, role)
+        auth = (msg.get("_auth_context") or {}) if may_provision else {}
+        execution_spec = None if scheduling or msg.get("provision_only") else spec
+        provision = (may_provision or bool(execution_spec)) and await self.store.lane_provisioning_allowed(
+            auth, execution_spec=execution_spec)
         if msg.get("provision_only") and not provision:
             raise VerbError("work_lane_provisioning_forbidden", "Only the authenticated current FD may provision a promptless dedicated lead")
         return provision
@@ -2155,7 +2156,7 @@ class SpawnCtl:
             tmux_transport.assert_injectable(brief, "brief")
         self._check_fresh_model(msg, host)
         binding = await self._resolve_spec_binding(msg, host, admission_name)
-        await self._lane_admission(msg, binding, msg.get("role"))
+        await self._lane_admission(msg, binding, msg.get("role"), scheduling=True)
         provider = str(msg.get("provider") or "").strip()
         requested_model = msg.get("model")
         requested_effort = msg.get("effort")
@@ -2619,13 +2620,15 @@ class SpawnCtl:
                     return replay
                 raise refusal
 
-        await self._lane_admission(msg, execution_binding, work_role)
+        provision = await self._lane_admission(msg, execution_binding, work_role)
 
         # Reserve the stream and its creation identity before any pane exists.
         # The existing atomic claim still decides concurrent NEW same-key fires.
         nonce = uuid.uuid4().hex
         restore_generation = assistant_restore.service_session_generation(msg)
         commissioner_options = {}
+        if not provision and (assigned := effective_assignment(execution_binding)):
+            commissioner_options["execution_spec"] = assigned
         if self.commissioner_claim is not None:
             commissioner_options["commissioner_check"] = self.commissioner_claim(
                 msg, restore_generation=restore_generation,
@@ -4293,6 +4296,7 @@ class SpawnCtl:
                         successor = await self.store.fetch_session(succ_host, succ_name)
                         if successor is None or successor.get("status") != "open":
                             raise VerbError("handoff_successor_closed", "Handoff successor is no longer open")
+                        await self.store.work_lane_handoff(handoff_from, successor_stream_id, check_only=True)
                         await self.sessions._guard_child_preservation(handoff_from)
                         stage = "prompts"
                         notify = getattr(self, "consent_notify", None)

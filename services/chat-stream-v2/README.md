@@ -31,8 +31,8 @@ commission ID must be a nonnegative integer matching an existing independent
 commission for that reviewer generation and provenance-qualified spec; a
 spec-phase review does not authorize final release. Missing or malformed
 evidence leaves the original metadata response intact. No opaque extras,
-report body, request hash or credentials are exposed. The service's existing
-authentication and single-verb restriction are unchanged.
+report body, request hash or credentials are exposed. The reader also permits single-item seat and single-lane state lookups.
+It has no inventory or mutation permission.
 
 A consumer admitting a protected release must require ACCEPT and bind the
 reviewer's immutable evidence to its exact candidate bytes, affected paths and

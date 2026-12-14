@@ -1113,6 +1113,7 @@ class Server:
             "work.unattended": self._on_work_unattended,
             "work.report.get": self._on_work_report_get,
             "work.item.seats": self._on_work_item_seats,
+            "work.lane.state": self._on_work_lane_state,
             "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
             "work_lanes.list": self._on_work_lanes_list,
@@ -1143,6 +1144,9 @@ class Server:
         self.watch_wake: Any = None
         if self.sessions is not None:
             self.sessions.retry_self_close_intent = self._retry_self_close_intent
+            self.sessions.on_turn_end = self._self_close_turn_ended
+        self._turn_end_closes: dict[str, asyncio.Task] = {}
+        self._turn_end_closing = False
         self.runtime_sha = ""
         self._host_stats: dict[str, dict[str, Any]] = {}
         self._host_stats_order_lock = asyncio.Lock()
@@ -1314,6 +1318,12 @@ class Server:
             elif tasks:
                 await asyncio.wait(tasks, timeout=within(cap))
 
+        # A cancelled turn-end close leaves its intent for the sweep after restart.
+        self._turn_end_closing = True
+        turn_end = tuple(getattr(self, '_turn_end_closes', {}).values())
+        for task in turn_end:
+            task.cancel()
+        await settle(turn_end, cap=1.0)
         transfer = getattr(self, 'host_transfer', None)
         if transfer is not None:
             await settle((asyncio.create_task(transfer.stop()),), cap=1.0)
@@ -2648,7 +2658,7 @@ class Server:
                     else:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif service_auth["service_actor"] == WORK_REPORT_READER:
-                    if verb not in {"work.report.get", "work.item.seats"}:
+                    if verb not in {"work.report.get", "work.item.seats", "work.lane.state"}:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif wmi_brief_producer.is_actor(service_auth["service_actor"]):
                     if verb != "tell":
@@ -2770,7 +2780,7 @@ class Server:
                         return [self._auth_error_frame(verb, request_id, "blob_forbidden")]
             if verb in {
                 "hello", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
-                "work.item.seats",
+                "work.item.seats", "work.lane.state",
                 # Upload verbs carry the owning connection so an interrupted
                 # upload can be torn down when that connection closes.
                 "upload_blob_init", "upload_blob_chunk",
@@ -5595,6 +5605,25 @@ class Server:
         auth = msg.get("_auth_context") or {}
         return bool(auth.get("service_authenticated") and auth.get("service_actor") == WORK_REPORT_READER)
 
+    async def _on_work_lane_state(self, msg):
+        if not self._work_report_service_reader(msg):
+            raise VerbError("unauthorized", "Lane state requires the publisher reader")
+        lane_id = msg.get("lane_id")
+        if (not isinstance(lane_id, str) or not lane_id or any(
+                not k.startswith("_") and k not in {"type", "request_id", "lane_id", "from_stream_id", "stream_token"}
+                for k in msg)):
+            raise VerbError("invalid_lane_lookup", "Supply one lane ID")
+
+        def read(conn):
+            row = conn.execute("SELECT work_state,parked_at,version FROM v2_assistant_composite_lanes "
+                               "WHERE lane_id=? AND work_state IS NOT NULL", (lane_id,)).fetchone()
+            if row is None:
+                return {"type": "work.lane.state.ok", "lane_id": lane_id, "state": "absent",
+                        "parked": False, "version": 0, "observed_at": time.time()}
+            return {"type": "work.lane.state.ok", "lane_id": lane_id, "state": row[0],
+                    "parked": bool(row[1]), "version": row[2], "observed_at": time.time()}
+        return await self.store.read_feature(read)
+
     async def _on_work_item_seats(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_specs import normalize_spec_ids
 
@@ -6589,6 +6618,32 @@ class Server:
             **_claim_wire_fields(claim_verified, claim_mismatch),
         }
 
+    def _self_close_turn_ended(self, stream_id: str) -> None:
+        """Run a stream's saved self-close as its turn ends; the sweep stays the backup."""
+        if self._turn_end_closing or stream_id in self._turn_end_closes:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self._retry_stream_self_close(stream_id))
+        except RuntimeError:  # no loop (synchronous caller): the sweep handles it
+            return
+        self._turn_end_closes[stream_id] = task
+        task.add_done_callback(lambda _task: self._turn_end_closes.pop(stream_id, None))
+
+    async def _retry_stream_self_close(self, stream_id: str) -> None:
+        try:
+            intents = await self.store.self_close_intents()
+            for key, value in intents:
+                try:
+                    intent_stream = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))[0]
+                except (ValueError, TypeError, IndexError, RecursionError):
+                    continue  # the sweep settles a malformed key
+                if intent_stream == stream_id:
+                    await self._retry_self_close_intent(key, value)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("turn-end self-close retry failed")
+
     async def _retry_self_close_intent(self, key: str, value: str) -> None:
         try:
             parts = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))
@@ -6608,6 +6663,8 @@ class Server:
             try:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
+                    if await self.store.get(key) != value:
+                        return  # a racing retry already settled or replaced this intent
                     intent = json.loads(value)
                     reply = await self._on_close({
                         "type": "close", "host": host, "session_name": name,

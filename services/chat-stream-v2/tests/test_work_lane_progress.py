@@ -284,8 +284,11 @@ def test_done_history_retained():
     async def body(env):
         history = await seed_legacy_done(env, await a1_holder(env))
         await env.adopt("stream:current", state="paused", owner="operator", members=[A])
-        changed = await env.op("set_members", {"members": [A, B]}, lane=history["lane_id"], version=history["version"])
-        assert changed["lane"]["members"] == [A, B] and changed["lane"]["work_state"] == "done"
+        from sessions import VerbError
+        before = await a1_snapshot(env)
+        with pytest.raises(VerbError, match="Closed"):
+            await env.op("set_members", {"members": [A, B]}, lane=history["lane_id"], version=history["version"])
+        assert await a1_snapshot(env) == before
     run(body)
 
 
@@ -315,6 +318,13 @@ def test_done_membership_repair_allows_reopen(replacement):
     async def body(env):
         history = await seed_legacy_done(env, await a1_holder(env))
         await env.adopt("stream:current", state="paused", owner="operator", members=[A])
+        if replacement:
+            from sessions import VerbError
+            before = await a1_snapshot(env)
+            with pytest.raises(VerbError, match="Closed"):
+                await env.op("set_members", {"members": replacement}, lane=history["lane_id"], version=history["version"])
+            assert await a1_snapshot(env) == before
+            return
         fixed = (await env.op("set_members", {"members": replacement, "no_spec_reason": None if replacement else "Replanned"},
                             lane=history["lane_id"], version=history["version"]))["lane"]
         # The repaired members must be observed for the reopen to be certain.
@@ -334,8 +344,8 @@ def test_replay_before_conflict(operation):
         else:
             lane = (await env.adopt("stream:original", state="paused", owner="operator", members=[B]))["lane"]
             if operation == "reopen":
-                lane = await seed_legacy_done(env, lane)
                 lane = (await env.op("set_members", {"members": [A]}, lane=lane["lane_id"], version=lane["version"]))["lane"]
+                lane = await seed_legacy_done(env, lane)
                 await seed_fresh(env, A)
                 payload, verb = {"to": "paused", "reason": "Resume fixture", "next_action": "Resume after the fixture dependency clears"}, "set_state"
             else:

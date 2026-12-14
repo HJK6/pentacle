@@ -48,6 +48,7 @@ STATE_KEYS = frozenset({
 ERROR_CODES = frozenset({
     "not_authenticated", "fd_not_current", "unavailable", "disabled", "config_invalid", "invalid_request",
     "observation_stale", "idempotency_conflict", "version_conflict",
+    "work_lane_closed", "work_lane_parked",
     "operator_required", "packet_unknown", "packet_conflict", "packet_limit", "packet_spec_unplaced", "packets_required", "packets_unlinked",
 })
 _WATCH_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")

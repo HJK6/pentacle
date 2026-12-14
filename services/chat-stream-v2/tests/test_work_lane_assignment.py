@@ -205,12 +205,13 @@ async def test_admitted_retry_replays_after_membership_changes(env):
 
 
 @pytest.mark.asyncio
-async def test_done_lane_membership_does_not_refuse_spawn(env):
+async def test_done_lane_membership_refuses_spawn(env):
     target = item(env.root, "demo__target")
     ctl, _sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
     await lane(env.store, "wl-old", target, state="done")
     caller = await seat(env.store, "caller", target, assigned=target)
-    assert (await ctl.spawn(agent(caller, spec=target, role="lead"), HOST))["type"] == "spawn.ok"
+    assert (await refused(ctl, agent(caller, spec=target, role="lead"))).code == "work_lane_closed"
+    assert _tmux.created == 0
 
 
 @pytest.mark.asyncio
@@ -442,6 +443,7 @@ async def front_desk(env, *, small=False, linked=True, state="active"):
     await env.store.submit(lambda conn: conn.execute(
         "INSERT OR REPLACE INTO v2_work_index_state(singleton,state_json) VALUES(1,?)",
         (json.dumps({"available": True, "root_configured": True}),)))
+    await env.store.submit(lambda conn: conn.commit())
     if linked:
         await lane(env.store, "wl-admission", target, state=state)
     return ctl, sessions, tmux, caller, home, target, composite
@@ -459,13 +461,11 @@ async def test_fd_work_requires_its_own_explicit_item(env, role):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["lead", "worker", "evaluator", ""])
-async def test_fd_explicit_item_in_done_lane_is_admitted(env, role):
+async def test_fd_explicit_item_in_done_lane_refused(env, role):
     ctl, _, tmux, caller, _, target, _ = await front_desk(env, state="done")
-    await ctl.spawn(agent(caller, spec=target, role=role), HOST)
-    row = await env.store.fetch_session(HOST, "child")
-    assert row["assigned_spec_id"] == target
-    assert row["spec_binding_provenance"][0]["provenance"] == "spawn_explicit"
-    assert tmux.created == 1
+    assert (await refused(ctl, agent(caller, spec=target, role=role))).code == "work_lane_closed"
+    assert not await env.store.fetch_session(HOST, "child")
+    assert tmux.created == 0
 
 
 @pytest.mark.asyncio
@@ -506,6 +506,7 @@ async def test_fd_unavailable_index_skips_only_membership(env, caplog):
     ctl, _, _, caller, _, target, _ = await front_desk(env, linked=False, small=True)
     await env.store.submit(lambda conn: conn.execute(
         "UPDATE v2_work_index_state SET state_json=?", (json.dumps({"available": False}),)))
+    await env.store.submit(lambda conn: conn.commit())
     await ctl.spawn(agent(caller, spec=target), HOST)
     assert sum(target in record.message and "index" in record.message for record in caplog.records) == 1
     error = await refused(ctl, agent(caller, name="implicit"))
@@ -646,9 +647,10 @@ async def test_available_errored_index_still_requires_membership(env):
 
 
 @pytest.mark.asyncio
-async def test_lane_admission_uses_goal_derived_effective_membership(env):
+@pytest.mark.parametrize("state", ["active", "done"])
+async def test_lane_admission_uses_goal_derived_effective_membership(env, state):
     ctl, _, _, caller, _, target, _ = await front_desk(env, linked=False)
-    await lane(env.store, "wl-goal", state="done")
+    await lane(env.store, "wl-goal", state=state)
     def observations(conn):
         conn.execute("UPDATE v2_work_index_state SET state_json=?", (json.dumps({"available": True,
             "goal_observations": {"epic_fixture": {"quality": "fresh", "facts": {"lane_id": "wl-goal"}}}}),))
@@ -656,7 +658,10 @@ async def test_lane_admission_uses_goal_derived_effective_membership(env):
                      (target, json.dumps({"last_good": {"_epic": "epic_fixture"}})))
         conn.commit()
     await env.store.submit(observations)
-    assert (await ctl.spawn(agent(caller, spec=target), HOST))["type"] == "spawn.ok"
+    if state == "done":
+        assert (await refused(ctl, agent(caller, spec=target))).code == "work_lane_closed"
+    else:
+        assert (await ctl.spawn(agent(caller, spec=target), HOST))["type"] == "spawn.ok"
 
 
 @pytest.mark.asyncio
@@ -676,7 +681,8 @@ async def test_forged_assignment_exemption_cannot_bypass_direct_admission(env):
 
 
 @pytest.mark.asyncio
-async def test_fd_resume_of_small_seat_preserves_identity_without_new_claim(env):
+@pytest.mark.parametrize("held", [None, "done", "parked"])
+async def test_fd_resume_of_small_seat_preserves_identity_without_new_claim(env, held):
     from test_spawn_resume import (_machine, _write_transcript, _closed_prior,
                                    ResumeTmux, _install_successful_spawn, RESUME_ID)
     from sessions import Sessions
@@ -692,9 +698,21 @@ async def test_fd_resume_of_small_seat_preserves_identity_without_new_claim(env)
     sessions.assistant.front_desk = composite
     ctl = SpawnCtl(env.store, sessions, tmux=tmux, machine=machine, specs=original.specs)
     commands = _install_successful_spawn(ctl, sessions, tmux)
-    await ctl.spawn({"provider": "claude", "model": "claude-fable-5-1", "effort": "low",
+    msg = {"provider": "claude", "model": "claude-fable-5-1", "effort": "low",
         "resume_session_id": RESUME_ID, "request_id": "resume-small", "objective": "Continue the small item",
-        "_auth_context": {"token_verified": True, "stream_id": caller[0], "session_generation": caller[1]}}, "localhost")
+        "_auth_context": {"token_verified": True, "stream_id": caller[0], "session_generation": caller[1]}}
+    if held:
+        def hold(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_lanes SET work_state=?, parked_at=? WHERE work_state IS NOT NULL",
+                             ("done", None) if held == "done" else ("paused", "now"))
+        await env.store.submit(hold)
+        with pytest.raises(VerbError) as error:
+            await ctl.spawn(msg, "localhost")
+        assert error.value.code == ("work_lane_closed" if held == "done" else "work_lane_parked")
+        assert not commands
+        return
+    await ctl.spawn(msg, "localhost")
     row = await env.store.fetch_session("localhost", "v2-original-fable")
     assert row["assigned_spec_id"] == target and row["claude_session_id"] == RESUME_ID
     assert len(commands) == 1 and "--resume" in commands[0]
@@ -831,3 +849,23 @@ async def test_handoff_preserves_only_explicitly_continued_item_grants(env, expl
             record_testsuite_property("phase_a_journey", "handoff_context_unattended_after_grace")
     finally:
         await composite.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["done", "paused"])
+async def test_held_lane_handoff_can_assign_but_cannot_execute(env, state):
+    spec = item(env.root, "demo__held")
+    ctl, sessions, tmux = await setup(env.root, env.store, env.monkeypatch)
+    pred = await seat(env.store, "pred", spec, assigned=spec)
+    recipient = await seat(env.store, "successor", role="lead")
+    await lane(env.store, "wl-held", spec, state=state)
+    if state == "paused":
+        await env.store.submit(lambda c: (c.execute(
+            "UPDATE v2_assistant_composite_lanes SET parked_at='now' WHERE lane_id='wl-held'"), c.commit()))
+    msg = agent(pred, parent=False, name="exec", handoff=True, handoff_from_stream_id=pred[0])
+    error = await refused(ctl, msg)
+    assert error.code == ("work_lane_closed" if state == "done" else "work_lane_parked")
+    auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
+    result = await spec_update(env, ctl, sessions, "assign", recipient[0], spec, auth)
+    assert effective_assignment(result["session"]) == spec and not tmux.created
+    assert (await env.store.fetch_session(HOST, "pred"))["status"] == "open"

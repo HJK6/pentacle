@@ -573,3 +573,15 @@ def test_frozen_reader_ordinary_seat_response_has_no_advisor_stamp(
     assert actual == {**service_response, "request_id": request["request_id"]}
     assert "advisor_rule_accept" not in actual
     assert "session_generation" not in actual
+
+
+def test_lane_state_reader_dispatch(monkeypatch, capsys):
+    consumer = load("report_consumer_cli")
+    monkeypatch.delenv(consumer.TOKEN, raising=False)
+    assert consumer.main(["work", "lane-state", "wl-a"]) == 1
+    assert json.loads(capsys.readouterr().out)["type"] == "work.lane.state.error"
+    monkeypatch.setenv(consumer.TOKEN, "synthetic-reader")
+    monkeypatch.setenv(consumer.URL, "ws://127.0.0.1:1")
+    monkeypatch.setattr(consumer, "_load_reader", lambda *, lane: lambda args: (lane, args))
+    assert consumer.main(["work", "lane-state", "wl-a"]) == (True, ["wl-a"])
+    assert consumer.main(["work", "lane-list"]) == 2

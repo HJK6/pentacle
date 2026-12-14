@@ -68,7 +68,7 @@ def reader_environment() -> dict[str, str]:
     return {TOKEN: token, URL: url, "AGENT_ORCH_TOKEN": ""}
 
 
-def _load_reader(*, seats=False):
+def _load_reader(*, seats=False, lane=False):
     release = Path(__file__).resolve().parent
     # These directories are extracted from the copied, verified release archive.
     # No site file, editable install or release runtime under a private home is used.
@@ -76,16 +76,21 @@ def _load_reader(*, seats=False):
                    str(release / "app/services"),
                    str(release / "app/runtime-deps/websockets")]
     from agent_orch import work_report_cli
+    if lane:
+        return work_report_cli.lane_state_main
     return work_report_cli.seats_main if seats else work_report_cli.main
 
 
 def main(argv: list[str]) -> int:
     seats = argv[:2] == ["work", "seats"]
-    if not seats and argv[:2] != ["report", "get"]:
-        print("consumer permits report get and work seats only", file=sys.stderr)
+    lane = argv[:2] == ["work", "lane-state"]
+    if not seats and not lane and argv[:2] != ["report", "get"]:
+        print("consumer permits report get, work seats and work lane-state only", file=sys.stderr)
         return 2
     if not os.environ.get(TOKEN, "").strip() or not os.environ.get(URL, "").strip():
         error = {"type": "work.report.get.error", "error_code": "unavailable"}
+        if lane:
+            error.update(type="work.lane.state.error")
         if seats:
             error.update(type="work.item.seats.error", request_id=f"work-seats-{uuid.uuid4()}")
         print(json.dumps(error))
@@ -94,6 +99,8 @@ def main(argv: list[str]) -> int:
         if key.startswith(("AGENT_ORCH_", "PENTACLE_")) and key not in {TOKEN, URL}:
             os.environ.pop(key)
     os.environ["AGENT_ORCH_TOKEN"] = ""
+    if lane:
+        return _load_reader(lane=True)(argv[2:])
     return _load_reader(seats=seats)(argv[2:])
 
 
