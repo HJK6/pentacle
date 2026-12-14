@@ -15,6 +15,8 @@ commands to assign a live successor or pause execution with the observed
 publisher revisions. Choose the disposition that describes the actual work.
 After an approved close is refused, retry the original intent with the same
 request ID to reuse its ruling.
+A `reap_fenced` refusal with `fence_cause: working` means the seat is still working,
+not that an idle seat failed to close. Retry the same close once it is idle.
 
 Missing reports and planner obligations remain warnings. Uncertain source or
 seat observations admit the action and retain a cause for recovery. Confirmed

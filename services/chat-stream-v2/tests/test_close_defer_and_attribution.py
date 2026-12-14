@@ -224,6 +224,64 @@ def test_reap_idle_working_pane_still_reap_fenced_not_deferred() -> None:
     asyncio.run(go())
 
 
+class _SwitchTmux(_BaseTmux):
+    """Pane that is busy until `busy` is cleared, then idle."""
+
+    busy = True
+
+    async def capture_checked(self, _name: str, **_: object) -> tuple[bool, str]:
+        return True, ("Working (esc to interrupt)\n" if self.busy else "ready\n")
+
+
+class _Alerts:
+    def __init__(self) -> None:
+        self.emitted: list[tuple[str, dict]] = []
+
+    def emit(self, kind: str, **fields: object) -> None:
+        self.emitted.append((kind, fields))
+
+    async def record(self, kind: str, **fields: object) -> None:
+        self.emitted.append((kind, fields))
+
+
+def test_reap_fenced_working_seat_says_working_and_retry() -> None:
+    """A busy seat is refused with wording that names the working flag, says it
+    was not closed and to retry; the audit row and alert agree with the reply,
+    the seat stays open, and the same close succeeds once it is idle."""
+    async def go() -> None:
+        tmux = _SwitchTmux()
+        alerts = _Alerts()
+        store = Store(":memory:")
+        store.start()
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
+        try:
+            await store.open_session(HOST, "reap", visibility="hidden")
+            await sessions.refresh()
+            r = await sessions.reap_idle(HOST, "reap")
+            assert r["fenced"] is True and r["failed"] is True
+            assert r["reason"].startswith("reap_fenced:")
+            assert "still working" in r["reason"] and "not closed" in r["reason"]
+            assert "retry" in r["reason"].lower()
+            assert r["fence_cause"] == "working" and r["working"] is True
+            assert r["capture_liveness"] == "idle" and r["retry_when"] == "idle"
+            assert "working_label" in r
+            assert tmux.kills == 0
+            audit = await store.latest_close_audit(f"{HOST}:reap")
+            assert audit["disposition"] == "fenced" and audit["reason"] == r["reason"]
+            kind, fields = alerts.emitted[-1]
+            assert kind == "reap_fenced" and fields["reason"] == "seat_working"
+            assert fields["fence_cause"] == "working"
+            assert fields["stream_id"] == f"{HOST}:reap"
+            assert (await store.fetch_session(HOST, "reap"))["status"] == "open"
+
+            tmux.busy = False
+            retry = await sessions.reap_idle(HOST, "reap")
+            assert retry["failed"] is False and tmux.kills == 1
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
 # --- Attribution on every audited close ------------------------------------- #
 
 def test_operator_close_writes_attribution_audit_and_inspect_exposes_it() -> None:
