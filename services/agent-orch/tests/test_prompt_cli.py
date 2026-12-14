@@ -862,6 +862,20 @@ def test_prompt_ask_held_wait_transport_loss_reconciles_without_fallback(monkeyp
     assert 'AGENT_QUESTION_V1' not in captured.out + captured.err
 
 
+def test_prompt_ask_routed_to_front_desk_does_not_wait(monkeypatch, capsys):
+    monkeypatch.setenv('AGENT_ORCH_STREAM_ID', 'hostb:codex-a')
+    monkeypatch.setattr(cli, 'load_config', lambda: object())
+    async def ask(*_args, **_kwargs):
+        return {'type': 'prompt.ask.held', 'question_id': 'q', 'routed_to': ['hosta:desk']}
+    async def status(*_args, **_kwargs):
+        raise AssertionError('a routed question has no ruling to wait on')
+    monkeypatch.setattr(cli, 'prompt_ask_once', ask)
+    monkeypatch.setattr(cli, 'prompt_status_once', status)
+    args = cli.build_parser().parse_args(['prompt', 'ask', '--question-id', 'q', '--title', 'Choose', '--body', 'Pick one', '--option', 'Yes=yes', '--await-answer'])
+    assert cli.prompt_ask(args) == 75
+    assert json.loads(capsys.readouterr().out)['routed_to'] == ['hosta:desk']
+
+
 def test_prompt_ask_published_unanswered_timeout_is_durable(monkeypatch, capsys):
     monkeypatch.setenv('AGENT_ORCH_STREAM_ID', 'hostb:codex-a')
     monkeypatch.setattr(cli, 'load_config', lambda: object())

@@ -803,7 +803,8 @@ class AssistantLaneRulings:
         if state == "done" and row.get("outcome_json"):
             return json.loads(row["outcome_json"])
         if state in {"pending", "approved", "bypassed", "unruled_disabled"}:
-            result = {"type": "prompt.ask.held", "ruling_request_id": rid, "ruling_state": state}
+            result = {"type": "prompt.ask.held", "ruling_request_id": rid, "ruling_state": state,
+                      "authority_stream_id": row.get("authority_stream_id") or None}
             if state in {"bypassed", "unruled_disabled"}:
                 result["publishing"] = True
             return result

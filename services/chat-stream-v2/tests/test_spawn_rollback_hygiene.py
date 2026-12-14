@@ -317,3 +317,42 @@ def test_creation_timeout_mark_failure_keeps_preexisting_intent(
     assert len(reservations) == 1 and reservations[0]["payload"] is not None
     assert reconciled == {"adopted": 0, "released": 1}
     assert outcome is not None and outcome["state"] == "failed"
+
+
+def test_claude_pane_exit_during_boot_is_recorded_as_exited_not_timed_out(monkeypatch) -> None:
+    class ExitingTmux(NeverReadyTmux):
+        async def capture(self, name):
+            if self.captures:
+                self.alive = False
+            return await super().capture(name)
+
+    monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 5.0)
+    tmux = ExitingTmux(kill_stalls=0, screen="Claude Code\n")
+    error, outcome, _ = _run_failing_spawn(tmux, {
+        "objective": "Exercise a Claude pane exiting during boot", "session_name": "exited-boot",
+    }, provider="claude")
+
+    assert error.code == "boot_not_ready" and error.extra["readiness_reason"] == "pane_exited"
+    assert outcome["readiness_timed_out"] == 0
+    assert outcome["delivery_receipt"]["readiness_reason"] == "pane_exited"
+
+
+def test_claude_readiness_timeout_is_categorized_before_teardown(monkeypatch, caplog) -> None:
+    class RecordingTmux(NeverReadyTmux):
+        logged_before_kill = None
+
+        async def kill_session(self, name):
+            if self.logged_before_kill is None:
+                self.logged_before_kill = "boot_not_ready timeout" in caplog.text
+            await super().kill_session(name)
+
+    monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.02)
+    tmux = RecordingTmux(kill_stalls=0, screen="Claude Code\n")
+    error, outcome, _ = _run_failing_spawn(tmux, {
+        "objective": "Exercise a Claude readiness timeout", "session_name": "slow-boot",
+    }, provider="claude")
+
+    assert error.code == "boot_not_ready" and error.extra["readiness_reason"] == "timeout"
+    assert tmux.logged_before_kill is True
+    assert outcome["readiness_timed_out"] == 1
+    assert outcome["delivery_receipt"]["readiness_reason"] == "timeout"

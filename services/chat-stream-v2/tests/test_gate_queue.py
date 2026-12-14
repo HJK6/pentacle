@@ -293,7 +293,7 @@ def test_authorization_status_and_argument_fields(tmp_path):
                 await h.ask(pid, **args)
         with pytest.raises(ValueError, match="gate_request_unauthorized"):
             await h.call("poll", {**a, "secret": "wrong"}, LOCAL)
-        for verb in ("move", "hold", "resume", "approve", "cancel", "quiet_add", "quiet_remove"):
+        for verb in ("move", "hold", "resume", "approve", "quiet_add", "quiet_remove"):
             with pytest.raises(ValueError, match="gate_unauthorized"):
                 await h.call(verb, {"id": a["id"]} if verb != "quiet_add" else {}, h.worker)
         with pytest.raises(ValueError, match="gate_unauthorized"):
@@ -302,6 +302,26 @@ def test_authorization_status_and_argument_fields(tmp_path):
         assert (await h.call("status", auth=h.worker))["queue"][0]["id"] == a["id"]
         assert await h.row(a) == before
         assert await h.sql("SELECT * FROM gate_poll_clock") == []
+    run(tmp_path, scenario)
+
+
+def test_booker_cancels_only_its_own_gate(tmp_path):
+    async def scenario(h):
+        h.sample()
+        running, waiting, third = await h.ask(101), await h.ask(102), await h.ask(103)
+        assert (await h.poll(running))["state"] == "granted"
+        other = await h.store.open_session("fixture", "other", provider="claude")
+        other_auth = {**h.worker, "stream_id": "fixture:other", "session_generation": other["session_generation"]}
+        for request in (running, waiting):
+            with pytest.raises(ValueError, match="^gate_unauthorized$"):
+                await h.call("cancel", {"id": request["id"], "reason": "not mine"}, other_auth)
+        assert await h.call("cancel", {"id": waiting["id"], "reason": "superseded"}, h.worker) == {
+            "id": waiting["id"], "state": "cancelled"}
+        assert await h.call("cancel", {"id": running["id"], "reason": "superseded"}, h.worker) == {
+            "id": running["id"], "state": "cancelling"}
+        assert (await h.row(waiting))["end_cause"] == "cancelled"
+        # The front desk keeps its powers over any request.
+        assert (await h.control("cancel", third, reason="desk"))["state"] == "cancelled"
     run(tmp_path, scenario)
 
 
