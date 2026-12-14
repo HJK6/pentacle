@@ -467,7 +467,10 @@ class GateQueue:
                             result = self._ask(conn, resource, args, actor, processes, now)
                         elif action == "quiet_remove":
                             result = self._quiet_remove(conn, args, actor, auth.get("session_generation"), privileged)
-                        elif privileged:
+                        elif privileged or action == "cancel" and (
+                                self._row(conn, _text(args, "id", limit=128)) or {"owner_stream": None}
+                        )["owner_stream"] == actor:
+                            # The booker may cancel its own request.
                             result = self._control(conn, resource, action, args, now)
                         else:
                             raise ValueError("gate_unauthorized")

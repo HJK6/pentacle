@@ -2993,7 +2993,8 @@ def prompt_ask(args: argparse.Namespace) -> int:
         if kind == "prompt.ask.held" and not getattr(args, "await_answer", False):
             print(json.dumps(response, separators=(",", ":")))
             return 75
-        while kind == "prompt.ask.held" and time.monotonic() < deadline:
+        # A question routed to the front desk has no ruling to wait on.
+        while kind == "prompt.ask.held" and not response.get("routed_to") and time.monotonic() < deadline:
             time.sleep(min(0.2, max(0, deadline - time.monotonic())))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
