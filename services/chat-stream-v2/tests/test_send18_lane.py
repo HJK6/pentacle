@@ -53,6 +53,7 @@ def test_provisioning_form_matches_lane_admission():
         _prompt_requested = staticmethod(SpawnCtl._prompt_requested)
         _provisioning_form = SpawnCtl._provisioning_form
         _provisioning_applies = SpawnCtl._provisioning_applies
+        _question_admission = SpawnCtl._question_admission
 
     owner = Owner()
     prompts = [{}, {"initial_prompt": ""}, {"initial_prompt": "work"}, {"brief": "work"}]

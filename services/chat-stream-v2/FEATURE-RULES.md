@@ -98,5 +98,11 @@ adds its group to `FEATURE_GROUPS`, as for `thread_ledger:ThreadLedger.write`.
 
 The heartbeat owns `desk_heartbeat:DeskHeartbeat.write` for native timer receipts, the silence notice and the fleet checks' state, evidence and notices. Fleet checks hold no writer caller of their own; the guidance check's write runs in that same transaction.
 
+The question guard owns `question_guard:QuestionGuard.write` for its bindings, decisions and handoff
+transfers in `kv`; a schedule's binding commits inside `WindowSchedule.schedule_insert`'s transaction.
+Its reads that decide an admission, disposition or copy, and its reads inside `prompt.*` and
+`notification.*` verbs, which hold Notify's host-transfer lock, stay on the writer through that caller.
+The scheduler's pending-binding scan and `schedule get`'s guard readback use the feature reader.
+
 The retro and guidance desk verbs own `retro_guidance_rpc:RetroGuidance.write`. Its reads run on the feature reader and
 its tables are created through that caller at boot, before the verbs or the guidance notice guard are served.

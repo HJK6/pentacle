@@ -5536,6 +5536,9 @@ class Server:
             "question_id": question_id,
             "text": body,
             "_auth_context": {**auth, "assistant_composite_question_answer_proxy": True},
+            # The operator's own authenticated reply is the answer's source.
+            "_answer_source": {"message_id": request_id, "body": body, "verified": True,
+                               "route": "assistant_composite_reply"},
         })
         return {"ok": bool(str(reply.get("type") or "").endswith(".ok")), "reply": reply}
 

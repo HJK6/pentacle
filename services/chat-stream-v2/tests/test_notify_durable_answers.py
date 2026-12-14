@@ -333,3 +333,44 @@ def test_busy_claude_queued_answer_obtains_durable_proof_once(tmp_path, padded):
             await queue.drain_once(force=True)
             assert len(provider.pastes) == 1
     asyncio.run(run())
+
+
+# ---- the verified chat source survives consumption and restart (spec_pentacle__chat_answer_dependency_2026_12) ----
+
+import question_guard_support as qg  # noqa: E402
+
+
+def test_verified_source_and_body_survive_consumption_and_restart(tmp_path):
+    async def go():
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            qid = question["question_id"]
+            reply = await qg.insert_schedule(s.surface, qid, question_permit_value="approve")
+            body = "approve, but keep the advisor on final review"
+            source = await qg.seed_operator_message(s.store, body, optimistic_id="optimistic-chat-1")
+            # The recorded message alias resolves to the same canonical message.
+            answered = await qg.relay_answer(s.notify, qid, text=body, source="optimistic-chat-1")
+            assert answered["type"] == "prompt.answer.ok", answered
+            await s.notify._db.call("consume_answered_agent_question_for_notification", question["notification_id"])
+            path = s.notify._db._path
+            await s.notify.stop()
+            reopened = Notify(path, notice_store=s.store)
+            await reopened.start()
+            try:
+                consumed = await reopened._db.call("get_agent_question", qid)
+                assert consumed["state"] == "consumed"
+                assert consumed["answer"]["custom_text"] == body
+                stored = consumed["answer"]["source"]
+                assert stored["message_id"] == source and stored["body"] == body
+                assert stored["relay_stream_id"] == qg.OWNER and stored["verified"] is True
+                assert stored["alias"] == "optimistic-chat-1" and stored["message_id"] != answered["request_id"]
+                guard = qg.wire_guard(s.store, reopened, s.surface)
+                permit = await qg.disposition(reopened, qid, source=source, action_sha256=qg.action_sha(reply),
+                                              decision="permit", reason="advisor kept on final review")
+                assert permit["type"] == "prompt.disposition.ok", permit
+                assert guard is not None
+            finally:
+                await reopened.stop()
+                s.notify = Notify(path)
+                await s.notify.start()
+    asyncio.run(go())

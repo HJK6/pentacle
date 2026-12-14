@@ -2211,6 +2211,25 @@
     "not_applicable": null
   },
   {
+    "command": "prompt disposition",
+    "argv": [
+      "prompt",
+      "disposition",
+      "fixture",
+      "--source-message-id",
+      "fixture",
+      "--action-sha256",
+      "fixture",
+      "--decision",
+      "permit",
+      "--reason",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.prompt_disposition",
+    "network_entry": "prompt_disposition_once",
+    "not_applicable": null
+  },
+  {
     "command": "prompt cancel",
     "argv": [
       "prompt",
