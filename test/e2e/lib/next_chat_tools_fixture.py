@@ -84,9 +84,9 @@ def install(Server, UIVerbs, VerbError, scratch):
     durable = {}
     echo_number = 12000
 
-    async def send(self, msg):
+    async def send(self, msg, **options):
         if not target(msg) or not str(msg.get('text') or '').startswith('Chat tools '):
-            return await original_send(self, msg)
+            return await original_send(self, msg, **options)
         record('send', msg)
         text = msg['text']
         request_id = msg['request_id']

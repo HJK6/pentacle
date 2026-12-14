@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 import hashlib
 import json
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 import uuid
 
 import pytest
@@ -51,8 +51,9 @@ class RuleHarness(_Harness):
 
 
 @asynccontextmanager
-async def rule_fixture(tmp_path):
+async def rule_fixture(tmp_path, *, error_alerts=False):
     harness = RuleHarness(tmp_path)
+    notify = None
     try:
         await harness.start(front_desk=True)
         server = harness.server
@@ -72,11 +73,24 @@ async def rule_fixture(tmp_path):
         harness.paste_options = []
         harness.tmux.paste = record_paste
         _, envelope = server.operator_credential_registry.issue("pentacle")
+        if error_alerts:
+            # Same composition as main.py: the send handler is swapped for the error-alert wrapper.
+            from alerts import Alerts
+            from notify import Notify
+            from outbound_notices import OutboundNoticeQueue
+            queue = OutboundNoticeQueue(harness.store, harness.comms)
+            notify = server.notify = Notify(str(tmp_path / "notifications.db"), comms=harness.comms,
+                                            sessions=harness.sessions, notice_store=harness.store, outbound=queue)
+            await notify.start()
+            server.blobs = Mock(abort_connection=AsyncMock())
+            await server.configure_error_alerts(queue, Alerts(harness.store))
         await server.bind()
         yield harness, envelope
     finally:
         if harness.server is not None:
             await harness.server.close()
+        if notify is not None:
+            await notify.stop()
         harness.store.stop()
 
 
@@ -182,6 +196,31 @@ def test_only_direct_registered_operator_stamps_the_first_admission(tmp_path):
             assert stamped["actor_stream_id"] == principal
             assert stamped.get("operator_origin") == ORIGIN
             assert (await input_row(h, "other")).get("operator_origin") == ORIGIN
+
+    asyncio.run(run())
+
+
+def test_operator_origin_survives_the_installed_error_alert_send_wrapper(tmp_path):
+    async def run():
+        async with rule_fixture(tmp_path, error_alerts=True) as (h, envelope), operator(h, envelope) as socket:
+            # Production wiring replaced the registered send handler; dispatch must still pass admission.
+            assert h.server.handlers["send"] != h.server._on_send
+            credential_id = operator_auth.decode_envelope(envelope)["credential_id"]
+            assert (await admit(socket))["type"] == "send.result"
+            row = await input_row(h, MESSAGE_ID)
+            assert row["operator_origin"] == ORIGIN
+            assert row["actor_stream_id"] == "operator:" + credential_id
+            assert json.loads(row["route_json"])["admission_mode"] == "direct_primary"
+            # Everything that is not a registered operator still stores no origin.
+            _, scoped = h.server.operator_credential_registry.issue("pentacle-mobile", scope={"stream": COMPOSITE_CHAT})
+            async with operator(h, scoped) as client:
+                assert (await admit(client, "scoped"))["type"] == "send.result"
+            async with seat(h, SENDER) as sender:
+                h.server._seat_operator_authority = True
+                assert (await sender("send", to_stream_id=COMPOSITE_CHAT, text=WORDS, msg_id="elevated"))["type"] == "send.result"
+                h.server._seat_operator_authority = False
+            for identity in ("scoped", "elevated"):
+                assert (await input_row(h, identity))["operator_origin"] is None
 
     asyncio.run(run())
 

@@ -1078,6 +1078,7 @@ async def run(args: argparse.Namespace) -> int:
     question_guard = QuestionGuard(store=store, notify=notify)
     notify.question_guard = spawnctl.question_guard = window_schedule.question_guard = question_guard
     server.thread_ledger.questions_path = args.notifications_db
+    notify.thread_ledger = server.thread_ledger
     work_lanes.open_questions = notify.open_questions_by_spec
     work_lanes.open_goal_questions = notify.open_goal_questions
 

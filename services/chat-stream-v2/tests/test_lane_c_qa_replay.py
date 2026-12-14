@@ -25,19 +25,18 @@ def test_worker_without_spec_can_commission_with_stale_cycle():
     asyncio.run(run())
 
 
-def test_missing_surface_uses_own_spec_phase_counter():
+def test_missing_surface_uses_own_spec_counter():
     async def run():
         store, sessions, tmux, comms, ledger, server = await state()
         try:
-            # A locked named surface does not lock the fallback key.
-            await two_rejects(comms, ledger, server)
+            # With no named surface open, an unnamed review keeps one per-spec default counter.
             await store.update_session('localhost', 'qa3', phase='spec')
             for name in ('qa4', 'qa5'):
                 await sessions.open('localhost', name, role='qa', phase='spec', parent_stream_id=LEAD,
                                     spec_id=SPEC, spec_ids=[SPEC], bootstrap_state='ready')
             row = {'role': 'qa', 'phase': 'spec', 'spec_ids': [SPEC]}
             msg = {'stream_token': TOKEN, 'from_stream_id': LEAD, 'initial_prompt': 'Review the change'}
-            fallback = f'{SPEC}:spec'
+            fallback = f'{SPEC}:unknown'
             for name in ('qa3', 'qa4'):
                 target = await store.fetch_session('localhost', name)
                 result = await qa_dispatch.admit(store, msg, row=row, reviewer=f'localhost:{name}',

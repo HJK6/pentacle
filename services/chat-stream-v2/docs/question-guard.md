@@ -9,7 +9,10 @@ One open question can hold one dependent start: a one-shot schedule or a direct 
 - **Binding** (sessions.db `kv`):
   - Keys are `question_guard:schedule:<schedule_id>` or `question_guard:spawn:<idempotency key>`. A reverse index `question_guard:question:<question_id>` lists the bindings for a question.
   - A schedule's binding is written in the same transaction as the schedule row. The guard fields are part of the request payload, so they are covered by its idempotency.
-  - A binding holds the question, the logical action and its digest, owner, generation and epoch, the permit value, the optional token, the option snapshot and the decision.
+  - A binding holds the question, the logical action and its digest, owner, generation and epoch, the permit value, the optional token, the requested terms, the option snapshot and the decision.
+  - The logical action (`logical_action`, schema `question_guard_v2`) is every request field the spawn path acts on (`ACTION_FIELDS`: host, provider, model, effort and their requested forms, profile and catalog, command, session name, folder, account, resume session, role, phase, objective, lineage and handoff flags, spec and lane, visibility, watch and self-close, provisioning, QA, target SHA and pool override), each under its own name, plus a SHA-256 of each inline brief field and the brief blob SHA. Identity, auth, provenance and the guard terms are left out; `test_question_guard_bindings.py` lists each exclusion and fails when the spawn path reads a field that is neither bound nor excluded.
+  - A direct start is admitted only when the request matches its binding exactly: the same question, action digest and requested permit value and token, from the binding's current owner seat and, when recorded, its generation. Anything else is `question_guard_conflict`. A blank question ID, or a permit value or token without a question, is `question_guard_invalid` in the CLI, the spawn path and the schedule insert; it never starts unguarded.
+  - A `question_guard_v1` binding predates the full digest. A direct start bound by one is refused (`question_guard_conflict`) and it cannot be succeeded; the seat asks a new question. A v1 schedule binding keeps working, because its row and binding were committed together and the fire is built only from the row.
 
 ## The two-file handoff
 

@@ -39,11 +39,30 @@ from sessions import VerbError
 SCHEDULE_PREFIX = "question_guard:schedule:"
 SPAWN_PREFIX = "question_guard:spawn:"
 QUESTION_PREFIX = "question_guard:question:"
-SCHEMA = "question_guard_v1"
+#: v2 binds the whole spawn request (spec_pentacle__question_guard_digest_fields_2026_12).
+#: A v1 binding's digest left fields out, so a direct start bound by one is never
+#: admitted again and cannot be succeeded: the seat asks a new question.
+SCHEMA = "question_guard_v2"
 SCHEDULER_ACTOR = "daemon:scheduler"
 _SCHEDULE_KEY = re.compile(r"schedule:(sched-[0-9a-f]+):\d+")
 _OPEN = {"open"}
 _ANSWERED = {"answered", "consumed"}
+GUARD_FIELDS = ("question_id", "question_permit_value", "question_confirm_token")
+#: Every request field the spawn path acts on: where and how the seat runs, what
+#: it is told, its account, folder, resume source, lineage, lane, assignment,
+#: visibility, lifecycle and admission terms. Identity, auth, provenance and the
+#: guard terms stay out; admit_spawn checks the terms and the asking seat itself.
+ACTION_FIELDS = (
+    "host", "target_host", "provider", "requested_provider", "model", "requested_model",
+    "effort", "requested_effort", "schema", "spawn_profile", "catalog_version", "resolution_source",
+    "command", "session_name", "cwd", "account", "resume_session_id", "role", "phase", "objective",
+    "parent_stream_id", "handoff", "handoff_from_stream_id", "confirm_model_change", "reparent_children",
+    "spec_id", "spec_ids", "lane_id", "visibility", "no_watch", "self_close_on_completion",
+    "provision_only", "disposition_waived_reason", "qa_spec_id", "qa_surface", "qa_cycle", "target_sha",
+    "pool_override_reason", "pool_authority_ref", "initial_prompt_blob_sha",
+)
+#: Inline brief sources, bound by digest; the spawn path reads the first present.
+PROMPT_FIELDS = ("prompt", "brief", "initial_prompt")
 
 
 def _now() -> str:
@@ -67,23 +86,32 @@ def normalize(text: str) -> str:
 
 
 def logical_action(msg: dict[str, Any]) -> dict[str, Any]:
-    """The fields that name one dependent start, for its digest."""
-    spec_ids = msg.get("spec_ids") or ([msg["spec_id"]] if msg.get("spec_id") else [])
-    prompt = msg.get("initial_prompt")
-    text = lambda *keys: next((str(msg[k]) for k in keys if msg.get(k) not in (None, "")), "")  # noqa: E731
-    return {
-        "host": text("target_host", "host"), "provider": text("requested_provider", "provider"),
-        "model": text("requested_model", "model"), "effort": text("requested_effort", "effort"),
-        "role": text("role"), "phase": text("phase"), "objective": text("objective"),
-        "command": text("command"), "parent_stream_id": text("parent_stream_id"),
-        "handoff_from_stream_id": text("handoff_from_stream_id"),
-        "spec_ids": sorted(str(s) for s in spec_ids),
-        "prompt_sha256": hashlib.sha256(str(prompt).encode("utf-8")).hexdigest() if prompt else "",
-    }
+    """The fields that name one dependent start, for its digest. Each field keeps its
+    own value (no alias falls back to another); a missing or empty one is omitted."""
+    action: dict[str, Any] = {k: msg[k] for k in ACTION_FIELDS if msg.get(k) not in (None, "")}
+    if isinstance(action.get("spec_ids"), (list, tuple)):
+        action["spec_ids"] = [str(s) for s in action["spec_ids"]]
+    for key in PROMPT_FIELDS:
+        if msg.get(key) is not None:
+            action[key + "_sha256"] = hashlib.sha256(str(msg[key]).encode("utf-8")).hexdigest()
+    return json.loads(_compact(action))  # the stored form: JSON values only
 
 
 def action_digest(action: dict[str, Any]) -> str:
     return hashlib.sha256(_compact(action).encode("utf-8")).hexdigest()
+
+
+def guard_terms(msg: dict[str, Any]) -> dict[str, str | None]:
+    """The requested permit value and confirmation token, as one binding records them."""
+    value = lambda key: None if msg.get(key) in (None, "") else str(msg[key])  # noqa: E731
+    return {"permit_value": value("question_permit_value"), "confirm_token": value("question_confirm_token")}
+
+
+def _owned_by(binding: dict[str, Any], actor: str, generation: str) -> bool:
+    """The current asking owner: its seat, and its generation when one was recorded."""
+    owner_generation = str(binding.get("owner_generation") or "")
+    return bool(actor) and actor == binding["owner_stream_id"] and (
+        not owner_generation or generation == owner_generation)
 
 
 def answer_identity(question: dict[str, Any]) -> str:
@@ -190,12 +218,10 @@ class QuestionGuard:
                             question_id=question_id)
         options = [{"value": str(o["value"]), "label": str(o.get("label") or "")}
                    for o in envelope.get("options") or [] if isinstance(o, dict) and isinstance(o.get("value"), str)]
-        permit = msg.get("question_permit_value")
-        permit = None if permit in (None, "") else str(permit)
+        terms = guard_terms(msg)
+        permit, token = terms["permit_value"], terms["confirm_token"]
         if permit is not None and permit not in {o["value"] for o in options}:
             raise VerbError("question_guard_invalid", "the permit value must be one of the question's options")
-        token = msg.get("question_confirm_token")
-        token = None if token in (None, "") else str(token)
         if token is not None:
             names = {normalize(o[k]) for o in options for k in ("value", "label") if o[k]}
             if permit is None or not normalize(token) or normalize(token) in names:
@@ -206,7 +232,7 @@ class QuestionGuard:
             "schema": SCHEMA, "question_id": question_id, "question_state": question.get("state"),
             "question_created_at": question.get("created_at"), "action": action,
             "action_sha256": action_digest(action), "owner_stream_id": actor, "owner_generation": generation or None,
-            "owner_epoch": 1, "permit_value": permit, "confirm_token": token, "options": options,
+            "owner_epoch": 1, "permit_value": permit, "confirm_token": token, "terms": terms, "options": options,
             "answer": question.get("answer") if isinstance(question.get("answer"), dict) else None,
             "answer_identity": answer_identity(question) if question.get("state") in _ANSWERED else None,
         }
@@ -234,7 +260,8 @@ class QuestionGuard:
             source = answer.get("source") if isinstance(answer.get("source"), dict) else {}
             if (len(others) != 1 or (prior.get("decision") or {}).get("decision") != "deny"
                     or (prior.get("decision") or {}).get("basis") != "disposition"
-                    or prior.get("predecessor_action_sha256") or template["question_state"] not in _ANSWERED
+                    or prior.get("predecessor_action_sha256") or prior.get("schema") != SCHEMA
+                    or template["question_state"] not in _ANSWERED
                     or source.get("verified") is not True or _prose(answer) is None
                     or prior["action_sha256"] == template["action_sha256"]):
                 raise VerbError("question_guard_conflict", "this question already guards an action",
@@ -245,7 +272,7 @@ class QuestionGuard:
                             question_id=question_id)
         binding = {key_: template[key_] for key_ in (
             "schema", "question_id", "action", "action_sha256", "owner_stream_id", "owner_generation",
-            "owner_epoch", "permit_value", "confirm_token", "options")}
+            "owner_epoch", "permit_value", "confirm_token", "terms", "options")}
         binding.update({"key": key, "predecessor_action_sha256": predecessor, "bound_at": _now(),
                         "decision": None, "transfers": []})
         if predecessor is not None:
@@ -355,15 +382,20 @@ class QuestionGuard:
         """Refuse a guarded start until its committed decision permits it."""
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         question_id = str(msg.get("question_id") or "").strip()
+        if not question_id and any(msg.get(field) is not None for field in GUARD_FIELDS):
+            # A blank question, or guard terms without one, never starts unguarded.
+            raise VerbError("question_guard_invalid", "a guarded start names one question; "
+                            "an empty question or a permit or token without one is refused")
         if question_id:
             stable = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
             actor = str(auth.get("stream_id") or "") if auth.get("token_verified") is True else ""
+            generation = str(auth.get("session_generation") or "")
             if not stable or not actor:
                 raise VerbError("question_guard_invalid", "a guarded spawn needs a stable request and a seat owner")
             key = SPAWN_PREFIX + stable
             binding = await self._binding(key)
             if binding is None:
-                template = await self.prepare_binding(msg, actor=actor, generation=str(auth.get("session_generation") or ""))
+                template = await self.prepare_binding(msg, actor=actor, generation=generation)
 
                 def op(conn):
                     conn.execute("BEGIN IMMEDIATE")
@@ -375,9 +407,16 @@ class QuestionGuard:
                         conn.rollback()
                         raise
                 binding = await self.write(op)
-            elif (binding["question_id"] != question_id
-                  or binding["action_sha256"] != action_digest(logical_action(msg))):
-                raise VerbError("question_guard_conflict", "this request is already bound to another action")
+            # A retry, or a concurrent first request, must be the bound request exactly.
+            if binding.get("schema") != SCHEMA:
+                raise VerbError("question_guard_conflict", "this start was bound before the guard covered "
+                                "its whole request; ask a new question", question_id=binding["question_id"])
+            if (binding["question_id"] != question_id
+                    or binding["action_sha256"] != action_digest(logical_action(msg))
+                    or binding.get("terms") != guard_terms(msg)
+                    or not _owned_by(binding, actor, generation)):
+                raise VerbError("question_guard_conflict", "this request is already bound to another action",
+                                question_id=binding["question_id"])
         else:
             match = _SCHEDULE_KEY.fullmatch(str(msg.get("idempotency_key") or ""))
             if not match or auth.get("service_actor") != SCHEDULER_ACTOR:
@@ -501,9 +540,7 @@ class QuestionGuard:
         actor = str(auth.get("stream_id") or "") if auth.get("token_verified") is True else ""
 
         def authorized(b: dict[str, Any]) -> bool:
-            generation = str(b.get("owner_generation") or "")
-            return bool(actor) and actor == b["owner_stream_id"] and (
-                not generation or str(auth.get("session_generation") or "") == generation)
+            return _owned_by(b, actor, str(auth.get("session_generation") or ""))
         if not authorized(binding):
             raise VerbError("question_unauthorized", "only the current asking owner records a disposition")
         question = await self._question_for(question_id)
