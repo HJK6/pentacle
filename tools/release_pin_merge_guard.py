@@ -158,7 +158,7 @@ def open_pin(state, pin_file, raw):
         _sync_dir(pin_file.parent)
 
 
-def land(state, repo, pr, head):
+def land(state, repo, pr, head, body=None):
     if repo.casefold() != REPO.casefold() or pr < 1 or not _matches(SHA, head):
         raise Refusal("release_pin_invalid_target")
     with _lock(state):
@@ -170,8 +170,9 @@ def land(state, repo, pr, head):
         if binding["headRefOid"] != head:
             raise Refusal("release_pin_head_mismatch")
         try:
+            body_args = [] if body is None else ["--body", body]
             return subprocess.run(["gh", "pr", "merge", str(pr), "-R", REPO, "--merge",
-                                   "--match-head-commit", head], timeout=MERGE_SECONDS).returncode
+                                   "--match-head-commit", head, *body_args], timeout=MERGE_SECONDS).returncode
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Refusal("release_pin_merge_unconfirmed") from exc
 
@@ -235,6 +236,7 @@ def main(argv=None):
     land_parser.add_argument("--repo", required=True)
     land_parser.add_argument("--pr", type=int, required=True)
     land_parser.add_argument("--head", required=True)
+    land_parser.add_argument("--body", help="merge commit body, passed to gh unchanged")
     sub.add_parser("open").add_argument("--pin-file", type=Path, required=True)
     close = sub.add_parser("close")
     close.add_argument("--pin-file", type=Path, required=True)
@@ -245,7 +247,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.action == "land":
-            return land(args.state_dir, args.repo, args.pr, args.head)
+            return land(args.state_dir, args.repo, args.pr, args.head, args.body)
         if args.action == "open":
             open_pin(args.state_dir, args.pin_file, sys.stdin.buffer.read())
         else:
