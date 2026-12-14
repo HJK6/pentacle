@@ -563,6 +563,25 @@ def test_one_launcher_cannot_queue_on_two_runners_and_peer_windows_are_removed_b
     run(tmp_path, scenario)
 
 
+def test_quiet_claim_owner_is_refused_on_a_peer_runner_before_any_row(tmp_path):
+    async def scenario(h):
+        owner = h.worker["stream_id"]
+        claim = {"daily": "01:00-02:00", "reason": "restart", "owner": owner}
+        assert await refused(h.call("quiet_add", {**claim, "host": PEER})) == "gate_quiet_owner_peer"
+        assert await h.sql("SELECT id FROM gate_quiet_windows") == []
+        assert await h.sql("SELECT id FROM gate_quiet_claim_owners") == []
+
+        local = await h.call("quiet_add", {**claim, "host": "fixture"})
+        assert local["owner_stream"] == owner
+        peer = await h.call("quiet_add", {"daily": "01:00-02:00", "reason": "peer", "host": PEER})
+        assert await refused(h.call("quiet_remove", {"id": peer["id"]}, h.worker)) == "gate_unauthorized"
+        assert (await h.call("quiet_remove", {"id": local["id"]}, h.worker))["removed"]
+        assert (await h.call("quiet_remove", {"id": peer["id"]}))["removed"]
+        assert await h.sql("SELECT id FROM gate_quiet_windows") == []
+        assert await h.sql("SELECT id FROM gate_quiet_claim_owners") == []
+    run(tmp_path, scenario)
+
+
 def test_hostname_override_matches_a_differently_named_peer(tmp_path):
     async def scenario(h):
         h.peers.config = {PEER: {"profiles": [PROFILE], "hostname": "PeerBox.local"}}
