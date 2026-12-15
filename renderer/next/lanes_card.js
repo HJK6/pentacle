@@ -1,7 +1,7 @@
 'use strict';
 
 const { projectDotAt } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
-const { readableHours, readableStopWord } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
+const { readableAge, readableDay, readableHours, readableItemStage, readableSentence, readableStopWord } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
 
 // Drawing of the lanes card's first page and a lane's page: the phone's `LaneCard`, project group and road of stops, in the
 // card's own DOM. The view models come from `lanes.js`; this file only draws them and carries each element's test id.
@@ -198,7 +198,7 @@ function stopLine(stop) {
   };
 }
 
-/** One item in hand under a lead goal: its title and stage. Pressing it opens the item's page. */
+/** One item in hand under a lead goal, as the phone's `ItemRow`: title, age, stage and one sentence. Pressing it opens the item's page. */
 function itemRow(doc, parent, member, row, stop, laneId) {
   const item = el(doc, 'article', `next-lanes-member next-lanes-member-${row.kind}`, parent);
   const mark = el(doc, 'span', `next-lanes-member-mark next-lanes-member-mark-${row.kind}`, item);
@@ -210,6 +210,12 @@ function itemRow(doc, parent, member, row, stop, laneId) {
   title.dataset.specTitle = member.title || member.spec_id;
   if (stop.goalId) title.dataset.goalId = stop.goalId;
   title.dataset.goalTitle = stop.goal.title;
+  const right = row.kind === 'done' ? readableDay(member.progress_at) : readableAge(member.progress_at);
+  if (right) el(doc, 'span', 'next-lanes-member-age', item).textContent = right;
+  const stage = readableItemStage(member);
+  if (stage) el(doc, 'span', 'next-lanes-member-stage', item).textContent = stage;
+  const sentence = readableSentence(member);
+  if (sentence) el(doc, 'div', `next-lanes-member-line${row.kind === 'needs' || row.kind === 'blocked' ? ' attention' : ''}`, item).textContent = sentence;
   return item;
 }
 

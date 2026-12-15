@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const { mountLanesCard, buildLanesViewModel } = require('../renderer/next/lanes');
 const { normalizeWorkLanesInventory } = require('../pentacle-chat-core/src/services/workLanes.ts');
-const { readableCardGoals, readableDots, readableHomeCounts, readableLaneWord, readableLeadGoals, readableStopWord } = require('../pentacle-chat-core/src/services/readableLanes.ts');
+const { readableAge, readableItemStage, readableSentence, readableCardGoals, readableDots, readableHomeCounts, readableLaneWord, readableLeadGoals, readableStopWord } = require('../pentacle-chat-core/src/services/readableLanes.ts');
 const { laneInputs } = require('../renderer/next/lanes_input');
 const frame = require('./fixtures/lanes_input_frame.json');
 const expected = require('./fixtures/lanes_input_expected.json');
@@ -192,6 +192,33 @@ test('lane page: lead goals come from readableLeadGoals with a ring at 36, a bar
     assert.equal(stop.querySelector('.next-lanes-stopbody') !== null, isLead, `${id} body`);
   }
   assert.equal(item.root.querySelector('.next-lanes-hero .next-lanes-mk').style.width, '34px');
+  done(item);
+});
+
+test('lane page: an item in hand is the phone\'s ItemRow: title, age on the right, the stage, and one sentence that is yellow when it needs you or is blocked', () => {
+  const members = [
+    { spec_id: 'spec_w', title: 'Working item', goal_id: GID.a, status: 'in_progress', lead_seat: 'seat-1', progress_at: '2026-12-15T04:00:00Z', status_line: 'Writing the tests' },
+    { spec_id: 'spec_b', title: 'Blocked item', goal_id: GID.a, status: 'blocked', blocked_line: 'the review', progress_at: '2026-12-15T05:30:00Z' },
+  ];
+  const inventory = roadInventory();
+  const reply = { type: 'work_lanes.show.ok', lane: { lane_id: 'wl-road' }, projection: { lane_id: 'wl-road', goals: roadLane().goals, members: [], members_total: 0, goal_classes: 'wmbqqd', goal_road: 'wmbqqd', goal_counts: [2, 1, 2, 1] }, members, members_total: members.length, detail_revision: 'rev' };
+  const held = { subscribe: () => () => {}, getRead: () => ({ status: 'held', reply }), requestMembers() {} };
+  const item = rig({ inventory, reads: held });
+  item.control.openLane('wl-road');
+  const model = buildLanesViewModel({ inventory, reads: held, route: { level: 'lane', laneId: 'wl-road' }, now: NOW });
+  const stop = model.stops.find(entry => entry.goalId === GID.a);
+  const ordered = model.items.get(stop).map(row => row.member.spec_id);
+  const rows = [...item.root.querySelectorAll(`[data-testid="next-lanes-stop-${GID.a}"] .next-lanes-hand .next-lanes-member`)];
+  assert.equal(rows.length, ordered.length, 'every item in hand is a row');
+  assert.ok(rows.length >= 1, 'a row is drawn');
+  for (const row of rows) {
+    const spec = row.querySelector('.next-lanes-member-title').dataset.specId;
+    const member = members.find(entry => entry.spec_id === spec);
+    assert.equal(row.querySelector('.next-lanes-member-age').textContent, readableAge(member.progress_at, Date.now()), `${spec} age`);
+    assert.equal(row.querySelector('.next-lanes-member-stage').textContent, readableItemStage(member), `${spec} stage`);
+    assert.equal(row.querySelector('.next-lanes-member-line').textContent, readableSentence(member), `${spec} sentence`);
+    assert.equal(row.querySelector('.next-lanes-member-line').classList.contains('attention'), member.status === 'blocked', `${spec} yellow`);
+  }
   done(item);
 });
 

@@ -265,7 +265,7 @@ function readFailure(read) {
   return !!read && read.status === 'failed';
 }
 
-function memberSections(members, expanded, keyPrefix, questions = {}) {
+function memberSections(members, expanded, keyPrefix, questions = {}, now = Date.now()) {
   const visible = asArray(members).filter(member => !readableDeprecated(member));
   const classified = visible.map((member, index) => ({ member, kind: readableItemKind(member), index }));
   return SECTION_ORDER.flatMap(section => {
@@ -273,6 +273,7 @@ function memberSections(members, expanded, keyPrefix, questions = {}) {
       member,
       title: member.title || null,
       stage: readableItemStage(member),
+      right: section.kind === 'done' ? readableDay(member.progress_at) : readableAge(member.progress_at, now),
       kind: section.kind,
       question: Number(member.open_questions && member.open_questions.count || 0) > 0 || questionsForSpec(questions, member.spec_id).length > 0,
       sentence: section.kind === 'later' || section.kind === 'done' ? readableQueuedLine(member) : readableSentence(member),
@@ -342,7 +343,7 @@ function laneDetailView(lane, reads, questions, now, expanded, inventory) {
       blockedCount: detailHeld && Number(stop.goal.blocked) > 0 ? Math.min(Number(stop.goal.blocked), Math.max(0, Number(stop.goal.total || 0) - Number(stop.goal.done || 0))) : 0,
       members: goalMembers,
       sections: isDefault && membersComplete
-        ? memberSections(goalMembers, expanded, `goal:${lane.lane_id}:default`, questions)
+        ? memberSections(goalMembers, expanded, `goal:${lane.lane_id}:default`, questions, now)
         : [],
     };
   });
@@ -404,7 +405,7 @@ function goalDetailView(lane, route, reads, questions, expanded, now) {
   const selectedMembers = members.reply
     ? members.members.filter(member => goalId ? member.goal_id === goalId : !member.goal_id)
     : [];
-  const sections = members.reply ? memberSections(selectedMembers, expanded, `goal:${lane.lane_id}:${goalId || 'default'}`, questions) : [];
+  const sections = members.reply ? memberSections(selectedMembers, expanded, `goal:${lane.lane_id}:${goalId || 'default'}`, questions, now) : [];
   return {
     level: 'goal',
     lane,
@@ -745,8 +746,9 @@ function appendMemberSections(doc, parent, sections, location = {}) {
           if (location.goalId) title.dataset.goalId = location.goalId;
           if (location.goalTitle) title.dataset.goalTitle = location.goalTitle;
         }
+        if (row.right) { const right = el(doc, 'span', 'next-lanes-member-age', item); right.textContent = row.right; }
         if (row.stage) { const stage = el(doc, 'span', 'next-lanes-member-stage', item); stage.textContent = row.stage; }
-        if (row.sentence) { const line = el(doc, 'div', 'next-lanes-member-line', item); line.textContent = row.sentence; }
+        if (row.sentence) { const line = el(doc, 'div', `next-lanes-member-line${row.kind === 'needs' || row.kind === 'blocked' ? ' attention' : ''}`, item); line.textContent = row.sentence; }
       }
       if (section.more) {
         const show = button(doc, `Show ${section.more} more`, `Show ${section.more} more`, 'next-lanes-show-more', wrapper, 'show-more');
