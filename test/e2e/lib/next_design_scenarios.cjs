@@ -1006,6 +1006,8 @@ async function loadBoard(ctx) {
     ctx.report.ok('E1 the screen’s picture and document are requested', first.includes('s5 picture') && first.includes('s5 document'), first.join(', '));
     ctx.report.ok('E1 pictures of other screens are thumbnails', first.filter(name => !name.startsWith('s5 ')).every(name => name.endsWith('thumbnail')), first.join(', '));
     await check(ctx, 'E1 the screen is sharp', sharp);
+    // A thumbnail the browser cannot decode is not kept in its cache, so the reopen below would ask for it again.
+    await check(ctx, 'E1 every thumbnail drawn decodes', `(() => { const drawn = [...document.querySelectorAll('.design-screen img.design-still:not(.design-still-full)')]; return drawn.length >= 20 && drawn.every(image => image.complete && image.naturalWidth > 0); })()`);
 
     fetched.length = 0; pending.clear();
     zero = Date.now(); zeroOpen = 2;
