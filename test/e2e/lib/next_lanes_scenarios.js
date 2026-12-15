@@ -74,18 +74,19 @@ async function backToLanes(ctx) {
 }
 
 function rowSelector(laneId) {
-  return `.next-lanes-row-open[data-lane-id="${laneId}"]`;
+  return `.next-lanes-card[data-lane-id="${laneId}"]`;
 }
 
 async function rowState(ctx, laneId) {
   return ctx.session.eval(`(() => {
     const button = document.querySelector(${sel(rowSelector(laneId))});
-    const row = button?.closest('.next-lanes-row');
+    const row = button?.closest('.next-lanes-card-wrap');
     return row ? {text:row.textContent, marks:row.querySelectorAll('.next-lanes-question-mark').length,
-      attention:[...row.querySelectorAll('.next-lanes-attention')].map(x=>({text:x.textContent.trim(),
-        title:x.querySelector('.next-lanes-attention-goal')?.textContent.trim() || '',
-        reason:x.querySelector('.next-lanes-attention-reason')?.textContent.trim() || ''})),
-      more:row.querySelector('.next-lanes-more')?.textContent.trim() || null,
+      attention:[...row.querySelectorAll('.next-lanes-gline')].map(x=>({text:x.textContent.trim(),
+        title:x.querySelector('.gl')?.textContent.trim() || '',
+        reason:x.querySelector('.gm')?.textContent.trim() || '', kind:x.querySelector('.next-lanes-nr')?.dataset.kind || ''})),
+      more:row.querySelector('.next-lanes-gmore')?.textContent.trim() || null,
+      state:row.querySelector('.next-lanes-goals-state')?.textContent.trim() || null,
       retry:!!row.querySelector('.next-lanes-retry'), goalsNeeded:row.dataset.goalsReadNeeded || null} : null;
   })()`);
 }
@@ -93,8 +94,8 @@ async function rowState(ctx, laneId) {
 async function stopState(ctx) {
   return ctx.session.eval(`([...document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open')]).map(button => ({
     goalId:button.dataset.goalId || null,
-    number:button.querySelector('.next-lanes-stop-number')?.textContent.trim() || null,
-    title:button.querySelector('.next-lanes-stop-title')?.textContent.trim() || '',
+    number:button.querySelector('.next-lanes-nr b')?.textContent.trim() || null,
+    title:button.querySelector('.gt')?.textContent.trim() || '',
     isDefault:button.dataset.defaultGoal === 'true',
   }))`);
 }
@@ -196,7 +197,11 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
     parkedBefore:!!document.querySelector(${sel(rowSelector(F.PARKED_ID))}),
     otherRailBadges:[...document.querySelectorAll('.rail-button')].filter(button=>!String(button.getAttribute('aria-label')||'').startsWith('Questions')
       && (button.hasAttribute('data-count')||!!button.querySelector('[data-count]'))).map(button=>button.getAttribute('aria-label')),
-    rootControls:document.querySelectorAll('.next-lanes-row .next-lanes-stop-number,.next-lanes-row .next-lanes-stop-counts,.next-lanes-row .next-lanes-progress').length})`);
+    rootControls:document.querySelectorAll('.next-lanes-card .next-lanes-stop-counts,.next-lanes-card .next-lanes-progress').length,
+    counts:document.querySelector('[data-testid="next-lanes-counts"]')?.textContent||null,
+    map:!!document.querySelector('[data-testid="next-lanes-map"]'),
+    mapWidth:document.querySelector('[data-testid="next-lanes-map"]')?.getBoundingClientRect().width||0,
+    cardWidth:document.querySelector('.lanes-card')?.getBoundingClientRect().width||0})`);
   check(ctx, 'seven icon rail controls and desktop lanes default', rail.lanesVisible
     && rail.labels[0] === rail.assistantName
     && rail.labels[1] === 'Lanes' && rail.labels[2] === 'Dashboards' && rail.labels[3] === 'Chats'
@@ -206,7 +211,8 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
   check(ctx, 'E1 question rail data-count equals one', rail.questionsCount === '1', { questionsCount: rail.questionsCount });
   check(ctx, 'other rail controls have no question count badges', rail.otherRailBadges.length === 0, { otherRailBadges: rail.otherRailBadges });
   check(ctx, 'quiet lane is present while parked lane stays folded', rail.quiet && !rail.parkedBefore, rail);
-  check(ctx, 'root rows have no goal progress, numbers, or counts', rail.rootControls === 0, rail);
+  check(ctx, 'the first page is the line of counts, the map, then lane cards without a progress bar', rail.rootControls === 0 && rail.map && /working .* in progress .* quiet/.test(rail.counts || ''), rail);
+  check(ctx, 'the card is drawn 480 wide with the map 440 wide inside it', Math.abs(rail.cardWidth - 480) <= 1 && Math.abs(rail.mapWidth - 440) <= 1, rail);
   check(ctx, 'wide stage fits its 1440 px viewport without horizontal overflow', rail.width === 1440 && !rail.overflow, rail);
   const quietState = await rowState(ctx, quiet.inventory.lane_id);
   check(ctx, 'quiet row has no question mark, attention, more count, or retry', quietState?.marks === 0
@@ -229,16 +235,17 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
     { previewMember, omittedQuestionGoal, sentIds, pending, callsBeforeGoals });
   const releasedGoals = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:1})`);
   check(ctx, 'the held goals page is explicitly released', releasedGoals === true, { releasedGoals });
-  await wait(ctx, `(() => {const b=document.querySelector(${sel(rowSelector(F.L11_ID))});const r=b?.closest('.next-lanes-row');return r?.querySelectorAll('.next-lanes-attention').length===2 && r.textContent.includes('+8 more')})()`, 'L11 lines and remaining count');
-  await wait(ctx, `(() => {const b=document.querySelector(${sel(rowSelector(F.L11_ID))});const r=b?.closest('.next-lanes-row');return [...(r?.querySelectorAll('.next-lanes-attention')||[])].some(line=>line.textContent.includes('needs you'));})()`, 'previewed question appears in goal attention');
+  await wait(ctx, `(() => {const b=document.querySelector(${sel(rowSelector(F.L11_ID))});const r=b?.closest('.next-lanes-card-wrap');return r?.querySelectorAll('.next-lanes-gline').length===2 && !!r.querySelector('.next-lanes-gmore')})()`, 'L11 goal lines and remaining count');
+  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.L11_ID))})?.closest('.next-lanes-card-wrap')?.querySelector('.next-lanes-question-mark')`, 'previewed question marks the card');
   const held = await rowState(ctx, F.L11_ID);
   const afterGoalsCalls = await ctx.session.eval(`window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)}).map(call=>Number(call.options.membersLimit))`);
-  check(ctx, 'L11 adds two ordered attention lines and exactly eight more after the goals-only read',
-    held?.attention.length === 2 && held.more === '+8 more' && JSON.stringify(afterGoalsCalls) === '[1]',
+  check(ctx, 'L11 shows its two blocked goals as goal lines and six more in progress after the goals-only read',
+    held?.attention.length === 2 && held.more === '+6 more in progress' && JSON.stringify(afterGoalsCalls) === '[1]'
+      && held.attention.every(line => line.kind === 'blocked' && line.reason === 'blocked · 0/4'),
     { held, afterGoalsCalls });
-  check(ctx, 'previewed question resolves to the exact omitted goal ID and title',
-    held?.attention[0]?.title === omittedQuestionGoal.title && held.attention[0]?.reason === 'needs you'
-      && !sentIds.includes(omittedQuestionGoal.goal_id) && omittedQuestionGoal.title === 'Fixture goal 8',
+  check(ctx, 'the previewed question marks the card and its omitted goal, never sent, is not drawn as a line',
+    held?.marks === 1 && held.text.includes('Waiting on you') && !sentIds.includes(omittedQuestionGoal.goal_id)
+      && omittedQuestionGoal.title === 'Fixture goal 8' && !held.attention.some(line => line.title === omittedQuestionGoal.title),
     { questionGoalId: omittedQuestionGoal.goal_id, questionGoalTitle: omittedQuestionGoal.title,
       attention: held?.attention, sentIds });
 
