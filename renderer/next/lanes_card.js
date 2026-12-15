@@ -1,7 +1,8 @@
 'use strict';
 
 const { projectDotAt } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
-const { readableAge, readableDay, readableHours, readableItemStage, readableSentence, readableStopWord } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
+const { readableAge, readableDay, readableHours, readableSentence, readableStopWord } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
+const { readableItemStage } = require('../../pentacle-chat-core/src/services/webLaneStatus.ts');
 
 // Drawing of the lanes card's first page and a lane's page: the phone's `LaneCard`, project group and road of stops, in the
 // card's own DOM. The view models come from `lanes.js`; this file only draws them and carries each element's test id.
