@@ -18,6 +18,7 @@ KINDS = ("approval", "decision", "action", "input", "check", "review")
 SUBKINDS = {
     "approval": ("spend", "send", "limit", "permission", "routine"),
     "action": ("code",),
+    "review": ("report",),
 }
 DEADLINE_MAX = 60
 BLOCKS_MAX = 6
@@ -33,6 +34,9 @@ INPUT_PLACEHOLDER_MAX = 40
 SCREENS_MAX = 12
 SCREEN_TITLE_MAX = 60
 DESIGN_LABEL_MAX = 24
+REPORT_TITLE_MAX = 80
+REPORT_ASSET_ID_MAX = 512
+REPORT_OPTIONS = ("accept", "reject", "feedback")
 URL_MAX = 500
 OPTION_BASE_KEYS = ("label", "value", "description")
 OPTION_EXTRA_KEYS = ("group", "chip", "entry", "image")
@@ -40,6 +44,7 @@ MIMES = ("image/png", "image/jpeg")
 
 DESIGN_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_STREAM_ID_RE = re.compile(r"^[^\s:]+:[^\s:]+$")
 
 
 class CardFormatError(ValueError):
@@ -242,6 +247,17 @@ def _design(value: Any) -> None:
                 _fail(f"{at}.{dimension}", "design_screen_size", "must be a positive integer")
 
 
+def _report(value: Any) -> None:
+    field = "card.report"
+    _object(value, field, required=("asset_id", "stream_id", "revision", "title"))
+    _text(value["asset_id"], f"{field}.asset_id", REPORT_ASSET_ID_MAX)
+    if not isinstance(value["stream_id"], str) or not _STREAM_ID_RE.fullmatch(value["stream_id"]):
+        _fail(f"{field}.stream_id", "report_stream_id", "must be the publisher's host:session")
+    if not _positive_int(value["revision"]):
+        _fail(f"{field}.revision", "report_revision", "must be a positive integer")
+    _text(value["title"], f"{field}.title", REPORT_TITLE_MAX)
+
+
 def _entry(value: Any, field: str) -> None:
     _object(value, field, required=("type", "unit", "min", "max", "step", "initial"))
     if value["type"] != "number":
@@ -320,6 +336,11 @@ def _check_kind_rules(card: dict, response_mode: str, options: list) -> None:
     subkind = card.get("subkind")
     if "subkind" in card and subkind not in SUBKINDS.get(kind, ()):
         _fail("card.subkind", "card_subkind", f"is not a subkind of {kind}")
+    report = kind == "review" and subkind == "report"
+    if "report" in card and not report:
+        _fail("card.report", "card_report_forbidden", "is only for a review card of subkind report")
+    if report and "report" not in card:
+        _fail("card.report", "card_report_required", "a report review names the report under review")
     if kind == "input":
         if response_mode != "free_text":
             _fail("response_mode", "card_response_mode", "an input card uses free_text")
@@ -331,7 +352,11 @@ def _check_kind_rules(card: dict, response_mode: str, options: list) -> None:
             _fail("response_mode", "card_response_mode", f"a {kind} card uses {' or '.join(allowed)}")
     if subkind == "routine" and len(options) != 2:
         _fail("options", "card_options", "a routine approval has exactly two options", 2, len(options))
-    if kind == "review" and len(options) != 1:
+    if report and len(options) != len(REPORT_OPTIONS):
+        _fail("options", "card_options", "a report review has exactly three options", len(REPORT_OPTIONS), len(options))
+    elif report and [option.get("value") for option in options] != list(REPORT_OPTIONS):
+        _fail("options", "report_options", "a report review has the options accept, reject and feedback, in that order")
+    elif kind == "review" and not report and len(options) != 1:
         _fail("options", "card_options", "a review has exactly one option, the approval", 1, len(options))
     if "recommended" in card:
         values = [option.get("value") for option in options]
@@ -347,9 +372,9 @@ def _check_kind_rules(card: dict, response_mode: str, options: list) -> None:
     elif kind == "input":
         _fail("card.input", "card_input_required", "an input card must say what to enter")
     if "design" in card:
-        if kind != "review":
-            _fail("card.design", "card_design_forbidden", "is only for a review card")
-    elif kind == "review":
+        if kind != "review" or report:
+            _fail("card.design", "card_design_forbidden", "is only for a review card of a design")
+    elif kind == "review" and not report:
         _fail("card.design", "card_design_required", "a review card names the design under review")
 
 
@@ -364,7 +389,7 @@ def validate_question_card(card: Any, *, response_mode: str, options: list) -> d
     if "kind" not in card:
         _fail("card.kind", "card_missing_key", "is required")
     _object(card, "card", required=("v", "kind"), optional=(
-        "subkind", "recommended", "deadline", "blocks", "blocks_after", "input", "design"))
+        "subkind", "recommended", "deadline", "blocks", "blocks_after", "input", "design", "report"))
     _check_options(options, response_mode)
     _check_kind_rules(card, response_mode, options)
     if "deadline" in card:
@@ -377,7 +402,32 @@ def validate_question_card(card: Any, *, response_mode: str, options: list) -> d
         _input(card["input"])
     if "design" in card:
         _design(card["design"])
+    if "report" in card:
+        _report(card["report"])
     return card
+
+
+def check_report_at_ask(report: dict, row: dict | None, *, may_read: bool, open_card_ids: list[str]) -> None:
+    """The asset checks of a report card, run once when it is asked and never on delivery.
+
+    ``row`` is the report row named by ``report`` (``None`` when there is none), ``may_read``
+    says whether the asker owns the row or shares its spec_id, and ``open_card_ids`` lists the
+    other open questions (Later included) whose card names the same row.
+    """
+    field = "card.report"
+    if row is None:
+        _fail(f"{field}.asset_id", "report_missing", "names no published report on this host")
+    if row.get("asset_type") != "report":
+        _fail(f"{field}.asset_id", "report_not_report", "names an asset that is not a report")
+    if not may_read:
+        _fail(f"{field}.asset_id", "report_unauthorized",
+              "names a report the asker neither published nor shares a spec with")
+    if row.get("revision") != report.get("revision"):
+        _fail(f"{field}.revision", "report_stale", "is not the current publication of the report",
+              row.get("revision"), report.get("revision"))
+    if open_card_ids:
+        _fail(f"{field}.asset_id", "report_card_open",
+              f"already has an open question, {open_card_ids[0]}; answer or wait for it first")
 
 
 def collect_blobs(card: dict, options: list) -> list[dict]:
