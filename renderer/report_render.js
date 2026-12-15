@@ -355,6 +355,7 @@ function renderBlock(doc, block, section, context) {
   if (unresolved) wrap.classList.add('has-unresolved-comments');
   if (comments.length) wrap.classList.add('has-comments');
   if (state.activeKey === key) wrap.classList.add('is-active');
+  if (context.cardMode && state.pickedKey === key) wrap.classList.add('is-picked');
 
   // Hover-reveal comment affordance; commented blocks keep a visible count marker.
   const pin = doc.createElement('button');
@@ -375,6 +376,8 @@ function renderBlock(doc, block, section, context) {
     // the report and destroys the range before the reader can copy it.
     if (selection && !selection.isCollapsed
       && (body.contains(selection.anchorNode) || body.contains(selection.focusNode))) return;
+    // From a card a press only picks the part (its plus shows); a part with comments opens.
+    if (context.cardMode && !comments.length) { context.pickBlock(key); return; }
     context.selectBlock(section, block, key);
   });
   wrap.appendChild(body);
@@ -518,13 +521,16 @@ function renderToolbar(doc, context) {
   });
   review.appendChild(collapse);
 
-  const send = doc.createElement('button');
-  send.type = 'button';
-  send.className = `${prefix}-report-toolbar-btn ${prefix}-report-send-btn`;
-  send.textContent = state.sending ? 'Sending…' : 'Send to chat';
-  send.disabled = !!state.sending;
-  send.addEventListener('click', () => actions.sendToChat());
-  review.appendChild(send);
+  // From a card the card's own answer sends; the viewer has no Send to chat.
+  if (!context.cardMode) {
+    const send = doc.createElement('button');
+    send.type = 'button';
+    send.className = `${prefix}-report-toolbar-btn ${prefix}-report-send-btn`;
+    send.textContent = state.sending ? 'Sending…' : 'Send to chat';
+    send.disabled = !!state.sending;
+    send.addEventListener('click', () => actions.sendToChat());
+    review.appendChild(send);
+  }
 
   toolbar.appendChild(review);
   return toolbar;
@@ -600,6 +606,7 @@ function renderPanel(doc, context) {
   const panel = doc.createElement('aside');
   panel.className = `${prefix}-report-panel`;
   if (state.panelOpen) panel.classList.add('is-open');
+  if (context.cardMode) return renderCardPanel(doc, context, panel);
 
   const head = doc.createElement('div');
   head.className = `${prefix}-report-panel-head`;
@@ -677,12 +684,53 @@ function renderPanel(doc, context) {
   return panel;
 }
 
+// From a card the comment box is only the comments of the open part, the field and send. It docks
+// under the report, has no heading, no copy of the part and no close button; the card's
+// `composer` hook adds its microphone and can send what was said.
+function renderCardPanel(doc, context, panel) {
+  const { prefix, anchorComments, state } = context;
+  panel.classList.add('is-docked');
+  if (!state.activeBlock) return panel;
+  const body = doc.createElement('div');
+  body.className = `${prefix}-report-panel-body`;
+  const list = doc.createElement('div');
+  list.className = `${prefix}-report-comment-list`;
+  for (const comment of (state.activeKey ? (anchorComments.get(state.activeKey) || []) : [])) {
+    list.appendChild(renderCommentCard(doc, comment, context));
+  }
+  if (list.childNodes.length) body.appendChild(list);
+  const compose = doc.createElement('div');
+  compose.className = `${prefix}-report-compose`;
+  const field = doc.createElement('textarea');
+  field.className = `${prefix}-report-comment-input`;
+  field.placeholder = state.editCommentId ? 'Edit comment…' : 'Add a comment…';
+  field.value = state.draft || '';
+  field.addEventListener('input', () => { state.draft = field.value; });
+  const submitLabel = state.editCommentId ? 'Save comment' : 'Add comment';
+  const submit = iconButton(doc, prefix, state.editCommentId ? 'check' : 'send', submitLabel, () => {
+    const value = safeText(state.draft).trim();
+    if (!value) return;
+    if (state.editCommentId) context.actions.editComment(state.editCommentId, value);
+    else context.actions.addComment(state.activeBlock, value);
+  }, `${prefix}-report-comment-submit`);
+  submit.disabled = !!state.sending;
+  compose.appendChild(field);
+  compose.appendChild(submit);
+  body.appendChild(compose);
+  panel.appendChild(body);
+  const anchor = state.activeBlock;
+  context.composer?.(compose, { field, submit, send: (text) => context.actions.addComment(anchor, text) });
+  return panel;
+}
+
 function renderReport(doc, payload, options = {}) {
   const prefix = options.classPrefix || 'asset';
   const parsed = parsePayload(payload);
   const report = parsed.report;
   const root_ = doc.createElement('div');
   root_.className = `${prefix}-report`;
+  const cardMode = options.mode === 'card';
+  if (cardMode) root_.classList.add('is-card');
 
   // Persist UI state per asset id so filter/collapse/selection survive the full
   // app.js re-render after every comment/review mutation. Reports without asset
@@ -720,6 +768,7 @@ function renderReport(doc, payload, options = {}) {
     error: '',
     notice: '',
     sending: false,
+    pickedKey: null,
   };
   for (const field of ['comments', 'filter', 'openSections', 'allOpen', 'tocOpen']) {
     Object.defineProperty(state, field, {
@@ -746,7 +795,23 @@ function renderReport(doc, payload, options = {}) {
     state.activePreview = state.activeBlock.excerpt;
     state.editCommentId = null;
     state.draft = '';
+    state.pickedKey = null;
     draw();
+  };
+  // From a card: a press picks a part, a second press on it lets it go. Only the marks change.
+  const pickBlock = (key) => {
+    state.pickedKey = state.pickedKey === key ? null : key;
+    for (const wrap of root_.querySelectorAll(`.${prefix}-report-block`)) {
+      wrap.classList.toggle('is-picked', commentKey(wrap.dataset.sectionId, wrap.dataset.blockId) === state.pickedKey);
+    }
+  };
+  // From a card the box closes once a comment is added or saved, and on Escape or a press elsewhere.
+  const shutPanel = () => {
+    state.panelOpen = false;
+    state.activeBlock = null;
+    state.activeKey = null;
+    state.editCommentId = null;
+    state.draft = '';
   };
 
   const actions = options.actions || {};
@@ -775,13 +840,13 @@ function renderReport(doc, payload, options = {}) {
     addComment(anchor, body) {
       return runAction(
         () => actions.addComment?.({ ...anchor, body }),
-        () => { state.draft = ''; flashNotice('Comment added.'); },
+        () => { state.draft = ''; if (cardMode) shutPanel(); else flashNotice('Comment added.'); },
       );
     },
     editComment(commentId, body) {
       return runAction(
         () => actions.editComment?.(commentId, body),
-        () => { state.editCommentId = null; state.draft = ''; },
+        () => { state.editCommentId = null; state.draft = ''; if (cardMode) shutPanel(); },
       );
     },
     deleteComment(commentId) { return runAction(() => actions.deleteComment?.(commentId)); },
@@ -816,6 +881,9 @@ function renderReport(doc, payload, options = {}) {
       // never a sibling mount sharing the scoped key.
       render: draw,
       selectBlock,
+      pickBlock,
+      cardMode,
+      composer: typeof options.composer === 'function' ? options.composer : null,
       reviewStatus: options.reviewStatus || options.asset?.review_status || 'pending_review',
     };
   }
@@ -1007,6 +1075,17 @@ function renderReport(doc, payload, options = {}) {
   shared.renderers = (Array.isArray(shared.renderers) ? shared.renderers : [])
     .filter((entry) => entry.root !== root_ && entry.root && entry.root.isConnected);
   shared.renderers.push({ root: root_, updateCommentChrome });
+  if (cardMode) {
+    root_.addEventListener('keydown', (event) => { if (event.key === 'Escape' && state.panelOpen) { shutPanel(); draw(); } });
+    root_.addEventListener('click', (event) => {
+      if (!state.panelOpen) return;
+      const target = event.target;
+      if (target.closest?.(`.${prefix}-report-panel`) || target.closest?.(`.${prefix}-report-comment-pin`)) return;
+      event.stopPropagation();
+      shutPanel();
+      draw();
+    }, true);
+  }
   draw();
   return root_;
 }
