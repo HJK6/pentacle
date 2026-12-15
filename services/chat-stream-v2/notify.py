@@ -1128,6 +1128,9 @@ class Notify:
                 envelope.pop("spec_id", None)
                 return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
         if self._lane_rulings is not None and not assistant_proxy:
+            if await self._db.call("get_agent_question", question_id) is None:
+                # A held ask is checked now, as well as when it is released.
+                await self._require_report(envelope)
             try:
                 held = await self._lane_rulings.request_question(frozen, auth, spec_omitted=spec_omitted)
             except ValueError as exc:
@@ -1141,8 +1144,8 @@ class Notify:
     async def _require_report(self, envelope: dict) -> None:
         """A report card names a current report its asker may read and no other open card names.
 
-        Run when the question is published (a held ask is checked again on release), never on
-        delivery, so a later publish of the report does not hide the card.
+        Run when the question is asked, when a held ask is released and when it is published,
+        never on delivery, so a later publish of the report does not hide the card.
         """
         report = _card_report(envelope)
         if report is None:

@@ -75,6 +75,42 @@ async def test_each_ask_time_check_refuses(tmp_path, label, change, rule):
         assert reply.get("ok") is False and reply.get("rule") == rule, (label, reply)
 
 
+class Holding:
+    """A lane ruling that holds every ask it is given."""
+
+    def __init__(self):
+        self.held = []
+
+    async def question_row(self, *args):
+        return None
+
+    async def request_question(self, frozen, auth, *, spec_omitted):
+        self.held.append(frozen["envelope"]["question_id"])
+        return {"type": "prompt.ask.held", "ruling_request_id": "ruling-1", "ruling_state": "pending",
+                "authority_stream_id": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label, change, rule", [
+    ("missing", lambda r: r.rows.clear(), "report_missing"),
+    ("not a report", lambda r: r.rows[(PUBLISHER, ASSET)].update(content_type="dashboard-catalog"), "report_not_report"),
+    ("not the asker's", lambda r: r.readers.clear(), "report_unauthorized"),
+    ("published again", lambda r: r.rows[(PUBLISHER, ASSET)].update(revision=2), "report_stale"),
+])
+async def test_a_held_ask_is_checked_when_it_is_asked(tmp_path, label, change, rule):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        reports, rulings = Reports(), Holding()
+        notify.report_assets, notify._lane_rulings = reports, rulings
+        change(reports)
+        reply = await _ask_report(env, "q-held")
+        assert reply.get("ok") is False and reply.get("rule") == rule, (label, reply)
+        assert rulings.held == [], "a card that fails its checks is not held for a ruling"
+        notify.report_assets = Reports()
+        held = await _ask_report(env, "q-held")
+        assert held["type"] == "prompt.ask.held" and rulings.held == ["q-held"], held
+
+
 @pytest.mark.asyncio
 async def test_a_second_card_for_the_same_row_is_refused_and_a_replay_is_not(tmp_path):
     async with fixture(tmp_path, host="fixture") as env:
