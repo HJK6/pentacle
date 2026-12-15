@@ -151,6 +151,12 @@ def _json_or_none(text):
         return None
 
 
+def _satellite_report_clean(row):
+    """Only a completed report of exactly no gaps and integer zero pending is known clean."""
+    return (isinstance(row, dict) and type(row.get("recovery_gaps")) is list and not row["recovery_gaps"]
+            and type(row.get("recovery_pending")) is int and row["recovery_pending"] == 0)
+
+
 def carry_satellite_obligation(conn, host, raw, change=None):
     """Copy a satellite runtime row's known debt into ``event_push.obligation.<host>``.
 
@@ -167,7 +173,7 @@ def carry_satellite_obligation(conn, host, raw, change=None):
     undrained = [list(item) for item in conn.execute(UNDRAINED_RANGES_SQL, (host,))]
     key = EVENT_PUSH_OBLIGATION_PREFIX + host
     stored = conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
-    if not stored and row is not None and gaps == [] and pending == 0 and not undrained:
+    if not stored and _satellite_report_clean(row) and not undrained:
         return  # a completed clean report with nothing undrained: no debt to carry
     record = {"v": 1, "host": host, "gaps": [], "gaps_incarnation": None, "pending": None,
               "undrained": [], "unparsed": [], "pins": []}
@@ -8604,11 +8610,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if same:
                     runtime = previous
                 else:
-                    # A replacement drops the last completed report: carry its debt first.
-                    gaps = (previous or {}).get("recovery_gaps")
-                    pending = (previous or {}).get("recovery_pending")
-                    if row and (previous is None or (isinstance(gaps, list) and gaps)
-                                or (type(pending) is int and pending > 0)):
+                    # A replacement drops the last report, finished or not: carry unless known clean.
+                    if row and not _satellite_report_clean(previous):
                         carry_satellite_obligation(conn, host, row[0])
                     runtime = {"sha": sha, "pid": valid_pid, "incarnation": incarnation,
                                "target_sha": pin, "observation_generation": uuid.uuid4().hex if version_matches else None,

@@ -466,3 +466,113 @@ def test_unknown_history_is_never_reported_delivered(tmp_path, fleet, history, r
     else:
         assert result.get("status") == "PARTIAL" and result.get("recovery_required") == ["laptop"]
         assert obligations["laptop"] is not None
+
+
+def _laptop_row(sha, **fields):
+    """A completed prior observation A of the laptop on ``sha``."""
+    return {**prior_runtime(sha), "observation_generation": "g-a", "target_sha": sha, "pid": 10, "incarnation": "A",
+            **fields}
+
+
+INCOMPLETE = {  # prior observation A -> what A left in the runtime row before B replaced it
+    "unfinished_begin": "begin",
+    "gaps_missing": {"recovery_gaps": None, "drop": "recovery_gaps"},
+    "gaps_not_list": {"recovery_gaps": "oops"},
+    "gaps_object": {"recovery_gaps": {}},
+    "pending_null": {"recovery_pending": None},
+    "pending_missing": {"drop": "recovery_pending"},
+    "pending_false": {"recovery_pending": False},
+    "pending_float_zero": {"recovery_pending": 0.0},
+    "pending_text_zero": {"recovery_pending": "0"},
+    "pending_negative": {"recovery_pending": -1},
+}
+CLEAN_CONTROLS = ("clean_exact", "absent_prior", "same_generation_reuse")
+
+
+@pytest.mark.parametrize("action", ["stage", "rollback"])
+@pytest.mark.parametrize("prior", [*INCOMPLETE, *CLEAN_CONTROLS])
+def test_replacing_push_keeps_an_unfinished_or_malformed_observation(tmp_path, fleet, prior, action):
+    """A then a replacing B that finishes clean, then a pin move with fresh useful proof: A's unknown stays open."""
+    old, moved_to = (TARGET, PREVIOUS) if action == "rollback" else (PREVIOUS, TARGET)
+    name = "rollback_event_push_target_sha" if action == "rollback" else "stage_event_push_target_sha"
+
+    async def go():
+        db = str(tmp_path / "sessions.db")
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            if action == "rollback":
+                await store.put(EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY, PREVIOUS)
+                await store.put(EVENT_PUSH_TARGET_SHA_KEY, TARGET)
+            await store.put("event_push.runtime.workstation", json.dumps(prior_runtime(old)))
+            b_identity = (old, 11, "B")
+            if prior in ("unfinished_begin", "same_generation_reuse"):
+                await store.begin_satellite_push("laptop", old, 10, "A", version_ok=True)  # never finished
+                if prior == "same_generation_reuse":
+                    b_identity = (old, 10, "A")  # the same observation, not a replacement
+            elif prior == "clean_exact":
+                await store.put("event_push.runtime.laptop", json.dumps(_laptop_row(old)))
+            elif prior != "absent_prior":
+                fields = dict(INCOMPLETE[prior])
+                drop = fields.pop("drop", None)
+                row = {**_laptop_row(old), **fields}
+                row.pop(drop, None)
+                await store.put("event_push.runtime.laptop", json.dumps(row))
+            b = await store.begin_satellite_push("laptop", *b_identity, version_ok=True)
+            await store.finish_satellite_push("laptop", b, useful=1, recovery_pending=0, recovery_gaps=[])
+            finished = await kv(store, "event_push.runtime.laptop")
+        finally:
+            store.stop()
+        original = getattr(Store, name)
+
+        async def laptop_reports_clean(store, *args):
+            result = await original(store, *args)
+            now = time.time()
+            await store.put("event_push.runtime.laptop", json.dumps({
+                **runtime(moved_to), "observation_generation": "g-c", "target_sha": moved_to, "incarnation": "C",
+                "useful_events": 2, "useful_observed_at_epoch": now}))
+            return result
+        setattr(Store, name, laptop_reports_clean)
+        try:
+            return finished, await pin_tool(db, tmp_path, rollback=action == "rollback")
+        finally:
+            setattr(Store, name, original)
+    finished, result = run(go())
+    assert finished["recovery_gaps"] == [] and finished["recovery_pending"] == 0  # B alone looks clean
+    assert result.get("readback") == moved_to
+    obligations = result.get("obligations") or {}
+    if prior in CLEAN_CONTROLS:
+        assert result.get("reasons") == {"laptop": "delivered"} and obligations.get("laptop") is None
+        assert result.get("status") == "PASS"
+    else:
+        assert result.get("reasons") == {"laptop": "open_obligation"}
+        assert result.get("status") == "PARTIAL" and result.get("recovery_required") == ["laptop"]
+        assert obligations.get("laptop") is not None
+    assert fleet == ["workstation"]
+
+
+@pytest.mark.parametrize("pending, gaps, carried", [
+    (0, [], False),
+    (False, [], True),
+    (0.0, [], True),
+    (-1, [], True),
+    (None, [], True),
+    ("0", [], True),
+    (0, None, True),
+    (0, {}, True),
+])
+def test_carry_shortcut_skips_only_an_exact_clean_report(pending, gaps, carried):
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            await store.put("event_push.runtime.laptop", json.dumps(
+                _laptop_row(PREVIOUS, recovery_pending=pending, recovery_gaps=gaps)))
+            await store.stage_event_push_target_sha(TARGET)
+            return await store.get("event_push.obligation.laptop")
+        finally:
+            store.stop()
+    record_raw = run(go())
+    assert (record_raw is not None) is carried, record_raw
