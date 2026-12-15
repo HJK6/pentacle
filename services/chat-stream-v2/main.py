@@ -1171,6 +1171,9 @@ async def run(args: argparse.Namespace) -> int:
                     assistant_binding=assistant_composite.binding if assistant_composite.enabled else None,
                     chat_roots=_asset_chat_roots)
     server.handlers.update(assets.wire_handlers())
+    # Report review cards: questions read report rows, and a report's publish and delete consult its card.
+    notify.report_assets = assets
+    assets.notify = notify
     # UI-sent verb group (mobile/desktop day-1): models/grant_token/register_push
     # lifted clean; send.interrupt/close.cancel/question.dismiss/enroll/specs.*
     # degrade honestly where their subsystem is not in v2 yet. No store to open.

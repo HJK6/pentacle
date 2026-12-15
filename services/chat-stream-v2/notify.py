@@ -50,7 +50,9 @@ SERVICES_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
-from _shared.question_card import CardFormatError, DESIGN_ID, collect_blobs, option_extras, validate_question_card
+from _shared.question_card import (
+    CardFormatError, DESIGN_ID, check_report_at_ask, collect_blobs, option_extras, validate_question_card,
+)
 from _shared.notifications_store import (
     AnswerSourceReused,
     InvalidNotification,
@@ -65,7 +67,9 @@ from _shared.notifications_store import (
 )
 from v2_runtime import env_number
 from message_envelopes import build_message_envelope
-from outbound_notices import NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NoticeDecision
+from outbound_notices import (
+    NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NOTICE_KIND_NOTIFICATION_SUPERSEDED, NoticeDecision,
+)
 import voice_answers as voice_answers_v1
 
 log = logging.getLogger("chat_streamd_v2.notify")
@@ -127,6 +131,20 @@ def _is_assistant_composite_question(question: dict[str, Any] | None) -> bool:
         return False
     envelope = question.get("envelope")
     return isinstance(envelope, dict) and envelope.get("_assistant_composite_question_proxy") is True
+
+
+def _card_report(envelope: dict[str, Any] | None) -> dict | None:
+    """The report a report review card names, or None for any other question."""
+    card = (envelope or {}).get("card")
+    if isinstance(card, dict) and card.get("kind") == "review" and card.get("subkind") == "report":
+        report = card.get("report")
+        return report if isinstance(report, dict) else None
+    return None
+
+
+def _same_report(report: dict | None, target: dict) -> bool:
+    return (isinstance(report, dict) and report.get("asset_id") == target["asset_id"]
+            and report.get("stream_id") == target["stream_id"])
 
 
 def _question_format_error(exc: CardFormatError) -> "QuestionFormatError":
@@ -378,10 +396,14 @@ class Notify:
         assistant_stream_id: str = "",
         alerts: Any = None,
         blob_check: Callable[[dict], Awaitable[str | None]] | None = None,
+        report_assets: Any = None,
     ) -> None:
         self._db = _StoreThread(db_path)
         #: Whether a blob is in the blob store; a typed card may name only blobs that are.
         self._blob_check = blob_check
+        # Reads report rows for report review cards: report_row(stream_id, asset_id) and
+        # report_may_read(producer, row). Set by the daemon to its Assets handler.
+        self.report_assets = report_assets
         self._goal_question_input = asyncio.Lock()
         self.alerts = alerts
         self._comms = comms
@@ -403,6 +425,8 @@ class Notify:
                                    lock_factory=self._answer_delivery_lock,
                                    on_delivered=self._answer_delivered, on_terminal=self._answer_terminal)
             outbound.register_kind(NOTICE_KIND_NOTIFICATION_SNOOZED, guard=self._snooze_delivery_guard,
+                                   lock_factory=self._answer_delivery_lock)
+            outbound.register_kind(NOTICE_KIND_NOTIFICATION_SUPERSEDED, guard=self._superseded_delivery_guard,
                                    lock_factory=self._answer_delivery_lock)
         configured_recovery_age = (
             DEFAULT_NOTIFICATION_RECOVERY_STALE_AFTER_S
@@ -1114,6 +1138,91 @@ class Notify:
                 return {**held, "request_id": request_id}
         return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
 
+    async def _require_report(self, envelope: dict) -> None:
+        """A report card names a current report its asker may read and no other open card names.
+
+        Run when the question is published (a held ask is checked again on release), never on
+        delivery, so a later publish of the report does not hide the card.
+        """
+        report = _card_report(envelope)
+        if report is None:
+            return
+        row = None
+        may_read = False
+        if self.report_assets is not None:
+            row = await self.report_assets.report_row(report["stream_id"], report["asset_id"])
+            if row is not None:
+                may_read = await self.report_assets.report_may_read(str(envelope.get("producer_stream_id") or ""), row)
+        question_id = str(envelope.get("question_id") or "")
+        open_ids = [question["question_id"] for question in await self._db.call("list_agent_questions", open_only=True)
+                    if question["question_id"] != question_id and _same_report(_card_report(question.get("envelope")), report)]
+        try:
+            check_report_at_ask(report, row, may_read=may_read, open_card_ids=open_ids)
+        except CardFormatError as exc:
+            raise _question_format_error(exc) from exc
+
+    async def _report_stale(self, question: dict | None) -> bool:
+        """An answer to a report card whose publication is no longer the current one."""
+        report = _card_report((question or {}).get("envelope"))
+        if report is None or question.get("state") != QUESTION_STATE_OPEN:
+            return False
+        row = await self.report_assets.report_row(report["stream_id"], report["asset_id"]) if self.report_assets else None
+        return row is None or row.get("revision") != report.get("revision")
+
+    async def open_report_question(self, stream_id: str, asset_id: str) -> dict | None:
+        """The open question (Later included) whose card names this report row, if any."""
+        target = {"stream_id": stream_id, "asset_id": asset_id}
+        for question in await self._db.call("list_agent_questions", open_only=True):
+            if _same_report(_card_report(question.get("envelope")), target):
+                return question
+        return None
+
+    async def report_published(self, stream_id: str, asset_id: str, revision: int) -> list[str]:
+        """The report row was published again: clear the cards that name an older publication.
+
+        Each leaves every client as a question closed elsewhere, and its asker is told once
+        through the outbox. Returns the cleared question ids.
+        """
+        cleared: list[str] = []
+        target = {"stream_id": stream_id, "asset_id": asset_id}
+        async with self._host_transfer_lock:
+            for question in await self._db.call("list_agent_questions", open_only=True):
+                report = _card_report(question.get("envelope"))
+                if not _same_report(report, target) or report.get("revision") == revision:
+                    continue
+                nid = str(question.get("notification_id") or "")
+                if not nid or not await self._db.call("expire_open_question", nid, reason="report_superseded"):
+                    continue
+                cleared.append(str(question["question_id"]))
+                await self._broadcast_notification_by_id(nid)
+                await self._queue_superseded_notice(question, asset_id, revision)
+        return cleared
+
+    async def _queue_superseded_notice(self, question: dict, asset_id: str, revision: int) -> None:
+        producer = _nullable_text(question.get("producer_stream_id"))
+        generation = _nullable_text(question.get("producer_session_generation"))
+        if self._outbound is None or not producer or not generation:
+            return
+        notice_id = f"notification-superseded-{uuid.uuid4().hex}"
+        nid = str(question["notification_id"])
+        body = f"[notification.superseded] notification_id={nid} asset_id={asset_id} revision={revision}"
+        await self._outbound.enqueue(
+            kind=NOTICE_KIND_NOTIFICATION_SUPERSEDED, dedupe_key=notice_id, recipient_stream_id=producer,
+            body=body, tell_id=notice_id,
+            metadata={"notification_id": nid, "question_id": question.get("question_id"),
+                      "producer_stream_id": producer, "producer_session_generation": generation,
+                      "asset_id": asset_id, "revision": revision})
+
+    async def _superseded_delivery_guard(self, row: dict) -> NoticeDecision | None:
+        metadata = self._notice_metadata(row)
+        host, name = self._sessions.split(metadata["producer_stream_id"])
+        current = await self._comms.store.fetch_session(host, name)
+        if (current is None or current.get("status") != "open"
+                or current.get("session_generation") != metadata["producer_session_generation"]):
+            return NoticeDecision.terminal(
+                "question_producer_gone", "the asking generation is gone; nothing to tell")
+        return None
+
     async def _require_card_blobs(self, envelope: dict) -> None:
         """A typed card names only pictures that are already in the blob store."""
         card = envelope.get("card")
@@ -1172,6 +1281,7 @@ class Notify:
                 "question": existing, "notification": client_notification,
             }
 
+        await self._require_report(envelope)
         question = await self._db.call(
             "create_agent_question", envelope=envelope, actions=actions,
             severity=frozen["severity"],
@@ -1275,6 +1385,9 @@ class Notify:
             return error(request_id, "question_producer_gone", question_id=qid,
                          question=expired,
                          message="the asking session is gone; the question expired"), None, None, False
+        if await self._report_stale(question):
+            return error(request_id, "report_stale", question_id=qid,
+                         message="the report was published again; this card's publication is gone"), None, None, False
         source = proxy_source
         if source is None and self.question_guard is not None and not _is_assistant_composite_question(question):
             # A guarded relay proves its chat source before the card can change.
@@ -1996,6 +2109,9 @@ class Notify:
             return self._notif_error(request_id, "question_producer_gone",
                                      notification_id=nid,
                                      message="the asking session is gone; the question expired")
+        if await self._report_stale(question):
+            return self._notif_error(request_id, "report_stale", notification_id=nid,
+                                     message="the report was published again; this card's publication is gone")
         owner = await self._answer_owner(question)
         action_kind = str(msg.get("action_kind") or "")
         # v2 supports the question-answering resolution kinds mobile sends (ack /

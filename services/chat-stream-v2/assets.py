@@ -75,6 +75,8 @@ class Assets:
                  chat_roots: Callable[[str], Awaitable[list[dict]]] | None = None) -> None:
         self._db_path = db_path
         self._sessions = sessions
+        # The question side of report review cards (Notify), set by the daemon.
+        self.notify: Any = None
         self._fleet_hosts = frozenset(fleet_hosts)
         self._catalog_spec_id = catalog_spec_id
         self._assistant_binding = assistant_binding
@@ -356,6 +358,10 @@ class Assets:
             return {"type": "asset.publish.ok", "request_id": request_id,
                     "asset": record, "unchanged": True}
         await self._broadcast_update(record)
+        if record.get("content_type") == "report" and self.notify is not None:
+            # A new publication of a report clears any card that names an older one.
+            await self.notify.report_published(f"{record['host']}:{record['session_name']}", record["asset_id"],
+                                               int(record.get("revision") or 1))
         return {"type": "asset.publish.ok", "request_id": request_id, "asset": record}
 
     def _publish_checked(self, producer: Any, principal: bool, fields: dict, msg: dict) -> tuple[dict, bool]:
@@ -537,6 +543,14 @@ class Assets:
             record = catalogs[0]
         else:
             record = await self._require_record(msg)
+        if record.get("content_type") == "report" and self.notify is not None:
+            # A report with an open card stays until that question is answered, skipped or cleared.
+            question = await self.notify.open_report_question(f"{record['host']}:{record['session_name']}",
+                                                              record["asset_id"])
+            if question is not None:
+                return self._error(request_id, "report_card_open", question_id=question["question_id"],
+                                   title=str((question.get("envelope") or {}).get("title") or ""),
+                                   message="this report has an open question card; answer it first")
         await self._call("delete_asset", host=record["host"], session_name=record["session_name"],
                          asset_id=record["asset_id"])
         await self._broadcast_removed(record)
@@ -626,6 +640,26 @@ class Assets:
         await self._broadcast_update(updated)
         return {"type": "asset.comments.send_to_chat.ok", "request_id": request_id,
                 "asset": asset_metadata(updated), "unresolved": len(unresolved), "delivery": delivery}
+
+    # -- report review cards ------------------------------------------------
+
+    async def report_row(self, stream_id: str, asset_id: str) -> dict | None:
+        """The report row a card names: the publisher's host:session and the asset id."""
+        key = self._stream_session_key(stream_id)
+        if key is None:
+            return None
+        for record in await self._call("find_assets_by_id", asset_id=asset_id):
+            if self._record_in_session(record, key):
+                return record
+        return None
+
+    async def report_may_read(self, asker: str, record: dict) -> bool:
+        """The by-id read rule of `_require_record`: the asker owns the row or shares its spec."""
+        key = self._stream_session_key(asker)
+        if key is None:
+            return False
+        return (self._record_in_session(record, key)
+                or _nullable_text(record.get("spec_id")) in set(self._session_spec_ids(key)))
 
     # -- helpers -----------------------------------------------------------
 

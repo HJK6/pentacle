@@ -1,0 +1,144 @@
+"""Report review cards at the daemon (report question cards spec, items 3, 5 and 6).
+
+A report card is checked against the asset store when it is asked; a new publication of the
+report clears it and tells the asker once; an answer for an old publication is refused; and a
+report with an open card cannot be deleted.
+"""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from notification_answer_fixture import fixture
+from test_typed_question_cards import OPERATOR, _ask
+
+FIXTURE = Path(__file__).parent / "fixtures" / "typed_cards_report_v1.json"
+ASKER = "fixture:v2-test"
+PUBLISHER = "thoth:v2-fixture01"
+ASSET = "thoth-migration-report"
+
+
+class Reports:
+    """The asset side, as Assets serves it to Notify."""
+
+    def __init__(self):
+        self.rows = {(PUBLISHER, ASSET): {"asset_id": ASSET, "host": "thoth", "session_name": "v2-fixture01",
+                                          "content_type": "report", "revision": 1}}
+        self.readers = {ASKER}
+
+    async def report_row(self, stream_id, asset_id):
+        return self.rows.get((stream_id, asset_id))
+
+    async def report_may_read(self, asker, row):
+        return asker in self.readers
+
+
+def _case() -> dict:
+    return copy.deepcopy(json.loads(FIXTURE.read_text())["cards"][0])
+
+
+async def _ask_report(env, qid, case=None):
+    notify, queue, comms, provider, sessions, store = env
+    row = await store.fetch_session("fixture", "v2-test")
+    return await notify.prompt(_ask(case or _case(), qid, producer=ASKER, generation=row["session_generation"]))
+
+
+def _rule(reply):
+    return reply.get("rule") or reply.get("error_code")
+
+
+@pytest.mark.asyncio
+async def test_a_current_report_the_asker_may_read_is_asked(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        env[0].report_assets = Reports()
+        reply = await _ask_report(env, "q-report")
+        assert reply["type"] == "prompt.ask.ok", reply
+        assert reply["notification"]["question"]["card"]["report"]["revision"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label, change, rule", [
+    ("missing", lambda r: r.rows.clear(), "report_missing"),
+    ("not a report", lambda r: r.rows[(PUBLISHER, ASSET)].update(content_type="dashboard-catalog"), "report_not_report"),
+    ("not the asker's", lambda r: r.readers.clear(), "report_unauthorized"),
+    ("published again", lambda r: r.rows[(PUBLISHER, ASSET)].update(revision=2), "report_stale"),
+])
+async def test_each_ask_time_check_refuses(tmp_path, label, change, rule):
+    async with fixture(tmp_path, host="fixture") as env:
+        reports = Reports()
+        change(reports)
+        env[0].report_assets = reports
+        reply = await _ask_report(env, "q-report")
+        assert reply.get("ok") is False and reply.get("rule") == rule, (label, reply)
+
+
+@pytest.mark.asyncio
+async def test_a_second_card_for_the_same_row_is_refused_and_a_replay_is_not(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        env[0].report_assets = Reports()
+        assert (await _ask_report(env, "q-first"))["type"] == "prompt.ask.ok"
+        replay = await _ask_report(env, "q-first")
+        assert replay["type"] == "prompt.ask.ok", replay
+        second = await _ask_report(env, "q-second")
+        assert second.get("rule") == "report_card_open" and "q-first" in second.get("message", ""), second
+
+
+@pytest.mark.asyncio
+async def test_a_new_publication_clears_the_card_and_tells_the_asker_once(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify, queue, comms, provider, sessions, store = env
+        reports = Reports()
+        notify.report_assets = reports
+        nid = (await _ask_report(env, "q-report"))["question"]["notification_id"]
+        reports.rows[(PUBLISHER, ASSET)]["revision"] = 2
+        assert await notify.report_published(PUBLISHER, ASSET, 2) == ["q-report"]
+        question = await notify._db.call("get_agent_question", "q-report")
+        assert question["state"] != "open"
+        assert await notify.open_report_question(PUBLISHER, ASSET) is None
+        assert await notify.report_published(PUBLISHER, ASSET, 2) == []
+        await queue.drain_once(kinds=["notification_superseded"], force=True)
+        pastes = [p for p in provider.pastes if "[notification.superseded]" in p]
+        assert len(pastes) == 1
+        assert pastes[0].splitlines()[-1] == f"[notification.superseded] notification_id={nid} asset_id={ASSET} revision=2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["prompt.answer", "notification.resolve"])
+async def test_an_answer_for_an_old_publication_is_refused_and_nothing_is_delivered(tmp_path, path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify, queue, comms, provider, sessions, store = env
+        reports = Reports()
+        notify.report_assets = reports
+        nid = (await _ask_report(env, "q-report"))["question"]["notification_id"]
+        # The publish has landed in the store but the card is not cleared yet: the answer races it.
+        reports.rows[(PUBLISHER, ASSET)]["revision"] = 2
+        if path == "prompt.answer":
+            reply = await notify.prompt({"type": "prompt.answer", "request_id": "a", "question_id": "q-report",
+                                         "_auth_context": OPERATOR, "selections": ["accept"]})
+        else:
+            reply = await notify.notification({"type": "notification.resolve", "request_id": "a", "notification_id": nid,
+                                               "_auth_context": OPERATOR, "action_kind": "yes_no", "selections": ["accept"]})
+        assert _rule(reply) == "report_stale", reply
+        before = len(provider.pastes)
+        await queue.drain_once(kinds=["notification_answer"], force=True)
+        assert len(provider.pastes) == before
+        assert (await notify._db.call("get_agent_question", "q-report"))["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_the_three_answers_travel_as_today(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify, queue, comms, provider, sessions, store = env
+        notify.report_assets = Reports()
+        for qid, extra in (("q-accept", {"selections": ["accept"]}),
+                           ("q-reject", {"selections": ["reject"], "custom_text": "The host table is out of date"}),
+                           ("q-feedback", {"selections": ["feedback"], "custom_text": "3 comments"})):
+            nid = (await _ask_report(env, qid))["question"]["notification_id"]
+            reply = await notify.notification({"type": "notification.resolve", "request_id": qid, "notification_id": nid,
+                                               "_auth_context": OPERATOR, "action_kind": "resolved", **extra})
+            assert reply["type"] == "notification.resolve.ok", reply
+            answer = (await notify._db.call("get_agent_question", qid))["answer"]
+            assert answer["selections"] == extra["selections"], answer

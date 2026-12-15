@@ -1870,6 +1870,15 @@ class NotificationStore(ErrorNotificationMixin):
                 raise
         return changed
 
+    def expire_open_question(self, notification_id: str, *, reason: str, now: str | None = None) -> bool:
+        """Expire one open question and its notification, as a question closed elsewhere."""
+        with self._lock:
+            self._require_open()
+            changed = self._expire_notification_and_question_locked(
+                notification_id, now=now or _iso_now(), extra={"reason": reason})
+            self._conn.commit()
+            return changed
+
     def expire_open_questions_for_producer(
         self,
         producer_stream_id: str,
