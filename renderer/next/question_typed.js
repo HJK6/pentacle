@@ -12,7 +12,8 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const { doc } = api;
   const current = api.stateFor(item.id);
   const draft = current.draft;
-  const notification = item.notification;
+  // Option labels as drawn; values, and so every answer, as delivered.
+  const notification = item.shown;
   const options = model.rawOptions(notification);
   const questionModel = item.model || {};
   const multi = questionModel.response_mode === 'multi_choice';

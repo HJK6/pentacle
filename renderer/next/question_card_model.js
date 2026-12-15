@@ -1,6 +1,7 @@
 'use strict';
 
 const { parseQuestionCard } = require('../../pentacle-chat-core/src/services/questionCard.ts');
+const { localizeQuestionCard, localizeQuestionOptions } = require('../../pentacle-chat-core/src/services/questionCardTime.ts');
 
 // What a typed card means for the web: which card an open question carries, how it reads on the
 // kind line, and what an answer sends. Nothing here draws or talks to the daemon.
@@ -9,8 +10,17 @@ const KIND_NAMES = { approval: 'APPROVAL', decision: 'DECISION', action: 'ACTION
 const SUBKIND_NAMES = { spend: 'SPEND', send: 'SEND', limit: 'LIMIT', permission: 'PERMISSION', routine: 'ROUTINE', code: 'CODE', secret: 'SECRET' };
 
 // The card as this build reads it, or null: the question is then drawn with today's form.
+// Its text is drawn in the device zone, against the time the card was asked.
 function cardOf(notification) {
-  try { return parseQuestionCard(notification?.question) || null; } catch (_) { return null; }
+  try { return localizeQuestionCard(parseQuestionCard(notification?.question) || null, notification?.created_at) || null; } catch (_) { return null; }
+}
+
+// The notification the typed form reads: option labels and descriptions in the device zone, every
+// `value` and everything else as delivered, so answers send what the agent wrote.
+function shownNotification(notification) {
+  const options = notification?.question?.options;
+  if (!Array.isArray(options)) return notification;
+  return { ...notification, question: { ...notification.question, options: localizeQuestionOptions(options, notification.created_at) } };
 }
 
 function kindLine(card) {
@@ -147,5 +157,5 @@ function feedbackAnswer(text) {
 
 module.exports = {
   actionAnswer, cardOf, currentUnit, emptyTypedDraft, entryNumber, entryOption, entryWords, feedbackAnswer,
-  hasPictures, isSecretCard, joinLines, kindLine, optionAnswer, optionRows, primaryAnswer, rawOptions, secretValues, units, valueWords,
+  hasPictures, isSecretCard, joinLines, kindLine, optionAnswer, optionRows, primaryAnswer, rawOptions, secretValues, shownNotification, units, valueWords,
 };

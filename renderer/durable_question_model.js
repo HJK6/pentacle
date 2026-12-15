@@ -1,5 +1,8 @@
 'use strict';
 
+const { localizeQuestionOptions } = require('../pentacle-chat-core/src/services/questionCardTime.ts');
+const { utcLocalizer } = require('../pentacle-chat-core/src/services/utcProse.ts');
+
 function durableQuestionNotificationId(notification) {
   return String(notification?.notification_id || notification?.id || '').trim();
 }
@@ -15,27 +18,32 @@ function mergeDurableQuestionNotification(previous, notification) {
 
 function durableQuestionOptionBModel(notification) {
   const question = notification?.question || {};
+  // What the model carries is what the card draws: UTC times in the device zone, against the time the question was asked.
+  const createdAt = notification?.created_at;
+  const localize = utcLocalizer(createdAt);
   let options = Array.isArray(question.options) ? question.options : [];
   if (!options.length && question.response_mode === 'ack') {
     options = [{ label: 'Acknowledge', value: 'ack' }];
   }
+  // Only the drawn label and description are converted; each value, and the label a value falls back to, is as delivered.
+  const drawn = localizeQuestionOptions(options, createdAt);
   const allowCustom = question.allow_custom === true || question.allowCustom === true;
   return {
     ...question,
     free_text: question.response_mode === 'free_text' || allowCustom,
     _unavailable: Array.isArray(question.questions) && question.questions.length > 0,
     question_key: question.question_id || durableQuestionNotificationId(notification),
-    header: notification?.title || 'Question',
-    prompt: notification?.body || '',
+    header: localize(notification?.title || 'Question'),
+    prompt: localize(notification?.body || ''),
     multiSelect: question.response_mode === 'multi_choice',
     customText: allowCustom && question.response_mode !== 'free_text',
     options: options.map((opt, index) => ({
       index: index + 1,
-      label: opt?.label || String(opt?.value ?? `Option ${index + 1}`),
+      label: drawn[index]?.label || String(opt?.value ?? `Option ${index + 1}`),
       value: Object.prototype.hasOwnProperty.call(opt || {}, 'value')
         ? opt.value
         : (opt?.label || String(index + 1)),
-      description: typeof opt?.description === 'string' ? opt.description : undefined,
+      description: typeof drawn[index]?.description === 'string' ? drawn[index].description : undefined,
       // The typed card's extras travel with the option; only its reader decides what they mean.
       ...Object.fromEntries(['group', 'chip', 'entry', 'image'].filter(key => opt?.[key] !== undefined).map(key => [key, opt[key]])),
     })),

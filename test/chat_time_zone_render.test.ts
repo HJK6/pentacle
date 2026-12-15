@@ -4,6 +4,9 @@ import { JSDOM } from 'jsdom';
 import { ChatStoreController } from '../renderer/src/chat_store_controller';
 import { renderTranscriptTimelineHtml } from '../renderer/src/shared_transcript_view';
 
+const cardModel = require('../renderer/next/question_card_model.js');
+const { durableQuestionOptionBModel } = require('../renderer/durable_question_model.js');
+
 const streamId = 'example:assistant';
 const TEXT = 'Deploy at 18:30 UTC, see `18:30 UTC` and https://x.test/?t=18:30Z';
 
@@ -105,6 +108,64 @@ test('a time inside emphasis, code or a link sees the text before it, across inl
   assert.equal(proseOf('**18:00 UTC**–**19:00 UTC**'), '12:00 PM CST–1:00 PM CST');
   // Another zone converts the same markdown differently.
   assert.equal(proseOf('ok **18:30 UTC**', 'Asia/Kolkata'), 'ok 12:00 AM GMT+5:30');
+});
+
+test('chat prose converts an undated range whose last end is marked, with the zone shown, in the device zone', () => {
+  // The operator's own forms: en dash, hyphen and `to`, with Z or UTC, and a single time.
+  const cases: Array<[string, string, string]> = [
+    ['no heavy work 15:00–16:00Z today', 'no heavy work 9:00 AM CST–10:00 AM CST today', 'no heavy work Dec 14, 8:30 PM GMT+5:30–9:30 PM GMT+5:30 today'],
+    ['drill window 16:25-17:45Z', 'drill window 10:25 AM CST-11:45 AM CST', 'drill window Dec 14, 9:55 PM GMT+5:30-11:15 PM GMT+5:30'],
+    ['drill window 16:25–17:45 UTC', 'drill window 10:25 AM CST–11:45 AM CST', 'drill window Dec 14, 9:55 PM GMT+5:30–11:15 PM GMT+5:30'],
+    ['from 15:00 to 16:00 UTC', 'from 9:00 AM CST to 10:00 AM CST', 'from Dec 14, 8:30 PM GMT+5:30 to 9:30 PM GMT+5:30'],
+    ['**15:00–16:00Z**', '9:00 AM CST–10:00 AM CST', 'Dec 14, 8:30 PM GMT+5:30–9:30 PM GMT+5:30'],
+    ['15:00Z-16:00Z today', '9:00 AM CST-10:00 AM CST today', 'Dec 14, 8:30 PM GMT+5:30-9:30 PM GMT+5:30 today'],
+    ['reset at 16:00Z', 'reset at 10:00 AM CST', 'reset at Dec 14, 9:30 PM GMT+5:30'],
+    ['reset at 16:00 UTC', 'reset at 10:00 AM CST', 'reset at Dec 14, 9:30 PM GMT+5:30'],
+  ];
+  for (const [markdown, chicago, kolkata] of cases) {
+    assert.equal(proseOf(markdown), chicago, markdown);
+    assert.equal(proseOf(markdown, 'Asia/Kolkata'), kolkata, markdown);
+  }
+});
+
+// Cards use the chat converter and nothing else: the same words must read the same in a chat
+// message and on every text a question card draws, in every zone. Chat messages here carry the
+// card's own created time (the proseOf timestamp).
+test('a question card draws the same words as chat for the same text, in two zones', () => {
+  const CREATED = '2026-12-14T20:00:00Z';
+  const texts = [
+    'around 13:30 UTC', 'around 08:30Z', 'no heavy work 15:00–16:00Z today', 'drill window 16:25-17:45Z', 'drill window 16:25–17:45 UTC',
+    'from 15:00 to 16:00 UTC', 'Dec 15 at 16:25–17:45 UTC', 'Dec 15 at 02:00 UTC', 'restart at 2026-12-15T12:20Z', 'between 15:00 and 16:00 UTC',
+    'tomorrow 02:00 UTC', 'Tue 02:00 UTC', 'ends 23:00–01:00Z', 'plain words',
+  ];
+  for (const zone of ['America/Chicago', 'Asia/Kolkata']) {
+    for (const text of texts) {
+      const chat = proseOf(text, zone);
+      const notification = {
+        created_at: CREATED, title: text, body: text,
+        question: {
+          question_id: 'q', producer_stream_id: 'x:y', response_mode: 'single_choice', state: 'open',
+          options: [{ label: text, value: 'v', description: text }],
+          card: {
+            v: 1, kind: 'decision', deadline: text,
+            blocks: [{ type: 'text', text }, { type: 'facts', rows: [{ label: 'When', value: text }] }],
+            blocks_after: [{ type: 'text', text }],
+          },
+        },
+      };
+      under(zone, () => {
+        const card = cardModel.cardOf(notification);
+        const model = durableQuestionOptionBModel(notification);
+        const [option] = cardModel.rawOptions(cardModel.shownNotification(notification));
+        const drawn = [
+          card.deadline, card.blocks[0].text, card.blocks[1].rows[0].value, card.blocks_after[0].text,
+          model.header, model.prompt, model.options[0].label, model.options[0].description, option.label, option.description,
+        ];
+        for (const words of drawn) assert.equal(words, chat, `${zone}: ${text}`);
+        assert.equal(model.options[0].value, 'v');
+      });
+    }
+  }
 });
 
 test('a line break resets the text before a clock', () => {

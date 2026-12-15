@@ -60,7 +60,9 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
       if (state.sendId) {
         if (!retryLaterMessage?.(state.sendId)) throw new Error('Message could not be sent.');
       } else {
-        state.sendId = sendLaterMessage?.(questionLaterMessage(item.id, item.title, state.draft)) || '';
+        // The agent gets its own words back: the title as asked, not as drawn in the device zone.
+        const asked = String(item.notification?.title || item.notification?.question?.title || '').trim() || item.title;
+        state.sendId = sendLaterMessage?.(questionLaterMessage(item.id, asked, state.draft)) || '';
         if (!state.sendId) throw new Error('Message could not be sent.');
       }
     } catch (error) {
