@@ -1492,11 +1492,13 @@ def test_release_moves_the_peer_pin_last(rig, tmp_path):
 
 
 def test_release_pin_resolves_the_test_profile_with_the_runtime_checkout_settings(rig, tmp_path):
-    """The tooling tree has no host-local settings file; the runtime checkout the daemon serves from does."""
+    """The runtime checkout the daemon serves from has host-local settings the tooling tree does not share."""
     env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
     local = rt / "services/_shared/spawn_defaults.local.json"
     local.write_text(json.dumps({"schema_version": 1, "max_live_seats_per_commissioner": 5}))
-    assert not (DEPLOY.parent.parent / "_shared/spawn_defaults.local.json").exists()
+    tooling = DEPLOY.parent.parent / "_shared/spawn_defaults.local.json"  # absent, or this host's own file
+    if tooling.exists() and tooling.read_bytes() == local.read_bytes():
+        pytest.skip("this checkout's spawn_defaults.local.json equals the runtime fixture's, so no drift to resolve")
     env["FIXTURE_PIN_DRIFT"] = "1"
     result = invoke(env, shas["target"])
     assert result.returncode == 0 and "RELEASED" in result.stdout, result
