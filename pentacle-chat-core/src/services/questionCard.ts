@@ -190,7 +190,7 @@ export function parseQuestionCard(
   if (isSecret) {
     if (!secret(raw.secret) || raw.input !== undefined || raw.recommended !== undefined || raw.design !== undefined || raw.report !== undefined) return null;
     if (question.response_mode !== 'single_choice' || options.length !== 1) return null;
-    const decline = options[0] as Obj;
+    const decline = options[0] as unknown as Obj;
     if (!keys(decline, ['label', 'value']) || decline.value !== SECRET_DECLINE_VALUE || decline.label !== SECRET_DECLINE_LABEL) return null;
     return raw as unknown as PentacleQuestionCard;
   }
