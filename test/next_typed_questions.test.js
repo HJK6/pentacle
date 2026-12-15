@@ -848,10 +848,14 @@ test('feedback: the panel cancel returns the box with its text; a failed or empt
 
 test('feedback: a composer taking the microphone ends the recording and the box comes back with its text', async t => {
   const voice = dictation(t);
-  const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
+  const { s, bridge } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
+  s.$('.nq-shot').click();
+  await flush();
+  assert.equal(bridge.calls.open.length, 1);
   await recordFeedback(s, 'half said');
   voice.onHandoff();
   await flush();
+  assert.equal(bridge.calls.close, 0, 'the question was not left, so its Design stays open');
   assert.equal(s.$('.nq-feedback .next-voice-panel').hidden, true);
   assert.equal(s.$('.nq-fb').hidden, false);
   assert.equal(s.$('.nq-feedback-text').value, 'half said');

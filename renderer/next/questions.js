@@ -889,6 +889,10 @@ function createQuestions(options = {}) {
   // the Design opened for it and stops a recording made for it.
   function leaveQuestion(onlyId) {
     releaseDesign(onlyId);
+    endDictation(onlyId);
+  }
+
+  function endDictation(onlyId) {
     if (!dictationFor || (onlyId && dictationFor.id !== onlyId)) return;
     const { onLost } = dictationFor;
     dictationFor = null;
@@ -915,8 +919,9 @@ function createQuestions(options = {}) {
       const { createDictation } = require('./question_dictation');
       dictation = createDictation({ env: doc.defaultView, cc, recorderOptions: options.recorderOptions });
     }
-    // A composer that takes the microphone ends the recording; the card shows its box again.
-    if (dictation) dictation.onHandoff = () => leaveQuestion(dictationFor?.id);
+    // A composer that takes the microphone ends the recording; the card shows its box again and
+    // keeps what is open beside it.
+    if (dictation) dictation.onHandoff = () => endDictation();
     return dictation;
   }
 
