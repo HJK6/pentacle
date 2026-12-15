@@ -262,3 +262,21 @@ def test_list_shows_names_fields_and_time_saved_and_asks_for_no_value(monkeypatc
     assert "cloudflare/api-token" in out and "token" in out and "2026-12-15T04:00:00Z" in out
     assert "portal/bids" in out and "password" in out and "user" in out
     assert value not in out and store.asked == []
+
+
+# -- repair 1: M7 (the name is checked before any store call) -------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["../x", "../../etc/passwd", "A", "a//b", "a/b/c/d/e", "", "a/", "/a", "a b",
+                                  "a/../b", "a_b", "-a", "a\nb", "x" * 41])
+def test_a_bad_name_is_refused_before_the_store_is_asked(name):
+    store = FakeStore({name: {"v": "abcdefgh123"}})
+    status, out, err, warn = _run(store, name, {"S": "v"}, ["sh", "-c", "echo ran"])
+    assert status == 2 and store.asked == [] and out == b""
+    assert "secret name" in warn and "abcdefgh123" not in warn
+
+
+@pytest.mark.parametrize("name", ["cloudflare/api-token", "a", "a/b/c/d", "0day/key-2"])
+def test_a_name_the_card_rule_allows_is_looked_up(name):
+    store = FakeStore({name: {"v": "abcdefgh123"}})
+    assert _run(store, name, {"S": "v"}, ["true"])[0] == 0 and store.asked == [name]

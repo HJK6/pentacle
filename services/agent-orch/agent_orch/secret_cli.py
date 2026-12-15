@@ -23,6 +23,7 @@ import urllib.parse
 from typing import Any, BinaryIO, Mapping, Sequence, TextIO
 
 import _shared  # noqa: F401 - puts the shared package on the path as in a release
+from _shared.question_card import valid_secret_name
 from _shared.secret_entry_store import SecretStoreError, SsmSecretStore
 
 MARK = b"[secret]"
@@ -104,6 +105,10 @@ def _pump(fd: int, redactor: Redactor, sink: BinaryIO) -> None:
 def run_secret(name: str, env: Mapping[str, str], argv: Sequence[str], *, store: Any,
                out: BinaryIO, err: BinaryIO, warn: TextIO) -> int:
     """Run ``argv`` with each ``VAR=field`` of ``env`` taken from the named secret; return its exit status."""
+    if not valid_secret_name(name):
+        warn.write("agent-orch secret run: not a secret name: one to four parts joined by /, "
+                   "each of lower-case letters, digits and dashes\n")
+        return 2
     bad = [var for var in env if not _ENV_NAME.fullmatch(var)]
     if bad or not env or not argv:
         warn.write("agent-orch secret run: give --env VAR=field with a valid variable name and a command after --\n")
