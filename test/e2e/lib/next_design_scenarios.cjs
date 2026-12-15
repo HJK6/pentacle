@@ -986,7 +986,8 @@ async function loadBoard(ctx) {
         return r.right <= stage.left - stage.width || r.left >= stage.right + stage.width || r.bottom <= stage.top - stage.height || r.top >= stage.bottom + stage.height;
       }).map(node => node.dataset.view);
     })())`)));
-    ctx.report.ok('E1 the board has screens further than one viewport', distant.size >= 20, [...distant].join(', '));
+    // The count depends on the stage's width: the 480 wide Lanes card leaves the board 508 wide at 1440, where it was 644 beside the old 344 card, so about 16 of the 40 screens are distant rather than 20. A dozen still show that far screens exist to be left unrequested.
+    ctx.report.ok('E1 the board has screens further than one viewport', distant.size >= 12, [...distant].join(', '));
     const far = first.filter(name => distant.has(name.split(' ')[0]));
     const inView = JSON.parse(visibleNow), outside = requested.findIndex(name => !inView.includes(name.split(' ')[0]));
     const before = outside === -1 ? requested : requested.slice(0, outside);
