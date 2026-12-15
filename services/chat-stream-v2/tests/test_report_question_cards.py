@@ -75,6 +75,16 @@ async def test_each_ask_time_check_refuses(tmp_path, label, change, rule):
         assert reply.get("ok") is False and reply.get("rule") == rule, (label, reply)
 
 
+@pytest.mark.asyncio
+async def test_a_report_card_asked_before_the_assets_are_wired_is_refused(tmp_path):
+    # main.py joins Notify to Assets after both are built; until then report_assets is None.
+    async with fixture(tmp_path, host="fixture") as env:
+        assert env[0].report_assets is None
+        reply = await _ask_report(env, "q-report")
+        assert reply.get("ok") is False and reply.get("rule") == "report_missing", reply
+        assert await env[0]._db.call("list_agent_questions", open_only=True) == []
+
+
 class Holding:
     """A lane ruling that holds every ask it is given."""
 
