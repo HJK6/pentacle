@@ -307,11 +307,11 @@ async function fixedLanesWidth(ctx) {
   await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x - delta, y, button: 'left', buttons: 0, clickCount: 1 });
   const after = await session.eval(readPanes);
   await session.screenshot(path.join(report.dir, 'next-lanes-fixed-width.png'));
-  const fixed = !hit.handle && before.lanes.width === 344 && after.lanes.width === before.lanes.width &&
+  const fixed = !hit.handle && before.lanes.width === 480 && after.lanes.width === before.lanes.width &&
     after.chat.width === before.chat.width && after.assistant.width === before.assistant.width &&
     after.chat.right <= after.lanes.left;
   report.ok('Lanes stays fixed with no resize handle at the chat boundary', fixed, { before, after, hit });
-  if (!fixed) throw new Error('chat/Lanes boundary must leave Lanes fixed at 344 px');
+  if (!fixed) throw new Error('chat/Lanes boundary must leave Lanes fixed at 480 px');
 }
 module.exports.fixedLanesWidth = isolated(fixedLanesWidth);
 async function newChat(ctx) {
@@ -607,9 +607,9 @@ async function lanesQuestions(ctx) {
     })()`);
     await session.waitFor("document.querySelector('.next-lanes-row-title')?.textContent==='Mobile release' && document.querySelector('[data-count=\"1\"]')", { timeoutMs:ctx.timeoutMs });
     report.ok('an unversioned lane push reaches the card and one question reaches the rail', await session.eval("document.querySelector('.next-lanes-row-title').textContent==='Mobile release' && document.querySelector('[data-count=\"1\"]')!==null"));
-    report.ok('desktop lanes card keeps the mock width', await session.eval("Math.abs(document.querySelector('.lanes-card').getBoundingClientRect().width-344)<2"));
+    report.ok('desktop lanes card keeps its 480 width', await session.eval("Math.abs(document.querySelector('.lanes-card').getBoundingClientRect().width-480)<2"));
     await session.screenshot(path.join(report.dir,'next-lanes-fixture.png'));
-    await session.click('.next-lanes-row-open'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='lane' && !!document.querySelector('.next-lanes-stop-open')", {timeoutMs:ctx.timeoutMs});
+    await session.click('.next-lanes-card'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='lane' && !!document.querySelector('.next-lanes-stop-open')", {timeoutMs:ctx.timeoutMs});
     await session.screenshot(path.join(report.dir,'next-lane-fixture.png'));
     await session.click('.next-lanes-stop-open'); await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='goal'", {timeoutMs:ctx.timeoutMs});
     await session.screenshot(path.join(report.dir,'next-goal-fixture.png'));
@@ -1122,11 +1122,11 @@ module.exports.fluidSides = isolated(async ctx => {
     const half = await fluidRead(s);
     const stage = await bounds(s,'.stage');
     fluidCheck(ctx,'deliberate right drop gives the card the right half', half.keys.at(-1)==='chat' &&
-      Math.abs(half.sizes.chat-(stage.width-12)/2)<=12 && half.sizes.lanes===344,{half,stage});
+      Math.abs(half.sizes.chat-(stage.width-12)/2)<=12 && half.sizes.lanes===480,{half,stage});
     const lane = await bounds(s,'.next-lanes-head');
     await dragFluid(s,[lane.left+90,lane.top+28],[76,140]);
     const moved=await fluidRead(s);
-    fluidCheck(ctx,'lanes move to the left edge without resizing',moved.keys[0]==='lanes'&&moved.sizes.lanes===344,moved);
+    fluidCheck(ctx,'lanes move to the left edge without resizing',moved.keys[0]==='lanes'&&moved.sizes.lanes===480,moved);
     const r=await bounds(s,`${pane('chat')} .card-head`);
     // Start inside the top strip, initially move downward, then go upward by >10px.
     await mouse(s,'mousePressed',r.left+90,24);
@@ -1151,14 +1151,14 @@ module.exports.fluidBoundaries = isolated(async ctx => {
   await dragFluid(s,[g.left+g.width/2,g.top+140],[g.left+g.width/2+90,g.top+140]);
   const moved=await fluidRead(s);
   fluidCheck(ctx,'grip changes only its two neighbours', Math.abs(moved.sizes.assistant-initial.sizes.assistant-90)<2 &&
-    Math.abs(moved.sizes.chat-initial.sizes.chat+90)<2 && moved.sizes.lanes===344,{initial,moved});
+    Math.abs(moved.sizes.chat-initial.sizes.chat+90)<2 && moved.sizes.lanes===480,{initial,moved});
   await s.send('Emulation.setDeviceMetricsOverride',{width:1600,height:900,deviceScaleFactor:1,mobile:false});
   await s.waitFor(`innerWidth===1600 && Math.abs(document.querySelector('[data-pane=chat]').getBoundingClientRect().width - ${moved.sizes.chat}) > 1`,{timeoutMs:ctx.timeoutMs});
   const resized=await fluidRead(s);
   const growth=resized.sizes.assistant+resized.sizes.chat-moved.sizes.assistant-moved.sizes.chat;
   fluidCheck(ctx,'drag shares scale when the viewport changes',
     Math.abs(growth-160)<3 && Math.abs(resized.sizes.assistant/resized.sizes.chat-590/410)<.005 &&
-    Math.abs(moved.sizes.assistant/moved.sizes.chat-590/410)<.005 && resized.sizes.lanes===344,{moved,resized,growth});
+    Math.abs(moved.sizes.assistant/moved.sizes.chat-590/410)<.005 && resized.sizes.lanes===480,{moved,resized,growth});
   g=await bounds(s,'.grip:not([hidden])');
   for (const clickCount of [1,2]) {
     for (const type of ['mousePressed','mouseReleased']) await s.send('Input.dispatchMouseEvent',

@@ -1082,30 +1082,32 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
     await ctx.session.eval(`window.__stopLayoutTrace.intendedTarget = window.__stopLayoutTrace.describe(document.querySelector(${sel(rowSelector(F.L11_ID))}))`);
     await realPointerClick(ctx, rowSelector(F.L11_ID));
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' &&
-      document.querySelectorAll('.next-lanes-stop span.next-lanes-stop-blocked').length >= 2`,
-      'lane detail with at least two blocked badges');
+      document.querySelectorAll('.next-lanes-stop .next-lanes-nr.hatch').length >= 2`,
+      'lane detail with at least two blocked goals');
+    await wait(ctx, `!document.querySelector('[data-testid="next-lanes-stack"]')`, 'the push is over');
     const result = await ctx.session.eval(`(() => {
       const bounds = element => element?.getBoundingClientRect().toJSON();
-      const title = bounds(document.querySelector('.next-lanes-detail-title'));
+      const head = bounds(document.querySelector('.next-lanes-head'));
       const rows = [...document.querySelectorAll('.next-lanes-stop')]
-        .filter(row => row.querySelector('span.next-lanes-stop-blocked')).slice(0, 2).map(row => ({
-          position: getComputedStyle(row).position,
+        .filter(row => row.querySelector('.next-lanes-nr.hatch')).slice(0, 2).map(row => ({
           row: bounds(row),
-          label: bounds(row.querySelector('.next-lanes-stop-title')),
-          badge: bounds(row.querySelector('span.next-lanes-stop-blocked')),
-          count: bounds(row.querySelector('.next-lanes-stop-counts')),
+          ring: bounds(row.querySelector('.next-lanes-stophead .next-lanes-nr')),
+          size: row.querySelector('.next-lanes-stophead .next-lanes-nr').dataset.size,
+          label: bounds(row.querySelector('.next-lanes-stophead .gt')),
+          word: bounds(row.querySelector('.next-lanes-stop-word')),
         }));
-      return { width: innerWidth, height: innerHeight, title, rows };
+      return { width: innerWidth, height: innerHeight, head, rows };
     })()`);
     await ctx.session.screenshot(path.join(ctx.report.dir, 'next-blocked-lanes-654x573.png'));
-    const { width, height, title, rows } = result;
-    check(ctx, '654×573 blocked rows are ordered below the lane title with contained badges and counts',
+    const { width, height, head, rows } = result;
+    check(ctx, '654×573 blocked stops are ordered below the lane head with the ring, the title and the word each inside the row and in a line',
       width === 654 && height === 573 && rows.length === 2 && rows.every((entry, index) => {
-        const { row, label, badge, count } = entry;
-        return entry.position !== 'absolute' && row.top >= (index ? rows[index - 1].row.bottom : title.bottom) &&
-          label.right <= badge.left + 1 && badge.right <= count.left + 1 &&
-          [label, badge, count].every(box => box.top >= row.top && box.bottom <= row.bottom && box.right <= row.right);
-      }), result);
+        const { row, ring, label, word } = entry;
+        const boxes = [ring, label, ...(word ? [word] : [])];
+        return row.top >= (index ? rows[index - 1].row.bottom - 1 : head.bottom - 1) &&
+          ring.right <= label.left + 1 && (!word || label.right <= word.left + 1) &&
+          boxes.every(box => box.top >= row.top - 1 && box.bottom <= row.bottom + 1 && box.right <= row.right + 1);
+      }) && rows.every(entry => ['26', '36'].includes(entry.size)), result);
   } catch (error) {
     try {
       const evidence = await ctx.session.eval(`(() => ({
@@ -1113,8 +1115,8 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
         pointers:window.__stopLayoutTrace?.pointers || [], clicks:window.__stopLayoutTrace?.clicks || [],
         viewLevel:document.querySelector('.next-lanes-scroll')?.dataset.level || null,
         firstFullRead:window.__stopLayoutTrace?.fullReads[0] || null,
-        badges:[...document.querySelectorAll('.next-lanes-stop span.next-lanes-stop-blocked')].map(badge => ({
-          text:badge.textContent.trim(), title:badge.closest('.next-lanes-stop')?.querySelector('.next-lanes-stop-title')?.textContent.trim() || null,
+        badges:[...document.querySelectorAll('.next-lanes-stop .next-lanes-nr.hatch')].map(badge => ({
+          text:badge.textContent.trim(), title:badge.closest('.next-lanes-stop')?.querySelector('.gt')?.textContent.trim() || null,
           bounds:badge.getBoundingClientRect().toJSON()}))
       }))()`);
       require('node:fs').writeFileSync(path.join(ctx.report.dir, 'next-lanes-stop-layout-failure.json'), JSON.stringify(evidence, null, 2));
