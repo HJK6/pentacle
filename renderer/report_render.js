@@ -690,6 +690,8 @@ function renderPanel(doc, context) {
 function renderCardPanel(doc, context, panel) {
   const { prefix, anchorComments, state } = context;
   panel.classList.add('is-docked');
+  // A box shut, or moved to another part, ends what the card's hook was doing in it (a recording).
+  if (state.dressed && state.dressed.key !== state.activeKey) { state.dressed.hook?.close?.(); state.dressed = null; }
   if (!state.activeBlock) return panel;
   const body = doc.createElement('div');
   body.className = `${prefix}-report-panel-body`;
@@ -721,8 +723,10 @@ function renderCardPanel(doc, context, panel) {
   body.appendChild(compose);
   panel.appendChild(body);
   const anchor = state.activeBlock;
-  // The hook may return { submit() }: true when it took the press (a recording being sent).
+  // The hook may return { submit(), close() }: submit is true when it took the press (a recording being
+  // sent); close ends its work when the box shuts or moves to another part.
   dressed = context.composer?.(compose, { field, submit, send: (text) => context.actions.addComment(anchor, text) }) || null;
+  state.dressed = dressed ? { hook: dressed, key: state.activeKey } : null;
   return panel;
 }
 
@@ -810,6 +814,8 @@ function renderReport(doc, payload, options = {}) {
   };
   // From a card the box closes once a comment is added or saved, and on Escape or a press elsewhere.
   const shutPanel = () => {
+    state.dressed?.hook?.close?.();
+    state.dressed = null;
     state.panelOpen = false;
     state.activeBlock = null;
     state.activeKey = null;

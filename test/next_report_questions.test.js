@@ -50,16 +50,18 @@ const until = async (check, ms = 2000) => { const end = Date.now() + ms; while (
 const comment = (id, blockId, body, resolved = false) => ({ comment_id: id, section_id: 'moves', block_id: blockId, body, created_at: '2026-12-15T03:00:00Z', resolved });
 
 // The daemon's asset and comment calls for the one report row, recorded.
-function daemon({ comments = [], assetFails = false } = {}) {
+function daemon({ comments = [], assetFails = false, holdComments = false } = {}) {
   const log = [];
   const state = { comments: comments.slice(), seq: 0 };
+  let hold = holdComments ? new Promise(resolve => { state.release = resolve; }) : null;
   const row = args => { assert.equal(args.stream_id, STREAM); assert.equal(args.asset_id, ASSET); };
   return {
     log,
     state,
+    releaseComments: () => state.release?.(),
     cc: {
       assetGet: async args => { log.push(['assetGet', args]); row(args); return assetFails ? { ok: false, error: 'asset_not_found' } : { ok: true, asset: { asset_id: ASSET, title: REPORT.title, body: REPORT, revision: 1, updated_at: new Date(Date.now() - 12 * 60000).toISOString() } }; },
-      assetCommentsList: async args => { log.push(['assetCommentsList', args]); row(args); return { ok: true, comments: state.comments.slice() }; },
+      assetCommentsList: async args => { log.push(['assetCommentsList', args]); row(args); const snapshot = state.comments.slice(); if (hold) { const wait = hold; hold = null; await wait; } return { ok: true, comments: snapshot }; },
       assetCommentAdd: async args => { log.push(['assetCommentAdd', args]); row(args); state.comments.push(comment(`c${++state.seq}`, args.block_id, args.body)); return { ok: true }; },
       assetCommentEdit: async args => { log.push(['assetCommentEdit', args]); row(args); return { ok: true }; },
       assetCommentDelete: async args => { log.push(['assetCommentDelete', args]); row(args); state.comments = state.comments.filter(c => c.comment_id !== args.comment_id); return { ok: true }; },
@@ -99,10 +101,10 @@ function dictation({ text = 'the dates are wrong', fail = false } = {}) {
   };
 }
 
-function setup(t, { comments, voice = { supported: () => false }, assetFails, item = notice(), inventory } = {}) {
+function setup(t, { comments, voice = { supported: () => false }, assetFails, holdComments, item = notice(), inventory } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="card"></div><div id="lane"></div></body></html>', { url: 'https://example.test/' });
   const { document, window } = dom.window;
-  const backend = daemon({ comments, assetFails });
+  const backend = daemon({ comments, assetFails, holdComments });
   const resolves = [];
   const report = seat(document);
   const control = createQuestions({
@@ -409,4 +411,71 @@ test('a card the reader refuses is drawn with today\'s form and stays answerable
   s.$('#card .next-question-send').click();
   await flush();
   assert.deepEqual(s.resolves[0][2], { selections: ['accept'], submit: true });
+});
+
+// ---------------------------------------------------------------- final QA repairs (report 6f2e9a5b)
+// B2: a recording made in the comment box ends when the box shuts or moves, and never lands on another part.
+for (const [how, shut] of [
+  ['Escape', s => s.report.host.querySelector('.slot-asset-report').dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))],
+  ['a press elsewhere', s => block(s, 'b1').querySelector('p, .slot-asset-report-block-body, *').click()],
+]) {
+  test(`${how} during a comment recording throws the recording away, and the next box sends only what is typed`, async t => {
+    const voice = dictation({ text: 'said for b2' });
+    const s = setup(t, { voice });
+    await openReport(s);
+    block(s, 'b2').querySelector('.slot-asset-report-comment-pin').click();
+    s.report.host.querySelector('.slot-asset-report-compose .nq-report-mic').click();
+    await flush();
+    assert.deepEqual(voice.log, ['start']);
+    shut(s);
+    await flush();
+    assert.ok(voice.log.includes('cancel'), `the recording is cancelled: ${JSON.stringify(voice.log)}`);
+    block(s, 'b1').querySelector('.slot-asset-report-comment-pin').click();
+    await flush();
+    const compose = s.report.host.querySelector('.slot-asset-report-compose');
+    assert.equal(compose.querySelector('.slot-asset-report-comment-input').hidden, false, 'the field shows');
+    assert.equal(compose.classList.contains('is-recording'), false, 'nothing is recording');
+    s.type(compose.querySelector('.slot-asset-report-comment-input'), 'typed for b1');
+    compose.querySelector('.slot-asset-report-comment-submit').click();
+    await until(() => s.backend.log.some(([name]) => name === 'assetCommentAdd'));
+    const added = s.backend.log.filter(([name]) => name === 'assetCommentAdd').map(([, args]) => [args.block_id, args.body]);
+    assert.deepEqual(added, [['b1', 'typed for b1']]);
+    assert.equal(voice.log.includes('stop'), false, 'what was said for b2 is never sent');
+  });
+}
+
+// M1: a comment made while the reason box is open closes it; the answer becomes Submit feedback.
+test('a comment added while the reason box is open closes the box, and Reject cannot be sent with a comment', async t => {
+  const s = setup(t);
+  await openReport(s);
+  s.$('#card .nq-report-reject').click();
+  s.type(s.$('#card .nq-reject-text'), 'no');
+  block(s, 'b1').querySelector('.slot-asset-report-comment-pin').click();
+  s.type(s.report.host.querySelector('.slot-asset-report-comment-input'), 'a comment');
+  s.report.host.querySelector('.slot-asset-report-comment-submit').click();
+  await until(() => s.backend.log.some(([name]) => name === 'assetCommentAdd'));
+  await until(() => s.$('#card .nq-report-feedback'));
+  assert.equal(s.$('#card .nq-reject').hidden, true, 'the reason box is closed');
+  assert.equal(s.$('#card .nq-footer-main').hidden, false);
+  assert.deepEqual(footerLabels(s), ['Submit feedback1']);
+  s.$('#card .nq-reject-send').click();
+  await flush();
+  assert.deepEqual(s.resolves, [], 'nothing was rejected');
+});
+
+// M9: Reject and Accept wait for the count, and a frame that arrives during a read is counted.
+test('Reject and Accept wait until the comments are counted, and a comment frame during a read is not lost', async t => {
+  const s = setup(t);
+  await openReport(s);
+  assert.equal(s.$('#card .nq-report-accept').disabled, false, 'counted: Accept is ready');
+  // A fresh card whose first comment read is held: a comment is made elsewhere while it is held.
+  const held = setup(t, { holdComments: true });
+  assert.deepEqual(footerLabels(held), ['Reject', 'Accept']);
+  assert.equal(held.$('#card .nq-report-accept').disabled, true, 'Accept waits while the comments are read');
+  assert.equal(held.$('#card .nq-report-reject').disabled, true, 'Reject waits too');
+  held.backend.state.comments.push(comment('c-elsewhere', 'b1', 'made on another device'));
+  held.control.assetFrame({ type: 'asset.update', session_key: { host: 'thoth', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision: 1 });
+  held.backend.releaseComments();
+  await until(() => held.$('#card .nq-report-feedback'));
+  assert.deepEqual(footerLabels(held), ['Submit feedback1']);
 });

@@ -114,6 +114,8 @@ async function reportQuestions(ctx) {
     // ---- a press picks a part (web-report-pick); the plus opens the bare box (web-report-thread)
     await session.click('.report-body .slot-asset-report-block[data-block-id="b1"] .slot-asset-report-block-body');
     report.ok('web-report-pick: a press picks the part and opens nothing', await session.eval(`document.querySelector('.report-body .slot-asset-report-block[data-block-id="b1"]').classList.contains('is-picked') && !document.querySelector('.report-body .slot-asset-report-panel.is-open')`));
+    // The pin fades in over 0.14 s: shoot it at rest.
+    await session.eval('new Promise(resolve => setTimeout(resolve, 300))');
     await shot('next-report-pick.png');
     await session.click('.report-body .slot-asset-report-block[data-block-id="b1"] .slot-asset-report-comment-pin');
     await wait("!!document.querySelector('.report-body .slot-asset-report-panel.is-open .slot-asset-report-comment-input')", 'the comment box opens');
@@ -178,6 +180,11 @@ async function reportQuestions(ctx) {
     await session.click('.nq-report-tile');
     await wait("!document.querySelector('.report-card').hidden && document.querySelector('.lanes-card').hidden && !!document.querySelector('.report-body .slot-asset-report-block')", 'the report replaces the card under 600 px');
     await shot('next-report-open-440.png');
+    // A layout change while the report is shown (a rotation, a resize) keeps the way back to the card.
+    await session.send('Emulation.setDeviceMetricsOverride', { width: 430, height: 932, deviceScaleFactor: 1, mobile: false });
+    await wait('window.innerWidth === 430', 'a resize while the report is shown');
+    await session.send('Emulation.setDeviceMetricsOverride', { width: 440, height: 956, deviceScaleFactor: 1, mobile: false });
+    await wait('window.innerWidth === 440', 'back to phone width');
     await session.click('.report-card [aria-label="Close report"]');
     await wait("document.querySelector('.report-card').hidden", 'the report closes');
     await session.eval('new Promise(resolve => setTimeout(resolve, 400))');

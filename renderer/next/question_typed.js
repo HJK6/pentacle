@@ -176,6 +176,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       primaryButton.textContent = plainAction ? (hasText ? 'Send answer' : options[0].label) : primaryLabel();
       primaryButton.dataset.paintDisabled = String(!plainAction && !model.primaryAnswer(notification, card, draft, multi));
     }
+    if (report) for (const control of footerHost.querySelectorAll('button')) control.dataset.paintDisabled = String(report.counting());
     if (chipsHost) {
       chipsHost.replaceChildren();
       const chips = hasText ? options : options.slice(1);

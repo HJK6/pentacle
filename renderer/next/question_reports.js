@@ -33,8 +33,13 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
     entry.unresolved = reply.comments.filter(comment => !comment.resolved).length;
   }
 
+  // A read asked for while one is running is not dropped: it runs once that one ends, so a comment or a
+  // publication that arrives mid-read is counted.
   function load(entry, { asset = true } = {}) {
-    if (entry.loading) return entry.loading;
+    if (entry.loading) {
+      entry.again = { asset: !!(entry.again?.asset || asset) };
+      return entry.loading;
+    }
     entry.loading = (async () => {
       try {
         if (asset) {
@@ -51,6 +56,9 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
       }
       if (owner?.key === entry.key) { repaintOpen(entry, asset); retitle(); }
       onChange?.();
+      const again = entry.again;
+      entry.again = null;
+      if (again) await load(entry, again);
     })();
     return entry.loading;
   }

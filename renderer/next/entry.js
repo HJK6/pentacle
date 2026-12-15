@@ -936,7 +936,6 @@ function syncLayout(admitted = null) {
     card.setVisible(visible.cards.includes(key), state.layout.solo === key, overlay);
   }
   designCard.hidden = !visible.cards.includes('dash') || !state.layout.dash.startsWith('design:');
-  if (designCard.hidden) designReturn = false;
   const catalogId = visible.cards.includes('dash') ? catalogSlotId(state.layout.dash) : null;
   const catalogEntry = catalogId ? hostedDashboards.find(catalogId) : null;
   const openSlot = catalogSlot(catalogEntry) === state.layout.dash ? state.layout.dash : null;
@@ -951,6 +950,8 @@ function syncLayout(admitted = null) {
   }
   hostedCard.hidden = !hostedMounted;
   reportCard.hidden = !visible.cards.includes('dash') || !isReportSlot(state.layout.dash);
+  // The way back to the Questions card under 600 px holds while Design or a report is shown.
+  if (designCard.hidden && reportCard.hidden) designReturn = false;
   if (reportShown && state.layout.dash !== reportShown) {
     reportShown = null;
     reportBody.replaceChildren();
