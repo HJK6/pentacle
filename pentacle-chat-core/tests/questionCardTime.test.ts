@@ -88,3 +88,19 @@ test('a card with nothing to convert, or no card, comes back as it was', () => {
   assert.deepEqual(localizeQuestionCard(card as never, CREATED, CT), card);
   assert.equal(localizeQuestionCard(null, CREATED, CT), null);
 });
+
+test('one card builds the zone formatters once for all its texts, not once per text', () => {
+  const card = { v: 1, kind: 'decision', deadline: 'by 16:00 UTC', blocks: [{ type: 'steps', items: Array.from({ length: 10 }, (_, at) => `Step at 1${at}:00 UTC`) }] };
+  const Real = Intl.DateTimeFormat;
+  let built = 0;
+  const Counting = function (this: unknown, ...args: ConstructorParameters<typeof Intl.DateTimeFormat>) { built += 1; return new Real(...args); } as unknown as typeof Intl.DateTimeFormat;
+  Intl.DateTimeFormat = Counting;
+  try {
+    const out = localizeQuestionCard(card as never, CREATED, CT) as typeof card;
+    assert.equal(out.blocks[0].items[9], 'Step at 1:00 PM CST');
+  } finally {
+    Intl.DateTimeFormat = Real;
+  }
+  // The zone check, the clock and the day: three, for eleven texts with a time.
+  assert.ok(built <= 3, `built ${built}`);
+});

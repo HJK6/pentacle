@@ -19,7 +19,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const codeCard = kind === 'action' && !!card.input;
   const plainAction = kind === 'action' && !card.input;
   const noOwn = routine || kind === 'review' || codeCard;
-  const entry = model.entryOption(notification);
+  const entry = model.entryOption(notification, options);
 
   if (!draft.seeded) {
     draft.seeded = true;

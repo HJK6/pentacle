@@ -26,8 +26,8 @@ function rawOptions(notification) {
   return Array.isArray(notification?.question?.options) ? localizeQuestionOptions(notification.question.options, notification?.created_at) : [];
 }
 
-function entryOption(notification) {
-  return rawOptions(notification).find(option => option?.entry) || null;
+function entryOption(notification, options = rawOptions(notification)) {
+  return options.find(option => option?.entry) || null;
 }
 
 // Rows in the order given: an option on its own, or a group of adjacent options sharing a row.
@@ -104,7 +104,7 @@ function primaryAnswer(notification, card, draft, multiSelect) {
     return code ? answer(options, [], code) : null;
   }
   const values = multiSelect ? draft.values.map(String) : draft.values.slice(0, 1).map(String);
-  const entry = entryOption(notification);
+  const entry = entryOption(notification, options);
   const entryChosen = entry && values.includes(String(entry.value));
   const words = entryChosen ? joinLines([entryWords(entry, draft), note]) : note;
   if (!values.length && !words) return null;
@@ -114,7 +114,7 @@ function primaryAnswer(notification, card, draft, multiSelect) {
 // One option sent on its own button: with the note when the card has one, alone otherwise.
 function optionAnswer(notification, value, note = '') {
   const options = rawOptions(notification);
-  const entry = entryOption(notification);
+  const entry = entryOption(notification, options);
   const words = String(entry?.value) === String(value) ? joinLines([`${entry.entry.initial}${entry.entry.unit}`, note]) : note;
   return answer(options, [String(value)], words);
 }

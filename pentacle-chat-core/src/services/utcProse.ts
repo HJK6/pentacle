@@ -87,8 +87,8 @@ function validZone(timeZone?: string): string | undefined {
   }
 }
 
-// Built per call, never cached: a device that changes zone while the app runs
-// must not keep formatting in the previous zone.
+// Built per conversion (one call, or one card's texts through `utcLocalizer`), never cached:
+// a device that changes zone while the app runs must not keep formatting in the previous zone.
 function makeFormatter(timeZone?: string): ZoneFormatter {
   const zone = validZone(timeZone);
   const clock = new Intl.DateTimeFormat('en-US', {
@@ -238,24 +238,31 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
  * splits a line into pieces; it informs the date and range checks only.
  */
 export function localizeUtcInText(text: string, contextTimestamp?: string, timeZone?: string, before = ''): string {
-  // Every form rewritten here has a clock (`H:MM`): text without one is returned before any other work.
-  if (!text || !/\d:\d\d/.test(text)) return text;
+  return utcLocalizer(contextTimestamp, timeZone)(text, before);
+}
+
+// `localizeUtcInText` for many texts with one context, such as the texts of one question card:
+// the zone's formatters are built once, when a text first needs them, and serve the rest.
+export function utcLocalizer(contextTimestamp?: string, timeZone?: string): (text: string, before?: string) => string {
   const contextInstant = Date.parse(String(contextTimestamp || ''));
-  if (!Number.isFinite(contextInstant)) return text;
   let formatter: ZoneFormatter | null = null;
   const format = () => (formatter ||= makeFormatter(timeZone));
-  let out = '';
-  let last = 0;
-  const pieceBefore = (upTo: number) => (before + text.slice(0, upTo)).slice(-LOOKBACK * 2);
-  // Whether a date phrase sits earlier on the current line, however far back.
-  const heldBefore = (upTo: number) => {
-    const line = before + text.slice(0, upTo);
-    return line.slice(line.lastIndexOf('\n') + 1).search(DATE_PHRASE_UTC) >= 0;
+  return (text, before = '') => {
+    // Every form rewritten here has a clock (`H:MM`): text without one is returned before any other work.
+    if (!text || !/\d:\d\d/.test(text) || !Number.isFinite(contextInstant)) return text;
+    let out = '';
+    let last = 0;
+    const pieceBefore = (upTo: number) => (before + text.slice(0, upTo)).slice(-LOOKBACK * 2);
+    // Whether a date phrase sits earlier on the current line, however far back.
+    const heldBefore = (upTo: number) => {
+      const line = before + text.slice(0, upTo);
+      return line.slice(line.lastIndexOf('\n') + 1).search(DATE_PHRASE_UTC) >= 0;
+    };
+    for (const match of text.matchAll(PROTECTED)) {
+      const at = match.index ?? 0;
+      out += convertSegment(text.slice(last, at), pieceBefore(last), contextInstant, format, heldBefore(last)) + match[0];
+      last = at + match[0].length;
+    }
+    return out + convertSegment(text.slice(last), pieceBefore(last), contextInstant, format, heldBefore(last));
   };
-  for (const match of text.matchAll(PROTECTED)) {
-    const at = match.index ?? 0;
-    out += convertSegment(text.slice(last, at), pieceBefore(last), contextInstant, format, heldBefore(last)) + match[0];
-    last = at + match[0].length;
-  }
-  return out + convertSegment(text.slice(last), pieceBefore(last), contextInstant, format, heldBefore(last));
 }
