@@ -78,7 +78,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   if (kind === 'input' && !secretCard) buildInputField(true);
   else if (codeCard) { buildInputField(false); buildOptionChips(options); }
   else if (plainAction) api.later.mountRow(form, item);
-  else if (!routine && kind !== 'review' && options.length) buildOptions();
+  else if (!routine && kind !== 'review' && !secretCard && options.length) buildOptions();
 
   if (card.blocks_after?.length) drawBlocks(doc, card.blocks_after, form, drawEnv);
 

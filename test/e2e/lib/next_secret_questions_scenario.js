@@ -88,6 +88,7 @@ async function secretQuestions(ctx) {
       spellcheck: document.querySelector('.nq-secret-field input').getAttribute('spellcheck'),
       facts: [...document.querySelectorAll('.nq-secret-facts div')].map(row => row.textContent),
       chips: [...document.querySelectorAll('.nq-secret-chips .nq-chip')].map(chip => chip.textContent),
+      declines: [...document.querySelectorAll('.nq-form button')].filter(button => button.textContent.includes('I don’t have it')).length,
       footer: [...document.querySelectorAll('.nq-footer-main button')].map(button => button.textContent),
       saveDisabled: document.querySelector('.nq-secret-save').disabled,
       own: !!document.querySelector('.nq-form textarea'), mic: !!document.querySelector('.nq-form .nq-mic'), paste: !!document.querySelector('.nq-paste'),
@@ -95,7 +96,7 @@ async function secretQuestions(ctx) {
     report.ok('web-secret-prototype: kind line, a hidden field, the two facts, the decline, Skip and a disabled Save, no text box, mic or Paste',
       face.kind === 'INPUT · SECRET' && face.type === 'password' && face.autocomplete === 'off' && face.spellcheck === 'false'
       && JSON.stringify(face.facts) === JSON.stringify(['Saved ascloudflare/api-token', 'Used byDNS updates for example.org'])
-      && JSON.stringify(face.chips) === '["I don’t have it"]' && JSON.stringify(face.footer) === '["Skip","Save"]'
+      && JSON.stringify(face.chips) === '["I don’t have it"]' && face.declines === 1 && JSON.stringify(face.footer) === '["Skip","Save"]'
       && face.saveDisabled && !face.own && !face.mic && !face.paste && face.fits, face);
     await session.eval('new Promise(resolve => setTimeout(resolve, 250))');
     await shot('next-secret-prototype.png');

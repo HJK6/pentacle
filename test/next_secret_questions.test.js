@@ -88,6 +88,8 @@ test('the card face: kind line with the lock, title, body, one field, the two fa
   assert.deepEqual(facts, [['Saved as', 'cloudflare/api-token'], ['Used by', 'DNS updates for example.org']]);
   assert.ok(s.$('#card .nq-secret-facts code.nq-secret-name'), 'the name in the mono face');
   assert.deepEqual(s.$$('#card .nq-secret-chips .nq-chip').map(chip => chip.textContent), ['I don’t have it']);
+  assert.equal(s.$('#card .next-question-options'), null, 'the decline is the chip alone, not also an option row');
+  assert.equal(s.$$('#card button').filter(button => button.textContent.includes('I don’t have it')).length, 1);
   assert.deepEqual(footerLabels(s), ['Skip', 'Save']);
   assert.ok(s.save().querySelector('svg rect'), 'Save carries the lock');
   assert.equal(s.save().disabled, true, 'Save waits for a value');
