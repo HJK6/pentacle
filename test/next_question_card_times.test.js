@@ -1,0 +1,105 @@
+'use strict';
+
+// Question cards draw their UTC times in the device zone (spec_pentacle__chat_date_phrase_utc_convert_2026_12,
+// criteria 5 and 9, reopened). The card's own created time is the context; what is sent back stays raw.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { JSDOM } = require('jsdom');
+const { createQuestions } = require('../renderer/next/questions');
+
+const CREATED = '2026-12-15T10:17:01Z';
+const ZONES = [
+  ['America/Chicago', { at: '7:30 AM CST', reset: '10:00 AM CST', range: '9:00 AM CST–10:00 AM CST', drill: '10:25 AM CST-11:45 AM CST' }],
+  ['Asia/Kolkata', { at: '7:00 PM GMT+5:30', reset: '9:30 PM GMT+5:30', range: '8:30 PM GMT+5:30–9:30 PM GMT+5:30', drill: '9:55 PM GMT+5:30-11:15 PM GMT+5:30' }],
+];
+
+function under(zone, fn) {
+  const saved = process.env.TZ;
+  process.env.TZ = zone;
+  return Promise.resolve().then(fn).finally(() => { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; });
+}
+
+function typed() {
+  return {
+    notification_id: 'n-typed', producer: 'agent_question.v1', state: 'open', severity: 'info', created_at: CREATED,
+    title: 'Our Claude hits 90% around 13:30 UTC', body: 'Body words 13:30 UTC',
+    actions: [{ kind: 'yes_no' }],
+    question: {
+      question_id: 'q-typed', producer_stream_id: 'fixture:v2-lead', response_mode: 'single_choice', state: 'open', answer: null, snoozed_until: null, allow_custom: true,
+      options: [
+        { label: 'Wait until 16:00 UTC', value: 'wait-16:00 UTC', description: 'Back at 13:30Z' },
+        { label: 'Stop now', value: 'stop' },
+      ],
+      card: {
+        v: 1, kind: 'decision', deadline: 'by 16:00 UTC',
+        blocks: [
+          { type: 'text', text: 'No heavy work 15:00–16:00Z' },
+          { type: 'facts', rows: [{ label: 'Drill', value: '16:25-17:45 UTC' }] },
+        ],
+        blocks_after: [{ type: 'text', text: 'Resumes 16:00 UTC' }],
+      },
+    },
+  };
+}
+
+function plain() {
+  return {
+    notification_id: 'n-plain', producer: 'agent_question.v1', state: 'open', severity: 'info', created_at: CREATED,
+    title: 'Plain at 13:30 UTC', body: 'Plain body 16:25-17:45 UTC',
+    actions: [{ kind: 'yes_no' }],
+    question: {
+      question_id: 'q-plain', producer_stream_id: 'fixture:v2-lead', response_mode: 'single_choice', state: 'open', answer: null, snoozed_until: null, allow_custom: true,
+      options: [{ label: 'Keep until 16:00 UTC', value: 'keep-16:00 UTC', description: 'Until 13:30Z' }, { label: 'Drop', value: 'drop' }],
+    },
+  };
+}
+
+function setup(notifications) {
+  const dom = new JSDOM('<!doctype html><html><body><div id="card"></div></body></html>', { url: 'https://example.test/' });
+  const calls = [];
+  const control = createQuestions({
+    document: dom.window.document, notifications, receiptMs: 30, storage: null,
+    cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; } },
+  });
+  control.mountCard(dom.window.document.getElementById('card'), { onClose() {} });
+  const $ = selector => dom.window.document.querySelector(selector);
+  const $$ = selector => [...dom.window.document.querySelectorAll(selector)];
+  return { control, calls, $, $$, text: () => dom.window.document.getElementById('card').textContent, dispose() { control.dispose(); dom.window.close(); } };
+}
+
+for (const [zone, want] of ZONES) {
+  test(`${zone}: the list row, the typed card and the plain card draw every time in the device zone`, async t => {
+    await under(zone, async () => {
+      const s = setup([typed(), plain()]);
+      t.after(() => s.dispose());
+      assert.deepEqual(s.$$('.nq-row-title').map(node => node.textContent), [`Our Claude hits 90% around ${want.at}`, `Plain at ${want.at}`]);
+      s.$$('.nq-row')[0].click();
+      assert.equal(s.$('.nq-title').textContent, `Our Claude hits 90% around ${want.at}`);
+      assert.equal(s.$('.nq-due').textContent.includes(want.reset), true, s.$('.nq-due').textContent);
+      const words = s.text();
+      for (const part of [want.range, want.drill, `Resumes ${want.reset}`, `Wait until ${want.reset}`, `Back at ${want.at}`]) assert.ok(words.includes(part), `${part} in ${words}`);
+      assert.ok(!/\bUTC\b|\d{2}:\d{2}Z/.test(words), words);
+      // The answer sent back is the raw option value.
+      s.$$('.next-question-option')[0].click();
+      s.$('.next-question-send').click();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.deepEqual(s.calls[0][2], { selections: ['wait-16:00 UTC'], submit: true });
+    });
+  });
+
+  test(`${zone}: the plain question card converts its prompt and option text, and sends the raw value`, async t => {
+    await under(zone, async () => {
+      const s = setup([plain()]);
+      t.after(() => s.dispose());
+      s.$('.nq-row').click();
+      const words = s.text();
+      for (const part of [`Plain at ${want.at}`, `Plain body ${want.drill}`, `Keep until ${want.reset}`, `Until ${want.at}`]) assert.ok(words.includes(part), `${part} in ${words}`);
+      assert.ok(!/\bUTC\b|\d{2}:\d{2}Z/.test(words), words);
+      s.$$('.next-question-option')[0].click();
+      s.$('.next-question-send').click();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.deepEqual(s.calls[0][2], { selections: ['keep-16:00 UTC'], submit: true });
+    });
+  });
+}

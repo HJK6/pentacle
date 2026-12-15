@@ -4,6 +4,7 @@ const { durableQuestionNotificationId, durableQuestionOptionBModel } = require('
 const { filterSidebarSessions } = require('../sidebar_filter');
 const { QUESTION_SKIP_TEXT } = require('../../pentacle-chat-core/src/services/questionAnswerFormat.ts');
 const { futureQuestionSnooze } = require('../../pentacle-chat-core/src/services/questionSnooze.ts');
+const { localizeUtcInText } = require('../../pentacle-chat-core/src/services/utcProse.ts');
 const { createQuestionLater } = require('./question_later');
 const { createQuestionPictures } = require('./question_pictures');
 const { mountTypedForm } = require('./question_typed');
@@ -119,7 +120,7 @@ function laneMembers(lane, laneReads) {
 }
 
 function questionTitle(notification) {
-  return text(notification?.title || notification?.question?.title) || 'Question';
+  return localizeUtcInText(text(notification?.title || notification?.question?.title) || 'Question', notification?.created_at);
 }
 
 function sessionIndex(sessions) {
@@ -554,7 +555,7 @@ function createQuestions(options = {}) {
     form.dataset.questionId = item.id;
     const prompt = doc.createElement('p');
     prompt.className = 'next-question-prompt';
-    prompt.textContent = text(model.prompt) || text(item.notification?.body);
+    prompt.textContent = text(model.prompt) || localizeUtcInText(text(item.notification?.body), item.notification?.created_at);
     if (prompt.textContent) form.appendChild(prompt);
 
     if (model._unavailable) {

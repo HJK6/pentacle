@@ -76,6 +76,10 @@ A violation is refused at ask time with the existing `QuestionFormatError` shape
 
 A client that does not draw `entry` can send that option with any text or none; the author gives the option a `description` that says what to type and treats a missing number as an incomplete answer.
 
+## Times in card text
+
+Agents write times on a card in UTC (`around 13:30 UTC`, `15:00–16:00Z`). Every client draws them in the viewing device's zone with the zone shown (`7:30 AM CST`), using the chat converter `localizeUtcInText` (`pentacle-chat-core/src/services/utcProse.ts`) and no converter of its own. Its rules are the chat's: see "Times in the viewing device's zone" in `docs/desktop_chat_ui_shared_core.md`, which includes undated marked ranges. The card's own `created_at` is the context, so a time without a date means the day the question was asked. These texts are converted: title, body, the text of every block (`amount`, `facts`, `text`, `flag`, `meter`, `steps`, `list`, `link` label, `image` title and lines, `preview`), `deadline`, and each option's `label` and `description`, on the card and on the Questions list rows. Not converted: an option's `value`, a link's `url`, an image's `alt`, `group` and `chip`, and anything stored or sent, so an answer still carries the raw value. `pentacle-chat-core/src/services/questionCardTime.ts` only finds those texts and hands each one to the chat converter, after `parseQuestionCard` has checked the card's length limits on the words as delivered. A test pins that a card text and the same text in chat convert identically in two zones.
+
 ## Snooze notice
 
 When a snooze moves a question's `snoozed_until` to a new future time (a first snooze or a reschedule), the daemon queues one notice to the asking seat through the same outbox as an answer:

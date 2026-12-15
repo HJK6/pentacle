@@ -16,14 +16,14 @@ const anyCase = (pattern: string) => pattern.replace(/[a-z]/g, (c) => `[${c}${c.
 // An ISO date and time, with `T` or a space between them, ending in a UTC
 // marker. An explicit offset after the marker (`UTC+5`, `UTC +5`) is not UTC.
 const ISO_UTC = new RegExp(`(?<![\\w.:/-])(?:(${anyCase(WEEKDAY)})\\.?,?\\s+)?(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d+)?)?(?:Z|\\+00:?00|\\s?UTC)(?![\\w:+-]|\\s[+-]\\d|\\.\\d)`, 'g');
-// A bare clock time with a UTC marker. Whether the text before it makes the
-// conversion unsafe is decided in `unsafeBefore`.
-const CLOCK_UTC = /(?<![\w.:-])(\d{1,2}):(\d{2})(?::[0-5]\d)?(?:\s?UTC|Z)(?![\w:+-]|\s[+-]\d|\.\d)/g;
-
 // A written date with a marked UTC clock: `Dec 15 at 02:00 UTC`, `Tue, 15 Dec 2026 02:00Z`,
 // or a range on that date, `Dec 15 02:00–03:00 UTC`. The date and clock are one instant, so the
 // whole phrase is rewritten. Numeric dates (`12/15`, `15-12-2026`) stay ambiguous and never match.
 const RANGE_JOIN = '\\s*(?:–|—|-{1,2}|~|→)\\s*|\\s+(?:to|until|till|through|thru)\\s+';
+// A bare clock time with a UTC marker, or an undated range whose last end carries the marker
+// (`15:00–16:00Z`, `15:00 to 16:00 UTC`): the first end needs none of its own. Whether the text
+// before it makes the conversion unsafe is decided in `unsafeBefore`.
+const CLOCK_UTC = new RegExp(`(?<![\\w.:-])(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?(?:(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?)?(?:\\s?UTC|Z)(?![\\w:+-]|\\s[+-]\\d|\\.\\d)`, 'g');
 const DATE_PHRASE_UTC = new RegExp([
   `(?<![\\w.:/-])${WEEKDAY_PREFIX}`,
   `(?:(${MONTH})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH})\\.?)`,
@@ -175,14 +175,20 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
     || phraseStarts.some((start) => start < offset && !iso.slice(start, offset).includes('\n'));
   // Clock times are rewritten only outside text the ISO pass already produced:
   // an ISO result contains no "UTC"/"Z" marker, so the passes cannot overlap.
-  const clocks = iso.replace(CLOCK_UTC, (match, h, mi, offset: number, whole: string) => {
+  const clocks = iso.replace(CLOCK_UTC, (match, h, mi, join, h2, mi2, offset: number, whole: string) => {
     if (offset < boundary) return match;
     const hour = Number(h);
     const minute = Number(mi);
     if (!inRange(hour, minute) || unsafeBefore(whole, offset) || afterPhrase(offset)) return match;
     const context = new Date(contextInstant);
-    const instant = Date.UTC(context.getUTCFullYear(), context.getUTCMonth(), context.getUTCDate(), hour, minute);
-    return format()(instant, contextInstant);
+    const onContextDay = (hh: number, mm: number) => Date.UTC(context.getUTCFullYear(), context.getUTCMonth(), context.getUTCDate(), hh, mm);
+    const instant = onContextDay(hour, minute);
+    if (!join) return format()(instant, contextInstant);
+    if (!inRange(Number(h2), Number(mi2))) return match;
+    // An end before the start is on the next UTC day.
+    let end = onContextDay(Number(h2), Number(mi2));
+    if (end < instant) end += 24 * 60 * 60 * 1000;
+    return `${format()(instant, contextInstant)}${join}${format()(end, contextInstant)}`;
   });
   return clocks.replace(DATE_PHRASE_UTC, (match, ...groups) => {
     const [wk, monthA, dayA, dayB, monthB, year, h, mi, s, marker, join, h2, mi2, s2] = groups as Array<string | undefined>;

@@ -27,6 +27,7 @@ export type {
 export * from './services/questionAnswerFormat';
 export * from './services/questionSnooze';
 export * from './services/questionCard';
+export * from './services/questionCardTime';
 export * from './services/questionAnswerFormat.examples';
 export * from './services/questionPager';
 export * from './utils/telemetry';

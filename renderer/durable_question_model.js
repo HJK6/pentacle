@@ -1,5 +1,8 @@
 'use strict';
 
+const { localizeQuestionOptions } = require('../pentacle-chat-core/src/services/questionCardTime.ts');
+const { localizeUtcInText } = require('../pentacle-chat-core/src/services/utcProse.ts');
+
 function durableQuestionNotificationId(notification) {
   return String(notification?.notification_id || notification?.id || '').trim();
 }
@@ -15,7 +18,9 @@ function mergeDurableQuestionNotification(previous, notification) {
 
 function durableQuestionOptionBModel(notification) {
   const question = notification?.question || {};
-  let options = Array.isArray(question.options) ? question.options : [];
+  // What the model carries is what the card draws: UTC times in the device zone, against the time the question was asked.
+  const createdAt = notification?.created_at;
+  let options = Array.isArray(question.options) ? localizeQuestionOptions(question.options, createdAt) : [];
   if (!options.length && question.response_mode === 'ack') {
     options = [{ label: 'Acknowledge', value: 'ack' }];
   }
@@ -25,8 +30,8 @@ function durableQuestionOptionBModel(notification) {
     free_text: question.response_mode === 'free_text' || allowCustom,
     _unavailable: Array.isArray(question.questions) && question.questions.length > 0,
     question_key: question.question_id || durableQuestionNotificationId(notification),
-    header: notification?.title || 'Question',
-    prompt: notification?.body || '',
+    header: localizeUtcInText(notification?.title || 'Question', createdAt),
+    prompt: localizeUtcInText(notification?.body || '', createdAt),
     multiSelect: question.response_mode === 'multi_choice',
     customText: allowCustom && question.response_mode !== 'free_text',
     options: options.map((opt, index) => ({
