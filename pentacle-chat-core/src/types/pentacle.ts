@@ -463,6 +463,21 @@ export interface PentacleQuestionCardReport {
   title: string;
 }
 
+// What a secret entry card (input, subkind `secret`) asks for: where the value is kept and its one or
+// two fields. It carries names only, never a value.
+export interface PentacleQuestionCardSecretField {
+  id: string;
+  label: string;
+  secret: boolean;
+  placeholder?: string;
+}
+
+export interface PentacleQuestionCardSecret {
+  name: string;
+  used_by: string;
+  fields: PentacleQuestionCardSecretField[];
+}
+
 // The optional `card` object of a question envelope. Clients validate it strictly
 // (`parseQuestionCard` in the app) and show the generic card for anything unreadable.
 export interface PentacleQuestionCard {
@@ -476,6 +491,7 @@ export interface PentacleQuestionCard {
   input?: PentacleQuestionCardInput;
   design?: PentacleQuestionCardDesign;
   report?: PentacleQuestionCardReport;
+  secret?: PentacleQuestionCardSecret;
 }
 
 export interface PentacleAgentQuestionPayload {
