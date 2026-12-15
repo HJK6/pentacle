@@ -908,7 +908,7 @@ async function loadBoard(ctx) {
     [`/api/designs/load/sha256/${digest(view.prepared)}`, view.id + ' document'],
   ]));
   // A request answered from the memory or disk cache never reaches the server.
-  const fetched = [], requested = [], fromCache = new Set(), pending = new Set();
+  const fetched = [], requested = [], fromCache = new Set(), pending = new Map();
   let changedAt = Date.now();
   const record = raw => {
     let event; try { event = JSON.parse(raw); } catch { return; }
@@ -919,7 +919,7 @@ async function loadBoard(ctx) {
     if (event.method === 'Network.requestWillBeSent') {
       const where = new URL(event.params.request.url).pathname;
       if (named.has(where)) requested.push(named.get(where));
-      if (/^\/(design-media|api\/designs)\//.test(where)) { pending.add(event.params.requestId); changedAt = Date.now(); }
+      if (/^\/(design-media|api\/designs)\//.test(where)) { pending.set(event.params.requestId, where); changedAt = Date.now(); }
       return;
     }
     if (event.method === 'Network.requestServedFromCache') { fromCache.add(event.params.requestId); return; }
@@ -930,13 +930,28 @@ async function loadBoard(ctx) {
     fetched.push({ id: event.params.requestId, name: named.get(where.pathname) || where.pathname, cached: !!(response.fromDiskCache || response.fromServiceWorker) });
   };
   const fromServer = () => fetched.filter(entry => !entry.cached && !fromCache.has(entry.id)).map(entry => entry.name);
+  // The board asks for its nearby thumbnails only after the current screen's
+  // picture and document end, a separate step that can start late on a slow
+  // runner: every screen within one viewport of the stage has its picture, and
+  // every picture has loaded (2 px inside the board's own bounds).
+  const pictured = `(() => {
+    const stage = document.querySelector('.design-stage'), box = stage.getBoundingClientRect();
+    const w = stage.clientWidth, h = stage.clientHeight, x0 = box.left + stage.clientLeft, y0 = box.top + stage.clientTop;
+    const near = [...document.querySelectorAll('.design-screen')].filter(node => {
+      const r = node.getBoundingClientRect();
+      return r.right - x0 > 2 - w && r.left - x0 < 2 * w - 2 && r.bottom - y0 > 2 - h && r.top - y0 < 2 * h - 2;
+    });
+    return near.length > 0 && near.every(node => node.querySelector('img.design-still')) &&
+      [...document.querySelectorAll('.design-screen img.design-still')].every(image => image.complete);
+  })()`;
   // A picture still loading when the board opens again is not in the cache yet;
   // wait until every Design request has ended and none started for half a second.
   const settled = async () => {
+    await wait(ctx, pictured, 'nearby pictures loaded', 15000);
     await new Promise(resolve => setTimeout(resolve, 1500));
     const deadline = Date.now() + 15000;
     while (pending.size || Date.now() - changedAt < 500) {
-      assert.ok(Date.now() < deadline, `Design requests still loading after 15 s: ${pending.size}`);
+      assert.ok(Date.now() < deadline, `Design requests still loading after 15 s: ${[...pending.values()].join(', ')}`);
       await new Promise(resolve => setTimeout(resolve, 100));
     }
   };
@@ -981,7 +996,7 @@ async function loadBoard(ctx) {
     ctx.report.ok('E1 pictures of other screens are thumbnails', first.filter(name => !name.startsWith('s5 ')).every(name => name.endsWith('thumbnail')), first.join(', '));
     await check(ctx, 'E1 the screen is sharp', sharp);
 
-    fetched.length = 0;
+    fetched.length = 0; pending.clear();
     await open(ctx, address);
     await boardReady(ctx);
     await wait(ctx, sharp, 'current screen sharp again');
@@ -997,7 +1012,7 @@ async function loadBoard(ctx) {
       named.set(`/design-media/load/sha256/${d(view.thumbnail.path)}.webp`, view.id + ' thumbnail');
       named.set(`/api/designs/load/sha256/${d(view.prepared)}`, view.id + ' document');
     }
-    fetched.length = 0;
+    fetched.length = 0; pending.clear();
     await open(ctx, address);
     await boardReady(ctx);
     await wait(ctx, sharp, 'edited screen sharp');
