@@ -3838,7 +3838,7 @@ class Server:
                 project_visibility=True,
             ):
                 return None
-        if frame_type in {"working.state", "completion.report", "session.died"}:
+        if frame_type in {"working.state", "completion.report", "session.died", "send.receipt.get.ok"}:
             stream_id = str(payload.get("stream_id") or payload.get("from_stream_id") or "")
             if stream_id and not self._stream_is_visible_to_client(
                 stream_id, include_subagents, opened_by_host_ids,

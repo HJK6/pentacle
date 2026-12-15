@@ -1581,6 +1581,7 @@ async def run(args: argparse.Namespace) -> int:
         send_counter.pending_probe = store.pending_send_receipt_counts
         comms.submission_proof.proof_wake = ingest.proof_wake
         ingest.queue_map.on_unclaimed = comms.promote_queued_send
+        comms.broadcast = server.broadcast
         tasks.append(asyncio.create_task(ingest.run_forever(), name="ingest"))
         log.info("ingest: every %.1fs, cap %d events/pass", icfg.interval_s, icfg.max_events_per_pass)
 
