@@ -434,7 +434,7 @@ class Notify:
         secret_store: Any = None,
     ) -> None:
         self._secret_cards_enabled = secret_cards_enabled
-        self.secret_entry = SecretEntry(self, store=secret_store)
+        self._secret_store = secret_store
         self._db = _StoreThread(db_path)
         #: Whether a blob is in the blob store; a typed card may name only blobs that are.
         self._blob_check = blob_check
@@ -1177,10 +1177,19 @@ class Notify:
                 return {**held, "request_id": request_id}
         return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
 
+    @property
+    def secret_entry(self) -> SecretEntry:
+        """The `secret.put` handler, made on first use so it needs nothing from construction."""
+        entry = self.__dict__.get("_secret_entry")
+        if entry is None:
+            entry = self._secret_entry = SecretEntry(self, store=self.__dict__.get("_secret_store"))
+        return entry
+
     def secret_cards_on(self) -> bool:
         """Whether a secret card may be asked or saved: the setting of spec item 6, off by default."""
-        if self._secret_cards_enabled is not None:
-            return bool(self._secret_cards_enabled())
+        enabled = self.__dict__.get("_secret_cards_enabled")
+        if enabled is not None:
+            return bool(enabled())
         return os.environ.get(SECRET_CARDS_ENV, "").strip().lower() in {"1", "true", "on", "yes"}
 
     async def _check_secret_ask(self, envelope: dict, assistant_proxy: bool) -> None:
