@@ -1,19 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readableAge, readableByActivity, readableGoalClass, readableLastActivity, readableMapLanes, readableHours, readableLaneClass, readableLeadGoals, readableSeatCount, readableSentence, readableTrouble } from '../src/services/readableLanes';
-import type { WorkLane, WorkLaneGoalProgress, WorkLaneMember, WorkLaneSeat } from '../src/services/workLanes';
+import type { LaneViewLane as WorkLane, LaneViewMember as WorkLaneMember, LaneViewSeat as WorkLaneSeat } from '../src/types/laneViewTypes';
 import type { LaneClass } from '../src/services/readableLanes';
 
-type ReadableLane = Omit<WorkLane, 'goal_road' | 'goal_classes' | 'goal_counts' | 'default_goal'> & {
-  goal_road?: string;
-  goal_classes?: string;
-  goal_counts?: readonly number[];
-  default_goal?: WorkLaneGoalProgress;
-};
 const goal = { state: 'in_progress' as const, done: 0, total: 2 };
-const lane = (extra: Partial<ReadableLane> = {}) => ({ state: 'active', title: 'Lane', goals: [], ...extra } as ReadableLane);
-const fixtureMember = (value: Partial<WorkLaneMember> & Pick<WorkLaneMember, 'spec_id'>) => value as WorkLaneMember;
-const seat = (activity: WorkLaneSeat['activity']) => ({ stream_id: 's', role: null, host: null, visibility: null, parent_stream_id: null, activity, last_activity: null });
+const lane = (extra: Partial<WorkLane> = {}) => ({ state: 'active', title: 'Lane', goals: [], ...extra } as WorkLane);
+const seat = (activity: WorkLaneSeat['activity']) => ({ stream_id: 's', role: null, host: null, visibility: null, activity, last_activity: null });
 
 test('goal classes prefer the inventory letter and otherwise derive detail or legacy state', () => {
   assert.equal(readableGoalClass(goal, 'b'), 'blocked');
@@ -45,7 +38,7 @@ test('age and hours floor and round without inventing missing values', () => {
   assert.equal(readableHours(null), null);
 });
 test('sentences and seat counts respect missing data and truncated lists', () => {
-  const member = fixtureMember({ spec_id: 'a', status: 'blocked', status_line: 'Working', blocked_line: 'approval', open_questions: { count: 1, first_question_id: null } });
+  const member: WorkLaneMember = { spec_id: 'a', status: 'blocked', status_line: 'Working', blocked_line: 'approval', open_questions: { count: 1, first_question_id: null } };
   assert.equal(readableSentence(member), 'Blocked on approval');
   assert.equal(readableSentence({ ...member, blocked_line: null }), null);
   assert.equal(readableSentence({ ...member, status: 'in_progress' }), 'Waiting on your answer.');
@@ -53,11 +46,11 @@ test('sentences and seat counts respect missing data and truncated lists', () =>
   assert.equal(readableSeatCount({ ...member, seats: [seat('idle')], seats_total: 2 }), null);
 });
 test('trouble uses the p75 threshold and newest stage transition', () => {
-  const member = fixtureMember({ spec_id: 'a', status: 'needs_qa', estimate_first: { p25: 1, median: 2, p75: 3 }, worked: { active_h: 3, elapsed_h: 3, censored: false, seats: 1, qa_rounds: 1, as_of: '' }, transitions: [{ status: 'needs_qa', at: '2026-11-08T12:00:00Z' }] });
+  const member: WorkLaneMember = { spec_id: 'a', status: 'needs_qa', estimate_first: { p25: 1, median: 2, p75: 3 }, worked: { active_h: 3, elapsed_h: 3, censored: false, seats: 1, qa_rounds: 1, as_of: '' }, transitions: [{ status: 'needs_qa', at: '2026-11-08T12:00:00Z' }] };
   const now = Date.parse('2026-11-10T12:00:00Z');
   assert.deepEqual(readableTrouble(member, now), ['Needs QA 2d']);
   assert.deepEqual(readableTrouble({ ...member, worked: { ...member.worked!, active_h: 3.1, qa_rounds: 2 } }, now), ['1.1h over estimate', '2 review rounds', 'Needs QA 2d']);
-  assert.deepEqual(readableTrouble(fixtureMember({ spec_id: 'a' }), now), []);
+  assert.deepEqual(readableTrouble({ spec_id: 'a' }, now), []);
 });
 
 test('missing classes fall back to legacy state and empty goals stay queued', () => {
@@ -67,7 +60,7 @@ test('missing classes fall back to legacy state and empty goals stay queued', ()
 });
 test('trouble thresholds require all inputs and a full two days', () => {
   const now = Date.parse('2026-11-10T12:00:00Z');
-  const member = fixtureMember({ spec_id: 's', status: 'in_progress', transitions: [{ status: 'in_progress', at: '2026-11-08T12:00:01Z' }], worked: { active_h: 9, elapsed_h: null, censored: false, seats: 0, qa_rounds: 1, as_of: '' } });
+  const member: WorkLaneMember = { spec_id: 's', status: 'in_progress', transitions: [{ status: 'in_progress', at: '2026-11-08T12:00:01Z' }], worked: { active_h: 9, elapsed_h: null, censored: false, seats: 0, qa_rounds: 1, as_of: '' } };
   assert.deepEqual(readableTrouble(member, now), []);
   assert.equal(readableSeatCount({ ...member, seats: [seat('working'), seat('working')], seats_total: 2 }), '2 on it now');
   assert.equal(readableHours(0), '<1h left');
@@ -148,7 +141,7 @@ test('lane words use the external label, keep paused words and suppress parked w
 });
 
 test('external item work respects completed and open-question precedence and only working work counts as an agent', () => {
-  const member = fixtureMember({ spec_id: 'a', status: 'backlog', seats: [], external: [external('working')] });
+  const member: WorkLaneMember = { spec_id: 'a', status: 'backlog', seats: [], external: [external('working')] };
   assert.equal(readable.readableItemKind(member), 'working');
   assert.equal(readable.readableItemKind({ ...member, status: 'completed' }), 'done');
   assert.equal(readable.readableItemKind({ ...member, open_questions: { count: 1, first_question_id: 'q' } }), 'needs');
@@ -159,20 +152,20 @@ test('external item work respects completed and open-question precedence and onl
 });
 
 test('a working external entry is one more agent on it now, exactly like a working seat', () => {
-  const seat = (activity: 'working' | 'idle') => ({ stream_id: `s-${activity}`, role: null, host: null, visibility: null, parent_stream_id: null, activity, last_activity: null });
-  const member = fixtureMember({ spec_id: 'a', status: 'in_progress', seats: [], external: [external('working')] });
+  const seat = (activity: 'working' | 'idle') => ({ stream_id: `s-${activity}`, role: null, host: null, visibility: null, activity, last_activity: null });
+  const member: WorkLaneMember = { spec_id: 'a', status: 'in_progress', seats: [], external: [external('working')] };
   assert.equal(readableSeatCount(member), '1 on it now');
   assert.equal(readableSeatCount({ ...member, seats: [seat('working')] }), '2 on it now');
   assert.equal(readableSeatCount({ ...member, seats: [seat('idle')] }), '1 on it now');
   assert.equal(readableSeatCount({ ...member, seats: [seat('working')], seats_total: 3 }), '2+ on it now');
   assert.equal(readableSeatCount({ ...member, external: [external('working'), external('working')] }), '2 on it now');
   assert.equal(readableSeatCount({ ...member, external: [] }), null);
-  assert.equal(readableSeatCount(fixtureMember({ spec_id: 'a' })), null);
+  assert.equal(readableSeatCount({ spec_id: 'a' }), null);
   assert.equal('readableExternalLine' in readable, false);
 });
 
 test('queued-only sentence appears without moving backlog, while blocked/question/status prose wins otherwise', () => {
-  const member = fixtureMember({ spec_id: 'a', status: 'backlog', status_line: 'Lead status.', external: [external('queued')] });
+  const member: WorkLaneMember = { spec_id: 'a', status: 'backlog', status_line: 'Lead status.', external: [external('queued')] };
   assert.equal(readableSentence(member), 'Waiting for Dot');
   assert.equal(readable.readableItemKind(member), 'later');
   assert.equal(readableSentence({ ...member, status: 'blocked', blocked_line: 'approval' }), 'Blocked on approval');
@@ -180,4 +173,13 @@ test('queued-only sentence appears without moving backlog, while blocked/questio
   assert.equal(readableSentence({ ...member, open_questions: { count: 1, first_question_id: null } }), 'Waiting on your answer.');
   for (const state of ['working', 'review'] as const) assert.equal(readableSentence({ ...member, external: [...member.external!, external(state)] }), 'Lead status.');
   assert.equal(readableSentence({ ...member, external: [] }), 'Lead status.');
+});
+
+test('item section In progress requires a projected lead, preserving active work and questions', () => {
+  const base: WorkLaneMember = { spec_id: 'sample', status: 'in_progress', lead_seat: null };
+  const lead = { stream_id: 'sample:lead', host: 'sample', provider: null, activity: 'idle' as const, eta_at: null, active_step: null };
+  assert.equal(readable.readableItemKind(base), 'next');
+  assert.equal(readable.readableItemKind({ ...base, status: 'needs_qa' }), 'next');
+  assert.equal(readable.readableItemKind({ ...base, status: 'analysis', lead_seat: lead }), 'in_progress');
+  assert.equal(readable.readableItemKind({ ...base, seats: [seat('working')] }), 'working');
 });

@@ -8,14 +8,13 @@ const {
   readableGoalClass,
   readableHours,
   readableItemKind,
-  readableItemStage,
   readableLaneClass,
-  readableLaneRowStatus,
   readableQueuedLine,
   readableRoad,
   readableSeatCount,
   readableSentence,
 } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
+const { readableItemStage, readableLaneRowStatus } = require('../../pentacle-chat-core/src/services/webLaneStatus.ts');
 
 const SECTION_ORDER = [
   { kind: 'working', label: 'Working now', limit: 6 },

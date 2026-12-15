@@ -326,7 +326,8 @@ const FIXTURE_BOARD_MODULE = `module.exports.create = ({ options }) => (req, res
 
 function writeProfile(scratch, daemonPort, modelerFixtureUrl = null, catalog = null, mic = null, singleHost = false) {
   const dashboards = {
-    ...(fs.existsSync(path.join(scratch, 'design-library')) ? { designLibraryRoot: path.join(scratch, 'design-library') } : {}),
+    // Library changes reach the listing within a second, not the production 5 s.
+    ...(fs.existsSync(path.join(scratch, 'design-library')) ? { designLibraryRoot: path.join(scratch, 'design-library'), designLibraryPollMs: 1000 } : {}),
     // Dashboard scenarios opt in to a seeded catalog; the default gate
     // profile has no catalog (the public empty default).
     ...(catalog ? { catalogSpecId: catalog.specId, catalogRoot: catalog.root } : {}),

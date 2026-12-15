@@ -1,7 +1,7 @@
 'use strict';
 
 const { getDesignTarget } = require('./design_board');
-const { designMediaUrl, mountDesignCanvas, pointerIcon } = require('./design_canvas');
+const { designThumbnailUrl, mountDesignCanvas, pointerIcon } = require('./design_canvas');
 const { dashboardHome, drawDashboardTile, drawProjectChoices } = require('./dashboard_home');
 
 const catalogInterval = 10_000;
@@ -198,7 +198,7 @@ function createDesignViewer(root, options = {}) {
     const selected = first && phoneScreen(first) ? screens.filter(phoneScreen).slice(0, 3) : screens.slice(0, 1);
     pictures.classList.toggle('is-phone', selected.length > 0 && phoneScreen(selected[0]));
     for (const screen of selected) {
-      const url = designMediaUrl(project, views.get(screen.view));
+      const url = designThumbnailUrl(project, views.get(screen.view));
       if (!url) continue;
       const image = add(pictures, 'img', 'design-tile-still');
       image.alt = '';
@@ -225,7 +225,7 @@ function createDesignViewer(root, options = {}) {
     const views = viewsOf(project);
     const firsts = designs.map(design => design.nodes.find(node => node.type === 'screen')).filter(Boolean);
     const phoneShaped = !!firsts[0] && phoneScreen(firsts[0]);
-    const pictures = firsts.slice(0, phoneShaped ? 3 : 2).map(screen => designMediaUrl(project, views.get(screen.view))).filter(Boolean);
+    const pictures = firsts.slice(0, phoneShaped ? 3 : 2).map(screen => designThumbnailUrl(project, views.get(screen.view))).filter(Boolean);
     const changeAge = relativeTime(designs[0].changed_at, Date.now());
     const card = drawDashboardTile(dom, parent, {
       title: project.title, pictures,
