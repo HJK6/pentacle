@@ -605,14 +605,14 @@ function homeCard(input, reads, now, current, classWord) {
   };
 }
 
-function entryCard(entry, cards) {
+function entryCard(entry, cards, now) {
   return {
     id: entry.id,
     title: entry.title,
     cls: entry.cls,
     question: entry.question,
     stamp: entry.stamp,
-    age: readableAge(entry.stamp),
+    age: readableAge(entry.stamp, now),
     project: entry.project,
     lanes: entry.lanes.map(member => cards.get(member.lane.lane_id)),
     members: entry.lanes,
@@ -638,7 +638,7 @@ function buildHome({ inventory, lanes, reads, questions, now, current, held }) {
     level: 'all',
     inputs,
     entries,
-    sections: sections.map(section => ({ cls: section.cls, name: SECTION_NAMES[section.cls], count: section.entries.length, entries: section.entries.map(entry => entryCard(entry, cards)), raw: section })),
+    sections: sections.map(section => ({ cls: section.cls, name: SECTION_NAMES[section.cls], count: section.entries.length, entries: section.entries.map(entry => entryCard(entry, cards, now)), raw: section })),
     held: sections,
     counts,
     countsLine: `${counts.working} working · ${counts.moving} in progress · ${counts.quiet} quiet`,
