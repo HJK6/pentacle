@@ -87,10 +87,11 @@ def _config_tuple(provider: str, values: object, model_catalog: dict) -> tuple[s
     return canonical, effort
 
 
-def _load_spawn_config() -> dict[str, Any]:
+def _load_spawn_config(defaults_path: Path | None = None) -> dict[str, Any]:
     """Parse and validate one candidate, without consulting the live cache."""
+    defaults_path = SPAWN_DEFAULTS_PATH if defaults_path is None else defaults_path
     try:
-        raw = json.loads(SPAWN_DEFAULTS_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(defaults_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise _config_error(f"cannot load spawn defaults: {exc}") from exc
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:
@@ -110,7 +111,7 @@ def _load_spawn_config() -> dict[str, Any]:
                if isinstance(entries, dict)}
     limit_key = "max_live_seats_per_commissioner"
     raw.setdefault(limit_key, DEFAULT_MAX_LIVE_SEATS_PER_COMMISSIONER)
-    local_path = SPAWN_DEFAULTS_PATH.with_name("spawn_defaults.local.json")
+    local_path = defaults_path.with_name("spawn_defaults.local.json")
     if local_path.exists():
         try:
             local = json.loads(local_path.read_text(encoding="utf-8"))
@@ -354,15 +355,20 @@ def validate_test_profile(snapshot: object, *, _catalog=None) -> dict[str, Any]:
     return json.loads(json.dumps(snapshot))
 
 
-def resolve_test_profile() -> dict[str, Any]:
-    """Read fresh settings once per test run; never use work defaults/fallbacks."""
-    if not SPAWN_DEFAULTS_PATH.is_file():
+def resolve_test_profile(settings_dir: Path | str | None = None) -> dict[str, Any]:
+    """Read fresh settings once per test run; never use work defaults/fallbacks.
+
+    ``settings_dir`` names the directory holding the settings a runtime serves, for release tooling that runs
+    from another checkout; the default is the settings beside this module.
+    """
+    defaults = SPAWN_DEFAULTS_PATH if settings_dir is None else Path(settings_dir) / SPAWN_DEFAULTS_PATH.name
+    if not defaults.is_file():
         raise _config_error("test_prompt settings are missing")
     # Bind identities to the exact bytes parsed, detecting concurrent writers.
-    paths = {"spawn_defaults.json": SPAWN_DEFAULTS_PATH,
-             "spawn_defaults.local.json": SPAWN_DEFAULTS_PATH.with_name("spawn_defaults.local.json")}
+    paths = {"spawn_defaults.json": defaults,
+             "spawn_defaults.local.json": defaults.with_name("spawn_defaults.local.json")}
     before = {name: hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None for name, p in paths.items()}
-    config = _load_spawn_config()
+    config = _load_spawn_config(defaults)
     after = {name: hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None for name, p in paths.items()}
     if before != after:
         raise _config_error("test_prompt settings changed during resolution")

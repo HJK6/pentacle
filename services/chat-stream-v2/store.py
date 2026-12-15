@@ -151,13 +151,20 @@ def _json_or_none(text):
         return None
 
 
-def carry_satellite_obligation(conn, host, raw, change=None):
+def _satellite_report_clean(row):
+    """Only a completed report of exactly no gaps and integer zero pending is known clean."""
+    return (isinstance(row, dict) and type(row.get("recovery_gaps")) is list and not row["recovery_gaps"]
+            and type(row.get("recovery_pending")) is int and row["recovery_pending"] == 0)
+
+
+def carry_satellite_obligation(conn, host, raw, change=None, *, only_new_debt=False):
     """Copy a satellite runtime row's known debt into ``event_push.obligation.<host>``.
 
     Runs inside the transaction that may invalidate or replace the row (daemon
     start, pin change, a replacing push). Total over any stored text and
     monotone: it adds gaps verbatim, raises the pending count, adds undrained
     ranges, keeps text it cannot parse and appends pin changes. It never clears.
+    With ``only_new_debt`` it writes nothing when an existing record would gain none.
     """
     text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
     row = _json_or_none(text)
@@ -167,15 +174,17 @@ def carry_satellite_obligation(conn, host, raw, change=None):
     undrained = [list(item) for item in conn.execute(UNDRAINED_RANGES_SQL, (host,))]
     key = EVENT_PUSH_OBLIGATION_PREFIX + host
     stored = conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
-    if not stored and row is not None and gaps == [] and pending == 0 and not undrained:
+    if not stored and _satellite_report_clean(row) and not undrained:
         return  # a completed clean report with nothing undrained: no debt to carry
     record = {"v": 1, "host": host, "gaps": [], "gaps_incarnation": None, "pending": None,
               "undrained": [], "unparsed": [], "pins": []}
+    debt, known = ("gaps", "gaps_incarnation", "pending", "undrained", "unparsed", "pins"), None
     old = _json_or_none(stored[0]) if stored else None
     if (isinstance(old, dict) and old.get("v") == 1 and old.get("host") == host
             and all(isinstance(old.get(field), list) for field in ("gaps", "undrained", "unparsed", "pins"))
             and (old.get("pending") is None or type(old.get("pending")) is int)):
         record.update(old)
+        known = json.dumps([record[field] for field in debt])
     elif stored:
         record["unparsed"].append(stored[0] if isinstance(stored[0], str) else repr(stored[0]))
     seen = {json.dumps(gap, sort_keys=True) for gap in record["gaps"]}
@@ -191,6 +200,8 @@ def carry_satellite_obligation(conn, host, raw, change=None):
     record["undrained"] += [item for item in undrained if item not in record["undrained"]]
     if row is None and text not in record["unparsed"]:
         record["unparsed"].append(text)
+    if only_new_debt and not change and known == json.dumps([record[field] for field in debt]):
+        return  # nothing new: last_row keeps the row that last added debt
     if row is not None:
         record["last_row"] = row
     if change:
@@ -8604,12 +8615,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if same:
                     runtime = previous
                 else:
-                    # A replacement drops the last completed report: carry its debt first.
-                    gaps = (previous or {}).get("recovery_gaps")
-                    pending = (previous or {}).get("recovery_pending")
-                    if row and (previous is None or (isinstance(gaps, list) and gaps)
-                                or (type(pending) is int and pending > 0)):
-                        carry_satellite_obligation(conn, host, row[0])
+                    # A replacement drops the last report, finished or not: carry unless known clean.
+                    # A refused arrival (no generation, nothing reported) was never an observation;
+                    # daemon start and pin changes carry such rows in their own transaction.
+                    never_observed = (previous is not None and not previous.get("observation_generation")
+                                      and previous.get("recovery_gaps") is None
+                                      and previous.get("recovery_pending") is None)
+                    if row and not never_observed and not _satellite_report_clean(previous):
+                        carry_satellite_obligation(conn, host, row[0], only_new_debt=True)
                     runtime = {"sha": sha, "pid": valid_pid, "incarnation": incarnation,
                                "target_sha": pin, "observation_generation": uuid.uuid4().hex if version_matches else None,
                                "admitted": False, "observed_at": iso_now(), "observed_at_epoch": now,

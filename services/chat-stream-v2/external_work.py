@@ -94,7 +94,12 @@ def _text(value, limit):
 
 
 def _number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def canonical(value) -> str:
@@ -124,35 +129,65 @@ def load_config(environ=None) -> ExternalWorkConfig:
         return ExternalWorkConfig("config_invalid")
 
 
+class RecordValidationError(ValueError):
+    def __init__(self, detail: str):
+        super().__init__("invalid_request")
+        self.detail = detail
+
+
 def validate_record(record) -> dict:
-    """Shape-check one front-desk observation. Any defect is `invalid_request`."""
+    """Shape-check one observation and name the invalid field or constraint."""
+    if not isinstance(record, dict):
+        raise RecordValidationError("record must be an object")
+    missing = RECORD_KEYS - record.keys()
+    if missing:
+        raise RecordValidationError("missing record fields " + ", ".join(sorted(missing)))
+    if record.keys() - RECORD_KEYS:
+        raise RecordValidationError("record contains unexpected fields")
     try:
-        if not isinstance(record, dict) or set(record) != RECORD_KEYS:
-            raise ValueError
-        if len(canonical(record).encode()) > RECORD_MAX_BYTES:
-            raise ValueError
-        version, state, refs = record["expected_version"], record["state"], record["evidence_refs"]
-        blocker = record["blocker"]
-        optional = [record[key] for key in ("current_packet_ref", "next_packet_ref", "supply_gap")]
-        if (not isinstance(record["watch_id"], str) or not _WATCH_ID.fullmatch(record["watch_id"])
-                or not _text(record["request_id"], 128)
-                or not isinstance(version, int) or isinstance(version, bool) or version < 0
-                or not _number(record["observed_at"])
-                or state not in (*KNOWN_STATES, "unknown")
-                or any(value is not None and not _text(value, 512) for value in optional)
-                or not isinstance(refs, list) or len(refs) > 10
-                or any(not _text(ref, 512) for ref in refs) or len(set(refs)) != len(refs)
-                or not isinstance(record["queue_sha256"], str) or not _SHA256.fullmatch(record["queue_sha256"])
-                or (record["next_packet_ref"] is None) == (record["supply_gap"] is None)):
-            raise ValueError
-        if blocker is not None and (not isinstance(blocker, dict) or set(blocker) != {"owner", "reason"}
-                                    or not _text(blocker["owner"], 256) or not _text(blocker["reason"], 256)):
-            raise ValueError
-        if ((state in KNOWN_STATES and not refs) or (state == "working" and record["current_packet_ref"] is None)
-                or (state == "waiting_on_fleet" and blocker is None)):
-            raise ValueError
+        size = len(canonical(record).encode())
     except (ValueError, TypeError):
-        raise ValueError("invalid_request") from None
+        raise RecordValidationError("record must contain only JSON values") from None
+    if size > RECORD_MAX_BYTES:
+        raise RecordValidationError("record exceeds 16 KiB")
+
+    version, state, refs = record["expected_version"], record["state"], record["evidence_refs"]
+    if not isinstance(record["watch_id"], str) or not _WATCH_ID.fullmatch(record["watch_id"]):
+        raise RecordValidationError("watch_id")
+    if not _text(record["request_id"], 128):
+        raise RecordValidationError("request_id")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+        raise RecordValidationError("expected_version")
+    if not _number(record["observed_at"]):
+        raise RecordValidationError("observed_at")
+    if state not in (*KNOWN_STATES, "unknown"):
+        raise RecordValidationError("state")
+    for field in ("current_packet_ref", "next_packet_ref", "supply_gap"):
+        value = record[field]
+        if value is not None and not _text(value, 512):
+            raise RecordValidationError(field)
+    if (not isinstance(refs, list) or len(refs) > 10
+            or any(not _text(ref, 512) for ref in refs) or len(set(refs)) != len(refs)):
+        raise RecordValidationError("evidence_refs")
+    if not isinstance(record["queue_sha256"], str) or not _SHA256.fullmatch(record["queue_sha256"]):
+        raise RecordValidationError("queue_sha256")
+    if (record["next_packet_ref"] is None) == (record["supply_gap"] is None):
+        raise RecordValidationError("set exactly one of next_packet_ref and supply_gap")
+
+    blocker = record["blocker"]
+    if blocker is not None:
+        if not isinstance(blocker, dict) or set(blocker) != {"owner", "reason"}:
+            raise RecordValidationError("blocker requires owner and reason")
+        if not _text(blocker["owner"], 256):
+            raise RecordValidationError("blocker.owner")
+        if not _text(blocker["reason"], 256):
+            raise RecordValidationError("blocker.reason")
+    if state in KNOWN_STATES and not refs:
+        raise RecordValidationError("evidence_refs required for a known state")
+    if state == "working" and record["current_packet_ref"] is None:
+        raise RecordValidationError("current_packet_ref required when state is working")
+    if state == "waiting_on_fleet" and blocker is None:
+        raise RecordValidationError("blocker required when state is waiting_on_fleet")
     return record
 
 
@@ -291,7 +326,7 @@ class ExternalWork:
                                                                on_change=self.lanes_changed, **caller)
             else:
                 if validate_record(record)["request_id"] != request_id:
-                    raise ValueError("invalid_request")
+                    raise RecordValidationError("request_id must match the envelope")
                 result = await self.store.external_work_record(record=record, **caller)
             reply = {"type": f"external_work.{verb}.ok", "ok": True, **result}
             if request_id is not None:
@@ -304,6 +339,8 @@ class ExternalWork:
                 reply["request_id"] = request_id
             if getattr(exc, "tags", None) is not None:
                 reply["tags"] = exc.tags
+            if isinstance(exc, RecordValidationError):
+                reply["error_detail"] = exc.detail
             return reply
 
     async def handle_mail(self, message):

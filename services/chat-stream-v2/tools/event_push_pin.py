@@ -288,7 +288,7 @@ async def _observe(store, participants, target, since, deadline, *, useful):
 
 async def _run(
     db: str, *, stage: str | None, rollback: bool, gate_evidence: Path | None = None,
-    url: str = 'ws://127.0.0.1:7791', accounts: list[str] | None = None,
+    url: str = 'ws://127.0.0.1:7791', accounts: list[str] | None = None, settings_dir: Path | None = None,
 ) -> dict[str, object]:
     if not rollback and not SATELLITE_HOSTS:
         raise ValueError('no satellite hosts configured; refusing to change the target pin')
@@ -306,7 +306,7 @@ async def _run(
             for host in optional:
                 row = _parsed(await store.get(f'event_push.runtime.{host}'))
                 prior[host] = row.get('incarnation') if isinstance(row, dict) else None
-            profile = resolve_test_profile()
+            profile = resolve_test_profile(settings_dir)
             profile_path.write_text(json.dumps(profile))
             profile_path.chmod(0o600)
             from tools.spawn_fleet_smoke import account_map
@@ -375,13 +375,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="canonical local merge evidence for the exact stage or rollback SHA")
     parser.add_argument('--url', default='ws://127.0.0.1:7791', help='affected Codex canary endpoint')
     parser.add_argument('--account', action='append', default=[], help='PROVIDER=ALIAS or HOST/PROVIDER=ALIAS')
+    parser.add_argument('--runtime-settings-dir', type=Path, help='directory of the settings the daemon runs from '
+                        '(its spawn_defaults files); default: this tool\'s own tree')
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--stage", metavar="SHA", help="exact deployed 40-character SHA")
     action.add_argument("--rollback", action="store_true", help="restore the captured preceding pin")
     args = parser.parse_args(argv)
     try:
         result = asyncio.run(_run(args.db, stage=args.stage, rollback=args.rollback,
-                                  gate_evidence=args.gate_evidence, url=args.url, accounts=args.account))
+                                  gate_evidence=args.gate_evidence, url=args.url, accounts=args.account,
+                                  settings_dir=args.runtime_settings_dir))
     except (DeployError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, sort_keys=True))
