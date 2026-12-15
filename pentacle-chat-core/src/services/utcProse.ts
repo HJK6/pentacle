@@ -95,18 +95,20 @@ function makeFormatter(timeZone?: string): ZoneFormatter {
     timeZone: zone, hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short',
   });
   const day = new Intl.DateTimeFormat('en-US', { timeZone: zone, year: 'numeric', month: 'short', day: 'numeric' });
-  const weekday = new Intl.DateTimeFormat('en-US', { timeZone: zone, weekday: 'short' });
+  // Building a formatter costs more than formatting a time, so the two that few texts need are built on first use.
+  const later = (options: Intl.DateTimeFormatOptions) => {
+    let built: Intl.DateTimeFormat | undefined;
+    return () => (built ||= new Intl.DateTimeFormat('en-US', { timeZone: zone, ...options }));
+  };
+  const weekday = later({ weekday: 'short' });
   // The zone's wall clock, to the second, read without relying on a zone name.
-  const wall = new Intl.DateTimeFormat('en-US', {
-    timeZone: zone, hour12: false, year: 'numeric', month: 'numeric', day: 'numeric',
-    hour: 'numeric', minute: 'numeric', second: 'numeric',
-  });
+  const wall = later({ hour12: false, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
   // Hermes and JavaScriptCore name a zone without a US abbreviation just "GMT"
   // (Node says "GMT+5:30"). Fill the real offset in when the name carries none.
   const zoneName = (instant: number, name: string) => {
     if (name !== 'GMT' && name !== 'UTC') return name;
     const fields: Record<string, number> = {};
-    for (const part of wall.formatToParts(instant)) if (part.type !== 'literal') fields[part.type] = Number(part.value);
+    for (const part of wall().formatToParts(instant)) if (part.type !== 'literal') fields[part.type] = Number(part.value);
     const seconds = Math.floor(instant / 1000) * 1000;
     const local = Date.UTC(fields.year, fields.month - 1, fields.day, fields.hour % 24, fields.minute, fields.second);
     const minutes = Math.round((local - seconds) / 60000);
@@ -127,7 +129,7 @@ function makeFormatter(timeZone?: string): ZoneFormatter {
     if (!show.dated && dayKey(instant) === dayKey(contextInstant)) return time;
     const dayParts = day.formatToParts(instant);
     const dayPart = (type: string) => dayParts.find((p) => p.type === type)?.value || '';
-    const name = show.weekday ? `${weekday.formatToParts(instant).find((p) => p.type === 'weekday')?.value || ''}, ` : '';
+    const name = show.weekday ? `${weekday().formatToParts(instant).find((p) => p.type === 'weekday')?.value || ''}, ` : '';
     return `${name}${dayPart('month')} ${dayPart('day')}${show.year ? `, ${dayPart('year')}` : ''}, ${time}`;
   };
 }
@@ -236,8 +238,10 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
  * splits a line into pieces; it informs the date and range checks only.
  */
 export function localizeUtcInText(text: string, contextTimestamp?: string, timeZone?: string, before = ''): string {
+  // Every form rewritten here has a clock (`H:MM`): text without one is returned before any other work.
+  if (!text || !/\d:\d\d/.test(text)) return text;
   const contextInstant = Date.parse(String(contextTimestamp || ''));
-  if (!text || !Number.isFinite(contextInstant)) return text;
+  if (!Number.isFinite(contextInstant)) return text;
   let formatter: ZoneFormatter | null = null;
   const format = () => (formatter ||= makeFormatter(timeZone));
   let out = '';
