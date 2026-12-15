@@ -1129,7 +1129,97 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
   }
 }
 
+
+// The first page and a lane page drawn as on the phone, with two projects, in each theme: sizes are measured, the map
+// is compared with the shared plan, and no screen covers the card's head while one moves.
+async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
+  require('../../../scripts/lib/shared-lanes-resolve.js');
+  const { normalizeWorkLanesInventory } = require('../../../pentacle-chat-core/src/services/workLanes.ts');
+  const { lanesMapStates } = require('../../../pentacle-chat-core/src/services/lanesMap.ts');
+  const { laneEntries, laneInputs } = require('../../../renderer/next/lanes_input');
+  const fixture = F.makeProjectsInventory();
+  const inventory = normalizeWorkLanesInventory(fixture.frame);
+  const states = lanesMapStates(laneEntries(inventory, laneInputs(inventory.lanes, {})), 440);
+  await install(ctx, hooks, 1440, fixture.lanes, fixture.frame);
+  const nodeOf = id => `[data-testid="next-lanes-map"] .next-lanes-node[data-proj="${id}"], [data-testid="next-lanes-map"] .next-lanes-node[data-lane="${id}"]`;
+  await wait(ctx, `!!document.querySelector(${sel(nodeOf(F.PROJECT_ONE_ID))}) && !!document.querySelector(${sel(nodeOf(F.PROJECT_TWO_ID))})`, 'both projects on the map');
+  const settle = () => ctx.session.eval(`new Promise(resolve => { const read = () => [...document.querySelectorAll('[data-testid="next-lanes-map"] .next-lanes-node')].map(n => n.style.left + n.style.top).join('|');
+    let last = read(), still = 0; const tick = () => { const now = read(); still = now === last ? still + 1 : 0; last = now; if (still >= 3) resolve(true); else setTimeout(tick, 120); }; setTimeout(tick, 120); })`);
+  const drawnCentres = () => ctx.session.eval(`(() => { const map = document.querySelector('[data-testid="next-lanes-map"]');
+    const hub = map.querySelector('.next-lanes-hub'); const at = el => ({ x: parseFloat(el.style.left), y: parseFloat(el.style.top) });
+    const h = at(hub); return { open: map.dataset.open, height: parseFloat(map.style.height), width: parseFloat(map.style.width),
+      nodes: Object.fromEntries([...map.querySelectorAll('.next-lanes-node')].filter(n => n.dataset.proj || n.dataset.lane).map(n => [n.dataset.proj || n.dataset.lane, { x: Math.round((at(n).x - h.x) * 1000) / 1000, y: Math.round((at(n).y - h.y) * 1000) / 1000 }])) }; })()`);
+  const comparePlan = async (open, label) => {
+    await settle();
+    const drawn = await drawnCentres();
+    const plan = states.plans[open], want = states.at[open];
+    const rel = id => ({ x: Math.round((want[id].x) * 1000) / 1000, y: Math.round((want[id].y) * 1000) / 1000 });
+    const ids = Object.keys(want).sort();
+    const same = JSON.stringify(Object.keys(drawn.nodes).sort()) === JSON.stringify(ids)
+      && ids.every(id => Math.abs(drawn.nodes[id].x - rel(id).x) <= 1.5 && Math.abs(drawn.nodes[id].y - rel(id).y) <= 1.5);
+    check(ctx, `${label}: every drawn place is where the shared plan puts it, with the map's height`, same && drawn.open === open
+      && Math.abs(drawn.height - plan.height) <= 1 && drawn.width === 440, { drawn, plan: { height: plan.height }, want });
+  };
+  for (const theme of ['dark', 'light', 'cosmic']) {
+    await ctx.session.eval(`document.documentElement.dataset.theme=${sel(theme)}; true`);
+    await ctx.session.eval(`window.__nextLanesCloseLanes?.(); true`).catch(() => null);
+    await wait(ctx, `document.documentElement.dataset.theme === ${sel(theme)} && !!document.querySelector('[data-testid="next-lanes-home"]')`, `${theme} first page`);
+    const sizes = await ctx.session.eval(`(() => { const r = s => document.querySelector(s)?.getBoundingClientRect().toJSON();
+      const w = selector => [...document.querySelectorAll(selector)].map(n => Math.round(n.getBoundingClientRect().width));
+      return { card: r('.lanes-card'), map: r('[data-testid="next-lanes-map"]'), cardMarks: w('.next-lanes-card-mark .next-lanes-mk'),
+        projectMarks: w('.next-lanes-phead .next-lanes-cluster'), goalRings: w('.next-lanes-gline .next-lanes-nr'),
+        counts: document.querySelector('[data-testid="next-lanes-counts"]')?.textContent || null,
+        projects: [...document.querySelectorAll('.next-lanes-pgroup')].map(n => n.dataset.projectId) }; })()`);
+    check(ctx, `${theme}: the card is 480 wide and the map 440 wide and centred in it`, Math.abs(sizes.card.width - 480) <= 1
+      && Math.abs(sizes.map.width - 440) <= 1 && Math.abs((sizes.map.left + sizes.map.width / 2) - (sizes.card.left + sizes.card.width / 2)) <= 2, sizes);
+    check(ctx, `${theme}: lane cards carry a 36 mark, project headings a 20 mark and goal lines an 18 ring`,
+      sizes.cardMarks.length > 0 && sizes.cardMarks.every(width => width === 36) && sizes.projectMarks.length === 2
+      && sizes.projectMarks.every(width => width === 20) && sizes.goalRings.length > 0 && sizes.goalRings.every(width => width === 18)
+      && JSON.stringify(sizes.projects.sort()) === JSON.stringify([F.PROJECT_ONE_ID, F.PROJECT_TWO_ID]), sizes);
+    await comparePlan('', `${theme} closed map`);
+    await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-projects-${theme}-closed.png`));
+    await realPointerClick(ctx, nodeOf(F.PROJECT_ONE_ID));
+    await wait(ctx, `document.querySelector('[data-testid="next-lanes-map"]')?.dataset.open === ${sel(F.PROJECT_ONE_ID)}`, 'project opens on the map');
+    await comparePlan(F.PROJECT_ONE_ID, `${theme} project open`);
+    await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-projects-${theme}-open.png`));
+    await realPointerClick(ctx, nodeOf(F.L11_ID));
+    await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'lane page after the push');
+    await wait(ctx, `document.querySelectorAll('.next-lanes-stop').length >= 11`, 'lane stops after the members read');
+    const page = await ctx.session.eval(`(() => { const r = s => document.querySelector(s)?.getBoundingClientRect().toJSON();
+      const kind = { done: 'solid', working: 'live', moving: 'open' };
+      const stops = [...document.querySelectorAll('.next-lanes-stop')]; const last = stops.length - 1;
+      return { hero: Math.round(r('.next-lanes-hero .next-lanes-mk').width), crumb: document.querySelector('[data-testid="next-lanes-crumb"]')?.textContent || '',
+        title: document.querySelector('.next-lanes-hero-title')?.textContent || '',
+        stops: stops.map((stop, index) => { const cls = [...stop.classList].find(name => name.startsWith('s-')).slice(2); const rail = stop.querySelector('.next-lanes-trail');
+          return { cls, big: stop.classList.contains('big'), ring: Math.round(stop.querySelector('.next-lanes-stophead .next-lanes-nr').getBoundingClientRect().width),
+            rail: rail ? rail.dataset.kind : null, want: index === last && cls !== 'working' ? null : (kind[cls] || 'faint') }; }) }; })()`);
+    check(ctx, `${theme}: the lane page head mark is 34, its crumb names the project, and every stop's ring is 36 for a lead goal and 26 otherwise`,
+      page.hero === 34 && page.title === 'Fixture lane eleven' && page.crumb.startsWith('Fixture project one · ')
+      && page.stops.every(stop => stop.ring === (stop.big ? 36 : 26)), page);
+    check(ctx, `${theme}: each road segment's data-kind follows its goal: solid done, live working, open moving, faint otherwise`,
+      page.stops.every(stop => stop.rail === stop.want), page);
+    await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-projects-${theme}-lane.png`));
+    await ctx.session.click('.next-lanes-back');
+    await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'back to the first page');
+    const back = await ctx.session.eval(`document.querySelector('[data-testid="next-lanes-map"]')?.dataset.open`);
+    check(ctx, `${theme}: returning from the lane leaves the project open on the map`, back === F.PROJECT_ONE_ID, { back });
+    await realPointerClick(ctx, '[data-testid="next-lanes-map-hub"]');
+    await wait(ctx, `document.querySelector('[data-testid="next-lanes-map"]')?.dataset.open === ''`, 'hub closes the project');
+  }
+  // While a screen moves it stays under the card's head: the head's close button is what a press there reaches.
+  await ctx.session.eval(`document.documentElement.dataset.theme='dark'; true`);
+  const closePoint = await ctx.session.eval(`(() => { const r = document.querySelector('.next-lanes-head .next-lanes-close').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+  await ctx.session.eval(`window.__headProbe = []; (() => { const sample = () => { const hit = document.elementFromPoint(${closePoint.x}, ${closePoint.y});
+    window.__headProbe.push({ at: performance.now(), head: !!hit?.closest('.next-lanes-head'), moving: !!document.querySelector('[data-testid="next-lanes-stack"]') }); if (window.__headProbe.length < 120) requestAnimationFrame(sample); };
+    requestAnimationFrame(sample); })(); true`);
+  await realPointerClick(ctx, nodeOf(F.ORDINARY_B_ID).replace('.next-lanes-node[data-proj', '.next-lanes-node[data-proj'));
+  await wait(ctx, `window.__headProbe.length >= 120 || (document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]'))`, 'transition sampled');
+  const probe = await ctx.session.eval('window.__headProbe');
+  check(ctx, 'no screen overlaps the card head during a transition', probe.length > 5 && probe.filter(row => row.moving).length > 3 && probe.every(row => row.head), { samples: probe.length, moving: probe.filter(row => row.moving).length, misses: probe.filter(row => !row.head).length });
+}
+
 module.exports = {
+  nextLanesProjects: isolated(nextLanesProjectsRun),
   nextLanesRoot: isolated(nextLanesRootRun),
   nextLanesDrill: isolated(nextLanesDrillRun),
   nextLanesStopLayout: isolated(nextLanesStopLayout),

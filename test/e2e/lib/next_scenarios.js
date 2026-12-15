@@ -1113,12 +1113,13 @@ module.exports.fluidMove = isolated(async ctx => {
 
 module.exports.fluidSides = isolated(async ctx => {
   const {session:s} = ctx;
-  await fluidVisit(ctx,1440,true);
+  // Lanes is 480 wide and the assistant keeps 280, so the right half of the stage needs a window of at least 1640.
+  await fluidVisit(ctx,1700,true);
   await chooseChat(s,fluidA);
   await noMotion(s);
   try {
     const from = await bounds(s,`${pane('chat')} .card-title`);
-    await dragFluid(s,[from.left+55,from.top+25],[1425,140]);
+    await dragFluid(s,[from.left+55,from.top+25],[1685,140]);
     const half = await fluidRead(s);
     const stage = await bounds(s,'.stage');
     fluidCheck(ctx,'deliberate right drop gives the card the right half', half.keys.at(-1)==='chat' &&
@@ -1157,8 +1158,8 @@ module.exports.fluidBoundaries = isolated(async ctx => {
   const resized=await fluidRead(s);
   const growth=resized.sizes.assistant+resized.sizes.chat-moved.sizes.assistant-moved.sizes.chat;
   fluidCheck(ctx,'drag shares scale when the viewport changes',
-    Math.abs(growth-160)<3 && Math.abs(resized.sizes.assistant/resized.sizes.chat-590/410)<.005 &&
-    Math.abs(moved.sizes.assistant/moved.sizes.chat-590/410)<.005 && resized.sizes.lanes===480,{moved,resized,growth});
+    Math.abs(growth-160)<3 && Math.abs(resized.sizes.assistant/resized.sizes.chat-(initial.sizes.assistant+90)/(initial.sizes.chat-90))<.005 &&
+    Math.abs(moved.sizes.assistant/moved.sizes.chat-(initial.sizes.assistant+90)/(initial.sizes.chat-90))<.005 && resized.sizes.lanes===480,{initial,moved,resized,growth});
   g=await bounds(s,'.grip:not([hidden])');
   for (const clickCount of [1,2]) {
     for (const type of ['mousePressed','mouseReleased']) await s.send('Input.dispatchMouseEvent',

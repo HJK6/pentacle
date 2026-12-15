@@ -704,6 +704,7 @@ const SCENARIOS = [
   ['next-typed-questions', require('./next_scenarios').typedQuestions],
   ['next-typed-questions-daemon', require('./next_lanes_scenarios').nextTypedQuestionsDaemon],
   ['next-lanes-root', require('./next_lanes_scenarios').nextLanesRoot],
+  ['next-lanes-projects', require('./next_lanes_scenarios').nextLanesProjects],
   ['next-lanes-drill', require('./next_lanes_scenarios').nextLanesDrill],
   ['next-lanes-stop-layout', require('./next_lanes_scenarios').nextLanesStopLayout],
   ['next-questions-list', require('./next_lanes_scenarios').nextQuestionsList],

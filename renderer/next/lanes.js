@@ -185,10 +185,6 @@ function previewMembersComplete(lane) {
   return Number.isFinite(total) && total >= 0 && total <= members.length;
 }
 
-function hasPreviewQuestion(lane) {
-  return previewMembers(lane).some(member => Number(member && member.open_questions && member.open_questions.count || 0) > 0);
-}
-
 function readForLane(reads, lane, kind, goalId) {
   return laneRead(reads, lane && lane.lane_id, kind, goalId);
 }
@@ -265,65 +261,8 @@ function progressFor(goal, detailHeld) {
   };
 }
 
-function attentionRows(lane, goals, detailHeld, laneQuestions, questions, goalReply) {
-  const cls = laneClass(lane);
-  const ordered = orderStops(lane, goals, null, goalReply).filter(stop => !stop.isDefault && stop.goalClass !== 'done');
-  const question = [];
-  const blocked = [];
-  const active = [];
-  for (const stop of ordered) {
-    const goal = stop.goal;
-    const goalQuestions = questionsForGoal(questions, lane.lane_id, goal.goal_id);
-    if (goalQuestions.length) {
-      question.push({ goal, goalClass: stop.goalClass, reason: 'needs you' });
-    } else if (stop.goalClass === 'blocked') {
-      const count = detailHeld && Number(goal.blocked) > 0 ? Math.min(Number(goal.blocked), Math.max(0, Number(goal.total || 0) - Number(goal.done || 0))) : 0;
-      blocked.push({ goal, goalClass: stop.goalClass, reason: count ? `${count} blocked` : 'blocked' });
-    } else if ((cls === 'working' || cls === 'moving') && (stop.goalClass === 'working' || stop.goalClass === 'moving')) {
-      active.push({ goal, goalClass: stop.goalClass, reason: null });
-    }
-  }
-  const all = [...question, ...blocked, ...active];
-  return {
-    items: all.slice(0, 2),
-    more: Math.max(0, all.length - 2),
-    hasQuestion: laneQuestions.length > 0 || hasPreviewQuestion(lane),
-  };
-}
-
 function readFailure(read) {
   return !!read && read.status === 'failed';
-}
-
-function rootRow(lane, reads, questions, now, current) {
-  const cappedLane = capped(lane);
-  const goalsRead = readForLane(reads, lane, 'goals');
-  const membersRead = readForLane(reads, lane, 'members');
-  const detail = fullGoalsFor(lane, reads);
-  const hasFullGoals = !cappedLane || !!detail.reply;
-  const laneQuestions = questionsForLane(questions, lane.lane_id);
-  const attention = hasFullGoals
-    ? attentionRows(lane, detail.goals, !!detail.reply, laneQuestions, questions, detail.reply)
-    : { items: [], more: null, hasQuestion: laneQuestions.length > 0 || hasPreviewQuestion(lane) };
-  const readsForGoals = [goalsRead, membersRead].filter(Boolean);
-  const read = readsForGoals.find(item => item.status === 'failed')
-    || readsForGoals.find(item => readReply(item))
-    || readsForGoals[0]
-    || null;
-  const status = readableLaneRowStatus(lane, current, attention.hasQuestion);
-  return {
-    lane,
-    laneClass: laneClass(lane),
-    age: readableAge(laneClass(lane) === 'paused' ? lane.state_at : lane.progress_at, now),
-    status,
-    current,
-    question: status.questionRoute,
-    attention: current ? attention.items.map(item => ({ title: item.goal.title, reason: item.reason, goalId: item.goal.goal_id })) : [],
-    more: current ? attention.more : null,
-    retry: cappedLane && readFailure(read),
-    capped: cappedLane,
-    goalsHeld: hasFullGoals,
-  };
 }
 
 function memberSections(members, expanded, keyPrefix, questions = {}) {
@@ -824,67 +763,6 @@ function appendRetry(doc, parent, retry, laneId, kind, goalId) {
   retryButton.dataset.laneId = laneId;
   retryButton.dataset.readKind = kind;
   if (goalId) retryButton.dataset.goalId = goalId;
-}
-
-function appendLaneRow(doc, parent, row) {
-  const rowClass = row.current ? row.laneClass : 'idle';
-  const wrap = el(doc, 'div', `next-lanes-row next-lanes-row-${rowClass}`, parent);
-  if (row.capped && !row.goalsHeld) {
-    wrap.dataset.goalsReadNeeded = 'true';
-    wrap.dataset.laneId = row.lane.lane_id;
-  }
-  const open = button(doc, row.lane.title, null, 'next-lanes-row-open', wrap, 'open-lane');
-  open.dataset.laneId = row.lane.lane_id;
-  open.appendChild(renderLaneIcon(row.lane, doc));
-  const copy = el(doc, 'span', 'next-lanes-row-copy', open);
-  const titleLine = el(doc, 'span', 'next-lanes-row-title-line', copy);
-  const title = el(doc, 'span', 'next-lanes-row-title', titleLine); title.textContent = row.lane.title;
-  if (row.question) { const mark = el(doc, 'span', 'next-lanes-question-mark', titleLine); mark.textContent = '?'; mark.setAttribute('aria-label', 'Needs your answer'); }
-  if (row.current && row.age) { const age = el(doc, 'span', 'next-lanes-age', titleLine); age.textContent = row.age; }
-  const { primary, lifecycle, detail, secondaryActivity, lead } = row.status;
-  const lifecycleFact = !row.current && lifecycle ? `Last known · ${lifecycle}`
-    : lifecycle === 'Blocked' && primary !== lifecycle ? lifecycle : null;
-  const statusFacts = [lifecycleFact, detail, secondaryActivity, lead?.label].filter(Boolean);
-  const statusLine = el(doc, 'span', 'next-lanes-row-status', copy);
-  statusLine.id = `next-lane-status-${row.lane.lane_id}`;
-  open.setAttribute('aria-describedby', statusLine.id);
-  if (primary) el(doc, 'span', 'next-lanes-activity', statusLine).textContent = primary;
-  if (statusFacts.length) el(doc, 'span', 'next-lanes-row-facts', statusLine).textContent = statusFacts.join(' · ');
-  for (const item of row.attention) {
-    const reason = typeof item.reason === 'string' ? item.reason : '';
-    const tone = reason === 'needs you' ? 'question' : reason === 'blocked' || reason.endsWith(' blocked') ? 'blocked' : 'active';
-    const line = el(doc, 'span', `next-lanes-attention next-lanes-attention-${tone}`, copy);
-    const goalTitle = el(doc, 'span', 'next-lanes-attention-goal', line); goalTitle.textContent = item.title;
-    if (item.reason) { const reason = el(doc, 'span', 'next-lanes-attention-reason', line); reason.textContent = item.reason; }
-  }
-  if (row.more) { const more = el(doc, 'span', 'next-lanes-more', copy); more.textContent = `+${row.more} more`; }
-  appendRetry(doc, wrap, row.retry, row.lane.lane_id, 'goals');
-}
-
-function appendStop(doc, parent, stop, laneId) {
-  const dot = readableDot(stop);
-  const position = stop.position ? ` next-lanes-stop-position-${stop.position}` : '';
-  const wrapper = el(doc, 'div', `next-lanes-stop next-lanes-stop-${stop.goalClass} next-lanes-stop-dot-${dot}${position}${stop.isDefault ? ' default' : ''}`, parent);
-  const open = button(doc, stop.goal.title, null, 'next-lanes-stop-open', wrapper, 'open-goal');
-  open.dataset.laneId = laneId;
-  if (stop.goalId) open.dataset.goalId = stop.goalId;
-  open.dataset.goalTitle = stop.goal.title;
-  if (stop.isDefault) open.dataset.defaultGoal = 'true';
-  if (stop.number != null) { const number = el(doc, 'span', 'next-lanes-stop-number', open); number.textContent = String(stop.number); }
-  const title = el(doc, 'span', 'next-lanes-stop-title', open); title.textContent = stop.goal.title;
-  if (stop.question) { const mark = el(doc, 'span', 'next-lanes-question-mark', open); mark.textContent = '?'; mark.setAttribute('aria-label', 'Needs your answer'); }
-  if (stop.parkedAt) {
-    const status = el(doc, 'span', 'next-lanes-stop-counts', open);
-    status.textContent = `Parked ${stop.parkedAt}`;
-  } else if (stop.progress) {
-    if (stop.blockedCount) { const blocked = el(doc, 'span', 'next-lanes-stop-blocked', open); blocked.textContent = `${stop.blockedCount} blocked`; }
-    const counts = el(doc, 'span', 'next-lanes-stop-counts', open); counts.textContent = stop.progress.text;
-    appendProgress(doc, wrapper, stop.progress);
-  }
-  if (stop.isDefault && stop.sections.length) {
-    const members = el(doc, 'div', 'next-lanes-default-members', wrapper);
-    appendMemberSections(doc, members, stop.sections);
-  }
 }
 
 function appendSpecFacts(doc, body, model, questions, addUnmount) {
