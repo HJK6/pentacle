@@ -26,8 +26,12 @@ POSIX absolute paths and mounted Windows drive paths are resolved on the host
 identified by the server-verified source stream. Native assistant rows use the
 host from the returned event stream; a peer `TELL` uses the verified sender in
 the same history read's input provenance. Drive paths map to
-`/mnt/<drive>/...` for source hosts that expose those mounts. Pentacle's own
-routes, fragments, network shares and external URLs are not treated as files.
+`/mnt/<drive>/...`, and the reader opens them only while `/mnt/<drive>` is a
+mount point; an unmounted drive reports that the drive is unavailable. An
+explicit `/mnt/...` link is read as an ordinary POSIX path. Valid percent
+escapes are decoded and a literal `%` stays as written; a bare destination may
+hold balanced parentheses. Pentacle's own routes (including `/` and `/login`),
+fragments, network shares and external URLs are not treated as files.
 `:line` references prefer a literal filename with that suffix, then fall back
 to the underlying file.
 

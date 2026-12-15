@@ -15,8 +15,12 @@ try:
  request=json.loads(line.decode('utf-8'))
  candidate=request.get('path') if isinstance(request,dict) else None
  if not isinstance(candidate,str) or not candidate.startswith('/') or '\x00' in candidate: raise ValueError()
+ mount=request.get('mount')
+ if mount is not None and (not isinstance(mount,str) or not mount.startswith('/') or '\x00' in mount): raise ValueError()
 except Exception:
  emit({'ok':False,'code':'invalid_request'});sys.exit(2)
+if mount is not None and (not candidate.startswith(mount.rstrip('/')+'/') or not os.path.ismount(mount)):
+ emit({'ok':False,'code':'drive_unavailable'});sys.exit(1)
 paths=[candidate]
 match=re.search(r':([0-9]+)$',candidate)
 if match: paths.append(candidate[:match.start()])
@@ -57,7 +61,20 @@ function withLineFallback(value) {
   return candidates;
 }
 
-async function openLocalReader(filePath) {
+// A drive-letter link names a drive mount; an unmounted drive leaves an ordinary
+// directory behind, so the mount must be a mount point before anything under it is read.
+async function requireDriveMount(filePath, mount) {
+  if (mount === undefined) return;
+  if (typeof mount !== 'string' || !filePath.startsWith(`${mount.replace(/\/+$/, '')}/`)) throw new FileReadError('drive_unavailable');
+  try {
+    const [here, parent] = await Promise.all([fs.promises.stat(mount), fs.promises.stat(path.join(mount, '..'))]);
+    if (here.dev !== parent.dev || here.ino === parent.ino) return;
+  } catch {}
+  throw new FileReadError('drive_unavailable');
+}
+
+async function openLocalReader(filePath, { mount } = {}) {
+  await requireDriveMount(filePath, mount);
   let handle;
   let lastError;
   for (const candidate of withLineFallback(filePath)) {
@@ -170,7 +187,7 @@ function remoteReaderCommand(host, spawnProcess = spawn) {
   return spawnProcess(file, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 }
 
-async function openRemoteReader(host, filePath, spawnProcess = spawn, signal) {
+async function openRemoteReader(host, filePath, spawnProcess = spawn, signal, { mount } = {}) {
   let child;
   try { child = remoteReaderCommand(host, spawnProcess); }
   catch (error) { throw error instanceof FileReadError ? error : new FileReadError('transport_unavailable'); }
@@ -196,7 +213,7 @@ async function openRemoteReader(host, filePath, spawnProcess = spawn, signal) {
     return closeTask;
   };
   try {
-    const wirePath = JSON.stringify({ path: filePath }) + '\n';
+    const wirePath = JSON.stringify(mount === undefined ? { path: filePath } : { path: filePath, mount }) + '\n';
     if (Buffer.byteLength(wirePath, 'utf8') > 1024 * 1024) throw new FileReadError('invalid_path');
     child.stdin.end(wirePath, 'utf8');
     const header = await readRemoteHeader(child.stdout, { signal });
@@ -213,15 +230,15 @@ async function openRemoteReader(host, filePath, spawnProcess = spawn, signal) {
   }
 }
 
-async function openHostFileReader(config, hostId, filePath, { spawnProcess = spawn, signal } = {}) {
+async function openHostFileReader(config, hostId, filePath, { spawnProcess = spawn, signal, mount } = {}) {
   if (typeof filePath !== 'string' || !filePath.startsWith('/') || filePath.includes('\0')) {
     throw new FileReadError('invalid_path');
   }
   let host;
   try { host = executionHost(config, hostId); }
   catch { throw new FileReadError('origin_unavailable'); }
-  if (host.kind === 'local') return openLocalReader(filePath);
-  if (host.kind === 'wsl' || host.kind === 'ssh') return openRemoteReader(host, filePath, spawnProcess, signal);
+  if (host.kind === 'local') return openLocalReader(filePath, { mount });
+  if (host.kind === 'wsl' || host.kind === 'ssh') return openRemoteReader(host, filePath, spawnProcess, signal, { mount });
   throw new FileReadError('origin_unavailable');
 }
 

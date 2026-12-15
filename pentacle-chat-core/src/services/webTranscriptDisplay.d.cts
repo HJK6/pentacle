@@ -3,6 +3,8 @@ export type WebTranscriptLocalFileAction = {
   href: string;
   /** Resolved path on the verified source host; never browser supplied. */
   destination: string;
+  /** WSL drive mount for a drive-letter link; the reader requires it to be mounted. */
+  mount?: string;
 };
 
 export type WebTranscriptInline =

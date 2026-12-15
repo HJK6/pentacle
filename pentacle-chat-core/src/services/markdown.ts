@@ -106,6 +106,21 @@ function findUnescaped(src: string, delimiter: string, start: number): number {
   return -1;
 }
 
+// A bare destination may hold balanced parentheses (`/tmp/report(1).csv`), as in
+// CommonMark. Without a balanced close it falls back to the first `)`.
+function findBareDestinationClose(src: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < src.length; i++) {
+    if (src[i] === '\\') { i++; continue; }
+    if (src[i] === '(') depth++;
+    else if (src[i] === ')') {
+      if (depth === 0) return i;
+      depth--;
+    } else if (/\s/.test(src[i])) break;
+  }
+  return findUnescaped(src, ')', start);
+}
+
 function splitTableRow(line: string): string[] | null {
   const trimmed = line.trim();
   if (!trimmed.includes('|')) return null;
@@ -192,7 +207,7 @@ export function parseInline(src: string): MdInline[] {
         const angleDestination = src[destStart] === '<';
         const close = angleDestination
           ? findUnescaped(src, '>', destStart + 1)
-          : findUnescaped(src, ')', destStart);
+          : findBareDestinationClose(src, destStart);
         const hasClose = close > destStart && (angleDestination ? src[close + 1] === ')' : true);
         if (hasClose) {
           const linkText = src.slice(i + 1, closeText);

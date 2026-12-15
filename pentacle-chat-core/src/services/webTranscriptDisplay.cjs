@@ -6,6 +6,7 @@
 const { parseMarkdown, readMarkdownFence } = require('./markdown.ts');
 
 const INTERNAL_PATHS = [
+  /^\/(?:(?:login|cc)\/?)?$/i,
   /^\/(?:api|designs?|design-media|forge|models|dashboards|assets|next|legacy)(?:\/|$)/i,
   /^\/#/,
 ];
@@ -17,10 +18,12 @@ function unescapeDestination(value) {
   return String(value || '').replace(/\\([\\ ()<>])/g, '$1').replace(/\\#/g, '%23').replace(/\\\?/g, '%3F');
 }
 
+// Decodes each run of valid percent escapes; a literal `%` (as in `100% done`) stays as written.
 function decodePath(value) {
-  const unescaped = unescapeDestination(value).trim();
-  try { return decodeURIComponent(unescaped); }
-  catch { return unescaped; }
+  return unescapeDestination(value).trim().replace(/(?:%[0-9a-f]{2})+/gi, run => {
+    try { return decodeURIComponent(run); }
+    catch { return run; }
+  });
 }
 
 function hasUnescaped(value, delimiter) {
@@ -31,19 +34,24 @@ function hasUnescaped(value, delimiter) {
   return false;
 }
 
-function resolveLinkedFilePath(destination) {
+// A drive-letter path keeps its drive mount so the reader can confirm the drive is
+// actually mounted before reading under it.
+function resolveLinkedFile(destination) {
   const raw = String(destination || '').trim();
   if (!raw || raw.startsWith('#') || hasUnescaped(raw, '#') || hasUnescaped(raw, '?')) return null;
   const resolved = decodePath(raw);
   if (WINDOWS_PATH.test(resolved)) {
-    const drive = resolved[0].toLowerCase();
-    const tail = resolved.slice(3).replace(/\\/g, '/');
-    const mapped = `/mnt/${drive}/${tail}`;
-    return INTERNAL_PATHS.some(pattern => pattern.test(mapped)) ? null : mapped;
+    const mount = `/mnt/${resolved[0].toLowerCase()}`;
+    const mapped = `${mount}/${resolved.slice(3).replace(/\\/g, '/')}`;
+    return INTERNAL_PATHS.some(pattern => pattern.test(mapped)) ? null : { destination: mapped, mount };
   }
   if (!resolved.startsWith('/') || resolved.startsWith('//')) return null;
   if (INTERNAL_PATHS.some(pattern => pattern.test(resolved))) return null;
-  return resolved;
+  return { destination: resolved };
+}
+
+function resolveLinkedFilePath(destination) {
+  return resolveLinkedFile(destination)?.destination ?? null;
 }
 
 function summarizeCommandOutput(output) {
@@ -177,10 +185,10 @@ function decorateInline(nodes, linkifyExternal, actions, flags) {
     }
     if (node.type !== 'link') return node;
 
-    const destination = resolveLinkedFilePath(node.href);
+    const linked = resolveLinkedFile(node.href);
     const drivePath = WINDOWS_PATH.test(node.href);
-    if (destination !== null) {
-      const action = { href: node.href, destination };
+    if (linked) {
+      const action = { href: node.href, ...linked };
       actions.push(action);
       return { ...node, localFileAction: action,
         children: decorateInline(node.children, linkifyExternal, actions, flags) };

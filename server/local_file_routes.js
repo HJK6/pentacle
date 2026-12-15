@@ -151,7 +151,7 @@ async function readDisplayedEvent(chatStreamClient, identity) {
   });
   const matched = display.localFileActions.find(action => action.href === identity.target);
   if (!matched) throw new RouteError(404, 'This file link is unavailable.');
-  return { event, hostId, filePath: matched.destination };
+  return { event, hostId, filePath: matched.destination, mount: matched.mount };
 }
 
 function parseCsv(buffer) {
@@ -164,7 +164,7 @@ function parseCsv(buffer) {
   const finishField = () => { row.push(value); value = ''; afterQuote = false; };
   const finishRow = () => {
     finishField();
-    if (row.some(cell => cell !== '')) {
+    if (row.length > 1 || row[0] !== '') {
       if (row.length > MAX_CSV_COLUMNS) return false;
       cells += row.length;
       if (rows.length < MAX_CSV_ROWS && cells <= MAX_CSV_CELLS) rows.push(row);
@@ -290,8 +290,11 @@ function sheetCss(count) {
 function renderCsvPreview(result) {
   if (!result.ok) return { content: '', notice: result.reason === 'too_large'
     ? 'This file is too large to preview. Download the original.' : 'This CSV could not be previewed. Download the original.' };
-  const headers = result.headers.map(value => `<th scope="col">${escapeHtml(value)}</th>`).join('');
-  const rows = result.rows.map(row => `<tr>${result.headers.map((_header, index) => `<td>${escapeHtml(row[index] ?? '')}</td>`).join('')}</tr>`).join('');
+  // Records wider than the header keep their extra cells under blank headings.
+  const width = Math.max(result.headers.length, ...result.rows.map(row => row.length));
+  const columns = Array.from({ length: width }, (_value, index) => index);
+  const headers = columns.map(index => `<th scope="col">${escapeHtml(result.headers[index] ?? '')}</th>`).join('');
+  const rows = result.rows.map(row => `<tr>${columns.map(index => `<td>${escapeHtml(row[index] ?? '')}</td>`).join('')}</tr>`).join('');
   const table = `<div class="table-wrap"><table><thead><tr>${headers}</tr></thead><tbody>${rows}</tbody></table></div>`;
   const notice = result.truncated ? 'Preview reached its row limit. Download the original for the remaining rows.' : '';
   return { content: table, notice };
@@ -322,7 +325,7 @@ function statusFor(error) {
   if (error.code === 'permission_denied') return 403;
   if (error.code === 'not_regular') return 415;
   if (error.code === 'invalid_path') return 400;
-  if (error.code === 'origin_unavailable' || error.code === 'transport_unavailable') return 503;
+  if (error.code === 'origin_unavailable' || error.code === 'transport_unavailable' || error.code === 'drive_unavailable') return 503;
   return 500;
 }
 
@@ -333,6 +336,7 @@ function publicReason(error) {
     if (error.code === 'permission_denied') return 'The Web service account cannot read this file.';
     if (error.code === 'not_regular') return 'Only regular files can be opened.';
     if (error.code === 'origin_unavailable' || error.code === 'transport_unavailable') return 'The source machine is unavailable.';
+    if (error.code === 'drive_unavailable') return 'The linked drive is not available on the source machine.';
     if (error.code === 'invalid_path') return 'The linked file path is invalid.';
   }
   return 'The file could not be opened.';
@@ -430,9 +434,9 @@ function createLocalFileRoute({ CONFIG, chatStreamClient, authorize = () => fals
     res.once('close', cancelIfClosed);
     let reader;
     try {
-      const { filePath, hostId } = await readDisplayedEvent(chatStreamClient, identity);
+      const { filePath, hostId, mount } = await readDisplayedEvent(chatStreamClient, identity);
       if (aborter.signal.aborted || res.destroyed) return true;
-      reader = await openReader(CONFIG, hostId, filePath, { spawnProcess, signal: aborter.signal });
+      reader = await openReader(CONFIG, hostId, filePath, { spawnProcess, signal: aborter.signal, mount });
       if (aborter.signal.aborted || res.destroyed) return true;
       if (identity.mode === 'download') {
         await sendDownload(res, reader);

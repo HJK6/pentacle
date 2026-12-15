@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { Readable } = require('node:stream');
-const { createLocalFileRoute, ROUTE, parseCsv, readDisplayedEvent } = require('../server/local_file_routes');
+const { createLocalFileRoute, ROUTE, parseCsv, readDisplayedEvent, renderCsvPreview } = require('../server/local_file_routes');
 const { FileReadError, openHostFileReader } = require('../server/local_file_reader');
 
 const STREAM = 'fixture:v2-chat0001';
@@ -417,4 +417,30 @@ test('an identity host opens the file route to the operator viewer only', async 
     const admitted = await request(port, ROUTE, { headers: proxy(operator) });
     assert.equal(admitted.status, 400, 'the operator passes the gate and reaches link validation');
   });
+});
+
+test('a drive-letter link reaches the reader with its drive mount and a POSIX link without one', async t => {
+  const seen = [];
+  const openReader = async (_config, hostId, filePath, options) => {
+    seen.push({ hostId, filePath, mount: options.mount });
+    throw new FileReadError('drive_unavailable');
+  };
+  await withRoute(t, { text: 'Open [d](D:/reports/a.csv) or [m](/mnt/d/reports/a.csv)', openReader }, async ({ base }) => {
+    const drive = await fetch(base + urlFor({ target: 'D:/reports/a.csv' }));
+    assert.equal(drive.status, 503);
+    assert.match(await drive.text(), /drive is not available/);
+    await fetch(base + urlFor({ target: '/mnt/d/reports/a.csv' }));
+  });
+  assert.deepEqual(seen, [
+    { hostId: 'fixture', filePath: '/mnt/d/reports/a.csv', mount: '/mnt/d' },
+    { hostId: 'fixture', filePath: '/mnt/d/reports/a.csv', mount: undefined },
+  ]);
+});
+
+test('CSV preview keeps comma-only records and cells beyond the header width', () => {
+  const parsed = parseCsv(Buffer.from('a,b\n,\n1,2,3\n\n'));
+  assert.deepEqual(parsed.rows, [['', ''], ['1', '2', '3']]);
+  const { content } = renderCsvPreview(parsed);
+  assert.equal((content.match(/<tr>/g) || []).length, 3);
+  assert.match(content, /<td>3<\/td>/);
 });
