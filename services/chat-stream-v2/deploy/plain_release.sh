@@ -134,7 +134,7 @@ pin_move() {
   say "peers: moving the pin ($*) for $PIN_PEERS"
   trap : INT TERM HUP
   out=$(env "${PIN_ENV[@]}" "$PY" "${SCRIPT_DIR:h}/tools/event_push_pin.py" --db "$PIN_DB" "$@" \
-    --gate-evidence "$PIN_EVIDENCE" --url "$DAEMON_URL"); rc=$?
+    --gate-evidence "$PIN_EVIDENCE" --url "$DAEMON_URL" --runtime-settings-dir "$RT/services/_shared"); rc=$?
   trap 'exit 130' INT TERM HUP
   PIN_RECORD=$("$PY" -c '
 import json, sys

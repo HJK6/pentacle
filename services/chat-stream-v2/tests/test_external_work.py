@@ -297,6 +297,7 @@ def test_two_concurrent_submissions_one_wins(tmp_path):
     ({"observed_at": T0 + 1}, "invalid_request"), ({"observed_at": T0 - 901}, "observation_stale"),
     ({"observed_at": float("nan")}, "invalid_request"), ({"observed_at": float("inf")}, "invalid_request"),
     ({"observed_at": True}, "invalid_request"), ({"observed_at": "now"}, "invalid_request"),
+    ({"observed_at": 10**400}, "invalid_request"),
     ({"expected_version": False}, "invalid_request"), ({"expected_version": -1}, "invalid_request"),
     ({"expected_version": 0.0}, "invalid_request"), ({"actor_stream": DESK}, "invalid_request"),
     ({"watch_id": "other-watch"}, "invalid_request"), ({"request_id": " "}, "invalid_request"),
@@ -667,10 +668,26 @@ def test_real_cli_round_trip_over_a_loopback_socket(tmp_path, monkeypatch, capsy
             record_file.write_text(json.dumps({**payload, "state": "unknown", "evidence_refs": []}))
             code, conflict = await run("record", "--file", str(record_file))
             assert code == 1 and conflict["error_code"] == "idempotency_conflict"
-            record_file.write_text(json.dumps({"request_id": "cli-2", "state": "working"}))
+            record_file.write_text(json.dumps({**payload, "request_id": "cli-2", "queue_sha256": "private-value"}))
             code, refused = await run("record", "--file", str(record_file))
-            assert code == 1 and refused == {"type": "external_work.error", "ok": False,
-                                             "error_code": "invalid_request", "request_id": "cli-2"}
+            assert code == 1 and refused == {
+                "type": "external_work.error", "ok": False, "error_code": "invalid_request",
+                "request_id": "cli-2", "error_detail": "queue_sha256",
+            }
+            record_file.write_text(json.dumps({"request_id": "cli-3", "state": "working"}))
+            code, refused = await run("record", "--file", str(record_file))
+            assert code == 1 and refused == {
+                "type": "external_work.error", "ok": False, "error_code": "invalid_request",
+                "request_id": "cli-3",
+                "error_detail": ("missing record fields blocker, current_packet_ref, evidence_refs, expected_version, "
+                                 "next_packet_ref, observed_at, queue_sha256, supply_gap, watch_id"),
+            }
+            record_file.write_text(json.dumps({**payload, "request_id": "cli-4", "private-key": "private-value"}))
+            code, refused = await run("record", "--file", str(record_file))
+            assert code == 1 and refused == {
+                "type": "external_work.error", "ok": False, "error_code": "invalid_request",
+                "request_id": "cli-4", "error_detail": "record contains unexpected fields",
+            }
             record_file.write_text("not json")
             code, unreadable = await run("record", "--file", str(record_file))
             assert code == 2 and "unreadable record file" in unreadable
