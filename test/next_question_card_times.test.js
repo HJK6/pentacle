@@ -127,3 +127,29 @@ for (const [zone, want] of ZONES) {
     });
   });
 }
+
+for (const [zone] of ZONES) {
+  test(`${zone}: Later quotes the question title to the agent as written`, async t => {
+    await under(zone, async () => {
+      const sent = [];
+      const dom = new JSDOM('<!doctype html><html><body><div id="card"></div></body></html>', { url: 'https://example.test/' });
+      const control = createQuestions({
+        document: dom.window.document, notifications: [typed()], storage: null,
+        cc: { notificationResolve: async () => ({ ok: true }), promptSnooze: async () => ({ ok: true }) },
+        sendLaterMessage: message => { sent.push(message); return 'send-1'; }, laterMessageState: () => ({ status: 'dispatched' }),
+      });
+      t.after(() => { control.dispose(); dom.window.close(); });
+      const card = dom.window.document.getElementById('card');
+      control.mountCard(card, { onClose() {} });
+      const click = label => [...card.querySelectorAll('button')].find(button => button.textContent === label).click();
+      card.querySelector('.nq-row').click();
+      click('Later');
+      click('Something else');
+      const input = card.querySelector('[aria-label="When should this question return?"]');
+      input.value = 'After 16:00 UTC';
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+      click('Send to front desk');
+      assert.deepEqual(sent, ['Later for question q-typed "Our Claude hits 90% around 13:30 UTC": After 16:00 UTC']);
+    });
+  });
+}
