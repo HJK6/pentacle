@@ -31,7 +31,7 @@ function svgEl(doc, tag, attrs, parent) {
   return node;
 }
 
-/** The hub: the lamp, Bart's mark. */
+/** The hub: the lamp, the assistant's mark. */
 function lamp(doc, size) {
   const svg = svgEl(doc, 'svg', {
     'aria-hidden': 'true', width: size, height: size, viewBox: '0 0 64 64', fill: 'none', stroke: 'currentColor',
