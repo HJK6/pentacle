@@ -51,7 +51,8 @@ def _without_activity(row):
 
 
 def _mobile_row(row):
-    return {key: value for key, value in row.items() if key not in {"assistant_activity", "summary_source_event"}}
+    return {key: value for key, value in row.items()
+            if key not in {"assistant_activity", "summary_source_event", "last_tool_activity"}}
 
 
 def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
@@ -61,7 +62,9 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
         activity = {"pending_count": 1, "inputs": {"input-1": {"response_state": "awaiting_reply"}}}
         full_row = {
             "stream_id": stream, "host": "fixture", "session_name": "assistant", "title": "Résumé",
-            "provider": "composite", "working": True, "working_label": "Waiting for assistant",
+            "provider": "composite",
+            "last_tool_activity": {"category": "command", "timestamp": "2026-11-28T10:00:00Z"},
+            "working": True, "working_label": "Waiting for assistant",
             "session_generation": "fixture-generation", "assistant_activity": activity,
             "summary_source_event": {"daemon_seq": 12345678},
         }
