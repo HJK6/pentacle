@@ -50,6 +50,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from .question_card import is_secret_card
 from .notification_errors import ErrorNotificationMixin, init_schema as init_error_schema
 
 
@@ -603,10 +604,22 @@ def _derive_agent_question_selections(answer: dict[str, Any]) -> list[str] | Non
     return None
 
 
+def _is_secret_question(question: dict | None) -> bool:
+    envelope = (question or {}).get("envelope")
+    return isinstance(envelope, dict) and is_secret_card(envelope.get("card"))
+
+
 def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(answer, dict):
         raise InvalidNotification("answer must be an object")
     response_mode = _agent_question_response_mode(question)
+    secret = _is_secret_question(question)
+    if secret and answer.get("text") is not None:
+        # A secret question has no text box: its one text answer is the daemon's own "Saved as <name>"
+        # (the daemon refuses every client text before it reaches this store).
+        if not isinstance(answer["text"], str) or not answer["text"].strip():
+            raise InvalidNotification("answer text must be non-empty")
+        return {**answer, "selections": [], "note": None}
     note = answer.get("note")
     if note is not None and not isinstance(note, str):
         raise InvalidNotification("note must be a string")
@@ -628,7 +641,7 @@ def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> 
         raise InvalidNotification("text is only valid for free_text questions")
     if custom_text is not None:
         envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
-        if envelope.get("allow_custom") is not True:
+        if envelope.get("allow_custom") is not True and not secret:
             raise InvalidNotification("custom_text is not allowed for this question")
         if response_mode not in {"single_choice", "multi_choice"}:
             raise InvalidNotification("custom_text is only valid for choice questions")
@@ -2190,7 +2203,7 @@ class NotificationStore(ErrorNotificationMixin):
                     question = _question_row_to_dict(question_row)
                     response_mode = _agent_question_response_mode(question)
                     if text is not None:
-                        if response_mode != "free_text":
+                        if response_mode != "free_text" and not _is_secret_question(question):
                             raise InvalidNotification("text is only valid for free_text questions")
                         normalized_answer = _normalize_agent_question_answer(
                             question,

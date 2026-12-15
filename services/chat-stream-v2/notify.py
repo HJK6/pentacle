@@ -51,7 +51,8 @@ if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
 from _shared.question_card import (
-    CardFormatError, DESIGN_ID, check_report_at_ask, collect_blobs, option_extras, validate_question_card,
+    CardFormatError, DESIGN_ID, QUESTION_SKIP_TEXT, SECRET_DECLINE_VALUE, check_report_at_ask, collect_blobs,
+    option_extras, validate_question_card,
 )
 from _shared.notifications_store import (
     AnswerSourceReused,
@@ -131,6 +132,37 @@ def _is_assistant_composite_question(question: dict[str, Any] | None) -> bool:
         return False
     envelope = question.get("envelope")
     return isinstance(envelope, dict) and envelope.get("_assistant_composite_question_proxy") is True
+
+
+#: Off until the web and phone builds that draw the card are out (spec item 6).
+SECRET_CARDS_ENV = "PENTACLE_SECRET_CARDS"
+SECRET_TEXT_REFUSED = ("a secret question takes only \u201cI don\u2019t have it\u201d or Skip; "
+                       "enter the value on the secret card in an updated app")
+_SECRET_ACTION_KINDS = frozenset({"", "resolved", "yes_no"})
+#: What a rejection log may say of a resolve's action_kind: the known discriminators, never other text.
+_LOGGABLE_ACTION_KINDS = frozenset({"", "resolved", "yes_no", "ack", "spawn_worker", "run_command"})
+
+
+def _is_secret_envelope(envelope: dict[str, Any] | None) -> bool:
+    card = (envelope or {}).get("card")
+    return isinstance(card, dict) and card.get("kind") == "input" and card.get("subkind") == "secret"
+
+
+def _is_secret_question(question: dict[str, Any] | None) -> bool:
+    return isinstance(question, dict) and _is_secret_envelope(question.get("envelope"))
+
+
+def _secret_answer_allowed(*, selections: object, text: object, custom_text: object, note: object) -> bool:
+    """The two answers a client may give a secret question: the decline, or the shared skip text.
+
+    Values of any type count as present, so a number, list or object is refused like a string.
+    """
+    if note is not None:
+        return False
+    if selections not in (None, []):
+        return selections == [SECRET_DECLINE_VALUE] and text is None and custom_text is None
+    given = [value for value in (text, custom_text) if value is not None]
+    return len(given) == 1 and given[0] == QUESTION_SKIP_TEXT
 
 
 def _card_report(envelope: dict[str, Any] | None) -> dict | None:
@@ -397,7 +429,9 @@ class Notify:
         alerts: Any = None,
         blob_check: Callable[[dict], Awaitable[str | None]] | None = None,
         report_assets: Any = None,
+        secret_cards_enabled: Callable[[], bool] | None = None,
     ) -> None:
+        self._secret_cards_enabled = secret_cards_enabled
         self._db = _StoreThread(db_path)
         #: Whether a blob is in the blob store; a typed card may name only blobs that are.
         self._blob_check = blob_check
@@ -1048,6 +1082,8 @@ class Notify:
         if envelope.get("_assistant_composite_question_proxy") is True and not assistant_proxy:
             return self._prompt_error(request_id, "assistant_question_proxy_unverified",
                                       question_id=question_id)
+        if _is_secret_envelope(envelope):
+            await self._check_secret_ask(envelope, assistant_proxy)
         if not (
             auth.get("token_verified") is True
             and str(auth.get("stream_id") or "") == producer
@@ -1137,6 +1173,49 @@ class Notify:
             if held is not None:
                 return {**held, "request_id": request_id}
         return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
+
+    def secret_cards_on(self) -> bool:
+        """Whether a secret card may be asked or saved: the setting of spec item 6, off by default."""
+        if self._secret_cards_enabled is not None:
+            return bool(self._secret_cards_enabled())
+        return os.environ.get(SECRET_CARDS_ENV, "").strip().lower() in {"1", "true", "on", "yes"}
+
+    async def _check_secret_ask(self, envelope: dict, assistant_proxy: bool) -> None:
+        if not self.secret_cards_on():
+            raise QuestionFormatError(field="card", rule="secret_disabled",
+                                      message="secret cards are not turned on in this daemon yet")
+        producer = _nullable_text(envelope.get("producer_stream_id"))
+        if assistant_proxy or (producer and producer == await self._bound_assistant_stream_id()):
+            raise QuestionFormatError(
+                field="card", rule="secret_asker_refused",
+                message="the assistant answers by chat reply and cannot ask a secret card; ask a seat to ask it")
+
+    async def secret_question(self, question_id: str) -> dict | None:
+        """The stored question row for ``secret.put``, expired first if its asker is gone."""
+        await self._await_ready()
+        question = await self._db.call("get_agent_question", question_id)
+        return await self._expire_if_stale(question) if question is not None else None
+
+    async def record_secret_saved(self, msg: dict, question_id: str, name: str,
+                                  still_trusted: Callable[[], bool]) -> str:
+        """Answer a secret question ``Saved as <name>`` once every value is in the store.
+
+        Returns ``saved``, ``closed`` (no longer an open secret question), ``unauthorized`` (the
+        saving connection lost the operator's trust before the answer) or ``failed``. The answer is
+        recorded here and nowhere else may carry text besides the skip.
+        """
+        async with self._host_transfer_lock:
+            await self.project_host_transfer()
+            question = await self._db.call("get_agent_question", question_id)
+            if (question is None or not _is_secret_question(question)
+                    or question.get("state") != QUESTION_STATE_OPEN or not await self._producer_is_current(question)):
+                return "closed"
+            if not still_trusted():
+                return "unauthorized"
+            _failed, _question, _client, already = await self._answer_free_text(
+                question, text=f"Saved as {name}", note=None, actor_provenance=_actor_provenance(msg),
+                request_id=str(msg.get("request_id") or ""))
+            return "closed" if already else "saved"
 
     async def _require_report(self, envelope: dict) -> None:
         """A report card names a current report its asker may read and no other open card names.
@@ -1377,6 +1456,11 @@ class Notify:
         Returns ``(error_frame, question, client_notification, already_answered)``.
         """
         qid = str(question.get("question_id") or "")
+        if _is_secret_question(question) and not _secret_answer_allowed(
+                selections=msg.get("selections"), text=msg.get("text"), custom_text=msg.get("custom_text"),
+                note=msg.get("note")):
+            return error(request_id, "secret_text_refused", question_id=qid,
+                         message=SECRET_TEXT_REFUSED), None, None, False
         # Recheck producer liveness/generation before answering so recovery cannot
         # expose an actionable stale question and an answer cannot be delivered to
         # a replacement generation that reused the producer stream id.
@@ -2093,6 +2177,9 @@ class Notify:
             return self._notif_error(
                 request_id, "question_unauthorized", notification_id=nid
             )
+        if _is_secret_question(question) and not await self._secret_resolve_allowed(msg, nid):
+            return self._notif_error(request_id, "secret_text_refused", notification_id=nid,
+                                     message=SECRET_TEXT_REFUSED)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if (question is not None and self.question_guard is not None
                 and auth.get("token_verified") is True and auth.get("operator_authenticated") is not True
@@ -2196,6 +2283,22 @@ class Notify:
         response = {"type": "notification.resolve.ok", "request_id": request_id,
                     "notification": client_record, "replayed": replayed}
         return response
+
+    async def _secret_resolve_allowed(self, msg: dict, nid: str) -> bool:
+        """A resolve of a secret question: the decline (with its own action) or the skip, nothing else."""
+        if not _secret_answer_allowed(selections=msg.get("selections"), text=msg.get("text"),
+                                      custom_text=msg.get("custom_text"), note=msg.get("note")):
+            return False
+        action_kind, action_id = msg.get("action_kind"), msg.get("action_id")
+        if action_kind is not None and action_kind not in _SECRET_ACTION_KINDS:
+            return False
+        if action_id is None:
+            return True
+        if msg.get("selections") != [SECRET_DECLINE_VALUE]:
+            return False
+        notification = await self._db.call("get_notification", nid)
+        action = self._action_for_selection(notification or {}, SECRET_DECLINE_VALUE)
+        return action is not None and action_id == action.get("action_id")
 
     async def _notif_await(self, msg: dict, request_id: str) -> dict:
         nid = str(msg.get("notification_id") or "")
@@ -2463,7 +2566,7 @@ class Notify:
             reply.get("error_code"),
             reply.get("message") or reply.get("error"),
             sorted(msg.keys()),
-            str(msg.get("action_kind") or ""),
+            kind if (kind := str(msg.get("action_kind") or "")) in _LOGGABLE_ACTION_KINDS else "other",
             type(msg.get("action_id")).__name__,
             type(msg.get("choice")).__name__,
         )
@@ -2567,6 +2670,10 @@ class Notify:
         allow_custom = envelope.get("allow_custom")
         if allow_custom is not None and not isinstance(allow_custom, bool):
             raise ValueError("allow_custom must be a boolean when present")
+        secret = _is_secret_envelope({"card": card})
+        if secret and allow_custom:
+            raise QuestionFormatError(field="allow_custom", rule="secret_allow_custom",
+                                      message="a secret card is never a text box; leave allow_custom out")
         if response_mode == "free_text":
             if normalized_options:
                 raise ValueError("free_text prompts cannot define options")
@@ -2620,6 +2727,9 @@ class Notify:
             "allow_custom": True,
             "context": None,
         })
+        if secret:
+            # The one exception: a secret question is never drawn as a text box, so no client reads the key.
+            normalized_envelope.pop("allow_custom")
         return normalized_envelope, normalized_actions
 
 

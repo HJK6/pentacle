@@ -75,6 +75,11 @@ class CardFormatError(ValueError):
         super().__init__(detail + ")")
 
 
+def is_secret_card(card: Any) -> bool:
+    """Whether ``card`` is an input card of subkind secret (the one kind that is never a text box)."""
+    return isinstance(card, dict) and card.get("kind") == "input" and card.get("subkind") == "secret"
+
+
 def _fail(field: str, rule: str, message: str, limit: object = None, actual: object = None):
     raise CardFormatError(field=field, rule=rule, message=message, limit=limit, actual=actual)
 
