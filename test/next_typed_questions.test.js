@@ -494,7 +494,10 @@ test('Skip sends the skip text, an own answer over the options sends no selectio
 // ---------------------------------------------------------------- item 12: Later
 test('an action card shows the designed Later row; a chip snoozes with nothing else sent', async t => {
   const snoozes = [];
-  const clock = new Date(2026, 11, 13, 14, 0, 0, 0);
+  // The Later row reads the injected clock, the list's snooze projection the real one, so the day is tomorrow.
+  const clock = new Date();
+  clock.setDate(clock.getDate() + 1);
+  clock.setHours(14, 0, 0, 0);
   const s = setup([notice('action')], { now: () => clock.getTime(), cc: { promptSnooze: async args => { snoozes.push(args); return { ok: true }; } } });
   t.after(() => s.dispose());
   s.open('action');
@@ -508,7 +511,7 @@ test('an action card shows the designed Later row; a chip snoozes with nothing e
   await flush();
   assert.equal(snoozes.length, 1);
   assert.deepEqual(Object.keys(snoozes[0]).sort(), ['question_id', 'until']);
-  assert.equal(snoozes[0].until, new Date(2026, 11, 13, 21, 0, 0, 0).toISOString());
+  assert.equal(snoozes[0].until, new Date(clock.getFullYear(), clock.getMonth(), clock.getDate(), 21, 0, 0, 0).toISOString());
   assert.equal(s.calls.length, 0);
   assert.equal(s.$('.nq-card-title').textContent, 'Questions');
   assert.equal(s.$('.nq-fold').textContent, 'Later · 1');

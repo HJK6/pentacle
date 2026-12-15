@@ -101,6 +101,7 @@ test('E9 rejects a list that disappears during stale A and retains the missing r
   const evidence = await cleanupEvidence(ctx, []);
   assert.deepEqual(evidence.captureErrors, []);
   const moved = evidence.headingHistory.filter(item => item.questionId === fixture.ids[4] && item.surface === 'list');
-  assert.equal(moved.at(-2).present, false);
+  // Closing the seat hides the Questions card and keeps its place, so the row is recorded as not visible.
+  assert.ok(moved.at(-2).present === false || moved.at(-2).visible === false, JSON.stringify(moved.at(-2)));
   assert.equal(moved.at(-1).ownTitle, fixture.questions[4].title);
 });
