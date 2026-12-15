@@ -114,6 +114,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const footerHost = make(doc, 'div', 'nq-footer-main', actions);
   const laterHost = make(doc, 'div', 'nq-footer-later', actions);
   if (!plainAction) api.later.mount(form, laterHost, item, !!opts.isLater);
+  else if (opts.isLater) api.later.mountBringBack(laterHost, item);
   let footerSignature = null;
   let primaryButton = null;
 
@@ -150,7 +151,8 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     if (kind === 'review') {
       button('Give feedback', 'nq-secondary', () => review.openFeedback());
       const approve = button('', 'next-question-send nq-primary nq-approve', () => void api.send(item, false, model.optionAnswer(notification, options[0].value)));
-      approve.append(icon(doc, 'ok', 14, 2.6), options[0].label);
+      approve.append(icon(doc, 'ok', 14, 2.6), make(doc, 'span', 'nq-approve-label', null, options[0].label));
+      approve.title = options[0].label;
       primaryButton = approve;
       return;
     }

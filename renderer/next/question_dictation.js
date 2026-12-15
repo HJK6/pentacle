@@ -10,7 +10,8 @@ function createDictation({ env, cc, recorderOptions, recorder, claim = claimCapt
   const capture = recorder || createBrowserRecorder(env, recorderOptions);
   let phase = 'idle'; // idle | starting | recording | stopping
   let generation = 0;
-  const owner = { stopForHandoff: () => cancel() };
+  // Another recorder on the page took the microphone: stop, and tell whoever showed this recording.
+  const owner = { stopForHandoff: () => { const stopped = cancel(); api.onHandoff?.(); return stopped; } };
 
   function supported() {
     return !!env?.isSecureContext && typeof env?.navigator?.mediaDevices?.getUserMedia === 'function';
@@ -70,7 +71,8 @@ function createDictation({ env, cc, recorderOptions, recorder, claim = claimCapt
     return phase === 'recording' ? capture.poll?.() || {} : {};
   }
 
-  return { supported, start, stop, cancel, poll, get recording() { return phase === 'recording'; } };
+  const api = { supported, start, stop, cancel, poll, onHandoff: null, get recording() { return phase === 'recording'; } };
+  return api;
 }
 
 module.exports = { createDictation };

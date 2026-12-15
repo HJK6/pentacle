@@ -147,6 +147,7 @@ test('after Send the receipt shows, then the next question after it, then the li
   s.send();
   await until(() => s.$('.next-question-sent-label'));
   assert.equal(s.$('.next-question-sent-label').textContent, 'Answer sent');
+  assert.equal(s.$$('.nq-page *').filter(node => node.childElementCount === 0 && node.textContent === 'Answer sent').length, 1, 'the receipt says it once');
   assert.equal(s.$('.next-question-sent-answer').textContent, 'Approve $14.93');
   await until(() => s.$('.nq-title')?.textContent === 'Send foreclosure batch to Christian?' && !s.$('.next-question-sent-label'));
   s.send();
@@ -517,6 +518,20 @@ test('an action card shows the designed Later row; a chip snoozes with nothing e
   assert.equal(s.$('.nq-fold').textContent, 'Later · 1');
 });
 
+test('an action card opened from Later keeps Bring back now, which snoozes to now with nothing else sent', async t => {
+  const snoozes = [];
+  const later = notice('action', { question: { snoozed_until: new Date(Date.now() + 3600000).toISOString() } });
+  const s = setup([notice('spend'), later], { cc: { promptSnooze: async args => { snoozes.push(args); return { ok: true }; } } });
+  t.after(() => s.dispose());
+  s.open('action');
+  const back = s.$$('.nq-footer-later button').find(button => button.textContent === 'Bring back now');
+  assert.ok(back, 'Bring back now is on the card');
+  back.click();
+  await flush();
+  assert.deepEqual(snoozes, [{ question_id: later.question.question_id, until: null }]);
+  assert.equal(s.calls.length, 0);
+});
+
 test('Later chips: in one hour, tomorrow morning, a picked time that must be in the future, Tonight hidden after 8 PM', async t => {
   const clock = new Date(2026, 11, 13, 20, 30, 0, 0);
   const fresh = async () => {
@@ -587,6 +602,11 @@ test('pictures are read once per blob and a failed read leaves the card answerab
   s.open('routine');
   await flush();
   assert.ok(s.$('.nq-pic .next-question-picture-placeholder'), 'the alt text stands in');
+  const before = reads.length;
+  s.$('.nq-back').click();
+  s.open('routine');
+  await flush();
+  assert.equal(reads.length, before, 'a failed read is kept for the page, not repeated on every redraw');
   s.$('.nq-routine-first').click();
   await flush();
   assert.equal(s.calls.length, 1);
@@ -824,6 +844,19 @@ test('feedback: the panel cancel returns the box with its text; a failed or empt
     assert.equal(again.s.$('.nq-feedback-error').textContent, message);
     assert.equal(again.s.calls.length, 0);
   }
+});
+
+test('feedback: a composer taking the microphone ends the recording and the box comes back with its text', async t => {
+  const voice = dictation(t);
+  const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
+  await recordFeedback(s, 'half said');
+  voice.onHandoff();
+  await flush();
+  assert.equal(s.$('.nq-feedback .next-voice-panel').hidden, true);
+  assert.equal(s.$('.nq-fb').hidden, false);
+  assert.equal(s.$('.nq-feedback-text').value, 'half said');
+  assert.equal(s.$('.nq-feedback-send').disabled, false);
+  assert.equal(s.calls.length, 0);
 });
 
 test('feedback: footer Cancel discards a recording and a transcript on its way; leaving the question stops the recording', async t => {

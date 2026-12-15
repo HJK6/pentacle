@@ -44,6 +44,18 @@ const NATURAL = {
   review: { click: '.nq-approve', args: { selections: ['approve'], submit: true } },
 };
 
+// Nothing in the Lanes seat reaches past its right edge, and the seat does not scroll sideways.
+const SEAT_FITS = `(() => {
+  const seat = document.querySelector('.lanes-card');
+  if (!seat || seat.hidden) return { fits: false, reason: 'no seat' };
+  const edge = seat.getBoundingClientRect().right + 1;
+  const wide = [...seat.querySelectorAll('*')].filter(node => { const box = node.getBoundingClientRect(); return box.width > 0 && box.right > edge; })
+    .slice(0, 6).map(node => node.className || node.tagName);
+  const scrollers = [...seat.querySelectorAll('*')].filter(node => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflowX !== 'visible'
+    && !/ellipsis/.test(getComputedStyle(node).textOverflow)).slice(0, 6).map(node => node.className || node.tagName);
+  return { fits: !wide.length && !scrollers.length, wide, scrollers };
+})()`;
+
 async function typedQuestions(ctx) {
   const { session, report } = ctx;
   const cards = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')).cards.map(seeded);
@@ -59,6 +71,8 @@ async function typedQuestions(ctx) {
       window.cc.notificationResolve = async (...args) => { window.__fixtureAnswers.push(args); return { ok: true }; };
       window.cc.chatFetchBlob = async () => ({ ok: true, content_b64: ${JSON.stringify(PICTURE)} });
       window.cc.promptList = async () => ({ ok: true, questions: [] });
+      window.__fixtureSnoozes = [];
+      window.cc.promptSnooze = async args => { window.__fixtureSnoozes.push(args); return { ok: true }; };
       window.cc.notificationList = async args => ({ ok: true, notifications: ${JSON.stringify(notices)}.filter(item => (args?.notification_ids || []).includes(item.notification_id)) });
       const emit = frame => window.__fixtureSocket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ event: 'chat-stream:frame', args: [frame], fixture: true }) }));
       for (const notice of ${JSON.stringify(notices)}) emit({ type: 'notification', notification: notice });
@@ -78,6 +92,8 @@ async function typedQuestions(ctx) {
       await session.eval('new Promise(resolve => setTimeout(resolve, 250))');
       await shot(`next-typed-${card.id}.png`);
       report.ok(`${card.id}: kind line, title and the parts of its card`, await session.eval(`document.querySelector('.nq-kind').textContent.startsWith(${JSON.stringify(card.card.kind.toUpperCase())}) && document.documentElement.scrollWidth <= document.documentElement.clientWidth`));
+      const seat = await session.eval(SEAT_FITS);
+      report.ok(`${card.id}: the card fits the seat with no sideways overflow`, seat.fits, seat);
       if (natural.type) await session.eval(`(() => { const field = document.querySelector(${JSON.stringify(natural.type[0])}); field.value = ${JSON.stringify(natural.type[1])}; field.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
       if (natural.click) await session.click(natural.click);
       if (natural.send) await session.click('.next-question-send');
@@ -108,8 +124,39 @@ async function typedQuestions(ctx) {
     report.ok('feedback: the box, Cancel and a disabled Send feedback replace the footer', await session.eval("document.querySelector('.nq-feedback-send').disabled && !!document.querySelector('.nq-feedback-cancel') && document.querySelector('.nq-footer-main').closest('[hidden]') !== null"));
     await shot('next-typed-review-feedback.png');
     await session.click('.nq-feedback-cancel');
+    // The review beside Design at 1440 (review-design): both cards show.
+    await session.click('.nq-shot');
+    await wait("!document.querySelector('.design-card')?.hidden && !document.querySelector('.lanes-card').hidden", 'Design opens beside the card');
+    await session.eval('new Promise(resolve => setTimeout(resolve, 400))');
+    await shot('next-typed-review-design.png');
     await session.click('.nq-back');
+    await wait("document.querySelector('.nq-card-title')?.textContent === 'Questions' && document.querySelector('.design-card').hidden", 'leaving the question closes its Design');
+    // An action card sent to Later (action-later): the list moves on and holds it under Later, and it can be brought back.
+    await session.click('.nq-row[data-question-id="typed-action-again"]');
+    await wait("!!document.querySelector('.nq-later')", 'the action card with its Later row');
+    await session.eval("[...document.querySelectorAll('.nq-later .nq-chip')].find(chip => chip.textContent === 'In 1 hour').click(); true");
+    await wait("window.__fixtureSnoozes.length === 1 && /^Later · 1$/.test(document.querySelector('.nq-fold')?.textContent || '')", 'the list holds the action card under Later');
+    report.ok('action-later: the chip snoozes with nothing else sent, and the list shows it under Later', await session.eval("window.__fixtureAnswers.length === 0 && Object.keys(window.__fixtureSnoozes[0]).sort().join() === 'question_id,until'"));
+    await shot('next-typed-action-later.png');
+    await session.click('.nq-row.is-later[data-question-id="typed-action-again"]');
+    await wait("[...document.querySelectorAll('.nq-footer-later button')].some(button => button.textContent === 'Bring back now')", 'Bring back now on the card from Later');
+    await session.eval("[...document.querySelectorAll('.nq-footer-later button')].find(button => button.textContent === 'Bring back now').click(); true");
+    await wait("window.__fixtureSnoozes.length === 2 && window.__fixtureSnoozes[1].until === null", 'Bring back now snoozes to now');
+    if (await session.eval("!!document.querySelector('.nq-back')")) await session.click('.nq-back');
     await wait("document.querySelector('.nq-card-title')?.textContent === 'Questions'", 'back to the list');
+    // The Lanes face in the same seat (lane); the typed card inside a lane is proven in jsdom.
+    await session.click('.rail-button[aria-label^="Lanes"]');
+    await wait("!!document.querySelector('.lanes-card:not([hidden])') && document.querySelector('.questions-face').hidden", 'Lanes replaces Questions in the seat');
+    await shot('next-typed-lane.png');
+    await session.click('.rail-button[aria-label^="Questions"]');
+    await wait("document.querySelector('.nq-card-title')?.textContent === 'Questions'", 'Questions comes back on its list');
+    await session.click('.nq-row[data-question-id="typed-spend-again"]');
+    await wait("document.querySelector('.nq-form')?.dataset.subkind === 'spend'", 'the spend card again');
+    for (const theme of ['light', 'cosmic', 'dark']) {
+      await session.eval(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; true`);
+      await shot(`next-typed-spend-${theme}.png`);
+    }
+    await session.click('.nq-back');
     for (const theme of ['light', 'cosmic', 'dark']) {
       await session.eval(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; true`);
       await shot(`next-typed-list-${theme}.png`);
@@ -122,6 +169,13 @@ async function typedQuestions(ctx) {
       wide: [...document.querySelectorAll('body *')].filter(node => node.getBoundingClientRect().right > width + 1).slice(0, 6).map(node => node.className || node.tagName) }; })()`);
     report.ok('the list fits at 440 wide', overflow.scroll <= overflow.width, overflow);
     await shot('next-typed-list-440.png');
+    await session.click('.nq-row[data-question-id="typed-spend-again"]');
+    await wait("document.querySelector('.nq-form')?.dataset.subkind === 'spend'", 'the spend card at phone width');
+    const narrow = await session.eval(`(() => ({ scroll: document.documentElement.scrollWidth, width: document.documentElement.clientWidth, seat: ${SEAT_FITS} }))()`);
+    report.ok('the spend card fits at 440 wide', narrow.scroll <= narrow.width && narrow.seat.fits, narrow);
+    await shot('next-typed-spend-440.png');
+    await session.click('.nq-back');
+    await wait("document.querySelector('.nq-card-title')?.textContent === 'Questions'", 'back to the list at phone width');
     report.ok('the Questions card takes the stage under 600 px', await session.eval("!!document.querySelector('.questions-face:not([hidden])') && document.querySelector('.pane').hidden"));
 
     // Under 600 px one card shows: the picture opens Design in place of the card, and closing Design returns to the same

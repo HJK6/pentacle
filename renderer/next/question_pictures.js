@@ -1,8 +1,8 @@
 'use strict';
 
 // Pictures on a question card (block images, option images, review screens) are read from their
-// blobs once per page and shared by every place that draws them. A picture that cannot be read
-// leaves its placeholder; it never blocks answering.
+// blobs once per page and shared by every place that draws them, a failed read included. A picture
+// that cannot be read leaves its placeholder; it never blocks answering.
 function createQuestionPictures({ cc, document: doc }) {
   const reads = new Map();
 
@@ -15,9 +15,6 @@ function createQuestionPictures({ cc, document: doc }) {
     const read = Promise.resolve().then(() => cc.chatFetchBlob?.(sha)).then(response => {
       if (!response?.ok || typeof response.content_b64 !== 'string' || !response.content_b64) throw new Error('Picture read failed');
       return `data:${blob.mime};base64,${response.content_b64}`;
-    }).catch(error => {
-      reads.delete(sha);
-      throw error;
     });
     reads.set(sha, read);
     return read;

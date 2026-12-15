@@ -915,6 +915,8 @@ function createQuestions(options = {}) {
       const { createDictation } = require('./question_dictation');
       dictation = createDictation({ env: doc.defaultView, cc, recorderOptions: options.recorderOptions });
     }
+    // A composer that takes the microphone ends the recording; the card shows its box again.
+    if (dictation) dictation.onHandoff = () => leaveQuestion(dictationFor?.id);
     return dictation;
   }
 
@@ -1268,8 +1270,9 @@ function createQuestions(options = {}) {
     const isLater = !snapshot.list.includes(item) && !!item.returnAt && snapshot.snoozed.some(candidate => candidate.id === item.id);
     body.dataset.questionId = item.id;
     if (current.phase === 'sent') body.classList.add('is-done');
-    if (current.phase === 'sent' && current.receiptExpiresAt > Date.now()) {
-      element('div', 'next-question-card-label nq-done-label', body, current.skipping ? 'Skipped' : 'Answer sent');
+    // The receipt says "Answer sent" itself; a skip has no receipt line of its own on the card.
+    if (current.phase === 'sent' && current.skipping && current.receiptExpiresAt > Date.now()) {
+      element('div', 'next-question-card-label nq-done-label', body, 'Skipped');
     }
     const receipt = renderReceipt(body, item, true);
     if (receipt && ['sent', 'answered', 'closed'].includes(current.phase)) {

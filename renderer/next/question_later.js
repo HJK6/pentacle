@@ -152,6 +152,13 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
     return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}`;
   }
 
+  // An action card shows the designed row in place of today's control, so from Later it needs its own way back.
+  function mountBringBack(actions, item) {
+    if (!item.id || !questionSnoozeSupported(item.notification?.question) || typeof cc.promptSnooze !== 'function') return;
+    const state = stateFor(item.id);
+    setDisabled(button(actions, 'Bring back now', () => { void snooze(item, null); }), state.sending);
+  }
+
   function mountRow(parent, item) {
     if (!item.id || !questionSnoozeSupported(item.notification?.question) || typeof cc.promptSnooze !== 'function') return;
     const state = stateFor(item.id);
@@ -218,7 +225,7 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
     parent.appendChild(row);
   }
 
-  return { mount, mountRow, snooze };
+  return { mount, mountRow, mountBringBack, snooze };
 }
 
 module.exports = { createQuestionLater };
