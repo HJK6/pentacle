@@ -993,7 +993,7 @@ class Sessions:
             raise VerbError("unknown_session", "Unknown or inactive session")
         # v1 rule: an agent rename never overwrites a manual title.
         if source == "agent" and current.get("title_source") == "manual":
-            return dict(current)
+            return _without_tool_order(current)
         row = await self.store.update_session(host, session_name, title=display_name)
         if row is None or str(row.get("status") or "") != "open":
             raise VerbError("unknown_session", "Unknown or inactive session")

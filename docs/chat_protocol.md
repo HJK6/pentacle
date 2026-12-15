@@ -36,6 +36,10 @@ clients may ignore them:
 - `summary_source_event` on session rows
   ([Session message previews](#session-message-previews)), advertised by the
   snapshot capability `summary_source_event: true`.
+- `last_tool_activity` on session rows, an object with `category` and UTC
+  `timestamp` for the latest committed tool observation
+  ([daemon README](../services/chat-stream-v2/README.md#tests-and-supported-integrations)).
+  Mobile summary rows omit it.
 
 ## Frame sizes and client allowance
 

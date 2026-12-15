@@ -244,6 +244,16 @@ def test_stale_close_and_already_open_restore_strip_private_tool_order():
     asyncio.run(run())
 
 
+def test_agent_rename_over_manual_title_strips_private_tool_order():
+    sessions = registry()
+    sessions._inv["fixture:chat"]["title_source"] = "manual"
+    sessions.apply_genuine_activity_event("fixture:chat", event(kind="TOOL_USE", raw={"tool_name": "Read"}))
+    assert "_last_tool_seq" in sessions._inv["fixture:chat"]
+    renamed = asyncio.run(sessions.rename("fixture", "chat", "agent title", "agent"))
+    assert renamed["last_tool_activity"]["category"] == "read"
+    assert not any(k.startswith("_last_tool") for k in renamed)
+
+
 def test_remote_claude_reopen_timestamp_boundary():
     from datetime import datetime, timedelta
     from test_event_push import _sink, _push
