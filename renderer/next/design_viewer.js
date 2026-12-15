@@ -492,4 +492,4 @@ function createDesignViewer(root, options = {}) {
   return { open, close, refresh, handleKey };
 }
 
-module.exports = { createDesignViewer };
+module.exports = { createDesignViewer, relativeTime };

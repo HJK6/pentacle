@@ -3,6 +3,7 @@
 const { drawBlocks, icon, make } = require('./question_blocks');
 const model = require('./question_card_model');
 const { mountReview } = require('./question_review');
+const { mountReport } = require('./question_report');
 
 // The typed form: one question drawn as its card. It is built once per mount and painted in place
 // when its draft changes, so a note typed in one place appears in every other place that draws it.
@@ -16,6 +17,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const multi = questionModel.response_mode === 'multi_choice';
   const kind = card.kind;
   const routine = card.subkind === 'routine';
+  const reportCard = kind === 'review' && card.subkind === 'report';
   const codeCard = kind === 'action' && !!card.input;
   const plainAction = kind === 'action' && !card.input;
   const noOwn = routine || kind === 'review' || codeCard;
@@ -35,7 +37,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   // ---- head: kind, source, title, deadline
   const kindRow = make(doc, 'div', 'nq-kind', form);
   kindRow.dataset.testid = 'next-question-kind';
-  kindRow.appendChild(icon(doc, kind, 14));
+  kindRow.appendChild(icon(doc, reportCard ? 'report' : kind, 14));
   make(doc, 'span', '', kindRow, model.kindLine(card));
   opts.renderSource?.(form);
   make(doc, 'p', 'nq-title', form, item.title);
@@ -46,9 +48,10 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   }
 
   const drawEnv = { pictures: api.pictures };
-  const review = kind === 'review' ? mountReview(api, form, item, card, current) : null;
+  const review = kind === 'review' && !reportCard ? mountReview(api, form, item, card, current) : null;
   if (card.blocks?.length) drawBlocks(doc, card.blocks, form, drawEnv);
   else if ((questionModel.prompt || '').trim()) make(doc, 'p', 'next-question-prompt nq-body', form, questionModel.prompt.trim());
+  const report = reportCard ? mountReport(api, form, item, card, current) : null;
 
   const select = (value, byClick = true) => {
     const text = String(value);
@@ -105,6 +108,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   }
 
   review?.mountFeedback(form);
+  report?.mountReject(form);
 
   // ---- chips above the footer (an action card without a code field)
   const chipsHost = plainAction ? make(doc, 'div', 'nq-chips nq-answer-chips', form) : null;
@@ -148,6 +152,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       primaryButton = button(first.label, 'next-question-send nq-primary nq-routine-first', () => void api.send(item, false, model.optionAnswer(notification, first.value)));
       return;
     }
+    if (report) { primaryButton = report.footer(button); return; }
     if (kind === 'review') {
       button('Give feedback', 'nq-secondary', () => review.openFeedback());
       const approve = button('', 'next-question-send nq-primary nq-approve', () => void api.send(item, false, model.optionAnswer(notification, options[0].value)));
@@ -162,8 +167,8 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
 
   function paintFooter() {
     const hasText = !!draft.text.trim();
-    const feedbackOpen = kind === 'review' && !!draft.feedback;
-    const signature = `${kind}|${plainAction ? hasText : ''}|${feedbackOpen}`;
+    const feedbackOpen = (kind === 'review' && !!draft.feedback) || !!report?.rejectOpen();
+    const signature = `${kind}|${plainAction ? hasText : ''}|${feedbackOpen}|${report ? report.footerKey() : ''}`;
     if (signature !== footerSignature) { footerSignature = signature; buildFooter(); }
     footerHost.hidden = feedbackOpen;
     laterHost.hidden = feedbackOpen;
@@ -382,6 +387,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   function paint() {
     for (const painter of painters) painter();
     review?.paint();
+    report?.paint();
     const blocked = api.isBlocked(item);
     form.querySelectorAll('button,textarea,input').forEach(control => {
       control.disabled = blocked || control.dataset.laterDisabled === 'true' || control.dataset.paintDisabled === 'true';

@@ -7,6 +7,7 @@ const { futureQuestionSnooze } = require('../../pentacle-chat-core/src/services/
 const { createQuestionLater } = require('./question_later');
 const { createQuestionPictures } = require('./question_pictures');
 const { mountTypedForm } = require('./question_typed');
+const { createQuestionReports } = require('./question_reports');
 const cardModel = require('./question_card_model');
 const { icon } = require('./question_blocks');
 
@@ -788,6 +789,7 @@ function createQuestions(options = {}) {
       : prepared ? prepared.payload : answerPayload(item);
     if (!payload) return;
     const receiptText = skip ? 'Skipped' : prepared ? prepared.label : answerLabel(item);
+    current.receiptLabel = !skip && prepared?.receiptLabel ? prepared.receiptLabel : '';
     const hasNote = !skip && (prepared ? !!prepared.hasNote : current.draft.values.length > 0 && !!current.draft.text.trim());
     current.skipping = skip;
     current.phase = 'sending';
@@ -889,7 +891,22 @@ function createQuestions(options = {}) {
   // the Design opened for it and stops a recording made for it.
   function leaveQuestion(onlyId) {
     releaseDesign(onlyId);
+    reports.release(onlyId);
     endDictation(onlyId);
+  }
+
+  // The report a report review card opens beside it, in the dashboard seat (options.report).
+  const reportCardIds = new Set();
+  const reports = createQuestionReports({ cc, doc, seat: options.report,
+    onChange: () => { for (const id of reportCardIds) syncForms(id); } });
+
+  // The report pane's head: where the question comes from and the report's age.
+  function reportTitle(item, info) {
+    const placement = item.placement || {};
+    const source = placement.goalTitle || placement.laneTitle || placement.chatTitle || info.asset?.title || item.title;
+    const at = Date.parse(info.asset?.updated_at || '');
+    const age = Number.isFinite(at) ? ageLabel(info.asset.updated_at) : '';
+    return age ? `${source} · ${age === 'now' ? 'just now' : `${age} ago`}` : source;
   }
 
   function endDictation(onlyId) {
@@ -939,6 +956,10 @@ function createQuestions(options = {}) {
     dictation: getDictation,
     claimDictation,
     releaseDictation,
+    reports,
+    trackReport: id => reportCardIds.add(id),
+    reportTitle,
+    reportOpened: item => syncForms(item.id),
     isBlocked: item => BLOCKED_PHASES.includes(stateFor(item.id).phase),
   };
   const formOptions = {};
@@ -996,7 +1017,7 @@ function createQuestions(options = {}) {
       const sent = element('div', 'next-question-sent', parent);
       if (current.skipping) { if (!inCard) element('span', 'next-question-skipped-label', sent, 'Skipped'); }
       else {
-        element('span', 'next-question-sent-label', sent, 'Answer sent');
+        element('span', 'next-question-sent-label', sent, current.receiptLabel || 'Answer sent');
         const [label, ...note] = current.receiptHasNote ? current.receiptText.split('\n') : [current.receiptText];
         const answer = element('span', 'next-question-sent-answer', sent, label);
         if (note.length) element('span', 'next-question-sent-note', answer, note.join('\n'));
@@ -1441,7 +1462,12 @@ function createQuestions(options = {}) {
   }
   refresh();
 
-  return { update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose };
+  // The daemon's asset frames reach an open report and the count on its card; the seat says when it
+  // closed the report by itself.
+  const assetFrame = frame => reports.frame(frame);
+  const reportClosed = () => { reports.closed(); for (const id of reportCardIds) syncForms(id); };
+
+  return { update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose, assetFrame, reportClosed };
 }
 
 module.exports = {

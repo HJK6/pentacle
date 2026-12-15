@@ -15,7 +15,7 @@ function cardOf(notification) {
 
 function kindLine(card) {
   if (!card) return 'Question';
-  const sub = card.kind === 'review' ? 'DESIGN' : SUBKIND_NAMES[card.subkind];
+  const sub = card.kind === 'review' ? (card.subkind === 'report' ? 'REPORT' : 'DESIGN') : SUBKIND_NAMES[card.subkind];
   return [KIND_NAMES[card.kind], sub].filter(Boolean).join(' · ');
 }
 

@@ -221,6 +221,20 @@ function mountCatalogEntry(entry) {
 }
 let designOpen = false;
 let currentDesignPath = null;
+// A report opened from a report review card, in the dashboard seat where Design opens for a design review.
+const reportCard = node('section', 'card report-card', stage);
+reportCard.hidden = true;
+reportCard.dataset.pane = 'dash';
+reportCard.setAttribute('aria-label', 'Report');
+const reportHead = node('header', 'report-head', reportCard);
+reportHead.dataset.grab = 'dash';
+const reportTitle = node('h1', '', reportHead);
+const reportClose = button('Close report', icons.close, 'icon-button');
+reportClose.onclick = closeDashboard;
+reportHead.append(reportClose);
+const reportBody = node('div', 'report-body slot-asset-layer cosmic', reportCard);
+const isReportSlot = slot => typeof slot === 'string' && slot.startsWith('report:');
+let reportShown = null;
 const pictureCard = node('section', 'card picture-card', stage);
 pictureCard.hidden = true;
 pictureCard.dataset.pane = 'dash';
@@ -936,7 +950,13 @@ function syncLayout(admitted = null) {
     }
   }
   hostedCard.hidden = !hostedMounted;
-  const dashboardVisible = !designCard.hidden || !hostedCard.hidden;
+  reportCard.hidden = !visible.cards.includes('dash') || !isReportSlot(state.layout.dash);
+  if (reportShown && state.layout.dash !== reportShown) {
+    reportShown = null;
+    reportBody.replaceChildren();
+    questionsControl?.reportClosed();
+  }
+  const dashboardVisible = !designCard.hidden || !hostedCard.hidden || !reportCard.hidden;
   stage.classList.toggle('has-design', dashboardVisible);
   pictureCard.hidden = !visible.cards.includes('dash') || !layout.isPicture(state.layout.dash);
   stage.classList.toggle('has-picture', !pictureCard.hidden);
@@ -1045,7 +1065,7 @@ function closeDashboard() {
 
 const stageLayout = mountStageLayout({
   stage, brand, onAssistantDrop: () => { if (!assistant.hidden) assistantComposerControl?.focus(); }, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
-    dash: !pictureCard.hidden ? pictureCard : !hostedCard.hidden ? hostedCard : designCard, lanes: lanesCard }),
+    dash: !pictureCard.hidden ? pictureCard : !hostedCard.hidden ? hostedCard : !reportCard.hidden ? reportCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
   onLift: () => { closePopover(); dismissOverlay(); },
@@ -1214,7 +1234,7 @@ document.addEventListener('click', event => {
 window.addEventListener('resize', () => { stageLayout.cancel(); syncLayout(); });
 assistant.addEventListener('focusin', () => usePane('assistant'));
 assistant.addEventListener('pointerdown', () => usePane('assistant'));
-for (const dashboard of [designCard, hostedCard]) {
+for (const dashboard of [designCard, hostedCard, reportCard]) {
   dashboard.addEventListener('pointerdown', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
   dashboard.addEventListener('focusin', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
 }
@@ -1246,7 +1266,22 @@ const questionDesign = {
   },
   close: () => closeDashboard(),
 };
-questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, storage, design: questionDesign, recorderOptions: microphone.recorderOptions,
+// The report beside a report review card: the card opens it and closes it through these.
+const questionReport = {
+  open(key, title) {
+    const back = innerWidth < layout.PHONE_WIDTH && lanesVisible() && seatFace === 'questions';
+    closePopover();
+    reportTitle.textContent = title;
+    reportShown = 'report:' + key;
+    state.layout = layout.show(state.layout, 'dash', reportShown, innerWidth);
+    syncLayout();
+    designReturn = designReturn || back;
+    return reportBody;
+  },
+  showing: () => (!reportCard.hidden && isReportSlot(state.layout.dash) ? state.layout.dash.slice('report:'.length) : null),
+  close: () => closeDashboard(),
+};
+questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, storage, design: questionDesign, report: questionReport, recorderOptions: microphone.recorderOptions,
   sendLaterMessage: message => { const assistant = assistantSession(); return assistant ? store.sendTurn(assistant.stream_id, message) : ''; },
   retryLaterMessage: id => store.retryOptimisticSend(id), laterMessageState,
  getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),
@@ -1261,7 +1296,7 @@ store.subscribe(() => { questionsControl.update({ sessions: sessions() }); rende
 laneListeners.add(() => { questionsControl.update({ inventory: laneInventory }); lanesControl?.render(); render(); });
 laneReads.subscribe(() => render());
 let recoveryEpoch = null; let recoveryPending = false; let readySignals = 0;
-cc.onChatStreamFrame(frame => { beforeStoreFrame(frame); store.applyFrame(frame); applyLaneFrame(frame); historyReads.setConnected(laneConnection.connected); if (frame?.type === '__reconnect') historyReads.reconnected(); questionNotifications.frame(frame); if (frame?.type === 'hosts.stats' && frame.hosts) { state.hosts = frame.hosts; render(); } if (state.popover === 'limits') renderPopover(); if (frame?.connected === true || frame?.type === '__reconnect') { readySignals++; if (recoveryEpoch !== null) void loadSnapshot().catch(() => {}); } });
+cc.onChatStreamFrame(frame => { beforeStoreFrame(frame); store.applyFrame(frame); applyLaneFrame(frame); historyReads.setConnected(laneConnection.connected); if (frame?.type === '__reconnect') historyReads.reconnected(); questionNotifications.frame(frame); questionsControl?.assetFrame(frame); if (frame?.type === 'hosts.stats' && frame.hosts) { state.hosts = frame.hosts; render(); } if (state.popover === 'limits') renderPopover(); if (frame?.connected === true || frame?.type === '__reconnect') { readySignals++; if (recoveryEpoch !== null) void loadSnapshot().catch(() => {}); } });
 async function loadSnapshot() {
   if (recoveryPending) return; recoveryPending = true;
   const signal = readySignals;
