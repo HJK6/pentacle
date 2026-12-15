@@ -555,7 +555,7 @@ function createQuestions(options = {}) {
     form.dataset.questionId = item.id;
     const prompt = doc.createElement('p');
     prompt.className = 'next-question-prompt';
-    prompt.textContent = text(model.prompt) || localizeUtcInText(text(item.notification?.body), item.notification?.created_at);
+    prompt.textContent = text(model.prompt) || text(item.notification?.body);
     if (prompt.textContent) form.appendChild(prompt);
 
     if (model._unavailable) {
