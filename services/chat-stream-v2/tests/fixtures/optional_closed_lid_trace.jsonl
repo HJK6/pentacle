@@ -1,0 +1,47 @@
+{"fixture": "optional host with its lid closed (operator), one unchanged satellite process (same incarnation in every read)", "gap_identities": "not public; tests expand the counts into placeholder entries", "gap_reasons_at_first_read": {"original_identity_unproven": 1, "source_file_replaced": 211}, "time": "seconds after the first read; observed_s = completion stamp; reads are a 30 s watcher, not push cadence"}
+{"age_s": 0, "fresh": true, "gaps": 212, "observed_s": 0, "pending": 0, "read_s": 0, "src": "baseline", "useful_events": 0}
+{"age_s": 155, "fresh": false, "gaps": 212, "observed_s": 272, "pending": 0, "read_s": 427, "src": "precapture", "useful_events": 0}
+{"age_s": 333, "fresh": false, "gaps": 212, "observed_s": 1300, "pending": 0, "read_s": 1633, "src": "precapture", "useful_events": 0}
+{"age_s": null, "fresh": true, "gaps": null, "observed_s": null, "pending": null, "read_s": 1910, "src": "operator"}
+{"age_s": null, "fresh": true, "gaps": null, "observed_s": null, "pending": null, "read_s": 3172, "src": "operator"}
+{"age_s": 12.1, "fresh": true, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3318, "src": "watch"}
+{"age_s": 42.1, "fresh": true, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3348, "src": "watch"}
+{"age_s": 72.1, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3378, "src": "watch"}
+{"age_s": 102.3, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3408, "src": "watch"}
+{"age_s": 132.4, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3438, "src": "watch"}
+{"age_s": 162.6, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3468, "src": "watch"}
+{"age_s": 192.7, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3498, "src": "watch"}
+{"age_s": 222.8, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3528, "src": "watch"}
+{"age_s": 252.9, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3558, "src": "watch"}
+{"age_s": 283.0, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3588, "src": "watch"}
+{"age_s": 313.1, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3619, "src": "watch"}
+{"age_s": 343.3, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3649, "src": "watch"}
+{"age_s": 373.4, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3679, "src": "watch"}
+{"age_s": 403.6, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3709, "src": "watch"}
+{"age_s": 433.7, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3739, "src": "watch"}
+{"age_s": 463.7, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3769, "src": "watch"}
+{"age_s": 493.7, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3799, "src": "watch"}
+{"age_s": 523.8, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3829, "src": "watch"}
+{"age_s": 554.0, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3860, "src": "watch"}
+{"age_s": 584.1, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3890, "src": "watch"}
+{"age_s": 614.3, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3920, "src": "watch"}
+{"age_s": 644.3, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3950, "src": "watch"}
+{"age_s": 674.5, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 3980, "src": "watch"}
+{"age_s": 704.6, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 4010, "src": "watch"}
+{"age_s": 734.6, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 4040, "src": "watch"}
+{"age_s": 764.8, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 4070, "src": "watch"}
+{"age_s": 794.9, "fresh": false, "gaps": 212, "observed_s": 3306, "pending": 0, "read_s": 4100, "src": "watch"}
+{"age_s": 1.0, "fresh": true, "gaps": 212, "observed_s": 4130, "pending": 0, "read_s": 4131, "src": "watch"}
+{"age_s": 0.4, "fresh": true, "gaps": 212, "observed_s": 4160, "pending": 0, "read_s": 4161, "src": "watch"}
+{"age_s": 6.9, "fresh": true, "gaps": 212, "observed_s": 4184, "pending": 0, "read_s": 4191, "src": "watch"}
+{"age_s": 37.1, "fresh": true, "gaps": 212, "observed_s": 4184, "pending": 0, "read_s": 4221, "src": "watch"}
+{"age_s": 67.2, "fresh": false, "gaps": 212, "observed_s": 4184, "pending": 0, "read_s": 4251, "src": "watch"}
+{"age_s": 0.1, "fresh": true, "gaps": 212, "observed_s": 4281, "pending": 0, "read_s": 4281, "src": "watch"}
+{"age_s": 1.2, "fresh": true, "gaps": 212, "observed_s": 4310, "pending": 0, "read_s": 4311, "src": "watch"}
+{"age_s": 30.0, "fresh": true, "gaps": 212, "observed_s": 4311, "pending": 0, "read_s": 4341, "src": "watch"}
+{"age_s": 60.1, "fresh": false, "gaps": 212, "observed_s": 4311, "pending": 0, "read_s": 4371, "src": "watch"}
+{"age_s": 90.2, "fresh": false, "gaps": 212, "observed_s": 4311, "pending": 0, "read_s": 4402, "src": "watch"}
+{"age_s": 120.3, "fresh": false, "gaps": 212, "observed_s": 4311, "pending": 0, "read_s": 4432, "src": "watch"}
+{"age_s": 150.4, "fresh": false, "gaps": 212, "observed_s": 4311, "pending": 0, "read_s": 4462, "src": "watch"}
+{"age_s": 180.6, "fresh": false, "gaps": 212, "observed_s": 4311, "pending": 0, "read_s": 4492, "src": "watch"}
+{"age_s": 210.7, "fresh": false, "gaps": 212, "observed_s": 4311, "pending": 0, "read_s": 4522, "src": "watch"}

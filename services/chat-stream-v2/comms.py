@@ -451,6 +451,7 @@ class Comms:
         self.goal_tracking_input: Any = None
         self.guidelines: Any = None
         self.capacity_retry: Any = None
+        self.broadcast: Any = None
         # The observer seam is attached after bind-first construction. A single
         # queue/drain serializes buffered replays with live arrivals even while
         # an observer awaits broadcasts, so receipt order cannot invert.
@@ -2021,7 +2022,13 @@ class Comms:
         receipt to landed + provider_queued in the background (S2 PR 2)."""
         async def promote() -> None:
             try:
-                await self.store.promote_send_receipt_queued(stream_id, request_id)
+                receipt = await self.store.promote_send_receipt_queued(stream_id, request_id)
+                # The echo was stamped while pending, so push the landing as the
+                # durable receipt frame a client lookup would have read. No
+                # top-level request_id: it could settle the send's own pending RPC.
+                if receipt is not None and self.broadcast is not None:
+                    await self.broadcast({"type": "send.receipt.get.ok", "stream_id": stream_id,
+                                          "found": True, "receipts": [receipt]})
             except Exception as exc:  # noqa: BLE001 - background evidence only
                 log.warning("late enqueue promotion failed stream=%s: %s", stream_id, type(exc).__name__)
         task = asyncio.get_running_loop().create_task(promote())

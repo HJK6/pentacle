@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -26,7 +27,7 @@ if str(SERVICE_DIR) not in sys.path:
 sys.path.insert(0, str(SERVICE_DIR.parent))
 from _shared.spawn_profiles import resolve_test_profile
 
-from store import Store  # noqa: E402
+from store import EVENT_PUSH_OBLIGATION_PREFIX, UNDRAINED_RANGES_SQL, Store  # noqa: E402
 from machines import configured_host_names, load_machines  # noqa: E402
 
 
@@ -151,11 +152,14 @@ def _smoke_quota_note(smoke: subprocess.CompletedProcess[str]) -> list[dict]:
 async def _participants(store) -> list[dict]:
     """Every configured satellite from its live runtime row, read just before the pin moves.
 
-    A required host must be pushing now; an optional (smoke_optional) host that is
-    offline stays pending/PARTIAL and catches up from the pin when it returns.
+    A required host must be pushing now. An optional (smoke_optional) host is never
+    a participant: it never vetoes, is never waited for or canaried, and is
+    reported afterwards by _optional_outcome; the store carries its debt.
     """
     rows = []
     for host in SATELLITE_HOSTS:
+        if host in OPTIONAL_SATELLITE_HOSTS:
+            continue
         raw = await store.get(f'event_push.runtime.{host}')
         try:
             row = json.loads(raw) if raw else {}
@@ -173,6 +177,80 @@ async def _participants(store) -> list[dict]:
         rows.append({'host': host, 'required': required, 'online': online,
                      'previous_incarnation': row.get('incarnation') if online else None})
     return rows
+
+
+def _parsed(raw):
+    try:
+        return json.loads(raw) if raw is not None else None
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def _optional_reason(raw, record_raw, undrained, target, since, prior_incarnation, now):
+    """One optional host's honest state after the pin write, from observed rows only."""
+    if raw is None and record_raw is None:
+        return 'never_observed', {}
+    row, record = _parsed(raw), _parsed(record_raw)
+    if raw is not None and not isinstance(row, dict):
+        return 'contradictory', {'detail': 'runtime row is not a JSON object'}
+    row = row or {}
+    for field in ('observed_at_epoch', 'last_seen_at_epoch', 'useful_observed_at_epoch'):
+        stamp = row.get(field)
+        if stamp is not None and (type(stamp) not in (int, float) or stamp > now + 5):
+            return 'contradictory', {'detail': field}
+    useful_stamp = row.get('useful_observed_at_epoch')
+    if type(row.get('useful_events')) is int and row['useful_events'] > 0 and useful_stamp is None:
+        return 'contradictory', {'detail': 'useful_observed_at_epoch'}
+    if row.get('admitted') is True and row.get('sha') != row.get('target_sha'):
+        return 'contradictory', {'detail': 'admitted'}
+    gaps, pending = row.get('recovery_gaps'), row.get('recovery_pending')
+    record_ok = isinstance(record, dict) and record.get('v') == 1
+    record_gaps = record.get('gaps') if record_ok and isinstance(record.get('gaps'), list) else []
+    carried = {json.dumps(gap, sort_keys=True) for gap in record_gaps}
+    on_pin = bool(row.get('observation_generation')) and row.get('sha') == target == row.get('target_sha')
+    if on_pin and isinstance(gaps, list) and any(json.dumps(gap, sort_keys=True) not in carried for gap in gaps):
+        return 'new_gaps_on_pin', {}
+    # Nothing clears a record in this stage, so any record (even of unknown history) stays open.
+    if record_raw is not None or (isinstance(gaps, list) and gaps) or (type(pending) is int and pending > 0) or undrained:
+        return 'open_obligation', {}
+    admitted = (row.get('sha') == target and row.get('admitted') is True and bool(row.get('incarnation'))
+                and row.get('incarnation') != prior_incarnation)
+    if (admitted and on_pin and gaps == [] and pending == 0 and type(row.get('useful_events')) is int
+            and row['useful_events'] > 0 and since <= useful_stamp <= now + 5):
+        return 'delivered', {}
+    if admitted:
+        return 'admitted_undelivered', {}
+    seen = row.get('last_seen_at_epoch')
+    return 'behind', {'pushed_after_move': type(seen) in (int, float) and seen >= since}
+
+
+async def _optional_outcome(store, hosts, target, since, prior):
+    """Read-only report for the optional hosts; their failures never decide the release."""
+    result = {'pending': [], 'failed': {}, 'delivered': [], 'details': {}}
+    reasons, obligations = {}, {}
+    for host in hosts:
+        raw = await store.get(f'event_push.runtime.{host}')
+        record_raw = await store.get(EVENT_PUSH_OBLIGATION_PREFIX + host)
+        undrained = await store.submit(lambda conn, host=host: conn.execute(UNDRAINED_RANGES_SQL, (host,)).fetchall())
+        reason, detail = _optional_reason(raw, record_raw, undrained, target, since, prior.get(host), time.time())
+        reasons[host] = reason
+        if reason in ('new_gaps_on_pin', 'contradictory'):
+            result['failed'][host] = reason
+        elif reason == 'delivered':
+            result['delivered'].append(host)
+        else:
+            result['pending'].append(host)
+        result['details'][host] = {**detail, 'row': raw}
+        obligations[host] = None  # present for every optional host; null means no stored record
+        if record_raw is not None:
+            record = _parsed(record_raw)
+            record = record if isinstance(record, dict) else {}
+            obligations[host] = {'sha256': hashlib.sha256(str(record_raw).encode()).hexdigest(),
+                                 **{field: len(record[field]) if isinstance(record.get(field), list) else None
+                                    for field in ('gaps', 'undrained', 'unparsed', 'pins')},
+                                 'pending': record.get('pending')}
+    recovery_required = [host for host in result['pending'] if reasons[host] == 'open_obligation']
+    return result, reasons, recovery_required, obligations
 
 
 async def _observe(store, participants, target, since, deadline, *, useful):
@@ -223,6 +301,11 @@ async def _run(
         if target:
             gate = _require_gate_evidence(gate_evidence, target)
             participants = await _participants(store)
+            optional = [host for host in SATELLITE_HOSTS if host in OPTIONAL_SATELLITE_HOSTS]
+            prior = {}
+            for host in optional:
+                row = _parsed(await store.get(f'event_push.runtime.{host}'))
+                prior[host] = row.get('incarnation') if isinstance(row, dict) else None
             profile = resolve_test_profile()
             profile_path.write_text(json.dumps(profile))
             profile_path.chmod(0o600)
@@ -268,13 +351,18 @@ async def _run(
         deadline = asyncio.get_running_loop().time() + SATELLITE_READBACK_DEADLINE_SECONDS
         observed = booted if quota else await _observe(store, participants, target, since, deadline, useful=True)
         pending = [row['host'] for row in participants if not observed[row['host']]['ready']]
+        optional_result, reasons, recovery_required, obligations = await _optional_outcome(
+            store, optional, target, since, prior)
+        pending += [*optional_result['pending'], *optional_result['failed']]
         partial = bool(quota or pending)
         if quota:
             print('pin staged; partial: Codex quota exhausted; restore quota before validation', file=sys.stderr)
         return {'action': 'rollback' if rollback else 'stage', 'previous': previous, 'gate': gate,
                 'target_sha': target, 'readback': await store.get('event_push.target_sha'),
                 'status': 'PARTIAL' if partial else 'PASS', 'satellites': observed, 'test_profile': profile,
-                'pending': pending, 'quota_exhausted': quota, 'smoke': smoke_results}
+                'pending': pending, 'quota_exhausted': quota, 'smoke': smoke_results,
+                'optional': optional_result, 'reasons': reasons, 'recovery_required': recovery_required,
+                'obligations': obligations}
     finally:
         store.stop()
         profile_directory.cleanup()

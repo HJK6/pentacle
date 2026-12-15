@@ -41,7 +41,7 @@ import ssl
 import time
 import uuid
 from dataclasses import dataclass, field
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
@@ -91,6 +91,8 @@ log = logging.getLogger("chat_streamd_v2.server")
 _monotonic = time.monotonic
 # One second leaves diagnostic headroom within the three-second delivery target.
 REQUEST_STORE_DIAG_SLOW_SECONDS = 1.0
+# Fresh CLI RPCs give up after ten seconds; report the host-stats order holder first.
+HOST_STATS_ORDER_STALL_ALERT_S = 5.0
 UNSUPPORTED_LOG_INTERVAL_SECONDS = 60.0
 MAX_UNSUPPORTED_LABEL_LENGTH = 128
 MAX_UNSUPPORTED_VERBS = 256
@@ -1150,6 +1152,7 @@ class Server:
         self.runtime_sha = ""
         self._host_stats: dict[str, dict[str, Any]] = {}
         self._host_stats_order_lock = asyncio.Lock()
+        self._host_stats_order_holder: tuple[str, str | None, str, float] | None = None
 
     def host_stats_snapshot(self) -> dict[str, dict[str, Any]]:
         return {host: dict(stats) for host, stats in self._host_stats.items()}
@@ -1157,8 +1160,36 @@ class Server:
     def hosts_stats_frame(self) -> dict[str, Any]:
         return {"type": "hosts.stats", "hosts": self.host_stats_snapshot()}
 
+    @asynccontextmanager
+    async def _host_stats_ordered(self, operation: str, websocket: Any = None, phase: str = "dispatch"):
+        """Hold the host-stats order lock; a waiter stalled past the alert threshold logs its holder."""
+        alarm = asyncio.get_running_loop().call_later(
+            HOST_STATS_ORDER_STALL_ALERT_S, self._host_stats_order_stalled, operation, _monotonic())
+        try:
+            async with self._host_stats_order_lock:
+                alarm.cancel()
+                state = self._connection_diagnostics.get(websocket)
+                self._host_stats_order_holder = (
+                    operation, state.conn_id if state is not None else None, phase, _monotonic())
+                try:
+                    yield
+                finally:
+                    self._host_stats_order_holder = None
+        finally:
+            alarm.cancel()
+
+    @_conn_safe
+    def _host_stats_order_stalled(self, waiter: str, waiting_since: float) -> None:
+        # Fixed shape: operation names, opaque connection id and timings only.
+        now, holder = _monotonic(), self._host_stats_order_holder
+        log.warning("host_stats_order_stall %s", json.dumps({
+            "waiter": waiter, "waited_ms": _conn_ms(waiting_since, now),
+            "holder": holder and {"operation": holder[0], "conn_id": holder[1],
+                                  "phase": holder[2], "held_ms": _conn_ms(holder[3], now)},
+        }, separators=(",", ":")), extra={"subsystem": "server", "bug_ref": "host_stats_greeting_stall_2026_12"})
+
     async def merge_host_stats(self, host: str, stats: dict[str, Any]) -> None:
-        async with self._host_stats_order_lock:
+        async with self._host_stats_ordered("merge_host_stats", phase="broadcast"):
             normalized = validate_machine_stats(stats, host)
             if normalized is None:
                 raise ValueError("bad_stats")
@@ -2017,26 +2048,13 @@ class Server:
             # Hello's fleet replay must share an ordering domain with the
             # broadcast that can update it. The host-stats subscription is
             # admitted only in this critical section, so no hosts.stats frame
-            # can queue before the replay; merge_host_stats waits until the
-            # direct replay lands.
-            async with self._host_stats_order_lock:
-                result = await self._dispatch(raw, websocket=websocket)
-                if not any(
-                    isinstance(frame, dict) and frame.get("type") == "hello.error"
-                    for frame in result
-                ):
-                    if (websocket not in self._client_system_producers and (
-                            self._is_loopback_client(websocket)
-                            or self._operator_authenticated(websocket)
-                            or websocket in self._client_authenticated_streams)):
-                        self._activate_client(websocket)
-                    result = [
-                        self.hosts_stats_frame()
-                        if isinstance(frame, dict) and frame.get("type") == "hosts.stats"
-                        else frame
-                        for frame in result
-                    ]
-                await self._send_direct(websocket, result, request_type="hello", request_id=request.get("request_id"))
+            # can queue before the replay. The replay is written outside it:
+            # this connection's send lock is requested with no yield after the
+            # order lock is released, so a newer hosts.stats frame queues
+            # behind the replay while a stalled socket holds only its own lock.
+            async with self._host_stats_ordered("hello", websocket):
+                result = self._admit_hello(websocket, await self._dispatch(raw, websocket=websocket))
+            await self._send_direct(websocket, result, request_type="hello", request_id=request.get("request_id"))
             return
         request_id = request.get("request_id") if isinstance(request, dict) else None
         send_started, operator_at_ingress = send_ingress or (None, False)
@@ -2079,6 +2097,22 @@ class Server:
                                  or question.get("notification_id") or request.get("notification_id"),
                                  frame.get("type"), "completed" if sent else "failed",
                                  extra={"subsystem": "server", "bug_ref": "notification_answer_disconnect_delivery_2026_09"})
+
+    def _admit_hello(self, websocket: Any, result: list[Any]) -> list[Any]:
+        """Admit host-stats fanout beside a fresh replay; no await, so no newer merge can interleave."""
+        if any(isinstance(frame, dict) and frame.get("type") == "hello.error" for frame in result):
+            return result
+        if (websocket not in self._client_system_producers and (
+                self._is_loopback_client(websocket)
+                or self._operator_authenticated(websocket)
+                or websocket in self._client_authenticated_streams)):
+            self._activate_client(websocket)
+        return [
+            self.hosts_stats_frame()
+            if isinstance(frame, dict) and frame.get("type") == "hosts.stats"
+            else frame
+            for frame in result
+        ]
 
     async def broadcast(self, frame: dict[str, Any]) -> None:
         """Project a top-level frame for each connected client before enqueue."""
@@ -3804,7 +3838,7 @@ class Server:
                 project_visibility=True,
             ):
                 return None
-        if frame_type in {"working.state", "completion.report", "session.died"}:
+        if frame_type in {"working.state", "completion.report", "session.died", "send.receipt.get.ok"}:
             stream_id = str(payload.get("stream_id") or payload.get("from_stream_id") or "")
             if stream_id and not self._stream_is_visible_to_client(
                 stream_id, include_subagents, opened_by_host_ids,
