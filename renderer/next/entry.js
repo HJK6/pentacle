@@ -1278,6 +1278,7 @@ const questionReport = {
     designReturn = designReturn || back;
     return reportBody;
   },
+  retitle: (key, title) => { if (reportShown === 'report:' + key) reportTitle.textContent = title; },
   showing: () => (!reportCard.hidden && isReportSlot(state.layout.dash) ? state.layout.dash.slice('report:'.length) : null),
   close: () => closeDashboard(),
 };

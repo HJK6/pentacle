@@ -707,7 +707,9 @@ function renderCardPanel(doc, context, panel) {
   field.value = state.draft || '';
   field.addEventListener('input', () => { state.draft = field.value; });
   const submitLabel = state.editCommentId ? 'Save comment' : 'Add comment';
+  let dressed = null;
   const submit = iconButton(doc, prefix, state.editCommentId ? 'check' : 'send', submitLabel, () => {
+    if (dressed?.submit?.()) return;
     const value = safeText(state.draft).trim();
     if (!value) return;
     if (state.editCommentId) context.actions.editComment(state.editCommentId, value);
@@ -719,7 +721,8 @@ function renderCardPanel(doc, context, panel) {
   body.appendChild(compose);
   panel.appendChild(body);
   const anchor = state.activeBlock;
-  context.composer?.(compose, { field, submit, send: (text) => context.actions.addComment(anchor, text) });
+  // The hook may return { submit() }: true when it took the press (a recording being sent).
+  dressed = context.composer?.(compose, { field, submit, send: (text) => context.actions.addComment(anchor, text) }) || null;
   return panel;
 }
 

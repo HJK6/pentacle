@@ -11,6 +11,8 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
   let owner = null;
 
   const keyOf = report => `${report.stream_id}/${report.asset_id}`;
+  // The viewer's own key for this row, apart from the same report opened as a tab.
+  const viewKey = entry => `card:${entry.key}`;
   const target = report => ({ stream_id: report.stream_id, asset_id: report.asset_id });
 
   function row(report) {
@@ -47,16 +49,16 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
       } finally {
         entry.loading = null;
       }
-      if (owner?.key === entry.key) repaintOpen(entry, asset);
+      if (owner?.key === entry.key) { repaintOpen(entry, asset); retitle(); }
       onChange?.();
     })();
     return entry.loading;
   }
 
-  // A comment change leaves the reader where he was; a new publication redraws the report.
+  // A comment change leaves the reader where he was; the first read draws the report; a new publication redraws the report.
   function repaintOpen(entry, full) {
-    if (!owner?.root?.isConnected) return;
-    if (!full && updateComments(entry.key, entry.comments)) return;
+    if (!owner?.host?.isConnected) return;
+    if (!full && owner.root?.isConnected && updateComments(viewKey(entry), entry.comments)) return;
     mountViewer(entry);
   }
 
@@ -64,8 +66,13 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
     const reply = await cc[method]?.({ ...target(entry.report), ...args });
     if (!reply || reply.ok === false) throw new Error(reply?.error || 'The comment could not be saved.');
     await readComments(entry);
-    updateComments(entry.key, entry.comments);
+    updateComments(viewKey(entry), entry.comments);
     onChange?.();
+  }
+
+  // The seat's head names the report's source and age, known once the report is read.
+  function retitle() {
+    if (owner && typeof owner.title === 'function') seat?.retitle?.(owner.key, owner.title());
   }
 
   function mountViewer(entry) {
@@ -81,7 +88,7 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
     }
     const root = renderReport(doc, entry.asset.body, {
       classPrefix: 'slot-asset',
-      asset: { ...entry.asset, asset_key: `card:${entry.key}` },
+      asset: { ...entry.asset, asset_key: viewKey(entry) },
       comments: entry.comments,
       mode: 'card',
       composer: owner.composer,
@@ -104,9 +111,9 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
     info: report => row(report),
     open(item, report, { title, composer } = {}) {
       const entry = row(report);
-      const host = seat?.open?.(entry.key, title || '');
+      const host = seat?.open?.(entry.key, (typeof title === 'function' ? title() : title) || '');
       if (!host) return;
-      owner = { id: item.id, key: entry.key, host, composer, root: null };
+      owner = { id: item.id, key: entry.key, host, composer, title, root: null };
       mountViewer(entry);
       void load(entry, { asset: !entry.asset });
     },
@@ -124,7 +131,8 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
     // publication redraws the report.
     frame(frame) {
       if (frame?.type !== 'asset.update' && frame?.type !== 'asset.removed') return;
-      const key = frame.session_key ? `${frame.session_key.host}:${frame.session_key.session_name}/${frame.asset_id}` : null;
+      const owner = frame.session_key?.stream_id || (frame.session_key ? `${frame.session_key.host}:${frame.session_key.session_name}` : '');
+      const key = owner && frame.asset_id ? `${owner}/${frame.asset_id}` : null;
       const entry = key && rows.get(key);
       if (!entry) return;
       if (frame.type === 'asset.removed') { entry.asset = null; entry.error = 'The report was deleted.'; onChange?.(); return; }

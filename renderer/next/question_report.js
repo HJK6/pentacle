@@ -26,7 +26,7 @@ function mountReport(api, form, item, card, current) {
   const meta = make(doc, 'span', 'nq-report-meta', words, 'Report');
   const chip = make(doc, 'span', 'nq-report-chip', tile);
   tile.addEventListener('click', () => {
-    reports.open(item, report, { title: api.reportTitle(item, reports.info(report)), composer: commentComposer });
+    reports.open(item, report, { title: () => api.reportTitle(item, reports.info(report)), composer: commentComposer });
     api.reportOpened(item);
   });
 
@@ -77,8 +77,10 @@ function mountReport(api, form, item, card, current) {
 
   async function cancelReject() {
     const rec = draft.reject;
+    const recording = voice.live(rec);
     if (rec) { rec.seq += 1; voice.stopTicks(api, rec); }
     draft.reject = null;
+    if (!recording) { api.syncForms(item.id); return; }
     api.releaseDictation(item.id);
     api.syncForms(item.id);
     await api.dictation()?.cancel();
@@ -116,19 +118,21 @@ function mountReport(api, form, item, card, current) {
       draft.comment = { phase: 'idle', error: '', levels: [], durationMs: 0, seq: 0 };
       void voice.startRecording(api, item, draft.comment, { isCurrent: isComment, onTick: () => commentUi?.paint() });
     });
-    // Send while recording: what was said becomes the comment, without showing it first.
-    boxApi.submit.addEventListener('click', event => {
+    // Send while recording: the typed text and what was said become the comment, without showing the
+    // words first.
+    function submit() {
       const rec = draft.comment;
-      if (!rec || !voice.live(rec)) return;
-      event.stopImmediatePropagation();
-      if (rec.phase !== 'recording') return;
+      if (!voice.live(rec)) return false;
+      if (rec.phase !== 'recording') return true;
+      const typed = boxApi.field.value.trim();
       void (async () => {
         const said = await voice.finishRecording(api, item, rec, isComment);
         if (!said) return;
         draft.comment = null;
-        await boxApi.send(said);
+        await boxApi.send([typed, said].filter(Boolean).join('\n'));
       })();
-    }, true);
+      return true;
+    }
     commentUi = {
       paint() {
         if (!compose.isConnected) return;
@@ -143,6 +147,7 @@ function mountReport(api, form, item, card, current) {
       },
     };
     commentUi.paint();
+    return { submit };
   }
 
   function reportAnswer(choice, text) {
