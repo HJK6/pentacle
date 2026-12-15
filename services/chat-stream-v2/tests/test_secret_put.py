@@ -164,7 +164,6 @@ async def test_the_card_is_answered_only_after_every_write_succeeded(tmp_path):
 async def test_a_failed_write_answers_nothing_replies_a_fixed_message_and_a_retry_overwrites(tmp_path, caplog, kind):
     value = canary()
     caplog.set_level(logging.DEBUG)
-    logging.getLogger().setLevel(logging.DEBUG)
     exceptions = pytest.importorskip("botocore.exceptions")
     makers = {
         "runtime": lambda v: RuntimeError(f"AWS said no to {v}"),
@@ -337,8 +336,8 @@ async def test_a_request_id_that_holds_the_canary_is_not_logged_or_stored(tmp_pa
     assert value.encode() not in _files(tmp_path)
 
 
-def test_the_handler_pins_the_aws_loggers_even_when_the_daemon_runs_at_debug():
-    logging.getLogger().setLevel(logging.DEBUG)
+def test_the_handler_pins_the_aws_loggers_even_when_the_daemon_runs_at_debug(caplog):
+    caplog.set_level(logging.DEBUG)  # the daemon's --log-level DEBUG sets the root logger; restored after
     for name in ("botocore", "urllib3"):
         logging.getLogger(name).setLevel(logging.NOTSET)
     entry = secret_entry.SecretEntry(None, store=FakeStore())
