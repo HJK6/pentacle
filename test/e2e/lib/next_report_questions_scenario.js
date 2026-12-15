@@ -67,6 +67,9 @@ async function reportQuestions(ctx) {
     await emit(notices[0]);
     await wait("document.querySelector('.rail-button[aria-label^=\"Questions\"]')?.dataset.count === '1'", 'the rail counts the report question');
     await session.click('.rail-button[aria-label^="Questions"]');
+    // One question waiting opens on its card; the list is one step back.
+    await wait("document.querySelector('.nq-page')?.dataset.questionId === 'report-one'", 'the question mark opens the one report question');
+    await session.click('.nq-back');
     await wait(`!!document.querySelector(${JSON.stringify(row('one'))})`, 'the report question is listed');
     report.ok('web-report-card: the list row reads REVIEW · REPORT', await session.eval(`document.querySelector(${JSON.stringify(row('one'))} + ' .nq-row-kind')?.textContent === 'REVIEW · REPORT'`));
     await session.click(row('one'));
