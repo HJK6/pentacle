@@ -16,7 +16,7 @@ An operator question is a title, a body and up to five options. A **typed card**
 |---|---|
 | `v` | the integer 1, required |
 | `kind` | required: `approval`, `decision`, `action`, `input`, `check` or `review` |
-| `subkind` | optional. `approval`: `spend`, `send`, `limit`, `permission`, `routine`. `action`: `code`. `review`: `report`. Not on other kinds |
+| `subkind` | optional. `approval`: `spend`, `send`, `limit`, `permission`, `routine`. `action`: `code`. `review`: `report`. `input`: `secret`. Not on other kinds |
 | `recommended` | optional option `value`; `single_choice` only; not on `check`, `review` or subkind `routine`. Clients mark and preselect it |
 | `deadline` | optional, one line, 60 |
 | `blocks` | optional, up to 6, shown between the title and the answer area in the given order |
@@ -24,10 +24,11 @@ An operator question is a title, a body and up to five options. A **typed card**
 | `input` | required on `input`; allowed on `action` with subkind `code`; not elsewhere |
 | `design` | required on `review` without subkind `report`; not elsewhere |
 | `report` | required on `review` with subkind `report`; not elsewhere |
+| `secret` | required on `input` with subkind `secret`; not elsewhere ([Secret entry](#secret-entry)) |
 
 Types are strict: numbers are finite JSON numbers (not strings or booleans), every list holds the stated count, text is a single trimmed non-empty line, and a key not listed is refused. Limits count Unicode code points.
 
-Kind rules: `input` uses `free_text` and no options; every other kind uses `single_choice` (`decision` may use `multi_choice`, without `recommended`); `routine` has exactly two options; `review` has exactly one, the approval, and a report review exactly three, `accept`, `reject` and `feedback` in that order, without `recommended`; an `action` without `input` gives its done option first.
+Kind rules: `input` uses `free_text` and no options (the one exception is the subkind `secret`, below); every other kind uses `single_choice` (`decision` may use `multi_choice`, without `recommended`); `routine` has exactly two options; `review` has exactly one, the approval, and a report review exactly three, `accept`, `reject` and `feedback` in that order, without `recommended`; an `action` without `input` gives its done option first.
 
 ## Blocks
 
@@ -137,6 +138,34 @@ The twelve cards in the fixture are the examples: `spend`, `send`, `limit`, `per
 ```
 
 with `options` `[{"label": "Approve $14.93", "value": "approve"}, {"label": "Don’t buy", "value": "decline"}]`.
+
+## Secret entry
+
+A secret card asks the operator for a password, a key or a token. The value goes from the card to the secret store and never through a chat, a model or a log; the asking agent is told only that it was saved, and uses it by running a command, never by reading it. Agents ask for a secret with this card, never in a chat or an ordinary question.
+
+`card` is `{"v": 1, "kind": "input", "subkind": "secret", "secret": {"name", "used_by", "fields"}}` and must not carry `input` or `recommended`.
+
+| Key | Rule |
+|---|---|
+| `name` | where the value is kept: up to four parts joined by `/`, each `^[a-z0-9][a-z0-9-]{0,39}$` (`cloudflare/api-token`) |
+| `used_by` | one line, 60, saying what will use it |
+| `fields` | one or two of `{id, label, secret, placeholder?}`: `id` is `^[a-z0-9][a-z0-9-]{0,23}$` and unique, `label` one line of 40, `secret` a boolean (at least one field is true), `placeholder` one line of 40 |
+
+Refusals use the usual shape with a rule that begins `secret_`: `secret_required`, `secret_forbidden`, `secret_input_forbidden`, `secret_recommended`, `secret_response_mode`, `secret_options`, `secret_type`, `secret_unknown_key`, `secret_missing_key`, `secret_name`, `secret_used_by`, `secret_fields`, `secret_field_id`, `secret_field_duplicate`, `secret_field_label`, `secret_field_secret`, `secret_field_placeholder`. The daemon adds `secret_allow_custom`, `secret_disabled` and `secret_asker_refused` (below). Fixture: `secret_card_v1.json` beside the twelve cards, in both services' tests.
+
+**It is never a text box.** A secret question is a `single_choice` with exactly one option, the decline (`label` “I don’t have it”, `value` `none`), and the daemon sets no `allow_custom` on it: the key is absent in every form a client reads. A client that cannot draw the card shows the body and that one option. `body` must say what is needed and that it must be entered on an updated app.
+
+**Answers.** From a client the daemon accepts exactly two answers to a secret question, through `prompt.answer` and `notification.resolve`: the selection `none` with no text, and the shared skip text (`Skipped by operator`) with no selection, as `text` or, as the web sends it, `custom_text`. Any other text, and any `note`, is refused with `secret_text_refused`, without being stored, logged or echoed. The only other text a secret question can carry is the daemon's own `Saved as <name>`. The composite assistant, which answers by chat reply, cannot ask a secret card (`secret_asker_refused`). Any verified seat can still decline or skip another seat's secret card; that closes the card and carries no value.
+
+**Off until the clients are out.** The daemon refuses to ask a secret card (`secret_disabled`) until `PENTACLE_SECRET_CARDS` is `1`, `true`, `on` or `yes`. Turn it on only after the web and phone builds that draw the card are released: an older client would offer the question to voice answers or draw Later's “Something else” box beside it.
+
+**Saving.** `secret.put {question_id, values}`, with `values` mapping every field id of the card to a non-empty single-line string of at most 4096 bytes, is accepted only on a connection authenticated as the operator (`admit_operator`); a seat's token (also one raised by the seat-operator setting), a service token, a scoped credential, the local-admin token and an anonymous loopback connection get `secret_unauthorized`. The daemon checks that the question is open and a secret card, writes each value to AWS SSM Parameter Store as a `SecureString` at `<prefix><name>/<field id>` (prefix `/pentacle/entered/`, set with `PENTACLE_ENTERED_SECRETS_PREFIX`; no description or tags), and only when every write has succeeded records the answer `Saved as <name>`, which the asking seat receives as the usual `[notification.answer]` line. The admitted principal is checked again just before that record. A failure answers nothing, replies with a fixed message for its rule (`secret_values_invalid`, `secret_write_failed`, `secret_question_closed`, …) and never the text of an underlying error, and a retry overwrites. The store keeps earlier values of a name in its parameter history after it is saved again.
+
+**Asking.** `agent-orch prompt ask --kind input --subkind secret --secret-name cloudflare/api-token --secret-used-by "DNS updates" --secret-field token:"API token":secret`; repeat `--secret-field id:label[:secret]` for a second field (a last part `secret` hides what is typed). The command builds the card and the decline option, takes no `--option`, and when the daemon cannot be reached it prints an error instead of asking inline in a chat. The answer line is one of the decline, a skip, or `Saved as <name>`. To ask again for a value that did not work, ask a new card for the same name with a `flag` block saying so.
+
+**Using it.** `agent-orch secret run <name> --env VAR=<field id> [--env …] -- <command …>` reads the named fields from the store and runs the command on the seat's own host with each in its environment, and nowhere else: not its arguments, not the seat's environment. The command gets no terminal. Its standard output and standard error are passed through with every value, its base64 and URL-encoded forms and, for a card with two fields, the base64 of `<first>:<second>`, replaced by `[secret]`, also when split across two writes. A value under 8 characters is still replaced, and `secret run` prints once that a value this short cannot be hidden reliably. The exit status is returned. `agent-orch secret list` prints names, field ids and the time saved. No verb prints a value.
+
+**What this does not protect.** An agent that deliberately calls the store with the host's own keys can read the value; so can one that reads the running command's environment (`/proc/<pid>/environ`, or `ps eww` on macOS), the files a command leaves behind when it caches a token, or a child process that inherits the environment; a command can transform a value and print it, which scrubbing does not catch. An agent on the machine that runs the web host can read the operator's own connection credential and so could call `secret.put` as the operator. A browser or system password manager may offer to save the field's value, and a pasted value stays on the clipboard. The stronger boundary is `spec_pentacle__agent_unreadable_secrets_2026_12`.
 
 ## Web
 
