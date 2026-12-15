@@ -157,6 +157,38 @@ original lifecycle; the default keeps the existing current-lifecycle fence.
 Generation checkpoint metadata follows the existing 30-day closed-history
 retention; missing/pruned proof remains a recovery gap.
 
+## Checkpoint capacity, reboot identity and over-cap records
+
+**Capacity.** The loader refuses a checkpoint with more than 500 sources
+(`chat_recovery.MAX_SOURCES`). Before a save would exceed that, the satellite
+retires finished recovery sources: no gap, no open range, no partial tail, and
+either drained to EOF at the end of the last range or the file is gone. Live
+tails are never retired. If the count is still over 500, the last loadable file
+stays on disk, the satellite reports `checkpoint_over_capacity` and stops
+saving. Like `checkpoint_corrupt`, that gap is held in memory only. A restart
+reloads the last loadable file and clears the gap, so sources bound after that
+file lose recovery without a visible gap. This happens only when more than 500
+sources are still unfinished.
+
+**Reboot identity.** The file digest is `sha256(abspath, st_dev, st_ino)`, and
+macOS can renumber `st_dev` at boot. On an OS that keeps a birth time (macOS),
+the binding also stores `file_identity = [st_ino, st_birthtime]`. It is written
+when the daemon binds the checkpoint, or at a capture whose digest matches. A
+later digest mismatch is not `source_file_replaced` while the stored inode and
+birth time still match, and the daemon-issued digest stays valid. Linux has no
+birth time, so any digest change is still a replacement. Bindings saved before
+this rule have no `file_identity`, so their stored gaps are not re-matched.
+
+**Over-cap records.** A record longer than `PENTACLE_SATELLITE_MAX_READ_BYTES`
+(default 4 MiB) never fits one read. Once its newline arrives, the satellite
+skips exactly that line, the next record drains, and it logs
+`satellite_line_dropped ... reason=over_read_cap` with the offset, end and
+byte count but no content. Until the newline arrives, the offset waits. Inside
+a recovery range the newline must fall before the range end; otherwise the tail
+stays where it is. The daemon is not told. A range that contains a skipped
+record reports drained with that record missing from history, and no usage is
+counted for it. The satellite's ERROR line is the only record of the skip.
+
 ## Knobs / kill switches (env, `PENTACLE_SATELLITE_*`)
 
 - `PENTACLE_SATELLITE_HOST` — fleet name; MUST match the registry host (`linux-workstation`/`workstation`).
