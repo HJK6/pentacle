@@ -158,7 +158,7 @@ test('a question card draws the same words as chat for the same text, in two zon
       under(zone, () => {
         const card = cardModel.cardOf(notification);
         const model = durableQuestionOptionBModel(notification);
-        const [option] = cardModel.rawOptions(notification);
+        const [option] = cardModel.rawOptions(cardModel.shownNotification(notification));
         const drawn = [
           card.deadline, card.blocks[0].text, card.blocks[1].rows[0].value, card.blocks_after[0].text,
           model.header, model.prompt, model.options[0].label, model.options[0].description, option.label, option.description,

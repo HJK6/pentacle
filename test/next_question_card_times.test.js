@@ -153,3 +153,26 @@ for (const [zone] of ZONES) {
     });
   });
 }
+
+test('a frame that repeats a question converts nothing again; a changed question or a new zone redraws', async t => {
+  await under('America/Chicago', async () => {
+    const cards = Array.from({ length: 5 }, (_, at) => ({ ...typed(), notification_id: `n${at}`, question: { ...typed().question, question_id: `q${at}` } }));
+    const s = setup(cards);
+    t.after(() => s.dispose());
+    const Real = Intl.DateTimeFormat;
+    let built = 0;
+    Intl.DateTimeFormat = function (...args) { built += 1; return new Real(...args); };
+    try {
+      s.control.update({ notifications: cards.map(card => ({ ...card })) });
+    } finally {
+      Intl.DateTimeFormat = Real;
+    }
+    // One read of the device zone for the frame; no card is converted again.
+    assert.equal(built, 1);
+    s.control.update({ notifications: [{ ...cards[0], title: 'Moved to 14:30 UTC' }, ...cards.slice(1)] });
+    assert.equal(s.$$('.nq-row-title')[0].textContent, 'Moved to 8:30 AM CST');
+    process.env.TZ = 'Asia/Kolkata';
+    s.control.update({ notifications: cards });
+    assert.equal(s.$$('.nq-row-title')[0].textContent, 'Our Claude hits 90% around 7:00 PM GMT+5:30');
+  });
+});

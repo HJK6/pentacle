@@ -123,6 +123,23 @@ function questionTitle(notification) {
   return localizeUtcInText(text(notification?.title || notification?.question?.title) || 'Question', notification?.created_at);
 }
 
+// What a question draws: its model, typed card, title and the options its typed form reads, with UTC times in the device zone. Converting
+// them costs more than drawing, so they are built once per change of the notification or of the
+// device zone, not on every frame that repeats it.
+const drawnById = new Map();
+function drawnParts(notification, zone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
+  const id = questionId(notification);
+  const key = `${zone} ${JSON.stringify(notification)}`;
+  const held = drawnById.get(id);
+  if (held?.key === key) return held.parts;
+  const parts = {
+    model: durableQuestionOptionBModel(notification), card: cardModel.cardOf(notification), title: questionTitle(notification),
+    shown: cardModel.shownNotification(notification),
+  };
+  drawnById.set(id, { key, parts });
+  return parts;
+}
+
 function sessionIndex(sessions) {
   const visible = filterSidebarSessions(asArray(sessions));
   const byStream = new Map();
@@ -200,14 +217,13 @@ function buildQuestionPlacement({ inventory, notifications, sessions, laneReads 
   const snoozed = [];
   let nextReturn = Infinity;
   const now = Date.now();
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   for (const notification of uniqueOpenNotifications(notifications, isOpenDurableQuestion)) {
     const returnAt = futureQuestionSnooze(notification.question, now);
     const item = {
       id: questionId(notification),
       notification,
-      model: durableQuestionOptionBModel(notification),
-      card: cardModel.cardOf(notification),
-      title: questionTitle(notification),
+      ...drawnParts(notification, zone),
       specId: questionSpecId(notification),
       producerId: questionProducerId(notification),
       placement: placementFor(notification, lanes, laneReads, listedSessions),
@@ -502,7 +518,7 @@ function createQuestions(options = {}) {
         if (source) byId.set(id, { ...source, state: current });
         else {
           const placement = placementFor(current.notification, data.inventory?.lanes || [], laneReads, sessionIndex(data.sessions));
-          byId.set(id, { id, notification: current.notification, model: durableQuestionOptionBModel(current.notification), card: cardModel.cardOf(current.notification), title: questionTitle(current.notification), specId: questionSpecId(current.notification), producerId: questionProducerId(current.notification), placement, state: current });
+          byId.set(id, { id, notification: current.notification, ...drawnParts(current.notification), specId: questionSpecId(current.notification), producerId: questionProducerId(current.notification), placement, state: current });
         }
       }
       const item = byId.get(id);
@@ -1231,7 +1247,7 @@ function createQuestions(options = {}) {
     if (snapshot.list.some(item => item.id === id)) return null;
     const notification = current.notification;
     return {
-      id, notification, model: durableQuestionOptionBModel(notification), card: cardModel.cardOf(notification), title: questionTitle(notification),
+      id, notification, ...drawnParts(notification),
       specId: questionSpecId(notification), producerId: questionProducerId(notification),
       placement: placementFor(notification, data.inventory?.lanes || [], laneReads, sessionIndex(data.sessions)),
     };

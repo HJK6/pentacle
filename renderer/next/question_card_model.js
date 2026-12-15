@@ -15,19 +15,26 @@ function cardOf(notification) {
   try { return localizeQuestionCard(parseQuestionCard(notification?.question) || null, notification?.created_at) || null; } catch (_) { return null; }
 }
 
+// The notification the typed form reads: option labels and descriptions in the device zone, every
+// `value` and everything else as delivered, so answers send what the agent wrote.
+function shownNotification(notification) {
+  const options = notification?.question?.options;
+  if (!Array.isArray(options)) return notification;
+  return { ...notification, question: { ...notification.question, options: localizeQuestionOptions(options, notification.created_at) } };
+}
+
 function kindLine(card) {
   if (!card) return 'Question';
   const sub = card.kind === 'review' ? 'DESIGN' : SUBKIND_NAMES[card.subkind];
   return [KIND_NAMES[card.kind], sub].filter(Boolean).join(' · ');
 }
 
-// The options as drawn: label and description in the device zone, every `value` as delivered.
 function rawOptions(notification) {
-  return Array.isArray(notification?.question?.options) ? localizeQuestionOptions(notification.question.options, notification?.created_at) : [];
+  return Array.isArray(notification?.question?.options) ? notification.question.options : [];
 }
 
-function entryOption(notification, options = rawOptions(notification)) {
-  return options.find(option => option?.entry) || null;
+function entryOption(notification) {
+  return rawOptions(notification).find(option => option?.entry) || null;
 }
 
 // Rows in the order given: an option on its own, or a group of adjacent options sharing a row.
@@ -104,7 +111,7 @@ function primaryAnswer(notification, card, draft, multiSelect) {
     return code ? answer(options, [], code) : null;
   }
   const values = multiSelect ? draft.values.map(String) : draft.values.slice(0, 1).map(String);
-  const entry = entryOption(notification, options);
+  const entry = entryOption(notification);
   const entryChosen = entry && values.includes(String(entry.value));
   const words = entryChosen ? joinLines([entryWords(entry, draft), note]) : note;
   if (!values.length && !words) return null;
@@ -114,7 +121,7 @@ function primaryAnswer(notification, card, draft, multiSelect) {
 // One option sent on its own button: with the note when the card has one, alone otherwise.
 function optionAnswer(notification, value, note = '') {
   const options = rawOptions(notification);
-  const entry = entryOption(notification, options);
+  const entry = entryOption(notification);
   const words = String(entry?.value) === String(value) ? joinLines([`${entry.entry.initial}${entry.entry.unit}`, note]) : note;
   return answer(options, [String(value)], words);
 }
@@ -134,5 +141,5 @@ function feedbackAnswer(text) {
 
 module.exports = {
   actionAnswer, cardOf, currentUnit, emptyTypedDraft, entryNumber, entryOption, entryWords, feedbackAnswer,
-  hasPictures, joinLines, kindLine, optionAnswer, optionRows, primaryAnswer, rawOptions, units, valueWords,
+  hasPictures, joinLines, kindLine, optionAnswer, optionRows, primaryAnswer, rawOptions, shownNotification, units, valueWords,
 };

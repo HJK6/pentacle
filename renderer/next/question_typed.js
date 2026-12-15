@@ -10,7 +10,8 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const { doc } = api;
   const current = api.stateFor(item.id);
   const draft = current.draft;
-  const notification = item.notification;
+  // Option labels as drawn; values, and so every answer, as delivered.
+  const notification = item.shown;
   const options = model.rawOptions(notification);
   const questionModel = item.model || {};
   const multi = questionModel.response_mode === 'multi_choice';
@@ -19,7 +20,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const codeCard = kind === 'action' && !!card.input;
   const plainAction = kind === 'action' && !card.input;
   const noOwn = routine || kind === 'review' || codeCard;
-  const entry = model.entryOption(notification, options);
+  const entry = model.entryOption(notification);
 
   if (!draft.seeded) {
     draft.seeded = true;
