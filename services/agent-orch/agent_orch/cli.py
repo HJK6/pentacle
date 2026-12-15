@@ -23,7 +23,7 @@ if str(SERVICES_ROOT) not in sys.path:
 
 from .send_boundary import ServiceCredentialUnavailable, SeatCredentialUnavailable, resolve_outbound_identity, seat_credential_source_present, defer_stream_token
 from .config import load_config
-from . import screen_cli, external_work_cli, prompt_protocol, question_card_cli, triage, work_lane_cli, work_project_cli
+from . import secret_cli, screen_cli, external_work_cli, prompt_protocol, question_card_cli, triage, work_lane_cli, work_project_cli
 from . import role_baseline, schema
 from .stream_id import discover_leader_stream_id_short, env_stream_id
 from .wsclient import (
@@ -2996,6 +2996,14 @@ def _prompt_envelope_from_args(args: argparse.Namespace, *, with_card: bool = Tr
     if isinstance(context, dict) and context.get("schema") == "HandoffModelChangeApprovalV1":
         envelope["dedup_key"] = None
     return envelope
+
+
+def secret_run_command(args: argparse.Namespace) -> int:
+    return secret_cli.run_command(args)
+
+
+def secret_list_command(args: argparse.Namespace) -> int:
+    return secret_cli.list_command(args)
 
 
 def _is_secret_card_ask(args: argparse.Namespace) -> bool:
@@ -7126,6 +7134,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     question_card_cli.add_arguments(prompt_ask_parser)
     prompt_ask_parser.set_defaults(func=prompt_ask)
+
+    secret_parser = subparsers.add_parser(
+        "secret", help="Use a secret entered on a secret card, without seeing it.",
+        description="Secrets entered on a secret card are kept in the secret store. `run` gives a command the "
+                    "named fields in its environment and hides them in its output; `list` shows names only. "
+                    "There is no way to print a value.")
+    secret_sub = secret_parser.add_subparsers(dest="secret_command", required=True)
+    secret_run_parser = secret_sub.add_parser(
+        "run", help="Run a command with fields of a secret in its environment.",
+        description="agent-orch secret run NAME --env VAR=FIELD [--env ...] -- COMMAND ... The command gets "
+                    "each field in its environment only (not its arguments), no terminal, and its output has "
+                    "every value, and its base64 and URL-encoded forms, replaced by [secret]. A command can "
+                    "still transform and print a value: this catches accidents only.")
+    secret_run_parser.add_argument("name", help="The secret's name, as on its card (cloudflare/api-token).")
+    secret_run_parser.add_argument("--env", action="append", metavar="VAR=FIELD", default=[],
+                                   help="Put the field FIELD in the environment variable VAR (repeat).")
+    secret_run_parser.add_argument("command", nargs=argparse.REMAINDER, help="After --: the command to run.")
+    secret_run_parser.set_defaults(func=secret_run_command)
+    secret_list_parser = secret_sub.add_parser("list", help="Names, field ids and the time saved; never a value.")
+    secret_list_parser.set_defaults(func=secret_list_command)
 
     prompt_status_parser = prompt_sub.add_parser("status")
     prompt_status_parser.add_argument("question_id")
