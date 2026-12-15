@@ -18,6 +18,7 @@ KINDS = ("approval", "decision", "action", "input", "check", "review")
 SUBKINDS = {
     "approval": ("spend", "send", "limit", "permission", "routine"),
     "action": ("code",),
+    "input": ("secret",),
     "review": ("report",),
 }
 DEADLINE_MAX = 60
@@ -38,11 +39,22 @@ REPORT_TITLE_MAX = 80
 REPORT_ASSET_ID_MAX = 512
 REPORT_OPTIONS = ("accept", "reject", "feedback")
 URL_MAX = 500
+SECRET_NAME_PARTS_MAX = 4
+SECRET_USED_BY_MAX = 60
+SECRET_FIELDS_MAX = 2
+SECRET_LABEL_MAX = 40
+SECRET_PLACEHOLDER_MAX = 40
+SECRET_DECLINE_VALUE = "none"
+SECRET_DECLINE_LABEL = "I don\u2019t have it"
+#: The shared text a client sends for Skip (pentacle-chat-core `QUESTION_SKIP_TEXT`).
+QUESTION_SKIP_TEXT = "Skipped by operator"
 OPTION_BASE_KEYS = ("label", "value", "description")
 OPTION_EXTRA_KEYS = ("group", "chip", "entry", "image")
 MIMES = ("image/png", "image/jpeg")
 
 DESIGN_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
+SECRET_NAME_PART = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+SECRET_FIELD_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _STREAM_ID_RE = re.compile(r"^[^\s:]+:[^\s:]+$")
 
@@ -221,6 +233,58 @@ def _input(value: Any) -> None:
         _text(value["placeholder"], f"{field}.placeholder", INPUT_PLACEHOLDER_MAX)
 
 
+def _secret_text(value: Any, field: str, limit: int) -> str:
+    """A one-line trimmed string, refused under the secret rule of ``field``."""
+    rule = {"used_by": "secret_used_by", "label": "secret_field_label",
+            "placeholder": "secret_field_placeholder"}[field.rsplit(".", 1)[-1]]
+    try:
+        return _text(value, field, limit)
+    except CardFormatError as exc:
+        raise CardFormatError(field=exc.field, rule=rule, message=exc.message,
+                              limit=exc.limit, actual=exc.actual) from None
+
+
+def _secret_object(value: Any, field: str, *, required: Iterable[str], optional: Iterable[str] = ()) -> dict:
+    try:
+        return _object(value, field, required=required, optional=optional)
+    except CardFormatError as exc:
+        rule = {"card_type": "secret_type", "card_unknown_key": "secret_unknown_key",
+                "card_missing_key": "secret_missing_key"}[exc.rule]
+        raise CardFormatError(field=exc.field, rule=rule, message=exc.message) from None
+
+
+def _secret(value: Any) -> None:
+    field = "card.secret"
+    _secret_object(value, field, required=("name", "used_by", "fields"))
+    name = value["name"]
+    parts = name.split("/") if isinstance(name, str) else []
+    if (not parts or len(parts) > SECRET_NAME_PARTS_MAX
+            or not all(SECRET_NAME_PART.fullmatch(part) for part in parts)):
+        _fail(f"{field}.name", "secret_name",
+              "must be lower-case words joined by - and up to four parts joined by /")
+    _secret_text(value["used_by"], f"{field}.used_by", SECRET_USED_BY_MAX)
+    fields = value["fields"]
+    if not isinstance(fields, list) or not 1 <= len(fields) <= SECRET_FIELDS_MAX:
+        _fail(f"{field}.fields", "secret_fields", f"must be a list of 1 to {SECRET_FIELDS_MAX} fields",
+              SECRET_FIELDS_MAX, len(fields) if isinstance(fields, list) else None)
+    seen: set[str] = set()
+    for i, item in enumerate(fields):
+        at = f"{field}.fields[{i}]"
+        _secret_object(item, at, required=("id", "label", "secret"), optional=("placeholder",))
+        if not isinstance(item["id"], str) or not SECRET_FIELD_ID.fullmatch(item["id"]):
+            _fail(f"{at}.id", "secret_field_id", "must be lower-case letters, digits and dashes, up to 24")
+        if item["id"] in seen:
+            _fail(f"{at}.id", "secret_field_duplicate", "names a field already listed")
+        seen.add(item["id"])
+        _secret_text(item["label"], f"{at}.label", SECRET_LABEL_MAX)
+        if not isinstance(item["secret"], bool):
+            _fail(f"{at}.secret", "secret_field_secret", "must be true or false")
+        if "placeholder" in item:
+            _secret_text(item["placeholder"], f"{at}.placeholder", SECRET_PLACEHOLDER_MAX)
+    if not any(item["secret"] for item in fields):
+        _fail(f"{field}.fields", "secret_field_secret", "at least one field must be secret")
+
+
 def _design(value: Any) -> None:
     field = "card.design"
     if isinstance(value, dict) and "current" in value:
@@ -329,6 +393,26 @@ def _check_options(options: list, response_mode: str) -> None:
                   3, size)
 
 
+def _check_secret_envelope(card: dict, response_mode: str, options: list) -> None:
+    """A secret question is a single choice of one option, the decline, and never a text box."""
+    if "secret" not in card:
+        _fail("card.secret", "secret_required", "a secret card says what is being entered")
+    if "input" in card:
+        _fail("card.input", "secret_input_forbidden", "a secret card has fields, not an input")
+    if "recommended" in card:
+        _fail("card.recommended", "secret_recommended", "is not allowed on a secret card")
+    if response_mode != "single_choice":
+        _fail("response_mode", "secret_response_mode", "a secret card uses single_choice")
+    if len(options) != 1:
+        _fail("options", "secret_options", "a secret card has exactly one option, the decline", 1, len(options))
+    option = options[0]
+    if (not isinstance(option, dict) or set(option) != {"label", "value"}
+            or option["value"] != SECRET_DECLINE_VALUE or option["label"] != SECRET_DECLINE_LABEL):
+        _fail("options[0]", "secret_options",
+              f"the one option is the decline: label {SECRET_DECLINE_LABEL!r}, value {SECRET_DECLINE_VALUE!r}, "
+              "and no other key")
+
+
 def _check_kind_rules(card: dict, response_mode: str, options: list) -> None:
     kind = card["kind"]
     if kind not in KINDS:
@@ -341,7 +425,12 @@ def _check_kind_rules(card: dict, response_mode: str, options: list) -> None:
         _fail("card.report", "card_report_forbidden", "is only for a review card of subkind report")
     if report and "report" not in card:
         _fail("card.report", "card_report_required", "a report review names the report under review")
-    if kind == "input":
+    secret = kind == "input" and subkind == "secret"
+    if "secret" in card and not secret:
+        _fail("card.secret", "secret_forbidden", "is only for an input card of subkind secret")
+    if secret:
+        _check_secret_envelope(card, response_mode, options)
+    elif kind == "input":
         if response_mode != "free_text":
             _fail("response_mode", "card_response_mode", "an input card uses free_text")
         if options:
@@ -367,9 +456,11 @@ def _check_kind_rules(card: dict, response_mode: str, options: list) -> None:
         if card["recommended"] not in values:
             _fail("card.recommended", "card_recommended", "must be the value of one of the options")
     if "input" in card:
-        if kind != "input" and not (kind == "action" and subkind == "code"):
+        if secret:
+            pass  # refused in _check_secret_envelope
+        elif kind != "input" and not (kind == "action" and subkind == "code"):
             _fail("card.input", "card_input_forbidden", "is only for an input card or a code action")
-    elif kind == "input":
+    elif kind == "input" and not secret:
         _fail("card.input", "card_input_required", "an input card must say what to enter")
     if "design" in card:
         if kind != "review" or report:
@@ -389,7 +480,7 @@ def validate_question_card(card: Any, *, response_mode: str, options: list) -> d
     if "kind" not in card:
         _fail("card.kind", "card_missing_key", "is required")
     _object(card, "card", required=("v", "kind"), optional=(
-        "subkind", "recommended", "deadline", "blocks", "blocks_after", "input", "design", "report"))
+        "subkind", "recommended", "deadline", "blocks", "blocks_after", "input", "design", "report", "secret"))
     _check_options(options, response_mode)
     _check_kind_rules(card, response_mode, options)
     if "deadline" in card:
@@ -400,6 +491,8 @@ def validate_question_card(card: Any, *, response_mode: str, options: list) -> d
         _block(block, f"card.blocks_after[{i}]", text_only=True)
     if "input" in card:
         _input(card["input"])
+    if "secret" in card:
+        _secret(card["secret"])
     if "design" in card:
         _design(card["design"])
     if "report" in card:
