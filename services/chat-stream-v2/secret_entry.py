@@ -34,6 +34,7 @@ MESSAGES = {
     "secret_values_invalid": ("Give a value for each field of the card and no other: one non-empty line "
                               "of text, up to 4096 bytes."),
     "secret_write_failed": "The secret store did not accept the value. Nothing was answered; try again.",
+    "secret_failed": "The secret could not be saved. Nothing was answered; try again.",
     "secret_record_failed": "The value was saved but the card could not be answered. Try again.",
 }
 
@@ -74,6 +75,9 @@ class SecretEntry:
         values = msg.pop("values", None)
         try:
             return await self._put(msg, request_id, values, admit_operator)
+        except Exception as exc:  # noqa: BLE001 - never let the server's generic handler quote an error's text
+            log.warning("secret.put failed error=%s", type(exc).__name__)
+            return self._error(request_id, "secret_failed")
         finally:
             values = None
 

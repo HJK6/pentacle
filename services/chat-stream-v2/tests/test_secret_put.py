@@ -357,3 +357,20 @@ async def test_the_value_does_not_survive_in_the_message_after_the_call(tmp_path
                "_auth_context": {"operator_authenticated": True}}
         await _handler(env[0], FakeStore()).put(msg, admit_operator=Trust().admit)
         assert value not in json.dumps(msg)
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_error_anywhere_in_the_call_is_a_fixed_message_never_its_text(tmp_path, caplog):
+    value = canary()
+    caplog.set_level(logging.DEBUG)
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env)
+
+        async def broken(qid):
+            raise RuntimeError(f"database said {value}")
+
+        notify.secret_question = broken
+        reply = await _put(_handler(notify, FakeStore()), Trust(), values={"token": value})
+        assert reply["error_code"] == "secret_failed" and reply["message"] == secret_entry.MESSAGES["secret_failed"]
+        assert value not in json.dumps(reply) and not any(value in r.getMessage() for r in caplog.records)
