@@ -259,6 +259,7 @@ function createLanesMap({ doc = globalThis.document, mark, reduced = () => false
     el: root,
     get open() { return open; },
     get states() { return states; },
+    get width() { return width; },
     /** New entries: replans the map and keeps the open project when it still exists. */
     update(nextEntries, nextWidth = MAP_WIDTH) {
       entries = nextEntries;

@@ -47,7 +47,7 @@ function stackPoses(kind, p) {
   };
 }
 
-function createStackMotion({ doc, reduced = () => false, schedule = fn => globalThis.requestAnimationFrame(fn), stamp = () => globalThis.performance.now() } = {}) {
+function createStackMotion({ doc, reduced = () => false, schedule = fn => globalThis.requestAnimationFrame(fn), stamp = () => globalThis.performance.now(), onDone = () => {} } = {}) {
   let running = null;
 
   function settle() {
@@ -94,6 +94,7 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
         if (stack.parentNode) { stack.parentNode.insertBefore(incoming, stack); stack.remove(); }
         if (flight) flight.finish();
         root.dataset.motion = '';
+        onDone();
       },
     };
     running = state;

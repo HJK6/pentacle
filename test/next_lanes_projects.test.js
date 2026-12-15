@@ -248,6 +248,20 @@ test('layout: the map is as wide as the window under 440 and 440 above, inside a
   }
 });
 
+test('layout: the map is as wide as the room the list has, so a classic scrollbar never narrows the list below the map', () => {
+  const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>');
+  globalThis.window = dom.window;
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'clientWidth', { configurable: true,
+    get() { return this.classList.contains('next-lanes-scroll') ? 425 : 480; } });
+  const root = dom.window.document.getElementById('root');
+  const control = mountLanesCard(root, { getState: () => ({ inventory: normalizeWorkLanesInventory(frame) }), reads: quiet, now: () => NOW });
+  assert.equal(byId(root, 'next-lanes-map').style.width, '425px');
+  control.openLane('wl-seat');
+  control.back();
+  assert.equal(byId(root, 'next-lanes-map').style.width, '425px', 'a later page keeps it');
+  control.destroy(); dom.window.close();
+});
+
 test('motion: opening a level runs the push for 430 ms from the pressed point, a second press settles the first, and exactly one screen is left', () => {
   const item = rig({ frames: true });
   item.control.openLane('wl-seat');
@@ -261,6 +275,22 @@ test('motion: opening a level runs the push for 430 ms from the pressed point, a
   item.control.back();
   assert.equal(item.root.querySelector('[data-testid="next-lanes-stack"]').dataset.motion, 'pop');
   assert.equal(item.root.querySelector('[data-testid="next-lanes-stack"]').dataset.ms, '340');
+  done(item);
+});
+
+test('motion: a live update during a transition waits and is drawn once it ends, so the screens being moved are not replaced', () => {
+  const listeners = new Set();
+  const reads = { subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); }, getRead: () => ({ status: 'idle', reply: null }) };
+  const item = rig({ frames: true, reads });
+  item.control.openLane('wl-seat');
+  const stack = item.root.querySelector('[data-testid="next-lanes-stack"]');
+  assert.ok(stack);
+  for (const listener of listeners) listener();
+  assert.equal(item.root.querySelector('[data-testid="next-lanes-stack"]'), stack, 'the transition keeps its screens');
+  item.advance(500);
+  assert.equal(item.root.querySelector('[data-testid="next-lanes-stack"]'), null);
+  assert.equal(item.root.querySelectorAll('.next-lanes-scroll').length, 1);
+  assert.equal(item.root.querySelector('.next-lanes-scroll').dataset.level, 'lane');
   done(item);
 });
 

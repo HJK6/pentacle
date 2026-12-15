@@ -946,7 +946,9 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     onLane: (laneId, event, ring) => { pressed = { point: { x: event && event.clientX || 0, y: event && event.clientY || 0 }, mark: ring && ring.querySelector ? ring.querySelector('.next-lanes-mk') : null }; openLane(laneId); },
     onMore: ids => scrollToCards(ids),
   });
-  const motion = createStackMotion({ doc, reduced, schedule: fn => frames(fn), stamp });
+  // A live update during a transition would replace the screens it is moving: it waits, and draws once the transition ends.
+  let redrawAfter = false;
+  const motion = createStackMotion({ doc, reduced, schedule: fn => frames(fn), stamp, onDone: () => { if (redrawAfter && !destroyed) { redrawAfter = false; render(); } } });
   let pressed = null;
   const points = [];
   const DEPTH = { all: 0, lane: 1, goal: 2, spec: 3 };
@@ -1089,14 +1091,26 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     }
   }
 
+  /** The map is as wide as the room the list has, so a classic scrollbar never makes the page scroll sideways. */
+  function fitMap(model) {
+    if (!currentBody || !view || typeof view.getComputedStyle !== 'function') return;
+    const style = view.getComputedStyle(currentBody);
+    const room = currentBody.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+    const width = Math.min(MAP_WIDTH, Math.floor(room));
+    if (!(width > 0)) return;
+    ui.room = width;
+    if (width !== map.width) map.update(model.entries, width);
+  }
+
   function render() {
     if (destroyed) return null;
+    if (motion.running) { redrawAfter = true; return null; }
     const oldKey = routeKey(ui.route);
     if (currentBody) scrollPositions.set(oldKey, currentBody.scrollTop || 0);
     const { inventory, questionSnapshot, current } = snapshot();
     const expanded = ui.expandedSections;
     const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: nowMs(), expanded, current, held: ui.held || undefined });
-    if (model.level === 'all') { ui.held = model.held; map.update(model.entries, Math.min(MAP_WIDTH, root.clientWidth || (view && view.innerWidth) || MAP_WIDTH)); }
+    if (model.level === 'all') { ui.held = model.held; map.update(model.entries, ui.room || Math.min(MAP_WIDTH, root.clientWidth || (view && view.innerWidth) || MAP_WIDTH)); }
     const route = readRoute(model);
     model.routeGoalTitle = ui.route.goalTitle;
     model.routeGoalId = ui.route.goalId;
@@ -1104,6 +1118,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     const scrollTop = scrollPositions.get(routeKey(ui.route)) || 0;
     unmountQuestionHosts();
     currentBody = drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, deps });
+    if (model.level === 'all') fitMap(model);
     requiredRead(model);
     queueVisibleGoalReads();
     return model;
@@ -1118,6 +1133,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     const press = pressed;
     pressed = null;
     motion.settle();
+    redrawAfter = false;
     ui.route = { ...route };
     ui.held = null;
     render();

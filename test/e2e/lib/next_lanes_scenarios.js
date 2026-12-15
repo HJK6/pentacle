@@ -1139,7 +1139,7 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
   const { laneEntries, laneInputs } = require('../../../renderer/next/lanes_input');
   const fixture = F.makeProjectsInventory();
   const inventory = normalizeWorkLanesInventory(fixture.frame);
-  const states = lanesMapStates(laneEntries(inventory, laneInputs(inventory.lanes, {})), 440);
+  const entries = laneEntries(inventory, laneInputs(inventory.lanes, {}));
   await install(ctx, hooks, 1440, fixture.lanes, fixture.frame);
   const nodeOf = id => `[data-testid="next-lanes-map"] .next-lanes-node[data-proj="${id}"], [data-testid="next-lanes-map"] .next-lanes-node[data-lane="${id}"]`;
   await wait(ctx, `!!document.querySelector(${sel(nodeOf(F.PROJECT_ONE_ID))}) && !!document.querySelector(${sel(nodeOf(F.PROJECT_TWO_ID))})`, 'both projects on the map');
@@ -1152,13 +1152,15 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
   const comparePlan = async (open, label) => {
     await settle();
     const drawn = await drawnCentres();
+    // The plan is the shared one at the width the map was drawn: 440, or the room a classic scrollbar leaves.
+    const states = lanesMapStates(entries, drawn.width);
     const plan = states.plans[open], want = states.at[open];
-    const rel = id => ({ x: Math.round((want[id].x) * 1000) / 1000, y: Math.round((want[id].y) * 1000) / 1000 });
+    const rel = id => ({ x: Math.round(want[id].x * 1000) / 1000, y: Math.round(want[id].y * 1000) / 1000 });
     const ids = Object.keys(want).sort();
     const same = JSON.stringify(Object.keys(drawn.nodes).sort()) === JSON.stringify(ids)
       && ids.every(id => Math.abs(drawn.nodes[id].x - rel(id).x) <= 1.5 && Math.abs(drawn.nodes[id].y - rel(id).y) <= 1.5);
     check(ctx, `${label}: every drawn place is where the shared plan puts it, with the map's height`, same && drawn.open === open
-      && Math.abs(drawn.height - plan.height) <= 1 && drawn.width === 440, { drawn, plan: { height: plan.height }, want });
+      && Math.abs(drawn.height - plan.height) <= 1, { drawn, height: plan.height, want: Object.fromEntries(ids.map(id => [id, rel(id)])) });
   };
   for (const theme of ['dark', 'light', 'cosmic']) {
     await ctx.session.eval(`document.documentElement.dataset.theme=${sel(theme)}; true`);
@@ -1166,12 +1168,17 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
     await wait(ctx, `document.documentElement.dataset.theme === ${sel(theme)} && !!document.querySelector('[data-testid="next-lanes-home"]')`, `${theme} first page`);
     const sizes = await ctx.session.eval(`(() => { const r = s => document.querySelector(s)?.getBoundingClientRect().toJSON();
       const w = selector => [...document.querySelectorAll(selector)].map(n => Math.round(n.getBoundingClientRect().width));
-      return { card: r('.lanes-card'), map: r('[data-testid="next-lanes-map"]'), cardMarks: w('.next-lanes-card-mark .next-lanes-mk'),
+      const scroll = document.querySelector('.next-lanes-scroll'), pad = getComputedStyle(scroll);
+      const room = scroll.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight);
+      return { card: r('.lanes-card'), map: r('[data-testid="next-lanes-map"]'), scrollbar: scroll.offsetWidth - scroll.clientWidth,
+        room, roomLeft: scroll.getBoundingClientRect().left + scroll.clientLeft + parseFloat(pad.paddingLeft), cardMarks: w('.next-lanes-card-mark .next-lanes-mk'),
         projectMarks: w('.next-lanes-phead .next-lanes-cluster'), goalRings: w('.next-lanes-gline .next-lanes-nr'),
         counts: document.querySelector('[data-testid="next-lanes-counts"]')?.textContent || null,
         projects: [...document.querySelectorAll('.next-lanes-pgroup')].map(n => n.dataset.projectId) }; })()`);
-    check(ctx, `${theme}: the card is 480 wide and the map 440 wide and centred in it`, Math.abs(sizes.card.width - 480) <= 1
-      && Math.abs(sizes.map.width - 440) <= 1 && Math.abs((sizes.map.left + sizes.map.width / 2) - (sizes.card.left + sizes.card.width / 2)) <= 2, sizes);
+    check(ctx, `${theme}: the card is 480 wide and the map is 440 wide, narrower only by a classic scrollbar, and centred in the room the list has`,
+      Math.abs(sizes.card.width - 480) <= 1 && Math.abs(sizes.map.width - Math.min(440, sizes.room)) <= 1
+      && (sizes.scrollbar > 0 || Math.abs(sizes.map.width - 440) <= 1)
+      && Math.abs((sizes.map.left + sizes.map.width / 2) - (sizes.roomLeft + sizes.room / 2)) <= 2, sizes);
     check(ctx, `${theme}: lane cards carry a 36 mark, project headings a 20 mark and goal lines an 18 ring`,
       sizes.cardMarks.length > 0 && sizes.cardMarks.every(width => width === 36) && sizes.projectMarks.length === 2
       && sizes.projectMarks.every(width => width === 20) && sizes.goalRings.length > 0 && sizes.goalRings.every(width => width === 18)
@@ -1209,12 +1216,13 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
   // While a screen moves it stays under the card's head: the head's close button is what a press there reaches.
   await ctx.session.eval(`document.documentElement.dataset.theme='dark'; true`);
   const closePoint = await ctx.session.eval(`(() => { const r = document.querySelector('.next-lanes-head .next-lanes-close').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
-  await ctx.session.eval(`window.__headProbe = []; (() => { const sample = () => { const hit = document.elementFromPoint(${closePoint.x}, ${closePoint.y});
-    window.__headProbe.push({ at: performance.now(), head: !!hit?.closest('.next-lanes-head'), moving: !!document.querySelector('[data-testid="next-lanes-stack"]') }); if (window.__headProbe.length < 120) requestAnimationFrame(sample); };
-    requestAnimationFrame(sample); })(); true`);
-  await realPointerClick(ctx, nodeOf(F.ORDINARY_B_ID).replace('.next-lanes-node[data-proj', '.next-lanes-node[data-proj'));
-  await wait(ctx, `window.__headProbe.length >= 120 || (document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]'))`, 'transition sampled');
-  const probe = await ctx.session.eval('window.__headProbe');
+  await ctx.session.eval(`window.__headProbe = []; window.__headTimer = setInterval(() => { const hit = document.elementFromPoint(${closePoint.x}, ${closePoint.y});
+    window.__headProbe.push({ head: !!hit?.closest('.next-lanes-head'), moving: !!document.querySelector('[data-testid="next-lanes-stack"]') });
+    if (window.__headProbe.length >= 400) clearInterval(window.__headTimer); }, 8); true`);
+  await realPointerClick(ctx, rowSelector(F.ORDINARY_B_ID));
+  ctx.report.note('after press: ' + JSON.stringify(await ctx.session.eval(`({level: document.querySelector('.next-lanes-scroll')?.dataset.level, stack: !!document.querySelector('[data-testid="next-lanes-stack"]'), n: window.__headProbe.length, moving: window.__headProbe.filter(r => r.moving).length, raf: typeof requestAnimationFrame, vis: document.visibilityState})`)));
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]') && window.__headProbe.some(row => row.moving)`, 'transition sampled');
+  const probe = await ctx.session.eval('clearInterval(window.__headTimer), window.__headProbe');
   check(ctx, 'no screen overlaps the card head during a transition', probe.length > 5 && probe.filter(row => row.moving).length > 3 && probe.every(row => row.head), { samples: probe.length, moving: probe.filter(row => row.moving).length, misses: probe.filter(row => !row.head).length });
 }
 
