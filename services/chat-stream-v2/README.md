@@ -419,6 +419,13 @@ records `repin_exhaustive` cases under `separate_tiers` for their dedicated run.
 unit advisory execution. Each advisory tier writes its own log, progress journal
 and JUnit. Incomplete execution fails the gate.
 
+Normal session inventory and summary snapshots may include `last_tool_activity`,
+an object with `category` (`read`, `search`, `edit`, `command`, or `tool`) and
+the observed event's UTC `timestamp`. It describes the latest committed tool
+observation, not whether a tool is running or succeeded. After restart it is
+rebuilt from the same bounded 500-event lifecycle tail as the conversation
+preview, so an older observation may appear or the field may be absent.
+
 Public CI sets the existing unit-only budget `V2_UNIT_TIMEOUT_S=1200`; smoke and
 soak limits keep their defaults. Pytest scratch is separate from
 `V2_GATE_EVIDENCE_DIR`. On failure CI retains the gate logs/JUnit/receipt and the
