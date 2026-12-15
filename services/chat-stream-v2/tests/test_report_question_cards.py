@@ -169,12 +169,23 @@ async def test_the_three_answers_travel_as_today(tmp_path):
     async with fixture(tmp_path, host="fixture") as env:
         notify, queue, comms, provider, sessions, store = env
         notify.report_assets = Reports()
-        for qid, extra in (("q-accept", {"selections": ["accept"]}),
-                           ("q-reject", {"selections": ["reject"], "custom_text": "The host table is out of date"}),
-                           ("q-feedback", {"selections": ["feedback"], "custom_text": "3 comments"})):
+        for qid, extra, text in (("q-accept", {"selections": ["accept"]}, None),
+                                 ("q-reject", {"selections": ["reject"], "custom_text": "The host table is out of date"},
+                                  "The host table is out of date"),
+                                 ("q-feedback", {"selections": ["feedback"], "custom_text": "3 comments"}, "3 comments")):
             nid = (await _ask_report(env, qid))["question"]["notification_id"]
             reply = await notify.notification({"type": "notification.resolve", "request_id": qid, "notification_id": nid,
                                                "_auth_context": OPERATOR, "action_kind": "resolved", **extra})
             assert reply["type"] == "notification.resolve.ok", reply
             answer = (await notify._db.call("get_agent_question", qid))["answer"]
             assert answer["selections"] == extra["selections"], answer
+            # The stored text is the reason or the count; Accept stores none.
+            assert answer["custom_text"] == text, answer
+            before = len(provider.pastes)
+            await queue.drain_once(kinds=["notification_answer"], force=True)
+            assert len(provider.pastes) == before + 1, provider.pastes
+            # What the asker receives: the selection, the same text, and no text line for Accept.
+            lines = provider.pastes[-1].splitlines()
+            assert f"answer={extra['selections'][0]}" in lines, lines
+            texts = [line for line in lines if line.startswith("custom_text=")]
+            assert texts == ([] if text is None else [f"custom_text={text}"]), lines
