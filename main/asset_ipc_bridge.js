@@ -7,6 +7,15 @@ function defaultNormalizeError(error) {
   return String(error || 'Chat stream command failed');
 }
 
+// A refusal that names the question holding the asset (report_card_open) keeps its id and title.
+function errorReply(error, normalizeError) {
+  const reply = { ok: false, error: normalizeError(error) };
+  for (const field of ['question_id', 'title']) {
+    if (error && typeof error === 'object' && typeof error[field] === 'string') reply[field] = error[field];
+  }
+  return reply;
+}
+
 function registerAssetIpcHandlers(ipcMain, chatStreamClient, normalizeError = defaultNormalizeError, assetPopouts = null) {
   ipcMain.handle('chat-stream:asset-list', async (_, args) => {
     try {
@@ -39,7 +48,7 @@ function registerAssetIpcHandlers(ipcMain, chatStreamClient, normalizeError = de
         const reply = await chatStreamClient[method](args || {});
         return { ok: true, ...reply };
       } catch (error) {
-        return { ok: false, error: normalizeError(error) };
+        return errorReply(error, normalizeError);
       }
     });
   }

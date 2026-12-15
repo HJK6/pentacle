@@ -1,6 +1,7 @@
 const { bindComposerMic, createBrowserRecorder, uploadVoiceBlob } = require('./web_voice');
 const { durableQuestionNotificationId, durableQuestionOptionBModel, mergeDurableQuestionNotification } = require('./durable_question_model');
 const { createQuestionVoiceBar } = require('./question_voice_bar');
+const { assetDeleteRefusal } = require('./asset_delete_refusal');
 /* global Terminal, FitAddon */
 
 const { createTerminalView } = require('./terminal_view');
@@ -1851,10 +1852,25 @@ async function deleteSlotAsset(slot, streamId, assetId, assetKey = null) {
   if (item?.spec_id) args.spec_id = item.spec_id;
   try {
     const reply = await window.cc.assetDelete(args);
-    if (reply && reply.ok === false) console.warn('[asset] delete failed:', reply.error);
+    const refusal = assetDeleteRefusal(reply);
+    if (refusal) {
+      restoreSlotAsset(slot, streamId, assetId, assetKey);
+      showToast(refusal, { type: 'error' });
+    } else if (reply && reply.ok === false) console.warn('[asset] delete failed:', reply.error);
   } catch (error) {
     console.warn('[asset] delete error:', error?.message || error);
   }
+}
+
+// Undoes the optimistic dismiss of a tab whose delete was refused, and shows it again.
+function restoreSlotAsset(slot, streamId, assetId, assetKey = null) {
+  const bucket = state.chatStream.assets[streamId];
+  if (!bucket) return;
+  const key = assetKey || assetScopedKey(assetId);
+  delete bucket.dismissedById[assetTabKey(streamId, key)];
+  if (bucket.itemsById[key]) openSlotAsset(slot, streamId, assetId, key);
+  else ensureSlotAssetTabs(slot);
+  refreshSidebarUnread();
 }
 
 function removeAssetFromBucket(streamId, bucket, key) {
