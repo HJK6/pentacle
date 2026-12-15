@@ -466,3 +466,342 @@ def test_unknown_history_is_never_reported_delivered(tmp_path, fleet, history, r
     else:
         assert result.get("status") == "PARTIAL" and result.get("recovery_required") == ["laptop"]
         assert obligations["laptop"] is not None
+
+
+def _undrained_range(conn):
+    with conn:
+        conn.execute("INSERT INTO v2_chat_checkpoints VALUES "
+                     "('cp1','laptop','s','g','t','codex','1','n',?,0,0,0,'r1')", ("0" * 64,))
+        conn.execute("INSERT INTO v2_chat_recovery_ranges VALUES ('cp1','r1','',?,5,0)",
+                     (json.dumps({"start": 0, "end": 9, "digest": "0" * 32}),))
+
+
+def _laptop_row(sha, **fields):
+    """A completed prior observation A of the laptop on ``sha``."""
+    return {**prior_runtime(sha), "observation_generation": "g-a", "target_sha": sha, "pid": 10, "incarnation": "A",
+            **fields}
+
+
+INCOMPLETE = {  # prior observation A -> what A left in the runtime row before B replaced it
+    "unfinished_begin": "begin",
+    "gaps_missing": {"recovery_gaps": None, "drop": "recovery_gaps"},
+    "gaps_not_list": {"recovery_gaps": "oops"},
+    "gaps_object": {"recovery_gaps": {}},
+    "pending_null": {"recovery_pending": None},
+    "pending_missing": {"drop": "recovery_pending"},
+    "pending_false": {"recovery_pending": False},
+    "pending_float_zero": {"recovery_pending": 0.0},
+    "pending_text_zero": {"recovery_pending": "0"},
+    "pending_negative": {"recovery_pending": -1},
+}
+CLEAN_CONTROLS = ("clean_exact", "absent_prior", "same_generation_reuse")
+
+
+@pytest.mark.parametrize("action", ["stage", "rollback"])
+@pytest.mark.parametrize("prior", [*INCOMPLETE, *CLEAN_CONTROLS])
+def test_replacing_push_keeps_an_unfinished_or_malformed_observation(tmp_path, fleet, prior, action):
+    """A then a replacing B that finishes clean, then a pin move with fresh useful proof: A's unknown stays open."""
+    old, moved_to = (TARGET, PREVIOUS) if action == "rollback" else (PREVIOUS, TARGET)
+    name = "rollback_event_push_target_sha" if action == "rollback" else "stage_event_push_target_sha"
+
+    async def go():
+        db = str(tmp_path / "sessions.db")
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            if action == "rollback":
+                await store.put(EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY, PREVIOUS)
+                await store.put(EVENT_PUSH_TARGET_SHA_KEY, TARGET)
+            await store.put("event_push.runtime.workstation", json.dumps(prior_runtime(old)))
+            b_identity = (old, 11, "B")
+            if prior in ("unfinished_begin", "same_generation_reuse"):
+                await store.begin_satellite_push("laptop", old, 10, "A", version_ok=True)  # never finished
+                if prior == "same_generation_reuse":
+                    b_identity = (old, 10, "A")  # the same observation, not a replacement
+            elif prior == "clean_exact":
+                await store.put("event_push.runtime.laptop", json.dumps(_laptop_row(old)))
+            elif prior != "absent_prior":
+                fields = dict(INCOMPLETE[prior])
+                drop = fields.pop("drop", None)
+                row = {**_laptop_row(old), **fields}
+                row.pop(drop, None)
+                await store.put("event_push.runtime.laptop", json.dumps(row))
+            b = await store.begin_satellite_push("laptop", *b_identity, version_ok=True)
+            await store.finish_satellite_push("laptop", b, useful=1, recovery_pending=0, recovery_gaps=[])
+            finished = await kv(store, "event_push.runtime.laptop")
+        finally:
+            store.stop()
+        original = getattr(Store, name)
+
+        async def laptop_reports_clean(store, *args):
+            result = await original(store, *args)
+            now = time.time()
+            await store.put("event_push.runtime.laptop", json.dumps({
+                **runtime(moved_to), "observation_generation": "g-c", "target_sha": moved_to, "incarnation": "C",
+                "useful_events": 2, "useful_observed_at_epoch": now}))
+            return result
+        setattr(Store, name, laptop_reports_clean)
+        try:
+            return finished, await pin_tool(db, tmp_path, rollback=action == "rollback")
+        finally:
+            setattr(Store, name, original)
+    finished, result = run(go())
+    assert finished["recovery_gaps"] == [] and finished["recovery_pending"] == 0  # B alone looks clean
+    assert result.get("readback") == moved_to
+    obligations = result.get("obligations") or {}
+    if prior in CLEAN_CONTROLS:
+        assert result.get("reasons") == {"laptop": "delivered"} and obligations.get("laptop") is None
+        assert result.get("status") == "PASS"
+    else:
+        assert result.get("reasons") == {"laptop": "open_obligation"}
+        assert result.get("status") == "PARTIAL" and result.get("recovery_required") == ["laptop"]
+        assert obligations.get("laptop") is not None
+    assert fleet == ["workstation"]
+
+
+@pytest.mark.parametrize("pending, gaps, carried", [
+    (0, [], False),
+    (False, [], True),
+    (0.0, [], True),
+    (-1, [], True),
+    (None, [], True),
+    ("0", [], True),
+    (0, None, True),
+    (0, {}, True),
+])
+def test_carry_shortcut_skips_only_an_exact_clean_report(pending, gaps, carried):
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            await store.put("event_push.runtime.laptop", json.dumps(
+                _laptop_row(PREVIOUS, recovery_pending=pending, recovery_gaps=gaps)))
+            await store.stage_event_push_target_sha(TARGET)
+            return await store.get("event_push.obligation.laptop")
+        finally:
+            store.stop()
+    record_raw = run(go())
+    assert (record_raw is not None) is carried, record_raw
+
+
+@pytest.mark.parametrize("mismatch", ["old_pin", "deaf"])
+def test_repeated_replacing_push_from_a_mismatched_host_writes_only_new_debt(mismatch):
+    """A host left on an old pin replaces its row on every push; only a push that adds debt rewrites the record."""
+    sha, version_ok = (LATER, True) if mismatch == "old_pin" else (PREVIOUS, False)
+
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        writes = []
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            await store.put("event_push.runtime.laptop", json.dumps(_laptop_row(sha, recovery_gaps=[NEW_GAP])))
+            await store.submit(lambda conn: conn.set_trace_callback(
+                lambda sql: writes.append(sql) if sql.startswith("INSERT") and "event_push.obligation." in sql
+                else None))
+
+            async def push():
+                await store.begin_satellite_push("laptop", sha, 10, "A", version_ok=version_ok)
+                return await store.get("event_push.obligation.laptop")
+            first = await push()  # the first carry of a not-clean row creates the record
+            created = len(writes)
+            repeats = [await push() for _ in range(4)]
+            repeated = len(writes) - created
+
+            await store.submit(_undrained_range)
+            extended = await push()  # the ranges table holds it; a refused push does not copy it
+            again = await push()
+            await store.stage_event_push_target_sha(TARGET)  # a pin change always appends
+            moved = await store.get("event_push.obligation.laptop")
+            return first, created, repeats, repeated, extended, again, moved
+        finally:
+            store.stop()
+    first, created, repeats, repeated, extended, again, moved = run(go())
+    assert created == 1 and json.loads(first)["gaps"] == [NEW_GAP]
+    assert repeated == 0  # no rewrite of the whole record on every replacing push
+    assert repeats == [first] * 4
+    assert extended == first and again == first  # the next pin change or daemon start carries the range
+    record = json.loads(moved)
+    assert [(p["old"], p["new"]) for p in record["pins"]] == [(PREVIOUS, TARGET)]
+    assert record["gaps"] == [NEW_GAP] and record["undrained"] == [["cp1", "r1"]]
+
+
+def test_daemon_start_still_refreshes_an_unchanged_record(tmp_path):
+    """Daemon start keeps its behavior: it rewrites the record even when the row adds no debt."""
+    db = str(tmp_path / "sessions.db")
+
+    async def go():
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            await store.put("event_push.runtime.laptop", json.dumps(_laptop_row(LATER, recovery_gaps=[NEW_GAP])))
+            await store.begin_satellite_push("laptop", LATER, 10, "A", version_ok=True)
+            before = await store.get("event_push.obligation.laptop")
+        finally:
+            store.stop()
+        store = Store(db, daemon_start=True)
+        store.start()
+        try:
+            return before, await store.get("event_push.obligation.laptop")
+        finally:
+            store.stop()
+    before, after = run(go())
+    old, new = json.loads(before), json.loads(after)
+    assert new["updated_at"] > old["updated_at"] and new["last_row"]["incarnation"] == "A"
+    assert {k: new[k] for k in ("gaps", "pending", "undrained", "unparsed", "pins")} == \
+        {k: old[k] for k in ("gaps", "pending", "undrained", "unparsed", "pins")}
+
+
+@pytest.mark.parametrize("action", ["stage", "rollback"])
+@pytest.mark.parametrize("version_ok", [False, True], ids=["refused", "wrong_sha"])
+@pytest.mark.parametrize("old_build_pushes", [0, 1, 3])
+def test_healthy_optional_host_following_a_pin_move_is_delivered(tmp_path, fleet, old_build_pushes, version_ok, action):
+    """Clean on the old pin, refused while still on the old build after the move, then clean on the new pin."""
+    old, moved_to = (TARGET, PREVIOUS) if action == "rollback" else (PREVIOUS, TARGET)
+    name = "rollback_event_push_target_sha" if action == "rollback" else "stage_event_push_target_sha"
+
+    async def go():
+        db = str(tmp_path / "sessions.db")
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            if action == "rollback":
+                await store.put(EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY, PREVIOUS)
+                await store.put(EVENT_PUSH_TARGET_SHA_KEY, TARGET)
+            await store.put("event_push.runtime.workstation", json.dumps(prior_runtime(old)))
+            a = await store.begin_satellite_push("laptop", old, 10, "A", version_ok=True)
+            await store.finish_satellite_push("laptop", a, useful=1, recovery_pending=0, recovery_gaps=[])
+        finally:
+            store.stop()
+        original = getattr(Store, name)
+
+        async def laptop_follows(store, *args):
+            result = await original(store, *args)
+            for _ in range(old_build_pushes):  # refused and told to update
+                assert await store.begin_satellite_push("laptop", old, 10, "A", version_ok=version_ok) is None
+            b = await store.begin_satellite_push("laptop", moved_to, 11, "B", version_ok=True)
+            await store.finish_satellite_push("laptop", b, useful=2, recovery_pending=0, recovery_gaps=[])
+            return result
+        setattr(Store, name, laptop_follows)
+        try:
+            return await pin_tool(db, tmp_path, rollback=action == "rollback")
+        finally:
+            setattr(Store, name, original)
+    result = run(go())
+    assert result.get("readback") == moved_to
+    assert result.get("reasons") == {"laptop": "delivered"}
+    assert (result.get("obligations") or {}).get("laptop") is None
+    assert result.get("status") == "PASS"
+
+
+@pytest.mark.parametrize("record_before", [False, True])
+@pytest.mark.parametrize("mismatch", ["old_pin", "deaf"])
+def test_refused_pushes_after_the_first_touch_no_obligation_state(mismatch, record_before):
+    """The first refused push carries the replaced observation once; later ones neither scan ranges nor read the record."""
+    sha, version_ok = (LATER, True) if mismatch == "old_pin" else (PREVIOUS, False)
+
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        statements = []
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            if record_before:
+                await store.put("event_push.runtime.laptop", json.dumps(_laptop_row(PREVIOUS, recovery_pending=2)))
+                await store.stage_event_push_target_sha(PREVIOUS)  # a pin write carries it into a record
+            g = await store.begin_satellite_push("laptop", PREVIOUS, 9, "real", version_ok=True)
+            await store.finish_satellite_push("laptop", g, useful=0, recovery_pending=0, recovery_gaps=[NEW_GAP])
+            await store.submit(_undrained_range)
+            await store.submit(lambda conn: conn.set_trace_callback(statements.append))
+
+            def touched():
+                return [sql for sql in statements
+                        if "v2_chat_recovery_ranges" in sql or "event_push.obligation." in sql]
+            await store.begin_satellite_push("laptop", sha, 10, "A", version_ok=version_ok)
+            first = touched()
+            statements.clear()
+            for n in range(5):
+                await store.begin_satellite_push("laptop", sha, 10 + n, "A", version_ok=version_ok)
+            later = touched()
+            await store.submit(lambda conn: conn.set_trace_callback(None))
+            return first, later, await record_of(store)
+        finally:
+            store.stop()
+    first, later, record = run(go())
+    assert len([sql for sql in first if sql.startswith("INSERT")]) == 1  # carried exactly once
+    assert record["gaps"] == [NEW_GAP] and record["undrained"] == [["cp1", "r1"]]
+    assert record["pending"] == (2 if record_before else None)
+    assert later == []
+
+
+@pytest.mark.parametrize("carrier", ["pin_change", "daemon_start"])
+def test_range_undrained_while_refused_is_reported_live_then_carried(tmp_path, carrier):
+    """Refused pushes do not copy a new undrained range; the pin tool reads it live and the next carrier records it."""
+    db = str(tmp_path / "sessions.db")
+
+    async def go():
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            g = await store.begin_satellite_push("laptop", PREVIOUS, 10, "A", version_ok=True)
+            await store.finish_satellite_push("laptop", g, useful=1, recovery_pending=0, recovery_gaps=[])
+            for _ in range(2):
+                await store.begin_satellite_push("laptop", LATER, 11, "B", version_ok=True)
+            await store.submit(_undrained_range)
+            await store.begin_satellite_push("laptop", LATER, 11, "B", version_ok=True)
+            before = await store.get("event_push.obligation.laptop")
+            _, reasons, required, obligations = await event_push_pin._optional_outcome(
+                store, ("laptop",), PREVIOUS, 0, {})
+            if carrier == "pin_change":
+                await store.stage_event_push_target_sha(TARGET)
+        finally:
+            store.stop()
+        if carrier == "daemon_start":
+            store = Store(db, daemon_start=True)
+            store.start()
+            store.stop()
+        store = Store(db)
+        store.start()
+        try:
+            return before, reasons, required, obligations, await record_of(store)
+        finally:
+            store.stop()
+    before, reasons, required, obligations, record = run(go())
+    assert before is None and obligations == {"laptop": None}
+    assert reasons == {"laptop": "open_obligation"} and required == ["laptop"]
+    assert record["undrained"] == [["cp1", "r1"]]
+
+
+@pytest.mark.parametrize("carrier", ["pin_change", "daemon_start"])
+def test_unfinished_begin_stripped_by_a_carrier_was_already_carried(tmp_path, carrier):
+    """A pin change or daemon start removes the generation of an unfinished begin only after carrying it."""
+    db = str(tmp_path / "sessions.db")
+
+    async def go():
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            await store.begin_satellite_push("laptop", PREVIOUS, 10, "A", version_ok=True)  # never finished
+            if carrier == "pin_change":
+                await store.stage_event_push_target_sha(TARGET)
+        finally:
+            store.stop()
+        store = Store(db, daemon_start=carrier == "daemon_start")
+        store.start()
+        try:
+            stripped = await kv(store, "event_push.runtime.laptop")
+            carried = await store.get("event_push.obligation.laptop")
+            await store.begin_satellite_push("laptop", PREVIOUS, 10, "A", version_ok=False)  # refused
+            return stripped, carried, await store.get("event_push.obligation.laptop")
+        finally:
+            store.stop()
+    stripped, carried, after = run(go())
+    assert "observation_generation" not in stripped and stripped["recovery_gaps"] is None
+    assert carried is not None and json.loads(carried)["last_row"]["incarnation"] == "A"
+    assert after == carried
