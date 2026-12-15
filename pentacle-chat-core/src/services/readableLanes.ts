@@ -1,13 +1,4 @@
-import type { WorkLane as CurrentWorkLane, WorkLaneGoalProgress as WorkLaneDefaultGoal, WorkLaneMember } from './workLanes';
-
-// The pinned mobile helper reads these inventory fields in their pre-normalized
-// shape. Keep that contract local so its presentation logic ports unchanged.
-type WorkLane = Omit<CurrentWorkLane, 'goal_road' | 'goal_classes' | 'goal_counts' | 'default_goal'> & {
-  goal_road?: string;
-  goal_classes?: string;
-  goal_counts?: readonly number[];
-  default_goal?: WorkLaneDefaultGoal;
-};
+import type { LaneViewDefaultGoal as WorkLaneDefaultGoal, LaneViewLane as WorkLane, LaneViewMember as WorkLaneMember } from '../types/laneViewTypes';
 
 export type GoalClass = 'working' | 'moving' | 'blocked' | 'queued' | 'done';
 export type LaneClass = 'parked' | 'paused' | 'working' | 'moving' | 'idle';
@@ -98,33 +89,10 @@ export function readableLaneClass(lane: WorkLane, working = false): LaneClass {
 }
 
 /** Additional prose for the existing lane age slots. Parked lanes keep their hold text. */
-function daemonLaneWord(lane: Pick<CurrentWorkLane, 'activity' | 'external'>): string | null {
+export function readableLaneWord(lane: WorkLane): string | null {
+  if (lane.parked) return null;
   if (lane.activity === 'waiting_on_dot') return `waiting on ${lane.external?.label ?? 'Dot'}`;
   return lane.activity === 'blocked' ? 'blocked' : null;
-}
-
-export function readableLaneWord(lane: WorkLane): string | null {
-  return lane.parked ? null : daemonLaneWord(lane);
-}
-
-const laneLifecycleLabels = { active: 'In progress', blocked: 'Blocked', paused: 'Paused', done: 'Done' };
-
-/** Lifecycle follows stored state; activity and questions remain separate. */
-export function readableLaneRowStatus(lane: CurrentWorkLane, current = true, placedQuestion = false) {
-  const lifecycle = lane.state === 'paused' && lane.parked ? 'Parked' : laneLifecycleLabels[lane.state] ?? null;
-  const detail = lane.parked?.reason ?? (lane.state === 'blocked' ? lane.blocker : null);
-  if (!current) return { primary: 'Connection lost', lifecycle, detail, secondaryActivity: null, lead: null, questionRoute: false };
-  const word = daemonLaneWord(lane);
-  const activity = lane.activity === 'working' ? 'Working now'
-    : lane.activity === 'waiting_on_you' ? 'Waiting on you'
-    : word ? word[0].toUpperCase() + word.slice(1) : null;
-  return {
-    primary: lifecycle, lifecycle, detail,
-    secondaryActivity: activity && activity !== lifecycle ? activity : null,
-    lead: null,
-    questionRoute: lane.activity === 'waiting_on_you' || placedQuestion
-      || (lane.progress?.members ?? []).some(member => (member.open_questions?.count ?? 0) > 0),
-  };
 }
 
 /** Header counts; parked lanes are in none of them. */
@@ -186,14 +154,12 @@ const itemStageWords = new Map([
   ['needs_qa', 'Needs QA'],
   ['blocked', 'Blocked'],
   ['completed', 'Done'],
-  ['done', 'Done'],
   ['deprecated', 'Deprecated'],
 ]);
 
-export function readableItemStage(member: WorkLaneMember | null | undefined): string | null {
-  if (member?.lead_seat) return 'In progress';
-  const status = member?.status || member?.terminal;
-  return status ? itemStageWords.get(status) ?? null : null;
+export function readableItemStage(member: WorkLaneMember): string | null {
+  if (member.lead_seat) return 'In progress';
+  return itemStageWords.get(member.status ?? '') ?? null;
 }
 
 /** Item kind, first match wins. It decides the mark, the goal-screen section and the row order. */
@@ -211,7 +177,7 @@ export function readableItemKind(member: WorkLaneMember): ItemKind {
   return 'later';
 }
 export const ITEM_KIND_ORDER: readonly ItemKind[] = ['needs', 'working', 'in_progress', 'blocked', 'next', 'later', 'done'];
-export function readableItemOrder(members: WorkLaneMember[]) {
+export function readableItemOrder<M extends WorkLaneMember>(members: M[]) {
   return members.filter(m => !readableDeprecated(m)).map((member, i) => ({ member, kind: readableItemKind(member), i }))
     .sort((a, b) => ITEM_KIND_ORDER.indexOf(a.kind) - ITEM_KIND_ORDER.indexOf(b.kind) || a.i - b.i);
 }
