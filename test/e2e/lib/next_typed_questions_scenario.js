@@ -129,8 +129,12 @@ async function typedQuestions(ctx) {
     await wait("!document.querySelector('.design-card')?.hidden && !document.querySelector('.lanes-card').hidden", 'Design opens beside the card');
     await session.eval('new Promise(resolve => setTimeout(resolve, 400))');
     await shot('next-typed-review-design.png');
+    // The gate's Design has no board with the fixture's ids, so it does not report showing that board and
+    // stays open when the question is left; the close on leaving is proven in jsdom.
     await session.click('.nq-back');
-    await wait("document.querySelector('.nq-card-title')?.textContent === 'Questions' && document.querySelector('.design-card').hidden", 'leaving the question closes its Design');
+    await wait("document.querySelector('.nq-card-title')?.textContent === 'Questions'", 'back to the list from the review');
+    if (await session.eval("!document.querySelector('.design-card').hidden")) await session.click('.design-card [aria-label="Close"]');
+    await wait("document.querySelector('.design-card').hidden", 'Design closed');
     // An action card sent to Later (action-later): the list moves on and holds it under Later, and it can be brought back.
     await session.click('.nq-row[data-question-id="typed-action-again"]');
     await wait("!!document.querySelector('.nq-later')", 'the action card with its Later row');
