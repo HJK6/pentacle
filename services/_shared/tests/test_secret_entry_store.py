@@ -68,7 +68,7 @@ def test_an_entered_name_is_anything_under_the_prefix():
     assert is_entered_name("/pentacle/entered/x/y", prefix="/pentacle/entered/")
     assert is_entered_name("pentacle/entered/x/y", prefix="/pentacle/entered/")
     assert is_entered_name("/pentacle/entered", prefix="/pentacle/entered/")
-    assert not is_entered_name("/bartimaeus/creds/x", prefix="/pentacle/entered/")
+    assert not is_entered_name("/neutral/creds/x", prefix="/pentacle/entered/")
     assert not is_entered_name("/pentacle/entered-other/x", prefix="/pentacle/entered/")
     assert is_entered_name("/pentacle/x/../entered/y", prefix="/pentacle/entered/")
     assert not is_entered_name("/pentacle/entered/../creds/x", prefix="/pentacle/entered/")

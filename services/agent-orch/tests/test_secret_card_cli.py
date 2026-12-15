@@ -83,7 +83,7 @@ def test_a_card_file_may_carry_the_secret_object_with_a_placeholder(monkeypatch,
 
 
 def test_an_unreachable_daemon_never_turns_a_secret_card_into_a_chat_question(monkeypatch, capsys):
-    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "hostb:codex-a")
+    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "fixture:codex-a")
     monkeypatch.setattr(cli, "load_config", lambda: object())
 
     async def _offline(*_args, **_kw):

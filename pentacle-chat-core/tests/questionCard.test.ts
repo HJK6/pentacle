@@ -94,8 +94,8 @@ test('a report review card is read', () => {
   const model = parseQuestionCard(report());
   assert.ok(model);
   assert.equal(model.subkind, 'report');
-  assert.deepEqual(model.report, { asset_id: 'thoth-migration-report', stream_id: 'thoth:v2-fixture01', revision: 1,
-    title: 'Thoth host migration report' });
+  assert.deepEqual(model.report, { asset_id: 'host-migration-report', stream_id: 'fixture:v2-fixture01', revision: 1,
+    title: 'Host migration report' });
 });
 
 test('malformed report cards read as nothing', () => {
@@ -111,7 +111,7 @@ test('malformed report cards read as nothing', () => {
     ['multi choice', (q) => { q.response_mode = 'multi_choice'; }],
     ['revision zero', (q) => { q.card.report.revision = 0; }],
     ['revision as text', (q) => { q.card.report.revision = '1'; }],
-    ['stream id without a session', (q) => { q.card.report.stream_id = 'thoth'; }],
+    ['stream id without a session', (q) => { q.card.report.stream_id = 'fixture'; }],
     ['title over 80', (q) => { q.card.report.title = 'x'.repeat(81); }],
     ['empty asset id', (q) => { q.card.report.asset_id = ''; }],
     ['an unknown report key', (q) => { q.card.report.url = 'https://example.com'; }],

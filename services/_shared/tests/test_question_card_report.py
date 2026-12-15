@@ -75,8 +75,8 @@ def _with(change):
     ("unknown report key", lambda c: c["card"]["report"].update(url="x"), "card_unknown_key"),
     ("missing asset id", lambda c: c["card"]["report"].pop("asset_id"), "card_missing_key"),
     ("empty asset id", lambda c: c["card"]["report"].update(asset_id=""), "card_text_empty"),
-    ("stream id without session", lambda c: c["card"]["report"].update(stream_id="thoth"), "report_stream_id"),
-    ("stream id with spaces", lambda c: c["card"]["report"].update(stream_id="thoth: v2-1"), "report_stream_id"),
+    ("stream id without session", lambda c: c["card"]["report"].update(stream_id="fixture"), "report_stream_id"),
+    ("stream id with spaces", lambda c: c["card"]["report"].update(stream_id="fixture: v2-1"), "report_stream_id"),
     ("revision zero", lambda c: c["card"]["report"].update(revision=0), "report_revision"),
     ("revision boolean", lambda c: c["card"]["report"].update(revision=True), "report_revision"),
     ("revision text", lambda c: c["card"]["report"].update(revision="1"), "report_revision"),
@@ -94,7 +94,7 @@ def test_a_title_of_80_code_points_ending_in_an_ellipsis_is_accepted():
     assert _check(case)["report"]["title"].endswith("…")
 
 
-ROW = {"asset_id": "thoth-migration-report", "host": "thoth", "session_name": "v2-fixture01",
+ROW = {"asset_id": "host-migration-report", "host": "fixture", "session_name": "v2-fixture01",
        "content_type": "report", "revision": 1}
 
 

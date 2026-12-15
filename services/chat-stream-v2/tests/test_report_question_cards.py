@@ -17,15 +17,15 @@ from test_typed_question_cards import OPERATOR, _ask
 
 FIXTURE = Path(__file__).parent / "fixtures" / "typed_cards_report_v1.json"
 ASKER = "fixture:v2-test"
-PUBLISHER = "thoth:v2-fixture01"
-ASSET = "thoth-migration-report"
+PUBLISHER = "fixture:v2-fixture01"
+ASSET = "host-migration-report"
 
 
 class Reports:
     """The asset side, as Assets serves it to Notify."""
 
     def __init__(self):
-        self.rows = {(PUBLISHER, ASSET): {"asset_id": ASSET, "host": "thoth", "session_name": "v2-fixture01",
+        self.rows = {(PUBLISHER, ASSET): {"asset_id": ASSET, "host": "fixture", "session_name": "v2-fixture01",
                                           "content_type": "report", "revision": 1}}
         self.readers = {ASKER}
 

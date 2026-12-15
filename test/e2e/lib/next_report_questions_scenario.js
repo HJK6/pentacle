@@ -13,11 +13,11 @@ const FIXTURE = path.join(__dirname, '..', '..', '..', 'services', 'chat-stream-
 
 const REPORT = {
   schema_version: 1,
-  title: 'Thoth host migration report',
+  title: 'Host migration report',
   sections: [
     { id: 'moves', title: 'What moved', status: 'done', blocks: [
-      { id: 'b1', type: 'para', runs: [{ type: 'text', text: 'The chat daemon moved to Thoth on Tuesday and kept its sessions.' }] },
-      { id: 'b2', type: 'para', runs: [{ type: 'text', text: 'Syncthing carries the memory tree; the publisher runs on Thoth alone.' }] },
+      { id: 'b1', type: 'para', runs: [{ type: 'text', text: 'The chat daemon moved to the new host on Tuesday and kept its sessions.' }] },
+      { id: 'b2', type: 'para', runs: [{ type: 'text', text: 'Syncthing carries the memory tree; the publisher runs on the new host alone.' }] },
     ] },
     { id: 'next', title: 'What is left', status: 'in_progress', blocks: [
       { id: 'b3', type: 'para', runs: [{ type: 'text', text: 'The T7 volume is still attached to the old host.' }] },
@@ -158,7 +158,7 @@ async function reportQuestions(ctx) {
     // The comment is resolved elsewhere: the daemon's asset frame brings the count to none and Accept back.
     await session.eval(`(() => { window.__fixtureComments.length = 0;
       window.__fixtureSocket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ event: 'chat-stream:frame', fixture: true,
-        args: [{ type: 'asset.update', session_key: { host: 'thoth', session_name: 'v2-fixture01', stream_id: ${JSON.stringify(card.card.report.stream_id)} }, asset_id: ${JSON.stringify(card.card.report.asset_id)}, revision: 1 }] }) }));
+        args: [{ type: 'asset.update', session_key: { host: 'fixture', session_name: 'v2-fixture01', stream_id: ${JSON.stringify(card.card.report.stream_id)} }, asset_id: ${JSON.stringify(card.card.report.asset_id)}, revision: 1 }] }) }));
       return true; })()`);
     await wait("!!document.querySelector('.nq-report-accept')", 'Reject and Accept come back at no comments');
     await session.click('.nq-report-accept');

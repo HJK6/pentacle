@@ -28,14 +28,14 @@ SPEC_C = "spec_report_c"
 
 
 def _body(text: str = "first") -> str:
-    return json.dumps({"schema_version": 1, "title": "Thoth migration report", "sections": [
+    return json.dumps({"schema_version": 1, "title": "Host migration report", "sections": [
         {"id": "s1", "title": "Findings", "status": "reference", "blocks": [
             {"id": "b1", "type": "para", "section_id": "s1", "runs": [text]}]}]})
 
 
 async def _publish(assets, stream_id, text="first", *, asset_id=ASSET, spec_id=None):
     message = {"type": "asset.publish", "request_id": f"publish-{stream_id}-{text}", "stream_id": stream_id,
-               "asset_id": asset_id, "title": "Thoth migration report", "content_type": "report", "body": _body(text)}
+               "asset_id": asset_id, "title": "Host migration report", "content_type": "report", "body": _body(text)}
     if spec_id is not None:
         message["spec_id"] = spec_id
     return await assets.asset(message)

@@ -19,7 +19,7 @@ const ASSET = CARD.card.report.asset_id;
 
 const REPORT = {
   schema_version: 1,
-  title: 'Thoth host migration report',
+  title: 'Host migration report',
   sections: [{
     id: 'moves',
     title: 'What moved',
@@ -317,13 +317,13 @@ test('a comment made elsewhere reaches the count through the asset frame; a new 
   const reads = () => s.backend.log.filter(([name]) => name === 'assetGet').length;
   const before = reads();
   s.backend.state.comments.push(comment('far', 'b2', 'from the phone'));
-  s.control.assetFrame({ type: 'asset.update', session_key: { host: 'thoth', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision: 1 });
+  s.control.assetFrame({ type: 'asset.update', session_key: { host: 'fixture', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision: 1 });
   await until(() => s.$('#card .nq-report-feedback'));
   assert.equal(reads(), before, 'a comment change does not reread the report');
-  s.control.assetFrame({ type: 'asset.update', session_key: { host: 'thoth', session_name: 'v2-other', stream_id: 'thoth:v2-other' }, asset_id: ASSET, revision: 5 });
+  s.control.assetFrame({ type: 'asset.update', session_key: { host: 'fixture', session_name: 'v2-other', stream_id: 'fixture:v2-other' }, asset_id: ASSET, revision: 5 });
   await flush();
   assert.equal(reads(), before, 'another publisher\'s row with the same asset id is not this report');
-  s.control.assetFrame({ type: 'asset.update', session_key: { host: 'thoth', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision: 2 });
+  s.control.assetFrame({ type: 'asset.update', session_key: { host: 'fixture', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision: 2 });
   await until(() => reads() === before + 1);
 });
 
@@ -474,7 +474,7 @@ test('Reject and Accept wait until the comments are counted, and a comment frame
   assert.equal(held.$('#card .nq-report-accept').disabled, true, 'Accept waits while the comments are read');
   assert.equal(held.$('#card .nq-report-reject').disabled, true, 'Reject waits too');
   held.backend.state.comments.push(comment('c-elsewhere', 'b1', 'made on another device'));
-  held.control.assetFrame({ type: 'asset.update', session_key: { host: 'thoth', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision: 1 });
+  held.control.assetFrame({ type: 'asset.update', session_key: { host: 'fixture', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision: 1 });
   held.backend.releaseComments();
   await until(() => held.$('#card .nq-report-feedback'));
   assert.deepEqual(footerLabels(held), ['Submit feedback1']);
