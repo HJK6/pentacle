@@ -31,8 +31,8 @@ def _cases() -> dict[str, dict]:
     return {c["id"]: copy.deepcopy(c) for c in json.loads(FIXTURE.read_text())["cards"]}
 
 
-def canary() -> str:
-    return "".join(random.SystemRandom().choice(string.ascii_letters + string.digits) for _ in range(24))
+def canary(length: int = 24) -> str:
+    return "".join(random.SystemRandom().choice(string.ascii_letters + string.digits) for _ in range(length))
 
 
 @pytest.fixture(autouse=True)

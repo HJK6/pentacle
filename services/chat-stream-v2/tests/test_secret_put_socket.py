@@ -104,3 +104,52 @@ def test_the_real_admission_refuses_local_admin_service_and_scoped_callers(tmp_p
             assert h.server._registered_operator_admission(socket.peer, {"operator_authenticated": True}) is None
 
     asyncio.run(run())
+
+
+def _debug_run(tmp_path, caplog, value, *, lift_pin):
+    caplog.set_level(logging.DEBUG)
+    names = ("websockets", "websockets.server", "websockets.protocol", "websockets.client")
+    before = {name: logging.getLogger(name).level for name in names}
+    if lift_pin:  # the control: what the library does when nothing holds it back
+        for name in names:
+            logging.getLogger(name).setLevel(logging.DEBUG)
+
+    async def run():
+        async with rule_fixture(tmp_path, error_alerts=True) as (h, envelope), operator(h, envelope) as first:
+            await _ready(h)
+            reply = await first.rpc("secret.put", question_id=QID, values={"token": value})
+            assert reply["type"] == "secret.put.ok", reply
+
+    try:
+        asyncio.run(run())
+    finally:
+        for name, level in before.items():
+            logging.getLogger(name).setLevel(level)
+    return [r.getMessage() for r in caplog.records if r.name.startswith("websockets")], caplog.text
+
+
+def test_the_websockets_frame_log_at_debug_carries_no_part_of_a_value_sent_last(tmp_path, caplog):
+    """B1: at DEBUG the library logs the end of each frame; the values come last in this frame."""
+    value = canary(32)
+    frames, text = _debug_run(tmp_path, caplog, value, lift_pin=False)
+    for window in _forms(value):
+        assert not any(window in line for line in frames), window
+        assert window not in text
+
+
+def test_the_search_can_see_the_leak_when_the_pin_is_lifted(tmp_path, caplog):
+    """Control for the test above: with the loggers at DEBUG the library does write a window of the value."""
+    value = canary(32)
+    frames, _text = _debug_run(tmp_path, caplog, value, lift_pin=True)
+    assert any(window in line for line in frames for window in _forms(value)[5:])
+
+
+def test_the_daemon_pins_the_websockets_loggers_and_debug_cannot_lower_them(caplog):
+    import logging_config
+    caplog.set_level(logging.DEBUG)  # --log-level DEBUG: the root logger is at DEBUG
+    for name in ("websockets", "websockets.server", "websockets.protocol", "websockets.client"):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.NOTSET)
+    logging_config.configure_logging("DEBUG")
+    for name in ("websockets", "websockets.server", "websockets.protocol", "websockets.client"):
+        assert logging.getLogger(name).getEffectiveLevel() >= logging.INFO, name

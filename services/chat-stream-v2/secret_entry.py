@@ -18,11 +18,13 @@ SERVICES_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
+from logging_config import pin_websockets_loggers  # noqa: E402
 from _shared.question_card import is_secret_card  # noqa: E402
 from _shared.secret_entry_store import SsmSecretStore, pin_library_loggers  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.secret_entry")
 pin_library_loggers()
+pin_websockets_loggers()  # also on import, for a daemon whose logging was set up elsewhere
 
 VALUE_MAX_BYTES = 4096
 MESSAGES = {

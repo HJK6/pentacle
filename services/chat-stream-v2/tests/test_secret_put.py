@@ -58,9 +58,12 @@ class Trust:
 
 
 def _forms(value: str) -> list[str]:
+    """Whole value, its encoded forms, and every 12-character window of the raw value: a library that logs
+    only the head or tail of a frame leaks a window, not the whole."""
     raw = value.encode()
+    windows = [value[i:i + 12] for i in range(len(value) - 11)]
     return [value, base64.b64encode(raw).decode(), base64.b64encode(raw).decode().rstrip("="),
-            urllib.parse.quote(value, safe=""), json.dumps(value)[1:-1]]
+            urllib.parse.quote(value, safe=""), json.dumps(value)[1:-1], *windows]
 
 
 def _files(tmp_path) -> bytes:
