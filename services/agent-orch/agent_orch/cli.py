@@ -2998,6 +2998,11 @@ def _prompt_envelope_from_args(args: argparse.Namespace, *, with_card: bool = Tr
     return envelope
 
 
+def _is_secret_card_ask(args: argparse.Namespace) -> bool:
+    return getattr(args, "subkind", None) == "secret" or any(
+        getattr(args, key, None) for key in question_card_cli.SECRET_FLAGS)
+
+
 def prompt_ask(args: argparse.Namespace) -> int:
     envelope = None
     durable = None
@@ -3087,6 +3092,15 @@ def prompt_ask(args: argparse.Namespace) -> int:
                 "ruling_request_id": durable.get("ruling_request_id") or ruling_request_id, "wait_error": str(exc),
                 "reconcile": f"agent-orch prompt status {envelope['question_id']}"}, separators=(",", ":")))
             return 75
+        if _is_secret_card_ask(args) or (envelope or {}).get("card", {}).get("subkind") == "secret":
+            # Never the inline fallback: it would ask for the secret in a chat.
+            print(json.dumps({"type": "prompt.error", "ok": False, "error_code": "secret_unavailable",
+                              "error": "secret_unavailable",
+                              "message": "the daemon could not be reached; nothing was asked. Try again later; "
+                                         "never ask for a secret in a chat"}, separators=(",", ":")))
+            print("agent-orch prompt ask: the daemon could not be reached; the secret card was not asked",
+                  file=sys.stderr)
+            return 1
         envelope = prompt_protocol.without_card(envelope) if envelope else _prompt_envelope_from_args(args, with_card=False)
         response, _exit_code, message = _direct_rpc_transport_error("prompt", None, exc)
         fallback = prompt_protocol.fallback_response(envelope, error_code=str(response.get("error_code") or response.get("error") or "daemon_unreachable"), message=message)
