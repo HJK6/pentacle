@@ -325,6 +325,19 @@ class _PreparingQaStore:
         return commit
 
 
+def authority_restore_request(msg: dict[str, Any]) -> bool:
+    """The daemon's own authority restore (assistant_authority_restore.AuthorityRestore.step).
+
+    It replaces a lost ruling authority; it neither starts nor adds work, so the
+    lead WIP cap and parent spec inheritance do not apply. Wire ingress drops every
+    `_` field and derives `_auth_context` from the connection (server._dispatch_inner),
+    so only an in-process, service-authenticated restore can carry the mark."""
+    auth = msg.get("_auth_context") or {}
+    return bool(auth.get("service_authenticated") is True
+                and auth.get("service_actor") == assistant_restore.SERVICE_ACTOR
+                and msg.get("_authority_restore") is True)
+
+
 def new_work_commission(msg: dict[str, Any], *, resume: bool) -> bool:
     """A2/R5: a token-verified agent commissioning new work, by operation only.
 
@@ -571,7 +584,8 @@ class SpawnCtl:
         if source_id and ":" in source_id:
             source_host, source_name = source_id.split(":", 1)
             source_row = await self.store.fetch_session(source_host, source_name) or {}
-            if not explicit and not ((msg.get('_auth_context') or {}).get('service_authenticated')
+            if not explicit and not authority_restore_request(msg) and not (
+                    (msg.get('_auth_context') or {}).get('service_authenticated')
                     and (msg.get('_auth_context') or {}).get('service_actor') == assistant_restore.SERVICE_ACTOR
                     and msg.get('_advisor_session') is True):
                 explicit = normalize_spec_ids(source_row.get("spec_ids"), source_row.get("spec_id"))
@@ -2631,7 +2645,8 @@ class SpawnCtl:
 
         if replay := await recorded_reply():
             return replay
-        if open_overrides.get("role", msg.get("role")) == "lead" and spec_binding.get("spec_id"):
+        if (open_overrides.get("role", msg.get("role")) == "lead" and spec_binding.get("spec_id")
+                and not authority_restore_request(msg)):
             decision = await asyncio.to_thread(
                 check_lead_spawn, getattr(self.specs, "memory_root", None), spec_binding["spec_id"],
             )

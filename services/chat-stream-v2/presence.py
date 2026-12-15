@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable
 
 from inventory import InventoryEmitter
 from mirror import _extract_live_state, _extract_preview_line, _provider_from_session_name
+from session_summary import event_timestamp_epoch
 from sessions import operator_user_epoch
 from session_names import is_agent_session_name, is_surfaceable_session
 from working_state import WorkingStateTracker, parse_working_label_seconds
@@ -859,7 +860,9 @@ class RemotePresence:
     def _hot_working_targets(self, now: float) -> list[tuple[str, dict[str, Any]]]:
         """Rows with an in-flight turn: genuine activity within the active window
         (the universal ``genuine_activity_at`` signal, advanced by BOTH local
-        ingest and remote event-push for claude and codex), or a capture that
+        ingest and remote event-push for claude and codex) or any recorded event
+        within it (``last_event_at``: a turn started by an agent tell records no
+        genuine activity until its first tool or text), or a capture that
         last read working (so a turn's end transition is not missed), plus one
         priming capture per never-observed live generation after boot. Offline
         hosts and dead panes are skipped so the fast cadence stays cheap."""
@@ -882,6 +885,9 @@ class RemotePresence:
             ga = row.get("genuine_activity_at")
             if isinstance(ga, (int, float)) and not isinstance(ga, bool):
                 recent = (now - float(ga)) <= ttl
+            last_event = event_timestamp_epoch(row.get("last_event_at"))
+            if last_event is not None and (now - last_event) <= ttl:
+                recent = True
             # Bootstrap each live generation through the existing checked
             # capture owner once, even if no new transcript event arrives.
             # An attempted capture records liveness (including failure), so

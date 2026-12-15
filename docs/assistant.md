@@ -191,6 +191,12 @@ dispositions are `adopted`, `attempt_failed`, `never_admitted`, and
 `still_unresolved`. An unresolved attempt never causes a second spawn while its
 outcome remains uncertain.
 
+A replacement keeps the recorded role and spec but does not count as a new
+lead under the work-in-progress cap, and it never starts or moves that item.
+With no recorded spec it starts unassigned; it does not take the front desk's
+specs. Only the daemon's own restore gets this; any other lead spawn, including
+a client request, is still checked against the cap.
+
 `agent-orch assistant authority` and `agent-orch inspect <front-desk>` show
 restore state: `healthy`, `restoring`, `unresolved`, `exhausted`, `ineligible`,
 `inhibited`, or `disabled`. Notices include `authority_unavailable`,
