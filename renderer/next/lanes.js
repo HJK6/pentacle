@@ -3,17 +3,31 @@
 const {
   derivedDefaultGoal,
   readableAge,
+  readableCardGoals,
+  readableDay,
   readableDeprecated,
   readableDot,
+  readableDots,
   readableGoalClass,
+  readableHomeCounts,
   readableHours,
   readableItemKind,
+  readableItemOrder,
   readableLaneClass,
+  readableLaneWord,
+  readableLeadGoals,
   readableQueuedLine,
   readableRoad,
   readableSeatCount,
   readableSentence,
+  readableStopWord,
 } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
+const { readableLaneSections } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
+const { countsTuple, laneEntries, laneInputs } = require('./lanes_input');
+const { createLanesMap } = require('./lanes_map');
+const { resolveLaneIcon } = require('./lane_icon_words');
+const { drawHome, drawLanePage } = require('./lanes_card');
+const { createStackMotion } = require('./lanes_motion');
 const { readableItemStage, readableLaneRowStatus } = require('../../pentacle-chat-core/src/services/webLaneStatus.ts');
 
 const SECTION_ORDER = [
@@ -358,7 +372,7 @@ function memberForSpec(lane, reads, route) {
   return { member, reply: details.reply, detailHeld: !!details.reply };
 }
 
-function laneDetailView(lane, reads, questions, now, expanded) {
+function laneDetailView(lane, reads, questions, now, expanded, inventory) {
   const membersRead = readForLane(reads, lane, 'members');
   const detail = fullMembersFor(lane, reads);
   const detailHeld = !!detail.reply;
@@ -398,10 +412,29 @@ function laneDetailView(lane, reads, questions, now, expanded) {
   const unknownMore = isCapped && !detail.reply ? Math.max(0, Number(lane.goals_total || sentCount) - sentCount) : 0;
   const defaultStop = stops.find(stop => stop.isDefault);
   const looseDone = membersComplete && !defaultStop ? detail.members.filter(member => !member.goal_id && (member.status === 'completed' || member.terminal === 'completed') && !readableDeprecated(member)) : [];
+  const input = laneInputs([lane], questions)[0];
+  const cls = input.cls;
+  const project = lane.project_id ? asArray(inventory && inventory.projects).find(item => item.project_id === lane.project_id && asArray(item.lanes).includes(lane.lane_id)) : null;
+  const ago = at => { const age = readableAge(at, now); return age ? (age === 'now' ? 'now' : `${age} ago`) : null; };
+  const lifecycle = readableLaneRowStatus(lane).lifecycle || '';
+  const parkedDay = readableDay(lane.parked && lane.parked.at);
+  const age = parkedDay ? `${lifecycle.toLowerCase()} ${parkedDay}` : lane.state === 'paused'
+    ? [lifecycle.toLowerCase(), readableAge(lane.state_at, now)].filter(Boolean).join(' · ') : ago(lane.progress_at);
+  const sub = [lifecycle, readableLaneWord(input.lane), age].filter(Boolean).join(' · ');
+  const leadIds = new Set(readableLeadGoals(input.lane, stops).map(stop => stop.goal.goal_id));
+  const items = new Map(stops.map(stop => [stop, readableItemOrder(stop.members)]));
   return {
     level: 'lane',
     lane,
     laneClass: laneClass(lane),
+    cls,
+    view: input.lane,
+    projectTitle: project ? project.title : null,
+    crumb: [project ? project.title : null, sub].filter(Boolean).join(' · '),
+    working: input.working,
+    leadIds,
+    items,
+    complete: membersComplete,
     stateLine: [readableLaneRowStatus(lane).lifecycle,
       lane.state === 'paused' && lane.parked?.reason ? lane.parked.reason : null,
       readableAge(lane.state === 'paused' ? lane.state_at : lane.progress_at, now)].filter(Boolean).join(' · '),
@@ -505,24 +538,128 @@ function specDetailView(lane, route, reads, questions, now) {
   };
 }
 
-function buildLanesViewModel({ inventory, reads, questions = {}, route = { level: 'all' }, now = Date.now(), expanded = new Set(), current = true } = {}) {
+const CLASS_WORDS = { working: 'working', moving: 'in progress', idle: 'idle', paused: 'paused' };
+const QUIET = cls => cls === 'idle' || cls === 'paused' || cls === 'parked';
+
+/** The fields of a goals/members reply that replace a lane's sent goals, as the phone's `projection` does. */
+function replyLaneFields(reply, goals) {
+  const source = reply && (reply.projection || reply.lane || reply) || {};
+  const fields = { goals, goals_total: goals.length };
+  if (typeof source.goal_classes === 'string') fields.goal_classes = source.goal_classes;
+  if (typeof source.goal_road === 'string') fields.goal_road = source.goal_road;
+  const counts = countsTuple(source.goal_counts);
+  if (counts) fields.goal_counts = counts;
+  const defaultGoal = detailDefaultGoal(reply);
+  if (defaultGoal) fields.default_goal = defaultGoal;
+  return fields;
+}
+
+function goalLine(stop, lane) {
+  const goal = stop.goal;
+  return {
+    goalId: goal.goal_id,
+    title: goal.title,
+    done: goal.done,
+    total: goal.total,
+    goalClass: stop.goalClass,
+    blocked: stop.goalClass === 'blocked',
+    number: stop.number,
+    position: stop.position,
+    fraction: goal.total ? goal.done / goal.total : 0,
+  };
+}
+
+/** One lane card of the first page, from the shared rules over the lane as the adapter hands it over. */
+function homeCard(input, reads, now, current, classWord) {
+  const lane = input.source;
+  const missing = capped(lane);
+  const detail = missing ? fullGoalsFor(lane, reads) : { goals: [], reply: null };
+  const held = missing && !!detail.reply;
+  const view = held ? { ...input.lane, ...replyLaneFields(detail.reply, detail.goals) } : input.lane;
+  const road = readableRoad(view, { legacy: !held });
+  const lead = missing && !held ? [] : readableCardGoals(view, road);
+  const dots = readableDots(view, road);
+  const read = readForLane(reads, lane, 'goals') || readForLane(reads, lane, 'members');
+  const goalsState = missing && !held
+    ? (!current ? 'Waiting for connection' : readFailure(read) ? 'Goals unavailable · Open lane to retry' : 'Loading goals…') : null;
+  const active = lead.filter(stop => stop.goalClass === 'working' || stop.goalClass === 'moving').length;
+  const more = (view.goal_counts ? view.goal_counts[0] : 0) - active;
+  const leadStops = readableLeadGoals(view, road);
+  const age = [classWord, readableLaneWord(view), readableAge(input.cls === 'paused' ? view.state_at : view.progress_at, now)].filter(Boolean).join(' · ');
+  return {
+    laneId: lane.lane_id,
+    lane,
+    view,
+    cls: input.cls,
+    question: input.question,
+    age,
+    lifecycle: readableLaneRowStatus(lane).lifecycle,
+    dots,
+    lead: lead.map(stop => goalLine(stop, lane)),
+    goalsState,
+    more: !QUIET(input.cls) && !(missing && !held) && more > 0 ? more : 0,
+    goalsReadNeeded: missing && !held,
+    retry: missing && readFailure(read),
+    fracs: leadStops.map(stop => stop.goal.total ? stop.goal.done / stop.goal.total : 0),
+    working: input.working,
+  };
+}
+
+function entryCard(entry, cards) {
+  return {
+    id: entry.id,
+    title: entry.title,
+    cls: entry.cls,
+    question: entry.question,
+    stamp: entry.stamp,
+    age: readableAge(entry.stamp),
+    project: entry.project,
+    lanes: entry.lanes.map(member => cards.get(member.lane.lane_id)),
+    members: entry.lanes,
+  };
+}
+
+const SECTION_NAMES = { working: 'Working now', moving: 'In progress', idle: 'Idle', paused: 'Paused' };
+
+function buildHome({ inventory, lanes, reads, questions, now, current, held }) {
+  const inputs = laneInputs(lanes, questions);
+  const entries = laneEntries(inventory, inputs);
+  const sections = readableLaneSections(entries, held);
+  const entryOf = new Map();
+  for (const entry of entries) for (const member of entry.lanes) entryOf.set(member.lane.lane_id, entry);
+  const cards = new Map(inputs.map(input => {
+    const entry = entryOf.get(input.source.lane_id);
+    const classWord = entry && entry.project && entry.cls !== input.cls ? CLASS_WORDS[input.cls] : undefined;
+    return [input.source.lane_id, homeCard(input, reads, now, current, classWord)];
+  }));
+  const counts = readableHomeCounts(inputs.map(input => input.cls));
+  const more = inventory && inventory.truncated ? Math.max(0, Number(inventory.counts && inventory.counts.open || 0) - lanes.length) : 0;
+  return {
+    level: 'all',
+    inputs,
+    entries,
+    sections: sections.map(section => ({ cls: section.cls, name: SECTION_NAMES[section.cls], count: section.entries.length, entries: section.entries.map(entry => entryCard(entry, cards)), raw: section })),
+    held: sections,
+    counts,
+    countsLine: `${counts.working} working · ${counts.moving} in progress · ${counts.quiet} quiet`,
+    parked: inputs.filter(input => input.cls === 'parked').map(input => cards.get(input.source.lane_id)),
+    truncatedMore: more > 0 ? more : null,
+    cards,
+  };
+}
+
+function buildLanesViewModel({ inventory, reads, questions = {}, route = { level: 'all' }, now = Date.now(), expanded = new Set(), current = true, held } = {}) {
   const lanes = inventoryLanes(inventory);
   const currentRoute = route && route.level ? route : { level: 'all' };
   if (currentRoute.level === 'all' || !currentRoute.laneId) {
-    const rows = lanes.map(lane => rootRow(lane, reads, questions, now, current));
-    const active = rows.filter(row => row.laneClass !== 'parked');
-    const parked = rows.filter(row => row.laneClass === 'parked');
-    const more = inventory && inventory.truncated
-      ? Math.max(0, Number(inventory.counts && inventory.counts.open || 0) - lanes.length)
-      : 0;
-    return { level: 'all', active, parked, truncatedMore: more > 0 ? more : null };
+    return buildHome({ inventory, lanes, reads, questions, now, current, held });
   }
   const lane = lanes.find(item => item.lane_id === currentRoute.laneId);
-  if (!lane) return { level: 'all', active: [], parked: [], truncatedMore: null };
-  if (currentRoute.level === 'lane') return laneDetailView(lane, reads, questions, now, expanded);
+  if (!lane) return buildHome({ inventory, lanes, reads, questions, now, current, held });
+  if (currentRoute.level === 'lane') return laneDetailView(lane, reads, questions, now, expanded, inventory);
   if (currentRoute.level === 'goal') return goalDetailView(lane, currentRoute, reads, questions, expanded, now);
   if (currentRoute.level === 'spec') return specDetailView(lane, currentRoute, reads, questions, now);
-  return { level: 'all', active: [], parked: [], truncatedMore: null };
+  return buildHome({ inventory, lanes, reads, questions, now, current, held });
 }
 
 function el(doc, tag, className, parent) {
@@ -562,16 +699,60 @@ function iconNode(doc, icon) {
   return svg;
 }
 
+const ICON_KEYS = new Set(Object.keys(ICONS));
+
 function renderLaneIcon(lane, doc = globalThis.document) {
   if (!doc) throw new TypeError('renderLaneIcon needs a document');
-  const key = lane && lane.icon && ICONS[lane.icon] ? lane.icon : null;
-  const ring = el(doc, 'span', 'next-lane-icon-ring');
+  const { key, monogram } = resolveLaneIcon(lane || {}, ICON_KEYS);
+  const ring = el(doc, 'span', 'next-lanes-icon-ring');
   ring.dataset.icon = key || 'monogram';
   ring.setAttribute('aria-hidden', 'true');
   const icon = key ? iconNode(doc, key) : null;
   if (icon) ring.appendChild(icon);
-  else ring.textContent = String(lane && lane.title || '').trim().slice(0, 1).toUpperCase();
+  else ring.textContent = monogram;
   return ring;
+}
+
+const MARK_ARC = 2 * Math.PI * 46;
+const MARK_ARC_INNER = 2 * Math.PI * 36;
+
+/**
+ * A lane's or project's round mark: its icon (or two initials) in one ring whose arc is the progress of the goal it
+ * leads with and, on a large mark, a second arc for the next goal. A project shows its stored icon.
+ */
+function laneMarkNode(doc, { lane, project, size, on = false, fracs = [] }) {
+  const mark = el(doc, 'span', `next-lanes-mk${on ? ' on' : ''}`);
+  mark.style.width = `${size}px`;
+  mark.style.height = `${size}px`;
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const svg = doc.createElementNS(svgNs, 'svg');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('viewBox', '0 0 100 100');
+  const ring = (r, width, cls, fraction, circumference, opacity) => {
+    const circle = doc.createElementNS(svgNs, 'circle');
+    circle.setAttribute('cx', '50'); circle.setAttribute('cy', '50'); circle.setAttribute('r', String(r));
+    circle.setAttribute('fill', 'none');
+    circle.setAttribute('stroke-width', String(width));
+    if (cls) circle.setAttribute('class', cls);
+    else {
+      circle.setAttribute('stroke', 'currentColor');
+      circle.setAttribute('stroke-linecap', 'round');
+      circle.setAttribute('stroke-dasharray', `${Math.max(0, Math.min(1, fraction)) * circumference} ${circumference}`);
+      if (opacity) circle.setAttribute('opacity', String(opacity));
+    }
+    svg.appendChild(circle);
+  };
+  ring(46, 4, 'trk');
+  if (on && fracs[0] != null) ring(46, 6, null, fracs[0], MARK_ARC);
+  if (on && fracs[1] != null && size >= 46) { ring(36, 2.5, 'trk'); ring(36, 3.5, null, fracs[1], MARK_ARC_INNER, 0.6); }
+  mark.appendChild(svg);
+  const glyph = el(doc, 'span', 'gly', mark);
+  const subject = project ? { title: project.title, icon: project.icon } : lane || {};
+  const icon = renderLaneIcon(subject, doc);
+  mark.dataset.icon = icon.dataset.icon;
+  while (icon.firstChild) glyph.appendChild(icon.firstChild);
+  if (!glyph.firstChild) { glyph.textContent = icon.textContent; glyph.classList.add('monogram'); }
+  return mark;
 }
 
 function registerUnmount(registerUnmount, result) {
@@ -737,40 +918,41 @@ function appendSpecFacts(doc, body, model, questions, addUnmount) {
   }
 }
 
-function drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount }) {
+function drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, deps }) {
   root.replaceChildren();
-  const head = el(doc, 'header', 'next-lanes-head', root);
+  const head = el(doc, 'header', `next-lanes-head${model.level === 'all' ? ' next-lanes-head-home' : ''}`, root);
   if (model.level !== 'all') {
     const backLabel = model.level === 'lane' ? 'All lanes'
       : model.level === 'goal' ? model.lane.title
         : (model.routeGoalTitle || model.lane.title);
     button(doc, backLabel, `‹  ${backLabel}`, 'next-lanes-back', head, 'back');
   }
+  if (model.level === 'all') {
+    const counts = el(doc, 'span', 'next-lanes-counts', head);
+    counts.dataset.testid = 'next-lanes-counts';
+    counts.textContent = model.countsLine;
+  }
+  if (model.level === 'lane') {
+    const hero = el(doc, 'span', 'next-lanes-hero', head);
+    hero.dataset.testid = 'next-lanes-hero';
+    hero.appendChild(laneMarkNode(doc, { lane: model.view, size: 34, on: model.cls === 'working' || model.cls === 'moving', fracs: [] }));
+    const copy = el(doc, 'span', 'next-lanes-hero-copy', head);
+    el(doc, 'strong', 'next-lanes-hero-title', copy).textContent = model.lane.title;
+    if (model.crumb) {
+      const crumb = el(doc, 'span', `next-lanes-crumb${model.cls === 'working' ? ' working' : ''}`, copy);
+      crumb.dataset.testid = 'next-lanes-crumb';
+      crumb.textContent = model.crumb;
+    }
+  }
   button(doc, 'Close', '×', 'next-lanes-close', head, 'close');
   const body = el(doc, 'div', 'next-lanes-scroll', root);
   body.dataset.level = model.level;
 
   if (model.level === 'all') {
-    const list = el(doc, 'div', 'next-lanes-list', body);
-    for (const row of model.active) appendLaneRow(doc, list, row);
-    if (model.parked.length) {
-      const fold = button(doc, `Parked · ${model.parked.length}`, `Parked · ${model.parked.length} ${ui.parkedOpen ? '⌄' : '›'}`, 'next-lanes-parked-toggle', body, 'toggle-parked');
-      fold.setAttribute('aria-expanded', String(ui.parkedOpen));
-      if (ui.parkedOpen) {
-        const parked = el(doc, 'div', 'next-lanes-parked-list', body);
-        for (const row of model.parked) appendLaneRow(doc, parked, row);
-      }
-    }
-    if (model.truncatedMore) { const more = el(doc, 'p', 'next-lanes-truncated', body); more.textContent = `+${model.truncatedMore} more lanes`; }
+    drawHome(doc, body, model, ui, deps);
   } else if (model.level === 'lane') {
-    const title = el(doc, 'div', 'next-lanes-detail-title', body);
-    title.appendChild(renderLaneIcon(model.lane, doc));
-    const text = el(doc, 'div', 'next-lanes-detail-title-copy', title);
-    const name = el(doc, 'h2', 'next-lanes-lane-title', text); name.textContent = model.lane.title;
-    if (model.stateLine) { const state = el(doc, 'div', 'next-lanes-state', text); state.textContent = model.stateLine; }
     if (model.questions.length) appendQuestionCards(doc, body, questions, { level: 'lane', laneId: model.lane.lane_id }, addUnmount);
-    const stops = el(doc, 'div', 'next-lanes-stops', body);
-    for (const stop of model.stops) appendStop(doc, stops, stop, model.lane.lane_id);
+    drawLanePage(doc, body, model, ui, deps);
     if (model.more) { const more = el(doc, 'p', 'next-lanes-more-stops', body); more.textContent = `+${model.more} more`; }
     appendRetry(doc, body, model.retry, model.lane.lane_id, 'members');
     if (model.finishedEarlierCount) {
@@ -857,7 +1039,13 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
   if (!root || typeof root.replaceChildren !== 'function') throw new TypeError('mountLanesCard needs a root element');
   const doc = root.ownerDocument || globalThis.document;
   if (!doc) throw new TypeError('mountLanesCard needs a document');
-  const ui = { route: { level: 'all' }, parkedOpen: false, finishedEarlierOpen: false, expandedSections: new Set() };
+  const ui = { route: { level: 'all' }, parkedOpen: false, finishedEarlierOpen: false, expandedSections: new Set(), held: null };
+  const view = doc.defaultView || globalThis;
+  const frames = view && typeof view.requestAnimationFrame === 'function' ? fn => view.requestAnimationFrame(fn) : null;
+  const stamp = () => (view && view.performance ? view.performance.now() : Date.now());
+  // Without animation frames (a bare test document) screens simply replace each other, as with reduced motion.
+  const reduced = () => !frames || !!(typeof view.matchMedia === 'function' && view.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const nowMs = () => typeof now === 'function' ? now() : now;
   const scrollPositions = new Map();
   const requested = new Map();
   let activeUnmounts = [];
@@ -865,6 +1053,44 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
   let observer = null;
   let destroyed = false;
   let unsubscribe = null;
+  let homeScroll = null;
+  const map = createLanesMap({
+    doc,
+    mark: ({ lane, project, entry, size, on }) => {
+      const view = lane && entry && entry.lanes[0] ? entry.lanes[0].lane : null;
+      const fracs = on && view ? readableLeadGoals(view).map(stop => stop.goal.total ? stop.goal.done / stop.goal.total : 0) : [];
+      return laneMarkNode(doc, { lane, project, size, on, fracs });
+    },
+    reduced,
+    schedule: fn => frames(fn),
+    stamp,
+    now: nowMs,
+    onLane: (laneId, event, ring) => { pressed = { point: { x: event && event.clientX || 0, y: event && event.clientY || 0 }, mark: ring && ring.querySelector ? ring.querySelector('.next-lanes-mk') : null }; openLane(laneId); },
+    onMore: ids => scrollToCards(ids),
+  });
+  const motion = createStackMotion({ doc, reduced, schedule: fn => frames(fn), stamp });
+  let pressed = null;
+  const points = [];
+  const DEPTH = { all: 0, lane: 1, goal: 2, spec: 3 };
+  const deps = {
+    map,
+    mark: spec => laneMarkNode(doc, spec),
+    appendRetry,
+    appendProgress,
+  };
+
+  /** +N: scroll the list so the first card it counts sits at the top. */
+  function scrollToCards(ids) {
+    const body = currentBody;
+    if (!body || !ids || !ids.length) return;
+    const wanted = new Set(ids.flatMap(id => [id]));
+    const cards = [...body.querySelectorAll('[data-lane-id][data-testid^="next-lanes-card-"]')].filter(card => wanted.has(card.dataset.laneId)
+      || wanted.has((card.closest('.next-lanes-pgroup') || { dataset: {} }).dataset.projectId));
+    const top = cards.map(card => card.offsetTop).filter(Number.isFinite);
+    const target = cards[0];
+    if (!target) return;
+    body.scrollTop = Math.max(0, (top.length ? Math.min(...top) : target.offsetTop) - 8);
+  }
 
   function snapshot() {
     const state = typeof getState === 'function' ? getState() : getState;
@@ -915,6 +1141,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     const target = event.target && event.target.closest ? event.target.closest('[data-lanes-action]') : null;
     if (!target || !root.contains(target)) return;
     const action = target.dataset.lanesAction;
+    if (String(action).startsWith('open-')) pressed = { point: { x: event.clientX || 0, y: event.clientY || 0 }, mark: target.querySelector('.next-lanes-mk') };
     if (action === 'open-lane') openLane(target.dataset.laneId);
     else if (action === 'open-goal') openGoal(target.dataset.laneId, target.dataset.goalId || null, target.dataset.goalTitle || null);
     else if (action === 'open-spec') openSpec({
@@ -990,14 +1217,15 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     if (currentBody) scrollPositions.set(oldKey, currentBody.scrollTop || 0);
     const { inventory, questionSnapshot, current } = snapshot();
     const expanded = ui.expandedSections;
-    const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: typeof now === 'function' ? now() : now, expanded, current });
+    const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: nowMs(), expanded, current, held: ui.held || undefined });
+    if (model.level === 'all') { ui.held = model.held; map.update(model.entries); }
     const route = readRoute(model);
     model.routeGoalTitle = ui.route.goalTitle;
     model.routeGoalId = ui.route.goalId;
     model.goalTitle = model.title;
     const scrollTop = scrollPositions.get(routeKey(ui.route)) || 0;
     unmountQuestionHosts();
-    currentBody = drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount });
+    currentBody = drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, deps });
     requiredRead(model);
     queueVisibleGoalReads();
     return model;
@@ -1006,8 +1234,25 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
   function navigate(route) {
     const oldKey = routeKey(ui.route);
     if (currentBody) scrollPositions.set(oldKey, currentBody.scrollTop || 0);
+    const outgoing = currentBody;
+    const from = DEPTH[ui.route.level || 'all'] || 0, to = DEPTH[route.level || 'all'] || 0;
+    const kind = to > from ? 'push' : to < from ? 'pop' : null;
+    const press = pressed;
+    pressed = null;
+    motion.settle();
     ui.route = { ...route };
+    ui.held = null;
     render();
+    if (kind && outgoing && currentBody && currentBody !== outgoing) {
+      const rect = root.getBoundingClientRect();
+      let point = null;
+      if (kind === 'push') {
+        point = press && press.point ? { x: press.point.x - rect.left, y: press.point.y - rect.top } : null;
+        points.push(point);
+      } else point = points.pop() || null;
+      const hero = kind === 'push' && to === 1 ? root.querySelector('.next-lanes-hero .next-lanes-mk') : null;
+      motion.run({ root, kind, incoming: currentBody, outgoing, point, mark: hero && press && press.mark ? { source: press.mark, target: hero } : null });
+    } else if (!kind) points.length = Math.min(points.length, to);
     if (typeof navigation.onNavigate === 'function') navigation.onNavigate({ ...ui.route });
   }
 
@@ -1051,6 +1296,8 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
   }
 
   function close() {
+    map.reset();
+    ui.held = null;
     if (typeof navigation.onClose === 'function') navigation.onClose();
   }
 
@@ -1070,16 +1317,19 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     back,
     close,
     getRoute: () => ({ ...ui.route }),
+    motion,
     destroy() {
       if (destroyed) return;
       destroyed = true;
       root.removeEventListener('click', handleClick);
       if (typeof unsubscribe === 'function') unsubscribe();
       if (observer) observer.disconnect();
+      motion.settle();
       unmountQuestionHosts();
+      map.destroy();
       root.replaceChildren();
     },
   };
 }
 
-module.exports = { buildLanesViewModel, mountLanesCard, renderLaneIcon };
+module.exports = { buildLanesViewModel, laneMarkNode, mountLanesCard, renderLaneIcon };
