@@ -119,3 +119,13 @@ The twelve cards in the fixture are the examples: `spend`, `send`, `limit`, `per
 ```
 
 with `options` `[{"label": "Approve $14.93", "value": "approve"}, {"label": "Don’t buy", "value": "decline"}]`.
+
+## Web
+
+The web client at `/` draws a typed card in the Questions card of the Lanes seat (`renderer/next/`). `parseQuestionCard` in `pentacle-chat-core/src/services/questionCard.ts` reads the card with the phone's rules; anything it cannot read is drawn as the plain form and stays answerable.
+
+- **Where.** The list (`question_card` in `questions.js`) shows each waiting question by kind, title, source and age; one question shows alone with a pager. A spec's, goal's or lane's question card draws the same typed body and shares the draft.
+- **Parts and order.** `question_typed.js` draws the kind line, source, title, deadline, the blocks (`question_blocks.js`) or the body, the answer area, `blocks_after`, the one text field and the footer. A recommended option starts selected until he types over it unclicked; a selection he clicked stays and the text becomes its note.
+- **What is sent.** Through `notification.resolve`, as in [Answers do not change](#answers-do-not-change): an `input` value as `text` (`8 mm`), an `entry` number as the option plus `custom_text` (`85%`), a note on an option, his own answer or a code as `custom_text`, review feedback as `custom_text` with no selection. `question_card_model.js` builds each answer; nothing unseen is sent.
+- **Later.** An action card without a code field shows the designed "Or do it later" row; every other card keeps the usual Later control.
+- **Review.** The screens read from their blobs once per page (`question_pictures.js`). Clicking the picture re-reads the one notification, then opens that screen in Design beside the card, or the board when `design.current` is false. Stepping the card moves a Design that shows that board; the Design closes when the question is answered, sent to Later or left, unless it shows another board. Feedback can be typed or spoken (`question_dictation.js`, the composers' recorder and microphone rule). While it records, the box gives way to the chat composer's recording panel (cancel, dot, time, bars), and Send feedback sends the typed text and what was said without showing the words first; a failed or empty transcript brings the box back with an error and sends nothing, and leaving the question throws the recording away. A recording never reaches a chat; only Send feedback answers.

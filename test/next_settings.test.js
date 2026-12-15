@@ -58,12 +58,12 @@ unit('U2 input reduction ignores aliases and labels gate the picker without losi
 
 unit('scroll activity captures nonbubbling scrolls, resets after 900 ms and leaves excluded scrollers alone', () => {
   const {trackScroll}=require('../renderer/next/scroll_activity');
-  const {window}=new JSDOM('<div id="a"></div><div id="b"></div><div class="terminal"><div id="term"></div></div><div class="design-tabs"></div>');
+  const {window}=new JSDOM('<div id="a"></div><div id="b"></div><div class="terminal"><div id="term"></div></div>');
   const jobs=new Map(); let n=0;
   trackScroll(window.document,{setTimer(fn,ms){assert.equal(ms,900);jobs.set(++n,fn);return n;},cancelTimer(id){jobs.delete(id);}});
-  const els=[...window.document.querySelectorAll('#a,#b,#term,.design-tabs')];
+  const els=[...window.document.querySelectorAll('#a,#b,#term')];
   for (const el of els) el.dispatchEvent(new window.Event('scroll'));
-  assert.deepEqual(els.map(e=>e.classList.contains('next-scrolling')),[true,true,false,false]);
+  assert.deepEqual(els.map(e=>e.classList.contains('next-scrolling')),[true,true,false]);
   els[0].dispatchEvent(new window.Event('scroll'));
   assert.deepEqual([...jobs.keys()],[2,3]);
   jobs.get(2)(); assert.ok(!els[1].classList.contains('next-scrolling'));
@@ -74,7 +74,7 @@ unit('scroll activity captures nonbubbling scrolls, resets after 900 ms and leav
 
 unit('pointer entry and exit invalidate scrollbar paint independently of the scroll timer', () => {
   const {trackScroll}=require('../renderer/next/scroll_activity');
-  const {window}=new JSDOM('<section id="thread" style="overflow:auto"><span id="child"></span></section><div class="terminal" style="overflow:auto"></div><div class="design-tabs" style="overflow:auto"></div>');
+  const {window}=new JSDOM('<section id="thread" style="overflow:auto"><span id="child"></span></section><div class="terminal" style="overflow:auto"></div>');
   let expire;
   trackScroll(window.document,{setTimer(fn){expire=fn;return 1;},cancelTimer(){}});
   const here=window.document.getElementById('thread'), inside=window.document.getElementById('child');
@@ -96,7 +96,7 @@ unit('pointer entry and exit invalidate scrollbar paint independently of the scr
   assert.equal(here.classList.contains('next-scrolling'),true,'pointer exit does not clear the independent timer');
   expire();
   assert.equal(here.classList.contains('next-scrolling'),false);
-  for (const el of window.document.querySelectorAll('.terminal,.design-tabs')) {
+  for (const el of window.document.querySelectorAll('.terminal')) {
     send(el,'pointerenter');
     assert.equal(el.classList.contains('next-scroll-near'),false);
   }

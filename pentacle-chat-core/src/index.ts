@@ -14,8 +14,19 @@ export * from './services/pentacleStreamReducer';
 export * from './services/pentacleChatModel';
 export * from './services/markdown';
 export * from './services/utcProse';
+export { buildWebTranscriptDisplayBody } from './services/webTranscriptDisplay.cjs';
+export type {
+  WebTranscriptAssistantBlock,
+  WebTranscriptBlock,
+  WebTranscriptDisplayBody,
+  WebTranscriptDisplayInput,
+  WebTranscriptInline,
+  WebTranscriptLocalFileAction,
+  WebTranscriptTextPart,
+} from './services/webTranscriptDisplay.cjs';
 export * from './services/questionAnswerFormat';
 export * from './services/questionSnooze';
+export * from './services/questionCard';
 export * from './services/questionAnswerFormat.examples';
 export * from './services/questionPager';
 export * from './utils/telemetry';

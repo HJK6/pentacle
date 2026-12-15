@@ -13,7 +13,7 @@ from main import assemble_server
 
 def _sample(load: float) -> dict:
     return {
-        "host": "hosta", "cpu_load_1m": load, "memory_used_bytes": 20, "memory_total_bytes": 100,
+        "host": "test-node", "cpu_load_1m": load, "memory_used_bytes": 20, "memory_total_bytes": 100,
         "disk_used_bytes": 200, "disk_total_bytes": 1000, "uptime_seconds": 42,
     }
 
@@ -37,7 +37,7 @@ class Socket:
 
 
 def _setup(*sockets: Socket):
-    server = assemble_server(local_host="hosta")
+    server = assemble_server(local_host="test-node")
     calls: list[tuple[str, str]] = []
 
     async def dispatch(raw: str, *, websocket: Socket) -> list[dict]:
@@ -58,7 +58,7 @@ WINDOWS = json.dumps({"type": "restart.windows"})
 
 
 def _loads(websocket: Socket) -> list[float]:
-    return [f["hosts"].get("hosta", {}).get("cpu_load_1m", 0.0)
+    return [f["hosts"].get("test-node", {}).get("cpu_load_1m", 0.0)
             for f in websocket.sent if f.get("type") == "hosts.stats"]
 
 
@@ -72,7 +72,7 @@ def test_paused_mobile_snapshot_does_not_hold_other_greetings_rpc_or_stats() -> 
         hello = asyncio.create_task(server._serve(new, HELLO))
         rpc = asyncio.create_task(server._serve_after_hello(
             new, WINDOWS, hello, SimpleNamespace(principal=("seat", "dummy"))))
-        merge = asyncio.create_task(server.merge_host_stats("hosta", _sample(2.0)))
+        merge = asyncio.create_task(server.merge_host_stats("test-node", _sample(2.0)))
         await asyncio.wait_for(asyncio.gather(hello, rpc, merge), 1.0)
         assert not mobile_hello.done()
         # Greeting still precedes the new connection's RPC.
@@ -110,7 +110,7 @@ def test_failed_mobile_snapshot_releases_and_cleans_up() -> None:
         assert mobile not in server._clients and mobile not in server._host_stats_clients
         assert mobile not in server._client_send_locks and not mobile_lock.locked()
         await asyncio.wait_for(asyncio.gather(
-            server._serve(new, HELLO), server.merge_host_stats("hosta", _sample(3.0))), 1.0)
+            server._serve(new, HELLO), server.merge_host_stats("test-node", _sample(3.0))), 1.0)
         assert not server._host_stats_order_lock.locked()
         server._unregister_client(new)
 
@@ -127,7 +127,7 @@ def test_cancelled_stalled_greeting_releases_its_send_lock() -> None:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         assert not lock.locked() and not server._host_stats_order_lock.locked()
-        await asyncio.wait_for(server.merge_host_stats("hosta", _sample(4.0)), 1.0)
+        await asyncio.wait_for(server.merge_host_stats("test-node", _sample(4.0)), 1.0)
         server._unregister_client(mobile)
 
     asyncio.run(asyncio.wait_for(run(), 5))
@@ -139,7 +139,7 @@ def test_busy_client_writer_cannot_stall_others_or_reorder_its_replay() -> None:
         # its hello arrives, so its greeting must wait outside the shared lock.
         busy, other = Socket("busy", stall="session.inventory"), Socket("other")
         server, _calls = _setup(busy, other)
-        server._host_stats["hosta"] = {**_sample(1.0), "sampled_at": "2026-12-15T00:00:00Z"}
+        server._host_stats["test-node"] = {**_sample(1.0), "sampled_at": "2026-12-15T00:00:00Z"}
         server._clients.add(busy)
         server._enqueue(busy, "session.inventory", json.dumps({"type": "session.inventory"}))
         await busy.began.wait()
@@ -147,7 +147,7 @@ def test_busy_client_writer_cannot_stall_others_or_reorder_its_replay() -> None:
         hello = asyncio.create_task(server._serve(busy, HELLO))
         await asyncio.sleep(0.01)
         await asyncio.wait_for(asyncio.gather(
-            server.merge_host_stats("hosta", _sample(2.0)), server._serve(other, HELLO)), 1.0)
+            server.merge_host_stats("test-node", _sample(2.0)), server._serve(other, HELLO)), 1.0)
         assert not hello.done()
 
         busy.resume.set()
@@ -171,7 +171,7 @@ def test_stall_alert_names_holder_only_when_the_order_lock_is_stalled(caplog, mo
         server, _calls = _setup(mobile, new)
         # Normal case: greetings and stats without a stall raise no alert.
         await server._serve(mobile, HELLO)
-        await server.merge_host_stats("hosta", _sample(1.0))
+        await server.merge_host_stats("test-node", _sample(1.0))
         await asyncio.sleep(0.1)
         assert "host_stats_order_stall" not in caplog.text
 
@@ -186,7 +186,7 @@ def test_stall_alert_names_holder_only_when_the_order_lock_is_stalled(caplog, mo
         server._dispatch = stalled  # type: ignore[method-assign]
         hello = asyncio.create_task(server._serve(new, HELLO))
         await asyncio.sleep(0)
-        merge = asyncio.create_task(server.merge_host_stats("hosta", _sample(2.0)))
+        merge = asyncio.create_task(server.merge_host_stats("test-node", _sample(2.0)))
         await asyncio.sleep(0.15)
         release.set()
         await asyncio.gather(hello, merge)
@@ -218,10 +218,10 @@ def test_repeated_greetings_on_one_socket_replay_in_order() -> None:
         await busy.began.wait()
         first = asyncio.create_task(server._serve(busy, HELLO))
         await asyncio.sleep(0.01)
-        await server.merge_host_stats("hosta", _sample(1.0))
+        await server.merge_host_stats("test-node", _sample(1.0))
         second = asyncio.create_task(server._serve(busy, HELLO))
         await asyncio.sleep(0.01)
-        await server.merge_host_stats("hosta", _sample(2.0))
+        await server.merge_host_stats("test-node", _sample(2.0))
         busy.resume.set()
         await asyncio.wait_for(asyncio.gather(first, second), 1.0)
         await asyncio.wait_for(_until(lambda: _loads(busy)[-1:] == [2.0]), 1.0)

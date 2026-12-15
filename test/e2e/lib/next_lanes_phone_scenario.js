@@ -31,14 +31,10 @@ async function wait(ctx, expression, label) {
 
 async function questionListOrder(ctx, expectedQuestionIds) {
   await H.openQuestionList(ctx);
-  await wait(ctx, `document.querySelectorAll('.next-question-list-item').length === ${expectedQuestionIds.length}
-    && document.querySelector('.questions-popover.next-questions-list:not([hidden])')`,
+  await wait(ctx, `document.querySelectorAll('.questions-face:not([hidden]) .nq-row').length === ${expectedQuestionIds.length}`,
     'E7 question list exposes its rendered order');
-  const evidence = await ctx.session.eval(`(() => {
-    const list=document.querySelector('.questions-popover.next-questions-list:not([hidden])');
-    return [...(list?.querySelectorAll('.next-question-list-item') || [])]
-      .map(item => item.dataset.questionId || null);
-  })()`);
+  const evidence = await ctx.session.eval(`[...document.querySelectorAll('.questions-face:not([hidden]) .nq-row')]
+    .map(item => item.dataset.questionId || null)`);
   const expectedIds = new Set(expectedQuestionIds);
   check(ctx, 'E7 rendered Questions list contains the exact phone question IDs',
     Array.isArray(evidence) && evidence.length === expectedQuestionIds.length
@@ -46,7 +42,7 @@ async function questionListOrder(ctx, expectedQuestionIds) {
     { renderedQuestionOrder: evidence, expectedQuestionIds });
   const clicked = await ctx.session.click('[aria-label^="Questions"]');
   check(ctx, 'E7 question list closes after reading its rendered order', clicked === true, { clicked });
-  await wait(ctx, '!document.querySelector(\'.questions-popover:not([hidden])\')',
+  await wait(ctx, "document.querySelector('.lanes-card')?.hidden === true",
     'E7 question list closes before lane navigation');
   return evidence;
 }
@@ -109,8 +105,7 @@ async function phoneGeometry(ctx) {
     const assistant=stage?.querySelector('.pane');
     const card=document.querySelector('.lanes-card');
     const lanesScroll=card?.querySelector('.next-lanes-scroll');
-    const popover=document.querySelector('.questions-popover:not([hidden])');
-    const questionList=popover?.classList.contains('next-questions-list') ? popover : null;
+    const questionList=document.querySelector('.questions-face:not([hidden])');
     const dimensions=node => node ? {
       rect:rect(node),clientWidth:node.clientWidth,scrollWidth:node.scrollWidth,
       clientHeight:node.clientHeight,scrollHeight:node.scrollHeight,
@@ -124,7 +119,7 @@ async function phoneGeometry(ctx) {
       assistant:{hidden:assistant?.hidden,rect:rect(assistant)},
       card:{hidden:card?.hidden,alone:card?.classList.contains('alone'),rect:rect(card)},
       lanesScroll:dimensions(lanesScroll),
-      popover:dimensions(popover),questionList:dimensions(questionList),questionListSameNode:questionList === popover,
+      questionList:dimensions(questionList),
       railQuestionCount:document.querySelector('[aria-label^="Questions"]')?.dataset.count || null,
     };
   })()`);
@@ -151,7 +146,6 @@ function assertFullPhoneStage(ctx, label, geometry) {
     && near(stage?.height, viewportHeight - railHeight) && near(stage?.bottom, viewportHeight)
     && geometry.assistant?.hidden === true
     && geometry.card?.hidden === false && geometry.card?.alone === true
-    && geometry.questionListSameNode === true
     && near(card?.left, stage?.left) && near(card?.top, stage?.top)
     && near(card?.right, stage?.right) && near(card?.bottom, stage?.bottom)
     && !!scroll && scroll.scrollWidth === scroll.clientWidth;
@@ -379,53 +373,44 @@ async function phoneScenario(ctx, ownedIds, hooks) {
   await captureScene(ctx, q1.question_id, lane, 'lane', null, memberA, [q1.question_id, q2.question_id], questionOrder);
 
   await H.openQuestionList(ctx);
-  await wait(ctx, `document.querySelectorAll('.next-question-list-item').length === 2
-    && document.querySelector('[aria-label="Questions (2)"]')?.dataset.count === '2'
-    && document.querySelector('.questions-popover.next-questions-list:not([hidden])')`,
+  await wait(ctx, `document.querySelectorAll('.questions-face:not([hidden]) .nq-row').length === 2
+    && document.querySelector('[aria-label="Questions (2)"]')?.dataset.count === '2'`,
     'phone question list and rail count are ready');
   const listEvidence = await ctx.session.eval(`(() => {
-    const popover=document.querySelector('.questions-popover:not([hidden])');
-    const list=popover?.classList.contains('next-questions-list') ? popover : null;
-    const items=[...(list?.querySelectorAll('.next-question-list-item') || [])];
-    const r=popover?.getBoundingClientRect();
-    const lr=list?.getBoundingClientRect();
-    const before=popover?.scrollTop || 0;
-    if (popover) popover.scrollTop=popover.scrollHeight;
-    const scrolled=popover?.scrollTop || 0;
-    if (popover) popover.scrollTop=before;
+    const face=document.querySelector('.questions-face:not([hidden])');
+    const card=document.querySelector('.lanes-card:not([hidden])');
+    const page=face?.querySelector('.nq-page');
+    const rows=[...(face?.querySelectorAll('.nq-row') || [])];
+    const r=card?.getBoundingClientRect();
+    const fr=face?.getBoundingClientRect();
     return {
       railCount:document.querySelector('[aria-label="Questions (2)"]')?.dataset.count || null,
-      ids:items.map(item=>item.dataset.questionId),
-      forms:items.map(item=>!!item.querySelector('.next-question-form')),
+      ids:rows.map(item=>item.dataset.questionId),
       viewport:{width:innerWidth,height:innerHeight},
       railHeight:document.querySelector('.rail')?.getBoundingClientRect().height || null,
       document:{clientWidth:document.documentElement.clientWidth,scrollWidth:document.documentElement.scrollWidth,
         bodyClientWidth:document.body.clientWidth,bodyScrollWidth:document.body.scrollWidth,scrollX},
-      popover:{left:r?.left,top:r?.top,right:r?.right,bottom:r?.bottom,width:popover?.clientWidth,
-        clientHeight:popover?.clientHeight,scrollHeight:popover?.scrollHeight,scrollWidth:popover?.scrollWidth,
-        overflowX:getComputedStyle(popover).overflowX,overflowY:getComputedStyle(popover).overflowY,scrolled},
-      list:{left:lr?.left,right:lr?.right,width:list?.clientWidth,scrollWidth:list?.scrollWidth},
-      listSameNode:list === popover,
+      card:{left:r?.left,top:r?.top,right:r?.right,bottom:r?.bottom,alone:card?.classList.contains('alone')},
+      face:{left:fr?.left,right:fr?.right,bottom:fr?.bottom,width:face?.clientWidth,scrollWidth:face?.scrollWidth},
+      page:{width:page?.clientWidth,scrollWidth:page?.scrollWidth,overflowY:page ? getComputedStyle(page).overflowY : null},
     };
   })()`);
   const ids = listEvidence.ids || [];
-  const popover = listEvidence.popover;
-  const list = listEvidence.list;
-  const listFitsAndScrollsVertically = listEvidence.railCount === '2'
-    && listEvidence.listSameNode === true
+  const card = listEvidence.card;
+  const face = listEvidence.face;
+  const listFits = listEvidence.railCount === '2'
     && ids.length === 2 && ids.includes(q1.question_id) && ids.includes(q2.question_id)
-    && listEvidence.forms.every(Boolean)
     && Number.isFinite(listEvidence.railHeight) && listEvidence.railHeight > 0
     && listEvidence.viewport?.width === PHONE_WIDTH && listEvidence.viewport?.height === PHONE_HEIGHT
     && listEvidence.document?.clientWidth === PHONE_WIDTH && listEvidence.document?.scrollWidth === PHONE_WIDTH
     && listEvidence.document?.bodyClientWidth === PHONE_WIDTH && listEvidence.document?.bodyScrollWidth === PHONE_WIDTH
     && listEvidence.document?.scrollX === 0
-    && popover?.left >= 0 && popover?.top >= listEvidence.railHeight && popover?.right <= PHONE_WIDTH && popover?.bottom <= PHONE_HEIGHT
-    && popover?.scrollWidth === popover?.width && popover?.scrollHeight > popover?.clientHeight
-    && ['auto', 'scroll'].includes(popover?.overflowY) && popover?.scrolled > 0
-    && list?.left >= popover?.left && list?.right <= popover?.right && list?.scrollWidth === list?.width;
-  check(ctx, 'E7 question list fits its popover and scrolls vertically without document or list horizontal overflow',
-    listFitsAndScrollsVertically, listEvidence);
+    && card?.alone === true && card?.left >= 0 && card?.top >= listEvidence.railHeight - 1 && card?.right <= PHONE_WIDTH && card?.bottom <= PHONE_HEIGHT
+    && face?.left >= card?.left && face?.right <= card?.right && face?.scrollWidth === face?.width
+    && listEvidence.page?.scrollWidth === listEvidence.page?.width
+    && ['auto', 'scroll'].includes(listEvidence.page?.overflowY);
+  check(ctx, 'E7 question list fills the phone card and fits without document or list horizontal overflow',
+    listFits, listEvidence);
   const finalGeometry = await phoneGeometry(ctx);
   assertFullPhoneStage(ctx, 'E7 question-list overlay keeps the full phone stage, rail, and hidden assistant', finalGeometry);
 }

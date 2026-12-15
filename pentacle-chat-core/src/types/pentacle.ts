@@ -399,9 +399,74 @@ export interface PentacleNotificationResolution {
 
 export type AgentQuestionResponseMode = 'single_choice' | 'multi_choice' | 'ack' | 'free_text';
 
+export interface PentacleQuestionBlob {
+  sha: string;
+  mime: string;
+  bytes: number;
+}
+
+export interface PentacleQuestionOptionEntry {
+  type: 'number';
+  unit: string;
+  min: number;
+  max: number;
+  step: number;
+  initial: number;
+}
+
 export interface PentacleAgentQuestionOption {
   label: string;
   value: string;
+  description?: string;
+  group?: string;
+  chip?: string;
+  entry?: PentacleQuestionOptionEntry;
+  image?: { blob: PentacleQuestionBlob; alt: string };
+}
+
+export type PentacleQuestionCardKind = 'approval' | 'decision' | 'action' | 'input' | 'check' | 'review';
+
+export type PentacleQuestionCardBlock =
+  | { type: 'amount'; value: string; caption: string }
+  | { type: 'facts'; rows: { label: string; value: string }[] }
+  | { type: 'text'; text: string; label?: string }
+  | { type: 'flag'; text: string }
+  | { type: 'meter'; value: number; cap: number; proposed?: number; caption: string }
+  | { type: 'steps'; items: string[] }
+  | { type: 'list'; style: 'check' | 'bullet'; label: string; items: string[] }
+  | { type: 'link'; label: string; url: string }
+  | { type: 'image'; blob: PentacleQuestionBlob; alt: string; title?: string; lines?: string[] }
+  | { type: 'preview'; title: string; body: string; meta?: string; label?: string };
+
+export interface PentacleQuestionCardInput {
+  type: 'number' | 'text' | 'code';
+  units?: string[];
+  placeholder?: string;
+}
+
+export interface PentacleQuestionCardDesign {
+  project_id: string;
+  design_id: string;
+  revision_id: string;
+  label: string;
+  // Added by the daemon on every delivery: true when this revision is the library's
+  // selected one, false when a newer one is, null when the library cannot be read.
+  current?: boolean | null;
+  screens: { view_id: string; title: string; blob: PentacleQuestionBlob; w: number; h: number }[];
+}
+
+// The optional `card` object of a question envelope. Clients validate it strictly
+// (`parseQuestionCard` in the app) and show the generic card for anything unreadable.
+export interface PentacleQuestionCard {
+  v: 1;
+  kind: PentacleQuestionCardKind;
+  subkind?: string;
+  recommended?: string;
+  deadline?: string;
+  blocks?: PentacleQuestionCardBlock[];
+  blocks_after?: PentacleQuestionCardBlock[];
+  input?: PentacleQuestionCardInput;
+  design?: PentacleQuestionCardDesign;
 }
 
 export interface PentacleAgentQuestionPayload {
@@ -412,6 +477,8 @@ export interface PentacleAgentQuestionPayload {
   state: 'open' | 'answered' | 'expired' | string;
   answer: Record<string, unknown> | null;
   snoozed_until?: string | null;
+  // Unvalidated as delivered; read it with `parseQuestionCard`.
+  card?: unknown;
 }
 
 export interface PentacleNotification {

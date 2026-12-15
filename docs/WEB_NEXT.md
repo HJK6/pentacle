@@ -6,9 +6,11 @@ The new web opens at `/`. Both `/next` and `/next/` redirect there. Dashboard li
 
 Lane inventory uses the existing pushed frames and chat-core normalizer. The additive `cc.workLanesShow` bridge supplies complete lane, goal and member details; `renderer/next/lane_reads.js` validates pagination and holds replies only at the current inventory revision. Inventory pushes mostly change presence and working counts, which `detail_revision` excludes, so a held or failed read is read again only when the revision changes or once its result is ten minutes old (worked time is outside the revision too). The host may reuse an unchanged-revision detail reply for up to thirty minutes. Failed reads remain explicit and Retry reads at once. The lanes view model uses the pinned mobile readability helper, preserves daemon order for lanes without a road, and never infers absent membership from incomplete data.
 
-The questions view consumes the existing notification list and frames, answer operation and prompt reconciliation. Its renderer places a spec question only with positive lane membership, keeps uncertain answers from being sent twice, and reads stored answers for the spec's “You said” line. Eligible forms offer Skip, which sends the reserved text as a choice question’s custom text or a free-text question’s text. A selected answer can include a note in the same submission; both are displayed on its receipt and stored answer. The shared durable-question model supplies the current and next views; transcript name links are limited to unambiguous known lane and goal titles.
+The questions view consumes the existing notification list and frames, answer operation and prompt reconciliation. Its renderer places a spec question only with positive lane membership, keeps uncertain answers from being sent twice, and reads stored answers for the spec's “You said” line. Eligible forms offer Skip, which sends the reserved text as a choice question’s custom text or a free-text question’s text. A selected answer can include a note in the same submission; both are displayed on its receipt and stored answer. The shared durable-question model supplies the current and next views; transcript name links are limited to unambiguous known lane and goal titles. The question mark opens Questions as a card, a second face of the Lanes seat: it lists the waiting questions by title and shows one at a time, drawn as its typed card when it carries one (see “Web” in [typed_question_cards.md](typed_question_cards.md)). A question without a card, or with one this build cannot read, is drawn with the plain form inside the same card.
 
 Design and later dashboards use the layout module's `dash` card. The dashboard supplies its own header, including full screen and close. On a phone the layout presents one main pane and hides the full-screen control. Opening Design fetches the current catalog, then checks it every ten seconds with the last entity tag. Home refreshes in place. An open board offers the newly published version with Show and keeps the camera and the current screen when available. Reload is in the title menu and phone pull-down refreshes Home.
+
+Design's Home bar holds the title, one project filter and search. The filter lists All projects and every project with designs, alphabetically with counts, and gains a Find a project field past eight projects. Unfiltered, Home shows a single row of the most recently changed designs, then one card per project, newest first; choosing a card sets the filter. Below 860 px of card width, and in the app, search is a button that swaps the bar for the field. Back, Escape from a board and a vanished design keep the filter, the project's name on a board sets it, and Escape on Home clears it with any search. The filter is not in the address. Home is built on the shared `renderer/next/dashboard_home.js`.
 
 The workspace addresses are `/next/design`, `/next/design/<project>/<design>` and `/next/design/<project>/<design>/<screen>`. The app's Design-only page uses the same forms under `/next/embed/design`. This page requires the web host's Tailscale identity mode, uses cosmic and phone controls at every width, and loads the catalog and media from that host. Both entries use the shared viewer and replace the current address as the reader navigates. The shared path builder comes from `HJK6/pentacle-chat-core` release `b486edfbcb7c03a8e847dd5097d9a5e7100af69b`. Prepared screens keep their opaque frame sandbox.
 
@@ -186,8 +188,7 @@ MIC panel and its preference are separate.
 Native thumbs are quiet at rest and clearer on hover or for 900 ms after
 scrolling. They widen under the pointer and take the theme accent when
 dragged. Conversations reserve equal gutters to avoid shifting; lists and
-message fields have a narrower bar. Design tabs keep their hidden scrollbar
-and terminals keep their existing scroller.
+message fields have a narrower bar. Terminals keep their existing scroller.
 
 ## Pictures beside their chat
 
@@ -200,6 +201,8 @@ choosing a chat from the rail ends the picture arrangement. When room is
 tight the picture is in front and the chat waits behind it. The full-screen
 control is available only at 600 CSS pixels and above; Escape leaves full
 screen. Lanes retain their own state.
+
+The Lanes seat has two faces, Lanes and Questions. The question mark opens it on Questions and the Lanes button opens it on Lanes; each replaces the other in place, and pressing the button of the face that is showing closes the seat. Each face keeps its place while the other shows or the seat is closed. The seat takes no extra width and the layout module has no extra seat. After a reload the seat shows Lanes.
 
 Ordinary images use the existing attachment read and stay separate from typed
 Design previews, which take over the same slot. Ordinary Markdown links,
@@ -223,8 +226,8 @@ A desktop host can expose `window.pentacleShell` in the top-level page before
 Send navigation before showing, with both delivered in order. Send showing
 false before hiding, reloading, or replacing a destination. The page starts
 hidden for read tracking and waits for a showing signal and a visible frame.
-Only the exposed chat can be marked seen, and the Messages and Questions
-lists protect the chat behind them. The shell badge counts chats plus the
+Only the exposed chat can be marked seen, and the Messages
+list protects the chat behind it. A `questions` navigation opens the Lanes seat on Questions, and `lanes` opens it on Lanes, each swapping the face when the other is showing. The shell badge counts chats plus the
 Assistant. Questions have their own count.
 
 The bridge is inactive in an ordinary browser, where seen marks still follow

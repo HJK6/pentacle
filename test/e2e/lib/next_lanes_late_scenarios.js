@@ -7,6 +7,7 @@ const {
   installLaneBridge,
   laneDetailVersions,
   notificationFor,
+  openQuestion,
   openQuestionList,
   QUESTION_PREFIX,
   reconnectAndReplaceSubscription,
@@ -34,14 +35,19 @@ const {
   e9MovedRevisionFixture,
 } = require('./next_lanes_fixtures');
 
-const IDENTITY_RETRY = '.next-question-list-heading > button.next-question-retry';
+const IDENTITY_RETRY = '[data-testid="next-question-identity-retry"]';
 
 function questionIdForKey(key) {
   return `${QUESTION_PREFIX}${String(key).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 }
 
 function questionSelector(questionId) {
-  return `.next-question-list-item[data-question-id=${JSON.stringify(questionId)}]`;
+  return `.questions-face .nq-page[data-question-id=${JSON.stringify(questionId)}]`;
+}
+
+// The Questions card shows one question at a time, so every read of a question's own page shows it first.
+function showQuestion(session, questionId) {
+  return openQuestion({ session, timeoutMs: 30000 }, questionId);
 }
 
 function check(report, label, condition, evidence) {
@@ -51,14 +57,15 @@ function check(report, label, condition, evidence) {
 }
 
 async function questionEvidence(session, questionId) {
+  await showQuestion(session, questionId);
   const selector = questionSelector(questionId);
   return session.eval(`(() => {
     const row = document.querySelector(${JSON.stringify(selector)});
     if (!row) return null;
-    const link = row.querySelector('.next-question-heading-link');
+    const link = row.querySelector('.nq-source .next-question-heading-link');
     return {
       visible: !row.closest('[hidden]'),
-      ownTitle: row.querySelector('.next-question-heading-title')?.textContent || null,
+      ownTitle: row.querySelector('.nq-source') ? null : row.querySelector('.nq-title')?.textContent || null,
       linkTitle: link?.textContent.trim() || null,
       laneTitle: link?.querySelector('.next-question-lane-title')?.textContent || null,
       goalTitle: link?.querySelector('.next-question-goal-title')?.textContent || null,
@@ -70,6 +77,13 @@ async function questionEvidence(session, questionId) {
       sendDisabled: row.querySelector('.next-question-send')?.disabled ?? true,
     };
   })()`);
+}
+
+// One question page shows at a time, so the evidence is read one question after another.
+async function questionEvidenceAll(session, questionIds) {
+  const rows = [];
+  for (const questionId of questionIds) rows.push(await questionEvidence(session, questionId));
+  return rows;
 }
 
 async function visibleGoalMemberRows(session) {
@@ -137,20 +151,20 @@ async function startQuestionHeadingObserver(session, questionIds) {
     const previous = new Map();
     const capture = phase => {
       const seen = new Set();
-      for (const row of document.querySelectorAll('.next-question-list-item, .next-question-card')) {
+      for (const row of document.querySelectorAll('.questions-face .nq-page, .next-question-card')) {
         const questionId = row.dataset.questionId;
         if (!ids.has(questionId)) continue;
-        const surface = row.classList.contains('next-question-list-item') ? 'list' : 'card';
+        const surface = row.classList.contains('nq-page') ? 'list' : 'card';
         const key = questionId + ':' + surface;
-        const heading = row.querySelector('.next-question-list-heading') || row.querySelector('.next-question-about');
+        const heading = row.querySelector('.nq-source') || row.querySelector('.next-question-about');
         const state = {
           questionId,
           surface,
           present: true,
           visible: !row.closest('[hidden]'),
           headingText: heading?.textContent?.trim() || null,
-          ownTitle: row.querySelector('.next-question-heading-title')?.textContent?.trim() || null,
-          linkText: row.querySelector('.next-question-heading-link')?.textContent?.trim() || null,
+          ownTitle: row.querySelector('.nq-source') ? null : row.querySelector('.nq-title')?.textContent?.trim() || null,
+          linkText: row.querySelector('.nq-source .next-question-heading-link')?.textContent?.trim() || null,
           chatLink: !!row.querySelector('.next-question-chat-link'),
           retry: !!row.querySelector(${JSON.stringify(IDENTITY_RETRY)}),
         };
@@ -313,7 +327,7 @@ async function hasOpenQuestionsControl(session, count) {
 }
 
 async function closeQuestionList(session) {
-  const open = await session.eval("document.querySelector('[aria-label^=Questions]')?.classList.contains('open') || false");
+  const open = await session.eval("!!document.querySelector('.questions-face:not([hidden])') && document.querySelector('.lanes-card')?.hidden === false");
   if (open) await session.click('[aria-label^="Questions"]');
 }
 
@@ -584,6 +598,7 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
       && offPreviewFailed.hasForm && offPreviewFailed.hasSend && offPreviewFailed.optionCount > 0,
     { previewFailed, offPreviewFailed });
   for (const questionId of ids.slice(0, 2)) {
+    await showQuestion(session, questionId);
     const row = questionSelector(questionId);
     const send = `${row} .next-question-send`;
     await session.click(`${row} .next-question-option`);
@@ -667,6 +682,7 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
       && !afterWaitPreview.isChatLink && !afterWaitOffPreview.isChatLink,
     { afterWaitPreview, afterWaitOffPreview, callsBeforeFlush, callsAfterFlush });
 
+  await showQuestion(session, ids[2]);
   const noLaneSelector = questionSelector(ids[2]);
   await session.click(`${noLaneSelector} .next-question-option`);
   await session.click(`${noLaneSelector} .next-question-send`);
@@ -715,18 +731,16 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
       && rootAfterRetry.attention[1]?.reason === blockedReason(l11.goals.find(goal => goal.title === 'Fixture goal 1')),
     rootAfterRetry);
 
-  await openQuestionList(ctx);
+  await showQuestion(session, ids[1]);
   const offPreviewRetry = `${questionSelector(ids[1])} ${IDENTITY_RETRY}`;
   await session.waitFor(`!!document.querySelector(${JSON.stringify(offPreviewRetry)})`, { timeoutMs: ctx.timeoutMs });
   const callsBeforeQuestionRetry = callsAfterRootRetry.length;
   await session.click(offPreviewRetry);
   await session.waitFor(`window.__nextLanes.calls.filter(call => call.laneId === ${JSON.stringify(L11_ID)}).length > ${callsBeforeQuestionRetry}`, { timeoutMs: ctx.timeoutMs });
-  await session.waitFor(`(() => {
-    const first=document.querySelector(${JSON.stringify(questionSelector(ids[0]))});
-    const second=document.querySelector(${JSON.stringify(questionSelector(ids[1]))});
-    return first?.querySelector('.next-question-goal-title')?.textContent === ${JSON.stringify(previewGoal.title)}
-      && second?.querySelector('.next-question-goal-title')?.textContent === ${JSON.stringify(offPreviewGoal.title)};
-  })()`, { timeoutMs: ctx.timeoutMs });
+  for (const [id, goal] of [[ids[0], previewGoal], [ids[1], offPreviewGoal]]) {
+    await showQuestion(session, id);
+    await session.waitFor(`document.querySelector(${JSON.stringify(questionSelector(id))})?.querySelector('.next-question-goal-title')?.textContent === ${JSON.stringify(goal.title)}`, { timeoutMs: ctx.timeoutMs });
+  }
   const expectedQuestionGoalOrder = [previewGoal, offPreviewGoal].sort((a, b) => a.pos - b.pos).map(goal => goal.title);
   await session.waitFor(`(() => {
     const row=document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-row');
@@ -754,6 +768,7 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
       && rootWithQuestions.more === '+8 more',
     rootWithQuestions);
 
+  await showQuestion(session, ids[1]);
   await session.click(`${questionSelector(ids[1])} .next-question-heading-link`);
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec'", { timeoutMs: ctx.timeoutMs });
   await selectQuestionCard(session, ids[1], ctx.timeoutMs);
@@ -990,7 +1005,7 @@ async function runDataEvidence(ctx, { ownedIds, hooks }) {
     { forwardedParkedNotification, callbackEvents });
   await waitForQuestionRows(ctx, seeded);
 
-  const beforeFrame = await Promise.all(ids.map(id => questionEvidence(session, id)));
+  const beforeFrame = await questionEvidenceAll(session, ids);
   check(report, 'E9(b): with the question list delivered and inventory withheld, every spec question keeps its own title',
     beforeFrame.every((item, index) => item?.ownTitle === [
       'Synthetic parked ninth-member question',
@@ -1089,7 +1104,7 @@ async function verifyE9Placement(ctx, fixture) {
   const { ids, parked, ordinary, lateB, hidden, l11A, l11B, movedLane, movedSpecId, lateSpecId, lateGoalId } = fixture;
   const [parkedQuestionId, , lateQuestionId, , movedQuestionId] = ids;
   const movedLaneId = movedLane.inventory.lane_id;
-  const afterFirstFrame = await Promise.all(ids.map(id => questionEvidence(session, id)));
+  const afterFirstFrame = await questionEvidenceAll(session, ids);
   const producerListedAfterFrame = await session.eval(`(window.PentacleChatStore?.getState?.()?.sessions || [])
     .some(row => row?.stream_id === ${JSON.stringify(PRODUCER)})`);
   check(report, 'E9(b): the omitted-lane question producer remains a listed chat after the truncated frame',
@@ -1115,6 +1130,7 @@ async function verifyE9Placement(ctx, fixture) {
       && releasedParked.requestedRevision === REVISION_A && releasedParked.answeredRevision === REVISION_A
       && releasedParked.frameProcessed === true,
     flushReceipt(releasedParked));
+  await showQuestion(session, parkedQuestionId);
   await session.waitFor(`!!document.querySelector(${JSON.stringify(`${questionSelector(parkedQuestionId)} .next-question-heading-link .next-question-goal-title`)})`, { timeoutMs: ctx.timeoutMs });
   const afterParkedRead = await questionEvidence(session, parkedQuestionId);
   check(report, 'E9(a): after the parked lane members read, the ninth-member question is headed by its lane and goal',
@@ -1125,6 +1141,7 @@ async function verifyE9Placement(ctx, fixture) {
 
   const laterFrame = truncatedInventoryFrame([parked, ordinary, lateB], hidden);
   const laterFrameReceipt = await emitInventory(session, laterFrame);
+  await showQuestion(session, ids[2]);
   await session.waitFor(`!!document.querySelector(${JSON.stringify(`${questionSelector(ids[2])} .next-question-heading-link .next-question-goal-title`)})`, { timeoutMs: ctx.timeoutMs });
   const laterFrameEvidence = await laneBridgeEvidence(session);
   const normalizedLateB = normalizedLane(laterFrameEvidence, ORDINARY_B_ID);
@@ -1266,8 +1283,8 @@ async function verifyE9Placement(ctx, fixture) {
   async function releaseObservedPage(label, laneId, revision, goalId = null) {
     const match = { laneId, revision, goalId, membersLimit: 32 };
     const ownTitle = 'Synthetic revision-moved question';
-    await openQuestionList(ctx);
-    const headingSelector = `.questions-popover:not([hidden]) ${questionSelector(movedQuestionId)} .next-question-list-heading`;
+    await showQuestion(session, movedQuestionId);
+    const headingSelector = `${questionSelector(movedQuestionId)} .nq-title`;
     await session.waitFor(`!!document.querySelector(${JSON.stringify(headingSelector)})`, { timeoutMs: ctx.timeoutMs });
     await session.eval(`document.querySelector(${JSON.stringify(headingSelector)}).scrollIntoView({ block: 'nearest' })`);
     const before = await questionEvidence(session, movedQuestionId);
@@ -1472,6 +1489,7 @@ async function verifyE9Placement(ctx, fixture) {
       && releasedCurrentLane.requestedRevision === REVISION_B
       && releasedCurrentLane.answeredRevision === REVISION_B && releasedCurrentLane.frameProcessed === true,
     flushReceipt(releasedCurrentLane));
+  await showQuestion(session, movedQuestionId);
   await session.waitFor(`!!document.querySelector(${JSON.stringify(`${questionSelector(movedQuestionId)} .next-question-heading-link .next-question-goal-title`)})`, { timeoutMs: ctx.timeoutMs });
   const movedAtB = await questionEvidence(session, movedQuestionId);
   check(report, 'E9(d): after B member evidence lands, the moved question is headed by its new lane and goal',
@@ -1519,7 +1537,7 @@ async function verifyE9Placement(ctx, fixture) {
   const excludedAfterAllReads = await questionEvidence(session, ids[3]);
   const finalFrameEvidence = await currentFrameEvidence(session);
   const finalBridgeEvidence = await laneBridgeEvidence(session);
-  const finalQuestionEvidence = await Promise.all(ids.map(id => questionEvidence(session, id)));
+  const finalQuestionEvidence = await questionEvidenceAll(session, ids);
   const requiredReadTargets = [
     [PARKED_ID, REVISION_A],
     [L11_ID, REVISION_A],

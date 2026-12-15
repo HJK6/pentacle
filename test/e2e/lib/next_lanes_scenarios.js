@@ -64,7 +64,13 @@ async function install(ctx, hooks, width, lanes, frame, options = {}) {
 
 async function openList(ctx, count) {
   await H.openQuestionList(ctx);
-  await wait(ctx, `document.querySelectorAll('.next-question-list-item').length === ${count}`, `question list with ${count} entries`);
+  await wait(ctx, `document.querySelectorAll('.questions-face .nq-row').length === ${count}`, `question list with ${count} entries`);
+}
+
+// The seat's Lanes face keeps its place while Questions shows; the Lanes button returns to it.
+async function backToLanes(ctx) {
+  await ctx.session.click('[aria-label="Lanes"]');
+  await wait(ctx, "!document.querySelector('.lanes-face').hidden && !document.querySelector('.lanes-card').hidden", 'the Lanes face returns');
 }
 
 function rowSelector(laneId) {
@@ -94,23 +100,25 @@ async function stopState(ctx) {
 }
 
 async function listItem(ctx, id) {
+  await H.openQuestion(ctx, id);
   return ctx.session.eval(`(() => {
-    const row = document.querySelector('.next-question-list-item[data-question-id="${id}"]');
+    const row = document.querySelector('.questions-face .nq-page[data-question-id="${id}"]');
     if (!row) return null;
-    const heading = row.querySelector('.next-question-list-heading');
+    const heading = row.querySelector('.nq-source');
     return {text:heading?.textContent.trim() || '', link:!!heading?.querySelector('button'),
       icon:!!heading?.querySelector('svg'), lane:heading?.querySelector('.next-question-lane-title')?.textContent.trim() || '',
       boldLane:!!heading?.querySelector('strong.next-question-lane-title'),
       goal:heading?.querySelector('.next-question-goal-title')?.textContent.trim() || '',
-      own:heading?.querySelector('.next-question-heading-title')?.textContent.trim() || '',
+      own:heading ? '' : row.querySelector('.nq-title')?.textContent.trim() || '',
       chat:heading?.querySelector('.next-question-chat-link')?.textContent.trim() || '',
-      retry:!!heading?.querySelector('.next-question-retry'), form:!!row.querySelector('.next-question-form'),
+      retry:!!row.querySelector('[data-testid="next-question-identity-retry"]'), form:!!row.querySelector('.next-question-form'),
       options:row.querySelectorAll('.next-question-option').length};
   })()`);
 }
 
 async function questionIds(ctx) {
-  return ctx.session.eval("[...document.querySelectorAll('.next-question-list-item')].map(row=>row.dataset.questionId)");
+  await H.openQuestionList(ctx);
+  return ctx.session.eval("[...document.querySelectorAll('.questions-face .nq-row')].map(row=>row.dataset.questionId)");
 }
 
 async function cleanupRun(ctx, ownedIds, hooks, primaryError) {
@@ -536,9 +544,9 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
   await ctx.session.click('[aria-label^="Questions"]');
   await wait(ctx, `(() => {
     const button=document.querySelector('[aria-label^="Questions"]');
-    const popover=document.querySelector('.popover.questions-popover');
-    return !!button && !button.classList.contains('open') && !!popover?.hidden && popover.childElementCount === 0;
-  })()`, 'startup question popover closes, empties, and becomes inactive before lane placement staging');
+    const card=document.querySelector('.lanes-card');
+    return !!button && !!card?.hidden;
+  })()`, 'startup Questions card closes before lane placement staging');
 
   await H.installLaneBridge(ctx, { frame: F.inventoryFrame([l11Frame, ordinary, noGoalWithQuestion, F.makeQuietLane()]),
     versions: H.laneDetailVersions(lanes),
@@ -568,7 +576,8 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
     && !orphanBeforeReads.link && !orphanBeforeReads.retry, orphanBeforeReads);
   const releasedGoals = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:1})`);
   check(ctx, 'the capped preview goals read is explicitly released', releasedGoals === true, { releasedGoals });
-  await wait(ctx, `!!document.querySelector('.next-question-list-item[data-question-id="${previewQ.question_id}"] .next-question-heading-link .next-question-goal-title')`, 'preview question placement');
+  await H.openQuestion(ctx, previewQ.question_id);
+  await wait(ctx, `!!document.querySelector('.questions-face .nq-page[data-question-id="${previewQ.question_id}"] .next-question-heading-link .next-question-goal-title')`, 'preview question placement');
 
   await wait(ctx, `window.__nextLanes.pending.some(item=>item.laneId===${sel(F.L11_ID)} && Number(item.options.membersLimit)===32)`, 'off-preview L11 member read held');
   const ids = await questionIds(ctx);
@@ -596,18 +605,19 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
   check(ctx, 'orphan spec question keeps its own title without Retry after read evidence', listOrphan?.own === 'Synthetic unplaced question'
     && !listOrphan.link && !listOrphan.retry, listOrphan);
   const formStates = [];
-  for (const q of questions) formStates.push(await ctx.session.eval(`(() => {
-    const row=document.querySelector('.next-question-list-item[data-question-id="${q.question_id}"]');
+  for (const q of questions) { await H.openQuestion(ctx, q.question_id); formStates.push(await ctx.session.eval(`(() => {
+    const row=document.querySelector('.questions-face .nq-page[data-question-id="${q.question_id}"]');
     return !!row?.querySelector('.next-question-form') && !!row?.querySelector('.next-question-send')
       && !!row.querySelector('.next-question-skip') && !row.querySelector('[aria-label*="Voice"],button[class*="voice"]');
-  })()`));
+  })()`)); }
   check(ctx, 'all seven representative questions have a live answer form and Skip and no voice control', formStates.every(Boolean),
-    await ctx.session.eval(`(() => ({forms:document.querySelectorAll('.next-question-list-item .next-question-form').length,
+    await ctx.session.eval(`(() => ({forms:document.querySelectorAll('.questions-face .next-question-form').length,
       controls:document.querySelectorAll('.next-question-skip,[aria-label*="Voice"],button[class*="voice"]').length}))()`));
 
   const releasedMembers = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:32})`);
   check(ctx, 'the held L11 member page is explicitly released', releasedMembers === true, { releasedMembers });
-  await wait(ctx, `!!document.querySelector('.next-question-list-item[data-question-id="${offQ.question_id}"] .next-question-heading-link .next-question-goal-title')`, 'off-preview question placement held');
+  await H.openQuestion(ctx, offQ.question_id);
+  await wait(ctx, `!!document.querySelector('.questions-face .nq-page[data-question-id="${offQ.question_id}"] .next-question-heading-link .next-question-goal-title')`, 'off-preview question placement held');
   await wait(ctx, `window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)} && Number(call.options.membersLimit)===32).every(call=>call.status==='resolved')`, 'all L11 membership pages accepted');
   const placedOff = await listItem(ctx, offQ.question_id);
   check(ctx, 'off-preview question receives its lane and goal after member pages are held', placedOff?.lane === l11.inventory.title
@@ -619,18 +629,21 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
 
   // Every form is exercised by selecting and unselecting its first option.
   for (const question of questions) {
-    const option = `.next-question-list-item[data-question-id="${question.question_id}"] .next-question-option`;
+    await H.openQuestion(ctx, question.question_id);
+    const option = `.questions-face .nq-page[data-question-id="${question.question_id}"] .next-question-option`;
     await ctx.session.click(option);
-    const enabled = await ctx.session.eval(`!document.querySelector(${sel(`.next-question-list-item[data-question-id="${question.question_id}"] .next-question-send`)}).disabled`);
+    const enabled = await ctx.session.eval(`!document.querySelector(${sel(`.questions-face .nq-page[data-question-id="${question.question_id}"] .next-question-send`)}).disabled`);
     await ctx.session.click(option);
-    const disabled = await ctx.session.eval(`document.querySelector(${sel(`.next-question-list-item[data-question-id="${question.question_id}"] .next-question-send`)}).disabled`);
+    const disabled = await ctx.session.eval(`document.querySelector(${sel(`.questions-face .nq-page[data-question-id="${question.question_id}"] .next-question-send`)}).disabled`);
     check(ctx, `question ${question.question_id} form accepts and clears a choice`, enabled && disabled, { enabled, disabled });
   }
-  check(ctx, 'question list contains Skip and no voice controls', await ctx.session.eval('!!document.querySelector(".next-questions-list .next-question-skip") && !document.querySelector(".next-questions-list [aria-label*=Voice],.next-questions-list button[class*=voice]")'));
+  check(ctx, 'question list contains Skip and no voice controls', await ctx.session.eval('!!document.querySelector(".questions-face .next-question-skip") && !document.querySelector(".questions-face [aria-label*=Voice],.questions-face button[class*=voice]")'));
 
-  await ctx.session.click('.next-lanes-close');
-  await openList(ctx, 103);
+  await H.openQuestionList(ctx);
+  await ctx.session.click('.questions-face .nq-close');
   const cardClosedBeforeGoalNavigation = await ctx.session.eval('document.querySelector(".lanes-card")?.hidden === true');
+  await openList(ctx, 103);
+  await H.openQuestion(ctx, goalQ.question_id);
   await ctx.session.click(`.next-question-heading-link[data-testid="next-question-heading-${goalQ.question_id}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-spec-title')?.textContent === ${sel(goalQuestionMember.title)}`, 'goal heading opens its fixture-titled spec after lanes card was closed');
   await wait(ctx, `!!document.querySelector('.next-lanes-scroll .next-question-card[data-question-id="${goalQ.question_id}"]')`, 'goal question card mounts at spec level');
@@ -639,11 +652,11 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
   check(ctx, 'goal question card has an answer form with Skip and without voice controls', goalCardControls);
   check(ctx, 'goal heading opens its spec after the lanes card was closed', cardClosedBeforeGoalNavigation
     && await ctx.session.eval(`!document.querySelector('.lanes-card').hidden && document.querySelector('.next-lanes-scroll').dataset.level==='spec'`));
-  await ctx.session.click('[aria-label^="Questions"]');
-  await wait(ctx, "!!document.querySelector('.next-questions-list')", 'question list reopens');
-  await ctx.session.click('.next-lanes-close');
+  await H.openQuestionList(ctx);
+  await ctx.session.click('.questions-face .nq-close');
   const cardClosedBeforeNoGoalNavigation = await ctx.session.eval('document.querySelector(".lanes-card")?.hidden === true');
   await openList(ctx, 103);
+  await H.openQuestion(ctx, laneQ.question_id);
   await ctx.session.click(`.next-question-heading-link[data-testid="next-question-heading-${laneQ.question_id}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-spec-title')?.textContent === ${sel(noGoalQuestionMember.title)}
     && !document.querySelector('.lanes-card').hidden`, 'no-goal heading opens the visible lanes card at its spec');
@@ -652,11 +665,11 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
     && !!card.querySelector('.next-question-skip') && !card.querySelector('[aria-label*="Voice"],button[class*="voice"]')})()`));
   check(ctx, 'no-goal heading opens its spec after the lanes card was closed', cardClosedBeforeNoGoalNavigation
     && await ctx.session.eval(`!document.querySelector('.lanes-card').hidden && document.querySelector('.next-lanes-scroll').dataset.level==='spec'`));
-  await ctx.session.click('[aria-label^="Questions"]');
-  await wait(ctx, "!!document.querySelector('.next-questions-list')", 'question list reopens');
-  await ctx.session.click('.next-lanes-close');
+  await H.openQuestionList(ctx);
+  await ctx.session.click('.questions-face .nq-close');
   const cardClosedBeforePreviewNavigation = await ctx.session.eval('document.querySelector(".lanes-card")?.hidden === true');
   await openList(ctx, 103);
+  await H.openQuestion(ctx, previewQ.question_id);
   await ctx.session.click(`.next-question-heading-link[data-testid="next-question-heading-${previewQ.question_id}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-spec-title')?.textContent === ${sel(previewQuestionMember.title)}
     && !document.querySelector('.lanes-card').hidden`, 'preview question opens the visible lanes card at its spec');
@@ -664,11 +677,11 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
     && !!card.querySelector('.next-question-skip') && !card.querySelector('[aria-label*="Voice"],button[class*="voice"]')})()`);
   check(ctx, 'previewed uncapped question card opens visibly with a form and Skip and no voice control', cardClosedBeforePreviewNavigation && previewCardOk
     && await ctx.session.eval(`!document.querySelector('.lanes-card').hidden && document.querySelector('.next-lanes-scroll').dataset.level==='spec'`));
-  await ctx.session.click('[aria-label^="Questions"]');
-  await wait(ctx, "!!document.querySelector('.next-questions-list')", 'question list reopens');
-  await ctx.session.click('.next-lanes-close');
+  await H.openQuestionList(ctx);
+  await ctx.session.click('.questions-face .nq-close');
   const cardClosedBeforeOffPreviewNavigation = await ctx.session.eval('document.querySelector(".lanes-card")?.hidden === true');
   await openList(ctx, 103);
+  await H.openQuestion(ctx, offQ.question_id);
   await ctx.session.click(`.next-question-heading-link[data-testid="next-question-heading-${offQ.question_id}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-spec-title')?.textContent === ${sel(offPreviewQuestionMember.title)}
     && !document.querySelector('.lanes-card').hidden`, 'off-preview question opens the visible lanes card at its spec');
@@ -676,21 +689,19 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
     && !!card.querySelector('.next-question-skip') && !card.querySelector('[aria-label*="Voice"],button[class*="voice"]')})()`);
   check(ctx, 'off-preview question card opens visibly with a form and Skip and no voice control', cardClosedBeforeOffPreviewNavigation && offCardOk
     && await ctx.session.eval(`!document.querySelector('.lanes-card').hidden && document.querySelector('.next-lanes-scroll').dataset.level==='spec'`));
-  await ctx.session.click('[aria-label^="Questions"]');
-  await wait(ctx, "!!document.querySelector('.next-questions-list')", 'question list reopens');
-  await ctx.session.click('.next-lanes-close');
+  await H.openQuestionList(ctx);
+  await ctx.session.click('.questions-face .nq-close');
   await openList(ctx, 103);
-  const chatRow = `.next-question-list-item[data-question-id="${chatQ.question_id}"] .next-question-chat-link`;
+  await H.openQuestion(ctx, chatQ.question_id);
+  const chatRow = `.questions-face .nq-page[data-question-id="${chatQ.question_id}"] .next-question-chat-link`;
   check(ctx, 'listed chat heading is available after closing lanes', await ctx.session.click(chatRow));
   await wait(ctx, "!document.querySelector('.card').hidden && document.querySelector('.card .thread-inner').dataset.streamId==='local:web-gate-1'", 'listed chat heading opens its chat');
   check(ctx, 'no-spec listed-chat heading opens that chat', true);
   await openList(ctx, 103);
-  check(ctx, 'no-spec unlisted chat and orphan spec never link to the chat', await ctx.session.eval(`(() => {
-    const a=document.querySelector('.next-question-list-item[data-question-id="${unlistedQ.question_id}"] .next-question-list-heading');
-    const b=document.querySelector('.next-question-list-item[data-question-id="${orphanQ.question_id}"] .next-question-list-heading');
-    return !!a?.querySelector('.next-question-heading-title') && !a.querySelector('button')
-      && !!b?.querySelector('.next-question-heading-title') && !b.querySelector('button');
-  })()`));
+  const unlistedPage = await listItem(ctx, unlistedQ.question_id);
+  const orphanPage = await listItem(ctx, orphanQ.question_id);
+  check(ctx, 'no-spec unlisted chat and orphan spec never link to the chat', !!unlistedPage?.own && !unlistedPage.link
+    && !!orphanPage?.own && !orphanPage.link, { unlistedPage, orphanPage });
 }
 
 async function nextQuestionSkipRun(ctx, ownedIds, hooks) {
@@ -699,12 +710,13 @@ async function nextQuestionSkipRun(ctx, ownedIds, hooks) {
   await install(ctx, hooks, 1440, [], F.inventoryFrame([]));
   await openList(ctx, 2);
   for (const [q, field] of [[choice, 'custom_text'], [free, 'text']]) {
-    const row = `.next-question-list-item[data-question-id="${q.question_id}"]`;
+    await H.openQuestion(ctx, q.question_id);
+    const row = `.questions-face .nq-page[data-question-id="${q.question_id}"]`;
     check(ctx, `skip control exists for ${field}`, await ctx.session.eval(`!!document.querySelector(${sel(row+' .next-question-skip')})`));
     const order = await ctx.session.eval(`(() => { const r=document.querySelector(${sel(row)}); const a=r.querySelector('.next-question-skip').getBoundingClientRect(); const b=r.querySelector('.next-question-send').getBoundingClientRect(); return a.left < b.left && a.height === 32; })()`);
     check(ctx, `skip control placed for ${field}`, order);
     await ctx.session.click(`${row} .next-question-skip`);
-    await wait(ctx, `document.querySelector(${sel(row+' .next-question-skipped-label')})?.textContent === 'Skipped'`, 'skip receipt');
+    await wait(ctx, `document.querySelector(${sel(row+' .nq-done-label')})?.textContent === 'Skipped'`, 'skip receipt');
     const stored = await fixtureRequest(ctx.runtime, H.PRODUCER, {type:'prompt.status', question_id:q.question_id});
     check(ctx, `skip stored for ${field}`, stored?.question?.state === 'answered' && stored.question.answer?.[field] === 'Skipped by operator' && !stored.question.answer?.selections?.length, stored?.question?.answer);
     const awaited = await fixtureRequest(ctx.runtime, H.PRODUCER, {type:'notification.await', notification_id:q.notification_id, timeout:1});
@@ -719,8 +731,8 @@ async function nextQuestionNoteRun(ctx, ownedIds, hooks) {
   const q = await H.seedQuestion(ctx, ownedIds, { key:'note', specId, title:'Answer with note', options:[{label:'Keep', value:'keep'}, {label:'Change', value:'change'}] });
   const lane = F.makeOrdinaryLane({laneId:F.ORDINARY_A_ID, title:'Fixture note lane', goalTitle:'Fixture note goal', memberCount:4, questionSpecIds:[specId], questionIdsBySpec:{[specId]:[q.question_id]}});
   await install(ctx, hooks, 1440, [lane], F.inventoryFrame([lane]));
-  await openList(ctx, 1);
-  const row = `.next-question-list-item[data-question-id="${q.question_id}"]`;
+  await H.openQuestion(ctx, q.question_id);
+  const row = `.questions-face .nq-page[data-question-id="${q.question_id}"]`;
   await ctx.session.click(`${row} .next-question-option`);
   check(ctx, 'note field is named after selection', await ctx.session.eval(`document.querySelector(${sel(row+' .next-question-own')})?.getAttribute('aria-label') === 'Add a note'`));
   await realPointerClick(ctx, `${row} .next-question-own`);
@@ -797,11 +809,11 @@ async function nextQuestionAnswerRun(ctx, ownedIds, hooks) {
   const secondPreset = await ctx.session.eval(`({selected:document.querySelector('${card} .next-question-option:nth-child(2)')?.classList.contains('is-selected'),
     active:document.activeElement===document.querySelector('${card} .next-question-option:nth-child(2)'),
     dimmed:document.querySelector('${card} .next-question-own')?.classList.contains('is-dimmed')})`);
-  await openList(ctx, 2);
-  const listPreset = await ctx.session.eval(`(() => {const row=document.querySelector('.next-question-list-item[data-question-id="${first.question_id}"]');return {
+  await H.openQuestion(ctx, first.question_id);
+  const listPreset = await ctx.session.eval(`(() => {const row=document.querySelector('.questions-face .nq-page[data-question-id="${first.question_id}"]');return {
     selected:!!row?.querySelector('.next-question-option:nth-child(2).is-selected'),dimmed:row?.querySelector('.next-question-own')?.classList.contains('is-dimmed')||false,
     text:row?.querySelector('.next-question-own')?.value||''};})()`);
-  await ctx.session.click('[aria-label^="Questions"]');
+  await backToLanes(ctx);
   await realPointerClick(ctx, `${card} .next-question-own`);
   const focusedText = await ctx.session.eval(`({active:document.activeElement===document.querySelector('${card} .next-question-own'),
     selected:document.querySelector('${card} .next-question-option.is-selected')?.textContent.trim() || '',
@@ -819,12 +831,12 @@ async function nextQuestionAnswerRun(ctx, ownedIds, hooks) {
     && focusedText.active && focusedText.selected && focusedText.dimmed === false && focusedText.text === typed
     && pagedDraft.text === typed && pagedDraft.selected && !pagedDraft.dimmed,
   { preset, typedState, secondPreset, listPreset, focusedText, pagedDraft });
-  await openList(ctx, 2);
-  const listTyped = await ctx.session.eval(`(() => {const row=document.querySelector('.next-question-list-item[data-question-id="${first.question_id}"]');return {
+  await H.openQuestion(ctx, first.question_id);
+  const listTyped = await ctx.session.eval(`(() => {const row=document.querySelector('.questions-face .nq-page[data-question-id="${first.question_id}"]');return {
     text:row?.querySelector('.next-question-own')?.value||'',selected:!!row?.querySelector('.next-question-option.is-selected'),
     dimmed:row?.querySelector('.next-question-own')?.classList.contains('is-dimmed')||false};})()`);
   check(ctx, 'focused typed mode and text are shared with the questions list', listTyped.text === typed && listTyped.selected && !listTyped.dimmed, listTyped);
-  await ctx.session.click('[aria-label^="Questions"]');
+  await backToLanes(ctx);
   await ctx.session.click('.next-lanes-close');
   await wait(ctx, `document.querySelector('.lanes-card')?.hidden === true`, 'lanes card closes with the typed answer draft');
   await ctx.session.click('[aria-label="Lanes"]');
@@ -934,7 +946,8 @@ async function nextQuestionUncertainRun(ctx, ownedIds, hooks) {
     };
     window.__nextQuestionResolveGate=gate; return true;
   })()`);
-  const firstRow = `.next-question-list-item[data-question-id="${before.question_id}"]`;
+  await H.openQuestion(ctx, before.question_id);
+  const firstRow = `.questions-face .nq-page[data-question-id="${before.question_id}"]`;
   const beforeReadSequence = await ctx.session.eval('window.__nextLanesPromptReads.length');
   await ctx.session.click(`${firstRow} .next-question-option`);
   await ctx.session.click(`${firstRow} .next-question-send`);
@@ -986,7 +999,8 @@ async function nextQuestionUncertainRun(ctx, ownedIds, hooks) {
     && retryEntries.length === 2 && retryEntries.every(row=>row.notificationId===beforeNotificationId),
   { state: afterRetry?.question?.state, answer: afterRetry?.question?.answer, retryEntries });
 
-  const lostRow = `.next-question-list-item[data-question-id="${lost.question_id}"]`;
+  await H.openQuestion(ctx, lost.question_id);
+  const lostRow = `.questions-face .nq-page[data-question-id="${lost.question_id}"]`;
   const lostBefore = await fixtureRequest(ctx.runtime, H.PRODUCER, { type: 'prompt.status', question_id: lost.question_id });
   const lostReadSequence = await ctx.session.eval('window.__nextLanesPromptReads.length');
   await ctx.session.click(`${lostRow} .next-question-option:nth-child(2)`);
@@ -1118,4 +1132,5 @@ module.exports = {
   nextQuestionSkip: isolated(nextQuestionSkipRun),
   nextQuestionNote: isolated(nextQuestionNoteRun),
   nextQuestionUncertain: isolated(nextQuestionUncertainRun),
+  nextTypedQuestionsDaemon: isolated((ctx, ownedIds, hooks) => require('./next_typed_questions_scenario').typedQuestionsDaemon(ctx, ownedIds, hooks)),
 };

@@ -31,6 +31,7 @@ const { createPrivateDashboardRoute, ROUTE_PREFIX: PRIVATE_FILES_PREFIX } = requ
 const { createDesignRoutes } = require('./designs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
 const chatStreamClient = require(path.join(ROOT, 'main', 'chat_stream_client'));
+const { createLocalFileRoute } = require('./local_file_routes');
 
 const DEFAULT_PORT = 7795;
 const DEFAULT_BIND = '127.0.0.1';
@@ -537,6 +538,12 @@ async function main(argv = process.argv.slice(2)) {
     originAllowed: req => auth.originAllowed(req),
     log: (line) => console.warn(line),
   });
+  // Linked host files are operator-only on an identity host, like private files.
+  const localFileRoute = createLocalFileRoute({
+    CONFIG, chatStreamClient,
+    authorize: req => identityAuth ? viewers.isOperator(viewers.viewerFor(req, auth))
+      : auth ? auth.isAuthed(req) : loopbackRequestAllowed(req),
+  });
   const loginLimiter = createLoginLimiter();
   const server = http.createServer((req, res) => {
     // Keep a malformed Design path from normalizing into another route. Also
@@ -599,6 +606,7 @@ async function main(argv = process.argv.slice(2)) {
       return;
     }
     if (designs.handle(req, res, urlPath)) return;
+    if (localFileRoute.handle(req, res, urlPath)) return;
     if (urlPath === '/next' || urlPath === '/next/' || urlPath === '/legacy') {
       const to = urlPath === '/legacy' ? '/legacy/' : '/';
       const { search } = new URL(req.url, 'http://localhost');
