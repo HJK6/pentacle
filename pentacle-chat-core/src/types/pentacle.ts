@@ -455,6 +455,14 @@ export interface PentacleQuestionCardDesign {
   screens: { view_id: string; title: string; blob: PentacleQuestionBlob; w: number; h: number }[];
 }
 
+// The report row a report review card (review, subkind `report`) names, and the publication reviewed.
+export interface PentacleQuestionCardReport {
+  asset_id: string;
+  stream_id: string;
+  revision: number;
+  title: string;
+}
+
 // The optional `card` object of a question envelope. Clients validate it strictly
 // (`parseQuestionCard` in the app) and show the generic card for anything unreadable.
 export interface PentacleQuestionCard {
@@ -467,6 +475,7 @@ export interface PentacleQuestionCard {
   blocks_after?: PentacleQuestionCardBlock[];
   input?: PentacleQuestionCardInput;
   design?: PentacleQuestionCardDesign;
+  report?: PentacleQuestionCardReport;
 }
 
 export interface PentacleAgentQuestionPayload {

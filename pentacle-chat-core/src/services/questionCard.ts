@@ -17,6 +17,8 @@ const KINDS: readonly PentacleQuestionCardKind[] = ['approval', 'decision', 'act
 const APPROVAL_SUBKINDS = ['spend', 'send', 'limit', 'permission', 'routine'];
 const DESIGN_ID = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
+const STREAM_ID = /^[^\s:]+:[^\s:]+$/;
+const REPORT_OPTIONS = ['accept', 'reject', 'feedback'];
 const OPTION_KEYS = new Set(['label', 'value', 'description', 'group', 'chip', 'entry', 'image']);
 
 const isObj = (value: unknown): value is Obj => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -99,6 +101,12 @@ function design(value: unknown) {
       && line(screen.title, 60) && blob(screen.blob) && isPosInt(screen.w) && isPosInt(screen.h));
 }
 
+function report(value: unknown) {
+  return isObj(value) && keys(value, ['asset_id', 'stream_id', 'revision', 'title'])
+    && line(value.asset_id, 512) && typeof value.stream_id === 'string' && STREAM_ID.test(value.stream_id)
+    && isPosInt(value.revision) && line(value.title, 80);
+}
+
 function entry(value: unknown) {
   return isObj(value) && keys(value, ['type', 'unit', 'min', 'max', 'step', 'initial']) && value.type === 'number'
     && typeof value.unit === 'string' && [...value.unit].length <= 4
@@ -138,7 +146,7 @@ export function parseQuestionCard(
   if (!question) return null;
   const raw = question.card;
   if (!isObj(raw)) return null;
-  if (!keys(raw, ['v', 'kind'], ['subkind', 'recommended', 'deadline', 'blocks', 'blocks_after', 'input', 'design'])) return null;
+  if (!keys(raw, ['v', 'kind'], ['subkind', 'recommended', 'deadline', 'blocks', 'blocks_after', 'input', 'design', 'report'])) return null;
   if (raw.v !== 1 || typeof raw.kind !== 'string' || !KINDS.includes(raw.kind as PentacleQuestionCardKind)) return null;
   const kind = raw.kind as PentacleQuestionCardKind;
   const options: readonly unknown[] = question.options ?? [];
@@ -147,7 +155,8 @@ export function parseQuestionCard(
   const values = options.map((option) => option.value);
   if (raw.subkind !== undefined) {
     const ok = (kind === 'approval' && APPROVAL_SUBKINDS.includes(raw.subkind as string))
-      || (kind === 'action' && raw.subkind === 'code');
+      || (kind === 'action' && raw.subkind === 'code')
+      || (kind === 'review' && raw.subkind === 'report');
     if (!ok) return null;
   }
   if (raw.deadline !== undefined && !line(raw.deadline, 60)) return null;
@@ -160,11 +169,16 @@ export function parseQuestionCard(
   if (raw.input !== undefined) {
     if (!(kind === 'input' || (kind === 'action' && raw.subkind === 'code')) || !input(raw.input)) return null;
   } else if (kind === 'input') return null;
-  if ((kind === 'review') !== (raw.design !== undefined)) return null;
+  // A report review names a report row instead of a design.
+  const isReport = kind === 'review' && raw.subkind === 'report';
+  if ((kind === 'review' && !isReport) !== (raw.design !== undefined)) return null;
   if (raw.design !== undefined && !design(raw.design)) return null;
+  if (isReport !== (raw.report !== undefined)) return null;
+  if (raw.report !== undefined && !report(raw.report)) return null;
   if (kind === 'input' && (question.response_mode !== 'free_text' || options.length > 0)) return null;
   if (kind !== 'input' && question.response_mode !== 'single_choice' && !(kind === 'decision' && question.response_mode === 'multi_choice')) return null;
-  if (kind === 'review' && options.length !== 1) return null;
+  if (kind === 'review' && !isReport && options.length !== 1) return null;
+  if (isReport && values.join('\n') !== REPORT_OPTIONS.join('\n')) return null;
   if (raw.subkind === 'routine' && options.length !== 2) return null;
   return raw as unknown as PentacleQuestionCard;
 }

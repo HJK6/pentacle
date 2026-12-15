@@ -80,3 +80,42 @@ test('limits count Unicode code points', () => {
   assert.ok(parseQuestionCard(question));
   assert.equal(parseQuestionCard(variant('spend', (q) => { q.card.blocks[0].value = '😀'.repeat(25); })), null);
 });
+
+const REPORT = JSON.parse(fs.readFileSync(
+  path.join(__dirname, '..', '..', 'services', 'agent-orch', 'tests', 'fixtures', 'typed_cards_report_v1.json'), 'utf8')).cards[0];
+
+function report(change: (question: any) => void = () => {}) {
+  const question = delivered(REPORT);
+  change(question);
+  return question;
+}
+
+test('a report review card is read', () => {
+  const model = parseQuestionCard(report());
+  assert.ok(model);
+  assert.equal(model.subkind, 'report');
+  assert.deepEqual(model.report, { asset_id: 'thoth-migration-report', stream_id: 'thoth:v2-fixture01', revision: 1,
+    title: 'Thoth host migration report' });
+});
+
+test('malformed report cards read as nothing', () => {
+  const refused: [string, (q: any) => void][] = [
+    ['report without the subkind', (q) => { delete q.card.subkind; }],
+    ['subkind without the report', (q) => { delete q.card.report; }],
+    ['report and design', (q) => { q.card.design = CARDS.find((card) => card.id === 'review').card.design; }],
+    ['report on another kind', (q) => { q.card.kind = 'decision'; }],
+    ['report subkind on approval', (q) => { q.card.kind = 'approval'; delete q.card.report; }],
+    ['two options', (q) => { q.options.pop(); }],
+    ['options out of order', (q) => { q.options.reverse(); }],
+    ['a recommended answer', (q) => { q.card.recommended = 'accept'; }],
+    ['multi choice', (q) => { q.response_mode = 'multi_choice'; }],
+    ['revision zero', (q) => { q.card.report.revision = 0; }],
+    ['revision as text', (q) => { q.card.report.revision = '1'; }],
+    ['stream id without a session', (q) => { q.card.report.stream_id = 'thoth'; }],
+    ['title over 80', (q) => { q.card.report.title = 'x'.repeat(81); }],
+    ['empty asset id', (q) => { q.card.report.asset_id = ''; }],
+    ['an unknown report key', (q) => { q.card.report.url = 'https://example.com'; }],
+  ];
+  for (const [name, change] of refused) assert.equal(parseQuestionCard(report(change)), null, name);
+  assert.ok(parseQuestionCard(report((q) => { q.card.report.title = 'é'.repeat(80); })));
+});
