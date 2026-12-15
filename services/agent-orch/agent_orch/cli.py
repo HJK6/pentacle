@@ -2926,6 +2926,29 @@ def _card_blob_uploader(args: argparse.Namespace):
     return upload
 
 
+def _report_reader(args: argparse.Namespace, caller_stream_id: str | None):
+    """Read a report row for a report review card by the rule of `agent-orch asset comments`."""
+    config = load_config()
+    timeout = float(getattr(args, "timeout", 30.0) or 30.0)
+
+    def read(asset_id: str, session: str | None) -> dict:
+        try:
+            payload = _asset_session_payload_from_args(
+                argparse.Namespace(session=session, spec_id=getattr(args, "spec_id", None)),
+                caller_stream_id=caller_stream_id, require_stream_id=not bool(getattr(args, "spec_id", None)))
+        except ValueError as exc:
+            raise prompt_protocol.PromptValidationError(f"{exc}; give --report-session") from exc
+        payload.update({"type": "asset.get", "asset_id": asset_id})
+        reply = asyncio.run(asset_get_once(config, payload, timeout=timeout))
+        if reply.get("type") != "asset.get.ok":
+            code = reply.get("error_code") or reply.get("error") or reply.get("type")
+            raise prompt_protocol.PromptValidationError(
+                f"report {asset_id} could not be read on this host ({code}); nothing was asked")
+        return dict(reply.get("asset") or {})
+
+    return read
+
+
 def _prompt_envelope_from_args(args: argparse.Namespace, *, with_card: bool = True) -> dict[str, object]:
     producer_stream_id = (
         getattr(args, "from_stream_id", None)
@@ -2943,10 +2966,14 @@ def _prompt_envelope_from_args(args: argparse.Namespace, *, with_card: bool = Tr
     if with_card:
         if question_card_cli.wants_card(args):
             card, raw_options = question_card_cli.build_card(
-                args, raw_options, response_mode=response_mode, upload=_card_blob_uploader(args))
+                args, raw_options, response_mode=response_mode, upload=_card_blob_uploader(args),
+                read_report=_report_reader(args, producer_stream_id))
     else:
         # The inline fallback keeps today's fields: no card, no card-only option keys.
         raw_options = [dataclasses.replace(option, extras=None) for option in raw_options]
+        if getattr(args, "report_asset", None) and not raw_options:
+            # A report review's answers stay answerable as plain options.
+            raw_options = question_card_cli.report_options()
     envelope = prompt_protocol.build_envelope(
         title=str(getattr(args, "title", "") or ""),
         body=str(getattr(args, "body", "") or ""),
