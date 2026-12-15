@@ -1037,7 +1037,7 @@ try {
     });
   }
 
-  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit } = {}) {
+  async requestStreamEventsRaw({ streamId, generation, limit, beforeDaemonSeq, chunkLimit } = {}) {
     const stream_id = String(streamId || '');
     if (!stream_id) {
       return { ok: false, error: 'streamId is required' };
@@ -1049,8 +1049,15 @@ try {
     payload.limit = effectiveLimit;
     if (Number.isFinite(beforeDaemonSeq)) payload.before_daemon_seq = Number(beforeDaemonSeq);
     if (Number.isFinite(chunkLimit)) payload.chunk_limit = Number(chunkLimit);
+    return this.sendCommand(payload, 'request_stream_events', { rawResponse: true });
+  }
+
+  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit } = {}) {
+    const stream_id = String(streamId || '');
+    const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
     try {
-      const reply = await this.sendCommand(payload, 'request_stream_events');
+      const reply = await this.requestStreamEventsRaw({ streamId, generation, limit, beforeDaemonSeq, chunkLimit });
+      if (reply?.ok === false) return reply;
       const events = Array.isArray(reply?.events) ? reply.events : [];
       const merged = this._mergeStreamEvents(events);
       if (events.length > 0) {
