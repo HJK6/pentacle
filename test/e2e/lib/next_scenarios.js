@@ -564,7 +564,7 @@ async function voice(ctx) {
         window.__nextVoice.media.at(-1).stream.getTracks().every(t=>t.readyState==='live') &&
         window.__nextVoice.sends.length===1`));
     await session.click(otherCard + ' [aria-label="Close"]');
-    await useFluid(session, '[data-pane=assistant] .thread');
+    await useFluid(session, '.assistant-head');
     await chooseChat(session, 'local:web-gate-survivor');
     await session.waitFor(`!document.querySelector(${JSON.stringify(takeCard)}) &&
       !!document.querySelector(${JSON.stringify(otherCard)}) &&
