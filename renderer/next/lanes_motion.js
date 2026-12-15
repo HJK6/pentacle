@@ -63,7 +63,7 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
    * the screen it replaces, detached. `push` brings `incoming` in over `outgoing`; `pop` takes `outgoing` away from
    * over `incoming`. `point` is where the press was, relative to the card.
    */
-  function run({ root, kind, incoming, outgoing, point, mark }) {
+  function run({ root, kind, incoming, outgoing, point, mark, outgoingTop = 0 }) {
     settle();
     if (reduced() || !incoming || !outgoing || !root.contains(incoming)) { if (mark && mark.target) mark.target.style.visibility = ''; return null; }
     const ms = kind === 'push' ? PUSH_MS : POP_MS;
@@ -72,11 +72,16 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
     stack.dataset.testid = 'next-lanes-stack';
     stack.dataset.motion = kind;
     stack.dataset.ms = String(ms);
+    // Moving a screen into the stack resets its scroll; both are put back where they were.
+    const incomingTop = incoming.scrollTop || 0;
     root.insertBefore(stack, incoming);
     const under = kind === 'push' ? outgoing : incoming;
     const over = kind === 'push' ? incoming : outgoing;
     stack.append(under, over);
     for (const screen of [incoming, outgoing]) { screen.classList.add('next-lanes-screen'); screen.style.pointerEvents = 'none'; }
+    // Only once the screens are laid out in the stack can they hold an offset.
+    incoming.scrollTop = incomingTop;
+    outgoing.scrollTop = outgoingTop;
     under.dataset.screen = 'under';
     over.dataset.screen = 'over';
     const origin = point ? `${point.x}px ${point.y}px` : '50% 50%';
@@ -89,9 +94,11 @@ function createStackMotion({ doc, reduced = () => false, schedule = fn => global
       token: 0,
       stack,
       finish() {
+        const top = incoming.scrollTop;
         for (const screen of [incoming, outgoing]) { screen.classList.remove('next-lanes-screen'); screen.style.cssText = ''; delete screen.dataset.screen; }
         if (outgoing.parentNode) outgoing.remove();
         if (stack.parentNode) { stack.parentNode.insertBefore(incoming, stack); stack.remove(); }
+        incoming.scrollTop = top;
         if (flight) flight.finish();
         root.dataset.motion = '';
         onDone();

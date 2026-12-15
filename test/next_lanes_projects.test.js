@@ -254,6 +254,17 @@ test('lane page: a parked goal shows Parked and its date; every other stop word 
   done(item);
 });
 
+test('lane page: a parked lane\'s reason is drawn on its page, as on the phone, and a lane with none draws no line', () => {
+  const parkedItem = rig({ inventory: roadInventory({ parked: { at: '2026-12-01', reason: 'Waiting for the vendor to answer' } }) });
+  parkedItem.control.openLane('wl-road');
+  assert.equal(byId(parkedItem.root, 'lane-parked-reason').textContent, 'Waiting for the vendor to answer');
+  done(parkedItem);
+  const plain = rig({ inventory: roadInventory() });
+  plain.control.openLane('wl-road');
+  assert.equal(byId(plain.root, 'lane-parked-reason'), null);
+  done(plain);
+});
+
 test('lane page: the head\'s second line is the project\'s title, the lane\'s state word, the lane\'s word and its age', () => {
   const item = rig({ inventory: roadInventory() });
   item.control.openLane('wl-road');

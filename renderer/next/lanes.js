@@ -6,7 +6,6 @@ const {
   readableCardGoals,
   readableDay,
   readableDeprecated,
-  readableDot,
   readableDots,
   readableGoalClass,
   readableHomeCounts,
@@ -373,6 +372,7 @@ function laneDetailView(lane, reads, questions, now, expanded, inventory) {
     crumb: [project ? project.title : null, sub].filter(Boolean).join(' · '),
     working: input.working,
     leadIds,
+    parkedReason: lane.parked && lane.parked.reason ? lane.parked.reason : null,
     items,
     complete: membersComplete,
     stateLine: [readableLaneRowStatus(lane).lifecycle,
@@ -644,7 +644,7 @@ const ICON_KEYS = new Set(Object.keys(ICONS));
 function renderLaneIcon(lane, doc = globalThis.document) {
   if (!doc) throw new TypeError('renderLaneIcon needs a document');
   const { key, monogram } = resolveLaneIcon(lane || {}, ICON_KEYS);
-  const ring = el(doc, 'span', 'next-lanes-icon-ring');
+  const ring = el(doc, 'span', 'next-lane-icon-ring');
   ring.dataset.icon = key || 'monogram';
   ring.setAttribute('aria-hidden', 'true');
   const icon = key ? iconNode(doc, key) : null;
@@ -834,6 +834,7 @@ function drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, dep
     drawHome(doc, body, model, ui, deps);
   } else if (model.level === 'lane') {
     if (model.questions.length) appendQuestionCards(doc, body, questions, { level: 'lane', laneId: model.lane.lane_id }, addUnmount);
+    if (model.parkedReason) { const reason = el(doc, 'p', 'next-lanes-parked-reason', body); reason.dataset.testid = 'lane-parked-reason'; reason.textContent = model.parkedReason; }
     drawLanePage(doc, body, model, ui, deps);
     if (model.more) { const more = el(doc, 'p', 'next-lanes-more-stops', body); more.textContent = `+${model.more} more`; }
     appendRetry(doc, body, model.retry, model.lane.lane_id, 'members');
@@ -929,6 +930,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
   const reduced = () => !frames || !!(typeof view.matchMedia === 'function' && view.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const nowMs = () => typeof now === 'function' ? now() : now;
   const scrollPositions = new Map();
+  let bodyKey = null; // the route the drawn page belongs to; navigate() has already moved ui.route when render() runs
   const requested = new Map();
   let activeUnmounts = [];
   let currentBody = null;
@@ -1109,8 +1111,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
   function render() {
     if (destroyed) return null;
     if (motion.running) { redrawAfter = true; return null; }
-    const oldKey = routeKey(ui.route);
-    if (currentBody) scrollPositions.set(oldKey, currentBody.scrollTop || 0);
+    if (currentBody && bodyKey) scrollPositions.set(bodyKey, currentBody.scrollTop || 0);
     const { inventory, questionSnapshot, current } = snapshot();
     const expanded = ui.expandedSections;
     const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: nowMs(), expanded, current, held: ui.held || undefined });
@@ -1122,7 +1123,9 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     const scrollTop = scrollPositions.get(routeKey(ui.route)) || 0;
     unmountQuestionHosts();
     currentBody = drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, deps });
-    if (model.level === 'all') fitMap(model);
+    bodyKey = routeKey(ui.route);
+    // The map is sized after the page is drawn, so the saved offset is put back once the page has its full height.
+    if (model.level === 'all') { fitMap(model); if (scrollTop && currentBody) currentBody.scrollTop = scrollTop; }
     requiredRead(model);
     queueVisibleGoalReads();
     return model;
@@ -1132,6 +1135,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     const oldKey = routeKey(ui.route);
     if (currentBody) scrollPositions.set(oldKey, currentBody.scrollTop || 0);
     const outgoing = currentBody;
+    const outgoingTop = scrollPositions.get(oldKey) || 0;
     const from = DEPTH[ui.route.level || 'all'] || 0, to = DEPTH[route.level || 'all'] || 0;
     const kind = to > from ? 'push' : to < from ? 'pop' : null;
     const press = pressed;
@@ -1149,7 +1153,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
         points.push(point);
       } else point = points.pop() || null;
       const hero = kind === 'push' && to === 1 ? root.querySelector('.next-lanes-hero .next-lanes-mk') : null;
-      motion.run({ root, kind, incoming: currentBody, outgoing, point, mark: hero && press && press.mark ? { source: press.mark, target: hero } : null });
+      motion.run({ root, kind, incoming: currentBody, outgoing, outgoingTop, point, mark: hero && press && press.mark ? { source: press.mark, target: hero } : null });
     } else if (!kind) points.length = Math.min(points.length, to);
     if (typeof navigation.onNavigate === 'function') navigation.onNavigate({ ...ui.route });
   }

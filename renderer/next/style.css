@@ -829,3 +829,8 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-lanes-hand{margin-top:8px}.next-lanes-hand .next-lanes-member{grid-template-columns:9px minmax(0,1fr) auto;column-gap:10px;border-bottom:0;padding:9px 0 6px}
 .next-lanes-tail{display:block;padding:8px 0 0 19px;border-top:1px solid var(--line);font-family:var(--mono);font-size:10.5px;color:var(--faint)}
 @media (prefers-reduced-motion:reduce){.next-lanes-links .link.march,.next-lanes-trail.live,.next-lanes-sat.live{animation:none}}
+
+/* a screen change draws both screens in one box, one over the other, inside the card */
+.next-lanes-stack{position:relative;flex:1;min-height:0;overflow:hidden}
+.next-lanes-screen{position:absolute;inset:0;will-change:transform,opacity}
+.next-lanes-parked-reason{margin:14px 0 0;font-size:16px;line-height:21px;color:var(--text)}

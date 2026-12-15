@@ -1217,13 +1217,33 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
   await ctx.session.eval(`document.documentElement.dataset.theme='dark'; true`);
   const closePoint = await ctx.session.eval(`(() => { const r = document.querySelector('.next-lanes-head .next-lanes-close').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
   await ctx.session.eval(`window.__headProbe = []; window.__headTimer = setInterval(() => { const hit = document.elementFromPoint(${closePoint.x}, ${closePoint.y});
-    window.__headProbe.push({ head: !!hit?.closest('.next-lanes-head'), moving: !!document.querySelector('[data-testid="next-lanes-stack"]') });
+    const card = document.querySelector('.lanes-card').getBoundingClientRect(), screens = [...document.querySelectorAll('.next-lanes-screen')];
+    window.__headProbe.push({ head: !!hit?.closest('.next-lanes-head'), moving: !!document.querySelector('[data-testid="next-lanes-stack"]'),
+      screens: screens.length, inside: (() => { const stack = document.querySelector('[data-testid="next-lanes-stack"]'); if (!stack) return false; const r = stack.getBoundingClientRect();
+        return r.left >= card.left - 1 && r.right <= card.right + 1 && r.top >= card.top - 1 && r.bottom <= card.bottom + 1 && getComputedStyle(stack).overflow === 'hidden'
+          && screens.every(n => n.offsetLeft === 0 && n.offsetTop === 0 && n.offsetWidth === stack.clientWidth && n.offsetHeight === stack.clientHeight); })(),
+      boxes: screens.map(n => { const r = n.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; }), cardBox: [Math.round(card.left), Math.round(card.top), Math.round(card.right), Math.round(card.bottom)] });
     if (window.__headProbe.length >= 400) clearInterval(window.__headTimer); }, 8); true`);
   await realPointerClick(ctx, rowSelector(F.ORDINARY_B_ID));
   ctx.report.note('after press: ' + JSON.stringify(await ctx.session.eval(`({level: document.querySelector('.next-lanes-scroll')?.dataset.level, stack: !!document.querySelector('[data-testid="next-lanes-stack"]'), n: window.__headProbe.length, moving: window.__headProbe.filter(r => r.moving).length, raf: typeof requestAnimationFrame, vis: document.visibilityState})`)));
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]') && window.__headProbe.some(row => row.moving)`, 'transition sampled');
   const probe = await ctx.session.eval('clearInterval(window.__headTimer), window.__headProbe');
+  check(ctx, 'while a screen moves both screens lie one over the other, inside the card',
+    probe.filter(row => row.moving).every(row => row.screens === 2 && row.inside), { moving: probe.filter(row => row.moving).length, bad: probe.filter(row => row.moving && !(row.screens === 2 && row.inside)).length, first: probe.find(row => row.moving) });
   check(ctx, 'no screen overlaps the card head during a transition', probe.length > 5 && probe.filter(row => row.moving).length > 3 && probe.every(row => row.head), { samples: probe.length, moving: probe.filter(row => row.moving).length, misses: probe.filter(row => !row.head).length });
+  // With motion on, going back puts the first page where it was left.
+  await ctx.session.click('.next-lanes-back');
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'back to the first page for the scroll check');
+  const room = await ctx.session.eval(`(() => { const n = document.querySelector('.next-lanes-scroll'); n.scrollTop = 120; return { top: n.scrollTop, max: n.scrollHeight - n.clientHeight }; })()`);
+  // Clicking scrolls the row into view first, so the offset to come back to is the one at the press.
+  await ctx.session.eval(`document.addEventListener('pointerdown', () => { window.__topAtPress = document.querySelector('.next-lanes-scroll').scrollTop; }, { capture: true, once: true }); true`);
+  await realPointerClick(ctx, rowSelector(F.ORDINARY_B_ID));
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'lane page for the scroll check');
+  const pressedAt = await ctx.session.eval('window.__topAtPress');
+  await ctx.session.click('.next-lanes-back');
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'first page again');
+  const restored = await ctx.session.eval(`document.querySelector('.next-lanes-scroll').scrollTop`);
+  check(ctx, 'with motion on, going back leaves the first page scrolled where it was', room.top === 120 && pressedAt > 0 && restored === pressedAt, { room, pressedAt, restored });
 }
 
 module.exports = {
