@@ -72,8 +72,8 @@ async function openOfflineE9(t) {
   await openQuestionList(ctx);
   for (const [index, id] of fixture.ids.entries()) {
     await waitForQuestion(ctx, id);
-    const row = window.document.querySelector(`.next-question-list-item[data-question-id="${id}"]`);
-    assert.equal(row.querySelector('.next-question-heading-title')?.textContent, fixture.questions[index].title);
+    const row = window.document.querySelector(`.questions-face .nq-row[data-question-id="${id}"]`);
+    assert.equal(row.querySelector('.nq-row-title')?.textContent, fixture.questions[index].title);
   }
   await window.__nextLanesSetInventory(fixture.firstFrame);
   return { window, ctx, fixture };
