@@ -1,0 +1,126 @@
+"""`secret.put`: save a secret entered on a secret card, then answer the card.
+
+The value exists here only in the request's `values` for the length of the store writes. It is
+never logged, stored, echoed or put in an error: every refusal is a fixed message per rule, and
+no exception text is ever read, because the AWS library's errors can quote what was written.
+The verb is accepted only through the daemon's operator admission (`admit_operator`), checked
+again just before the answer is recorded.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+SERVICES_ROOT = Path(__file__).resolve().parents[1]
+if str(SERVICES_ROOT) not in sys.path:
+    sys.path.insert(0, str(SERVICES_ROOT))
+
+from _shared.question_card import is_secret_card  # noqa: E402
+from _shared.secret_entry_store import SsmSecretStore, pin_library_loggers  # noqa: E402
+
+log = logging.getLogger("chat_streamd_v2.secret_entry")
+pin_library_loggers()
+
+VALUE_MAX_BYTES = 4096
+MESSAGES = {
+    "secret_unauthorized": "Saving a secret needs the operator's own connection.",
+    "secret_disabled": "Secret cards are not turned on in this daemon yet.",
+    "secret_question_unknown": "No question has that id.",
+    "secret_not_secret_card": "That question is not a secret card.",
+    "secret_question_closed": "That secret card is no longer open.",
+    "secret_values_invalid": ("Give a value for each field of the card and no other: one non-empty line "
+                              "of text, up to 4096 bytes."),
+    "secret_write_failed": "The secret store did not accept the value. Nothing was answered; try again.",
+    "secret_record_failed": "The value was saved but the card could not be answered. Try again.",
+}
+
+
+def _valid_values(values: Any, field_ids: list[str]) -> bool:
+    if not isinstance(values, dict) or set(values) != set(field_ids) or len(values) != len(field_ids):
+        return False
+    for value in values.values():
+        if (not isinstance(value, str) or not value or "\n" in value or "\r" in value
+                or len(value.encode("utf-8", "surrogatepass")) > VALUE_MAX_BYTES):
+            return False
+    return True
+
+
+class SecretEntry:
+    def __init__(self, notify: Any, store: Any = None) -> None:
+        self._notify = notify
+        self._store = store
+
+    @property
+    def store(self) -> Any:
+        if self._store is None:
+            self._store = SsmSecretStore()
+        return self._store
+
+    def wire_handlers(self) -> dict[str, Callable[..., Awaitable[Any]]]:
+        return {"secret.put": self.put}
+
+    @staticmethod
+    def _error(request_id: Any, rule: str) -> dict[str, Any]:
+        log.warning("secret.put refused rule=%s", rule)
+        return {"type": "secret.put.error", "request_id": request_id, "ok": False,
+                "error_code": rule, "error": rule, "message": MESSAGES[rule]}
+
+    async def put(self, msg: dict[str, Any], *,
+                  admit_operator: Callable[[], Callable[[], str | None] | None] | None = None) -> dict[str, Any]:
+        request_id = msg.get("request_id")
+        values = msg.pop("values", None)
+        try:
+            return await self._put(msg, request_id, values, admit_operator)
+        finally:
+            values = None
+
+    async def _put(self, msg: dict, request_id: Any, values: Any, admit_operator: Any) -> dict[str, Any]:
+        admission = admit_operator() if admit_operator is not None else None
+        principal = admission() if admission is not None else None
+        if not principal:
+            return self._error(request_id, "secret_unauthorized")
+        notify = self._notify
+        if not notify.secret_cards_on():
+            return self._error(request_id, "secret_disabled")
+        qid = msg.get("question_id")
+        question = await notify.secret_question(qid) if isinstance(qid, str) and qid else None
+        if question is None:
+            return self._error(request_id, "secret_question_unknown")
+        envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
+        card = envelope.get("card")
+        if not is_secret_card(card):
+            return self._error(request_id, "secret_not_secret_card")
+        if question.get("state") != "open":
+            return self._error(request_id, "secret_question_closed")
+        name = card["secret"]["name"]
+        field_ids = [field["id"] for field in card["secret"]["fields"]]
+        if not _valid_values(values, field_ids):
+            return self._error(request_id, "secret_values_invalid")
+        pin_library_loggers()
+        for field_id in field_ids:
+            try:
+                await asyncio.to_thread(self.store.put, name, field_id, values[field_id])
+            except Exception as exc:  # noqa: BLE001 - its text may hold the value; only the class is named
+                log.warning("secret.put write failed question=%s field=%s error=%s", qid, field_id,
+                            type(exc).__name__)
+                return self._error(request_id, "secret_write_failed")
+        try:
+            status = await notify.record_secret_saved(
+                msg, qid, name, lambda: admission() == principal)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("secret.put record failed question=%s error=%s", qid, type(exc).__name__)
+            return self._error(request_id, "secret_record_failed")
+        if status == "unauthorized":
+            return self._error(request_id, "secret_unauthorized")
+        if status != "saved":
+            return self._error(request_id, "secret_question_closed")
+        log.info("secret.put saved question=%s fields=%d", qid, len(field_ids))
+        return {"type": "secret.put.ok", "request_id": request_id, "ok": True,
+                "question_id": qid, "name": name}
+
+
+# The server passes `admit_operator` to a handler that sets this, as it does for `send`.
+SecretEntry.put.takes_operator_admission = True

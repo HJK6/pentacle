@@ -66,6 +66,7 @@ from _shared.notifications_store import (
     QUESTION_STATE_OPEN,
     TERMINAL_STATES,
 )
+from secret_entry import SecretEntry
 from v2_runtime import env_number
 from message_envelopes import build_message_envelope
 from outbound_notices import (
@@ -430,8 +431,10 @@ class Notify:
         blob_check: Callable[[dict], Awaitable[str | None]] | None = None,
         report_assets: Any = None,
         secret_cards_enabled: Callable[[], bool] | None = None,
+        secret_store: Any = None,
     ) -> None:
         self._secret_cards_enabled = secret_cards_enabled
+        self.secret_entry = SecretEntry(self, store=secret_store)
         self._db = _StoreThread(db_path)
         #: Whether a blob is in the blob store; a typed card may name only blobs that are.
         self._blob_check = blob_check
@@ -570,7 +573,7 @@ class Notify:
                   for v in ("ask", "status", "answer", "cancel", "list", "snooze", "disposition")}
         notif = {f"notification.{v}": self.notification
                  for v in ("create", "resolve_by_dedup", "await", "list", "resolve")}
-        return {**prompt, **notif, "voice_answer.answer": self.voice_answer}
+        return {**prompt, **notif, "voice_answer.answer": self.voice_answer, **self.secret_entry.wire_handlers()}
 
     # -- hello snapshot ----------------------------------------------------
 
@@ -1212,7 +1215,7 @@ class Notify:
                 return "closed"
             if not still_trusted():
                 return "unauthorized"
-            _failed, _question, _client, already = await self._answer_free_text(
+            _question, _client, already = await self._answer_free_text(
                 question, text=f"Saved as {name}", note=None, actor_provenance=_actor_provenance(msg),
                 request_id=str(msg.get("request_id") or ""))
             return "closed" if already else "saved"
