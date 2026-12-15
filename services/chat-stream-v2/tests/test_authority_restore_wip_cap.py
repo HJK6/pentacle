@@ -1,6 +1,6 @@
 """Authority restore is continuity, not a new lead commission.
 
-Episode 11 on Thoth: the advisor seat (role lead, assigned an item outside
+Episode 11: the advisor seat (role lead, assigned an item outside
 in_progress) died while the repo was at its WIP cap. Each restore attempt was
 refused wip_cap_exceeded, because check_lead_spawn counts the candidate item as
 if it were starting. The daemon's own restore payload now carries a mark that

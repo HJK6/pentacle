@@ -1046,7 +1046,7 @@ def _primed_idle_seat_with_clock():
         at = datetime.fromtimestamp(clock["ms"] / 1000, timezone.utc) - timedelta(seconds=1)
         sessions.apply_genuine_activity_event(sid, {
             "kind": kind, "timestamp": at.isoformat().replace("+00:00", "Z"),
-            "text": "brief", "raw": {"from_stream_id": "thoth:v2-lead", "tell_id": "t"},
+            "text": "brief", "raw": {"from_stream_id": "hostc:v2-lead", "tell_id": "t"},
         })
     return sid, sessions, tmux, presence, clock, deliver
 
