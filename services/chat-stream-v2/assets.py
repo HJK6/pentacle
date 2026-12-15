@@ -359,9 +359,13 @@ class Assets:
                     "asset": record, "unchanged": True}
         await self._broadcast_update(record)
         if record.get("content_type") == "report" and self.notify is not None:
-            # A new publication of a report clears any card that names an older one.
-            await self.notify.report_published(f"{record['host']}:{record['session_name']}", record["asset_id"],
-                                               int(record.get("revision") or 1))
+            # A new publication of a report clears any card that names an older one. The row is
+            # written, so the publish stands if this fails; the next ask for the report clears it.
+            try:
+                await self.notify.report_published(f"{record['host']}:{record['session_name']}", record["asset_id"],
+                                                   int(record.get("revision") or 1))
+            except Exception as exc:  # noqa: BLE001
+                log.error("report_published hook failed after publish: %s", type(exc).__name__)
         return {"type": "asset.publish.ok", "request_id": request_id, "asset": record}
 
     def _publish_checked(self, producer: Any, principal: bool, fields: dict, msg: dict) -> tuple[dict, bool]:

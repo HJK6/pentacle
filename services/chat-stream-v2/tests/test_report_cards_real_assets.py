@@ -187,6 +187,32 @@ async def test_the_real_read_rule_accepts_a_spec_mate_and_refuses_a_stranger(tmp
         assert await notify._db.call("get_agent_question", "q-stranger") is None
 
 
+@pytest.mark.asyncio
+async def test_a_failing_publish_hook_does_not_fail_the_publish_and_the_next_ask_clears_the_card(tmp_path, caplog):
+    async with wired(tmp_path) as env:
+        notify, queue, comms, provider, sessions, store, assets = env
+        await _published(assets)
+        nid = (await _ask_on(env, "q-stale", ASKER, 1))["question"]["notification_id"]
+
+        async def failing(*args):
+            raise RuntimeError("detail-that-must-not-be-logged")
+        working, notify.report_published = notify.report_published, failing
+        with caplog.at_level("ERROR"):
+            reply = await _publish(assets, ASKER, "second")
+        assert reply["type"] == "asset.publish.ok" and reply["asset"]["revision"] == 2, reply
+        assert "RuntimeError" in caplog.text and "detail-that-must-not-be-logged" not in caplog.text
+        notify.report_published = working
+        # The card for the old publication is still open: nothing has cleared it yet.
+        assert (await notify._db.call("get_agent_question", "q-stale"))["state"] == "open"
+        # The next ask for the report clears it, tells its asker once and is itself accepted.
+        asked = await _ask_on(env, "q-fresh", ASKER, 2)
+        assert asked["type"] == "prompt.ask.ok", asked
+        assert (await notify._db.call("get_agent_question", "q-stale"))["state"] != "open"
+        await queue.drain_once(kinds=["notification_superseded"], force=True)
+        lines = [p.splitlines()[-1] for p in provider.pastes if "[notification.superseded]" in p]
+        assert lines == [f"[notification.superseded] notification_id={nid} asset_id={ASSET} revision=2"], lines
+
+
 def test_a_held_ask_whose_report_was_published_again_is_not_released(tmp_path):
     async def run():
         async with environment() as (store, sessions, ctl, server, tmux, opened):
