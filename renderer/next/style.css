@@ -17,6 +17,9 @@
   --term-bg:#050706;--term-text:#c3cbc7;--term-strong:#edf1ef;--shade:rgba(0,0,0,.35);--shade-pop:rgba(0,0,0,.6);
   /* type: body, titles, small labels, code */
   --font:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--display:var(--font);--mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  /* the desktop's two font tokens, which the report viewer's styles fall back on */
+  --cosmic-font-display: 'Rajdhani_600SemiBold', 'Rajdhani_500Medium', 'Rajdhani', sans-serif;
+  --cosmic-font-mono: 'JetBrainsMono_400Regular', 'JetBrains Mono', 'SF Mono', monospace;
   --label:var(--font);--label-case:none;--label-track:0;--weight:400;--title-weight:600;--track:-.003em;--display-adjust:none;--display-track:inherit;
   /* shape */
   --radius:20px;--logo-blend:screen;--sky:none}

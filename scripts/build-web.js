@@ -14,6 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const esbuild = require('esbuild');
 const { execFileSync } = require('node:child_process');
+const { reportStyles } = require('./report_styles');
 
 const ROOT = path.join(__dirname, '..');
 const RENDERER = path.join(ROOT, 'renderer');
@@ -237,6 +238,7 @@ async function build({ minify = false } = {}) {
   }
   fs.copyFileSync(path.join(nextSource, 'index.html'), path.join(nextOut, 'index.html'));
   fs.copyFileSync(path.join(nextSource, 'style.css'), path.join(nextOut, 'style.css'));
+  fs.writeFileSync(path.join(nextOut, 'report.css'), reportStyles(fs.readFileSync(path.join(RENDERER, 'styles.css'), 'utf8')));
   fs.copyFileSync(path.join(ROOT, 'node_modules', '@xterm', 'xterm', 'css', 'xterm.css'), path.join(nextOut, 'xterm.css'));
   fs.copyFileSync(path.join(RENDERER, 'dist', 'chat_core.bundle.js'), path.join(nextOut, 'chat_core.bundle.js'));
   fs.cpSync(path.join(nextSource, 'fonts'), path.join(nextOut, 'fonts'), { recursive: true });
