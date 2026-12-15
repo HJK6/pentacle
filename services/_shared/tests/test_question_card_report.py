@@ -95,7 +95,7 @@ def test_a_title_of_80_code_points_ending_in_an_ellipsis_is_accepted():
 
 
 ROW = {"asset_id": "thoth-migration-report", "host": "thoth", "session_name": "v2-fixture01",
-       "asset_type": "report", "revision": 1}
+       "content_type": "report", "revision": 1}
 
 
 def _at_ask(row=ROW, *, may_read=True, open_cards=()):
@@ -108,7 +108,7 @@ def test_a_current_report_the_asker_may_read_passes():
 
 @pytest.mark.parametrize("label, kwargs, rule", [
     ("missing", {"row": None}, "report_missing"),
-    ("not a report", {"row": {**ROW, "asset_type": "dashboard"}}, "report_not_report"),
+    ("not a report", {"row": {**ROW, "content_type": "dashboard-catalog"}}, "report_not_report"),
     ("not the asker's", {"may_read": False}, "report_unauthorized"),
     ("published again", {"row": {**ROW, "revision": 2}}, "report_stale"),
     ("already has a card", {"open_cards": ["q-other"]}, "report_card_open"),

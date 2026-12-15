@@ -417,7 +417,7 @@ def check_report_at_ask(report: dict, row: dict | None, *, may_read: bool, open_
     field = "card.report"
     if row is None:
         _fail(f"{field}.asset_id", "report_missing", "names no published report on this host")
-    if row.get("asset_type") != "report":
+    if row.get("content_type") != "report":
         _fail(f"{field}.asset_id", "report_not_report", "names an asset that is not a report")
     if not may_read:
         _fail(f"{field}.asset_id", "report_unauthorized",
