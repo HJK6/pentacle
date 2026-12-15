@@ -152,6 +152,8 @@ test('undated marked ranges keep the never-a-wrong-day guards', () => {
     '2026-12-15 15:00–16:00 UTC', '15.12.2026 15:00–16:00Z', 'on the 15th, 15:00–16:00Z',
     'between 15:00 and 16:00 UTC', '15:00–16:00 UTC+5', '15:00–16:00 UTC +5', '25:00–26:00Z', '15:00–16:61Z', '15:00–16:00:99Z',
     'at 14:00–15:00–16:00Z', '15:00 UTC-05:00', 'v1.15:00–16:00Z', 'see /15:00–16:00Z', '15:00–16:00',
+    // A marked first end whose far end has no marker is a range left as written, as on a dated range, not a single clock.
+    '15:00Z – 16:00', '15:00 UTC to 16:00', '15:00Z until 16:00 UTC+5',
   ]) assert.equal(localizeUtcInText(text, CONTEXT, CT), text, text);
   // Code, URLs and a start split into an earlier node stay as written.
   assert.equal(localizeUtcInText('`15:00–16:00Z`', CONTEXT, CT), '`15:00–16:00Z`');
