@@ -909,24 +909,33 @@ async function loadBoard(ctx) {
   ]));
   // A request answered from the memory or disk cache never reaches the server.
   const fetched = [], requested = [], fromCache = new Set(), pending = new Map();
+  // Every Design request with its start and end (ms since the trace's zero, set at each open) and how the answer was served, so a failed check can say what the hosted runner did.
+  const trace = new Map();
+  let zero = Date.now(), zeroOpen = 1;
+  const since = () => Date.now() - zero;
   let changedAt = Date.now();
   const record = raw => {
     let event; try { event = JSON.parse(raw); } catch { return; }
     if (event.method === 'Network.loadingFinished' || event.method === 'Network.loadingFailed') {
+      const row = trace.get(event.params.requestId);
+      if (row) { row.end = since(); if (event.method === 'Network.loadingFailed') row.failed = event.params.errorText || true; else row.bytes = event.params.encodedDataLength; }
       if (pending.delete(event.params.requestId)) changedAt = Date.now();
       return;
     }
     if (event.method === 'Network.requestWillBeSent') {
       const where = new URL(event.params.request.url).pathname;
       if (named.has(where)) requested.push(named.get(where));
+      if (/^\/(design-media|api\/designs)\//.test(where)) trace.set(event.params.requestId, { name: named.get(where) || where, start: since(), open: zeroOpen });
       if (/^\/(design-media|api\/designs)\//.test(where)) { pending.set(event.params.requestId, where); changedAt = Date.now(); }
       return;
     }
-    if (event.method === 'Network.requestServedFromCache') { fromCache.add(event.params.requestId); return; }
+    if (event.method === 'Network.requestServedFromCache') { fromCache.add(event.params.requestId); const row = trace.get(event.params.requestId); if (row) row.memory = true; return; }
     if (event.method !== 'Network.responseReceived') return;
     const where = new URL(event.params.response.url);
     if (!/^\/(design-media|api\/designs)\//.test(where.pathname)) return;
     const response = event.params.response;
+    const row = trace.get(event.params.requestId);
+    if (row) Object.assign(row, { status: response.status, disk: !!response.fromDiskCache, worker: !!response.fromServiceWorker, cacheControl: (response.headers || {})['cache-control'] || (response.headers || {})['Cache-Control'] || null });
     fetched.push({ id: event.params.requestId, name: named.get(where.pathname) || where.pathname, cached: !!(response.fromDiskCache || response.fromServiceWorker) });
   };
   const fromServer = () => fetched.filter(entry => !entry.cached && !fromCache.has(entry.id)).map(entry => entry.name);
@@ -961,6 +970,7 @@ async function loadBoard(ctx) {
     await session.send('Network.enable');
     await session.send('Network.clearBrowserCache');
     requested.length = 0;
+    zero = Date.now(); zeroOpen = 1;
     await open(ctx, address);
     await boardReady(ctx);
     await wait(ctx, sharp, 'current screen sharp');
@@ -998,12 +1008,27 @@ async function loadBoard(ctx) {
     await check(ctx, 'E1 the screen is sharp', sharp);
 
     fetched.length = 0; pending.clear();
+    zero = Date.now(); zeroOpen = 2;
     await open(ctx, address);
     await boardReady(ctx);
     await wait(ctx, sharp, 'current screen sharp again');
     await settled();
     const again = fromServer();
-    ctx.report.ok('E2 a second open requests no picture and no document', again.length === 0, again.join(', '));
+    // What the hosted runner did, said only when the check fails: each request of both opens with its times, how it was served and its cache header, and the stage and every screen's class at the reopen.
+    let detail = '';
+    if (again.length) {
+      const rows = [...trace.values()].filter(row => again.includes(row.name) || row.open === 2).map(row =>
+        `${row.open}:${row.name}@${row.start}-${row.end ?? '?'}ms ${row.memory ? 'memory' : row.disk ? 'disk' : row.status || '?'}${row.failed ? ' failed ' + row.failed : ''} ${row.cacheControl || 'no-cache-control'}`);
+      const first = [...trace.values()].filter(row => row.open === 1 && again.includes(row.name)).map(row => `${row.name}@${row.start}-${row.end ?? '?'}ms ${row.status || '?'}`);
+      const stageNow = await session.eval(`JSON.stringify((() => { const stage = document.querySelector('.design-stage'), box = stage.getBoundingClientRect(), w = stage.clientWidth, h = stage.clientHeight, x0 = box.left + stage.clientLeft, y0 = box.top + stage.clientTop;
+        const sizes = [...document.querySelectorAll('.stage > *')].map(n => n.className.split(' ')[0] + ':' + Math.round(n.getBoundingClientRect().width)).join(' ');
+        const screens = [...document.querySelectorAll('.design-screen')].map(n => { const r = n.getBoundingClientRect(), l = r.left - x0, t = r.top - y0, rt = r.right - x0, b = r.bottom - y0;
+          const cls = rt > 0 && l < w && b > 0 && t < h ? 'visible' : rt > -w && l < 2 * w && b > -h && t < 2 * h ? 'near' : 'far';
+          return n.dataset.view + ' ' + cls + (n.querySelector('img.design-still') ? ' pic' : ' nopic'); });
+        return { stage: [w, h], inner: [innerWidth, innerHeight], dpr: devicePixelRatio, cards: sizes, screens }; })())`);
+      detail = ' | second open requests: ' + rows.join('; ') + ' | the same names on the first open: ' + (first.join('; ') || 'none') + ' | stage ' + stageNow;
+    }
+    ctx.report.ok('E2 a second open requests no picture and no document', again.length === 0, again.join(', ') + detail);
 
     const next = await stageLoadBoard(ctx.runtime.fixtureScratch, '-edited');
     await wait(ctx, `fetch('/api/designs').then(r => r.json()).then(c => c.projects.some(p => p.id === 'load' && p.sync === 'verified' && p.revision_id === ${JSON.stringify(next.revision_id)}))`, 'edited board verified', 15000);
