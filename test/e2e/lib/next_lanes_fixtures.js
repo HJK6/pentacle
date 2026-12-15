@@ -820,14 +820,36 @@ function inventoryFrame(lanes = [], options = {}) {
   if (options.truncated != null && options.truncated !== truncated) {
     throw new Error(`inventory truncated flag ${options.truncated} does not match ${total} complete lane rows`);
   }
+  const projects = Array.isArray(options.projects) ? clone(options.projects) : null;
   return {
     type: 'work_lanes.inventory',
     lanes: orderedRows.slice(0, 64),
+    ...(projects ? { projects } : {}),
     counts,
     truncated,
     generated_at: '2026-11-20T12:00:00Z',
     work_index: { available: true, root_configured: true, snapshot_at: '2026-11-20T12:00:00Z', last_sweep_at: '2026-11-20T12:00:00Z', error: null },
   };
+}
+
+const PROJECT_ONE_ID = 'wp-fixture-one';
+const PROJECT_TWO_ID = 'wp-fixture-two';
+
+/** Two projects and a loose lane: project one holds the eleven-goal lane and an ordinary lane, project two a second ordinary lane. */
+function makeProjectsInventory() {
+  const l11 = makeL11();
+  const ordinaryA = makeOrdinaryLane({ laneId: ORDINARY_A_ID, title: 'Fixture project lane', memberCount: 3, activity: 'working' });
+  const ordinaryB = makeOrdinaryLane({ laneId: ORDINARY_B_ID, title: 'Fixture second project lane', memberCount: 2, icon: 'cube', hue: 'mint' });
+  const quiet = makeQuietLane();
+  l11.inventory.project_id = PROJECT_ONE_ID;
+  ordinaryA.inventory.project_id = PROJECT_ONE_ID;
+  ordinaryB.inventory.project_id = PROJECT_TWO_ID;
+  const lanes = [l11, ordinaryA, ordinaryB, quiet];
+  const projects = [
+    { project_id: PROJECT_ONE_ID, title: 'Fixture project one', icon: 'pentacle', version: 1, lanes: [L11_ID, ORDINARY_A_ID] },
+    { project_id: PROJECT_TWO_ID, title: 'Fixture project two', icon: 'rocket', version: 1, lanes: [ORDINARY_B_ID] },
+  ];
+  return { lanes, projects, frame: inventoryFrame(lanes, { projects }) };
 }
 
 function questionFixture(questionId, specId, { producerStreamId = 'local:web-gate-1', title = 'Synthetic fixture question',
@@ -884,6 +906,9 @@ function e9MovedRevisionFixture(movedQuestionId) {
 
 module.exports = {
   INLINE_MEMBERS,
+  PROJECT_ONE_ID,
+  PROJECT_TWO_ID,
+  makeProjectsInventory,
   L11_ID,
   L65_ID,
   NO_GOAL_ID,

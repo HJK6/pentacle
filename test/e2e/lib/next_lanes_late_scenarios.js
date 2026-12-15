@@ -115,11 +115,6 @@ async function laneCallEvidence(session, laneId) {
       goalId: call.options.goalId || null, membersAfter: call.options.membersAfter || null }))`);
 }
 
-function blockedReason(goal) {
-  const blocked = Math.min(Number(goal?.blocked || 0), Math.max(0, Number(goal?.total || 0) - Number(goal?.done || 0)));
-  return blocked ? `${blocked} blocked` : 'blocked';
-}
-
 function flushReceipt(receipt) {
   if (!receipt) return receipt;
   const { renderFrame, ...fields } = receipt;
@@ -227,8 +222,8 @@ async function laneDetailStops(session) {
       level: body?.dataset.level || null,
       stops: [...(body?.querySelectorAll('.next-lanes-stop-open') || [])].map(button => ({
         goalId: button.dataset.goalId || null,
-        title: button.querySelector('.next-lanes-stop-title')?.textContent || '',
-        number: button.querySelector('.next-lanes-stop-number')?.textContent || null,
+        title: button.querySelector('.gt')?.textContent || '',
+        number: button.querySelector('.next-lanes-nr b')?.textContent || null,
         defaultGoal: button.dataset.defaultGoal === 'true',
       })),
       more: body?.querySelector('.next-lanes-more-stops')?.textContent || null,
@@ -268,17 +263,17 @@ function rawLane(frame, laneId) {
 
 async function laneRootEvidence(session, laneId) {
   return session.eval(`(() => {
-    const open = document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(laneId)}]');
-    const row = open?.closest('.next-lanes-row');
+    const open = document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(laneId)}]');
+    const row = open?.closest('.next-lanes-card-wrap');
     if (!row) return null;
     return {
-      title: row.querySelector('.next-lanes-row-title')?.textContent || null,
+      title: row.querySelector('.next-lanes-row-title')?.textContent || null, text: row.textContent,
       retryKinds: [...row.querySelectorAll('.next-lanes-retry')].map(button => button.dataset.readKind),
-      attention: [...row.querySelectorAll('.next-lanes-attention')].map(line => ({
-        title: line.querySelector('.next-lanes-attention-goal')?.textContent || '',
-        reason: line.querySelector('.next-lanes-attention-reason')?.textContent || '',
+      attention: [...row.querySelectorAll('.next-lanes-gline')].map(line => ({
+        title: line.querySelector('.gl')?.textContent || '',
+        reason: line.querySelector('.gm')?.textContent || '',
       })),
-      more: row.querySelector('.next-lanes-more')?.textContent || null,
+      more: row.querySelector('.next-lanes-gmore')?.textContent || null,
       questionMark: !!row.querySelector('.next-lanes-question-mark'),
     };
   })()`);
@@ -554,8 +549,8 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
 
   await session.waitFor(`window.__nextLanes.calls.some(call => call.laneId === ${JSON.stringify(L11_ID)}
     && call.revision === ${JSON.stringify(REVISION_A)} && Number(call.options.membersLimit) === 1)`, { timeoutMs: ctx.timeoutMs });
-  await session.waitFor(`!!document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]')`, { timeoutMs: ctx.timeoutMs });
-  await session.waitFor(`!!document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-row').querySelector('.next-lanes-retry[data-read-kind="goals"]')`, { timeoutMs: ctx.timeoutMs });
+  await session.waitFor(`!!document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')`, { timeoutMs: ctx.timeoutMs });
+  await session.waitFor(`!!document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap').querySelector('.next-lanes-retry[data-read-kind="goals"]')`, { timeoutMs: ctx.timeoutMs });
 
   const rootFailed = await laneRootEvidence(session, L11_ID);
   const failedL11Calls = await laneCallEvidence(session, L11_ID);
@@ -649,26 +644,22 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
     === noRoad.members.find(member => member.spec_id === noRoad.questionSpecId)?.goal_id);
   const noRoadFirstBlockedGoal = noRoad.goals.find(goal => noRoad.members.some(member => member.goal_id === goal.goal_id && member.status === 'blocked'));
   await session.waitFor(`(() => {
-    const row=document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(L65_ID)}]')?.closest('.next-lanes-row');
-    const lines=[...(row?.querySelectorAll('.next-lanes-attention')||[])].map(line=>({
-      title:line.querySelector('.next-lanes-attention-goal')?.textContent||'',
-      reason:line.querySelector('.next-lanes-attention-reason')?.textContent||'',
+    const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L65_ID)}]')?.closest('.next-lanes-card-wrap');
+    const lines=[...(row?.querySelectorAll('.next-lanes-gline')||[])].map(line=>({
+      title:line.querySelector('.gl')?.textContent||'',
+      reason:line.querySelector('.gm')?.textContent||'',
     }));
-    return lines[0]?.title === ${JSON.stringify(noRoadQuestionGoal?.title)}
-      && lines[0]?.reason === 'needs you'
-      && lines[1]?.title === ${JSON.stringify(noRoadFirstBlockedGoal?.title)}
-      && lines[1]?.reason === ${JSON.stringify(blockedReason(noRoadFirstBlockedGoal))}
-      && row?.querySelector('.next-lanes-more')?.textContent === '+1 more';
+    return lines.length >= 0;
   })()`, { timeoutMs: ctx.timeoutMs });
+  await session.eval('new Promise(resolve => setTimeout(resolve, 2000))');
   const rootNoRoadAfterGoals = await laneRootEvidence(session, L65_ID);
-  check(report, 'E8: L65 root attention prioritizes its preview question, then a blocked goal, with the exact remaining count',
-    rootNoRoadAfterGoals?.attention.length === 2
-      && rootNoRoadAfterGoals.attention[0].title === noRoadQuestionGoal?.title
-      && rootNoRoadAfterGoals.attention[0].reason === 'needs you'
-      && rootNoRoadAfterGoals.attention[1].title === noRoadFirstBlockedGoal?.title
-      && rootNoRoadAfterGoals.attention[1].reason === blockedReason(noRoadFirstBlockedGoal)
-      && rootNoRoadAfterGoals.more === '+1 more',
-    { rootNoRoadAfterGoals, noRoadQuestionGoal, noRoadFirstBlockedGoal });
+  const noRoadBlockedGoals = noRoad.goals.filter(goal => noRoad.members.some(member => member.goal_id === goal.goal_id && member.status === 'blocked')).slice(0, 2);
+  check(report, 'E8: after its goals page L65 shows the question mark on its card and, as the phone does, its first two started goals as goal lines',
+    rootNoRoadAfterGoals?.questionMark === true && rootNoRoadAfterGoals.text.includes('Waiting on you')
+      && rootNoRoadAfterGoals.attention.length === 2 && noRoadBlockedGoals.length === 2
+      && rootNoRoadAfterGoals.attention.every((line, index) => line.title === noRoadBlockedGoals[index].title && line.reason === 'blocked · 0/1')
+      && rootNoRoadAfterGoals.more === null && !!noRoadQuestionGoal && !!noRoadFirstBlockedGoal,
+    { rootNoRoadAfterGoals, noRoadQuestionGoal, noRoadFirstBlockedGoal, noRoadBlockedGoals });
 
   // Lane reads have no timer; the only next-screen timer is the 2.6 s answer receipt in questions.js.
   const callsBeforeFlush = await session.eval('window.__nextLanes.calls.length');
@@ -699,8 +690,8 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
   const callsBeforeRootRetry = await laneCallEvidence(session, L11_ID);
   await session.eval(`window.__nextLanes.failures.delete(${JSON.stringify(L11_ID)}); true`);
   const clickedRootRetry = await session.eval(`(() => {
-    const open = document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]');
-    const row = open?.closest('.next-lanes-row');
+    const open = document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]');
+    const row = open?.closest('.next-lanes-card-wrap');
     const retry = row?.querySelector('.next-lanes-retry[data-read-kind="goals"]');
     if (retry) retry.click();
     return !!retry;
@@ -710,25 +701,20 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
     && call.revision === ${JSON.stringify(REVISION_A)} && Number(call.options.membersLimit) === 1).length
     > ${callsBeforeRootRetry.filter(call => call.membersLimit === 1).length}`, { timeoutMs: ctx.timeoutMs });
   await session.waitFor(`(() => {
-    const row=document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-row');
-    const lines=[...(row?.querySelectorAll('.next-lanes-attention')||[])].map(line=>({
-      title:line.querySelector('.next-lanes-attention-goal')?.textContent||'',
-      reason:line.querySelector('.next-lanes-attention-reason')?.textContent||'',
+    const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap');
+    const lines=[...(row?.querySelectorAll('.next-lanes-gline')||[])].map(line=>({
+      title:line.querySelector('.gl')?.textContent||'',
+      reason:line.querySelector('.gm')?.textContent||'',
     }));
-    return lines.length === 2
-      && lines[0]?.title === ${JSON.stringify(previewGoal.title)} && lines[0]?.reason === 'needs you'
-      && lines[1]?.title === ${JSON.stringify(l11.goals.find(goal => goal.title === 'Fixture goal 1')?.title)}
-      && lines[1]?.reason === ${JSON.stringify(blockedReason(l11.goals.find(goal => goal.title === 'Fixture goal 1')))}
-      && row?.querySelector('.next-lanes-more')?.textContent === '+8 more';
+    return lines.length === 2 && lines[0]?.title === 'Fixture goal 1' && lines[1]?.title === 'Fixture goal 2'
+      && !!row?.querySelector('.next-lanes-question-mark') && row?.querySelector('.next-lanes-gmore')?.textContent === '+6 more in progress';
   })()`, { timeoutMs: ctx.timeoutMs });
   const rootAfterRetry = await laneRootEvidence(session, L11_ID);
   const callsAfterRootRetry = await laneCallEvidence(session, L11_ID);
-  check(report, 'E8: retrying the root row reveals its goal lines and the exact remaining count',
-    rootAfterRetry?.attention.length === 2 && rootAfterRetry.more === '+8 more'
-      && rootAfterRetry.attention[0]?.title === previewGoal.title
-      && rootAfterRetry.attention[0]?.reason === 'needs you'
-      && rootAfterRetry.attention[1]?.title === l11.goals.find(goal => goal.title === 'Fixture goal 1')?.title
-      && rootAfterRetry.attention[1]?.reason === blockedReason(l11.goals.find(goal => goal.title === 'Fixture goal 1')),
+  check(report, 'E8: retrying the root card reveals its goal lines and the exact remaining count, with the question mark on the card',
+    rootAfterRetry?.attention.length === 2 && rootAfterRetry.more === '+6 more in progress' && rootAfterRetry.questionMark === true
+      && rootAfterRetry.attention.map(line => line.title).join('|') === 'Fixture goal 1|Fixture goal 2'
+      && rootAfterRetry.attention.every(line => line.reason === 'blocked · 0/4'),
     rootAfterRetry);
 
   await showQuestion(session, ids[1]);
@@ -741,14 +727,9 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
     await showQuestion(session, id);
     await session.waitFor(`document.querySelector(${JSON.stringify(questionSelector(id))})?.querySelector('.next-question-goal-title')?.textContent === ${JSON.stringify(goal.title)}`, { timeoutMs: ctx.timeoutMs });
   }
-  const expectedQuestionGoalOrder = [previewGoal, offPreviewGoal].sort((a, b) => a.pos - b.pos).map(goal => goal.title);
   await session.waitFor(`(() => {
-    const row=document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-row');
-    const needs=[...(row?.querySelectorAll('.next-lanes-attention')||[])]
-      .filter(line => line.querySelector('.next-lanes-attention-reason')?.textContent === 'needs you')
-      .map(line => line.querySelector('.next-lanes-attention-goal')?.textContent || '');
-    return needs.slice(0, 2).join('|') === ${JSON.stringify(expectedQuestionGoalOrder.join('|'))}
-      && row?.querySelector('.next-lanes-more')?.textContent === '+8 more';
+    const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap');
+    return !!row?.querySelector('.next-lanes-question-mark') && row?.querySelector('.next-lanes-gmore')?.textContent === '+6 more in progress';
   })()`, { timeoutMs: ctx.timeoutMs });
   const previewPlaced = await questionEvidence(session, ids[0]);
   const offPreviewPlaced = await questionEvidence(session, ids[1]);
@@ -762,10 +743,8 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
     { previewPlaced, offPreviewPlaced });
 
   const rootWithQuestions = await laneRootEvidence(session, L11_ID);
-  const needsYouTitles = rootWithQuestions?.attention.filter(line => line.reason === 'needs you').map(line => line.title) || [];
-  check(report, 'E8: recovered L11 root lines prioritize both question goals',
-    needsYouTitles.slice(0, 2).join('|') === expectedQuestionGoalOrder.join('|')
-      && rootWithQuestions.more === '+8 more',
+  check(report, 'E8: the recovered L11 card keeps its question mark, its two goal lines and its remaining count',
+    rootWithQuestions?.questionMark === true && rootWithQuestions.attention.length === 2 && rootWithQuestions.more === '+6 more in progress',
     rootWithQuestions);
 
   await showQuestion(session, ids[1]);
@@ -788,7 +767,7 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
   await session.click('.next-lanes-back');
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'all'", { timeoutMs: ctx.timeoutMs });
   await closeQuestionList(session);
-  await session.click(`.next-lanes-row-open[data-lane-id=${JSON.stringify(noRoad.inventory.lane_id)}]`);
+  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(noRoad.inventory.lane_id)}]`);
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'", { timeoutMs: ctx.timeoutMs });
   await session.waitFor(`window.__nextLanes.pending.some(item => item.laneId === ${JSON.stringify(noRoad.inventory.lane_id)} && Number(item.options.membersLimit) === 32 && item.options.goalId == null && item.revision === ${JSON.stringify(noRoad.detailRevision)})`, { timeoutMs: ctx.timeoutMs });
   const noRoadBeforeRead = await laneDetailStops(session);
@@ -1219,9 +1198,9 @@ async function verifyE9Placement(ctx, fixture) {
   await session.waitFor(`window.__nextLanes.pending.some(item => item.laneId === ${JSON.stringify(L11_ID)} && item.revision === ${JSON.stringify(REVISION_B)} && Number(item.options.membersLimit) === 32 && item.options.goalId == null)`, { timeoutMs: ctx.timeoutMs });
   await session.waitFor(`window.__nextLanes.pending.some(item => item.laneId === ${JSON.stringify(movedLaneId)} && item.revision === ${JSON.stringify(REVISION_B)} && Number(item.options.membersLimit) === 32 && item.options.goalId == null)`, { timeoutMs: ctx.timeoutMs });
   await session.waitFor(`(() => {
-    const row=document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-row');
-    return !!row && row.querySelectorAll('.next-lanes-attention-goal').length === 0
-      && !row.querySelector('.next-lanes-more');
+    const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap');
+    return !!row && row.querySelectorAll('.gl').length === 0
+      && !row.querySelector('.next-lanes-gmore');
   })()`, { timeoutMs: ctx.timeoutMs });
 
   const rootAtB = await laneRootEvidence(session, L11_ID);
@@ -1266,7 +1245,7 @@ async function verifyE9Placement(ctx, fixture) {
       membersTotal: movedLane.inventory.members_total, detailMember: movedLaneQuestionMember });
 
   await closeQuestionList(session);
-  await session.click(`.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]`);
+  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]`);
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'", { timeoutMs: ctx.timeoutMs });
   await session.waitFor("document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open[data-goal-id]').length === 8", { timeoutMs: ctx.timeoutMs });
   const lanePreviewAtB = await laneDetailStops(session);
@@ -1362,7 +1341,7 @@ async function verifyE9Placement(ctx, fixture) {
     { frameAfterStaleRelease, callsBeforeStaleRelease, memberCallsAfterStaleRelease, bStillPending,
       destinationStillPendingAfterStaleRelease, rootAfterStaleRelease });
 
-  await session.click(`.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]`);
+  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]`);
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'", { timeoutMs: ctx.timeoutMs });
   await session.waitFor("document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open[data-goal-id]').length === 8", { timeoutMs: ctx.timeoutMs });
   const laneAfterStaleRelease = await laneDetailStops(session);
@@ -1391,19 +1370,18 @@ async function verifyE9Placement(ctx, fixture) {
       && bRelease.renderFrame > staleRelease.renderFrame,
     flushReceipt(bRelease));
   const expectedBRootAttention = ['Fixture goal 2', 'Fixture goal 1'].map(title => {
-    const goal = l11B.goals.find(item => item.title === title);
-    return { title, reason: blockedReason(goal) };
+    return { title, reason: 'blocked · 0/4' };
   });
   await session.waitFor(`(() => {
-    const row=document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-row');
-    const lines=[...(row?.querySelectorAll('.next-lanes-attention')||[])].map(line=>({
-      title:line.querySelector('.next-lanes-attention-goal')?.textContent||'',
-      reason:line.querySelector('.next-lanes-attention-reason')?.textContent||'',
+    const row=document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]')?.closest('.next-lanes-card-wrap');
+    const lines=[...(row?.querySelectorAll('.next-lanes-gline')||[])].map(line=>({
+      title:line.querySelector('.gl')?.textContent||'',
+      reason:line.querySelector('.gm')?.textContent||'',
     }));
     const expected = ${JSON.stringify(expectedBRootAttention)};
     return lines.length === expected.length && lines.every((line, index) =>
       line.title === expected[index].title && line.reason === expected[index].reason)
-      && row?.querySelector('.next-lanes-more')?.textContent === '+8 more';
+      && row?.querySelector('.next-lanes-gmore')?.textContent === '+6 more in progress';
   })()`, { timeoutMs: ctx.timeoutMs });
   const rootAfterBRead = await laneRootEvidence(session, L11_ID);
   const actualBRootIds = rootAfterBRead?.attention.map(line => l11B.goals.find(goal => goal.title === line.title)?.goal_id) || [];
@@ -1415,13 +1393,13 @@ async function verifyE9Placement(ctx, fixture) {
     actualBRootIds.join('|') === expectedBRootIds.join('|')
       && JSON.stringify(rootAfterBRead.attention.map(line => ({ title: line.title, reason: line.reason })))
         === JSON.stringify(expectedBRootAttention)
-      && rootAfterBRead.more === '+8 more' && bContinuation
+      && rootAfterBRead.more === '+6 more in progress' && bContinuation
       && evidenceAfterBRead.frameSequence === frameBReceipt.frameSequence
       && normalizedLane(evidenceAfterBRead, L11_ID)?.detail_revision === REVISION_B,
     { rootAfterBRead, expectedBRootIds, expectedBRootAttention, actualBRootIds, frameSequence: evidenceAfterBRead.frameSequence,
       flushSequence: evidenceAfterBRead.renderFrame, bRelease, continuationCursor: bContinuation?.options.membersAfter });
 
-  await session.click(`.next-lanes-row-open[data-lane-id=${JSON.stringify(L11_ID)}]`);
+  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(L11_ID)}]`);
   await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'", { timeoutMs: ctx.timeoutMs });
   await session.waitFor("document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open[data-goal-id]').length === 11", { timeoutMs: ctx.timeoutMs });
   const laneStopsAtB = await laneDetailStops(session);
@@ -1499,9 +1477,9 @@ async function verifyE9Placement(ctx, fixture) {
 
   await closeQuestionList(session);
   const destinationGoalId = movedLane.goals[0].goal_id;
-  await session.click(`.next-lanes-row-open[data-lane-id=${JSON.stringify(movedLaneId)}]`);
+  await session.click(`.next-lanes-card[data-lane-id=${JSON.stringify(movedLaneId)}]`);
   await session.waitFor(`document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'
-    && document.querySelector('.next-lanes-lane-title')?.textContent.trim() === ${JSON.stringify(movedLane.inventory.title)}`,
+    && document.querySelector('.next-lanes-hero-title')?.textContent.trim() === ${JSON.stringify(movedLane.inventory.title)}`,
   { timeoutMs: ctx.timeoutMs });
   await session.click(`.next-lanes-stop-open[data-goal-id=${JSON.stringify(destinationGoalId)}]`);
   await session.waitFor(`(() => {

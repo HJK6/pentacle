@@ -307,8 +307,10 @@ class AuthorityRestore:
                 return
             seq = episode['attempt_seq'] + 1
             spawn_key = f"authority-restore:{episode['episode_id']}:{seq}"
+            # '_authority_restore' marks continuity, not a new lead (spawnctl.authority_restore_request).
             payload = {'type': 'spawn', 'request_id': spawn_key, 'idempotency_key': spawn_key,
                 '_auth_context': {'service_authenticated': True, 'service_actor': SERVICE_ACTOR},
+                '_authority_restore': True,
                 '_session_generation': uuid.uuid4().hex, 'host': self.server.local_host,
                 'provider': shape['provider'], 'model': shape.get('model'), 'effort': shape.get('effort'),
                 'role': shape.get('role'), 'visibility': shape.get('visibility'), 'spec_id': shape.get('spec_id'),

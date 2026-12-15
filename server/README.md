@@ -467,9 +467,14 @@ Daemon summary inventories contain active sessions and omit persistence lifecycl
 
 Configure the private `dashboards.designLibraryRoot` profile setting or
 `PENTACLE_DESIGN_LIBRARY_ROOT`. The existing host authentication gates
-`/api/designs`, prepared-document JSON and allowlisted `/design-media/` routes.
-Media supports HEAD and byte ranges; original exports are not executable public
-files. See [design library](../docs/design-library.md) for the drop format,
+`/api/designs`, prepared-document JSON and allowlisted `/design-media/` routes,
+including the hash addresses `/design-media/<project>/sha256/<hex>.<ext>` and
+`/api/designs/<project>/sha256/<hex>`. Media supports HEAD and byte ranges;
+original exports are not executable public files. Pictures and documents are
+sent `private, max-age=31536000, immutable`; the catalog and revision JSON stay
+`no-store`. The catalog is kept in memory and compressed once per change, and
+revisions are verified in a worker thread, so library work never holds a
+request; every design route reports `Server-Timing: designs;dur=<ms>`. See [design library](../docs/design-library.md) for the drop format,
 offline sandbox, agent edit/publish/rollback procedure, dependency pins and sync
 verification.
 

@@ -13,13 +13,36 @@ For work in an existing area, add the spec as a member of that area's lane, or t
 
 A lane cannot be created without a goal. Every `work_lane.adopt` names 1–16 observed goal charters (`goals`) whose `lane_id` is the lane being created or promoted; read the new lane's id with `agent-orch work-lane lane-id --adoption-key <key>` (or a new-lane preview candidate's `new_lane_id`), publish the goal charter naming that id, then adopt. A fresh absent result permits this bootstrap. Closed lanes refuse new work until the front desk deliberately reopens them. Parked lanes accept incoming work and stay Parked even when empty. Adding work never activates a lane. An eligible unparked lane completes automatically once its work is certainly finished and drained. See [work-lanes.md](../services/chat-stream-v2/docs/work-lanes.md#nonempty-lanes-goal-required-creation-automatic-completion-and-reopening). On the web, the lane's row and the open-lane count leave the sidebar lanes section when it completes; an already-open lane chat or read-only history slot stays readable.
 
+## The lanes card in the new web
+
+The Lanes card at `/` draws the same view as the phone's lanes screen, from the same rules.
+
+**What it shows.** The first page is a line of counts (`1 working · 2 in progress · 3 quiet`), the map, then sections of lane cards (Working now, In progress, Idle, Paused) and a folded Parked list. A project heads its lanes in the section of its busiest lane; a lane with no project stands alone. The map puts the busy lanes and projects on the inner circle, the rest on the outer one and the lamp at the centre; pressing a project opens its lanes in place, pressing a lane opens its page. A lane's page is its goals as stops on one road: the lead goals with a 36 ring, a bar and the items in hand, every other goal on one line with a 26 ring. Opening a level moves the screens as on the phone (430 ms in, 340 ms back, the lane's mark flying to the head of its page in 460 ms); with reduced motion, or without animation frames, the screen is replaced at once. A live update during a move waits for it to end.
+
+**Where the rules live.** The classification, counts, order, dots, grouping and map plan are the shared files below. Each app keeps its own `workLanes.ts` (wire types and normalizer) and turns its inventory into the shared input in local code; on the web that is `renderer/next/lanes_input.js`. The web's own pieces are `lanes_card.js` (cards, groups, road), `lanes_map.js` (the map), `lanes_motion.js` (the screens' movement) and `lane_icon_words.js` (the phone's keyword rows for a lane with no stored icon).
+
+**The shared files.** These nine paths exist in both `HJK6/pentacle` and `HJK6/pentacle-mobile` with the same bytes, under `pentacle-chat-core/`:
+
+- `src/services/laneProjects.ts`, `src/services/lanesMap.ts`, `src/services/readableLanes.ts`
+- `src/types/laneViewTypes.ts`
+- `tests/laneProjects.test.ts`, `tests/lanesMap.test.ts`, `tests/readableLanes.test.ts`, `tests/support/lanesMapExhaustive.ts`
+- `tests/sharedLanesPin.test.ts`
+
+`tests/sharedLanesPin.test.ts` holds the expected git blob id of every shared file except itself and fails when a local byte differs. It cannot see the other repository, so a change made in one repository and repinned there passes its own test. To change a shared file: make the same change in both repositories, update the blob ids in the pin test (the same bytes in both), run `npm --prefix pentacle-chat-core test` in each, and compare the two repositories with `git ls-tree -r <commit> -- <the nine paths>`; every path and blob id must be equal before either merges. The mobile repository also pins its core tree in `config/pentacle-chat-core-pin.json`; update it after the commit with `git rev-parse HEAD:pentacle-chat-core`.
+
+**Plain node and the shared files.** The phone's bundler and `tsc` need the shared files to import their siblings without a suffix, which plain node cannot load for `.ts`. The web test runner therefore starts every test with a narrow resolve hook, `scripts/lib/shared-lanes-resolve.js`: it adds `.ts` to a suffixless relative import made by one of the four shared source files and fails, naming the importer and the specifier, for anything else. The served bundle needs no hook (esbuild resolves the suffix), and `test/shared_lanes_resolve.test.js` fails if the shared file starts loading without the hook, so the dependency stays explicit. Web code outside the shared files imports `.ts` files with their suffix.
+
+**Sizes.** The card is drawn 480 wide in the 492 px it is allotted; the map is 440 wide, or as wide as the room the list has when a window or a scrollbar leaves less, and at 375 or 440 px the card fills the screen. Rings are 36 on the road's lead goals and on a lane card's mark, 34 in a lane page's head, 26 on the other stops, 20 on a project's heading and 18 on a card's goal lines.
+
+**Tests.** `test/next_lanes_input.test.js`, `next_lanes_map.test.js`, `next_lanes_projects.test.js`, `next_lanes_motion.test.js` and `next_lanes_icons.test.js` in the unit run; the registered browser scenarios `next-lanes-root`, `next-lanes-drill`, `next-lanes-phone`, `next-lanes-fixed-width`, `next-lanes-stop-layout`, `next-lanes-questions` and `next-lanes-projects` (two projects, in dark, light and cosmic).
+
 ## Status: the sidebar view is off
 
 The sidebar lanes view (the header lane count and the **Lanes (N)** section) is switched off by default, pending a rebuild. The renderer still ingests lane frames and the daemon, wire contract and lane-update cards are unchanged; nothing in the sidebar shows lanes, so the tap routes below are unreachable. `workLanesSidebarEnabled()` in `renderer/app.js` turns the view on only when `window.__PENTACLE_WORK_LANES_SIDEBAR__ === true`, which the tests set. The rest of this page describes the view when it is on.
 
 ## What the operator sees
 
-The classic sidebar and the Lanes card in the new web at `/` use the same activity labels. A row can show **Working now** or **Waiting on you**. Parked or paused rows keep their lifecycle label and show known active work or waits below it. A blocked row keeps its blocker. The Next row opens its lane's existing placed questions. The classic row offers **Open lane questions** separately from its ordinary chat action.
+The classic sidebar uses these activity labels. A row can show **Working now** or **Waiting on you**. The Lanes card in the new web at `/` is the phone's view and says what the phone says (see [the lanes card](#the-lanes-card-in-the-new-web)). Parked or paused rows keep their lifecycle label and show known active work or waits below it. A blocked row keeps its blocker. The classic row offers **Open lane questions** separately from its ordinary chat action.
 
 After a connection drops, both views show **Connection lost** and label the retained lifecycle state **Last known**. Current activity and question routes return after the client receives a fresh connected inventory.
 

@@ -526,7 +526,7 @@ async function main(argv = process.argv.slice(2)) {
     catalogRoot: CONFIG.dashboards?.catalogRoot || null,
     log: (line) => console.warn(line),
   });
-  const designs = createDesignRoutes({ libraryRoot: CONFIG.dashboards?.designLibraryRoot || process.env.PENTACLE_DESIGN_LIBRARY_ROOT || null });
+  const designs = createDesignRoutes({ libraryRoot: CONFIG.dashboards?.designLibraryRoot || process.env.PENTACLE_DESIGN_LIBRARY_ROOT || null, pollMs: CONFIG.dashboards?.designLibraryPollMs, sweepMs: CONFIG.dashboards?.designLibrarySweepMs });
   const viewers = createOperatorViewer(args.operatorLogin);
   const identityAuth = auth?.mode === 'tailscale';
   // Profile-declared private server modules load only on an identity host with
@@ -667,6 +667,7 @@ async function main(argv = process.argv.slice(2)) {
   const close = async () => {
     try { await stopTerminals(); } catch {}
     try { chatStreamClient.destroy(); } catch {}
+    try { await designs.close(); } catch {}
     bridge.closeAll();
     for (const socket of wss.clients) { try { socket.terminate(); } catch {} }
     await new Promise((resolve) => wss.close(resolve));

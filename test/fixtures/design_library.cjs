@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const L = require('../../lib/design_library.cjs');
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=', 'base64');
+// A 1x1 lossless WebP. Thumbnails must decode: a browser that cannot decode an image may drop its body early and not keep it in its cache, which hosted runners showed as repeat requests on a second open. The view's tag follows the image, as it does for the PNG.
+const WEBP = Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQsYZ1rP+BiOh/AAA=', 'base64');
 const HTML = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:#102019;color:#fff;font:20px sans-serif}button{font:inherit;padding:16px}#state{padding:20px}</style></head><body><h1>Fixture design</h1><button id="session">Session</button><button id="back">Back</button><div id="state">Chats</div><script>document.querySelector('#session').addEventListener('click',()=>{document.querySelector('#state').textContent='Session';localStorage.setItem('draft','temporary')});document.querySelector('#back').addEventListener('click',()=>{document.querySelector('#state').textContent='Chats'});</script></body></html>`;
 function drop(root, { id = 'example', html = HTML, complete = true, approvalRef = null } = {}) {
   fs.mkdirSync(path.join(root, 'payload'), { recursive: true }); fs.writeFileSync(path.join(root, 'payload', 'index.html'), html);
@@ -29,8 +31,20 @@ async function revision(root, options = {}) {
       delete view.prepared_content_sha256;
     }
     const shot = `screenshots/${view.id}.png`;
-    fs.writeFileSync(path.join(imported.dir, shot), PNG);
+    // `stills` tells pictures apart; trailing bytes leave the PNG drawable.
+    fs.writeFileSync(path.join(imported.dir, shot), options.stills ? Buffer.concat([PNG, Buffer.from(options.stills(view))]) : PNG);
     view.screenshots = [{ name: view.title, path: shot }];
+  }
+  if (options.thumbnails) {
+    // Thumbnails as a publish records them, encoder bytes stood in by a tag.
+    m.profile.thumbnail = { encoder: 'fixture', quality: 0.8, max_width: 640, thumbnailer_sha256: 'd'.repeat(64) };
+    m.input_id = L.inputIdentity(m.provenance, m.profile);
+    fs.mkdirSync(path.join(imported.dir, 'thumbnails'));
+    for (const view of m.views) {
+      view.thumbnail = { path: `thumbnails/${view.id}.webp`, ...L.thumbnailSize(view.viewport) };
+      const tag = typeof options.thumbnails === 'function' ? options.thumbnails(view) : options.thumbnails === true ? view.id : options.thumbnails + view.id;
+      fs.writeFileSync(path.join(imported.dir, view.thumbnail.path), Buffer.concat([WEBP, Buffer.from(tag)]));
+    }
   }
   m.state = 'recorded';
   if (options.mediaBytes) {
@@ -56,8 +70,13 @@ const page = text => `<!doctype html><html><body><h1>${text}</h1></body></html>`
 // Browser work for `publish` and `recordRevision`: no browser is launched, and
 // each capture writes a distinct picture so a reused one is recognizable.
 const PROFILE = { browser: 'fake-1', browser_sha256: 'a'.repeat(64), ffmpeg: 'fake', ffmpeg_sha256: 'b'.repeat(64), launch_sha256: 'c'.repeat(64) };
+// A thumbnail is a pure function of its picture, its size and the encoder settings.
 function browser(profile = PROFILE) {
-  const captured = [];
-  return { captured, profile, hooks: { captureProfile: async () => structuredClone(profile), capture: async ({ file }) => { captured.push(path.basename(file, '.png')); fs.writeFileSync(file, Buffer.concat([PNG, Buffer.from('capture ' + captured.length)])); } } };
+  const captured = [], thumbnails = [];
+  return { captured, thumbnails, profile, hooks: {
+    captureProfile: async () => structuredClone(profile),
+    capture: async ({ file }) => { captured.push(path.basename(file, '.png')); fs.writeFileSync(file, Buffer.concat([PNG, Buffer.from('capture ' + captured.length)])); },
+    thumbnail: async ({ png, width, height, settings, file }) => { thumbnails.push(path.basename(file, '.webp')); fs.writeFileSync(file, Buffer.concat([WEBP, Buffer.from(L.sha256(L.canonical({ png: L.sha256(png), width, height, settings })))])); },
+  } };
 }
 module.exports = { PNG, HTML, drop, revision, pages, page, browser, PROFILE };
