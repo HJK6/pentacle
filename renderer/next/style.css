@@ -779,7 +779,7 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-lanes-pip.s-working,.next-lanes-pip.s-moving{width:10px;height:10px;border-color:var(--accent);background:var(--accent-soft)}
 .next-lanes-pip.s-working{background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 .next-lanes-pip.s-later{border-style:dotted}
-.next-lanes-pip.s-blocked{width:10px;height:10px;border-color:var(--amber);background:linear-gradient(135deg,transparent 0 38%,var(--amber) 38% 62%,transparent 62%)}
+.next-lanes-pip.s-blocked{width:10px;height:10px;border-color:var(--amber);background:linear-gradient(135deg,var(--clear) 0 38%,var(--amber) 38% 62%,var(--clear) 62%)}
 .next-lanes-plink{flex:none;width:13px;height:1.5px;background:var(--faint);opacity:.6}.next-lanes-plink.solid{background:var(--accent);opacity:.55}
 .next-lanes-pips-more{margin-left:6px;font-family:var(--mono);font-size:10px;color:var(--faint)}
 .next-lanes-gline{display:flex;align-items:center;gap:8px;margin-top:4px;font-size:13.5px;color:var(--dim)}
@@ -794,7 +794,7 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-lanes-nr .base{fill:none;stroke:currentColor;opacity:.8}.next-lanes-nr.s-now .base{opacity:.3}
 .next-lanes-nr b{position:relative;z-index:1;font-weight:600;line-height:1;font-variant-numeric:tabular-nums;color:var(--text)}
 .next-lanes-nr.s-next b,.next-lanes-nr.s-later b{color:var(--dim);font-weight:400}
-.next-lanes-nr.hatch::after{content:'';position:absolute;inset:12%;border-radius:50%;background:repeating-linear-gradient(135deg,var(--amber-line) 0 1.5px,transparent 1.5px 5px)}
+.next-lanes-nr.hatch::after{content:'';position:absolute;inset:12%;border-radius:50%;background:repeating-linear-gradient(135deg,var(--amber-line) 0 1.5px,var(--clear) 1.5px 5px)}
 .next-lanes-nr.hatch b{text-shadow:0 0 3px var(--surface),0 0 3px var(--surface)}
 .next-lanes-nr.s-done{color:var(--accent)}
 /* a project in the list: a heading with its lanes under it, joined by one line down the side */
@@ -812,8 +812,8 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-lanes-stop{position:relative;padding-bottom:10px}.next-lanes-stop.big{padding-bottom:16px}
 .next-lanes-trail{position:absolute;left:16px;top:36px;bottom:-2px;width:2px;border-radius:1px}
 .next-lanes-trail.solid{background:var(--accent);opacity:.55}.next-lanes-trail.open{background:var(--accent);opacity:.3}
-.next-lanes-trail.live{background:repeating-linear-gradient(to bottom,var(--accent) 0 5px,transparent 5px 11px);background-size:2px 11px;animation:next-lanes-marchy 1s linear infinite}
-.next-lanes-trail.faint{background:repeating-linear-gradient(to bottom,var(--faint) 0 2px,transparent 2px 7px);opacity:.7}
+.next-lanes-trail.live{background:repeating-linear-gradient(to bottom,var(--accent) 0 5px,var(--clear) 5px 11px);background-size:2px 11px;animation:next-lanes-marchy 1s linear infinite}
+.next-lanes-trail.faint{background:repeating-linear-gradient(to bottom,var(--faint) 0 2px,var(--clear) 2px 7px);opacity:.7}
 @keyframes next-lanes-marchy{to{background-position:0 11px}}
 .next-lanes-stophead{display:flex;align-items:center;gap:12px;min-height:36px;margin:0 -8px;padding:0 8px;width:calc(100% + 16px);border-radius:12px;text-align:left}
 .next-lanes-stophead:hover{background:var(--hover)}
