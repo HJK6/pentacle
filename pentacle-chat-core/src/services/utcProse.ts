@@ -22,10 +22,11 @@ const ISO_UTC = new RegExp(`(?<![\\w.:/-])(?:(${anyCase(WEEKDAY)})\\.?,?\\s+)?(\
 const RANGE_JOIN = '\\s*(?:–|—|-{1,2}|~|→)\\s*|\\s+(?:to|until|till|through|thru)\\s+';
 // A bare clock time with a UTC marker, or an undated range whose last end carries the marker
 // (`15:00–16:00Z`, `15:00 to 16:00 UTC`, `15:00Z-16:00Z`): the first end may carry its own marker
-// or none. A marked clock that starts a range with an unmarked far end (`15:00Z – 16:00`) is not
-// converted alone. Whether the text before it makes the conversion unsafe is decided in `unsafeBefore`.
+// or none. A marked clock that starts a range whose far end is a bare clock (`15:00Z – 16:00`) is
+// not converted alone; one followed by any other number (`12:00Z – 79%`) is. Whether the text
+// before it makes the conversion unsafe is decided in `unsafeBefore`.
 const CLOCK_MARK = '(?:\\s?UTC|Z)';
-const CLOCK_UTC = new RegExp(`(?<![\\w.:-])(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?(?:${CLOCK_MARK}?(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?${CLOCK_MARK}(?![\\w:+-]|\\s[+-]\\d|\\.\\d)|${CLOCK_MARK}(?![\\w:+-]|\\s[+-]\\d|\\.\\d)(?!(?:${RANGE_JOIN})\\d))`, 'g');
+const CLOCK_UTC = new RegExp(`(?<![\\w.:-])(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?(?:${CLOCK_MARK}?(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?${CLOCK_MARK}(?![\\w:+-]|\\s[+-]\\d|\\.\\d)|${CLOCK_MARK}(?![\\w:+-]|\\s[+-]\\d|\\.\\d)(?!(?:${RANGE_JOIN})\\d{1,2}:\\d{2}))`, 'g');
 const DATE_PHRASE_UTC = new RegExp([
   `(?<![\\w.:/-])${WEEKDAY_PREFIX}`,
   `(?:(${MONTH})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH})\\.?)`,

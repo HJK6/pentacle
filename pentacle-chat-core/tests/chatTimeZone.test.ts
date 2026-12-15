@@ -145,6 +145,21 @@ test('undated marked ranges convert both ends with every dated-range connector, 
   }
 });
 
+test('a marked clock followed by a connector and a number that is not a clock converts as on main, in two zones', () => {
+  const CONTEXT = '2026-12-15T10:17:01Z';
+  const cases: Array<[string, string, string]> = [
+    ['12:00Z – 79%, 13:00Z – 81%', '6:00 AM CST – 79%, 7:00 AM CST – 81%', '5:30 PM GMT+5:30 – 79%, 6:30 PM GMT+5:30 – 81%'],
+    ['restart 12:20Z - 2 builds live', 'restart 6:20 AM CST - 2 builds live', 'restart 5:50 PM GMT+5:30 - 2 builds live'],
+    ['burn check 12:00 UTC - 79 percent', 'burn check 6:00 AM CST - 79 percent', 'burn check 5:30 PM GMT+5:30 - 79 percent'],
+    ['at 15:00 UTC to 20 users', 'at 9:00 AM CST to 20 users', 'at 8:30 PM GMT+5:30 to 20 users'],
+    ['12:00Z → 3 seats', '6:00 AM CST → 3 seats', '5:30 PM GMT+5:30 → 3 seats'],
+  ];
+  for (const [text, chicago, kolkata] of cases) {
+    assert.equal(localizeUtcInText(text, CONTEXT, CT), chicago, text);
+    assert.equal(localizeUtcInText(text, CONTEXT, KO), kolkata, text);
+  }
+});
+
 test('undated marked ranges keep the never-a-wrong-day guards', () => {
   const CONTEXT = '2026-12-15T10:17:01Z';
   for (const text of [
