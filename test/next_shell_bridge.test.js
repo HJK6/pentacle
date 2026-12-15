@@ -76,7 +76,6 @@ test('only the exposed chat is marked seen after the ordered showing signal pain
   callbacks.showing(true);
   assert.equal(paint(), 1);
   marks('assistant', false, 'chats');
-  marks('chat', false, 'questions');
   assert.equal(seen.unread(assistant), true);
   assert.equal(seen.unread(chat), true);
   marks('chat');

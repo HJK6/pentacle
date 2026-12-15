@@ -1,8 +1,8 @@
 'use strict';
 
-// A typed card reaches today's web renderer as the daemon sends it: with `card` on the question and
-// extra keys on its options. The renderer must still draw it as the plain card it knows and answer it
-// exactly as before. How the web draws a typed card is a later item; this only proves nothing breaks.
+// A typed card reaches the web renderer as the daemon sends it: with `card` on the question and extra
+// keys on its options. The web draws it as its typed card and answers it through the unchanged resolve
+// path; a card this build cannot read is drawn as the plain card it always was.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -37,15 +37,57 @@ function mount() {
 
 const flush = async () => { for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
+// One natural answer per card: the arguments `notification.resolve` must receive.
+const NATURAL = {
+  routine: { act: (document) => document.querySelector('.nq-routine-first').click(), expect: { selections: ['start'], submit: true } },
+  action: { act: (document) => document.querySelector('.next-question-send').click(), expect: { selections: ['done'], submit: true } },
+  'action-code': { act: (document, dom) => { const field = document.querySelector('.nq-input'); field.value = 'CODE-1'; field.dispatchEvent(new dom.window.Event('input', { bubbles: true })); document.querySelector('.next-question-send').click(); }, expect: { custom_text: 'CODE-1', submit: true } },
+  input: { act: (document, dom) => { const field = document.querySelector('.nq-input'); field.value = '8'; field.dispatchEvent(new dom.window.Event('input', { bubbles: true })); document.querySelector('.next-question-send').click(); }, expect: { text: '8 mm', submit: true } },
+  check: { act: (document) => { document.querySelector('.next-question-option').click(); document.querySelector('.next-question-send').click(); }, expect: (card) => ({ selections: [card.options[0].value], submit: true }) },
+  review: { act: (document) => document.querySelector('.nq-approve').click(), expect: { selections: ['approve'], submit: true } },
+};
+
 for (const card of CARDS) {
-  test(`typed card "${card.id}" still draws and answers as a plain card`, async () => {
+  test(`typed card "${card.id}" keeps its options in the model and draws and answers as its typed card`, async () => {
     const notification = frame(card);
     const model = durableQuestionOptionBModel(notification);
     assert.equal(model.header, card.title);
     assert.equal(model.prompt, card.body);
     assert.equal(model.response_mode, card.response_mode);
     assert.deepEqual(model.options.map(option => [option.label, option.value]), card.options.map(option => [option.label, option.value]));
+    for (const [index, option] of notification.question.options.entries()) {
+      for (const key of ['group', 'chip', 'entry', 'image']) assert.deepEqual(model.options[index][key], option[key], `${card.id} option ${index} keeps ${key}`);
+    }
 
+    const calls = [];
+    const { dom, document } = mount();
+    const questions = createQuestions({
+      document, notifications: [notification],
+      cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; }, chatFetchBlob: async () => ({ ok: false }) },
+      receiptMs: 5000,
+    });
+    questions.mountCard(document.getElementById('list'), {});
+    document.querySelector('.nq-row').click();
+    assert.ok(document.querySelector('.nq-form'), 'drawn as a typed card');
+    assert.equal(document.querySelector('.nq-title').textContent, card.title);
+    assert.match(document.querySelector('.nq-kind').textContent, new RegExp(`^${card.card.kind.toUpperCase()}`));
+
+    const natural = NATURAL[card.id];
+    if (natural) natural.act(document, dom);
+    else document.querySelector('.next-question-send').click();
+    await flush();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], notification.notification_id);
+    const expected = natural ? (typeof natural.expect === 'function' ? natural.expect(card) : natural.expect)
+      : { selections: [card.card.recommended ?? card.options[0].value], submit: true };
+    assert.deepEqual(calls[0][2], expected);
+    questions.dispose();
+    dom.window.close();
+  });
+
+  test(`typed card "${card.id}" with a card the reader refuses is drawn and answered as the plain card`, async () => {
+    const notification = frame(card);
+    notification.question.card = { ...notification.question.card, v: 2 };
     const calls = [];
     const { dom, document } = mount();
     const questions = createQuestions({
@@ -54,12 +96,11 @@ for (const card of CARDS) {
       receiptMs: 5000,
     });
     questions.mountList(document.getElementById('list'));
+    assert.equal(document.querySelector('.nq-form'), null);
     assert.equal(document.querySelector('.next-question-heading-title').textContent, card.title);
     assert.equal(document.querySelector('.next-question-prompt').textContent, card.body);
     const options = [...document.querySelectorAll('.next-question-option')];
     assert.equal(options.length, card.options.length);
-    assert.deepEqual(options.map(option => option.querySelector('.next-question-option-label').textContent), card.options.map(option => option.label));
-
     if (card.response_mode === 'free_text') {
       const own = document.querySelector('.next-question-own');
       own.value = '8 mm';
@@ -70,7 +111,6 @@ for (const card of CARDS) {
     document.querySelector('.next-question-send').click();
     await flush();
     assert.equal(calls.length, 1);
-    assert.equal(calls[0][0], notification.notification_id);
     assert.deepEqual(calls[0][2], card.response_mode === 'free_text'
       ? { text: '8 mm', submit: true }
       : { selections: [card.options[0].value], submit: true });

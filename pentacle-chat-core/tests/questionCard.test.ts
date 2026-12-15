@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+import { parseQuestionCard } from '../src/index.ts';
+
+const FIXTURE = path.join(__dirname, '..', '..', 'services', 'agent-orch', 'tests', 'fixtures', 'typed_cards_v1.json');
+const SHA = 'b'.repeat(64);
+const CARDS = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')).cards as any[];
+
+// The question as the daemon delivers it: `card` and options with their extras.
+function delivered(card: any) {
+  const seeded = JSON.parse(JSON.stringify(card).replaceAll('0'.repeat(64), SHA));
+  return { response_mode: seeded.response_mode, options: seeded.options, card: seeded.card };
+}
+
+function variant(id: string, change: (question: any) => void) {
+  const question = delivered(CARDS.find((card) => card.id === id));
+  change(question);
+  return question;
+}
+
+test('the twelve fixture cards are read', () => {
+  assert.equal(CARDS.length, 12);
+  for (const card of CARDS) {
+    const model = parseQuestionCard(delivered(card));
+    assert.ok(model, `${card.id} should read`);
+    assert.equal(model.kind, card.card.kind);
+  }
+});
+
+test('a design card is read with or without the daemon-added current flag', () => {
+  assert.ok(parseQuestionCard(variant('review', (q) => { q.card.design.current = false; })));
+  assert.ok(parseQuestionCard(variant('review', (q) => { q.card.design.current = null; })));
+  assert.equal(parseQuestionCard(variant('review', (q) => { q.card.design.current = 'yes'; })), null);
+});
+
+test('malformed cards read as nothing', () => {
+  const refused: [string, string, (q: any) => void][] = [
+    ['unknown version', 'spend', (q) => { q.card.v = 2; }],
+    ['unknown kind', 'spend', (q) => { q.card.kind = 'poll'; }],
+    ['unknown subkind', 'spend', (q) => { q.card.subkind = 'wire'; }],
+    ['unknown card key', 'spend', (q) => { q.card.extra = 1; }],
+    ['unknown block type', 'spend', (q) => { q.card.blocks[0] = { type: 'video' }; }],
+    ['block with a missing key', 'spend', (q) => { delete q.card.blocks[0].caption; }],
+    ['block with a wrong value type', 'limit', (q) => { q.card.blocks[0].value = '79'; }],
+    ['meter out of range', 'limit', (q) => { q.card.blocks[0].value = 101; }],
+    ['link that is not https', 'send', (q) => { q.card.blocks[1].url = 'http://example.com/a'; }],
+    ['text over the limit', 'spend', (q) => { q.card.blocks[0].value = 'x'.repeat(25); }],
+    ['text that is not one line', 'spend', (q) => { q.card.blocks[0].caption = 'a\nb'; }],
+    ['unknown option extra', 'spend', (q) => { q.options[0].tone = 'loud'; }],
+    ['recommended that names no option', 'spend', (q) => { q.card.recommended = 'maybe'; }],
+    ['recommended on a check', 'check', (q) => { q.card.recommended = q.options[0].value; }],
+    ['entry with initial out of range', 'limit', (q) => { q.options[2].entry.initial = 150; }],
+    ['group of one', 'permission', (q) => { q.options[1].group = 'Another'; }],
+    ['input kind without input', 'input', (q) => { delete q.card.input; }],
+    ['input kind with options', 'input', (q) => { q.options = [{ label: 'a', value: 'a' }]; }],
+    ['review without design', 'review', (q) => { delete q.card.design; }],
+    ['review with two options', 'review', (q) => { q.options.push({ label: 'b', value: 'b' }); }],
+    ['design id outside the rule', 'review', (q) => { q.card.design.project_id = 'Bad Id'; }],
+    ['routine with three options', 'routine', (q) => { q.options.push({ label: 'c', value: 'c' }); }],
+    ['wrong response mode for the kind', 'spend', (q) => { q.response_mode = 'free_text'; }],
+    ['blob with an unknown mime', 'decision-pictures', (q) => { q.options[0].image.blob.mime = 'image/gif'; }],
+    ['pictures on some options only', 'decision-pictures', (q) => { delete q.options[0].image; }],
+  ];
+  for (const [name, id, change] of refused) {
+    assert.equal(parseQuestionCard(variant(id, change)), null, name);
+  }
+});
+
+test('nothing to read gives nothing', () => {
+  assert.equal(parseQuestionCard(null), null);
+  assert.equal(parseQuestionCard({ options: [] }), null);
+  assert.equal(parseQuestionCard({ card: 'spend', options: [] }), null);
+});
+
+test('limits count Unicode code points', () => {
+  const question = variant('spend', (q) => { q.card.blocks[0].value = '😀'.repeat(24); });
+  assert.ok(parseQuestionCard(question));
+  assert.equal(parseQuestionCard(variant('spend', (q) => { q.card.blocks[0].value = '😀'.repeat(25); })), null);
+});

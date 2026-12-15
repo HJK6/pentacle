@@ -1,5 +1,5 @@
 import type { PentacleEvent, PentacleMessageEnvelope } from '../types/pentacle';
-import { parseDashboardLinkEvent } from './dashboardLinks';
+import { parseDashboardLinkEvent } from './dashboardLinks.ts';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 

@@ -47,7 +47,7 @@ function createShellBridge(transport, { navigate, repaint, nextFrame }) {
       }
     },
     canMarkSeen(hidden, popover) {
-      return ready && showing && !hidden && popover !== 'chats' && popover !== 'questions';
+      return ready && showing && !hidden && popover !== 'chats';
     },
   };
 }

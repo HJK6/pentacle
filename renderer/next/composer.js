@@ -758,8 +758,27 @@ function mountComposer({
   };
 }
 
+// One recording runs at a time on the page. Another part of the page that records (the review
+// feedback box) takes the microphone by the rule the composers follow: the current owner is
+// stopped first, and the new owner releases it when it is done.
+async function claimCapture(owner) {
+  const previous = captureOwner;
+  if (previous && previous !== owner) await previous.stopForHandoff();
+  captureOwner = owner;
+  owner.released = new Promise(resolve => { owner.release = resolve; });
+}
+
+function releaseCaptureOwner(owner) {
+  if (captureOwner !== owner) return;
+  captureOwner = null;
+  owner.release?.();
+  owner.release = null;
+}
+
 module.exports = {
   mountComposer,
+  claimCapture,
+  releaseCaptureOwner,
   durationLabel,
   downsampleLevels,
   MAX_TEXTAREA_HEIGHT,

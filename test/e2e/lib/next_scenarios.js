@@ -645,6 +645,8 @@ async function lanesQuestions(ctx) {
   } finally { await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier:capture.identifier }); }
 }
 module.exports.lanesQuestions=isolated(lanesQuestions);
+module.exports.visit=visit;
+module.exports.typedQuestions=isolated(ctx => require('./next_typed_questions_scenario').typedQuestions(ctx));
 async function scrollAndFocus(ctx) {
   const {session,report}=ctx;
   for (const width of [1440,440]) {
