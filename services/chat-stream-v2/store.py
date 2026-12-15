@@ -8616,7 +8616,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     runtime = previous
                 else:
                     # A replacement drops the last report, finished or not: carry unless known clean.
-                    if row and not _satellite_report_clean(previous):
+                    # A refused arrival (no generation, nothing reported) was never an observation;
+                    # daemon start and pin changes carry such rows in their own transaction.
+                    never_observed = (previous is not None and not previous.get("observation_generation")
+                                      and previous.get("recovery_gaps") is None
+                                      and previous.get("recovery_pending") is None)
+                    if row and not never_observed and not _satellite_report_clean(previous):
                         carry_satellite_obligation(conn, host, row[0], only_new_debt=True)
                     runtime = {"sha": sha, "pid": valid_pid, "incarnation": incarnation,
                                "target_sha": pin, "observation_generation": uuid.uuid4().hex if version_matches else None,
