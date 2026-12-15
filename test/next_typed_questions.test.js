@@ -718,7 +718,7 @@ test('a missing flag becomes false after the re-read at the click; a failed re-r
   assert.equal(missing.s.$('.nq-stale').hidden, true);
 });
 
-function dictation(t, { text = 'move the filter', fail = false } = {}) {
+function dictation(t, { text = 'move the filter', fail = false, reading = { level: 0.5, durationMs: 1500 } } = {}) {
   const log = [];
   let resolveStop;
   const controller = {
@@ -726,10 +726,19 @@ function dictation(t, { text = 'move the filter', fail = false } = {}) {
     start: async () => { log.push('start'); },
     stop: () => { log.push('stop'); return new Promise((resolve, reject) => { resolveStop = () => (fail ? reject(new Error('no speech')) : resolve(text)); }); },
     cancel: async () => { log.push('cancel'); },
+    poll: () => reading,
     finish: () => resolveStop(),
     log,
   };
   return controller;
+}
+
+// Opens the feedback box, types, and starts a recording.
+async function recordFeedback(s, typed = '') {
+  s.$('.nq-footer-main .nq-secondary').click();
+  if (typed) s.type(s.$('.nq-feedback-text'), typed);
+  s.$('.nq-mic').click();
+  await flush();
 }
 
 test('feedback: Send feedback waits for text, sends the text alone, and no mic is shown where the browser cannot record', async t => {
@@ -745,35 +754,83 @@ test('feedback: Send feedback waits for text, sends the text alone, and no mic i
   assert.deepEqual(s.calls[0][2], { custom_text: 'Hide Price to beat', submit: true });
 });
 
-test('feedback: the mic records, transcribes and appends the words; nothing is sent until Send feedback', async t => {
+test('feedback: recording draws the composer recording panel in place of the box, and Send feedback stays enabled', async t => {
   const voice = dictation(t);
   const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
-  s.$('.nq-footer-main .nq-secondary').click();
-  s.type(s.$('.nq-feedback-text'), 'Also:');
-  s.$('.nq-mic').click();
-  await flush();
+  await recordFeedback(s);
   assert.deepEqual(voice.log, ['start']);
-  assert.equal(s.$('.nq-listening').hidden, false);
-  s.$('.nq-mic').click();
-  await flush();
-  voice.finish();
-  await flush();
-  assert.equal(s.$('.nq-feedback-text').value, 'Also: move the filter');
+  const panel = s.$('.nq-feedback .next-voice-panel');
+  assert.equal(panel.hidden, false);
+  assert.deepEqual([...panel.children].map(node => node.className),
+    ['next-voice-sr-only', 'next-voice-cancel', 'next-voice-recording-dot', 'next-voice-time', 'next-voice-bars']);
+  assert.equal(panel.querySelector('.next-voice-send'), null, 'Send feedback is the only send');
+  assert.equal(s.$('.nq-fb').hidden, true, 'the box and the mic give way to the panel');
+  assert.equal(s.$('.nq-listening'), null);
+  assert.equal(s.$('.nq-feedback-send').disabled, false);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.ok(panel.querySelectorAll('.next-voice-bar').length >= 1);
+  assert.equal(panel.querySelector('.next-voice-time').textContent, '0:01');
   assert.equal(s.calls.length, 0);
-  s.type(s.$('.nq-feedback-text'), 'Also: move the filter, please');
-  s.$('.nq-feedback-send').click();
-  await flush();
-  assert.equal(s.calls.length, 1);
-  assert.deepEqual(s.calls[0][2], { custom_text: 'Also: move the filter, please', submit: true });
 });
 
-test('feedback: Cancel discards the box and a transcript still on its way; a failed transcript keeps typed text', async t => {
+test('feedback: Send feedback while recording sends the typed text and what was said, without showing the words first', async t => {
   const voice = dictation(t);
   const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
-  s.$('.nq-footer-main .nq-secondary').click();
-  s.$('.nq-mic').click();
+  await recordFeedback(s, 'Also:');
+  s.$('.nq-feedback-send').click();
   await flush();
-  s.$('.nq-mic').click();
+  assert.deepEqual(voice.log, ['start', 'stop']);
+  assert.equal(s.$('.nq-feedback-send').disabled, true, 'one press while the recording is turned into text');
+  s.$('.nq-feedback-send').click();
+  assert.equal(s.$('.nq-feedback-text').value, 'Also:', 'the words are not shown');
+  assert.equal(s.calls.length, 0);
+  voice.finish();
+  await flush();
+  assert.equal(s.calls.length, 1);
+  assert.deepEqual(s.calls[0][2], { custom_text: 'Also:\nmove the filter', submit: true });
+
+  const alone = dictation(t, { text: 'make the chart bigger' });
+  const other = reviewSetup(t, { fresh: true, extra: { options: { dictation: alone } } });
+  await recordFeedback(other.s);
+  other.s.$('.nq-feedback-send').click();
+  await flush();
+  alone.finish();
+  await flush();
+  assert.deepEqual(other.s.calls.map(call => call[2]), [{ custom_text: 'make the chart bigger', submit: true }]);
+});
+
+test('feedback: the panel cancel returns the box with its text; a failed or empty transcript returns it with an error; nothing is sent', async t => {
+  const voice = dictation(t);
+  const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
+  await recordFeedback(s, 'keep this');
+  s.$('.nq-feedback .next-voice-cancel').click();
+  await flush();
+  assert.ok(voice.log.includes('cancel'));
+  assert.equal(s.$('.nq-fb').hidden, false);
+  assert.equal(s.$('.nq-feedback .next-voice-panel').hidden, true);
+  assert.equal(s.$('.nq-feedback-text').value, 'keep this');
+  assert.equal(s.calls.length, 0);
+
+  for (const [options, message] of [[{ fail: true }, 'no speech'], [{ text: '' }, 'Nothing was heard.']]) {
+    const failing = dictation(t, options);
+    const again = reviewSetup(t, { fresh: true, extra: { options: { dictation: failing } } });
+    await recordFeedback(again.s, 'typed words');
+    again.s.$('.nq-feedback-send').click();
+    await flush();
+    failing.finish();
+    await flush();
+    assert.equal(again.s.$('.nq-fb').hidden, false);
+    assert.equal(again.s.$('.nq-feedback-text').value, 'typed words');
+    assert.equal(again.s.$('.nq-feedback-error').textContent, message);
+    assert.equal(again.s.calls.length, 0);
+  }
+});
+
+test('feedback: footer Cancel discards a recording and a transcript on its way; leaving the question stops the recording', async t => {
+  const voice = dictation(t);
+  const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
+  await recordFeedback(s, 'gone');
+  s.$('.nq-feedback-send').click();
   await flush();
   s.$('.nq-feedback-cancel').click();
   await flush();
@@ -781,22 +838,20 @@ test('feedback: Cancel discards the box and a transcript still on its way; a fai
   await flush();
   assert.ok(voice.log.includes('cancel'));
   assert.equal(s.$('.nq-feedback').hidden, true);
+  assert.equal(s.calls.length, 0);
   s.$('.nq-footer-main .nq-secondary').click();
   assert.equal(s.$('.nq-feedback-text').value, '');
 
-  const failing = dictation(t, { fail: true });
-  const again = reviewSetup(t, { fresh: true, extra: { options: { dictation: failing } } });
-  again.s.$('.nq-footer-main .nq-secondary').click();
-  again.s.type(again.s.$('.nq-feedback-text'), 'typed words');
-  again.s.$('.nq-mic').click();
+  const left = dictation(t);
+  const other = reviewSetup(t, { fresh: true, extra: { options: { dictation: left } } });
+  await recordFeedback(other.s, 'still here');
+  other.s.$('.nq-back').click();
   await flush();
-  again.s.$('.nq-mic').click();
-  await flush();
-  failing.finish();
-  await flush();
-  assert.equal(again.s.$('.nq-feedback-text').value, 'typed words');
-  assert.equal(again.s.$('.nq-feedback-error').textContent, 'no speech');
-  assert.equal(again.s.calls.length, 0);
+  assert.deepEqual(left.log, ['start', 'cancel']);
+  other.s.open('review');
+  assert.equal(other.s.$('.nq-fb').hidden, false);
+  assert.equal(other.s.$('.nq-feedback-text').value, 'still here');
+  assert.equal(other.s.calls.length, 0);
 });
 
 // ---------------------------------------------------------------- item 18: a lane's question card, and the fallback

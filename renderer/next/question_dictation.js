@@ -4,7 +4,7 @@ const { createBrowserRecorder, uploadVoiceBlob } = require('../web_voice');
 const { claimCapture, releaseCaptureOwner } = require('./composer');
 
 // Speech to text for the review feedback box. It records with the browser recorder and the saved
-// microphone preference, uploads and transcribes the recording, and hands back the words. It never
+// microphone preference, uploads and transcribes the recording, and hands back the words to send. It never
 // delivers anything to a chat and never answers a question. One recording runs at a time on the page.
 function createDictation({ env, cc, recorderOptions, recorder, claim = claimCapture, release = releaseCaptureOwner, upload = uploadVoiceBlob }) {
   const capture = recorder || createBrowserRecorder(env, recorderOptions);
@@ -65,7 +65,12 @@ function createDictation({ env, cc, recorderOptions, recorder, claim = claimCapt
     release(owner);
   }
 
-  return { supported, start, stop, cancel, get recording() { return phase === 'recording'; } };
+  // The recorder's current sound level and length, for the recording panel's bars and time.
+  function poll() {
+    return phase === 'recording' ? capture.poll?.() || {} : {};
+  }
+
+  return { supported, start, stop, cancel, poll, get recording() { return phase === 'recording'; } };
 }
 
 module.exports = { createDictation };

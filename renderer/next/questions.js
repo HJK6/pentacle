@@ -333,7 +333,7 @@ function createQuestions(options = {}) {
     ...options, document: doc, cc, redraw: renderAll,
     onSnoozed: (item, until) => {
       localSnoozes.set(item.id, until);
-      releaseDesign(item.id);
+      leaveQuestion(item.id);
       // Sent to Later from the Questions card: it moves on at once to the next question, or the list.
       if (until && view.mode === 'one' && view.id === item.id) {
         const next = nextAfter(item.id, view.order, view.order.filter(id => id !== item.id));
@@ -703,7 +703,7 @@ function createQuestions(options = {}) {
     current.receiptExpiresAt = Date.now() + (Number.isFinite(options.receiptMs) ? options.receiptMs : RECEIPT_MS);
     answeredIds.add(item.id);
     if (current.timer) clearTimeout(current.timer);
-    releaseDesign(item.id);
+    leaveQuestion(item.id);
     if (item.specId) {
       if (promptConfirmed && record && hasStoredAnswer(record)) {
         const entry = { text: storedAnswerText(record, item.model), answeredAt: answerTimestamp(record), record };
@@ -855,6 +855,7 @@ function createQuestions(options = {}) {
   let designOwner = null;
   let dictation = null;
   let dictationTried = false;
+  let dictationFor = null;
 
   function sameBoard(shown, board) {
     return !!shown && !!board && shown.project_id === board.project_id && shown.design_id === board.design_id;
@@ -878,6 +879,20 @@ function createQuestions(options = {}) {
     const { board } = designOwner;
     designOwner = null;
     if (sameBoard(options.design?.showing?.(), board)) options.design.close?.();
+  }
+
+  // The feedback box recording for a question; leaving that question throws the recording away.
+  function claimDictation(id, onLost) { dictationFor = { id, onLost }; }
+  function releaseDictation(id) { if (dictationFor?.id === id) dictationFor = null; }
+
+  // Leaving a question (answered, sent to Later, another question, the list, the seat closed) closes
+  // the Design opened for it and stops a recording made for it.
+  function leaveQuestion(onlyId) {
+    releaseDesign(onlyId);
+    if (!dictationFor || (onlyId && dictationFor.id !== onlyId)) return;
+    const { onLost } = dictationFor;
+    dictationFor = null;
+    onLost();
   }
 
   async function refreshDesignCurrent(item) {
@@ -915,6 +930,8 @@ function createQuestions(options = {}) {
     designStep,
     refreshDesignCurrent,
     dictation: getDictation,
+    claimDictation,
+    releaseDictation,
     isBlocked: item => BLOCKED_PHASES.includes(stateFor(item.id).phase),
   };
   const formOptions = {};
@@ -1111,7 +1128,7 @@ function createQuestions(options = {}) {
   const isWaiting = item => !['sent', 'answered', 'closed'].includes(item.state.phase);
 
   function setView(mode, id) {
-    if (view.mode === 'one' && (mode !== 'one' || view.id !== id)) releaseDesign(view.id);
+    if (view.mode === 'one' && (mode !== 'one' || view.id !== id)) leaveQuestion(view.id);
     view.mode = mode;
     view.id = mode === 'one' ? id : null;
     renderAll();
@@ -1226,7 +1243,7 @@ function createQuestions(options = {}) {
     if (view.mode === 'one' && !inFlight && !ids.includes(view.id) && !snapshot.snoozed.some(item => item.id === view.id)) {
       // Answered or closed elsewhere while showing: the next question after it in order, else the list.
       const next = nextAfter(view.id, view.order, ids);
-      releaseDesign(view.id);
+      leaveQuestion(view.id);
       if (next) view.id = next; else { view.mode = 'list'; view.id = null; }
     }
     view.order = ids;
@@ -1278,7 +1295,7 @@ function createQuestions(options = {}) {
     renderAll();
   }
 
-  function leaveCard() { releaseDesign(); }
+  function leaveCard() { leaveQuestion(); }
 
   function showQuestion(id) { setView('one', id); }
 
@@ -1398,6 +1415,7 @@ function createQuestions(options = {}) {
   }
 
   function dispose() {
+    leaveQuestion();
     disposed = true;
     unsubscribeReads?.();
     unsubscribeReads = null;
