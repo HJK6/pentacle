@@ -139,7 +139,9 @@ async function typedQuestions(ctx) {
     await session.click('.nq-row[data-question-id="typed-action-again"]');
     await wait("!!document.querySelector('.nq-later')", 'the action card with its Later row');
     await session.eval("[...document.querySelectorAll('.nq-later .nq-chip')].find(chip => chip.textContent === 'In 1 hour').click(); true");
-    await wait("window.__fixtureSnoozes.length === 1 && /^Later · 1$/.test(document.querySelector('.nq-fold')?.textContent || '')", 'the list holds the action card under Later');
+    await wait("window.__fixtureSnoozes.length === 1 && document.querySelector('.nq-page')?.dataset.questionId !== 'typed-action-again'", 'the card moves on after Later');
+    if (await session.eval("!!document.querySelector('.nq-back')")) await session.click('.nq-back');
+    await wait("/^Later · 1$/.test(document.querySelector('.nq-fold')?.textContent || '')", 'the list holds the action card under Later');
     report.ok('action-later: the chip snoozes with nothing else sent, and the list shows it under Later', await session.eval("window.__fixtureAnswers.length === 0 && Object.keys(window.__fixtureSnoozes[0]).sort().join() === 'question_id,until'"));
     await shot('next-typed-action-later.png');
     await session.click('.nq-row.is-later[data-question-id="typed-action-again"]');
