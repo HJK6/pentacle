@@ -1,5 +1,5 @@
 import type { PentacleQuestionCard } from '../types/pentacle';
-import { utcLocalizer } from './utcProse';
+import { utcLocalizer } from './utcProse.ts';
 
 // Question cards are written in UTC by agents and read in the device's zone. This file only
 // finds the texts a card draws and hands each one to the converter chat prose uses

@@ -1,11 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { ChatStoreController } from '../renderer/src/chat_store_controller';
 import { renderTranscriptTimelineHtml } from '../renderer/src/shared_transcript_view';
 
-const require = createRequire(import.meta.url);
 const cardModel = require('../renderer/next/question_card_model.js');
 const { durableQuestionOptionBModel } = require('../renderer/durable_question_model.js');
 
