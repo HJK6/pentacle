@@ -24,7 +24,7 @@ const {
 } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
 const { readableLaneSections } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
 const { countsTuple, laneEntries, laneInputs } = require('./lanes_input');
-const { createLanesMap } = require('./lanes_map');
+const { MAP_WIDTH, createLanesMap } = require('./lanes_map');
 const { resolveLaneIcon } = require('./lane_icon_words');
 const { drawHome, drawLanePage } = require('./lanes_card');
 const { createStackMotion } = require('./lanes_motion');
@@ -1218,7 +1218,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     const { inventory, questionSnapshot, current } = snapshot();
     const expanded = ui.expandedSections;
     const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: nowMs(), expanded, current, held: ui.held || undefined });
-    if (model.level === 'all') { ui.held = model.held; map.update(model.entries); }
+    if (model.level === 'all') { ui.held = model.held; map.update(model.entries, Math.min(MAP_WIDTH, root.clientWidth || (view && view.innerWidth) || MAP_WIDTH)); }
     const route = readRoute(model);
     model.routeGoalTitle = ui.route.goalTitle;
     model.routeGoalId = ui.route.goalId;
@@ -1302,6 +1302,8 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
   }
 
   root.addEventListener('click', handleClick);
+  const onResize = () => { if (ui.route.level === 'all') render(); };
+  if (view && typeof view.addEventListener === 'function') view.addEventListener('resize', onResize);
   if (reads && typeof reads.subscribe === 'function') unsubscribe = reads.subscribe(render);
   render();
   return {
@@ -1322,6 +1324,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
       if (destroyed) return;
       destroyed = true;
       root.removeEventListener('click', handleClick);
+      if (view && typeof view.removeEventListener === 'function') view.removeEventListener('resize', onResize);
       if (typeof unsubscribe === 'function') unsubscribe();
       if (observer) observer.disconnect();
       motion.settle();
