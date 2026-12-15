@@ -10,6 +10,8 @@ The questions view consumes the existing notification list and frames, answer op
 
 Design and later dashboards use the layout module's `dash` card. The dashboard supplies its own header, including full screen and close. On a phone the layout presents one main pane and hides the full-screen control. Opening Design fetches the current catalog, then checks it every ten seconds with the last entity tag. Home refreshes in place. An open board offers the newly published version with Show and keeps the camera and the current screen when available. Reload is in the title menu and phone pull-down refreshes Home.
 
+Design's Home bar holds the title, one project filter and search. The filter lists All projects and every project with designs, alphabetically with counts, and gains a Find a project field past eight projects. Unfiltered, Home shows a single row of the most recently changed designs, then one card per project, newest first; choosing a card sets the filter. Below 860 px of card width, and in the app, search is a button that swaps the bar for the field. Back, Escape from a board and a vanished design keep the filter, the project's name on a board sets it, and Escape on Home clears it with any search. The filter is not in the address. Home is built on the shared `renderer/next/dashboard_home.js`.
+
 The workspace addresses are `/next/design`, `/next/design/<project>/<design>` and `/next/design/<project>/<design>/<screen>`. The app's Design-only page uses the same forms under `/next/embed/design`. This page requires the web host's Tailscale identity mode, uses cosmic and phone controls at every width, and loads the catalog and media from that host. Both entries use the shared viewer and replace the current address as the reader navigates. The shared path builder comes from `HJK6/pentacle-chat-core` release `b486edfbcb7c03a8e847dd5097d9a5e7100af69b`. Prepared screens keep their opaque frame sandbox.
 
 The **Dashboards** menu lists Design, followed by this host's visible catalog
@@ -186,8 +188,7 @@ MIC panel and its preference are separate.
 Native thumbs are quiet at rest and clearer on hover or for 900 ms after
 scrolling. They widen under the pointer and take the theme accent when
 dragged. Conversations reserve equal gutters to avoid shifting; lists and
-message fields have a narrower bar. Design tabs keep their hidden scrollbar
-and terminals keep their existing scroller.
+message fields have a narrower bar. Terminals keep their existing scroller.
 
 ## Pictures beside their chat
 
