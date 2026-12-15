@@ -35,6 +35,7 @@ NOTICE_KIND_RECONCILER = "reconciler"
 NOTICE_KIND_SPAWN_FAILURE = "spawn_failure"
 NOTICE_KIND_NOTIFICATION_ANSWER = "notification_answer"
 NOTICE_KIND_NOTIFICATION_SNOOZED = "notification_snoozed"
+NOTICE_KIND_NOTIFICATION_SUPERSEDED = "notification_superseded"
 NOTICE_KIND_STATUS_CARD = "status_card"
 NOTICE_KIND_STATUS_CARD_COMBINED = "status_card_combined"
 NOTICE_KIND_TREE_IDLE = "tree_idle"
@@ -129,7 +130,7 @@ def recipient_generation_key(kind: str) -> str | None:
         return "parent_generation"
     if kind == "owed_due":
         return "generation"
-    if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
+    if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NOTICE_KIND_NOTIFICATION_SUPERSEDED}:
         return "producer_session_generation"
     if kind in {NOTICE_KIND_ASSISTANT_AUTHORITY_REQUEST, NOTICE_KIND_ASSISTANT_LANE_RULING,
                 NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT, "gate_queue", "screen_lease_contended"}:
@@ -173,7 +174,7 @@ class NoticeIdentity(NamedTuple):
 
 
 def notice_identity(kind: str) -> NoticeIdentity:
-    if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
+    if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NOTICE_KIND_NOTIFICATION_SUPERSEDED}:
         return NoticeIdentity((_PRODUCER,), (), _PRODUCER[1], True)
     if kind in {"account_cap_reminder", "account_cap_blocker"}:
         # stream/generation name the capped seat; only the blocker's recipient follows.
@@ -562,7 +563,8 @@ class OutboundNoticeQueue:
             if kind in {"gate_queue", "screen_lease_contended"} and metadata.get("authority_generation"):
                 # Desk-addressed: the claim retargets to the current desk first.
                 message["_notification_answer_generation"] = metadata["authority_generation"]
-            if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
+            if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED,
+                        NOTICE_KIND_NOTIFICATION_SUPERSEDED}:
                 message["_notification_answer_generation"] = metadata["producer_session_generation"]
             if kind in {NOTICE_KIND_ASSISTANT_AUTHORITY_REQUEST, NOTICE_KIND_ASSISTANT_LANE_RULING,
                         NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT}:

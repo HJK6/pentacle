@@ -23,7 +23,7 @@ if str(SERVICES_ROOT) not in sys.path:
 
 from .send_boundary import ServiceCredentialUnavailable, SeatCredentialUnavailable, resolve_outbound_identity, seat_credential_source_present, defer_stream_token
 from .config import load_config
-from . import screen_cli, external_work_cli, prompt_protocol, question_card_cli, triage, work_lane_cli, work_project_cli
+from . import secret_cli, screen_cli, external_work_cli, prompt_protocol, question_card_cli, triage, work_lane_cli, work_project_cli
 from . import role_baseline, schema
 from .stream_id import discover_leader_stream_id_short, env_stream_id
 from .wsclient import (
@@ -2926,6 +2926,29 @@ def _card_blob_uploader(args: argparse.Namespace):
     return upload
 
 
+def _report_reader(args: argparse.Namespace, caller_stream_id: str | None):
+    """Read a report row for a report review card by the rule of `agent-orch asset comments`."""
+    config = load_config()
+    timeout = float(getattr(args, "timeout", 30.0) or 30.0)
+
+    def read(asset_id: str, session: str | None) -> dict:
+        try:
+            payload = _asset_session_payload_from_args(
+                argparse.Namespace(session=session, spec_id=getattr(args, "spec_id", None)),
+                caller_stream_id=caller_stream_id, require_stream_id=not bool(getattr(args, "spec_id", None)))
+        except ValueError as exc:
+            raise prompt_protocol.PromptValidationError(f"{exc}; give --report-session") from exc
+        payload.update({"type": "asset.get", "asset_id": asset_id})
+        reply = asyncio.run(asset_get_once(config, payload, timeout=timeout))
+        if reply.get("type") != "asset.get.ok":
+            code = reply.get("error_code") or reply.get("error") or reply.get("type")
+            raise prompt_protocol.PromptValidationError(
+                f"report {asset_id} could not be read on this host ({code}); nothing was asked")
+        return dict(reply.get("asset") or {})
+
+    return read
+
+
 def _prompt_envelope_from_args(args: argparse.Namespace, *, with_card: bool = True) -> dict[str, object]:
     producer_stream_id = (
         getattr(args, "from_stream_id", None)
@@ -2943,10 +2966,14 @@ def _prompt_envelope_from_args(args: argparse.Namespace, *, with_card: bool = Tr
     if with_card:
         if question_card_cli.wants_card(args):
             card, raw_options = question_card_cli.build_card(
-                args, raw_options, response_mode=response_mode, upload=_card_blob_uploader(args))
+                args, raw_options, response_mode=response_mode, upload=_card_blob_uploader(args),
+                read_report=_report_reader(args, producer_stream_id))
     else:
         # The inline fallback keeps today's fields: no card, no card-only option keys.
         raw_options = [dataclasses.replace(option, extras=None) for option in raw_options]
+        if getattr(args, "report_asset", None) and not raw_options:
+            # A report review's answers stay answerable as plain options.
+            raw_options = question_card_cli.report_options()
     envelope = prompt_protocol.build_envelope(
         title=str(getattr(args, "title", "") or ""),
         body=str(getattr(args, "body", "") or ""),
@@ -2969,6 +2996,19 @@ def _prompt_envelope_from_args(args: argparse.Namespace, *, with_card: bool = Tr
     if isinstance(context, dict) and context.get("schema") == "HandoffModelChangeApprovalV1":
         envelope["dedup_key"] = None
     return envelope
+
+
+def secret_run_command(args: argparse.Namespace) -> int:
+    return secret_cli.run_command(args)
+
+
+def secret_list_command(args: argparse.Namespace) -> int:
+    return secret_cli.list_command(args)
+
+
+def _is_secret_card_ask(args: argparse.Namespace) -> bool:
+    return getattr(args, "subkind", None) == "secret" or any(
+        getattr(args, key, None) for key in question_card_cli.SECRET_FLAGS)
 
 
 def prompt_ask(args: argparse.Namespace) -> int:
@@ -3060,6 +3100,15 @@ def prompt_ask(args: argparse.Namespace) -> int:
                 "ruling_request_id": durable.get("ruling_request_id") or ruling_request_id, "wait_error": str(exc),
                 "reconcile": f"agent-orch prompt status {envelope['question_id']}"}, separators=(",", ":")))
             return 75
+        if _is_secret_card_ask(args) or (envelope or {}).get("card", {}).get("subkind") == "secret":
+            # Never the inline fallback: it would ask for the secret in a chat.
+            print(json.dumps({"type": "prompt.error", "ok": False, "error_code": "secret_unavailable",
+                              "error": "secret_unavailable",
+                              "message": "the daemon could not be reached; nothing was asked. Try again later; "
+                                         "never ask for a secret in a chat"}, separators=(",", ":")))
+            print("agent-orch prompt ask: the daemon could not be reached; the secret card was not asked",
+                  file=sys.stderr)
+            return 1
         envelope = prompt_protocol.without_card(envelope) if envelope else _prompt_envelope_from_args(args, with_card=False)
         response, _exit_code, message = _direct_rpc_transport_error("prompt", None, exc)
         fallback = prompt_protocol.fallback_response(envelope, error_code=str(response.get("error_code") or response.get("error") or "daemon_unreachable"), message=message)
@@ -7085,6 +7134,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     question_card_cli.add_arguments(prompt_ask_parser)
     prompt_ask_parser.set_defaults(func=prompt_ask)
+
+    secret_parser = subparsers.add_parser(
+        "secret", help="Use a secret entered on a secret card, without seeing it.",
+        description="Secrets entered on a secret card are kept in the secret store. `run` gives a command the "
+                    "named fields in its environment and hides them in its output; `list` shows names only. "
+                    "There is no way to print a value.")
+    secret_sub = secret_parser.add_subparsers(dest="secret_command", required=True)
+    secret_run_parser = secret_sub.add_parser(
+        "run", help="Run a command with fields of a secret in its environment.",
+        description="agent-orch secret run NAME --env VAR=FIELD [--env ...] -- COMMAND ... The command gets "
+                    "each field in its environment only (not its arguments), no terminal, and its output has "
+                    "every value, and its base64 and URL-encoded forms, replaced by [secret]. A command can "
+                    "still transform and print a value: this catches accidents only.")
+    secret_run_parser.add_argument("name", help="The secret's name, as on its card (cloudflare/api-token).")
+    secret_run_parser.add_argument("--env", action="append", metavar="VAR=FIELD", default=[],
+                                   help="Put the field FIELD in the environment variable VAR (repeat).")
+    secret_run_parser.add_argument("command", nargs=argparse.REMAINDER, help="After --: the command to run.")
+    secret_run_parser.set_defaults(func=secret_run_command)
+    secret_list_parser = secret_sub.add_parser("list", help="Names, field ids and the time saved; never a value.")
+    secret_list_parser.set_defaults(func=secret_list_command)
 
     prompt_status_parser = prompt_sub.add_parser("status")
     prompt_status_parser.add_argument("question_id")

@@ -7,7 +7,7 @@ const { localizeQuestionCard, localizeQuestionOptions } = require('../../pentacl
 // kind line, and what an answer sends. Nothing here draws or talks to the daemon.
 
 const KIND_NAMES = { approval: 'APPROVAL', decision: 'DECISION', action: 'ACTION', input: 'INPUT', check: 'CHECK', review: 'REVIEW' };
-const SUBKIND_NAMES = { spend: 'SPEND', send: 'SEND', limit: 'LIMIT', permission: 'PERMISSION', routine: 'ROUTINE', code: 'CODE' };
+const SUBKIND_NAMES = { spend: 'SPEND', send: 'SEND', limit: 'LIMIT', permission: 'PERMISSION', routine: 'ROUTINE', code: 'CODE', secret: 'SECRET' };
 
 // The card as this build reads it, or null: the question is then drawn with today's form.
 // Its text is drawn in the device zone, against the time the card was asked.
@@ -25,7 +25,7 @@ function shownNotification(notification) {
 
 function kindLine(card) {
   if (!card) return 'Question';
-  const sub = card.kind === 'review' ? 'DESIGN' : SUBKIND_NAMES[card.subkind];
+  const sub = card.kind === 'review' ? (card.subkind === 'report' ? 'REPORT' : 'DESIGN') : SUBKIND_NAMES[card.subkind];
   return [KIND_NAMES[card.kind], sub].filter(Boolean).join(' · ');
 }
 
@@ -134,6 +134,22 @@ function actionAnswer(notification, card, draft) {
   return answer(rawOptions(notification), [], note);
 }
 
+// A secret entry card (input, subkind secret): its values never enter the draft, an answer or a receipt.
+function isSecretCard(card) {
+  return card?.kind === 'input' && card.subkind === 'secret' && !!card.secret;
+}
+
+// The values Save sends, exactly as typed, or null while a field is blank.
+function secretValues(card, values) {
+  const out = {};
+  for (const field of card.secret.fields) {
+    const value = typeof values?.[field.id] === 'string' ? values[field.id] : '';
+    if (!value.trim()) return null;
+    out[field.id] = value;
+  }
+  return out;
+}
+
 function feedbackAnswer(text) {
   const words = text.trim();
   return words ? { payload: { custom_text: words, submit: true }, label: words, hasNote: false } : null;
@@ -141,5 +157,5 @@ function feedbackAnswer(text) {
 
 module.exports = {
   actionAnswer, cardOf, currentUnit, emptyTypedDraft, entryNumber, entryOption, entryWords, feedbackAnswer,
-  hasPictures, joinLines, kindLine, optionAnswer, optionRows, primaryAnswer, rawOptions, shownNotification, units, valueWords,
+  hasPictures, isSecretCard, joinLines, kindLine, optionAnswer, optionRows, primaryAnswer, rawOptions, secretValues, shownNotification, units, valueWords,
 };

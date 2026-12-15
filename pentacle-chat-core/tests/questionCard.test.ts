@@ -80,3 +80,100 @@ test('limits count Unicode code points', () => {
   assert.ok(parseQuestionCard(question));
   assert.equal(parseQuestionCard(variant('spend', (q) => { q.card.blocks[0].value = '😀'.repeat(25); })), null);
 });
+
+const REPORT = JSON.parse(fs.readFileSync(
+  path.join(__dirname, '..', '..', 'services', 'agent-orch', 'tests', 'fixtures', 'typed_cards_report_v1.json'), 'utf8')).cards[0];
+
+function report(change: (question: any) => void = () => {}) {
+  const question = delivered(REPORT);
+  change(question);
+  return question;
+}
+
+test('a report review card is read', () => {
+  const model = parseQuestionCard(report());
+  assert.ok(model);
+  assert.equal(model.subkind, 'report');
+  assert.deepEqual(model.report, { asset_id: 'host-migration-report', stream_id: 'fixture:v2-fixture01', revision: 1,
+    title: 'Host migration report' });
+});
+
+test('malformed report cards read as nothing', () => {
+  const refused: [string, (q: any) => void][] = [
+    ['report without the subkind', (q) => { delete q.card.subkind; }],
+    ['subkind without the report', (q) => { delete q.card.report; }],
+    ['report and design', (q) => { q.card.design = CARDS.find((card) => card.id === 'review').card.design; }],
+    ['report on another kind', (q) => { q.card.kind = 'decision'; }],
+    ['report subkind on approval', (q) => { q.card.kind = 'approval'; delete q.card.report; }],
+    ['two options', (q) => { q.options.pop(); }],
+    ['options out of order', (q) => { q.options.reverse(); }],
+    ['a recommended answer', (q) => { q.card.recommended = 'accept'; }],
+    ['multi choice', (q) => { q.response_mode = 'multi_choice'; }],
+    ['revision zero', (q) => { q.card.report.revision = 0; }],
+    ['revision as text', (q) => { q.card.report.revision = '1'; }],
+    ['stream id without a session', (q) => { q.card.report.stream_id = 'fixture'; }],
+    ['title over 80', (q) => { q.card.report.title = 'x'.repeat(81); }],
+    ['empty asset id', (q) => { q.card.report.asset_id = ''; }],
+    ['an unknown report key', (q) => { q.card.report.url = 'https://example.com'; }],
+  ];
+  for (const [name, change] of refused) assert.equal(parseQuestionCard(report(change)), null, name);
+  assert.ok(parseQuestionCard(report((q) => { q.card.report.title = 'é'.repeat(80); })));
+});
+
+// Secret entry cards (spec_pentacle__secure_input_question_card_2026_12, items 4, 5 and 19): names only,
+// a single choice of the one decline, never a text box.
+const SECRETS = JSON.parse(fs.readFileSync(
+  path.join(__dirname, '..', '..', 'services', 'agent-orch', 'tests', 'fixtures', 'secret_card_v1.json'), 'utf8')).cards as any[];
+
+function secretCard(id = 'secret', change: (question: any) => void = () => {}) {
+  const question = delivered(SECRETS.find((card) => card.id === id));
+  change(question);
+  return question;
+}
+
+test('a secret entry card is read, with one field or two', () => {
+  const one = parseQuestionCard(secretCard());
+  assert.ok(one);
+  assert.equal(one.kind, 'input');
+  assert.equal(one.subkind, 'secret');
+  assert.deepEqual(one.secret, { name: 'cloudflare/api-token', used_by: 'DNS updates for example.org',
+    fields: [{ id: 'token', label: 'API token', secret: true, placeholder: 'Paste the token' }] });
+  const two = parseQuestionCard(secretCard('secret-login'));
+  assert.ok(two);
+  assert.deepEqual(two.secret?.fields.map((field) => [field.id, field.secret]), [['user', false], ['password', true]]);
+});
+
+test('malformed secret cards read as nothing', () => {
+  const refused: [string, (q: any) => void][] = [
+    ['secret without the subkind', (q) => { delete q.card.subkind; }],
+    ['subkind without the secret', (q) => { delete q.card.secret; }],
+    ['secret on another kind', (q) => { q.card.kind = 'decision'; }],
+    ['secret subkind on approval', (q) => { q.card.kind = 'approval'; delete q.card.secret; }],
+    ['an input beside the fields', (q) => { q.card.input = { type: 'text' }; }],
+    ['a recommended answer', (q) => { q.card.recommended = 'none'; }],
+    ['free text', (q) => { q.response_mode = 'free_text'; q.options = []; }],
+    ['no decline', (q) => { q.options = []; }],
+    ['a second option', (q) => { q.options.push({ label: 'Later', value: 'later' }); }],
+    ['another decline value', (q) => { q.options[0].value = 'no'; }],
+    ['another decline label', (q) => { q.options[0].label = 'No'; }],
+    ['a decline with a description', (q) => { q.options[0].description = 'x'; }],
+    ['a design beside it', (q) => { q.card.design = CARDS.find((card) => card.id === 'review').card.design; }],
+    ['an upper-case name', (q) => { q.card.secret.name = 'Cloudflare/token'; }],
+    ['five name parts', (q) => { q.card.secret.name = 'a/b/c/d/e'; }],
+    ['an empty name part', (q) => { q.card.secret.name = 'a//b'; }],
+    ['a name part over 40', (q) => { q.card.secret.name = `a${'b'.repeat(40)}`; }],
+    ['used_by over 60', (q) => { q.card.secret.used_by = 'x'.repeat(61); }],
+    ['no fields', (q) => { q.card.secret.fields = []; }],
+    ['three fields', (q) => { q.card.secret.fields.push({ id: 'b', label: 'B', secret: true }, { id: 'c', label: 'C', secret: true }); }],
+    ['no secret field', (q) => { q.card.secret.fields[0].secret = false; }],
+    ['secret as text', (q) => { q.card.secret.fields[0].secret = 'true'; }],
+    ['a duplicate field id', (q) => { q.card.secret.fields.push({ ...q.card.secret.fields[0] }); }],
+    ['a field id over 24', (q) => { q.card.secret.fields[0].id = 'a'.repeat(25); }],
+    ['a label over 40', (q) => { q.card.secret.fields[0].label = 'x'.repeat(41); }],
+    ['a placeholder over 40', (q) => { q.card.secret.fields[0].placeholder = 'x'.repeat(41); }],
+    ['a value on the card', (q) => { q.card.secret.fields[0].value = 'x'; }],
+    ['an unknown secret key', (q) => { q.card.secret.prefix = '/x/'; }],
+  ];
+  for (const [name, change] of refused) assert.equal(parseQuestionCard(secretCard('secret', change)), null, name);
+  assert.ok(parseQuestionCard(secretCard('secret', (q) => { q.card.secret.name = 'a/b/c/d'; })));
+});

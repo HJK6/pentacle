@@ -2777,5 +2777,30 @@
     "handler": "agent_orch.work_report_cli.main",
     "network_entry": "work_report_cli.get_report",
     "expected_exit": 1
+  },
+  {
+    "command": "secret run",
+    "argv": [
+      "secret",
+      "run",
+      "fixture",
+      "--env",
+      "FIXTURE=field",
+      "--",
+      "true"
+    ],
+    "handler": "agent_orch.cli.secret_run_command",
+    "network_entry": null,
+    "not_applicable": "reads the secret store, not the daemon"
+  },
+  {
+    "command": "secret list",
+    "argv": [
+      "secret",
+      "list"
+    ],
+    "handler": "agent_orch.cli.secret_list_command",
+    "network_entry": null,
+    "not_applicable": "reads the secret store, not the daemon"
   }
 ]

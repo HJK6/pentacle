@@ -3,6 +3,9 @@
 @font-face{font-family:Rajdhani;src:url('fonts/Rajdhani_700Bold.woff2') format('woff2');font-weight:700;font-display:block}
 @font-face{font-family:'JetBrains Mono';src:url('fonts/JetBrainsMono_400Regular.woff2') format('woff2');font-weight:400;font-display:block}
 :root,.sw-dark{
+  --stop:#ff6b6b;--stop-ink:#fff;
+  /* the count badge on a filled button, and a report part picked for a comment */
+  --count-bg:rgba(0,0,0,.22);--pick:#6aa8ff;--pick-soft:rgba(106,168,255,.06);--pick-ink:#0d1117;
   /* surfaces, back to front */
   --bg:#0a0c0b;--surface:#121514;--raised:#191d1b;--float:#191d1b;--clear:transparent;--scroll-rest:rgba(255,255,255,.16);--scroll-near:rgba(255,255,255,.28);--scroll-hot:rgba(255,255,255,.46);--scroll-track:transparent;
   /* states and hairlines */
@@ -17,10 +20,14 @@
   --term-bg:#050706;--term-text:#c3cbc7;--term-strong:#edf1ef;--shade:rgba(0,0,0,.35);--shade-pop:rgba(0,0,0,.6);
   /* type: body, titles, small labels, code */
   --font:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--display:var(--font);--mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  /* the desktop's two font tokens, which the report viewer's styles fall back on */
+  --cosmic-font-display: 'Rajdhani_600SemiBold', 'Rajdhani_500Medium', 'Rajdhani', sans-serif;
+  --cosmic-font-mono: 'JetBrainsMono_400Regular', 'JetBrains Mono', 'SF Mono', monospace;
   --label:var(--font);--label-case:none;--label-track:0;--weight:400;--title-weight:600;--track:-.003em;--display-adjust:none;--display-track:inherit;
   /* shape */
   --radius:20px;--logo-blend:screen;--sky:none}
 html[data-theme=light],.sw-light{
+  --stop:#c9362f;--stop-ink:#fff;
   --scroll-rest:rgba(16,28,22,.19);--scroll-near:rgba(16,28,22,.31);--scroll-hot:rgba(16,28,22,.52);
   --bg:#dde1dc;--surface:#e9ece8;--raised:#d2d7d1;--float:#eef0ed;
   --hover:rgba(16,28,22,.06);--press:rgba(16,28,22,.1);--line:rgba(16,28,22,.12);--line-strong:rgba(16,28,22,.28);--edge:rgba(16,28,22,.1);
@@ -108,7 +115,7 @@ html[data-theme=cosmic],.sw-cosmic{
 .nq-row.is-later .nq-row-icon{background:var(--hover);color:var(--faint)}.nq-row.is-later .nq-row-kind,.nq-row.is-later .nq-row-title{color:var(--dim)}.nq-fold{margin:14px 8px 2px;padding-top:12px;border-top:1px solid var(--line);font-size:12.5px;color:var(--faint)}
 .questions-face .next-question-empty{padding:28px 8px;color:var(--faint);font-size:13.5px}
 .nq-form{display:flex;flex-direction:column;gap:12px}.nq-kind{display:flex;align-items:center;gap:7px;margin-bottom:-8px;font-size:11px;font-weight:600;letter-spacing:.07em;color:var(--accent)}.nq-source{margin-bottom:-4px}.nq-source .next-question-heading-link{display:flex;align-items:center;gap:6px;width:auto;padding:0;color:var(--dim);font-size:13px}.nq-source .next-question-heading-link svg{flex:none}
-.nq-title{font:600 16px/1.35 var(--display);color:var(--text)}.nq-done-title{color:var(--dim)}.nq-body{font-size:13.5px;line-height:1.5;color:var(--dim)}.nq-label{display:block;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
+.nq-title{font:600 16px/1.35 var(--display);color:var(--text)}.nq-done-title{color:var(--dim)}.nq-body{font-size:13.5px;line-height:1.5;color:var(--dim)}.nq-form .next-question-prompt.nq-body{margin:0;font-family:inherit;font-weight:400;font-size:13.5px;line-height:1.5}.nq-label{display:block;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
 .nq-due svg{flex:none}.nq-due{display:flex;align-items:center;gap:7px;align-self:flex-start;max-width:100%;min-height:28px;padding:5px 11px 5px 9px;line-height:18px;border-radius:9px;background:var(--amber-soft);color:var(--amber);font-size:12.5px;font-weight:600}
 .nq-text{font-size:13.5px;line-height:1.5;color:var(--dim)}.nq-text b{color:var(--text);font-weight:600}.nq-amount{display:flex;align-items:baseline;gap:10px}.nq-amount b{font-size:30px;line-height:1.1;font-weight:650;letter-spacing:-.01em}.nq-amount span{font-size:13px;color:var(--dim)}
 .nq-facts{margin:0;border-radius:12px;background:var(--hover)}.nq-facts div{display:flex;gap:14px;padding:9px 12px}.nq-facts div+div{border-top:1px solid var(--line)}.nq-facts dt{flex:none;width:76px;font-size:12.5px;color:var(--faint)}.nq-facts dd{flex:1;margin:0;font-size:13.5px;line-height:1.4}
@@ -134,6 +141,18 @@ html[data-theme=cosmic],.sw-cosmic{
 .nq-nav{display:flex;align-items:center;gap:8px}.nq-nav-button{flex:none;width:34px;height:30px;border-radius:9px;display:grid;place-items:center;background:var(--hover);color:var(--dim)}.nq-nav-button:hover{color:var(--text);background:var(--press)}.nq-nav-where{flex:1;text-align:center;font-size:12.5px;color:var(--dim);font-variant-numeric:tabular-nums}.nq-nav-where b{color:var(--text);font-weight:600}
 .nq-strip{display:flex;gap:5px}.nq-strip-item{flex:1;aspect-ratio:1440/900;border-radius:4px;overflow:hidden;opacity:.5;box-shadow:0 0 0 1px var(--line)}.nq-strip-item:hover{opacity:.8}.nq-strip-item.on{opacity:1;box-shadow:0 0 0 2px var(--accent)}.nq-strip-pic{width:100%;height:100%;border-radius:0}
 .nq-feedback{display:flex;flex-direction:column;gap:8px}.nq-feedback[hidden]{display:none}.nq-fb{position:relative}.nq-fb .next-question-own{min-height:84px;padding-right:48px}.nq-mic{position:absolute;right:8px;bottom:8px;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent-line)}.nq-voice-panel{border-radius:12px;background:var(--surface);box-shadow:inset 0 0 0 1px var(--line)}.nq-voice-panel[hidden]{display:none}.nq-voice-panel.is-sending .next-voice-bars{opacity:.5}.nq-feedback-error{margin:0;font-size:12.5px;color:var(--amber)}
+/* The report review card: the report as one tile that opens it beside the card, the red Reject of the box that asks why, and Submit feedback with its count. */
+/* Secret entry card: hidden fields with a show and hide eye, where it is kept, the decline, then Skip and Save */
+.nq-secret-field{height:46px;gap:4px;padding:0 6px 0 12px}.nq-secret-field:not(.is-secret){box-shadow:inset 0 0 0 1px var(--line-strong)}.nq-secret-field .nq-secret-input{height:100%;font:500 15px/1 var(--mono);letter-spacing:.01em}.nq-secret-field input[type=password]{letter-spacing:.14em}.nq-secret-field:not(.is-secret) .nq-secret-input{font:500 15px/1 var(--font)}.nq-secret-field .nq-secret-input::placeholder{font:400 14px/1 var(--font);letter-spacing:0}.nq-secret-field.is-tall{height:auto;min-height:46px;align-items:flex-start;padding-top:7px;padding-bottom:7px}.nq-secret-field.is-tall .nq-secret-lock{height:32px}.nq-secret-field .nq-secret-input,.nq-secret-field .nq-secret-input:focus,.nq-secret-field .nq-secret-input:focus-visible{border:0;outline:0;box-shadow:none;background:none}.nq-secret-field textarea.nq-secret-input{height:auto;field-sizing:content;resize:none;padding:6px 0;font:500 15px/20px var(--mono);word-break:break-all;overflow:hidden}.nq-secret-lock{flex:none;display:grid;place-items:center;margin-right:6px;color:var(--accent)}.nq-secret-eye{flex:none;width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:var(--dim)}.nq-secret-eye:hover{background:var(--press);color:var(--text)}.nq-secret-eye[aria-pressed=true]{color:var(--accent)}.nq-secret-label{margin-bottom:-6px}.nq-secret-facts code{font:500 12.5px/1.4 var(--mono)}.nq-secret-chips{margin-top:0}.nq-secret-save{display:inline-flex;align-items:center;justify-content:center;gap:7px}
+.nq-report-tile{display:flex;align-items:center;gap:10px;width:100%;padding:10px 10px 10px 12px;border-radius:12px;background:var(--hover);text-align:left}.nq-report-tile:hover{background:var(--press)}.nq-report-tile.is-open{box-shadow:inset 0 0 0 1.5px var(--accent-line)}.nq-report-icon{flex:none;width:30px;height:30px;border-radius:9px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent)}.nq-report-words{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}.nq-report-title{font-size:13.5px;line-height:1.3;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.nq-report-meta{font-size:12px;line-height:1.3;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.nq-report-chip{flex:none;display:flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:8px;font-size:11.5px;font-weight:600;color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent-line)}
+.nq-reject{display:flex;flex-direction:column;gap:8px}.nq-reject[hidden]{display:none}.nq-reject .nq-fb .next-question-own{min-height:72px}.nq-reject-foot{justify-content:space-between}.nq-reject-foot .nq-reject-send{flex:none;padding:0 14px}.next-question-send.nq-danger{background:var(--stop);color:var(--stop-ink)}.next-question-send.nq-danger:hover{background:var(--stop)}.next-question-send.nq-danger:disabled{background:var(--press);color:var(--faint)}
+.nq-report-feedback{flex:1;gap:9px}.nq-report-feedback .nq-count{margin:0;min-width:20px;height:20px;padding:0 6px;border-radius:10px;display:grid;place-items:center;background:var(--count-bg);color:inherit;font-size:12px;font-weight:700}
+/* The report beside the card, in the dashboard seat where Design opens. Inside .report-body is the report viewer with its own styles (/next/report.css). */
+.card.report-card{min-width:420px;min-height:0;overflow:hidden;display:flex;flex-direction:column}.report-head{display:flex;align-items:center;gap:4px;padding:12px 16px;border-bottom:1px solid var(--line)}.report-head h1{font-size:14px;font-weight:500;color:var(--dim);margin:0 auto 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.report-body{position:relative;flex:1;min-height:0;padding:0;overflow:auto}.nq-report-state{margin:0;padding:24px 20px;font-size:13.5px;color:var(--dim)}
+/* From a card the comment box docks at the bottom of the report, with earlier comments on the part above it, and a pressed part keeps its + filled in. */
+.report-body .slot-asset-report.is-card .slot-asset-report-shell{flex-direction:column;align-items:stretch;padding-bottom:28px}.report-body .slot-asset-report-panel.is-docked{position:sticky;top:auto;bottom:14px;flex:none;width:auto;max-height:46vh;margin-top:8px}.report-body .slot-asset-report-panel.is-docked .slot-asset-report-panel-body{display:flex;flex-direction:column}
+.report-body .slot-asset-report-block.is-picked{background:var(--pick-soft)}.report-body .slot-asset-report-block.is-picked .slot-asset-report-comment-pin{opacity:1;background:var(--pick);border-color:var(--clear);color:var(--pick-ink);font-weight:600}
+.report-body .slot-asset-report-compose.is-recording{align-items:center}.report-body .slot-asset-report-compose .nq-voice-panel{flex:1;min-width:0;height:46px}.report-body .nq-report-comment-error{margin:6px 0 0}.report-body .nq-report-comment-error[hidden]{display:none}
 .nq-done-label{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--accent)}
 .next-question-form .next-question-send:disabled,.nq-form .next-question-send:disabled{opacity:.5}
 @media(max-width:599px){.nq-page.is-one{padding:4px 16px 28px}}
@@ -274,7 +293,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
 .design-phone .design-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 12px}
 .design-phone .design-project-title{margin:18px 0 10px}
 .design-phone .design-title{margin-right:4px}
-@media(max-width:599px){.card.design-card{min-width:0}}
+@media(max-width:599px){.card.design-card,.card.report-card{min-width:0}}
 .design-phone .design-title{font-size:17px}
 .design-phone .design-pick{left:12px}
 @media(min-width:600px){
@@ -354,7 +373,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
   .next-app>.stage{position:relative;gap:var(--fluid-gap,12px);padding-right:12px;min-height:0}
   .stage>.card{min-width:312px;margin-left:0}
   .stage>.lanes-card{min-width:480px}
-  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.hosted-dashboard{position:relative}
+  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.hosted-dashboard,.stage>.report-card{position:relative}
   .stage>.grip{position:absolute;width:12px;top:12px;bottom:12px;margin:0}
   .stage>.fluid-lifted,.stage>.fluid-landing{z-index:4;pointer-events:none}
   .stage>.fluid-lifted{box-shadow:0 12px 40px var(--shade-pop)}

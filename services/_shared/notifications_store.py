@@ -50,6 +50,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from .question_card import QUESTION_SKIP_TEXT, is_secret_answer_text, is_secret_card
 from .notification_errors import ErrorNotificationMixin, init_schema as init_error_schema
 
 
@@ -603,10 +604,22 @@ def _derive_agent_question_selections(answer: dict[str, Any]) -> list[str] | Non
     return None
 
 
+def _is_secret_question(question: dict | None) -> bool:
+    envelope = (question or {}).get("envelope")
+    return isinstance(envelope, dict) and is_secret_card(envelope.get("card"))
+
+
 def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(answer, dict):
         raise InvalidNotification("answer must be an object")
     response_mode = _agent_question_response_mode(question)
+    secret = _is_secret_question(question)
+    if secret and answer.get("text") is not None:
+        # A secret question has no text box: its one text answer is the daemon's own "Saved as <name>"
+        # (the daemon refuses every client text before it reaches this store).
+        if not is_secret_answer_text(answer["text"]):
+            raise InvalidNotification("a secret question takes only the skip or Saved as <name>")
+        return {**answer, "selections": [], "note": None}
     note = answer.get("note")
     if note is not None and not isinstance(note, str):
         raise InvalidNotification("note must be a string")
@@ -628,7 +641,9 @@ def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> 
         raise InvalidNotification("text is only valid for free_text questions")
     if custom_text is not None:
         envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
-        if envelope.get("allow_custom") is not True:
+        if secret and custom_text != QUESTION_SKIP_TEXT:
+            raise InvalidNotification("a secret question takes only the skip or Saved as <name>")
+        if envelope.get("allow_custom") is not True and not secret:
             raise InvalidNotification("custom_text is not allowed for this question")
         if response_mode not in {"single_choice", "multi_choice"}:
             raise InvalidNotification("custom_text is only valid for choice questions")
@@ -1870,6 +1885,15 @@ class NotificationStore(ErrorNotificationMixin):
                 raise
         return changed
 
+    def expire_open_question(self, notification_id: str, *, reason: str, now: str | None = None) -> bool:
+        """Expire one open question and its notification, as a question closed elsewhere."""
+        with self._lock:
+            self._require_open()
+            changed = self._expire_notification_and_question_locked(
+                notification_id, now=now or _iso_now(), extra={"reason": reason})
+            self._conn.commit()
+            return changed
+
     def expire_open_questions_for_producer(
         self,
         producer_stream_id: str,
@@ -2181,7 +2205,7 @@ class NotificationStore(ErrorNotificationMixin):
                     question = _question_row_to_dict(question_row)
                     response_mode = _agent_question_response_mode(question)
                     if text is not None:
-                        if response_mode != "free_text":
+                        if response_mode != "free_text" and not _is_secret_question(question):
                             raise InvalidNotification("text is only valid for free_text questions")
                         normalized_answer = _normalize_agent_question_answer(
                             question,

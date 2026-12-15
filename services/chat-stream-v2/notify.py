@@ -50,7 +50,10 @@ SERVICES_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
-from _shared.question_card import CardFormatError, DESIGN_ID, collect_blobs, option_extras, validate_question_card
+from _shared.question_card import (
+    CardFormatError, DESIGN_ID, QUESTION_SKIP_TEXT, SECRET_DECLINE_VALUE, check_report_at_ask, collect_blobs,
+    option_extras, validate_question_card,
+)
 from _shared.notifications_store import (
     AnswerSourceReused,
     InvalidNotification,
@@ -63,9 +66,12 @@ from _shared.notifications_store import (
     QUESTION_STATE_OPEN,
     TERMINAL_STATES,
 )
+from secret_entry import SecretEntry
 from v2_runtime import env_number
 from message_envelopes import build_message_envelope
-from outbound_notices import NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NoticeDecision
+from outbound_notices import (
+    NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NOTICE_KIND_NOTIFICATION_SUPERSEDED, NoticeDecision,
+)
 import voice_answers as voice_answers_v1
 
 log = logging.getLogger("chat_streamd_v2.notify")
@@ -127,6 +133,51 @@ def _is_assistant_composite_question(question: dict[str, Any] | None) -> bool:
         return False
     envelope = question.get("envelope")
     return isinstance(envelope, dict) and envelope.get("_assistant_composite_question_proxy") is True
+
+
+#: Off until the web and phone builds that draw the card are out (spec item 6).
+SECRET_CARDS_ENV = "PENTACLE_SECRET_CARDS"
+SECRET_TEXT_REFUSED = ("a secret question takes only \u201cI don\u2019t have it\u201d or Skip; "
+                       "enter the value on the secret card in an updated app")
+_SECRET_ACTION_KINDS = frozenset({"", "resolved", "yes_no"})
+#: What a rejection log may say of a resolve's action_kind: the known discriminators, never other text.
+_LOGGABLE_ACTION_KINDS = frozenset({"", "resolved", "yes_no", "ack", "spawn_worker", "run_command"})
+
+
+def _is_secret_envelope(envelope: dict[str, Any] | None) -> bool:
+    card = (envelope or {}).get("card")
+    return isinstance(card, dict) and card.get("kind") == "input" and card.get("subkind") == "secret"
+
+
+def _is_secret_question(question: dict[str, Any] | None) -> bool:
+    return isinstance(question, dict) and _is_secret_envelope(question.get("envelope"))
+
+
+def _secret_answer_allowed(*, selections: object, text: object, custom_text: object, note: object) -> bool:
+    """The two answers a client may give a secret question: the decline, or the shared skip text.
+
+    Values of any type count as present, so a number, list or object is refused like a string.
+    """
+    if note is not None:
+        return False
+    if selections not in (None, []):
+        return selections == [SECRET_DECLINE_VALUE] and text is None and custom_text is None
+    given = [value for value in (text, custom_text) if value is not None]
+    return len(given) == 1 and given[0] == QUESTION_SKIP_TEXT
+
+
+def _card_report(envelope: dict[str, Any] | None) -> dict | None:
+    """The report a report review card names, or None for any other question."""
+    card = (envelope or {}).get("card")
+    if isinstance(card, dict) and card.get("kind") == "review" and card.get("subkind") == "report":
+        report = card.get("report")
+        return report if isinstance(report, dict) else None
+    return None
+
+
+def _same_report(report: dict | None, target: dict) -> bool:
+    return (isinstance(report, dict) and report.get("asset_id") == target["asset_id"]
+            and report.get("stream_id") == target["stream_id"])
 
 
 def _question_format_error(exc: CardFormatError) -> "QuestionFormatError":
@@ -378,10 +429,18 @@ class Notify:
         assistant_stream_id: str = "",
         alerts: Any = None,
         blob_check: Callable[[dict], Awaitable[str | None]] | None = None,
+        report_assets: Any = None,
+        secret_cards_enabled: Callable[[], bool] | None = None,
+        secret_store: Any = None,
     ) -> None:
+        self._secret_cards_enabled = secret_cards_enabled
+        self._secret_store = secret_store
         self._db = _StoreThread(db_path)
         #: Whether a blob is in the blob store; a typed card may name only blobs that are.
         self._blob_check = blob_check
+        # Reads report rows for report review cards: report_row(stream_id, asset_id) and
+        # report_may_read(producer, row). Set by the daemon to its Assets handler.
+        self.report_assets = report_assets
         self._goal_question_input = asyncio.Lock()
         self.alerts = alerts
         self._comms = comms
@@ -403,6 +462,8 @@ class Notify:
                                    lock_factory=self._answer_delivery_lock,
                                    on_delivered=self._answer_delivered, on_terminal=self._answer_terminal)
             outbound.register_kind(NOTICE_KIND_NOTIFICATION_SNOOZED, guard=self._snooze_delivery_guard,
+                                   lock_factory=self._answer_delivery_lock)
+            outbound.register_kind(NOTICE_KIND_NOTIFICATION_SUPERSEDED, guard=self._superseded_delivery_guard,
                                    lock_factory=self._answer_delivery_lock)
         configured_recovery_age = (
             DEFAULT_NOTIFICATION_RECOVERY_STALE_AFTER_S
@@ -512,7 +573,7 @@ class Notify:
                   for v in ("ask", "status", "answer", "cancel", "list", "snooze", "disposition")}
         notif = {f"notification.{v}": self.notification
                  for v in ("create", "resolve_by_dedup", "await", "list", "resolve")}
-        return {**prompt, **notif, "voice_answer.answer": self.voice_answer}
+        return {**prompt, **notif, "voice_answer.answer": self.voice_answer, **self.secret_entry.wire_handlers()}
 
     # -- hello snapshot ----------------------------------------------------
 
@@ -1024,6 +1085,8 @@ class Notify:
         if envelope.get("_assistant_composite_question_proxy") is True and not assistant_proxy:
             return self._prompt_error(request_id, "assistant_question_proxy_unverified",
                                       question_id=question_id)
+        if _is_secret_envelope(envelope):
+            await self._check_secret_ask(envelope, assistant_proxy)
         if not (
             auth.get("token_verified") is True
             and str(auth.get("stream_id") or "") == producer
@@ -1104,6 +1167,9 @@ class Notify:
                 envelope.pop("spec_id", None)
                 return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
         if self._lane_rulings is not None and not assistant_proxy:
+            if await self._db.call("get_agent_question", question_id) is None:
+                # A held ask is checked now, as well as when it is released.
+                await self._require_report(envelope)
             try:
                 held = await self._lane_rulings.request_question(frozen, auth, spec_omitted=spec_omitted)
             except ValueError as exc:
@@ -1113,6 +1179,150 @@ class Notify:
             if held is not None:
                 return {**held, "request_id": request_id}
         return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
+
+    @property
+    def secret_entry(self) -> SecretEntry:
+        """The `secret.put` handler, made on first use so it needs nothing from construction."""
+        entry = self.__dict__.get("_secret_entry")
+        if entry is None:
+            entry = self._secret_entry = SecretEntry(self, store=self.__dict__.get("_secret_store"))
+        return entry
+
+    def secret_cards_on(self) -> bool:
+        """Whether a secret card may be asked or saved: the setting of spec item 6, off by default."""
+        enabled = self.__dict__.get("_secret_cards_enabled")
+        if enabled is not None:
+            return bool(enabled())
+        return os.environ.get(SECRET_CARDS_ENV, "").strip().lower() in {"1", "true", "on", "yes"}
+
+    async def _check_secret_ask(self, envelope: dict, assistant_proxy: bool) -> None:
+        if not self.secret_cards_on():
+            raise QuestionFormatError(field="card", rule="secret_disabled",
+                                      message="secret cards are not turned on in this daemon yet")
+        producer = _nullable_text(envelope.get("producer_stream_id"))
+        if assistant_proxy or (producer and producer == await self._bound_assistant_stream_id()):
+            raise QuestionFormatError(
+                field="card", rule="secret_asker_refused",
+                message="the assistant answers by chat reply and cannot ask a secret card; ask a seat to ask it")
+
+    async def secret_question(self, question_id: str) -> dict | None:
+        """The stored question row for ``secret.put``, expired first if its asker is gone."""
+        await self._await_ready()
+        question = await self._db.call("get_agent_question", question_id)
+        return await self._expire_if_stale(question) if question is not None else None
+
+    async def record_secret_saved(self, msg: dict, question_id: str, name: str,
+                                  still_trusted: Callable[[], bool]) -> str:
+        """Answer a secret question ``Saved as <name>`` once every value is in the store.
+
+        Returns ``saved``, ``closed`` (no longer an open secret question), ``unauthorized`` (the
+        saving connection lost the operator's trust before the answer) or ``failed``. The answer is
+        recorded here and nowhere else may carry text besides the skip.
+        """
+        async with self._host_transfer_lock:
+            await self.project_host_transfer()
+            question = await self._db.call("get_agent_question", question_id)
+            if (question is None or not _is_secret_question(question)
+                    or question.get("state") != QUESTION_STATE_OPEN or not await self._producer_is_current(question)):
+                return "closed"
+            if not still_trusted():
+                return "unauthorized"
+            _question, _client, already = await self._answer_free_text(
+                question, text=f"Saved as {name}", note=None, actor_provenance=_actor_provenance(msg),
+                request_id=str(msg.get("request_id") or ""))
+            return "closed" if already else "saved"
+
+    async def _require_report(self, envelope: dict) -> None:
+        """A report card names a current report its asker may read and no other open card names.
+
+        Run when the question is asked, when a held ask is released and when it is published,
+        never on delivery, so a later publish of the report does not hide the card.
+        """
+        report = _card_report(envelope)
+        if report is None:
+            return
+        row = None
+        may_read = False
+        if self.report_assets is not None:
+            row = await self.report_assets.report_row(report["stream_id"], report["asset_id"])
+            if row is not None:
+                may_read = await self.report_assets.report_may_read(str(envelope.get("producer_stream_id") or ""), row)
+        if row is not None and isinstance(row.get("revision"), int):
+            # A publish whose hook failed left a card for an older publication: clear it now.
+            await self._clear_report_cards(report["stream_id"], report["asset_id"], row["revision"])
+        question_id = str(envelope.get("question_id") or "")
+        open_ids = [question["question_id"] for question in await self._db.call("list_agent_questions", open_only=True)
+                    if question["question_id"] != question_id and _same_report(_card_report(question.get("envelope")), report)]
+        try:
+            check_report_at_ask(report, row, may_read=may_read, open_card_ids=open_ids)
+        except CardFormatError as exc:
+            raise _question_format_error(exc) from exc
+
+    async def _report_stale(self, question: dict | None) -> bool:
+        """An answer to a report card whose publication is no longer the current one."""
+        report = _card_report((question or {}).get("envelope"))
+        if report is None or question.get("state") != QUESTION_STATE_OPEN:
+            return False
+        row = await self.report_assets.report_row(report["stream_id"], report["asset_id"]) if self.report_assets else None
+        return row is None or row.get("revision") != report.get("revision")
+
+    async def open_report_question(self, stream_id: str, asset_id: str) -> dict | None:
+        """The open question (Later included) whose card names this report row, if any."""
+        target = {"stream_id": stream_id, "asset_id": asset_id}
+        for question in await self._db.call("list_agent_questions", open_only=True):
+            if _same_report(_card_report(question.get("envelope")), target):
+                return question
+        return None
+
+    async def report_published(self, stream_id: str, asset_id: str, revision: int) -> list[str]:
+        """The report row was published again: clear the cards that name an older publication.
+
+        Each leaves every client as a question closed elsewhere, and its asker is told once
+        through the outbox. Returns the cleared question ids.
+        """
+        async with self._host_transfer_lock:
+            return await self._clear_report_cards(stream_id, asset_id, revision)
+
+    async def _clear_report_cards(self, stream_id: str, asset_id: str, revision: int) -> list[str]:
+        """`report_published` for a caller that already holds the transfer lock, or needs none."""
+        cleared: list[str] = []
+        target = {"stream_id": stream_id, "asset_id": asset_id}
+        for question in await self._db.call("list_agent_questions", open_only=True):
+            report = _card_report(question.get("envelope"))
+            if not _same_report(report, target) or report.get("revision") == revision:
+                continue
+            nid = str(question.get("notification_id") or "")
+            if not nid or not await self._db.call("expire_open_question", nid, reason="report_superseded"):
+                continue
+            cleared.append(str(question["question_id"]))
+            await self._broadcast_notification_by_id(nid)
+            await self._queue_superseded_notice(question, asset_id, revision)
+        return cleared
+
+    async def _queue_superseded_notice(self, question: dict, asset_id: str, revision: int) -> None:
+        producer = _nullable_text(question.get("producer_stream_id"))
+        generation = _nullable_text(question.get("producer_session_generation"))
+        if self._outbound is None or not producer or not generation:
+            return
+        notice_id = f"notification-superseded-{uuid.uuid4().hex}"
+        nid = str(question["notification_id"])
+        body = f"[notification.superseded] notification_id={nid} asset_id={asset_id} revision={revision}"
+        await self._outbound.enqueue(
+            kind=NOTICE_KIND_NOTIFICATION_SUPERSEDED, dedupe_key=notice_id, recipient_stream_id=producer,
+            body=body, tell_id=notice_id,
+            metadata={"notification_id": nid, "question_id": question.get("question_id"),
+                      "producer_stream_id": producer, "producer_session_generation": generation,
+                      "asset_id": asset_id, "revision": revision})
+
+    async def _superseded_delivery_guard(self, row: dict) -> NoticeDecision | None:
+        metadata = self._notice_metadata(row)
+        host, name = self._sessions.split(metadata["producer_stream_id"])
+        current = await self._comms.store.fetch_session(host, name)
+        if (current is None or current.get("status") != "open"
+                or current.get("session_generation") != metadata["producer_session_generation"]):
+            return NoticeDecision.terminal(
+                "question_producer_gone", "the asking generation is gone; nothing to tell")
+        return None
 
     async def _require_card_blobs(self, envelope: dict) -> None:
         """A typed card names only pictures that are already in the blob store."""
@@ -1172,6 +1382,7 @@ class Notify:
                 "question": existing, "notification": client_notification,
             }
 
+        await self._require_report(envelope)
         question = await self._db.call(
             "create_agent_question", envelope=envelope, actions=actions,
             severity=frozen["severity"],
@@ -1208,6 +1419,11 @@ class Notify:
 
     async def _prompt_answer(self, msg: dict, request_id: str) -> dict:
         qid = str(msg.get("question_id") or "")
+        if msg.get("custom_text") == QUESTION_SKIP_TEXT and msg.get("text") is None and not any(
+                msg.get(key) is not None for key in ("note", "value", "selections")):
+            # A secret card's Skip as the web sends it. Every other custom_text stays refused below.
+            if _is_secret_question(await self._db.call("get_agent_question", qid)):
+                msg = {**{k: v for k, v in msg.items() if k != "custom_text"}, "text": QUESTION_SKIP_TEXT}
         invalid = self._answer_payload_error(msg, request_id, qid, self._prompt_error)
         if invalid is not None:
             return invalid
@@ -1267,6 +1483,11 @@ class Notify:
         Returns ``(error_frame, question, client_notification, already_answered)``.
         """
         qid = str(question.get("question_id") or "")
+        if _is_secret_question(question) and not _secret_answer_allowed(
+                selections=msg.get("selections"), text=msg.get("text"), custom_text=msg.get("custom_text"),
+                note=msg.get("note")):
+            return error(request_id, "secret_text_refused", question_id=qid,
+                         message=SECRET_TEXT_REFUSED), None, None, False
         # Recheck producer liveness/generation before answering so recovery cannot
         # expose an actionable stale question and an answer cannot be delivered to
         # a replacement generation that reused the producer stream id.
@@ -1275,6 +1496,9 @@ class Notify:
             return error(request_id, "question_producer_gone", question_id=qid,
                          question=expired,
                          message="the asking session is gone; the question expired"), None, None, False
+        if await self._report_stale(question):
+            return error(request_id, "report_stale", question_id=qid,
+                         message="the report was published again; this card's publication is gone"), None, None, False
         source = proxy_source
         if source is None and self.question_guard is not None and not _is_assistant_composite_question(question):
             # A guarded relay proves its chat source before the card can change.
@@ -1980,6 +2204,9 @@ class Notify:
             return self._notif_error(
                 request_id, "question_unauthorized", notification_id=nid
             )
+        if _is_secret_question(question) and not await self._secret_resolve_allowed(msg, nid):
+            return self._notif_error(request_id, "secret_text_refused", notification_id=nid,
+                                     message=SECRET_TEXT_REFUSED)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if (question is not None and self.question_guard is not None
                 and auth.get("token_verified") is True and auth.get("operator_authenticated") is not True
@@ -1996,6 +2223,9 @@ class Notify:
             return self._notif_error(request_id, "question_producer_gone",
                                      notification_id=nid,
                                      message="the asking session is gone; the question expired")
+        if await self._report_stale(question):
+            return self._notif_error(request_id, "report_stale", notification_id=nid,
+                                     message="the report was published again; this card's publication is gone")
         owner = await self._answer_owner(question)
         action_kind = str(msg.get("action_kind") or "")
         # v2 supports the question-answering resolution kinds mobile sends (ack /
@@ -2080,6 +2310,22 @@ class Notify:
         response = {"type": "notification.resolve.ok", "request_id": request_id,
                     "notification": client_record, "replayed": replayed}
         return response
+
+    async def _secret_resolve_allowed(self, msg: dict, nid: str) -> bool:
+        """A resolve of a secret question: the decline (with its own action) or the skip, nothing else."""
+        if not _secret_answer_allowed(selections=msg.get("selections"), text=msg.get("text"),
+                                      custom_text=msg.get("custom_text"), note=msg.get("note")):
+            return False
+        action_kind, action_id = msg.get("action_kind"), msg.get("action_id")
+        if action_kind is not None and action_kind not in _SECRET_ACTION_KINDS:
+            return False
+        if action_id is None:
+            return True
+        if msg.get("selections") != [SECRET_DECLINE_VALUE]:
+            return False
+        notification = await self._db.call("get_notification", nid)
+        action = self._action_for_selection(notification or {}, SECRET_DECLINE_VALUE)
+        return action is not None and action_id == action.get("action_id")
 
     async def _notif_await(self, msg: dict, request_id: str) -> dict:
         nid = str(msg.get("notification_id") or "")
@@ -2347,7 +2593,7 @@ class Notify:
             reply.get("error_code"),
             reply.get("message") or reply.get("error"),
             sorted(msg.keys()),
-            str(msg.get("action_kind") or ""),
+            kind if (kind := str(msg.get("action_kind") or "")) in _LOGGABLE_ACTION_KINDS else "other",
             type(msg.get("action_id")).__name__,
             type(msg.get("choice")).__name__,
         )
@@ -2451,6 +2697,10 @@ class Notify:
         allow_custom = envelope.get("allow_custom")
         if allow_custom is not None and not isinstance(allow_custom, bool):
             raise ValueError("allow_custom must be a boolean when present")
+        secret = _is_secret_envelope({"card": card})
+        if secret and allow_custom:
+            raise QuestionFormatError(field="allow_custom", rule="secret_allow_custom",
+                                      message="a secret card is never a text box; leave allow_custom out")
         if response_mode == "free_text":
             if normalized_options:
                 raise ValueError("free_text prompts cannot define options")
@@ -2504,6 +2754,9 @@ class Notify:
             "allow_custom": True,
             "context": None,
         })
+        if secret:
+            # The one exception: a secret question is never drawn as a text box, so no client reads the key.
+            normalized_envelope.pop("allow_custom")
         return normalized_envelope, normalized_actions
 
 

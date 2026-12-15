@@ -74,6 +74,9 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
   function mount(form, actions, item, isLater) {
     if (!item.id || !questionSnoozeSupported(item.notification?.question) || typeof cc.promptSnooze !== 'function') return;
     const state = stateFor(item.id);
+    // A secret entry card keeps the presets but not "Something else", whose typed words go to the front desk.
+    const typedAllowed = item.notification?.question?.card?.subkind !== 'secret';
+    if (!typedAllowed && state.mode === 'custom') state.mode = 'presets';
     const sendStatus = state.sendId ? laterMessageState?.(state.sendId) : null;
     const later = button(actions, 'Later', () => {
       state.mode = state.mode ? null : state.sendId && sendStatus?.status !== 'sent' ? 'custom' : 'presets';
@@ -104,7 +107,7 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
       for (const { label, durationMs } of QUESTION_SNOOZE_PRESETS) {
         setDisabled(button(presets, label, () => { void snooze(item, new Date(Date.now() + durationMs).toISOString()); }), state.sending);
       }
-      setDisabled(button(presets, 'Something else', () => { state.mode = 'custom'; redraw(); }), state.sending);
+      if (typedAllowed) setDisabled(button(presets, 'Something else', () => { state.mode = 'custom'; redraw(); }), state.sending);
     } else if (state.mode === 'custom' && sendStatus?.status !== 'sent') {
       const input = document.createElement('textarea');
       input.className = 'next-question-own';

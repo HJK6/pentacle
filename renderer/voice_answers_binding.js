@@ -34,9 +34,14 @@ class SegmentTracker {
   }
 }
 const notificationId = page => page.notification?.notification_id || page.notification?.id || '';
+// A report review card is answered on its card, with the report open beside it, not by voice answers.
+const isReportCard = question => question?.card?.kind === 'review' && question.card.subkind === 'report';
+// A secret entry card takes no part in voice answers: what is said would become an answer's text.
+const isSecretCard = question => question?.card?.subkind === 'secret';
 function isVoiceEligible(page) {
   return page?.source === 'durable' && !!page.notification?.question?.question_id
-    && !!notificationId(page) && !!page.notification?.question?.producer_stream_id;
+    && !!notificationId(page) && !!page.notification?.question?.producer_stream_id
+    && !isReportCard(page.notification.question) && !isSecretCard(page.notification.question);
 }
 function createSegments(now = Date.now) {
   let tracker = new SegmentTracker([]); let t0 = 0; let n = 0; let finishedAt = null;

@@ -279,10 +279,10 @@ def test_row_preconditions_refuse_without_effect(tmp_path, case, code):
         changes = {}
         if case == "missing": conn.execute("DELETE FROM assets")
         elif case == "duplicate":
-            conn.execute("INSERT INTO assets SELECT host,'duplicate','node-a:duplicate',asset_id,title,content_type,body,tags,producer,read_at,created_at,updated_at,review_status,spec_id FROM assets")
+            conn.execute("INSERT INTO assets SELECT host,'duplicate','node-a:duplicate',asset_id,title,content_type,body,tags,producer,read_at,created_at,updated_at,review_status,spec_id,revision FROM assets")
         elif case == "wrong_type": conn.execute("UPDATE assets SET content_type = 'report'")
         elif case == "collision":
-            conn.execute("INSERT INTO assets SELECT host,'new','node-a:new',asset_id,title,content_type,body,tags,producer,read_at,created_at,updated_at,review_status,'other__spec' FROM assets")
+            conn.execute("INSERT INTO assets SELECT host,'new','node-a:new',asset_id,title,content_type,body,tags,producer,read_at,created_at,updated_at,review_status,'other__spec',revision FROM assets")
         else: changes["expected_owner"] = "node-a:unrelated"
         conn.commit()
         before = f.snapshot()

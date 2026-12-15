@@ -103,3 +103,15 @@ test('main asset IPC handlers forward arguments to chatStreamClient', async () =
   const source = fs.readFileSync(path.join(__dirname, '..', 'main', 'cc_handlers.js'), 'utf8');
   assert.match(source, /registerAssetIpcHandlers\(target, chatStreamClient, normalizeChatStreamError, assetPopouts\)/);
 });
+
+test('a delete refused for an open question card keeps the question id and title for the client', async () => {
+  const handlers = new Map();
+  const ipcMain = { handle(channel, handler) { handlers.set(channel, handler); } };
+  const refusal = { type: 'asset.error', error: 'report_card_open', error_code: 'report_card_open', question_id: 'q-7', title: 'Accept the migration report?', message: 'answer it first' };
+  const chatStreamClient = { assetDelete: () => Promise.reject(refusal) };
+  registerAssetIpcHandlers(ipcMain, chatStreamClient);
+  const reply = await handlers.get('chat-stream:asset-delete')(null, { stream_id: 'h:s', asset_id: 'r1' });
+  assert.deepEqual(reply, { ok: false, error: 'report_card_open', question_id: 'q-7', title: 'Accept the migration report?' });
+  chatStreamClient.assetDelete = () => Promise.reject({ error: 'asset_not_found', detail: { nested: true } });
+  assert.deepEqual(await handlers.get('chat-stream:asset-delete')(null, {}), { ok: false, error: 'asset_not_found' });
+});

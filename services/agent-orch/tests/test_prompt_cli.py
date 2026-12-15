@@ -1290,3 +1290,124 @@ def test_prompt_disposition_sends_one_decision_receipt(monkeypatch, capsys):
         cli.build_parser().parse_args([
             "prompt", "disposition", "q-guarded", "--source-message-id", "send-1",
             "--action-sha256", digest, "--decision", "maybe", "--reason", "x"])
+
+
+# -- report review cards: the report row on this host's daemon -----------------------------
+
+_REPORT_ROW = {"asset_id": "host-migration-report", "title": "Host migration report", "content_type": "report",
+               "stream_id": "hostb:codex-a", "host": "hostb", "session_name": "codex-a", "revision": 3}
+
+
+def _reports(monkeypatch, daemon, row=None, reply=None):
+    daemon.reads = []
+
+    async def _get(_config, payload, *, timeout=30.0):
+        daemon.reads.append(payload)
+        if reply is not None:
+            return reply
+        return {"type": "asset.get.ok", "asset": dict(row or _REPORT_ROW)}
+
+    monkeypatch.setattr(cli, "asset_get_once", _get)
+
+
+def _report(daemon, *extra):
+    return daemon.run("--kind", "review", "--subkind", "report", "--report-asset", "host-migration-report", *extra)
+
+
+_REPORT_OPTIONS = [{"label": "Accept", "value": "accept"}, {"label": "Reject", "value": "reject"},
+                   {"label": "Submit feedback", "value": "feedback"}]
+
+
+def test_a_report_review_is_filled_from_the_asker_s_own_row(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    _reports(monkeypatch, daemon)
+    assert _report(daemon) == 0
+    assert _out(capsys)["type"] == "prompt.ask.ok"
+    assert daemon.reads == [{"type": "asset.get", "asset_id": "host-migration-report",
+                             "stream_id": "hostb:codex-a", "from_stream_id": "hostb:codex-a"}]
+    envelope = daemon.asked[0]["envelope"]
+    assert envelope["card"] == {"v": 1, "kind": "review", "subkind": "report", "report": {
+        "asset_id": "host-migration-report", "stream_id": "hostb:codex-a", "revision": 3,
+        "title": "Host migration report"}}
+    assert envelope["options"] == _REPORT_OPTIONS
+
+
+def test_report_session_names_a_spec_mate_s_row(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    _reports(monkeypatch, daemon, row={**_REPORT_ROW, "stream_id": "hosta:claude-p", "host": "hosta",
+                                       "session_name": "claude-p"})
+    assert _report(daemon, "--report-session", "hosta:claude-p", "--spec-id", "spec_x__y_2026_12") == 0
+    capsys.readouterr()
+    assert daemon.reads[0]["stream_id"] == "hosta:claude-p"
+    assert daemon.reads[0]["from_stream_id"] == "hostb:codex-a"
+    assert daemon.reads[0]["spec_id"] == "spec_x__y_2026_12"
+    assert daemon.asked[0]["envelope"]["card"]["report"]["stream_id"] == "hosta:claude-p"
+
+
+def test_a_long_report_title_is_cut_to_eighty_code_points_with_an_ellipsis(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    _reports(monkeypatch, daemon, row={**_REPORT_ROW, "title": "é" * 100})
+    assert _report(daemon) == 0
+    capsys.readouterr()
+    title = daemon.asked[0]["envelope"]["card"]["report"]["title"]
+    assert len(title) == 80 and title == "é" * 79 + "…"
+
+
+def test_a_report_review_refuses_options_and_misplaced_flags(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    _reports(monkeypatch, daemon)
+    assert _report(daemon, "--option", "Accept=accept") == 2
+    assert "give no --option" in _out(capsys)["message"]
+    assert daemon.run("--kind", "review", "--subkind", "report") == 2
+    assert "--report-asset" in _out(capsys)["message"]
+    assert daemon.run("--option", "Approve=approve", "--kind", "review", "--report-asset", "host-migration-report") == 2
+    assert "--subkind report" in _out(capsys)["message"]
+    assert daemon.run("--option", "Yes=yes", "--option", "No=no", "--kind", "decision",
+                      "--report-session", "hosta:claude-p") == 2
+    assert "--subkind report" in _out(capsys)["message"]
+    assert daemon.asked == [] and daemon.reads == []
+
+
+def test_a_report_the_daemon_will_not_return_is_not_asked(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    _reports(monkeypatch, daemon, reply={"type": "asset.get.error", "error_code": "asset_unauthorized"})
+    assert _report(daemon, "--report-session", "hosta:claude-p") == 2
+    message = _out(capsys)["message"]
+    assert "host-migration-report" in message and "asset_unauthorized" in message
+    assert daemon.asked == []
+
+
+def test_a_daemon_without_report_revisions_is_refused(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    row = dict(_REPORT_ROW)
+    row.pop("revision")
+    _reports(monkeypatch, daemon, row=row)
+    assert _report(daemon) == 2
+    assert "revision" in _out(capsys)["message"]
+    assert daemon.asked == []
+
+
+def test_the_unreachable_fallback_keeps_a_report_review_s_three_options(monkeypatch, capsys):
+    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "hostb:codex-a")
+    monkeypatch.setattr(cli, "load_config", lambda: object())
+
+    async def _offline(*_args, **_kw):
+        raise OSError("offline")
+
+    monkeypatch.setattr(cli, "prompt_ask_once", _offline)
+    monkeypatch.setattr(cli, "asset_get_once", _offline)
+    args = cli.build_parser().parse_args(
+        ["prompt", "ask", "--question-id", "q-off", "--title", "T", "--body", "Accept the report?",
+         "--kind", "review", "--subkind", "report", "--report-asset", "host-migration-report"])
+    assert cli.prompt_ask(args) == 0
+    fallback = json.loads(capsys.readouterr().out)
+    assert fallback["type"] == "prompt.fallback"
+    assert "card" not in fallback["envelope"]
+    assert fallback["envelope"]["options"] == _REPORT_OPTIONS
+
+
+def test_help_names_the_report_flags(capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["prompt", "ask", "--help"])
+    text = capsys.readouterr().out
+    assert "--report-asset" in text and "--report-session" in text

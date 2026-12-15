@@ -39,6 +39,7 @@ ASSET_COLUMNS = (
     "review_status",
     "read_at",
     "spec_id",
+    "revision",
     "created_at",
     "updated_at",
 )
@@ -117,6 +118,8 @@ def asset_metadata(record: dict) -> dict:
         "producer": record.get("producer"),
         # Owner session of the row: the target an operator `asset.get` names.
         "stream_id": record.get("stream_id"),
+        # Which publication of the row this is: 1 when first published, +1 on each publish.
+        "revision": record.get("revision") or 1,
         "updated_at": record["updated_at"],
     }
 
@@ -190,6 +193,7 @@ class AssetStore:
                 ),
                 ("read_at", "ALTER TABLE assets ADD COLUMN read_at TEXT"),
                 ("spec_id", "ALTER TABLE assets ADD COLUMN spec_id TEXT"),
+                ("revision", "ALTER TABLE assets ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"),
             ):
                 if column not in columns:
                     self._conn.execute(ddl)
@@ -330,9 +334,10 @@ class AssetStore:
                 """
                 INSERT INTO assets (
                     host, session_name, stream_id, asset_id, title, content_type,
-                    body, tags, producer, review_status, read_at, spec_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    body, tags, producer, review_status, read_at, spec_id, revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 ON CONFLICT(host, session_name, asset_id) DO UPDATE SET
+                    revision = assets.revision + 1,
                     title = excluded.title,
                     content_type = excluded.content_type,
                     body = excluded.body,

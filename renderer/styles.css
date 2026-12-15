@@ -1315,6 +1315,7 @@ body.chat-stream-degraded button[data-cleanup-action] {
   border-radius: 8px;
 }
 
+/* report-viewer:start — the report viewer's styles; scripts/build-web.js also ships them to the new client as /next/report.css */
 /* ── Report asset design faces (self-hosted, OFL) ──────────────────
  * The public design fixture report house style is Space Grotesk (headings/UI) + IBM Plex
  * Sans (prose) + IBM Plex Mono (identifiers/code/metadata). These are bundled
@@ -2028,6 +2029,7 @@ body.chat-stream-degraded button[data-cleanup-action] {
     width: 100%;
   }
 }
+/* report-viewer:end */
 .grid-cell.occupied .cell-actions { display: flex; }
 
 .cell-maximize {

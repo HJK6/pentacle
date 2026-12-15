@@ -8,6 +8,7 @@ const { localizeUtcInText } = require('../../pentacle-chat-core/src/services/utc
 const { createQuestionLater } = require('./question_later');
 const { createQuestionPictures } = require('./question_pictures');
 const { mountTypedForm } = require('./question_typed');
+const { createQuestionReports } = require('./question_reports');
 const cardModel = require('./question_card_model');
 const { icon } = require('./question_blocks');
 
@@ -15,6 +16,21 @@ const RECEIPT_MS = 2600;
 const ANSWERED_STATES = new Set(['answered', 'consumed']);
 const BLOCKED_PHASES = ['sending', 'checking', 'sent', 'answered', 'closed', 'check_failed'];
 const SNOOZED_PRESENTATION_KEY = 'pentacle.next.questions.observedSnoozes';
+// What a secret card says when Save does not go through: fixed words per daemon rule, never a reply's text.
+const SECRET_ERRORS = {
+  secret_unauthorized: 'Saving a secret needs the operator’s own connection.',
+  secret_disabled: 'Secret cards are not turned on yet.',
+  secret_question_unknown: 'This card is no longer known.',
+  secret_not_secret_card: 'This card is no longer known.',
+  secret_question_closed: 'This card is no longer open.',
+  secret_values_invalid: 'Each field needs one line of text, up to 4096 bytes.',
+  secret_write_failed: 'The secret store did not take it. Nothing was saved; try again.',
+  secret_record_failed: 'It was saved but the card could not be answered. Try again.',
+  unavailable: 'Saving is unavailable here.',
+  // No reply: the daemon may still have saved it and answered the card.
+  timed_out: 'No reply came back, so it may or may not be saved. If the card stays open, try again.',
+  failed: 'No reply came back, so it may or may not be saved. If the card stays open, try again.',
+};
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -808,6 +824,7 @@ function createQuestions(options = {}) {
       : prepared ? prepared.payload : answerPayload(item);
     if (!payload) return;
     const receiptText = skip ? 'Skipped' : prepared ? prepared.label : answerLabel(item);
+    current.receiptLabel = !skip && prepared?.receiptLabel ? prepared.receiptLabel : '';
     const hasNote = !skip && (prepared ? !!prepared.hasNote : current.draft.values.length > 0 && !!current.draft.text.trim());
     current.skipping = skip;
     current.phase = 'sending';
@@ -908,7 +925,66 @@ function createQuestions(options = {}) {
   // Leaving a question (answered, sent to Later, another question, the list, the seat closed) closes
   // the Design opened for it and stops a recording made for it.
   function leaveQuestion(onlyId) {
+    forgetSecret(onlyId);
     releaseDesign(onlyId);
+    reports.release(onlyId);
+    endDictation(onlyId);
+  }
+
+  // What is typed on a secret entry card: kept here and not in the draft, so it is in no snapshot,
+  // storage or answer, and thrown away when the question is answered, skipped, sent to Later or left.
+  const secretEntries = new Map();
+  function secretEntry(id) {
+    if (!secretEntries.has(id)) secretEntries.set(id, { values: {}, shown: {}, saving: false, error: '' });
+    return secretEntries.get(id);
+  }
+  function forgetSecret(onlyId) {
+    if (onlyId) secretEntries.delete(onlyId); else secretEntries.clear();
+  }
+
+  // Save on a secret card: the values go to the store with secret.put, never through notification.resolve.
+  // The daemon answers the card itself once every value is written; a refusal keeps the card and its values.
+  async function saveSecret(item, card) {
+    const current = stateFor(item.id);
+    const entry = secretEntry(item.id);
+    if (BLOCKED_PHASES.includes(current.phase) || entry.saving) return;
+    const values = cardModel.secretValues(card, entry.values);
+    const questionId = item.notification?.question?.question_id;
+    if (!values || !questionId) return;
+    if (typeof cc.secretPut !== 'function') { entry.error = SECRET_ERRORS.unavailable; syncForms(item.id); return; }
+    entry.saving = true;
+    entry.error = '';
+    syncForms(item.id);
+    let reply = null;
+    try { reply = await cc.secretPut({ question_id: questionId, values }); } catch (_) { reply = null; }
+    entry.saving = false;
+    if (secretEntries.get(item.id) !== entry) return;
+    if (!reply || reply.ok !== true) {
+      entry.error = SECRET_ERRORS[reply?.error] || SECRET_ERRORS.failed;
+      syncForms(item.id);
+      return;
+    }
+    forgetSecret(item.id);
+    current.receiptLabel = 'Saved';
+    current.skipping = false;
+    markSent(item, `Saved as ${card.secret.name}`, null, false, false, false);
+  }
+
+  // The report a report review card opens beside it, in the dashboard seat (options.report).
+  const reportCardIds = new Set();
+  const reports = createQuestionReports({ cc, doc, seat: options.report,
+    onChange: () => { for (const id of reportCardIds) syncForms(id); } });
+
+  // The report pane's head: where the question comes from and the report's age.
+  function reportTitle(item, info) {
+    const placement = item.placement || {};
+    const source = placement.goalTitle || placement.laneTitle || placement.chatTitle || info.asset?.title || item.title;
+    const at = Date.parse(info.asset?.updated_at || '');
+    const age = Number.isFinite(at) ? ageLabel(info.asset.updated_at) : '';
+    return age ? `${source} · ${age === 'now' ? 'just now' : `${age} ago`}` : source;
+  }
+
+  function endDictation(onlyId) {
     if (!dictationFor || (onlyId && dictationFor.id !== onlyId)) return;
     const { onLost } = dictationFor;
     dictationFor = null;
@@ -935,8 +1011,9 @@ function createQuestions(options = {}) {
       const { createDictation } = require('./question_dictation');
       dictation = createDictation({ env: doc.defaultView, cc, recorderOptions: options.recorderOptions });
     }
-    // A composer that takes the microphone ends the recording; the card shows its box again.
-    if (dictation) dictation.onHandoff = () => leaveQuestion(dictationFor?.id);
+    // A composer that takes the microphone ends the recording; the card shows its box again and
+    // keeps what is open beside it.
+    if (dictation) dictation.onHandoff = () => endDictation();
     return dictation;
   }
 
@@ -954,6 +1031,13 @@ function createQuestions(options = {}) {
     dictation: getDictation,
     claimDictation,
     releaseDictation,
+    reports,
+    trackReport: id => reportCardIds.add(id),
+    secretEntry,
+    forgetSecret,
+    saveSecret,
+    reportTitle,
+    reportOpened: item => syncForms(item.id),
     isBlocked: item => BLOCKED_PHASES.includes(stateFor(item.id).phase),
   };
   const formOptions = {};
@@ -1011,7 +1095,7 @@ function createQuestions(options = {}) {
       const sent = element('div', 'next-question-sent', parent);
       if (current.skipping) { if (!inCard) element('span', 'next-question-skipped-label', sent, 'Skipped'); }
       else {
-        element('span', 'next-question-sent-label', sent, 'Answer sent');
+        element('span', 'next-question-sent-label', sent, current.receiptLabel || 'Answer sent');
         const [label, ...note] = current.receiptHasNote ? current.receiptText.split('\n') : [current.receiptText];
         const answer = element('span', 'next-question-sent-answer', sent, label);
         if (note.length) element('span', 'next-question-sent-note', answer, note.join('\n'));
@@ -1382,6 +1466,11 @@ function createQuestions(options = {}) {
   }
 
   function renderAll() {
+    // A secret card answered or closed elsewhere takes what was typed on it with it.
+    if (secretEntries.size) {
+      const open = new Set(getSnapshot().list.map(item => item.id));
+      for (const id of [...secretEntries.keys()]) if (!open.has(id)) secretEntries.delete(id);
+    }
     for (const [container, mount] of [...mounts]) {
       if (container.isConnected === false && container.ownerDocument?.documentElement?.contains(container) === false) {
         releaseMountForms(mount);
@@ -1456,7 +1545,12 @@ function createQuestions(options = {}) {
   }
   refresh();
 
-  return { update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose };
+  // The daemon's asset frames reach an open report and the count on its card; the seat says when it
+  // closed the report by itself.
+  const assetFrame = frame => reports.frame(frame);
+  const reportClosed = () => { reports.closed(); for (const id of reportCardIds) syncForms(id); };
+
+  return { update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose, assetFrame, reportClosed };
 }
 
 module.exports = {

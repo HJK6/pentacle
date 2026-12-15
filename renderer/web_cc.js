@@ -406,6 +406,8 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     promptSnooze: (args) => call('chat-stream:prompt-snooze', args || {}),
     notificationList: (args) => call('chat-stream:notification-list', args || null),
     workLanesShow: (laneId, options) => call('chat-stream:work-lanes-show', laneId, options || {}),
+    // A secret entry card's values go only here, to the daemon's secret store; the reply names no value.
+    secretPut: (args) => call('chat-stream:secret-put', { question_id: args?.question_id, values: args?.values }),
     notificationResolve: (notificationId, actionKind, options) => call('chat-stream:notification-resolve', {
       notificationId,
       actionKind,

@@ -1,0 +1,39 @@
+{
+  "schema": "pentacle.typed-question-cards.report.v1",
+  "note": "The report review card (subkind report of review), kept apart from the twelve approved cards because asking it needs a published report row. Two byte-identical copies, one per service.",
+  "cards": [
+    {
+      "id": "review-report",
+      "source": "q-report-fixture",
+      "design_view": "web-report-card",
+      "title": "Accept the host migration report?",
+      "body": "The host migration report is ready for review. Open it from this card to read it, then accept it, reject it with a reason, or comment on parts of it and submit that feedback.",
+      "response_mode": "single_choice",
+      "options": [
+        {
+          "label": "Accept",
+          "value": "accept"
+        },
+        {
+          "label": "Reject",
+          "value": "reject"
+        },
+        {
+          "label": "Submit feedback",
+          "value": "feedback"
+        }
+      ],
+      "card": {
+        "v": 1,
+        "kind": "review",
+        "subkind": "report",
+        "report": {
+          "asset_id": "host-migration-report",
+          "stream_id": "fixture:v2-fixture01",
+          "revision": 1,
+          "title": "Host migration report"
+        }
+      }
+    }
+  ]
+}
