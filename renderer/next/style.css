@@ -710,11 +710,14 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 /* lanes card: the map, the lane cards and the road of stops (the phone's lanes view, in the web theme's tokens) */
 .next-lanes-head-home{padding-left:20px}
 .next-lanes-counts{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--label);text-transform:var(--label-case);letter-spacing:var(--label-track);font-size:12.5px;color:var(--dim)}
+.next-lanes-head-lane{height:auto;flex-wrap:wrap;column-gap:8px;row-gap:0;padding-bottom:10px}
+.next-lanes-head-lane .next-lanes-back{height:40px}.next-lanes-head-lane .next-lanes-close{order:1;margin-top:5px}
+.next-lanes-herorow{order:2;flex:0 0 100%;min-width:0;display:flex;align-items:center;gap:14px;padding:2px 10px 0 0}
 .next-lanes-hero{flex:none;display:grid;place-items:center;width:34px}
-.next-lanes-hero-copy{min-width:0;display:flex;flex-direction:column;gap:1px}
-.next-lanes-hero-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;font-weight:600}
-.next-lanes-crumb{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono);font-size:10.5px;letter-spacing:.02em;color:var(--dim)}
-.next-lanes-crumb.working{color:var(--accent)}
+.next-lanes-hero-copy{min-width:0;display:flex;flex-direction:column;gap:3px}
+.next-lanes-hero-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:21px;line-height:1.25;font-weight:600;letter-spacing:-.015em}
+.next-lanes-crumb{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--dim)}
+.next-lanes-crumb.working{color:var(--dim)}
 .next-lanes-home{display:block}
 .next-lanes-map{position:relative;left:50%;margin:-10px 0 0;transform:translateX(-50%);overflow:clip}
 .next-lanes-home-section{margin-top:20px}.next-lanes-map+.next-lanes-home-section{margin-top:6px}

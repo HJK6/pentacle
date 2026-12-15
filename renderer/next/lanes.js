@@ -798,7 +798,7 @@ function appendSpecFacts(doc, body, model, questions, addUnmount) {
 
 function drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, deps }) {
   root.replaceChildren();
-  const head = el(doc, 'header', `next-lanes-head${model.level === 'all' ? ' next-lanes-head-home' : ''}`, root);
+  const head = el(doc, 'header', `next-lanes-head${model.level === 'all' ? ' next-lanes-head-home' : ''}${model.level === 'lane' ? ' next-lanes-head-lane' : ''}`, root);
   if (model.level !== 'all') {
     const backLabel = model.level === 'lane' ? 'All lanes'
       : model.level === 'goal' ? model.lane.title
@@ -811,10 +811,12 @@ function drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, dep
     counts.textContent = model.countsLine;
   }
   if (model.level === 'lane') {
-    const hero = el(doc, 'span', 'next-lanes-hero', head);
+    // One step back and close on the first line; the lane's mark, title and second line under it, as in the mock.
+    const row = el(doc, 'div', 'next-lanes-herorow', head);
+    const hero = el(doc, 'span', 'next-lanes-hero', row);
     hero.dataset.testid = 'next-lanes-hero';
     hero.appendChild(laneMarkNode(doc, { lane: model.view, size: 34, on: model.cls === 'working' || model.cls === 'moving', fracs: [] }));
-    const copy = el(doc, 'span', 'next-lanes-hero-copy', head);
+    const copy = el(doc, 'span', 'next-lanes-hero-copy', row);
     el(doc, 'strong', 'next-lanes-hero-title', copy).textContent = model.lane.title;
     if (model.crumb) {
       const crumb = el(doc, 'span', `next-lanes-crumb${model.cls === 'working' ? ' working' : ''}`, copy);
