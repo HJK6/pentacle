@@ -100,6 +100,16 @@ async function typedQuestions(ctx) {
       return true;
     })()`);
     await wait("document.querySelectorAll('.nq-row').length === 12", 'the questions are asked again for the theme shots');
+    // The review card's feedback box (review-feedback); recording itself is covered in jsdom.
+    await session.click('.nq-row[data-question-id="typed-review-again"]');
+    await wait("!!document.querySelector('.nq-shot')", 'the review card again');
+    await session.eval("[...document.querySelectorAll('.nq-footer-main button')].find(button => button.textContent === 'Give feedback').click(); true");
+    await wait("!document.querySelector('.nq-feedback').hidden", 'the feedback box opens');
+    report.ok('feedback: the box, Cancel and a disabled Send feedback replace the footer', await session.eval("document.querySelector('.nq-feedback-send').disabled && !!document.querySelector('.nq-feedback-cancel') && document.querySelector('.nq-footer-main').closest('[hidden]') !== null"));
+    await shot('next-typed-review-feedback.png');
+    await session.click('.nq-feedback-cancel');
+    await session.click('.nq-back');
+    await wait("document.querySelector('.nq-card-title')?.textContent === 'Questions'", 'back to the list');
     for (const theme of ['light', 'cosmic', 'dark']) {
       await session.eval(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; true`);
       await shot(`next-typed-list-${theme}.png`);
@@ -158,10 +168,7 @@ async function typedQuestionsDaemon(ctx, ownedIds, hooks) {
   await wait("document.querySelector('.nq-form')?.dataset.subkind === 'spend'", 'spend card drawn');
   report.ok('the daemon-delivered spend card shows its recommended answer selected', await session.eval("document.querySelector('.next-question-option.is-selected')?.textContent.includes('RECOMMENDED')"));
   await session.eval("window.__sawReceipt = ''; new MutationObserver(() => { const label = document.querySelector('.next-question-sent-label'); if (label) window.__sawReceipt = document.querySelector('.next-question-sent')?.textContent || 'sent'; }).observe(document.body, { subtree: true, childList: true }); true");
-  await session.eval("window.__trace = []; window.__traceTimer = setInterval(() => window.__trace.push((document.querySelector('.nq-page')?.textContent || '').slice(0, 60) + ' | ' + (document.querySelector('.next-question-pending')?.textContent || '') + ' | ' + (document.querySelector('.next-question-not-sent')?.textContent || '')), 250); true");
   await session.click('.next-question-send');
-  await session.eval('new Promise(resolve => setTimeout(resolve, 4000))');
-  report.ok('debug trace', true, await session.eval('window.__trace'));
   await wait("window.__sawReceipt !== ''", 'spend answer receipt');
   report.ok('the receipt shows what was sent', await session.eval("window.__sawReceipt.includes('Approve $14.93')"), await session.eval('window.__sawReceipt'));
   const answered = await session.eval(`window.cc.promptList({ open: false }).then(reply => reply.questions.find(question => question.question_id === ${JSON.stringify(asked.spend.question_id)}))`);
