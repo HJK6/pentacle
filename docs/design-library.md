@@ -171,9 +171,30 @@ reused from. A new browser, recorder, launch argument or Playwright version
 changes every key, so the next publish captures every view once. Flows are always
 recorded. `verify` recomputes each stored key and refuses a mismatch.
 
+Every view with a recorded PNG also gets a thumbnail,
+`thumbnails/<view id>.webp`: the view's proportions at 640 px wide, or the
+view's width when smaller (`thumbnailSize`), WebP encoded by a canvas in the
+same pinned capture browser (`lib/design_thumbnail.cjs`). The manifest names
+it in the view's `thumbnail` (`path`, `width`, `height`), apart from
+`screenshots`. It is part of the inventory and the revision identity, and
+`verify` refuses one that is missing, altered, outside the size rule or listed
+as a screenshot; once `profile.thumbnail` is set, every view with a PNG must
+have one. The encoder, its quality and the thumbnailer's hash are recorded in
+`profile.thumbnail`, which capture keys leave out: changing them remakes
+thumbnails without capturing any view again. A thumbnail of the same PNG under
+the same settings and browser is copied from a retained revision; otherwise it
+is made from the PNG, so a view reused from a revision without thumbnails gets
+one, and the same input gives the same bytes. Thumbnails are not part of a
+board's fingerprint, so adding them moves no `changed_at`. Revisions written
+before thumbnails verify and are served as they are; a web build without them
+ignores the field. The median thumbnail of the 199 web views (1440 by 900) in
+the library on 2026-12-15 was 11.9 KB (largest 30.4 KB), against a median PNG
+of 134 KB.
+
 The result carries `counts: {captured, reused}` for views (`reused` the
-whole-revision flag stays separate) and `timings_ms` per phase. A screen's
-preparation compiles each distinct script once per publish.
+whole-revision flag stays separate), `thumbnails: {made, reused}` and
+`timings_ms` per phase. A screen's preparation compiles each distinct script
+once per publish.
 
 For diagnosis, the same CLI exposes `import --drop --staging [--dependencies]`,
 `prepare --dir`, `record --dir [--out]` and `verify --dir`. `record --library
@@ -300,8 +321,9 @@ retained ancestors and would show moved dates.
 
 Reuse a dedicated Syncthing folder for this library: publisher send-only,
 reader peers receive-only. Install immutable bytes first and `current.json`
-last. Every web process verifies the selected manifest and all its hashes,
-retaining its previous verified revision while a newer selection arrives.
+last. Every web process verifies every retained revision and all its hashes,
+the selection first, and shows its previous verified selection while a newer
+one arrives.
 Temporary/conflict files are ignored and conflicts are reported, never resolved
 by automatically picking a copy. A cold process has no unverified fallback.
 
@@ -332,11 +354,59 @@ returns item metadata and its prepared document when available. `GET`/`HEAD`
 PNG/JPEG/WebP/MP4 bytes with Range support. Authentication precedes all routes;
 invalid IDs, hash mismatches, symlinks and unavailable revisions refuse serving.
 Media uses bounded file streams for ranges; HEAD returns metadata without a
-media body. Cold integrity checks hash in 64 KiB chunks. Verified immutable
-revisions are reused only while canonical file identities, sizes and timestamps
-match; canonical changes force verification again. Nested Syncthing temporary
-and conflict copies never become canonical members, and conflicts remain visible.
-Source-relative Copy path is an explicit agent action, never navigation.
+media body. Nested Syncthing temporary and conflict copies never become
+canonical members, and conflicts remain visible. Source-relative Copy path is
+an explicit agent action, never navigation.
+
+Pictures and documents also have hash addresses:
+`/design-media/<project>/sha256/<64 hex>.<png|webp|jpg|jpeg>` serves a
+screenshot or thumbnail with that SHA-256 from any retained, verified revision
+of the project, when the extension is the one of the manifest record with that
+digest; its content type comes from that record and Range works as above.
+`/api/designs/<project>/sha256/<64 hex>` returns `{"document": …}` for a
+prepared document with that digest. A thumbnail has only its hash address. An
+unknown, malformed or other project's hash, a wrong extension and a hash known
+only from a revision not yet verified get the usual 404. The catalog names the
+hashes: each view's `thumbnail` is `{path, width, height, sha256}` or null,
+each screenshot record has `sha256`, and a view with a prepared document has
+`document_sha256`. The viewer asks by hash when the catalog names it and by
+revision otherwise, so a publish that changes one view makes a browser fetch
+that view's pictures and document and nothing else.
+
+Revision and hash addresses of pictures and documents, `design-preview`
+included, are sent `cache-control: private, max-age=31536000, immutable`; their
+bytes never change. The catalog and the two revision JSON routes are built by
+server code and stay `no-store`. The catalog and documents by hash are sent
+brotli or gzip when the request accepts it, with `vary: accept-encoding`; the
+catalog's `ETag` is the hash of its uncompressed body under every encoding.
+Every design route answers with `Server-Timing: designs;dur=<ms>`, the
+handler's own time.
+
+The web server keeps the library in memory (`lib/design_live_library.cjs`).
+The catalog body, its `ETag` and compressed forms are built once per change and
+kept, so a 304 or an unchanged catalog does no library work. Changes are
+looked for off the request path: file events on the library's project,
+revision and history folders start a scan at once, and a timer scans every 5 s
+for anything they miss. A scan reads the project folders, each `current.json`,
+the revision folders, the `history/` entries and conflict-named revision
+folders. Every 60 s each verified revision is
+snapshotted again and each project is walked for nested conflict copies, so a
+conflict shows within 65 s. Verification hashes every file in a worker thread
+(`lib/design_verify_worker.cjs`), never on the server's event loop: at a cold
+start, when a revision arrives and when its snapshot changes, each project's
+selection first. Until a revision verifies its addresses get 404, and a new or
+changed selection shows the previous verified one, the last this process showed
+or else the last in the selection history, with `sync: pending`. After a cold
+start a project is listed `pending` with no manifest until its selection
+verifies. Every served file, prepared documents included, is checked against
+its verified identity, size and timestamps at the moment it is opened. The
+profile's `dashboards.designLibraryPollMs` and `dashboards.designLibrarySweepMs`
+change the 5 s and 60 s intervals; tests use them.
+
+Pictures and documents of private designs now stay in the private browser
+caches of the devices that open them (the Chrome app, the desktop app and the
+phone app's web view) until those caches evict them, including after a prune.
+Every route remains behind host authentication.
 
 The catalog includes resolved `projects[].designs` with a `changed_at` per
 board. The change date is the one recorded in the selected revision's
@@ -350,6 +420,9 @@ the key. Other viewers keep their normal keyboard behavior.
 
 ```sh
 node --test test/design_library.test.js test/design_library_http.test.js
+PENTACLE_TEST_REAL_CHROME=1 node --test --test-name-pattern 'real encoder' test/design_library.test.js
+node test/e2e/design_load_probe.cjs --url https://<web host> --out /private/load-evidence \
+  --screen /next/design/<project>/<board>/<screen> --board /next/design/<project>/<board>
 node test/e2e/design_library_probe.cjs --drop /private/design-drop \
   --dependencies /private/dependencies.json --out /private/probe-evidence
 npm run build:web

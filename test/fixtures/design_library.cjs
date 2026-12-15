@@ -29,7 +29,8 @@ async function revision(root, options = {}) {
       delete view.prepared_content_sha256;
     }
     const shot = `screenshots/${view.id}.png`;
-    fs.writeFileSync(path.join(imported.dir, shot), PNG);
+    // `stills` tells pictures apart; trailing bytes leave the PNG drawable.
+    fs.writeFileSync(path.join(imported.dir, shot), options.stills ? Buffer.concat([PNG, Buffer.from(options.stills(view))]) : PNG);
     view.screenshots = [{ name: view.title, path: shot }];
   }
   if (options.thumbnails) {
@@ -39,7 +40,8 @@ async function revision(root, options = {}) {
     fs.mkdirSync(path.join(imported.dir, 'thumbnails'));
     for (const view of m.views) {
       view.thumbnail = { path: `thumbnails/${view.id}.webp`, ...L.thumbnailSize(view.viewport) };
-      fs.writeFileSync(path.join(imported.dir, view.thumbnail.path), 'RIFF fixture webp ' + (options.thumbnails === true ? view.id : options.thumbnails + view.id));
+      const tag = typeof options.thumbnails === 'function' ? options.thumbnails(view) : options.thumbnails === true ? view.id : options.thumbnails + view.id;
+      fs.writeFileSync(path.join(imported.dir, view.thumbnail.path), 'RIFF fixture webp ' + tag);
     }
   }
   m.state = 'recorded';
