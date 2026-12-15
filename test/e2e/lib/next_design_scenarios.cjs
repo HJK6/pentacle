@@ -384,6 +384,8 @@ async function refreshJourney(ctx) {
     const newer = await stageFixture(scratch, { generation: 'b', additional: false });
     await wait(ctx, `!!document.querySelector('.design-tile[title="Delivery update"] .design-unread')`, 'new design appears on Home', 15000);
     rollback({ library, project, revision: first });
+    // The server notices a selection change on its next scan; open the board once it lists the first version.
+    await wait(ctx, `fetch('/api/designs').then(r => r.json()).then(c => c.projects.some(p => p.id === ${JSON.stringify(project)} && p.sync === 'verified' && p.revision_id === ${JSON.stringify(first)}))`, 'first version listed again', 15000);
     await open(ctx, design + route + '/' + prototype);
     await activeFrame(ctx);
     const camera = await session.eval(cameraExpression);
@@ -568,7 +570,16 @@ async function designServer(ctx, token = null) {
       once(proc, 'exit').then(() => { throw new Error('Design fixture exited before bind'); }),
     ]);
     assert.ok(Number.isInteger(ready.port));
-    return { proc, origin: 'http://127.0.0.1:' + ready.port };
+    const origin = 'http://127.0.0.1:' + ready.port;
+    // A new server lists projects as pending until it has verified them in the background.
+    const headers = token ? { cookie: 'pentacle_web=' + createHash('sha256').update(fs.readFileSync(token, 'utf8').trim()).digest('hex') } : fixtureIdentity;
+    for (const end = Date.now() + 15000; ;) {
+      const listing = await fetch(origin + '/api/designs', { headers }).then(r => r.ok ? r.json() : null, () => null);
+      if (listing?.projects.length && listing.projects.every(p => p.sync === 'verified')) break;
+      if (Date.now() > end) throw new Error('Design fixture did not verify its library');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return { proc, origin };
   } catch (error) {
     await stopOwnedProcess(proc);
     throw error;
@@ -865,12 +876,164 @@ async function designLinkPhone(ctx) {
   await check(ctx, 'closing Design restores the phone chat', '!document.querySelector(".pane").hidden');
 }
 
+// E1–E3: a board of forty web screens opened at one screen. Requests are read
+// from the browser; a response from its cache is not a request to the server.
+async function stageLoadBoard(scratch, changed = '') {
+  const { revision } = require('../../fixtures/design_library.cjs');
+  const { publishRevision } = require('../../../lib/design_library.cjs');
+  const ids = Array.from({ length: 40 }, (_, i) => 's' + i), page = id => `<!doctype html><html><body><h1>Screen ${id}${id === 's5' ? changed : ''}</h1></body></html>`;
+  const staged = await revision(path.join(scratch, 'next-design-load-' + (changed || 'a')), {
+    id: 'load', thumbnails: view => view.id + (view.id === 's5' ? changed : ''), stills: view => view.id + (view.id === 's5' ? changed : ''),
+    configure(drop, payload) {
+      const first = drop.views[0];
+      for (const id of ids) fs.writeFileSync(path.join(payload, id + '.html'), page(id));
+      drop.title = 'Load';
+      drop.files = require('../../../lib/design_library.cjs').inventory(payload);
+      drop.views = ids.map(id => ({ ...first, id, title: 'Screen ' + id, entry: id + '.html', viewport: { width: 1440, height: 900 } }));
+      drop.designs = [{ id: 'load-board', title: 'Load board', nodes: ids.map(view => ({ type: 'screen', view })) }];
+    },
+  });
+  publishRevision({ dir: staged.dir, library: path.join(scratch, 'design-library') });
+  return staged.manifest;
+}
+
+async function loadBoard(ctx) {
+  const { session } = ctx, address = design + '/load/load-board/s5';
+  const manifest = await stageLoadBoard(ctx.runtime.fixtureScratch);
+  await wait(ctx, `fetch('/api/designs').then(r => r.json()).then(c => c.projects.some(p => p.id === 'load' && p.sync === 'verified' && p.revision_id === ${JSON.stringify(manifest.revision_id)}))`, 'load board verified', 15000);
+  const digest = file => manifest.files.find(f => f.path === file).sha256;
+  const named = new Map(manifest.views.flatMap(view => [
+    [`/design-media/load/sha256/${digest(view.screenshots[0].path)}.png`, view.id + ' picture'],
+    [`/design-media/load/sha256/${digest(view.thumbnail.path)}.webp`, view.id + ' thumbnail'],
+    [`/api/designs/load/sha256/${digest(view.prepared)}`, view.id + ' document'],
+  ]));
+  // A request answered from the memory or disk cache never reaches the server.
+  const fetched = [], requested = [], fromCache = new Set(), pending = new Map();
+  let changedAt = Date.now();
+  const record = raw => {
+    let event; try { event = JSON.parse(raw); } catch { return; }
+    if (event.method === 'Network.loadingFinished' || event.method === 'Network.loadingFailed') {
+      if (pending.delete(event.params.requestId)) changedAt = Date.now();
+      return;
+    }
+    if (event.method === 'Network.requestWillBeSent') {
+      const where = new URL(event.params.request.url).pathname;
+      if (named.has(where)) requested.push(named.get(where));
+      if (/^\/(design-media|api\/designs)\//.test(where)) { pending.set(event.params.requestId, where); changedAt = Date.now(); }
+      return;
+    }
+    if (event.method === 'Network.requestServedFromCache') { fromCache.add(event.params.requestId); return; }
+    if (event.method !== 'Network.responseReceived') return;
+    const where = new URL(event.params.response.url);
+    if (!/^\/(design-media|api\/designs)\//.test(where.pathname)) return;
+    const response = event.params.response;
+    fetched.push({ id: event.params.requestId, name: named.get(where.pathname) || where.pathname, cached: !!(response.fromDiskCache || response.fromServiceWorker) });
+  };
+  const fromServer = () => fetched.filter(entry => !entry.cached && !fromCache.has(entry.id)).map(entry => entry.name);
+  // The board asks for its nearby thumbnails only after the current screen's
+  // picture and document end, a separate step that can start late on a slow
+  // runner: every screen within one viewport of the stage has its picture, and
+  // every picture has loaded (2 px inside the board's own bounds).
+  const pictured = `(() => {
+    const stage = document.querySelector('.design-stage'), box = stage.getBoundingClientRect();
+    const w = stage.clientWidth, h = stage.clientHeight, x0 = box.left + stage.clientLeft, y0 = box.top + stage.clientTop;
+    const near = [...document.querySelectorAll('.design-screen')].filter(node => {
+      const r = node.getBoundingClientRect();
+      return r.right - x0 > 2 - w && r.left - x0 < 2 * w - 2 && r.bottom - y0 > 2 - h && r.top - y0 < 2 * h - 2;
+    });
+    return near.length > 0 && near.every(node => node.querySelector('img.design-still')) &&
+      [...document.querySelectorAll('.design-screen img.design-still')].every(image => image.complete);
+  })()`;
+  // A picture still loading when the board opens again is not in the cache yet;
+  // wait until every Design request has ended and none started for half a second.
+  const settled = async () => {
+    await wait(ctx, pictured, 'nearby pictures loaded', 15000);
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    const deadline = Date.now() + 15000;
+    while (pending.size || Date.now() - changedAt < 500) {
+      assert.ok(Date.now() < deadline, `Design requests still loading after 15 s: ${[...pending.values()].join(', ')}`);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  };
+  const sharp = `(() => { const image = document.querySelector('.is-current[data-view="s5"] .design-still-full'); return !!image && image.complete && image.naturalWidth > 0; })()`;
+  session.ws.on('message', record);
+  try {
+    await session.send('Network.enable');
+    await session.send('Network.clearBrowserCache');
+    requested.length = 0;
+    await open(ctx, address);
+    await boardReady(ctx);
+    await wait(ctx, sharp, 'current screen sharp');
+    // The screens in view when the board first draws.
+    const visibleNow = await session.eval(`JSON.stringify((() => {
+      const stage = document.querySelector('.design-stage').getBoundingClientRect();
+      return [...document.querySelectorAll('.design-screen')].filter(node => {
+        const r = node.getBoundingClientRect();
+        return r.right > stage.left && r.left < stage.right && r.bottom > stage.top && r.top < stage.bottom;
+      }).map(node => node.dataset.view);
+    })())`);
+    await wait(ctx, `!!document.querySelector('[data-view="s1"] img')`, 'nearby thumbnails');
+    await settled();
+    // Every picture or document request names a hash address of the board; none goes by revision.
+    const unnamed = fromServer().filter(name => name.startsWith('/'));
+    ctx.report.ok('E1 every picture and document is asked for by hash', unnamed.length === 0, unnamed.join(', '));
+    const first = fromServer().filter(name => name.startsWith('s'));
+    // A screen further than one viewport from the visible area of the stage.
+    const distant = new Set(JSON.parse(await session.eval(`JSON.stringify((() => {
+      const stage = document.querySelector('.design-stage').getBoundingClientRect();
+      return [...document.querySelectorAll('.design-screen')].filter(node => {
+        const r = node.getBoundingClientRect();
+        return r.right <= stage.left - stage.width || r.left >= stage.right + stage.width || r.bottom <= stage.top - stage.height || r.top >= stage.bottom + stage.height;
+      }).map(node => node.dataset.view);
+    })())`)));
+    ctx.report.ok('E1 the board has screens further than one viewport', distant.size >= 20, [...distant].join(', '));
+    const far = first.filter(name => distant.has(name.split(' ')[0]));
+    const inView = JSON.parse(visibleNow), outside = requested.findIndex(name => !inView.includes(name.split(' ')[0]));
+    const before = outside === -1 ? requested : requested.slice(0, outside);
+    ctx.report.ok('E1 the screen’s picture and document are requested before any picture out of view', before.includes('s5 picture') && before.includes('s5 document'), requested.join(', '));
+    ctx.report.ok('E1 no picture for a screen further than one viewport', far.length === 0, far.join(', '));
+    ctx.report.ok('E1 the screen’s picture and document are requested', first.includes('s5 picture') && first.includes('s5 document'), first.join(', '));
+    ctx.report.ok('E1 pictures of other screens are thumbnails', first.filter(name => !name.startsWith('s5 ')).every(name => name.endsWith('thumbnail')), first.join(', '));
+    await check(ctx, 'E1 the screen is sharp', sharp);
+
+    fetched.length = 0; pending.clear();
+    await open(ctx, address);
+    await boardReady(ctx);
+    await wait(ctx, sharp, 'current screen sharp again');
+    await settled();
+    const again = fromServer();
+    ctx.report.ok('E2 a second open requests no picture and no document', again.length === 0, again.join(', '));
+
+    const next = await stageLoadBoard(ctx.runtime.fixtureScratch, '-edited');
+    await wait(ctx, `fetch('/api/designs').then(r => r.json()).then(c => c.projects.some(p => p.id === 'load' && p.sync === 'verified' && p.revision_id === ${JSON.stringify(next.revision_id)}))`, 'edited board verified', 15000);
+    for (const view of next.views) {
+      const d = file => next.files.find(f => f.path === file).sha256;
+      named.set(`/design-media/load/sha256/${d(view.screenshots[0].path)}.png`, view.id + ' picture');
+      named.set(`/design-media/load/sha256/${d(view.thumbnail.path)}.webp`, view.id + ' thumbnail');
+      named.set(`/api/designs/load/sha256/${d(view.prepared)}`, view.id + ' document');
+    }
+    fetched.length = 0; pending.clear();
+    await open(ctx, address);
+    await boardReady(ctx);
+    await wait(ctx, sharp, 'edited screen sharp');
+    await settled();
+    const refetched = fromServer().sort();
+    ctx.report.ok('E3 after one view changes only that view’s pictures and document are fetched', JSON.stringify(refetched) === JSON.stringify(['s5 document', 's5 picture', 's5 thumbnail']), refetched.join(', '));
+  } finally {
+    session.ws.off('message', record);
+    await session.send('Network.disable').catch(() => {});
+    fs.rmSync(path.join(ctx.runtime.fixtureScratch, 'design-library', 'projects', 'load'), { recursive: true, force: true });
+  }
+}
+
 function isolated(run) {
   return async ctx => {
     assert.ok(ctx.runtime.fixtureScratch, 'Design scenarios require the isolated web fixture');
     // The old gallery runs first with its own exact fixture catalog.
     ctx.runtime.nextDesignFixture ??= stageFixture(ctx.runtime.fixtureScratch);
-    await ctx.runtime.nextDesignFixture;
+    const staged = await ctx.runtime.nextDesignFixture;
+    // The server verifies a new library in the background; start once it lists it whole.
+    await wait(ctx, `fetch('/api/designs').then(r => r.json()).then(c => c.projects.length >= 2 && c.projects.every(p => p.sync === 'verified') && c.projects.some(p => p.revision_id === ${JSON.stringify(staged.revision)}))`, 'fixture library verified', 15000);
     try { await run(ctx); }
     finally {
       await ctx.session.send('Emulation.clearDeviceMetricsOverride');
@@ -892,4 +1055,5 @@ module.exports = [
   ['next-design-link', isolated(designLinkJourney)],
   ['next-design-link-phone', isolated(designLinkPhone)],
   ['next-picture-design-switch', isolated(pictureDesignSwitch)],
+  ['next-design-load', isolated(loadBoard)],
 ];

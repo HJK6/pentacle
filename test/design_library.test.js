@@ -619,3 +619,103 @@ test('plain finalize drops dates inherited from a copied revision', async t => {
   const manifest = L.readJson(path.join(copy, 'manifest.json')); assert.ok(manifest.design_changes); delete manifest.revision_id; delete manifest.files; L.atomicJson(path.join(copy, 'manifest.json'), manifest);
   assert.equal(L.finalize(copy).design_changes, undefined);
 });
+
+const T = require('../lib/design_thumbnail.cjs');
+const thumbnailBytes = (x, id, view) => fs.readFileSync(path.join(x.revision(id).dir, 'thumbnails', view + '.webp'));
+
+test('a publish writes one thumbnail per view within the size rule, outside screenshots, and verify refuses a missing or altered one', async t => {
+  const x = lab(t); fixture.pages(x.drop, threeBoards({ a: fixture.page('A'), b: fixture.page('B'), c: fixture.page('C') }));
+  x.edit(d => { d.views[1].viewport = { width: 390, height: 844 }; d.views[2].viewport = { width: 1440, height: 900 }; d.designs[0].nodes[1].x = 900; d.designs[0].nodes[2].x = 1400; });
+  const result = await x.publish(), record = x.revision(result.revision_id), m = record.manifest;
+  assert.deepEqual(result.thumbnails, { made: 3, reused: 0 });
+  assert.deepEqual(m.views.map(view => view.thumbnail), [
+    { path: 'thumbnails/a.webp', width: 640, height: 480 },
+    { path: 'thumbnails/b.webp', width: 390, height: 844 },
+    { path: 'thumbnails/c.webp', width: 640, height: 400 },
+  ]);
+  assert.deepEqual(L.thumbnailSize({ width: 1440, height: 900 }), { width: 640, height: 400 });
+  for (const view of m.views) {
+    assert.equal(view.screenshots.some(shot => shot.path.startsWith('thumbnails/')), false);
+    assert.ok(m.files.some(file => file.path === view.thumbnail.path), 'the thumbnail is in the inventory');
+  }
+  assert.deepEqual(Object.keys(m.profile.thumbnail).sort(), ['encoder', 'max_width', 'quality', 'thumbnailer_sha256']);
+  const copy = (name, change) => {
+    const dir = path.join(x.root, name); fs.cpSync(record.dir, dir, { recursive: true });
+    for (const file of fs.readdirSync(path.join(dir, 'thumbnails'))) fs.chmodSync(path.join(dir, 'thumbnails', file), 0o644);
+    change(dir); return dir;
+  };
+  assert.throws(() => L.verifyRevision(copy('altered', dir => fs.writeFileSync(path.join(dir, 'thumbnails/a.webp'), 'altered'))), /hash\/size mismatch/);
+  assert.throws(() => L.verifyRevision(copy('missing', dir => fs.rmSync(path.join(dir, 'thumbnails/b.webp')))), /ENOENT|thumbnail/);
+  const resized = copy('resized', dir => {
+    const manifest = L.readJson(path.join(dir, 'manifest.json'));
+    manifest.views[0].thumbnail.width = 800; manifest.revision_id = L.revisionIdentity(manifest);
+    for (const view of manifest.views) view.generated.revision_id = manifest.revision_id;
+    L.atomicJson(path.join(dir, 'manifest.json'), manifest);
+  });
+  assert.throws(() => L.verifyRevision(resized), /thumbnail outside the size rule/);
+  const dropped = copy('dropped', dir => {
+    const manifest = L.readJson(path.join(dir, 'manifest.json'));
+    delete manifest.views[0].thumbnail; manifest.revision_id = L.revisionIdentity(manifest);
+    for (const view of manifest.views) view.generated.revision_id = manifest.revision_id;
+    L.atomicJson(path.join(dir, 'manifest.json'), manifest);
+  });
+  assert.throws(() => L.verifyRevision(dropped), /thumbnail required/);
+});
+
+test('reused views keep their thumbnail, an older revision without thumbnails gets them made the same way, and board dates do not move', async t => {
+  const x = lab(t); fixture.pages(x.drop, threeBoards({ a: fixture.page('A'), b: fixture.page('B') }));
+  const plain = { ...x.fake.hooks, thumbnailProfile: () => null };
+  const legacy = await run(['publish', '--drop', x.drop, '--staging', path.join(x.root, 'staging'), '--library', x.library], plain);
+  const old = x.revision(legacy.revision_id).manifest;
+  assert.equal(old.views.some(view => view.thumbnail), false, 'a revision written before thumbnails');
+  assert.equal(old.profile.thumbnail, undefined);
+  assert.doesNotThrow(() => L.verifyRevision(x.revision(legacy.revision_id).dir));
+  await tick();
+  const added = await x.publish();
+  assert.notEqual(added.revision_id, legacy.revision_id, 'adding thumbnails makes a new revision');
+  assert.deepEqual(added.counts, { captured: 0, reused: 2 }, 'no view is captured again');
+  assert.deepEqual(added.thumbnails, { made: 2, reused: 0 });
+  const m = x.revision(added.revision_id).manifest;
+  assert.deepEqual(Object.fromEntries(Object.entries(m.design_changes).map(([id, c]) => [id, c.changed_at])), Object.fromEntries(Object.entries(old.design_changes).map(([id, c]) => [id, c.changed_at])), 'no board change date moved');
+  x.edit(d => { d.views[0].title = 'Renamed'; });
+  const renamed = await x.publish();
+  assert.deepEqual(renamed.thumbnails, { made: 0, reused: 2 });
+  for (const view of ['a', 'b']) assert.deepEqual(thumbnailBytes(x, renamed.revision_id, view), thumbnailBytes(x, added.revision_id, view));
+  // The same picture under the same settings gives the same bytes when made again.
+  const again = path.join(x.root, 'again.webp'), shot = fs.readFileSync(path.join(x.revision(added.revision_id).dir, 'screenshots/a.png'));
+  await x.fake.hooks.thumbnail({ png: shot, width: 640, height: 480, settings: m.profile.thumbnail, file: again });
+  assert.deepEqual(fs.readFileSync(again), thumbnailBytes(x, added.revision_id, 'a'));
+});
+
+test('a changed encoder quality remakes thumbnails and recaptures nothing', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: fixture.page('A'), b: fixture.page('B') } });
+  const first = await x.publish();
+  const lower = { ...x.fake.hooks, thumbnailProfile: () => ({ ...T.thumbnailProfile(), quality: 0.5 }) };
+  const second = await run(['publish', '--drop', x.drop, '--staging', path.join(x.root, 'staging'), '--library', x.library], lower);
+  assert.notEqual(second.revision_id, first.revision_id);
+  assert.deepEqual(second.counts, { captured: 0, reused: 2 });
+  assert.deepEqual(second.thumbnails, { made: 2, reused: 0 });
+  assert.notDeepEqual(thumbnailBytes(x, second.revision_id, 'a'), thumbnailBytes(x, first.revision_id, 'a'));
+});
+
+test('a revision written before thumbnails verifies unchanged', async t => {
+  const root = scratch(t), legacy = await fixture.revision(root);
+  assert.equal(legacy.manifest.views[0].thumbnail, undefined);
+  assert.equal(L.verifyRevision(legacy.dir).revision_id, legacy.manifest.revision_id);
+});
+
+test('the real encoder makes a WebP of the rule size from a PNG, and the same input gives the same bytes', { skip: !process.env.PENTACLE_TEST_REAL_CHROME }, async t => {
+  const root = scratch(t), { chromium } = require('playwright');
+  delete process.env.PENTACLE_CHROME;
+  const browser = await chromium.launch(R.launchOptions()); t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await page.setContent('<body style="margin:0;background:linear-gradient(90deg,#123,#9cf)"><h1 style="font:48px sans-serif;color:white">Thumbnail</h1></body>');
+  const png = await page.screenshot();
+  const settings = T.thumbnailProfile(), size = L.thumbnailSize({ width: 1440, height: 900 }), files = ['one.webp', 'two.webp'].map(name => path.join(root, name));
+  for (const file of files) await T.makeThumbnail({ launch: async () => browser, png, ...size, settings, file });
+  const [one, two] = files.map(file => fs.readFileSync(file));
+  assert.equal(one.subarray(0, 4).toString(), 'RIFF'); assert.equal(one.subarray(8, 12).toString(), 'WEBP');
+  assert.deepEqual(one, two);
+  assert.deepEqual(T.webpSize(one), size);
+  assert.ok(one.length < 30 * 1024, `thumbnail is ${one.length} bytes`);
+});

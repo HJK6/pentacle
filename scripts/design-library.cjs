@@ -13,6 +13,13 @@ function parse(argv) {
   }
   return { command, options };
 }
+// The browser opens only when a thumbnail must be encoded, not copied.
+async function thumbnails(dir, retained, hooks) {
+  let browser;
+  const launch = async () => browser ??= await require('playwright').chromium.launch(require('../lib/design_record.cjs').launchOptions());
+  try { return await require('../lib/design_thumbnail.cjs').thumbnailRevision(dir, { retained, launch, make: hooks.thumbnail }); }
+  finally { if (browser) await browser.close(); }
+}
 async function run(argv, hooks = {}) {
   const { command, options: o } = parse(argv);
   if (!o.library && ['publish', 'record', 'verify', 'rollback', 'link-preview', 'board-screens', 'export', 'prune'].includes(command)) o.library = process.env.PENTACLE_DESIGN_LIBRARY_ROOT || path.join(os.homedir(), 'agent-workspace', 'design-library');
@@ -43,7 +50,13 @@ async function run(argv, hooks = {}) {
       const manifest = revision.manifest; delete manifest.revision_id; delete manifest.files;
       manifest.state = 'prepared'; library.atomicJson(path.join(dir, 'manifest.json'), manifest);
     }
-    const manifest = await require('../lib/design_record.cjs').recordRevision(dir, { out: o.out ? need('out') : dir });
+    const settings = hooks.thumbnailProfile ? hooks.thumbnailProfile() : require('../lib/design_thumbnail.cjs').thumbnailProfile();
+    const prepared = library.readJson(path.join(dir, 'manifest.json'));
+    if (settings) prepared.profile.thumbnail = settings; else delete prepared.profile.thumbnail;
+    library.atomicJson(path.join(dir, 'manifest.json'), prepared);
+    let manifest = await require('../lib/design_record.cjs').recordRevision(dir, { out: o.out ? need('out') : dir, capture: hooks.capture, profile: hooks.captureProfile && await hooks.captureProfile() });
+    await thumbnails(dir, [], hooks);
+    manifest = library.readJson(path.join(dir, 'manifest.json'));
     if (!o.dir) {
       const final = library.finalize(dir);
       return { dir, state: final.state, revision_id: final.revision_id };
@@ -97,12 +110,14 @@ async function run(argv, hooks = {}) {
   if (command === 'publish') {
     const keep = o.keep === undefined ? 3 : o.keep === 'all' ? null : Number(o.keep);
     if (keep !== null && (!Number.isInteger(keep) || keep < 2)) throw new Error('--keep must be "all" or a whole number of at least 2');
-    const root = need('library'), recorder = require('../lib/design_record.cjs');
+    const root = need('library'), recorder = require('../lib/design_record.cjs'), thumbnailer = require('../lib/design_thumbnail.cjs');
     const timings = {}; let lap = Date.now();
     const phase = name => { const now = Date.now(); timings[name] = now - lap; lap = now; };
     const imported = library.importDrop({ drop: need('drop'), staging: need('staging'), dependencies: o.dependencies ? library.readJson(need('dependencies')) : {}, library: root });
     const project = imported.manifest.project_id;
     imported.manifest.profile.capture = await (hooks.captureProfile || recorder.captureProfile)();
+    const settings = hooks.thumbnailProfile ? hooks.thumbnailProfile() : thumbnailer.thumbnailProfile();
+    if (settings) imported.manifest.profile.thumbnail = settings;
     imported.input_id = imported.manifest.input_id = library.inputIdentity(imported.manifest.provenance, imported.manifest.profile);
     library.atomicJson(path.join(imported.dir, 'manifest.json'), imported.manifest);
     phase('import');
@@ -123,12 +138,14 @@ async function run(argv, hooks = {}) {
     phase('prepare');
     const recorded = await recorder.recordRevision(imported.dir, { out: o.out ? need('out') : imported.dir, retained, capture: hooks.capture, profile: imported.manifest.profile.capture });
     phase('record');
+    const thumbnailCounts = await thumbnails(imported.dir, retained, hooks);
+    phase('thumbnail');
     library.finalize(imported.dir, { selected: reader.selected(project), library: root });
     phase('finalize');
     const result = library.publishRevision({ dir: imported.dir, library: root });
     phase('install');
     const generated = recorded.views.map(view => view.generated).filter(Boolean);
-    const outcome = { ...result, counts: { captured: generated.filter(g => !g.reused_from).length, reused: generated.filter(g => g.reused_from).length } };
+    const outcome = { ...result, counts: { captured: generated.filter(g => !g.reused_from).length, reused: generated.filter(g => g.reused_from).length }, thumbnails: thumbnailCounts };
     if (result.current && !result.reused && !result.incomplete && keep !== null) {
       // Pruning follows only a selection this process has just read back verified.
       try {
