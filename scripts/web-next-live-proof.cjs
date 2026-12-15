@@ -69,7 +69,8 @@ function bind() {
         const i = document.querySelector(".pane .next-composer-input"), s = document.querySelector(".pane .thread");
         return { outline: getComputedStyle(i).outlineStyle, scrollbar: getComputedStyle(s).scrollbarWidth };
       });
-      if (visual.outline !== "none" || visual.scrollbar !== "thin") throw Error("focus/scroll proof failed");
+      // Chrome draws the native ::-webkit-scrollbar thumbs (c801346a); scrollbar-width:thin applies only where that selector is unsupported.
+      if (visual.outline !== "none" || visual.scrollbar !== "auto") throw Error("focus/scroll proof failed");
       await page.screenshot({ path: path.join(out, `next-focus-scroll-${width}.png`) });
       step("focus and scrollbar " + width);
       await page.evaluate(() => {
