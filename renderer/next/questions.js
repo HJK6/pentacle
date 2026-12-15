@@ -235,6 +235,9 @@ function buildQuestionPlacement({ inventory, notifications, sessions, laneReads 
       questions.push(item);
     }
   }
+  // A question this frame no longer lists leaves the drawn parts with it.
+  const listed = new Set([...questions, ...snoozed].map((item) => item.id));
+  for (const id of drawnById.keys()) if (!listed.has(id)) drawnById.delete(id);
 
   const requestedMembers = new Set();
   const requestedGoals = new Set();
