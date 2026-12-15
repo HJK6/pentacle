@@ -4,6 +4,7 @@ const { drawBlocks, icon, make } = require('./question_blocks');
 const model = require('./question_card_model');
 const { mountReview } = require('./question_review');
 const { mountReport } = require('./question_report');
+const { mountSecret } = require('./question_secret');
 
 // The typed form: one question drawn as its card. It is built once per mount and painted in place
 // when its draft changes, so a note typed in one place appears in every other place that draws it.
@@ -18,9 +19,10 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const kind = card.kind;
   const routine = card.subkind === 'routine';
   const reportCard = kind === 'review' && card.subkind === 'report';
+  const secretCard = model.isSecretCard(card);
   const codeCard = kind === 'action' && !!card.input;
   const plainAction = kind === 'action' && !card.input;
-  const noOwn = routine || kind === 'review' || codeCard;
+  const noOwn = routine || kind === 'review' || codeCard || secretCard;
   const entry = model.entryOption(notification);
 
   if (!draft.seeded) {
@@ -37,7 +39,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   // ---- head: kind, source, title, deadline
   const kindRow = make(doc, 'div', 'nq-kind', form);
   kindRow.dataset.testid = 'next-question-kind';
-  kindRow.appendChild(icon(doc, reportCard ? 'report' : kind, 14));
+  kindRow.appendChild(icon(doc, reportCard ? 'report' : secretCard ? 'lock' : kind, 14));
   make(doc, 'span', '', kindRow, model.kindLine(card));
   opts.renderSource?.(form);
   make(doc, 'p', 'nq-title', form, item.title);
@@ -52,6 +54,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   if (card.blocks?.length) drawBlocks(doc, card.blocks, form, drawEnv);
   else if ((questionModel.prompt || '').trim()) make(doc, 'p', 'next-question-prompt nq-body', form, questionModel.prompt.trim());
   const report = reportCard ? mountReport(api, form, item, card, current) : null;
+  const secret = secretCard ? mountSecret(api, form, item, card) : null;
 
   const select = (value, byClick = true) => {
     const text = String(value);
@@ -72,7 +75,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   };
 
   // ---- answer area
-  if (kind === 'input') buildInputField(true);
+  if (kind === 'input' && !secretCard) buildInputField(true);
   else if (codeCard) { buildInputField(false); buildOptionChips(options); }
   else if (plainAction) api.later.mountRow(form, item);
   else if (!routine && kind !== 'review' && options.length) buildOptions();
@@ -123,7 +126,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   let primaryButton = null;
 
   function sendPrimary() {
-    if (kind === 'review' || routine) return;
+    if (kind === 'review' || routine || secretCard) return;
     const prepared = plainAction ? model.actionAnswer(notification, card, draft) : model.primaryAnswer(notification, card, draft, multi);
     if (prepared) void api.send(item, false, prepared);
   }
@@ -153,6 +156,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       return;
     }
     if (report) { primaryButton = report.footer(button); return; }
+    if (secret) { primaryButton = secret.footer(button); return; }
     if (kind === 'review') {
       button('Give feedback', 'nq-secondary', () => review.openFeedback());
       const approve = button('', 'next-question-send nq-primary nq-approve', () => void api.send(item, false, model.optionAnswer(notification, options[0].value)));
@@ -168,11 +172,12 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   function paintFooter() {
     const hasText = !!draft.text.trim();
     const feedbackOpen = (kind === 'review' && !!draft.feedback) || !!report?.rejectOpen();
-    const signature = `${kind}|${plainAction ? hasText : ''}|${feedbackOpen}|${report ? report.footerKey() : ''}`;
+    const signature = `${kind}|${plainAction ? hasText : ''}|${feedbackOpen}|${report ? report.footerKey() : ''}|${secret ? secret.footerKey() : ''}`;
     if (signature !== footerSignature) { footerSignature = signature; buildFooter(); }
     footerHost.hidden = feedbackOpen;
     laterHost.hidden = feedbackOpen;
-    if (primaryButton && !routine && kind !== 'review') {
+    if (secret) primaryButton.dataset.paintDisabled = String(secret.saveDisabled());
+    else if (primaryButton && !routine && kind !== 'review') {
       primaryButton.textContent = plainAction ? (hasText ? 'Send answer' : options[0].label) : primaryLabel();
       primaryButton.dataset.paintDisabled = String(!plainAction && !model.primaryAnswer(notification, card, draft, multi));
     }
@@ -388,6 +393,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     for (const painter of painters) painter();
     review?.paint();
     report?.paint();
+    secret?.paint();
     const blocked = api.isBlocked(item);
     form.querySelectorAll('button,textarea,input').forEach(control => {
       control.disabled = blocked || control.dataset.laterDisabled === 'true' || control.dataset.paintDisabled === 'true';

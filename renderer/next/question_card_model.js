@@ -6,7 +6,7 @@ const { parseQuestionCard } = require('../../pentacle-chat-core/src/services/que
 // kind line, and what an answer sends. Nothing here draws or talks to the daemon.
 
 const KIND_NAMES = { approval: 'APPROVAL', decision: 'DECISION', action: 'ACTION', input: 'INPUT', check: 'CHECK', review: 'REVIEW' };
-const SUBKIND_NAMES = { spend: 'SPEND', send: 'SEND', limit: 'LIMIT', permission: 'PERMISSION', routine: 'ROUTINE', code: 'CODE' };
+const SUBKIND_NAMES = { spend: 'SPEND', send: 'SEND', limit: 'LIMIT', permission: 'PERMISSION', routine: 'ROUTINE', code: 'CODE', secret: 'SECRET' };
 
 // The card as this build reads it, or null: the question is then drawn with today's form.
 function cardOf(notification) {
@@ -124,6 +124,22 @@ function actionAnswer(notification, card, draft) {
   return answer(rawOptions(notification), [], note);
 }
 
+// A secret entry card (input, subkind secret): its values never enter the draft, an answer or a receipt.
+function isSecretCard(card) {
+  return card?.kind === 'input' && card.subkind === 'secret' && !!card.secret;
+}
+
+// The values Save sends, one trimmed line per field, or null while a field is empty.
+function secretValues(card, values) {
+  const out = {};
+  for (const field of card.secret.fields) {
+    const value = typeof values?.[field.id] === 'string' ? values[field.id].trim() : '';
+    if (!value) return null;
+    out[field.id] = value;
+  }
+  return out;
+}
+
 function feedbackAnswer(text) {
   const words = text.trim();
   return words ? { payload: { custom_text: words, submit: true }, label: words, hasNote: false } : null;
@@ -131,5 +147,5 @@ function feedbackAnswer(text) {
 
 module.exports = {
   actionAnswer, cardOf, currentUnit, emptyTypedDraft, entryNumber, entryOption, entryWords, feedbackAnswer,
-  hasPictures, joinLines, kindLine, optionAnswer, optionRows, primaryAnswer, rawOptions, units, valueWords,
+  hasPictures, isSecretCard, joinLines, kindLine, optionAnswer, optionRows, primaryAnswer, rawOptions, secretValues, units, valueWords,
 };

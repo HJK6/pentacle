@@ -56,6 +56,19 @@ function registerNotificationIpcHandlers(ipcMain, chatStreamClient, normalizeErr
       return { ok: false, error: normalizeError(error) };
     }
   });
+  // Save on a secret entry card. A refusal returns only the daemon's rule name, never a message: no
+  // text from below this layer, which could quote what was sent, reaches the page.
+  ipcMain.handle('chat-stream:secret-put', async (_, args) => {
+    const a = args || {};
+    try {
+      const reply = await chatStreamClient.secretPut({ question_id: a.question_id, values: a.values });
+      return { ok: true, question_id: reply?.question_id, name: reply?.name };
+    } catch (error) {
+      const code = error && typeof error === 'object' && typeof error.error_code === 'string' && /^secret_[a-z_]+$/.test(error.error_code)
+        ? error.error_code : 'failed';
+      return { ok: false, error: code };
+    }
+  });
   ipcMain.handle('chat-stream:notification-create', async (_, args) => {
     try {
       const reply = await chatStreamClient.notificationCreate(args || {});
