@@ -344,3 +344,45 @@ test('a verification holding its worker for 2 s does not delay an unchanged list
   assert.notEqual(pending.etag, tag, 'the new selection is listed as pending meanwhile');
   await verifiedAt(s, 'example', b.manifest.revision_id);
 });
+
+test('a large document by hash is compressed in well under half a second', async t => {
+  // About 2.9 MB of high-entropy text, as inlined assets are: brotli at its default
+  // quality takes seconds on this, at quality 6 tens of milliseconds.
+  const filler = crypto.randomBytes(2200000).toString('base64');
+  const html = require('./fixtures/design_library.cjs').HTML.replace('Fixture design', filler);
+  const lib = await libraryWith(t, { html }), s = await serveRoutes(t, lib.library);
+  await verifiedAt(s, 'example', lib.r.manifest.revision_id);
+  const doc = lib.r.manifest.files.find(f => f.path === lib.r.manifest.views[0].prepared);
+  assert.ok(doc.size > 1024 * 1024, 'document is ' + doc.size + ' bytes');
+  for (const coding of ['br', 'gzip']) {
+    const began = performance.now();
+    const res = await s.get(`/api/designs/example/sha256/${doc.sha256}`, { 'Accept-Encoding': coding });
+    await res.arrayBuffer();
+    const ms = performance.now() - began;
+    assert.equal(res.status, 200); assert.ok(ms < 400, `${coding} took ${ms.toFixed(0)} ms`);
+  }
+});
+
+test('the 5 s timer alone finds a change when file events are off', async t => {
+  const lib = await libraryWith(t), a = lib.r.manifest.revision_id;
+  const b = await revision(path.join(lib.root, 'b'), { thumbnails: 'b-', configure(d) { d.source_revision = 'b'; } });
+  L.publishRevision({ dir: b.dir, library: lib.library });
+  const s = await serveRoutes(t, lib.library, { pollMs: 5000, watchFiles: false });
+  await verifiedAt(s, 'example', b.manifest.revision_id);
+  await until(async () => (await s.project('example')).revisions.length === 2);
+  const rolled = Date.now();
+  L.rollback({ library: lib.library, project: 'example', revision: a });
+  await verifiedAt(s, 'example', a).catch(() => {});
+  const p = await s.project('example');
+  assert.equal(p.revision_id, a); assert.ok(Date.now() - rolled <= 5500, 'seen after ' + (Date.now() - rolled) + ' ms');
+});
+
+test('the response encoding follows the request’s weights', () => {
+  const { encoding } = require('../server/designs');
+  assert.equal(encoding('gzip, deflate, br'), 'br');
+  assert.equal(encoding('br;q=0.5, gzip;q=1'), 'gzip');
+  assert.equal(encoding('br;q=0, gzip'), 'gzip');
+  assert.equal(encoding('*'), 'br');
+  assert.equal(encoding('identity'), null);
+  assert.equal(encoding(''), null);
+});

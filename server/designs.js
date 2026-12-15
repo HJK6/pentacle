@@ -1,14 +1,11 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const zlib = require('node:zlib');
-const { promisify } = require('node:util');
 const { ID, HASH, designLinkPreview } = require('../lib/design_library.cjs');
-const { createLiveLibrary, publicItem, publicManifest, MEDIA_TYPES } = require('../lib/design_live_library.cjs');
+const { createLiveLibrary, compressAs, publicItem, publicManifest, MEDIA_TYPES } = require('../lib/design_live_library.cjs');
 
 // Bytes at a revision or hash address never change; server-built JSON can.
 const IMMUTABLE = 'private, max-age=31536000, immutable';
-const compressors = { br: promisify(zlib.brotliCompress), gzip: promisify(zlib.gzip) };
 
 function encoding(header = '') {
   const accepted = new Map(String(header).split(',').map(part => {
@@ -16,21 +13,27 @@ function encoding(header = '') {
     const q = params.map(p => /^\s*q=([\d.]+)\s*$/.exec(p)).find(Boolean);
     return [name, q ? Number(q[1]) : 1];
   }));
-  return ['br', 'gzip'].find(name => accepted.get(name) > 0) || null;
+  // The most preferred of brotli and gzip, brotli on a tie; `*` stands for either.
+  const weight = name => accepted.get(name) ?? accepted.get('*') ?? 0;
+  const best = ['br', 'gzip'].filter(name => weight(name) > 0).sort((a, b) => weight(b) - weight(a))[0];
+  return best || null;
 }
 
-function createDesignRoutes({ libraryRoot, pollMs, sweepMs, workerFile } = {}) {
-  const live = createLiveLibrary(libraryRoot, { pollMs, sweepMs, workerFile });
-  // Compressed documents by hash, newest last; a few cover the screens open at once.
+function createDesignRoutes({ libraryRoot, pollMs, sweepMs, watchFiles, workerFile } = {}) {
+  const live = createLiveLibrary(libraryRoot, { pollMs, sweepMs, watchFiles, workerFile });
+  // Compressed documents by hash, least recently used first, at most 32 MB in all.
   const packed = new Map();
+  let packedBytes = 0;
 
   async function documentBody(digest, text, coding) {
-    const key = digest + ':' + (coding || 'identity');
+    const key = digest + ':' + coding;
     if (packed.has(key)) { const body = packed.get(key); packed.delete(key); packed.set(key, body); return body; }
-    const raw = Buffer.from(JSON.stringify({ document: text }));
-    const body = coding ? await compressors[coding](raw) : raw;
-    packed.set(key, body);
-    if (packed.size > 24) packed.delete(packed.keys().next().value);
+    const body = await compressAs(coding, Buffer.from(JSON.stringify({ document: text })));
+    if (!packed.has(key)) { packed.set(key, body); packedBytes += body.length; }
+    for (const [old, value] of packed) {
+      if (packedBytes <= 32 * 1024 * 1024 || old === key) break;
+      packed.delete(old); packedBytes -= value.length;
+    }
     return body;
   }
 
@@ -101,7 +104,7 @@ function createDesignRoutes({ libraryRoot, pollMs, sweepMs, workerFile } = {}) {
       for (const found of live.documents(project, parts[0])) {
         let text;
         try { text = readChecked(found.record, found.path); } catch { continue; }
-        const body = await documentBody(parts[0], text, coding);
+        const body = coding ? await documentBody(parts[0], text, coding) : Buffer.from(JSON.stringify({ document: text }));
         send(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, 'cache-control': IMMUTABLE, 'x-content-type-options': 'nosniff', vary: 'accept-encoding', ...(coding ? { 'content-encoding': coding } : {}) }, body);
         return;
       }

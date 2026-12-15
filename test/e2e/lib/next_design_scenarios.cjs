@@ -941,6 +941,9 @@ async function loadBoard(ctx) {
     })())`);
     await wait(ctx, `!!document.querySelector('[data-view="s1"] img')`, 'nearby thumbnails');
     await new Promise(resolve => setTimeout(resolve, 1500));
+    // Every picture or document request names a hash address of the board; none goes by revision.
+    const unnamed = fromServer().filter(name => name.startsWith('/'));
+    ctx.report.ok('E1 every picture and document is asked for by hash', unnamed.length === 0, unnamed.join(', '));
     const first = fromServer().filter(name => name.startsWith('s'));
     // A screen further than one viewport from the visible area of the stage.
     const distant = new Set(JSON.parse(await session.eval(`JSON.stringify((() => {
@@ -965,7 +968,7 @@ async function loadBoard(ctx) {
     await boardReady(ctx);
     await wait(ctx, sharp, 'current screen sharp again');
     await new Promise(resolve => setTimeout(resolve, 1500));
-    const again = fromServer().filter(name => !name.startsWith('/api/designs'));
+    const again = fromServer();
     ctx.report.ok('E2 a second open requests no picture and no document', again.length === 0, again.join(', '));
 
     const next = await stageLoadBoard(ctx.runtime.fixtureScratch, '-edited');
@@ -981,7 +984,7 @@ async function loadBoard(ctx) {
     await boardReady(ctx);
     await wait(ctx, sharp, 'edited screen sharp');
     await new Promise(resolve => setTimeout(resolve, 1500));
-    const refetched = fromServer().filter(name => !name.startsWith('/api/designs')).sort();
+    const refetched = fromServer().sort();
     ctx.report.ok('E3 after one view changes only that view’s pictures and document are fetched', JSON.stringify(refetched) === JSON.stringify(['s5 document', 's5 picture', 's5 thumbnail']), refetched.join(', '));
   } finally {
     session.ws.off('message', record);

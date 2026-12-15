@@ -377,7 +377,8 @@ Revision and hash addresses of pictures and documents, `design-preview`
 included, are sent `cache-control: private, max-age=31536000, immutable`; their
 bytes never change. The catalog and the two revision JSON routes are built by
 server code and stay `no-store`. The catalog and documents by hash are sent
-brotli or gzip when the request accepts it, with `vary: accept-encoding`; the
+brotli (quality 6; the default 11 takes seconds on a large document) or gzip,
+whichever the request prefers, with `vary: accept-encoding`; the
 catalog's `ETag` is the hash of its uncompressed body under every encoding.
 Every design route answers with `Server-Timing: designs;dur=<ms>`, the
 handler's own time.
@@ -389,7 +390,8 @@ looked for off the request path: file events on the library's project,
 revision and history folders start a scan at once, and a timer scans every 5 s
 for anything they miss. A scan reads the project folders, each `current.json`,
 the revision folders, the `history/` entries and conflict-named revision
-folders. Every 60 s each verified revision is
+folders. A revision that failed verification, usually one still arriving, is
+tried again only by the timer, not on every file event. Every 60 s each verified revision is
 snapshotted again and each project is walked for nested conflict copies, so a
 conflict shows within 65 s. Verification hashes every file in a worker thread
 (`lib/design_verify_worker.cjs`), never on the server's event loop: at a cold
