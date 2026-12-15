@@ -137,6 +137,17 @@ html[data-theme=cosmic],.sw-cosmic{
 .nq-nav{display:flex;align-items:center;gap:8px}.nq-nav-button{flex:none;width:34px;height:30px;border-radius:9px;display:grid;place-items:center;background:var(--hover);color:var(--dim)}.nq-nav-button:hover{color:var(--text);background:var(--press)}.nq-nav-where{flex:1;text-align:center;font-size:12.5px;color:var(--dim);font-variant-numeric:tabular-nums}.nq-nav-where b{color:var(--text);font-weight:600}
 .nq-strip{display:flex;gap:5px}.nq-strip-item{flex:1;aspect-ratio:1440/900;border-radius:4px;overflow:hidden;opacity:.5;box-shadow:0 0 0 1px var(--line)}.nq-strip-item:hover{opacity:.8}.nq-strip-item.on{opacity:1;box-shadow:0 0 0 2px var(--accent)}.nq-strip-pic{width:100%;height:100%;border-radius:0}
 .nq-feedback{display:flex;flex-direction:column;gap:8px}.nq-feedback[hidden]{display:none}.nq-fb{position:relative}.nq-fb .next-question-own{min-height:84px;padding-right:48px}.nq-mic{position:absolute;right:8px;bottom:8px;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent-line)}.nq-voice-panel{border-radius:12px;background:var(--surface);box-shadow:inset 0 0 0 1px var(--line)}.nq-voice-panel[hidden]{display:none}.nq-voice-panel.is-sending .next-voice-bars{opacity:.5}.nq-feedback-error{margin:0;font-size:12.5px;color:var(--amber)}
+/* The report review card: the report as one tile that opens it beside the card, the red Reject of the box that asks why, and Submit feedback with its count. */
+:root{--stop:#ff6b6b}html[data-theme=light],.sw-light{--stop:#c9362f}
+.nq-report-tile{display:flex;align-items:center;gap:10px;width:100%;padding:10px 10px 10px 12px;border-radius:12px;background:var(--hover);text-align:left}.nq-report-tile:hover{background:var(--press)}.nq-report-tile.is-open{box-shadow:inset 0 0 0 1.5px var(--accent-line)}.nq-report-icon{flex:none;width:30px;height:30px;border-radius:9px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent)}.nq-report-words{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}.nq-report-title{font-size:13.5px;line-height:1.3;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.nq-report-meta{font-size:12px;line-height:1.3;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.nq-report-chip{flex:none;display:flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:8px;font-size:11.5px;font-weight:600;color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent-line)}
+.nq-reject{display:flex;flex-direction:column;gap:8px}.nq-reject[hidden]{display:none}.nq-reject .nq-fb .next-question-own{min-height:72px}.nq-reject-foot{justify-content:space-between}.nq-reject-foot .nq-reject-send{flex:none;padding:0 14px}.next-question-send.nq-danger{background:var(--stop);color:#fff}.next-question-send.nq-danger:hover{background:var(--stop)}.next-question-send.nq-danger:disabled{background:var(--press);color:var(--faint)}
+.nq-report-feedback{flex:1;gap:9px}.nq-report-feedback .nq-count{margin:0;min-width:20px;height:20px;padding:0 6px;border-radius:10px;display:grid;place-items:center;background:rgba(0,0,0,.22);color:inherit;font-size:12px;font-weight:700}
+/* The report beside the card, in the dashboard seat where Design opens. Inside .report-body is the report viewer with its own styles (/next/report.css). */
+.card.report-card{min-width:420px;min-height:0;overflow:hidden;display:flex;flex-direction:column}.report-head{display:flex;align-items:center;gap:4px;padding:12px 16px;border-bottom:1px solid var(--line)}.report-head h1{font-size:14px;font-weight:500;color:var(--dim);margin:0 auto 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.report-body{position:relative;flex:1;min-height:0;padding:0;overflow:auto}.nq-report-state{margin:0;padding:24px 20px;font-size:13.5px;color:var(--dim)}
+/* From a card the comment box docks at the bottom of the report, with earlier comments on the part above it, and a pressed part keeps its + filled in. */
+.report-body .slot-asset-report.is-card .slot-asset-report-shell{flex-direction:column;align-items:stretch;padding-bottom:28px}.report-body .slot-asset-report-panel.is-docked{position:sticky;top:auto;bottom:14px;flex:none;width:auto;max-height:46vh;margin-top:8px}.report-body .slot-asset-report-panel.is-docked .slot-asset-report-panel-body{display:flex;flex-direction:column}
+.report-body .slot-asset-report-block.is-picked{background:rgba(106,168,255,.06)}.report-body .slot-asset-report-block.is-picked .slot-asset-report-comment-pin{opacity:1;background:#6aa8ff;border-color:transparent;color:#0d1117;font-weight:600}
+.report-body .slot-asset-report-compose.is-recording{align-items:center}.report-body .slot-asset-report-compose .nq-voice-panel{flex:1;min-width:0;height:46px}.report-body .nq-report-comment-error{margin:6px 0 0}.report-body .nq-report-comment-error[hidden]{display:none}
 .nq-done-label{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--accent)}
 .next-question-form .next-question-send:disabled,.nq-form .next-question-send:disabled{opacity:.5}
 @media(max-width:599px){.nq-page.is-one{padding:4px 16px 28px}}
@@ -286,7 +297,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
 .design-phone .design-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 12px}
 .design-phone .design-project-title{margin:18px 0 10px}
 .design-phone .design-title{margin-right:4px}
-@media(max-width:599px){.card.design-card{min-width:0}}
+@media(max-width:599px){.card.design-card,.card.report-card{min-width:0}}
 .design-phone .design-title{font-size:17px}
 .design-phone .design-pick{left:12px}
 @media(min-width:600px){
@@ -366,7 +377,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
   .next-app>.stage{position:relative;gap:var(--fluid-gap,12px);padding-right:12px;min-height:0}
   .stage>.card{min-width:312px;margin-left:0}
   .stage>.lanes-card{min-width:344px}
-  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.hosted-dashboard{position:relative}
+  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.hosted-dashboard,.stage>.report-card{position:relative}
   .stage>.grip{position:absolute;width:12px;top:12px;bottom:12px;margin:0}
   .stage>.fluid-lifted,.stage>.fluid-landing{z-index:4;pointer-events:none}
   .stage>.fluid-lifted{box-shadow:0 12px 40px var(--shade-pop)}
