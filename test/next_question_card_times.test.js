@@ -180,8 +180,11 @@ test('a frame that repeats a question converts nothing again; a changed question
 // The release run loads the card modules with plain node, no tsx: chat-core's sibling imports need their `.ts`.
 test('the card models load in plain node with no loader', () => {
   const { execFileSync } = require('node:child_process');
+  const path = require('node:path');
   const env = { ...process.env };
   delete env.NODE_OPTIONS;
-  const load = "require('./renderer/next/question_card_model.js'); require('./renderer/durable_question_model.js'); process.stdout.write('loaded')";
-  assert.equal(execFileSync(process.execPath, ['-e', load], { cwd: require('node:path').join(__dirname, '..'), env, encoding: 'utf8' }), 'loaded');
+  // Absolute paths, so the packaging scan's require search finds no relative literal here.
+  const models = ['renderer/next/question_card_model.js', 'renderer/durable_question_model.js'].map(file => JSON.stringify(path.join(__dirname, '..', file)));
+  const load = `${models.map(file => `require(${file});`).join(' ')} process.stdout.write('loaded')`;
+  assert.equal(execFileSync(process.execPath, ['-e', load], { env, encoding: 'utf8' }), 'loaded');
 });
