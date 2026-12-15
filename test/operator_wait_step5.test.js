@@ -45,7 +45,7 @@ test('full web goal list renders Parked in sent order and the goal still lists i
     goals, preview: goals.slice(0, 8), members, selected: { ...parked, parked: { at: parkDate, reason: parkReason } },
   });
   control.openLane(lane.lane_id);
-  const titles = [...root.querySelectorAll('.next-lanes-stop-title')];
+  const titles = [...root.querySelectorAll('.next-lanes-stop .gt')];
   assert.deepEqual(titles.map(node => node.textContent), goals.map(row => row.title));
   assert.match(titles.at(-1).closest('.next-lanes-stop').textContent, /Parked.*2026-12-03/);
   assert.doesNotMatch(titles[0].closest('.next-lanes-stop').textContent, /Parked/);

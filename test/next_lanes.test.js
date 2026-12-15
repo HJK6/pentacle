@@ -138,7 +138,7 @@ test('normalized preview membership drives question marks and spec fallback whil
   assert.equal(normalizedLane.progress.members.length, 1);
 
   const root = buildLanesViewModel({ inventory: normalized });
-  assert.equal(root.active[0].question, true);
+  assert.equal(root.cards.get(normalizedLane.lane_id).question, true, 'the lane card on the first page carries the question mark');
 
   const laneModel = buildLanesViewModel({ inventory: normalized, route: { level: 'lane', laneId: normalizedLane.lane_id } });
   assert.equal(laneModel.stops[0].question, true);
@@ -278,9 +278,11 @@ test('redacted live inventory and capped detail retain production-shaped synthet
     ? { status: 'held', reply: detail }
     : { status: 'idle', reply: null } });
   const before = buildLanesViewModel({ inventory: liveLaneFixture.inventory, reads });
-  const beforeRow = before.active.concat(before.parked).find(row => row.lane.lane_id === lane.lane_id);
-  assert.deepEqual(beforeRow.attention, []);
-  assert.equal(beforeRow.more, null);
+  const beforeCard = before.cards.get(lane.lane_id);
+  assert.deepEqual(beforeCard.lead, [], 'a capped lane shows no goal lines until its goals are read');
+  assert.equal(beforeCard.more, 0);
+  assert.equal(beforeCard.goalsReadNeeded, true);
+  assert.equal(beforeCard.goalsState, 'Loading goals…');
   const preview = buildLanesViewModel({ inventory: liveLaneFixture.inventory, reads,
     route: { level: 'lane', laneId: lane.lane_id } });
   assert.equal(preview.stops.length, 8);
@@ -319,10 +321,11 @@ test('U3 L11: the full road, eight-record preview, forty members and question pl
   const reads = readController({
     getRead: (_laneId, kind) => kind === 'goals' ? goalsRead : kind === 'members' ? membersRead : null,
   });
-  const noQuestions = buildLanesViewModel({ inventory: inventory([item]), reads });
-  assert.deepEqual(noQuestions.active[0].attention, []);
-  assert.equal(noQuestions.active[0].more, null);
-  assert.equal(noQuestions.active[0].retry, false);
+  const noQuestions = buildLanesViewModel({ inventory: inventory([item]), reads }).cards.get(item.lane_id);
+  assert.deepEqual(noQuestions.lead, [], 'a capped lane shows no goal lines before its goals are read');
+  assert.equal(noQuestions.goalsState, 'Loading goals…');
+  assert.equal(noQuestions.retry, false);
+  assert.equal(noQuestions.question, true, 'the sent preview already knows a goal has an open question');
 
   const laneBeforeRead = buildLanesViewModel({ inventory: inventory([item]), reads, route: { level: 'lane', laneId: item.lane_id } });
   assert.deepEqual(laneBeforeRead.stops.map(stop => stop.goal.title), item.goals.map(goal => goal.title));
@@ -330,15 +333,14 @@ test('U3 L11: the full road, eight-record preview, forty members and question pl
   assert.equal(laneBeforeRead.more, 3);
 
   goalsRead = { status: 'held', reply: heldReply(item.lane_id, goals, [], { projection }) };
-  const heldRoot = buildLanesViewModel({ inventory: inventory([item]), reads });
-  assert.equal(heldRoot.active[0].goalsHeld, true);
-  assert.equal(heldRoot.active[0].attention.length + heldRoot.active[0].more, 10);
-  assert.deepEqual(heldRoot.active[0].attention.map(row => [row.title, row.reason]), [
-    [goals[0].title, '2 blocked'], [goals[1].title, '2 blocked'],
+  const heldRoot = buildLanesViewModel({ inventory: inventory([item]), reads }).cards.get(item.lane_id);
+  assert.equal(heldRoot.goalsReadNeeded, false);
+  assert.deepEqual(heldRoot.lead.map(line => [line.title, line.goalClass, line.number]), [
+    [goals[0].title, 'blocked', 1], [goals[1].title, 'blocked', 2],
   ]);
-  assert.equal(heldRoot.active[0].more, 8);
+  assert.equal(heldRoot.more, 6, 'the six moving goals beyond the lead goals');
 
-  // A goals-only read drives root attention but the open lane stays on its sent preview.
+  // A goals-only read drives the card's goal lines but the open lane stays on its sent preview.
   const laneAfterGoalsRead = buildLanesViewModel({ inventory: inventory([item]), reads, route: { level: 'lane', laneId: item.lane_id } });
   assert.deepEqual(laneAfterGoalsRead.stops.map(stop => stop.goal.title), item.goals.map(goal => goal.title));
   assert.equal(laneAfterGoalsRead.stops.length, 8);
@@ -348,23 +350,22 @@ test('U3 L11: the full road, eight-record preview, forty members and question pl
     placedQuestion(item.lane_id, goals[2].goal_id, allMembers[20].spec_id, 'question-off-preview'),
     placedQuestion(item.lane_id, goals[7].goal_id, allMembers[7].spec_id, 'question-preview'),
   ]);
-  const placedRoot = buildLanesViewModel({ inventory: inventory([item]), reads, questions });
-  assert.deepEqual(placedRoot.active[0].attention.map(row => [row.title, row.reason]), [
-    [goals[2].title, 'needs you'], [goals[7].title, 'needs you'],
-  ]);
-  assert.equal(placedRoot.active[0].more, 8);
+  const placedRoot = buildLanesViewModel({ inventory: inventory([item]), reads, questions }).cards.get(item.lane_id);
+  assert.equal(placedRoot.question, true, 'placed questions mark the card, on and off the preview');
+  assert.deepEqual(placedRoot.lead.map(line => line.title), [goals[0].title, goals[1].title]);
+  assert.equal(placedRoot.more, 6);
 
   goalsRead = { status: 'failed', reply: null };
-  const failedRoot = buildLanesViewModel({ inventory: inventory([item]), reads, questions });
-  assert.deepEqual(failedRoot.active[0].attention, []);
-  assert.equal(failedRoot.active[0].more, null);
-  assert.equal(failedRoot.active[0].retry, true);
+  const failedRoot = buildLanesViewModel({ inventory: inventory([item]), reads, questions }).cards.get(item.lane_id);
+  assert.deepEqual(failedRoot.lead, []);
+  assert.equal(failedRoot.goalsState, 'Goals unavailable · Open lane to retry');
+  assert.equal(failedRoot.retry, true);
 
   const updated = { ...item, goal_road: `ww${road.slice(2)}`, goal_classes: 'wwwmwwwwd', goal_counts: [8, 2, 1, 0] };
   goalsRead = { status: 'held', reply: heldReply(item.lane_id, goals, [], { projection }) };
-  const changedInventory = buildLanesViewModel({ inventory: inventory([updated]), reads });
-  assert.deepEqual(changedInventory.active[0].attention.map(row => row.title), [goals[7].title, goals[9].title]);
-  assert.equal(changedInventory.active[0].more, 8);
+  const changedInventory = buildLanesViewModel({ inventory: inventory([updated]), reads }).cards.get(item.lane_id);
+  assert.equal(changedInventory.more, 8, 'a newer inventory changes the counts the card shows');
+  assert.equal(changedInventory.retry, false);
 
   assert.deepEqual(memberPages.map(page => page.length), [32, 8]);
   membersRead = { status: 'held', reply: heldReply(item.lane_id, goals, joinedMembers, { projection }) };
@@ -410,9 +411,10 @@ test('U3 L65: no-road detail preserves daemon order, record classes and the defa
   const question = placedQuestion(item.lane_id, goals[2].goal_id, questionMember.spec_id, 'l65-question');
   const questions = questionSnapshot(item.lane_id, [question]);
 
-  const beforeRoot = buildLanesViewModel({ inventory: inventory([item]), reads, questions });
-  assert.deepEqual(beforeRoot.active[0].attention, []);
-  assert.equal(beforeRoot.active[0].more, null);
+  const beforeRoot = buildLanesViewModel({ inventory: inventory([item]), reads, questions }).cards.get(item.lane_id);
+  assert.deepEqual(beforeRoot.lead, [], 'a capped no-road lane shows no goal lines before its goals are read');
+  assert.equal(beforeRoot.goalsState, 'Loading goals…');
+  assert.equal(beforeRoot.question, true);
   const beforeLane = buildLanesViewModel({ inventory: inventory([item]), reads, questions, route: { level: 'lane', laneId: item.lane_id } });
   assert.deepEqual(beforeLane.stops.slice(0, 8).map(stop => stop.goal.title), titles.slice(0, 8));
   assert.equal(beforeLane.stops.every(stop => stop.number === null && stop.position === null), true);
@@ -423,13 +425,12 @@ test('U3 L65: no-road detail preserves daemon order, record classes and the defa
   const afterGoalsOnly = buildLanesViewModel({ inventory: inventory([item]), reads, questions, route: { level: 'lane', laneId: item.lane_id } });
   assert.deepEqual(afterGoalsOnly.stops.slice(0, 8).map(stop => stop.goal.title), titles.slice(0, 8));
   assert.equal(afterGoalsOnly.more, 57);
-  const afterGoalsRoot = buildLanesViewModel({ inventory: inventory([item]), reads, questions });
-  assert.deepEqual(afterGoalsRoot.active[0].attention.map(row => [row.title, row.reason]), [
-    [goals[2].title, 'needs you'], [goals[0].title, '2 blocked'],
-  ]);
-  assert.equal(afterGoalsRoot.active[0].more, 63);
-  assert.equal(afterGoalsRoot.active[0].attention.length + afterGoalsRoot.active[0].more, 65,
-    'the one question, two blocked goals and remaining active goals fill the 65-goal attention set');
+  const afterGoalsRoot = buildLanesViewModel({ inventory: inventory([item]), reads, questions }).cards.get(item.lane_id);
+  assert.deepEqual(afterGoalsRoot.lead.map(line => [line.title, line.goalClass]), [
+    [goals[0].title, 'blocked'], [goals[1].title, 'blocked'],
+  ], 'the held goals read supplies the complete classes, so the two blocked goals lead the card');
+  assert.equal(afterGoalsRoot.more, 63, 'the 63 moving goals not shown as lead goals');
+  assert.equal(afterGoalsRoot.question, true);
 
   membersRead = { status: 'held', reply: detail };
   const afterMembers = buildLanesViewModel({ inventory: inventory([item]), reads, questions, route: { level: 'lane', laneId: item.lane_id } });
@@ -488,8 +489,9 @@ test('U3 L65: a moved working seat keeps the last root read until the no-road la
     },
   });
 
-  const oldRoot = buildLanesViewModel({ inventory: frame, reads });
-  assert.deepEqual(oldRoot.active[0].attention.map(row => row.title), ['Synthetic unsent A', 'Synthetic unsent B']);
+  const oldRoot = buildLanesViewModel({ inventory: frame, reads }).cards.get(item.lane_id);
+  assert.deepEqual(oldRoot.lead.map(line => [line.title, line.goalClass]), [['Synthetic unsent A', 'working'], ['Synthetic unsent B', 'moving']],
+    'the card keeps the last read: the first unsent goal working, the second moving');
   assert.equal(frame.lanes[0], item, 'the inventory frame remains unchanged between detail reads');
 
   const { dom, root } = makeDom();
@@ -498,8 +500,8 @@ test('U3 L65: a moved working seat keeps the last root read until the no-road la
   const stops = root.querySelectorAll('.next-lanes-stop');
   assert.equal(memberRequests, 1);
   assert.equal(stops.length, 65);
-  assert.ok(stops[8].classList.contains('next-lanes-stop-moving'));
-  assert.ok(stops[9].classList.contains('next-lanes-stop-working'));
+  assert.ok(stops[8].classList.contains('s-moving'));
+  assert.ok(stops[9].classList.contains('s-working'));
   assert.equal(frame.lanes[0], item, 'the new marks came from the lane read, without an inventory update');
   control.destroy();
   dom.window.close();
@@ -509,12 +511,12 @@ test('capped no-road lanes keep daemon order, omit positions, and reveal goal ro
   const sentGoals = [goal('goal-first', 'First from daemon', 90), goal('goal-second', 'Second from daemon', 1)];
   const item = lane({ goals: sentGoals, goals_total: 65, goal_road: null, goal_classes: undefined, goal_counts: undefined });
   const reads = readController({ getRead: () => ({ status: 'idle', reply: null }) });
-  const before = buildLanesViewModel({ inventory: inventory([item]), reads });
-  assert.deepEqual(before.active[0].attention, []);
-  assert.equal(before.active[0].capped, true);
+  const before = buildLanesViewModel({ inventory: inventory([item]), reads }).cards.get(item.lane_id);
+  assert.deepEqual(before.lead, []);
+  assert.equal(before.goalsReadNeeded, true, 'a capped no-road lane waits for its goals read');
 
   const normalizedCounts = lane({ goal_counts: { moving: 1, blocked: 0, queued: 0, done: 0 }, goal_classes: 'q-' });
-  assert.equal(buildLanesViewModel({ inventory: inventory([normalizedCounts]) }).active[0].laneClass, 'moving');
+  assert.equal(buildLanesViewModel({ inventory: inventory([normalizedCounts]) }).cards.get(normalizedCounts.lane_id).cls, 'moving');
 
   const fullGoals = [...sentGoals, ...Array.from({ length: 63 }, (_, index) => goal(`goal-extra-${index}`, `Extra ${index}`, 100 - index))];
   reads.getRead = (_laneId, kind) => kind === 'members'
@@ -648,10 +650,13 @@ test('road stop marks preserve working, moving, blocked, done, next and later sh
 
   const stops = [...root.querySelectorAll('.next-lanes-stop')];
   assert.equal(stops.length, 6);
-  for (const [index, mark] of ['next', 'working', 'moving', 'later', 'blocked', 'done'].entries()) {
-    assert.ok(stops[index].classList.contains(`next-lanes-stop-dot-${mark}`), `stop ${index} has ${mark} mark`);
-    if (mark === 'next' || mark === 'later') assert.ok(stops[index].classList.contains(`next-lanes-stop-position-${mark}`));
-  }
+  const rings = stops.map(stop => stop.querySelector('.next-lanes-nr'));
+  assert.deepEqual(rings.map(ring => ring.dataset.kind), ['queued', 'working', 'moving', 'queued', 'blocked', 'done']);
+  const shapes = ['next', 'now', 'now', 'later', 'blocked', 'done'];
+  for (const [index, shape] of shapes.entries()) assert.ok(rings[index].classList.contains(`s-${shape}`), `stop ${index} ring is ${shape}`);
+  assert.ok(rings[4].classList.contains('hatch'), 'a blocked goal is hatched');
+  assert.equal(rings[2].querySelectorAll('circle').length, 2, 'a goal under way carries a progress arc');
+  assert.deepEqual(rings.map(ring => ring.querySelector('b').textContent), ['1', '2', '3', '4', '5', '✓']);
   control.destroy();
   dom.window.close();
 });
@@ -671,23 +676,23 @@ test('U3 root keeps uncapped blocked and quiet rows compact, folds parked lanes,
   const frame = { lanes: [blocked, quiet, parked, paused], truncated: true, counts: { open: 6 } };
   const reads = readController({ getRead: () => ({ status: 'idle', reply: null }) });
   const model = buildLanesViewModel({ inventory: frame, reads, now });
-  const blockedRow = model.active.find(row => row.lane.lane_id === blocked.lane_id);
-  assert.deepEqual(blockedRow.attention.map(row => [row.title, row.reason]), [['Synthetic blocked goal', 'blocked']]);
-  assert.equal(blockedRow.goalsHeld, true, 'an uncapped lane needs no detail read');
-  assert.equal(model.active.find(row => row.lane.lane_id === paused.lane_id).age, '1d', 'paused age uses state_at');
+  const blockedCard = model.cards.get(blocked.lane_id);
+  assert.deepEqual(blockedCard.lead.map(line => [line.title, line.goalClass]), [['Synthetic blocked goal', 'blocked']]);
+  assert.equal(blockedCard.goalsReadNeeded, false, 'an uncapped lane needs no detail read');
+  assert.equal(model.cards.get(paused.lane_id).age, '1d', 'a paused lane\'s age uses state_at');
   assert.equal(model.truncatedMore, 2);
   assert.equal(model.parked.length, 1);
 
   const { dom, root } = makeDom();
   const control = mountLanesCard(root, { getState: () => ({ inventory: frame }), reads, now: () => now });
-  const quietRow = [...root.querySelectorAll('.next-lanes-row')]
-    .find(row => row.querySelector('.next-lanes-row-title')?.textContent === quiet.title);
-  assert.ok(quietRow);
-  assert.equal(quietRow.querySelectorAll('.next-lanes-attention').length, 0, 'quiet lane stays a single title line');
+  const quietCard = root.querySelector(`[data-testid="next-lanes-card-${quiet.lane_id}"]`);
+  assert.ok(quietCard);
+  assert.equal(quietCard.querySelectorAll('[data-testid^="next-lanes-goal-line-"]').length, 0, 'a quiet lane shows no goal lines');
+  assert.equal(root.querySelector(`[data-testid="next-lanes-card-${parked.lane_id}"]`), null, 'parked lanes start folded');
   assert.equal(root.querySelector('.next-lanes-parked-list'), null, 'parked rows start folded');
   assert.equal(root.querySelector('.next-lanes-truncated')?.textContent, '+2 more lanes');
   root.querySelector('.next-lanes-parked-toggle').click();
-  assert.ok(root.querySelector('.next-lanes-parked-list .next-lanes-row-title')?.textContent === parked.title);
+  assert.ok(root.querySelector(`.next-lanes-parked-list [data-testid="next-lanes-card-${parked.lane_id}"]`));
   control.destroy();
   dom.window.close();
 });
@@ -896,7 +901,7 @@ test('item rows display their stage and the In progress section requires a lead'
 
 // Synthetic project keys exercise the existing card in jsdom; a visible extra
 // element is the failing control. The live web readback is a separate release proof.
-test('an inventory carrying projects renders as before', () => {
+test('an inventory carrying a project draws that lane inside its project group and every other lane as before', () => {
   const plain = structuredClone(liveLaneFixture.inventory);
   const withProjects = structuredClone(plain);
   const first = withProjects.lanes[0];
@@ -905,6 +910,13 @@ test('an inventory carrying projects renders as before', () => {
   const firstDom = makeDom(), secondDom = makeDom();
   const firstControl = mountLanesCard(firstDom.root, { getState: () => ({ inventory: plain }), reads: readController() });
   const secondControl = mountLanesCard(secondDom.root, { getState: () => ({ inventory: withProjects }), reads: readController() });
-  assert.equal(secondDom.root.innerHTML, firstDom.root.innerHTML);
+  const byTestId = (dom, prefix) => [...dom.root.querySelectorAll(`[data-testid^="${prefix}"]`)].map(node => node.dataset.testid).sort();
+  assert.deepEqual(byTestId(firstDom, 'next-lanes-project-'), [], 'without projects there is no project group');
+  assert.deepEqual(byTestId(firstDom, 'next-lanes-map-project-'), []);
+  const group = secondDom.root.querySelector('[data-testid="next-lanes-project-wp-project"]');
+  assert.ok(group, 'the project draws a group');
+  assert.ok(group.querySelector(`[data-testid="next-lanes-card-${first.lane_id}"]`), 'the lane card sits inside its project group');
+  assert.ok(secondDom.root.querySelector('[data-testid="next-lanes-map-project-wp-project"]'), 'the map draws the project');
+  assert.deepEqual(byTestId(secondDom, 'next-lanes-card-'), byTestId(firstDom, 'next-lanes-card-'), 'the same lanes are drawn either way');
   firstControl.destroy(); secondControl.destroy();
 });

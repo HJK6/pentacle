@@ -42,16 +42,21 @@ test('both web rows display lifecycle, activity and question availability indepe
     const next = dom.window.document.getElementById('next')!;
     const control = mountLanesCard(next, { getState: () => ({ inventory: single }) });
     next.querySelector<HTMLButtonElement>('.next-lanes-parked-toggle')?.click();
-    const nextRow = next.querySelector('.next-lanes-row-open')!;
+    const nextRow = next.querySelector('.next-lanes-card-wrap')!;
+    // The classic row says the lane's activity; the lanes card is the phone's card, which says the state word and, for a
+    // question on a member, the needs-you mark with Waiting on you. Activity alone does not mark a card.
+    const lifecycle = readableLaneRowStatus(single.lanes[0]).lifecycle!.toLowerCase();
     for (const row of [classic.querySelector('.lane-row')!, nextRow]) {
       const text = row.textContent!.toLowerCase();
-      for (const word of entry.words) assert(text.includes(word.toLowerCase()), word);
+      for (const word of row === nextRow ? [lifecycle] : entry.words) assert(text.includes(word.toLowerCase()), word);
       assert.doesNotMatch(text, /lead offline|lead working|lead idle|no visible lead/);
-      if (entry.hold) assert(text.indexOf(entry.words[0].toLowerCase()) < text.indexOf(entry.words[1].toLowerCase()));
+      if (entry.hold && row !== nextRow) assert(text.indexOf(entry.words[0].toLowerCase()) < text.indexOf(entry.words[1].toLowerCase()));
     }
     const link = classic.querySelector('.lane-question-link');
     assert.equal(!!link, entry.route);
-    assert.equal(!!nextRow.querySelector('.next-lanes-question-mark'), entry.route);
+    const memberQuestion = !!entry.patch.members?.length;
+    assert.equal(!!nextRow.querySelector('.next-lanes-question-mark'), memberQuestion);
+    assert.equal(nextRow.textContent!.includes('Waiting on you'), memberQuestion);
     if (link) {
       assert.equal(link.getAttribute('href'), `/next/?lane=${source.lane_id}`);
       assert.equal(link.closest('[role="button"]'), null);
@@ -69,11 +74,10 @@ test('neither web row describes retained activity, lead health or an actionable 
   const dom = new JSDOM('<div id="next"></div>');
   const next = dom.window.document.getElementById('next')!;
   const control = mountLanesCard(next, { getState: () => ({ inventory: single, current: false }) });
-  for (const row of [classic.querySelector('.lane-row'), next.querySelector('.next-lanes-row-open')]) {
-    assert.match(row!.textContent!, /Connection lost/);
-    assert.match(row!.textContent!, /Last known/);
-    assert.doesNotMatch(row!.textContent!, /Waiting on you|Lead idle|Lead offline|Lead working/);
-  }
+  const classicRow = classic.querySelector('.lane-row')!, nextRow = next.querySelector('.next-lanes-card-wrap')!;
+  assert.match(classicRow.textContent!, /Connection lost/);
+  assert.match(classicRow.textContent!, /Last known/);
+  for (const row of [classicRow, nextRow]) assert.doesNotMatch(row.textContent!, /Waiting on you|Lead idle|Lead offline|Lead working/);
   assert.equal(classic.querySelector('.lane-question-link, .lane-presence'), null);
   assert.equal(next.querySelector('.next-lanes-question-mark, .next-lanes-row-working'), null);
   control.destroy();
@@ -193,9 +197,9 @@ test('foundation lane states render on both row surfaces without lead health or 
     const dom = new JSDOM('<div id="next"></div>'); const next = dom.window.document.getElementById('next')!;
     const control = mountLanesCard(next, { getState: () => ({ inventory: single }) });
     next.querySelector<HTMLButtonElement>('.next-lanes-parked-toggle')?.click();
-    for (const row of [classic.querySelector('.lane-row')!, next.querySelector('.next-lanes-row-open')!]) {
+    for (const row of [classic.querySelector('.lane-row')!, next.querySelector('.next-lanes-card-wrap')!]) {
       assert.match(row.textContent!, new RegExp(expected, 'i'));
-      assert.match(row.textContent!, /Waiting on you/i);
+      if (row.classList.contains('lane-row')) assert.match(row.textContent!, /Waiting on you/i);
       assert.doesNotMatch(row.textContent!, /lead lost|lead offline|lead idle|lead working|no visible lead/i);
       assert.equal(row.querySelector('.lane-owner, .lane-presence'), null);
     }

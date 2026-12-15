@@ -21,24 +21,24 @@ const cases = [
   {
     journey: 'compact: lanes start open only when there is room',
     run() {
-      const belowThreshold = createLayoutState(971);
-      const atThreshold = createLayoutState(972);
-      assert.deepEqual(view(belowThreshold, 971), { cards: [], assistant: true });
-      assert.deepEqual(view(atThreshold, 972), { cards: ['lanes'], assistant: true });
+      const belowThreshold = createLayoutState(1107);
+      const atThreshold = createLayoutState(1108);
+      assert.deepEqual(view(belowThreshold, 1107), { cards: [], assistant: true });
+      assert.deepEqual(view(atThreshold, 1108), { cards: ['lanes'], assistant: true });
 
       // The automatic choice follows resize until the first layout action.
-      assert.deepEqual(view(belowThreshold, 1300), { cards: ['lanes'], assistant: true });
-      const touched = show(belowThreshold, 'chat', 'chat-a', 971);
+      assert.deepEqual(view(belowThreshold, 1400), { cards: ['lanes'], assistant: true });
+      const touched = show(belowThreshold, 'chat', 'chat-a', 1107);
       assert.equal(touched.autoLanes, false);
-      assert.deepEqual(view(touched, 1300), { cards: ['chat'], assistant: true });
+      assert.deepEqual(view(touched, 1400), { cards: ['chat'], assistant: true });
     },
   },
   {
     journey: 'compact: Assistant and lanes sit side by side at a readable width',
     run() {
-      const state = show(createLayoutState(708), 'lanes', true, 708);
-      assert.deepEqual(view(state, 708), { cards: ['lanes'], assistant: true });
-      assert.ok(708 - 72 >= 280 + 356);
+      const state = show(createLayoutState(844), 'lanes', true, 844);
+      assert.deepEqual(view(state, 844), { cards: ['lanes'], assistant: true });
+      assert.ok(844 - 72 >= 280 + 492);
     },
   },
   {

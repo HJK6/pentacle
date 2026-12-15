@@ -74,18 +74,19 @@ async function backToLanes(ctx) {
 }
 
 function rowSelector(laneId) {
-  return `.next-lanes-row-open[data-lane-id="${laneId}"]`;
+  return `.next-lanes-card[data-lane-id="${laneId}"]`;
 }
 
 async function rowState(ctx, laneId) {
   return ctx.session.eval(`(() => {
     const button = document.querySelector(${sel(rowSelector(laneId))});
-    const row = button?.closest('.next-lanes-row');
+    const row = button?.closest('.next-lanes-card-wrap');
     return row ? {text:row.textContent, marks:row.querySelectorAll('.next-lanes-question-mark').length,
-      attention:[...row.querySelectorAll('.next-lanes-attention')].map(x=>({text:x.textContent.trim(),
-        title:x.querySelector('.next-lanes-attention-goal')?.textContent.trim() || '',
-        reason:x.querySelector('.next-lanes-attention-reason')?.textContent.trim() || ''})),
-      more:row.querySelector('.next-lanes-more')?.textContent.trim() || null,
+      attention:[...row.querySelectorAll('.next-lanes-gline')].map(x=>({text:x.textContent.trim(),
+        title:x.querySelector('.gl')?.textContent.trim() || '',
+        reason:x.querySelector('.gm')?.textContent.trim() || '', kind:x.querySelector('.next-lanes-nr')?.dataset.kind || ''})),
+      more:row.querySelector('.next-lanes-gmore')?.textContent.trim() || null,
+      state:row.querySelector('.next-lanes-goals-state')?.textContent.trim() || null,
       retry:!!row.querySelector('.next-lanes-retry'), goalsNeeded:row.dataset.goalsReadNeeded || null} : null;
   })()`);
 }
@@ -93,8 +94,8 @@ async function rowState(ctx, laneId) {
 async function stopState(ctx) {
   return ctx.session.eval(`([...document.querySelectorAll('.next-lanes-scroll .next-lanes-stop-open')]).map(button => ({
     goalId:button.dataset.goalId || null,
-    number:button.querySelector('.next-lanes-stop-number')?.textContent.trim() || null,
-    title:button.querySelector('.next-lanes-stop-title')?.textContent.trim() || '',
+    number:button.querySelector('.next-lanes-nr b')?.textContent.trim() || null,
+    title:button.querySelector('.gt')?.textContent.trim() || '',
     isDefault:button.dataset.defaultGoal === 'true',
   }))`);
 }
@@ -196,7 +197,11 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
     parkedBefore:!!document.querySelector(${sel(rowSelector(F.PARKED_ID))}),
     otherRailBadges:[...document.querySelectorAll('.rail-button')].filter(button=>!String(button.getAttribute('aria-label')||'').startsWith('Questions')
       && (button.hasAttribute('data-count')||!!button.querySelector('[data-count]'))).map(button=>button.getAttribute('aria-label')),
-    rootControls:document.querySelectorAll('.next-lanes-row .next-lanes-stop-number,.next-lanes-row .next-lanes-stop-counts,.next-lanes-row .next-lanes-progress').length})`);
+    rootControls:document.querySelectorAll('.next-lanes-card .next-lanes-stop-counts,.next-lanes-card .next-lanes-progress').length,
+    counts:document.querySelector('[data-testid="next-lanes-counts"]')?.textContent||null,
+    map:!!document.querySelector('[data-testid="next-lanes-map"]'),
+    mapWidth:document.querySelector('[data-testid="next-lanes-map"]')?.getBoundingClientRect().width||0,
+    cardWidth:document.querySelector('.lanes-card')?.getBoundingClientRect().width||0})`);
   check(ctx, 'seven icon rail controls and desktop lanes default', rail.lanesVisible
     && rail.labels[0] === rail.assistantName
     && rail.labels[1] === 'Lanes' && rail.labels[2] === 'Dashboards' && rail.labels[3] === 'Chats'
@@ -206,7 +211,8 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
   check(ctx, 'E1 question rail data-count equals one', rail.questionsCount === '1', { questionsCount: rail.questionsCount });
   check(ctx, 'other rail controls have no question count badges', rail.otherRailBadges.length === 0, { otherRailBadges: rail.otherRailBadges });
   check(ctx, 'quiet lane is present while parked lane stays folded', rail.quiet && !rail.parkedBefore, rail);
-  check(ctx, 'root rows have no goal progress, numbers, or counts', rail.rootControls === 0, rail);
+  check(ctx, 'the first page is the line of counts, the map, then lane cards without a progress bar', rail.rootControls === 0 && rail.map && /working .* in progress .* quiet/.test(rail.counts || ''), rail);
+  check(ctx, 'the card is drawn 480 wide with the map 440 wide inside it', Math.abs(rail.cardWidth - 480) <= 1 && Math.abs(rail.mapWidth - 440) <= 1, rail);
   check(ctx, 'wide stage fits its 1440 px viewport without horizontal overflow', rail.width === 1440 && !rail.overflow, rail);
   const quietState = await rowState(ctx, quiet.inventory.lane_id);
   check(ctx, 'quiet row has no question mark, attention, more count, or retry', quietState?.marks === 0
@@ -229,16 +235,17 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
     { previewMember, omittedQuestionGoal, sentIds, pending, callsBeforeGoals });
   const releasedGoals = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:1})`);
   check(ctx, 'the held goals page is explicitly released', releasedGoals === true, { releasedGoals });
-  await wait(ctx, `(() => {const b=document.querySelector(${sel(rowSelector(F.L11_ID))});const r=b?.closest('.next-lanes-row');return r?.querySelectorAll('.next-lanes-attention').length===2 && r.textContent.includes('+8 more')})()`, 'L11 lines and remaining count');
-  await wait(ctx, `(() => {const b=document.querySelector(${sel(rowSelector(F.L11_ID))});const r=b?.closest('.next-lanes-row');return [...(r?.querySelectorAll('.next-lanes-attention')||[])].some(line=>line.textContent.includes('needs you'));})()`, 'previewed question appears in goal attention');
+  await wait(ctx, `(() => {const b=document.querySelector(${sel(rowSelector(F.L11_ID))});const r=b?.closest('.next-lanes-card-wrap');return r?.querySelectorAll('.next-lanes-gline').length===2 && !!r.querySelector('.next-lanes-gmore')})()`, 'L11 goal lines and remaining count');
+  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.L11_ID))})?.closest('.next-lanes-card-wrap')?.querySelector('.next-lanes-question-mark')`, 'previewed question marks the card');
   const held = await rowState(ctx, F.L11_ID);
   const afterGoalsCalls = await ctx.session.eval(`window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)}).map(call=>Number(call.options.membersLimit))`);
-  check(ctx, 'L11 adds two ordered attention lines and exactly eight more after the goals-only read',
-    held?.attention.length === 2 && held.more === '+8 more' && JSON.stringify(afterGoalsCalls) === '[1]',
+  check(ctx, 'L11 shows its two blocked goals as goal lines and six more in progress after the goals-only read',
+    held?.attention.length === 2 && held.more === '+6 more in progress' && JSON.stringify(afterGoalsCalls) === '[1]'
+      && held.attention.every(line => line.kind === 'blocked' && line.reason === 'blocked · 0/4'),
     { held, afterGoalsCalls });
-  check(ctx, 'previewed question resolves to the exact omitted goal ID and title',
-    held?.attention[0]?.title === omittedQuestionGoal.title && held.attention[0]?.reason === 'needs you'
-      && !sentIds.includes(omittedQuestionGoal.goal_id) && omittedQuestionGoal.title === 'Fixture goal 8',
+  check(ctx, 'the previewed question marks the card and its omitted goal, never sent, is not drawn as a line',
+    held?.marks === 1 && held.text.includes('Waiting on you') && !sentIds.includes(omittedQuestionGoal.goal_id)
+      && omittedQuestionGoal.title === 'Fixture goal 8' && !held.attention.some(line => line.title === omittedQuestionGoal.title),
     { questionGoalId: omittedQuestionGoal.goal_id, questionGoalTitle: omittedQuestionGoal.title,
       attention: held?.attention, sentIds });
 
@@ -335,14 +342,11 @@ async function nextLanesDrillRun(ctx, ownedIds, hooks) {
     { laneDetailStops, expectedFullStops });
   const openLooseDone = await ctx.session.eval(`({defaultStop:!!document.querySelector('.next-lanes-stop.default'),
     finishedEarlier:!!document.querySelector('.next-lanes-finished-toggle'),
-    doneLabel:document.querySelector('.next-lanes-stop.default .next-lanes-section-done .next-lanes-section-toggle')?.textContent.trim() || ''})`);
-  check(ctx, 'open no-goal work keeps completed loose work inside its default stop Done fold',
-    openLooseDone.defaultStop && !openLooseDone.finishedEarlier && openLooseDone.doneLabel.startsWith('Done · 1'), openLooseDone);
-  await ctx.session.click('.next-lanes-stop.default .next-lanes-section-done .next-lanes-section-toggle');
-  await wait(ctx, `!!document.querySelector('.next-lanes-stop.default .next-lanes-section-done .next-lanes-member-title[data-spec-id="${completedLooseId}"]')`, 'default stop Done member appears');
-  check(ctx, 'default stop Done fold expands the exact completed loose member',
-    await ctx.session.eval(`!!document.querySelector('.next-lanes-stop.default .next-lanes-section-done .next-lanes-member-title[data-spec-id="${completedLooseId}"]')`));
-  await ctx.session.click('.next-lanes-stop.default .next-lanes-section-done .next-lanes-section-toggle');
+    doneFold:!!document.querySelector('.next-lanes-stop.default .next-lanes-section-done'),
+    tail:document.querySelector('[data-testid="next-lanes-tail-default"]')?.textContent.trim() || '',
+    last:[...document.querySelectorAll('.next-lanes-stop')].at(-1)?.classList.contains('default') === true})`);
+  check(ctx, 'open no-goal work is the last stop and, as on the phone, shows no Done fold and no Finished earlier line',
+    openLooseDone.defaultStop && openLooseDone.last && !openLooseDone.finishedEarlier && !openLooseDone.doneFold, openLooseDone);
   await ctx.session.eval('window.__nextLanesReleaseAll()');
 
   const qGoalSelector = `.next-lanes-stop-open[data-goal-id="${questionGoalId}"]`;
@@ -1078,30 +1082,32 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
     await ctx.session.eval(`window.__stopLayoutTrace.intendedTarget = window.__stopLayoutTrace.describe(document.querySelector(${sel(rowSelector(F.L11_ID))}))`);
     await realPointerClick(ctx, rowSelector(F.L11_ID));
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' &&
-      document.querySelectorAll('.next-lanes-stop span.next-lanes-stop-blocked').length >= 2`,
-      'lane detail with at least two blocked badges');
+      document.querySelectorAll('.next-lanes-stop .next-lanes-nr.hatch').length >= 2`,
+      'lane detail with at least two blocked goals');
+    await wait(ctx, `!document.querySelector('[data-testid="next-lanes-stack"]')`, 'the push is over');
     const result = await ctx.session.eval(`(() => {
       const bounds = element => element?.getBoundingClientRect().toJSON();
-      const title = bounds(document.querySelector('.next-lanes-detail-title'));
+      const head = bounds(document.querySelector('.next-lanes-head'));
       const rows = [...document.querySelectorAll('.next-lanes-stop')]
-        .filter(row => row.querySelector('span.next-lanes-stop-blocked')).slice(0, 2).map(row => ({
-          position: getComputedStyle(row).position,
+        .filter(row => row.querySelector('.next-lanes-nr.hatch')).slice(0, 2).map(row => ({
           row: bounds(row),
-          label: bounds(row.querySelector('.next-lanes-stop-title')),
-          badge: bounds(row.querySelector('span.next-lanes-stop-blocked')),
-          count: bounds(row.querySelector('.next-lanes-stop-counts')),
+          ring: bounds(row.querySelector('.next-lanes-stophead .next-lanes-nr')),
+          size: row.querySelector('.next-lanes-stophead .next-lanes-nr').dataset.size,
+          label: bounds(row.querySelector('.next-lanes-stophead .gt')),
+          word: bounds(row.querySelector('.next-lanes-stop-word')),
         }));
-      return { width: innerWidth, height: innerHeight, title, rows };
+      return { width: innerWidth, height: innerHeight, head, rows };
     })()`);
     await ctx.session.screenshot(path.join(ctx.report.dir, 'next-blocked-lanes-654x573.png'));
-    const { width, height, title, rows } = result;
-    check(ctx, '654×573 blocked rows are ordered below the lane title with contained badges and counts',
+    const { width, height, head, rows } = result;
+    check(ctx, '654×573 blocked stops are ordered below the lane head with the ring, the title and the word each inside the row and in a line',
       width === 654 && height === 573 && rows.length === 2 && rows.every((entry, index) => {
-        const { row, label, badge, count } = entry;
-        return entry.position !== 'absolute' && row.top >= (index ? rows[index - 1].row.bottom : title.bottom) &&
-          label.right <= badge.left + 1 && badge.right <= count.left + 1 &&
-          [label, badge, count].every(box => box.top >= row.top && box.bottom <= row.bottom && box.right <= row.right);
-      }), result);
+        const { row, ring, label, word } = entry;
+        const boxes = [ring, label, ...(word ? [word] : [])];
+        return row.top >= (index ? rows[index - 1].row.bottom - 1 : head.bottom - 1) &&
+          ring.right <= label.left + 1 && (!word || label.right <= word.left + 1) &&
+          boxes.every(box => box.top >= row.top - 1 && box.bottom <= row.bottom + 1 && box.right <= row.right + 1);
+      }) && rows.every(entry => ['26', '36'].includes(entry.size)), result);
   } catch (error) {
     try {
       const evidence = await ctx.session.eval(`(() => ({
@@ -1109,8 +1115,8 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
         pointers:window.__stopLayoutTrace?.pointers || [], clicks:window.__stopLayoutTrace?.clicks || [],
         viewLevel:document.querySelector('.next-lanes-scroll')?.dataset.level || null,
         firstFullRead:window.__stopLayoutTrace?.fullReads[0] || null,
-        badges:[...document.querySelectorAll('.next-lanes-stop span.next-lanes-stop-blocked')].map(badge => ({
-          text:badge.textContent.trim(), title:badge.closest('.next-lanes-stop')?.querySelector('.next-lanes-stop-title')?.textContent.trim() || null,
+        badges:[...document.querySelectorAll('.next-lanes-stop .next-lanes-nr.hatch')].map(badge => ({
+          text:badge.textContent.trim(), title:badge.closest('.next-lanes-stop')?.querySelector('.gt')?.textContent.trim() || null,
           bounds:badge.getBoundingClientRect().toJSON()}))
       }))()`);
       require('node:fs').writeFileSync(path.join(ctx.report.dir, 'next-lanes-stop-layout-failure.json'), JSON.stringify(evidence, null, 2));
@@ -1123,7 +1129,125 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
   }
 }
 
+
+// The first page and a lane page drawn as on the phone, with two projects, in each theme: sizes are measured, the map
+// is compared with the shared plan, and no screen covers the card's head while one moves.
+async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
+  require('../../../scripts/lib/shared-lanes-resolve.js');
+  const { normalizeWorkLanesInventory } = require('../../../pentacle-chat-core/src/services/workLanes.ts');
+  const { lanesMapStates } = require('../../../pentacle-chat-core/src/services/lanesMap.ts');
+  const { laneEntries, laneInputs } = require('../../../renderer/next/lanes_input');
+  const fixture = F.makeProjectsInventory();
+  const inventory = normalizeWorkLanesInventory(fixture.frame);
+  const entries = laneEntries(inventory, laneInputs(inventory.lanes, {}));
+  await install(ctx, hooks, 1440, fixture.lanes, fixture.frame);
+  const nodeOf = id => `[data-testid="next-lanes-map"] .next-lanes-node[data-proj="${id}"], [data-testid="next-lanes-map"] .next-lanes-node[data-lane="${id}"]`;
+  await wait(ctx, `!!document.querySelector(${sel(nodeOf(F.PROJECT_ONE_ID))}) && !!document.querySelector(${sel(nodeOf(F.PROJECT_TWO_ID))})`, 'both projects on the map');
+  const settle = () => ctx.session.eval(`new Promise(resolve => { const read = () => [...document.querySelectorAll('[data-testid="next-lanes-map"] .next-lanes-node')].map(n => n.style.left + n.style.top).join('|');
+    let last = read(), still = 0; const tick = () => { const now = read(); still = now === last ? still + 1 : 0; last = now; if (still >= 3) resolve(true); else setTimeout(tick, 120); }; setTimeout(tick, 120); })`);
+  const drawnCentres = () => ctx.session.eval(`(() => { const map = document.querySelector('[data-testid="next-lanes-map"]');
+    const hub = map.querySelector('.next-lanes-hub'); const at = el => ({ x: parseFloat(el.style.left), y: parseFloat(el.style.top) });
+    const h = at(hub); return { open: map.dataset.open, height: parseFloat(map.style.height), width: parseFloat(map.style.width),
+      nodes: Object.fromEntries([...map.querySelectorAll('.next-lanes-node')].filter(n => n.dataset.proj || n.dataset.lane).map(n => [n.dataset.proj || n.dataset.lane, { x: Math.round((at(n).x - h.x) * 1000) / 1000, y: Math.round((at(n).y - h.y) * 1000) / 1000 }])) }; })()`);
+  const comparePlan = async (open, label) => {
+    await settle();
+    const drawn = await drawnCentres();
+    // The plan is the shared one at the width the map was drawn: 440, or the room a classic scrollbar leaves.
+    const states = lanesMapStates(entries, drawn.width);
+    const plan = states.plans[open], want = states.at[open];
+    const rel = id => ({ x: Math.round(want[id].x * 1000) / 1000, y: Math.round(want[id].y * 1000) / 1000 });
+    const ids = Object.keys(want).sort();
+    const same = JSON.stringify(Object.keys(drawn.nodes).sort()) === JSON.stringify(ids)
+      && ids.every(id => Math.abs(drawn.nodes[id].x - rel(id).x) <= 1.5 && Math.abs(drawn.nodes[id].y - rel(id).y) <= 1.5);
+    check(ctx, `${label}: every drawn place is where the shared plan puts it, with the map's height`, same && drawn.open === open
+      && Math.abs(drawn.height - plan.height) <= 1, { drawn, height: plan.height, want: Object.fromEntries(ids.map(id => [id, rel(id)])) });
+  };
+  for (const theme of ['dark', 'light', 'cosmic']) {
+    await ctx.session.eval(`document.documentElement.dataset.theme=${sel(theme)}; true`);
+    await ctx.session.eval(`window.__nextLanesCloseLanes?.(); true`).catch(() => null);
+    await wait(ctx, `document.documentElement.dataset.theme === ${sel(theme)} && !!document.querySelector('[data-testid="next-lanes-home"]')`, `${theme} first page`);
+    const sizes = await ctx.session.eval(`(() => { const r = s => document.querySelector(s)?.getBoundingClientRect().toJSON();
+      const w = selector => [...document.querySelectorAll(selector)].map(n => Math.round(n.getBoundingClientRect().width));
+      const scroll = document.querySelector('.next-lanes-scroll'), pad = getComputedStyle(scroll);
+      const room = scroll.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight);
+      return { card: r('.lanes-card'), map: r('[data-testid="next-lanes-map"]'), scrollbar: scroll.offsetWidth - scroll.clientWidth,
+        room, roomLeft: scroll.getBoundingClientRect().left + scroll.clientLeft + parseFloat(pad.paddingLeft), cardMarks: w('.next-lanes-card-mark .next-lanes-mk'),
+        projectMarks: w('.next-lanes-phead .next-lanes-cluster'), goalRings: w('.next-lanes-gline .next-lanes-nr'),
+        counts: document.querySelector('[data-testid="next-lanes-counts"]')?.textContent || null,
+        projects: [...document.querySelectorAll('.next-lanes-pgroup')].map(n => n.dataset.projectId) }; })()`);
+    check(ctx, `${theme}: the card is 480 wide and the map is 440 wide, narrower only by a classic scrollbar, and centred in the room the list has`,
+      Math.abs(sizes.card.width - 480) <= 1 && Math.abs(sizes.map.width - Math.min(440, sizes.room)) <= 1
+      && (sizes.scrollbar > 0 || Math.abs(sizes.map.width - 440) <= 1)
+      && Math.abs((sizes.map.left + sizes.map.width / 2) - (sizes.roomLeft + sizes.room / 2)) <= 2, sizes);
+    check(ctx, `${theme}: lane cards carry a 36 mark, project headings a 20 mark and goal lines an 18 ring`,
+      sizes.cardMarks.length > 0 && sizes.cardMarks.every(width => width === 36) && sizes.projectMarks.length === 2
+      && sizes.projectMarks.every(width => width === 20) && sizes.goalRings.length > 0 && sizes.goalRings.every(width => width === 18)
+      && JSON.stringify(sizes.projects.sort()) === JSON.stringify([F.PROJECT_ONE_ID, F.PROJECT_TWO_ID]), sizes);
+    await comparePlan('', `${theme} closed map`);
+    await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-projects-${theme}-closed.png`));
+    await realPointerClick(ctx, nodeOf(F.PROJECT_ONE_ID));
+    await wait(ctx, `document.querySelector('[data-testid="next-lanes-map"]')?.dataset.open === ${sel(F.PROJECT_ONE_ID)}`, 'project opens on the map');
+    await comparePlan(F.PROJECT_ONE_ID, `${theme} project open`);
+    await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-projects-${theme}-open.png`));
+    await realPointerClick(ctx, nodeOf(F.L11_ID));
+    await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'lane page after the push');
+    await wait(ctx, `document.querySelectorAll('.next-lanes-stop').length >= 11`, 'lane stops after the members read');
+    const page = await ctx.session.eval(`(() => { const r = s => document.querySelector(s)?.getBoundingClientRect().toJSON();
+      const kind = { done: 'solid', working: 'live', moving: 'open' };
+      const stops = [...document.querySelectorAll('.next-lanes-stop')]; const last = stops.length - 1;
+      return { hero: Math.round(r('.next-lanes-hero .next-lanes-mk').width), crumb: document.querySelector('[data-testid="next-lanes-crumb"]')?.textContent || '',
+        title: document.querySelector('.next-lanes-hero-title')?.textContent || '',
+        stops: stops.map((stop, index) => { const cls = [...stop.classList].find(name => name.startsWith('s-')).slice(2); const rail = stop.querySelector('.next-lanes-trail');
+          return { cls, big: stop.classList.contains('big'), ring: Math.round(stop.querySelector('.next-lanes-stophead .next-lanes-nr').getBoundingClientRect().width),
+            rail: rail ? rail.dataset.kind : null, want: index === last && cls !== 'working' ? null : (kind[cls] || 'faint') }; }) }; })()`);
+    check(ctx, `${theme}: the lane page head mark is 34, its crumb names the project, and every stop's ring is 36 for a lead goal and 26 otherwise`,
+      page.hero === 34 && page.title === 'Fixture lane eleven' && page.crumb.startsWith('Fixture project one · ')
+      && page.stops.every(stop => stop.ring === (stop.big ? 36 : 26)), page);
+    check(ctx, `${theme}: each road segment's data-kind follows its goal: solid done, live working, open moving, faint otherwise`,
+      page.stops.every(stop => stop.rail === stop.want), page);
+    await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-projects-${theme}-lane.png`));
+    await ctx.session.click('.next-lanes-back');
+    await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'back to the first page');
+    const back = await ctx.session.eval(`document.querySelector('[data-testid="next-lanes-map"]')?.dataset.open`);
+    check(ctx, `${theme}: returning from the lane leaves the project open on the map`, back === F.PROJECT_ONE_ID, { back });
+    await realPointerClick(ctx, '[data-testid="next-lanes-map-hub"]');
+    await wait(ctx, `document.querySelector('[data-testid="next-lanes-map"]')?.dataset.open === ''`, 'hub closes the project');
+  }
+  // While a screen moves it stays under the card's head: the head's close button is what a press there reaches.
+  await ctx.session.eval(`document.documentElement.dataset.theme='dark'; true`);
+  const closePoint = await ctx.session.eval(`(() => { const r = document.querySelector('.next-lanes-head .next-lanes-close').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+  await ctx.session.eval(`window.__headProbe = []; window.__headTimer = setInterval(() => { const hit = document.elementFromPoint(${closePoint.x}, ${closePoint.y});
+    const card = document.querySelector('.lanes-card').getBoundingClientRect(), screens = [...document.querySelectorAll('.next-lanes-screen')];
+    window.__headProbe.push({ head: !!hit?.closest('.next-lanes-head'), moving: !!document.querySelector('[data-testid="next-lanes-stack"]'),
+      screens: screens.length, inside: (() => { const stack = document.querySelector('[data-testid="next-lanes-stack"]'); if (!stack) return false; const r = stack.getBoundingClientRect();
+        return r.left >= card.left - 1 && r.right <= card.right + 1 && r.top >= card.top - 1 && r.bottom <= card.bottom + 1 && getComputedStyle(stack).overflow === 'hidden'
+          && screens.every(n => n.offsetLeft === 0 && n.offsetTop === 0 && n.offsetWidth === stack.clientWidth && n.offsetHeight === stack.clientHeight); })(),
+      boxes: screens.map(n => { const r = n.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; }), cardBox: [Math.round(card.left), Math.round(card.top), Math.round(card.right), Math.round(card.bottom)] });
+    if (window.__headProbe.length >= 400) clearInterval(window.__headTimer); }, 8); true`);
+  await realPointerClick(ctx, rowSelector(F.ORDINARY_B_ID));
+  ctx.report.note('after press: ' + JSON.stringify(await ctx.session.eval(`({level: document.querySelector('.next-lanes-scroll')?.dataset.level, stack: !!document.querySelector('[data-testid="next-lanes-stack"]'), n: window.__headProbe.length, moving: window.__headProbe.filter(r => r.moving).length, raf: typeof requestAnimationFrame, vis: document.visibilityState})`)));
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]') && window.__headProbe.some(row => row.moving)`, 'transition sampled');
+  const probe = await ctx.session.eval('clearInterval(window.__headTimer), window.__headProbe');
+  check(ctx, 'while a screen moves both screens lie one over the other, inside the card',
+    probe.filter(row => row.moving).every(row => row.screens === 2 && row.inside), { moving: probe.filter(row => row.moving).length, bad: probe.filter(row => row.moving && !(row.screens === 2 && row.inside)).length, first: probe.find(row => row.moving) });
+  check(ctx, 'no screen overlaps the card head during a transition', probe.length > 5 && probe.filter(row => row.moving).length > 3 && probe.every(row => row.head), { samples: probe.length, moving: probe.filter(row => row.moving).length, misses: probe.filter(row => !row.head).length });
+  // With motion on, going back puts the first page where it was left.
+  await ctx.session.click('.next-lanes-back');
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'back to the first page for the scroll check');
+  const room = await ctx.session.eval(`(() => { const n = document.querySelector('.next-lanes-scroll'); n.scrollTop = 120; return { top: n.scrollTop, max: n.scrollHeight - n.clientHeight }; })()`);
+  // Clicking scrolls the row into view first, so the offset to come back to is the one at the press.
+  await ctx.session.eval(`document.addEventListener('pointerdown', () => { window.__topAtPress = document.querySelector('.next-lanes-scroll').scrollTop; }, { capture: true, once: true }); true`);
+  await realPointerClick(ctx, rowSelector(F.ORDINARY_B_ID));
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'lane page for the scroll check');
+  const pressedAt = await ctx.session.eval('window.__topAtPress');
+  await ctx.session.click('.next-lanes-back');
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'all' && !document.querySelector('[data-testid="next-lanes-stack"]')`, 'first page again');
+  const restored = await ctx.session.eval(`document.querySelector('.next-lanes-scroll').scrollTop`);
+  check(ctx, 'with motion on, going back leaves the first page scrolled where it was', room.top === 120 && pressedAt > 0 && restored === pressedAt, { room, pressedAt, restored });
+}
+
 module.exports = {
+  nextLanesProjects: isolated(nextLanesProjectsRun),
   nextLanesRoot: isolated(nextLanesRootRun),
   nextLanesDrill: isolated(nextLanesDrillRun),
   nextLanesStopLayout: isolated(nextLanesStopLayout),

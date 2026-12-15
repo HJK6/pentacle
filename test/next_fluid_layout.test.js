@@ -138,7 +138,7 @@ test('U4 taken-there edges and top, with lane fixed and proportions retained', (
   const lane = geometry(withLanes, 'lanes', {x: 950, y: 50});
   const moved = layout.dropSection(withLanes, aim(lane, 75, 15), W);
   assert.equal(seats(moved)[0], 'lanes');
-  assert.equal(layout.seatWidths(moved, seats(moved), 1368).lanes, 344);
+  assert.equal(layout.seatWidths(moved, seats(moved), 1368).lanes, 480);
   const hold = {...half, shares: { assistant: 350, dash: 500 }};
   const sized = layout.seatWidths(hold, ['assistant','chat','dash'], 1800);
   assert.ok(Math.abs(sized.assistant / sized.dash - .7) < 1e-6);
@@ -155,7 +155,7 @@ test('U5 measured widths persist as shares and reset; no lane boundary', () => {
   const floor = layout.resizeBoundary(s, keys, {assistant: 500, chat: 500}, 0, 900);
   assert.deepEqual(floor.shares, {assistant: 688, chat: 312});
   assert.equal(layout.resizeBoundary(s, keys, {assistant: 500, chat: 500}, 0, -900).shares.assistant, 280);
-  assert.equal(layout.resizeBoundary(s, ['assistant','lanes'], {assistant: 500, lanes: 344}, 0, 80), s);
+  assert.equal(layout.resizeBoundary(s, ['assistant','lanes'], {assistant: 500, lanes: 480}, 0, 80), s);
   assert.deepEqual(layout.resetWidths(sized).shares, {});
   assert.equal(layout.resetWidths({...sized, half:'chat'}).half, null);
 });
@@ -245,7 +245,7 @@ test('Assistant half width is clamped to leave the other pane its minimum', () =
   const withLanes=layout.show(start(),'lanes',true,W);
   const placed=layout.seatAssistant(layout.toAssistant(withLanes,W),'right',W);
   const size=layout.seatWidths(placed,layout.visibleSeats(placed,W),1368);
-  assert.equal(size.assistant,684);assert.equal(size.lanes,344);
+  assert.equal(size.assistant,552);assert.equal(size.lanes,480);
 });
 
 test('a picture that must stand alone brings Assistant out without displacing it', () => {

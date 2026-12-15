@@ -1,0 +1,278 @@
+{
+ "map": {
+  "height": 283.4680374315355,
+  "outerRadius": 150,
+  "plans": {
+   "": {
+    "cx": 220,
+    "cy": 146,
+    "height": 283.4680374315355,
+    "outerRadius": 150,
+    "size": 46
+   },
+   "p1": {
+    "cx": 220,
+    "cy": 146,
+    "height": 283.4680374315355,
+    "outerRadius": 150,
+    "size": 46
+   }
+  },
+  "at": {
+   "": {
+    "p1": {
+     "x": 0,
+     "y": -94,
+     "ring": "in"
+    },
+    "wl-noroad": {
+     "x": 81.406,
+     "y": 47,
+     "ring": "in"
+    },
+    "wl-question": {
+     "x": -81.406,
+     "y": 47,
+     "ring": "in"
+    },
+    "wl-badroad": {
+     "x": 150,
+     "y": 0,
+     "ring": "out"
+    },
+    "wl-paused": {
+     "x": -150,
+     "y": 0,
+     "ring": "out"
+    }
+   },
+   "p1": {
+    "wl-seat": {
+     "x": -66.468,
+     "y": -66.468,
+     "ring": "in"
+    },
+    "wl-idle": {
+     "x": 66.468,
+     "y": -66.468,
+     "ring": "in"
+    },
+    "wl-noroad": {
+     "x": 66.468,
+     "y": 66.468,
+     "ring": "in"
+    },
+    "wl-question": {
+     "x": -66.468,
+     "y": 66.468,
+     "ring": "in"
+    },
+    "wl-badroad": {
+     "x": 150,
+     "y": 0,
+     "ring": "out"
+    },
+    "wl-paused": {
+     "x": -150,
+     "y": 0,
+     "ring": "out"
+    }
+   }
+  },
+  "dots": {
+   "p1": [
+    "wl-seat",
+    "wl-idle"
+   ]
+  }
+ },
+ "rows": [
+  {
+   "id": "wl-seat",
+   "cls": "working",
+   "question": false,
+   "dots": {
+    "dots": [
+     "moving",
+     "next",
+     "moving"
+    ],
+    "more": 0
+   },
+   "cardGoals": [
+    "g_000000000000000000000000",
+    null
+   ],
+   "more": 1
+  },
+  {
+   "id": "wl-noroad",
+   "cls": "moving",
+   "question": false,
+   "dots": {
+    "dots": [
+     "moving",
+     "next"
+    ],
+    "more": 1
+   },
+   "cardGoals": [
+    "g_000000000000000000000000"
+   ],
+   "more": 1
+  },
+  {
+   "id": "wl-badroad",
+   "cls": "idle",
+   "question": false,
+   "dots": {
+    "dots": [
+     "next"
+    ],
+    "more": 0
+   },
+   "cardGoals": [
+    "g_000000000000000000000000"
+   ],
+   "more": 0
+  },
+  {
+   "id": "wl-idle",
+   "cls": "idle",
+   "question": false,
+   "dots": {
+    "dots": [],
+    "more": 0
+   },
+   "cardGoals": [],
+   "more": 0
+  },
+  {
+   "id": "wl-paused",
+   "cls": "paused",
+   "question": false,
+   "dots": {
+    "dots": [
+     "next"
+    ],
+    "more": 0
+   },
+   "cardGoals": [
+    "g_000000000000000000000000"
+   ],
+   "more": 0
+  },
+  {
+   "id": "wl-parked",
+   "cls": "parked",
+   "question": false,
+   "dots": {
+    "dots": [],
+    "more": 0
+   },
+   "cardGoals": [],
+   "more": 0
+  },
+  {
+   "id": "wl-question",
+   "cls": "moving",
+   "question": true,
+   "dots": {
+    "dots": [
+     "moving"
+    ],
+    "more": 0
+   },
+   "cardGoals": [
+    "g_000000000000000000000000"
+   ],
+   "more": 1
+  }
+ ],
+ "entries": [
+  {
+   "id": "p1",
+   "cls": "working",
+   "question": false,
+   "stamp": "2026-12-15T05:50:00Z",
+   "lanes": [
+    "wl-seat",
+    "wl-idle"
+   ]
+  },
+  {
+   "id": "wl-noroad",
+   "cls": "moving",
+   "question": false,
+   "stamp": "2026-12-15T05:30:00Z",
+   "lanes": [
+    "wl-noroad"
+   ]
+  },
+  {
+   "id": "wl-badroad",
+   "cls": "idle",
+   "question": false,
+   "stamp": "2026-12-15T04:00:00Z",
+   "lanes": [
+    "wl-badroad"
+   ]
+  },
+  {
+   "id": "wl-paused",
+   "cls": "paused",
+   "question": false,
+   "stamp": "2026-12-14T10:00:00Z",
+   "lanes": [
+    "wl-paused"
+   ]
+  },
+  {
+   "id": "wl-question",
+   "cls": "moving",
+   "question": true,
+   "stamp": "2026-12-15T05:55:00Z",
+   "lanes": [
+    "wl-question"
+   ]
+  }
+ ],
+ "sections": [
+  {
+   "cls": "working",
+   "ids": [
+    "p1"
+   ]
+  },
+  {
+   "cls": "moving",
+   "ids": [
+    "wl-question",
+    "wl-noroad"
+   ]
+  },
+  {
+   "cls": "idle",
+   "ids": [
+    "wl-badroad"
+   ]
+  },
+  {
+   "cls": "paused",
+   "ids": [
+    "wl-paused"
+   ]
+  }
+ ],
+ "counts": {
+  "working": 1,
+  "moving": 2,
+  "quiet": 3,
+  "parked": 1
+ },
+ "recorded_from": {
+  "repo": "HJK6/pentacle-mobile",
+  "base": "74380661b513f65c5ade9106098944530abab091",
+  "note": "Stage A candidate bytes of the shared files; normalizeWorkLanesInventory then readableLaneClass(lane, working), readableDots, readableCardGoals, readableLaneEntries, readableLaneSections, readableHomeCounts. working and needs-you as the phone computes them."
+ }
+}
