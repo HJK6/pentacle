@@ -157,13 +157,14 @@ def _satellite_report_clean(row):
             and type(row.get("recovery_pending")) is int and row["recovery_pending"] == 0)
 
 
-def carry_satellite_obligation(conn, host, raw, change=None):
+def carry_satellite_obligation(conn, host, raw, change=None, *, only_new_debt=False):
     """Copy a satellite runtime row's known debt into ``event_push.obligation.<host>``.
 
     Runs inside the transaction that may invalidate or replace the row (daemon
     start, pin change, a replacing push). Total over any stored text and
     monotone: it adds gaps verbatim, raises the pending count, adds undrained
     ranges, keeps text it cannot parse and appends pin changes. It never clears.
+    With ``only_new_debt`` it writes nothing when an existing record would gain none.
     """
     text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
     row = _json_or_none(text)
@@ -177,11 +178,13 @@ def carry_satellite_obligation(conn, host, raw, change=None):
         return  # a completed clean report with nothing undrained: no debt to carry
     record = {"v": 1, "host": host, "gaps": [], "gaps_incarnation": None, "pending": None,
               "undrained": [], "unparsed": [], "pins": []}
+    debt, known = ("gaps", "gaps_incarnation", "pending", "undrained", "unparsed", "pins"), None
     old = _json_or_none(stored[0]) if stored else None
     if (isinstance(old, dict) and old.get("v") == 1 and old.get("host") == host
             and all(isinstance(old.get(field), list) for field in ("gaps", "undrained", "unparsed", "pins"))
             and (old.get("pending") is None or type(old.get("pending")) is int)):
         record.update(old)
+        known = json.dumps([record[field] for field in debt])
     elif stored:
         record["unparsed"].append(stored[0] if isinstance(stored[0], str) else repr(stored[0]))
     seen = {json.dumps(gap, sort_keys=True) for gap in record["gaps"]}
@@ -197,6 +200,8 @@ def carry_satellite_obligation(conn, host, raw, change=None):
     record["undrained"] += [item for item in undrained if item not in record["undrained"]]
     if row is None and text not in record["unparsed"]:
         record["unparsed"].append(text)
+    if only_new_debt and not change and known == json.dumps([record[field] for field in debt]):
+        return  # nothing new: last_row keeps the row that last added debt
     if row is not None:
         record["last_row"] = row
     if change:
@@ -8612,7 +8617,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 else:
                     # A replacement drops the last report, finished or not: carry unless known clean.
                     if row and not _satellite_report_clean(previous):
-                        carry_satellite_obligation(conn, host, row[0])
+                        carry_satellite_obligation(conn, host, row[0], only_new_debt=True)
                     runtime = {"sha": sha, "pid": valid_pid, "incarnation": incarnation,
                                "target_sha": pin, "observation_generation": uuid.uuid4().hex if version_matches else None,
                                "admitted": False, "observed_at": iso_now(), "observed_at_epoch": now,

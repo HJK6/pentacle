@@ -576,3 +576,79 @@ def test_carry_shortcut_skips_only_an_exact_clean_report(pending, gaps, carried)
             store.stop()
     record_raw = run(go())
     assert (record_raw is not None) is carried, record_raw
+
+
+@pytest.mark.parametrize("mismatch", ["old_pin", "deaf"])
+def test_repeated_replacing_push_from_a_mismatched_host_writes_only_new_debt(mismatch):
+    """A host left on an old pin replaces its row on every push; only a push that adds debt rewrites the record."""
+    sha, version_ok = (LATER, True) if mismatch == "old_pin" else (PREVIOUS, False)
+
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        writes = []
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            await store.put("event_push.runtime.laptop", json.dumps(_laptop_row(sha, recovery_gaps=[NEW_GAP])))
+            await store.submit(lambda conn: conn.set_trace_callback(
+                lambda sql: writes.append(sql) if sql.startswith("INSERT") and "event_push.obligation." in sql
+                else None))
+
+            async def push():
+                await store.begin_satellite_push("laptop", sha, 10, "A", version_ok=version_ok)
+                return await store.get("event_push.obligation.laptop")
+            first = await push()  # the first carry of a not-clean row creates the record
+            created = len(writes)
+            repeats = [await push() for _ in range(4)]
+            repeated = len(writes) - created
+
+            def undrained_range(conn):
+                with conn:
+                    conn.execute("INSERT INTO v2_chat_checkpoints VALUES "
+                                 "('cp1','laptop','s','g','t','codex','1','n',?,0,0,0,'r1')", ("0" * 64,))
+                    conn.execute("INSERT INTO v2_chat_recovery_ranges VALUES ('cp1','r1','',?,5,0)",
+                                 (json.dumps({"start": 0, "end": 9, "digest": "0" * 32}),))
+            await store.submit(undrained_range)
+            extended = await push()  # new debt: written
+            again = await push()  # nothing new: not written
+            await store.stage_event_push_target_sha(TARGET)  # a pin change always appends
+            moved = await store.get("event_push.obligation.laptop")
+            return first, created, repeats, repeated, extended, again, moved
+        finally:
+            store.stop()
+    first, created, repeats, repeated, extended, again, moved = run(go())
+    assert created == 1 and json.loads(first)["gaps"] == [NEW_GAP]
+    assert repeated == 0  # 050a93b5 rewrote the whole record on every replacing push
+    assert repeats == [first] * 4
+    assert json.loads(extended)["undrained"] == [["cp1", "r1"]] and json.loads(extended)["gaps"] == [NEW_GAP]
+    assert again == extended
+    record = json.loads(moved)
+    assert [(p["old"], p["new"]) for p in record["pins"]] == [(PREVIOUS, TARGET)]
+    assert record["gaps"] == [NEW_GAP] and record["undrained"] == [["cp1", "r1"]]
+
+
+def test_daemon_start_still_refreshes_an_unchanged_record(tmp_path):
+    """Daemon start keeps its behavior: it rewrites the record even when the row adds no debt."""
+    db = str(tmp_path / "sessions.db")
+
+    async def go():
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            await store.put("event_push.runtime.laptop", json.dumps(_laptop_row(LATER, recovery_gaps=[NEW_GAP])))
+            await store.begin_satellite_push("laptop", LATER, 10, "A", version_ok=True)
+            before = await store.get("event_push.obligation.laptop")
+        finally:
+            store.stop()
+        store = Store(db, daemon_start=True)
+        store.start()
+        try:
+            return before, await store.get("event_push.obligation.laptop")
+        finally:
+            store.stop()
+    before, after = run(go())
+    old, new = json.loads(before), json.loads(after)
+    assert new["updated_at"] > old["updated_at"] and new["last_row"]["incarnation"] == "A"
+    assert {k: new[k] for k in ("gaps", "pending", "undrained", "unparsed", "pins")} == \
+        {k: old[k] for k in ("gaps", "pending", "undrained", "unparsed", "pins")}
