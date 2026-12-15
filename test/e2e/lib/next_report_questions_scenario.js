@@ -51,7 +51,7 @@ async function reportQuestions(ctx) {
     await session.eval(`(() => {
       window.__fixtureAnswers = [];
       window.__fixtureAssetCalls = [];
-      const comments = [];
+      const comments = window.__fixtureComments = [];
       const report = ${JSON.stringify(card.card.report)};
       const row = args => args.stream_id === report.stream_id && args.asset_id === report.asset_id;
       const log = (name, args) => { window.__fixtureAssetCalls.push([name, args]); return row(args); };
@@ -152,8 +152,13 @@ async function reportQuestions(ctx) {
     if (await session.eval("!!document.querySelector('.nq-back')")) await session.click('.nq-back');
     await wait(`!!document.querySelector(${JSON.stringify(row('two'))})`, 'the second report question is listed');
     await session.click(row('two'));
-    await wait("!!document.querySelector('.nq-report-accept')", 'Accept on the second card (comments are per publication, and the stub keeps one)');
-    if (await session.eval("!document.querySelector('.nq-report-accept')")) throw new Error('no Accept');
+    await wait("!!document.querySelector('.nq-report-feedback')", 'the second card counts the comment still on that publication');
+    // The comment is resolved elsewhere: the daemon's asset frame brings the count to none and Accept back.
+    await session.eval(`(() => { window.__fixtureComments.length = 0;
+      window.__fixtureSocket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ event: 'chat-stream:frame', fixture: true,
+        args: [{ type: 'asset.update', session_key: { host: 'thoth', session_name: 'v2-fixture01', stream_id: ${JSON.stringify(card.card.report.stream_id)} }, asset_id: ${JSON.stringify(card.card.report.asset_id)}, revision: 1 }] }) }));
+      return true; })()`);
+    await wait("!!document.querySelector('.nq-report-accept')", 'Reject and Accept come back at no comments');
     await session.click('.nq-report-accept');
     await wait('window.__fixtureAnswers.length === 2', 'Accept answers');
     report.ok('Accept sends accept and no text, and the receipt reads Accepted', JSON.stringify((await session.eval('window.__fixtureAnswers[1]'))[2]) === '{"selections":["accept"],"submit":true}'
