@@ -342,14 +342,11 @@ async function nextLanesDrillRun(ctx, ownedIds, hooks) {
     { laneDetailStops, expectedFullStops });
   const openLooseDone = await ctx.session.eval(`({defaultStop:!!document.querySelector('.next-lanes-stop.default'),
     finishedEarlier:!!document.querySelector('.next-lanes-finished-toggle'),
-    doneLabel:document.querySelector('.next-lanes-stop.default .next-lanes-section-done .next-lanes-section-toggle')?.textContent.trim() || ''})`);
-  check(ctx, 'open no-goal work keeps completed loose work inside its default stop Done fold',
-    openLooseDone.defaultStop && !openLooseDone.finishedEarlier && openLooseDone.doneLabel.startsWith('Done · 1'), openLooseDone);
-  await ctx.session.click('.next-lanes-stop.default .next-lanes-section-done .next-lanes-section-toggle');
-  await wait(ctx, `!!document.querySelector('.next-lanes-stop.default .next-lanes-section-done .next-lanes-member-title[data-spec-id="${completedLooseId}"]')`, 'default stop Done member appears');
-  check(ctx, 'default stop Done fold expands the exact completed loose member',
-    await ctx.session.eval(`!!document.querySelector('.next-lanes-stop.default .next-lanes-section-done .next-lanes-member-title[data-spec-id="${completedLooseId}"]')`));
-  await ctx.session.click('.next-lanes-stop.default .next-lanes-section-done .next-lanes-section-toggle');
+    doneFold:!!document.querySelector('.next-lanes-stop.default .next-lanes-section-done'),
+    tail:document.querySelector('[data-testid="next-lanes-tail-default"]')?.textContent.trim() || '',
+    last:[...document.querySelectorAll('.next-lanes-stop')].at(-1)?.classList.contains('default') === true})`);
+  check(ctx, 'open no-goal work is the last stop and, as on the phone, shows no Done fold and no Finished earlier line',
+    openLooseDone.defaultStop && openLooseDone.last && !openLooseDone.finishedEarlier && !openLooseDone.doneFold, openLooseDone);
   await ctx.session.eval('window.__nextLanesReleaseAll()');
 
   const qGoalSelector = `.next-lanes-stop-open[data-goal-id="${questionGoalId}"]`;
