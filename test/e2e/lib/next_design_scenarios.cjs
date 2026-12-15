@@ -83,26 +83,124 @@ async function movedCamera(ctx, before) {
   await wait(ctx, cameraExpression + ' !== ' + JSON.stringify(before), 'camera moves');
 }
 
+const recentRow = '.design-recent .design-tile';
+const filterButton = '.design-home-bar .design-filter';
+const choice = title => '.design-pick .dash-project-choice[title="' + title + '"]';
+const visibleTiles = 'document.querySelectorAll(".design-home .design-tile")';
+const tileNames = '[...' + visibleTiles + '].map(tile => tile.title).join("|")';
+
+// The recent row is one row: the tiles it shows share a top, the row ends with them
+// above Projects, and the tiles it wraps are clipped below it and out of the tab order.
+function recentSingleRow(ctx, width) {
+  return check(ctx, 'the recent row is a single row at ' + width, `(() => {
+    const grid = document.querySelector('.design-recent').getBoundingClientRect();
+    const tiles = [...document.querySelectorAll(${JSON.stringify(recentRow)})];
+    const shown = tiles.filter(tile => !tile.hasAttribute('aria-hidden')).map(tile => tile.getBoundingClientRect());
+    const wrapped = tiles.filter(tile => tile.hasAttribute('aria-hidden'));
+    const projects = [...document.querySelectorAll('.design-project-title')].find(h => h.textContent === 'Projects').getBoundingClientRect();
+    return shown.length > 0 && shown.every(rect => rect.height > 0 && Math.abs(rect.top - shown[0].top) < 1) &&
+      Math.abs(grid.bottom - Math.max(...shown.map(rect => rect.bottom))) < 1 &&
+      wrapped.every(tile => tile.tabIndex === -1 && tile.getBoundingClientRect().top >= grid.bottom - 1) && grid.bottom <= projects.top;
+  })()`);
+}
+
 async function layoutHome(ctx) {
   await open(ctx, design);
   await homeReady(ctx);
   const { session } = ctx;
-  await check(ctx, 'Home shows a named project, a prototype, count and an unread dot',
-    'document.querySelector(".design-project-title").textContent === "Delivery" && !!document.querySelector(".design-tile-prototype") && /2 screens/.test(document.querySelector(".design-tile-meta").textContent) && !!document.querySelector(".design-unread")');
   await click(ctx, '.design-card [aria-label="Full screen"]');
   await wait(ctx, '!document.querySelector(".design-search").hidden', 'wide Design search');
+  await check(ctx, 'the bar holds the title, one project filter and search, and no row of tabs',
+    `!document.querySelector('.design-tabs') && document.querySelector(${JSON.stringify(filterButton)}).textContent === 'All projects' &&
+      [...document.querySelectorAll('.design-project-title')].map(h => h.textContent).join() === 'Recent,Projects'`);
+  await check(ctx, 'a recent design keeps the tile, prototype mark, unread dot and names its project',
+    `!!document.querySelector('${recentRow} .design-tile-prototype') && !!document.querySelector('${recentRow} .design-unread') &&
+      [...document.querySelectorAll('${recentRow} .design-tile-meta')].every(meta => /^(Delivery|Archive)( · |$)/.test(meta.textContent))`);
+  await check(ctx, 'one card per project, newest first, with its count',
+    `(() => {
+      const cards = [...document.querySelectorAll('.design-projects .dash-home-tile')];
+      return cards.length === 2 && cards.map(card => card.dataset.project).sort().join() === 'delivery,legacy' &&
+        /^3 designs/.test(document.querySelector('.dash-home-tile[data-project=delivery] small').textContent) &&
+        document.querySelectorAll('.dash-home-tile[data-project=delivery] .dash-home-pictures img').length === 2;
+    })()`);
+  await recentSingleRow(ctx, 1440);
+  await session.screenshot(path.join(ctx.report.dir, 'next-design-home-1440.png'));
+
   await session.type('.design-search', 'Phone');
-  await check(ctx, 'search filters by design', 'document.querySelectorAll(".design-tile").length === 1 && document.querySelector(".design-tile-name").textContent === "Phone orders"');
+  await check(ctx, 'search across everything is one grid of matches naming the project',
+    `${tileNames} === 'Phone orders' && !document.querySelector('.design-project-title') && /^Delivery/.test(document.querySelector('.design-tile-meta').textContent)`);
   await session.type('.design-search', '');
-  await click(ctx, '.design-tabs button[title="Archive"]');
-  await check(ctx, 'tab filters by project', 'document.querySelectorAll(".design-tile").length === 1 && document.querySelector(".design-tile-name").textContent === "Old orders"');
-  await click(ctx, '.design-tabs button[title="All"]');
+  await click(ctx, filterButton);
+  await check(ctx, 'the filter lists All projects and every project with counts',
+    `[...document.querySelectorAll('.design-pick .dash-project-choice')].map(row => row.textContent).join('|') === 'All projects4|Archive1|Delivery3' && !document.querySelector('.design-project-find')`);
+  await session.screenshot(path.join(ctx.report.dir, 'next-design-home-filter.png'));
+  await click(ctx, choice('Archive'));
+  await check(ctx, 'the list filters by project', `${tileNames} === 'Old orders' && document.querySelector(${JSON.stringify(filterButton)}).textContent === 'Archive' && document.querySelector('.design-pick').hidden`);
+  await session.type('.design-search', 'orders');
+  await check(ctx, 'search stays inside the filter', `${tileNames} === 'Old orders'`);
+  await key(ctx, 'Escape');
+  await check(ctx, 'Escape clears the filter and search together', `document.querySelector(${JSON.stringify(filterButton)}).textContent === 'All projects' && document.querySelector('.design-search').value === '' && !!document.querySelector('.design-recent')`);
+  await click(ctx, '.design-projects .dash-home-tile[data-project=delivery]');
+  await check(ctx, 'a project card filters by project', `document.querySelector(${JSON.stringify(filterButton)}).textContent === 'Delivery' && document.querySelectorAll('.design-home .design-tile').length === 3`);
   await click(ctx, '.design-tile[title="' + label + '"]');
   await boardReady(ctx);
   await click(ctx, backButton);
   await homeReady(ctx);
-  await check(ctx, 'opening the board clears its dot', `!document.querySelector('.design-tile[title="Delivery board"] .design-unread')`);
-  await session.screenshot(path.join(ctx.report.dir, 'next-design-home.png'));
+  await check(ctx, 'Back keeps the filter and opening the board clears its dot',
+    `document.querySelector(${JSON.stringify(filterButton)}).textContent === 'Delivery' && !document.querySelector('.design-tile[title="Delivery board"] .design-unread')`);
+  await key(ctx, 'Escape');
+  await check(ctx, 'Escape on Home clears the filter', `document.querySelector(${JSON.stringify(filterButton)}).textContent === 'All projects'`);
+
+  await open(ctx, design, 702);
+  await homeReady(ctx);
+  await recentSingleRow(ctx, 702);
+  await session.screenshot(path.join(ctx.report.dir, 'next-design-home-702.png'));
+  await manyProjects(ctx);
+}
+
+// Nine projects, seeded into this page's catalog responses only, so the shared fixture is unchanged.
+async function manyProjects(ctx) {
+  const { session } = ctx;
+  const init = await session.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (resource, ...args) => {
+      const response = await nativeFetch(resource, ...args);
+      if (resource !== '/api/designs' || response.status !== 200) return response;
+      const catalog = await response.json();
+      const delivery = catalog.projects.find(project => project.id === 'delivery');
+      for (let i = 1; i <= 7; i++) catalog.projects.push({ ...delivery, id: 'many-' + i, title: 'Many ' + i });
+      return new Response(JSON.stringify(catalog), { status: 200, headers: response.headers });
+    };
+  ` });
+  try {
+    await open(ctx, design);
+    await homeReady(ctx);
+    await click(ctx, filterButton);
+    await check(ctx, 'nine projects add a focused find field to the list',
+      `document.activeElement === document.querySelector('.design-pick .design-project-find') && document.querySelectorAll('.design-pick .dash-project-choice').length === 10`);
+    await session.type('.design-project-find', 'many 7');
+    await check(ctx, 'the find field narrows the list', `[...document.querySelectorAll('.design-pick .dash-project-choice')].map(row => row.title).join() === 'Many 7'`);
+    await click(ctx, choice('Many 7'));
+    await check(ctx, 'a found project sets the filter', `document.querySelector(${JSON.stringify(filterButton)}).textContent === 'Many 7'`);
+  } finally {
+    await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: init.identifier }).catch(() => {});
+  }
+}
+
+// Phone and app widths: the bar holds a search button that swaps itself for the field.
+async function narrowSearch(ctx, width) {
+  await recentSingleRow(ctx, width);
+  await check(ctx, 'the phone bar shows the filter and a search button at ' + width,
+    `document.querySelector('.design-search').hidden && document.querySelector('.design-bar button[aria-label="Search"]').getBoundingClientRect().width > 0 &&
+      document.querySelector(${JSON.stringify(filterButton)}).getBoundingClientRect().width > 0`);
+  await click(ctx, '.design-bar button[aria-label="Search"]');
+  await ctx.session.type('.design-search', 'Phone');
+  await check(ctx, 'phone search finds a design at ' + width,
+    `${tileNames} === 'Phone orders' && document.querySelector('.design-search').getBoundingClientRect().width > 0 && document.querySelector('.design-title').hidden`);
+  await ctx.session.screenshot(path.join(ctx.report.dir, 'next-design-search-' + width + '.png'));
+  await click(ctx, '.design-bar button[aria-label="Close search"]');
+  await check(ctx, 'closing phone search clears it at ' + width,
+    `document.querySelector('.design-search').hidden && document.querySelector('.design-search').value === '' && !!document.querySelector('.design-recent')`);
 }
 
 async function boardJourney(ctx) {
@@ -409,6 +507,7 @@ async function phoneWidth(ctx, width) {
   await touch(ctx, 'touchMove', [[start.x, start.y + 140]]);
   await touch(ctx, 'touchEnd', []);
   await wait(ctx, 'window.designPullRequests === 1', 'pull down refreshes Home at ' + width);
+  await narrowSearch(ctx, width);
 }
 
 async function phoneJourney(ctx) {
@@ -531,6 +630,13 @@ async function standalone(ctx) {
         await atPath(ctx, expected);
         await check(ctx, 'standalone fills the viewport with cosmic phone styling at ' + width + ' ' + address,
           'document.documentElement.dataset.theme==="cosmic" && document.querySelector("#app").classList.contains("design-phone") && document.querySelector("#app").clientWidth===innerWidth && document.querySelector("#app").clientHeight===innerHeight && !location.hash && !window.cc && !document.querySelector(".rail,.design-card-actions,form")');
+        if (address === embed && width === 390) {
+          await click(ctx, filterButton);
+          await click(ctx, choice('Archive'));
+          await check(ctx, 'the app page filters by project', `${tileNames} === 'Old orders'`);
+          await key(ctx, 'Escape');
+          await narrowSearch(ctx, 'embed-' + width);
+        }
         if (expected.endsWith('/' + prototype)) {
           await activeFrame(ctx);
           await check(ctx, 'standalone uses the existing prepared document policy and same-origin assets',

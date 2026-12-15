@@ -2,12 +2,16 @@
 
 const { getDesignTarget } = require('./design_board');
 const { designMediaUrl, mountDesignCanvas, pointerIcon } = require('./design_canvas');
+const { dashboardHome, drawDashboardTile, drawProjectChoices } = require('./dashboard_home');
 
 const catalogInterval = 10_000;
 const seenKey = 'pentacle.next.design.seen';
 const fullIcon = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5m-5 11h5v-5M4 15v5h5"/></svg>';
 const backIcon = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg>';
 const closeIcon = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
+const searchIcon = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/></svg>';
+const downIcon = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>';
+const phoneScreen = screen => screen.w < screen.h;
 
 function relativeTime(value, now) {
   const minutes = Math.max(0, Math.floor((now - Date.parse(value)) / 60_000));
@@ -18,17 +22,24 @@ function relativeTime(value, now) {
   return Math.floor(minutes / 1440) + 'd ago';
 }
 
+// Design's catalog in the shared dashboard Home: filter, recent row, project cards and search.
+function designHome(projects) {
+  return dashboardHome(projects.map(project => ({ ...project, items: project.designs ?? [] })), {
+    updated: design => design.changed_at ?? '', id: design => design.id, title: design => design.title,
+  });
+}
+
 function createDesignViewer(root, options = {}) {
   const document = root.ownerDocument;
   const window = document.defaultView;
   const fetch = options.fetch ?? window.fetch.bind(window);
   const phone = () => !!options.embedded || window.innerWidth < 600;
   let lifetime, request, timer, observer;
-  let catalog, etag, failed, notice, requestedTarget, active, canvas;
-  let projectFilter = null, query = '', seen = {};
-  let pullStart = null, pulled = 0, menuOpen = false;
+  let catalog, homeData, etag, failed, notice, requestedTarget, active, canvas;
+  let projectFilter = null, query = '', searching = false, wide = false, seen = {};
+  let pullStart = null, pulled = 0, popup = null, paintChoices = null;
 
-  function add(parent, tag, className, text) {
+  function add(parent, tag, className = '', text) {
     const element = document.createElement(tag);
     element.className = className;
     if (text !== undefined) element.textContent = text;
@@ -47,22 +58,38 @@ function createDesignViewer(root, options = {}) {
     return element;
   }
 
+  const dom = { add, button: (parent, label, className, onClick) => control(parent, label, className, label, onClick) };
   root.classList.add('design-viewer');
   const bar = add(root, 'header', 'design-bar');
   const homeBar = add(bar, 'div', 'design-home-bar');
-  const title = control(homeBar, 'Design', 'design-title', 'Design', () => setMenu(!menuOpen));
-  title.setAttribute('aria-expanded', 'false');
-  const tabs = add(homeBar, 'nav', 'design-tabs');
-  tabs.setAttribute('aria-label', 'Projects');
+  const title = control(homeBar, 'Design', 'design-title', 'Design', () => setPopup(popup === 'menu' ? null : 'menu'));
+  // One filter instead of a row of projects: it reads the same with five projects or fifty.
+  const filter = control(homeBar, 'Filter by project', 'design-filter', '', () => setPopup(popup === 'pick' ? null : 'pick'));
+  filter.removeAttribute('aria-label');
+  filter.setAttribute('aria-haspopup', 'true');
+  const filterName = add(filter, 'span');
+  filter.insertAdjacentHTML('beforeend', downIcon);
   const search = add(homeBar, 'input', 'design-search');
   search.type = 'search';
   search.placeholder = 'Search';
   search.autocomplete = 'off';
   search.setAttribute('aria-label', 'Search designs');
   search.addEventListener('input', () => { query = search.value; renderHome(); });
+  const searchOpen = control(homeBar, 'Search', 'design-icon design-search-toggle', searchIcon, () => {
+    searching = true;
+    setPopup(null);
+    search.focus();
+  }, true);
+  const searchClose = control(homeBar, 'Close search', 'design-icon design-search-toggle', closeIcon, () => {
+    clearSearch();
+    renderBar();
+    renderHome();
+    searchOpen.focus();
+  }, true);
   const menu = add(homeBar, 'div', 'design-menu');
-  menu.hidden = true;
-  control(menu, 'Reload', '', 'Reload', () => { setMenu(false); void refresh(); });
+  control(menu, 'Reload', '', 'Reload', () => { setPopup(null); void refresh(); });
+  const pick = add(homeBar, 'div', 'design-pick');
+  menu.hidden = pick.hidden = true;
   const boardBar = add(bar, 'div', 'design-board-bar');
   control(boardBar, 'Back', 'design-icon', backIcon, () => goHome(), true);
   const breadcrumb = control(boardBar, 'Project', 'design-project-crumb', '', () => {
@@ -71,8 +98,8 @@ function createDesignViewer(root, options = {}) {
   });
   add(boardBar, 'span', 'design-crumb-divider', '/').setAttribute('aria-hidden', 'true');
   const boardTitle = add(boardBar, 'strong', 'design-board-title');
-  if (!options.embedded) {
-    const actions = add(bar, 'div', 'design-card-actions');
+  const actions = options.embedded ? null : add(bar, 'div', 'design-card-actions');
+  if (actions) {
     if (options.onFullScreen) control(actions, 'Full screen', 'design-icon design-full', fullIcon, options.onFullScreen, true);
     if (options.onClose) control(actions, 'Close', 'design-icon', closeIcon, options.onClose, true);
   }
@@ -87,10 +114,58 @@ function createDesignViewer(root, options = {}) {
   add(update, 'span', '', 'New version');
   control(update, 'Show new version', '', 'Show', showUpdate);
 
-  function setMenu(open) {
-    menuOpen = open;
-    title.setAttribute('aria-expanded', String(open));
-    menu.hidden = !open;
+  function clearSearch() {
+    searching = false;
+    search.value = query = '';
+  }
+
+  function renderBar() {
+    if (projectFilter && homeData && !homeData.content(projectFilter, '').project) projectFilter = null;
+    const narrowSearch = !wide && (searching || query !== '');
+    homeBar.classList.toggle('is-searching', narrowSearch);
+    title.hidden = filter.hidden = narrowSearch;
+    search.hidden = !wide && !narrowSearch;
+    searchOpen.hidden = wide || narrowSearch;
+    searchClose.hidden = !narrowSearch;
+    if (actions) actions.hidden = narrowSearch && !active;
+    filterName.textContent = homeData?.content(projectFilter, '').project?.title ?? 'All projects';
+    filter.classList.toggle('is-set', !!projectFilter);
+    title.setAttribute('aria-expanded', String(popup === 'menu'));
+    filter.setAttribute('aria-expanded', String(popup === 'pick'));
+    menu.hidden = popup !== 'menu';
+    pick.hidden = popup !== 'pick';
+  }
+
+  function setPopup(kind) {
+    popup = kind;
+    pick.replaceChildren();
+    paintChoices = null;
+    if (kind === 'pick') {
+      const find = homeData?.hasProjectFind ? add(pick, 'input', 'design-project-find') : null;
+      const list = add(pick, 'div', 'design-pick-list');
+      const paint = paintChoices = () => drawProjectChoices(dom, list,
+        homeData?.projectChoices(find?.value ?? '', { includeAll: true }) ?? [], projectFilter, chooseProject);
+      paint();
+      if (find) {
+        find.type = 'search';
+        find.placeholder = 'Find a project';
+        find.autocomplete = 'off';
+        find.setAttribute('aria-label', find.placeholder);
+        find.addEventListener('input', paint);
+      }
+      renderBar();
+      if (find && !phone()) find.focus();
+      return;
+    }
+    renderBar();
+  }
+
+  function chooseProject(id) {
+    projectFilter = id;
+    clearSearch();
+    setPopup(null);
+    renderHome();
+    home.scrollTop = 0;
   }
 
   function readSeen() {
@@ -106,21 +181,20 @@ function createDesignViewer(root, options = {}) {
     try { window.localStorage.setItem(seenKey, JSON.stringify(seen)); } catch {}
   }
 
-  function renderTabs() {
-    tabs.replaceChildren();
-    if (projectFilter && !catalog?.projects.some(project => project.id === projectFilter)) projectFilter = null;
-    for (const [id, label] of [[null, 'All'], ...(catalog?.projects ?? []).map(project => [project.id, project.title])]) {
-      const tab = control(tabs, label, '', label, () => { projectFilter = id; renderTabs(); renderHome(); });
-      tab.setAttribute('aria-pressed', String(id === projectFilter));
-    }
+  function changed(project, design) {
+    return !!design.changed_at && seen[project.id + '/' + design.id] !== design.changed_at;
   }
 
-  function renderTile(parent, project, design, views) {
+  function viewsOf(project) {
+    return new Map((project.manifest?.views ?? []).map(view => [view.id, view]));
+  }
+
+  function renderTile(parent, project, design, mixed = false) {
+    const views = viewsOf(project);
     const tile = control(parent, design.title, 'design-tile', '', () => openDesign(project, design));
     const pictures = add(tile, 'div', 'design-tile-pictures');
     const screens = design.nodes.filter(node => node.type === 'screen');
     const first = screens[0];
-    const phoneScreen = screen => screen.w < screen.h;
     const selected = first && phoneScreen(first) ? screens.filter(phoneScreen).slice(0, 3) : screens.slice(0, 1);
     pictures.classList.toggle('is-phone', selected.length > 0 && phoneScreen(selected[0]));
     for (const screen of selected) {
@@ -138,13 +212,39 @@ function createDesignViewer(root, options = {}) {
       badge.innerHTML = pointerIcon;
     }
     const name = add(tile, 'span', 'design-tile-name');
-    if (design.changed_at && seen[project.id + '/' + design.id] !== design.changed_at) {
-      add(name, 'span', 'design-unread').setAttribute('aria-label', 'New or changed');
-    }
+    if (changed(project, design)) add(name, 'span', 'design-unread').setAttribute('aria-label', 'New or changed');
     add(name, 'span', '', design.title);
     const changeAge = relativeTime(design.changed_at, Date.now());
-    add(tile, 'span', 'design-tile-meta', screens.length + (screens.length === 1 ? ' screen' : ' screens') +
+    add(tile, 'span', 'design-tile-meta', (mixed ? project.title : screens.length + (screens.length === 1 ? ' screen' : ' screens')) +
       (changeAge ? ' · ' + changeAge : ''));
+  }
+
+  // A project's picture is the first screens of its newest designs: two, or three phone screens.
+  function renderProject(parent, project) {
+    const designs = project.entries.map(entry => entry.item);
+    const views = viewsOf(project);
+    const firsts = designs.map(design => design.nodes.find(node => node.type === 'screen')).filter(Boolean);
+    const phoneShaped = !!firsts[0] && phoneScreen(firsts[0]);
+    const pictures = firsts.slice(0, phoneShaped ? 3 : 2).map(screen => designMediaUrl(project, views.get(screen.view))).filter(Boolean);
+    const changeAge = relativeTime(designs[0].changed_at, Date.now());
+    const card = drawDashboardTile(dom, parent, {
+      title: project.title, pictures,
+      note: designs.length + (designs.length === 1 ? ' design' : ' designs') + (changeAge ? ' · ' + changeAge : ''),
+      changed: designs.some(design => changed(project, design)),
+      choose: () => chooseProject(project.id),
+    });
+    card.dataset.project = project.id;
+    card.querySelector('.dash-home-pictures').classList.toggle('is-phone', phoneShaped);
+  }
+
+  // The recent row's style keeps one row; the tiles it wraps leave the tab order.
+  function clipRecent() {
+    const tiles = [...homeContents.querySelectorAll('.design-recent > .design-tile')];
+    for (const tile of tiles) {
+      const wrapped = tile.offsetTop > tiles[0].offsetTop;
+      tile.tabIndex = wrapped ? -1 : 0;
+      tile.toggleAttribute('aria-hidden', wrapped);
+    }
   }
 
   function renderHome() {
@@ -157,27 +257,28 @@ function createDesignViewer(root, options = {}) {
       if (failed) control(message, 'Try again', '', 'Try again', () => { failed = false; renderHome(); void refresh(); });
       return;
     }
-    const term = query.trim().toLowerCase();
-    let matches = 0;
-    for (const project of catalog.projects) {
-      if (projectFilter && project.id !== projectFilter) continue;
-      const designs = project.designs
-        .filter(design => (design.title + ' ' + project.title).toLowerCase().includes(term))
-        .sort((left, right) => Date.parse(right.changed_at) - Date.parse(left.changed_at));
-      if (!designs.length) continue;
-      matches += designs.length;
-      if (!projectFilter) add(homeContents, 'h2', 'design-project-title', project.title);
+    const state = homeData.content(projectFilter, query);
+    if (state.empty) add(homeContents, 'p', 'design-empty', 'No designs yet.');
+    else if (!state.matches.length) add(homeContents, 'p', 'design-empty', 'Nothing matches “' + query.trim() + '”.');
+    else if (state.project || state.searching) {
       const grid = add(homeContents, 'div', 'design-grid');
-      const views = new Map((project.manifest?.views ?? []).map(view => [view.id, view]));
-      for (const design of designs) renderTile(grid, project, design, views);
+      for (const { project, item } of state.matches) renderTile(grid, project, item, !state.project);
+    } else {
+      add(homeContents, 'h2', 'design-project-title', 'Recent');
+      const recent = add(homeContents, 'div', 'design-grid design-recent');
+      for (const { project, item } of state.recent) renderTile(recent, project, item, true);
+      add(homeContents, 'h2', 'design-project-title', 'Projects');
+      const projects = add(homeContents, 'div', 'design-grid design-projects');
+      for (const project of state.projects) renderProject(projects, project);
+      clipRecent();
     }
-    if (!matches) add(homeContents, 'p', 'design-empty', term ? 'Nothing matches “' + query.trim() + '”.' : 'No designs yet.');
     home.scrollTop = scroll;
   }
 
   function renderMode() {
     homeBar.hidden = home.hidden = !!active;
     boardBar.hidden = board.hidden = !active;
+    renderBar();
     if (active) {
       breadcrumb.textContent = active.project.title;
       breadcrumb.setAttribute('aria-label', active.project.title);
@@ -198,7 +299,7 @@ function createDesignViewer(root, options = {}) {
     active = { project, design };
     markSeen(project, design);
     canvas?.destroy();
-    setMenu(false);
+    setPopup(null);
     update.hidden = true;
     renderMode();
     canvas = mountDesignCanvas(drawing, {
@@ -215,7 +316,7 @@ function createDesignViewer(root, options = {}) {
     if (focus) canvas.focus();
   }
 
-  function goHome(project = null, missing = false) {
+  function goHome(project = projectFilter, missing = false) {
     if (active) {
       canvas?.destroy();
       canvas = null;
@@ -226,7 +327,6 @@ function createDesignViewer(root, options = {}) {
     projectFilter = project;
     notice = missing ? 'This design is no longer available.' : '';
     renderMode();
-    renderTabs();
     renderHome();
     navigate();
   }
@@ -247,7 +347,7 @@ function createDesignViewer(root, options = {}) {
   function showUpdate() {
     const pending = pendingUpdate();
     if (!pending) return;
-    if (pending.missing) { goHome(null, true); return; }
+    if (pending.missing) { goHome(undefined, true); return; }
     const snapshot = canvas.snapshot();
     const screen = pending.design.nodes.find(node => node.type === 'screen' && node.view === snapshot.current);
     openDesign(pending.project, pending.design, screen, snapshot);
@@ -269,16 +369,18 @@ function createDesignViewer(root, options = {}) {
         throw new Error('Invalid Design catalog');
       }
       catalog = next;
+      homeData = designHome(next.projects);
       etag = response.headers.get('ETag');
       failed = false;
       if (requestedTarget) {
         const found = getDesignTarget(catalog.projects, requestedTarget);
         if (found.design) openDesign(found.project, found.design, found.screen);
-        else goHome(null, true);
+        else goHome(undefined, true);
       } else if (active) {
         update.hidden = !pendingUpdate();
       } else {
-        renderTabs();
+        renderBar();
+        paintChoices?.();
         renderHome();
       }
     } catch (error) {
@@ -298,14 +400,31 @@ function createDesignViewer(root, options = {}) {
 
   function size() {
     root.classList.toggle('design-phone', phone());
-    search.hidden = root.clientWidth < 860;
+    wide = root.clientWidth >= 860;
+    renderBar();
+    if (!active) clipRecent();
     canvas?.resize();
   }
 
   function handleKey(event) {
-    if (!lifetime || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
-        event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return false;
-    if (event.key === 'Escape' && menuOpen) { setMenu(false); title.focus(); return true; }
+    if (!lifetime || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return false;
+    // On Home, Escape closes what is open, then clears the filter and search; with
+    // neither it stays unhandled so the page can leave full screen.
+    if (!active && event.key === 'Escape') {
+      if (popup) {
+        const opener = popup === 'menu' ? title : filter;
+        setPopup(null);
+        opener.focus();
+      } else if (projectFilter || searching || query) {
+        projectFilter = null;
+        clearSearch();
+        renderBar();
+        renderHome();
+        home.scrollTop = 0;
+      } else return false;
+      return true;
+    }
+    if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return false;
     return canvas?.handleKey(event.key) ?? false;
   }
 
@@ -316,9 +435,8 @@ function createDesignViewer(root, options = {}) {
     root.dataset.designView = options.embedded ? 'embed' : 'workspace';
     requestedTarget = target;
     seen = readSeen();
-    search.value = '';
+    clearSearch();
     renderMode();
-    renderTabs();
     renderHome();
     size();
     if (window.ResizeObserver) {
@@ -327,7 +445,7 @@ function createDesignViewer(root, options = {}) {
     }
     window.addEventListener('resize', size, { signal });
     document.addEventListener('click', event => {
-      if (menuOpen && !menu.contains(event.target) && !title.contains(event.target)) setMenu(false);
+      if (popup && ![menu, pick, title, filter].some(node => node.contains(event.target))) setPopup(null);
     }, { signal });
     home.addEventListener('touchstart', event => {
       pullStart = phone() && home.scrollTop <= 0 && event.touches.length === 1 ? event.touches[0].clientY : null;
@@ -361,12 +479,13 @@ function createDesignViewer(root, options = {}) {
     observer = null;
     canvas?.destroy();
     canvas = null;
-    active = catalog = etag = requestedTarget = null;
+    active = catalog = homeData = etag = requestedTarget = null;
     failed = false;
-    notice = query = '';
+    notice = '';
+    clearSearch();
     projectFilter = pullStart = null;
     home.scrollTop = 0;
-    setMenu(false);
+    setPopup(null);
     setPull(0);
   }
 

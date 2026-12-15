@@ -2,7 +2,7 @@
 
 function trackScroll(doc, {setTimer = setTimeout, cancelTimer = clearTimeout} = {}) {
   const timers = new WeakMap();
-  const eligible = target => target?.classList && !target.closest('.terminal,.design-tabs');
+  const eligible = target => target?.classList && !target.closest('.terminal');
   const options = { capture: true, passive: true };
   // Capture handles pointerenter/leave even on a newly mounted scroll area.
   // A class change invalidates Chrome's native scrollbar paint; :hover alone
