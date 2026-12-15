@@ -134,6 +134,71 @@ _READER_CALLBACK: ContextVar[Any] = ContextVar("store_reader_callback", default=
 
 EVENT_PUSH_TARGET_SHA_KEY = "event_push.target_sha"
 EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY = "event_push.target_sha.previous"
+EVENT_PUSH_OBLIGATION_PREFIX = "event_push.obligation."
+# Recovery ranges a host has not drained on this side; unreadable bounds count as undrained.
+UNDRAINED_RANGES_SQL = (
+    "SELECT r.checkpoint_id, r.range_id FROM v2_chat_recovery_ranges r "
+    "JOIN v2_chat_checkpoints c ON c.checkpoint_id=r.checkpoint_id WHERE c.host=? AND "
+    "CASE WHEN json_valid(r.fixed) THEN r.cursor < json_extract(r.fixed,'$.end') ELSE 1 END "
+    "ORDER BY r.checkpoint_id, r.range_id"
+)
+
+
+def _json_or_none(text):
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def carry_satellite_obligation(conn, host, raw, change=None):
+    """Copy a satellite runtime row's known debt into ``event_push.obligation.<host>``.
+
+    Runs inside the transaction that may invalidate or replace the row (daemon
+    start, pin change, a replacing push). Total over any stored text and
+    monotone: it adds gaps verbatim, raises the pending count, adds undrained
+    ranges, keeps text it cannot parse and appends pin changes. It never clears.
+    """
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    row = _json_or_none(text)
+    row = row if isinstance(row, dict) else None
+    gaps = row.get("recovery_gaps") if row is not None else None
+    pending = row.get("recovery_pending") if row is not None else None
+    undrained = [list(item) for item in conn.execute(UNDRAINED_RANGES_SQL, (host,))]
+    key = EVENT_PUSH_OBLIGATION_PREFIX + host
+    stored = conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+    if not stored and row is not None and gaps == [] and pending == 0 and not undrained:
+        return  # a completed clean report with nothing undrained: no debt to carry
+    record = {"v": 1, "host": host, "gaps": [], "gaps_incarnation": None, "pending": None,
+              "undrained": [], "unparsed": [], "pins": []}
+    old = _json_or_none(stored[0]) if stored else None
+    if (isinstance(old, dict) and old.get("v") == 1 and old.get("host") == host
+            and all(isinstance(old.get(field), list) for field in ("gaps", "undrained", "unparsed", "pins"))
+            and (old.get("pending") is None or type(old.get("pending")) is int)):
+        record.update(old)
+    elif stored:
+        record["unparsed"].append(stored[0] if isinstance(stored[0], str) else repr(stored[0]))
+    seen = {json.dumps(gap, sort_keys=True) for gap in record["gaps"]}
+    if isinstance(gaps, list) and gaps:
+        for gap in gaps:
+            canonical = json.dumps(gap, sort_keys=True)
+            if canonical not in seen:
+                seen.add(canonical)
+                record["gaps"].append(gap)
+        record["gaps_incarnation"] = row.get("incarnation")
+    if type(pending) is int and pending > (record["pending"] or 0):
+        record["pending"] = pending
+    record["undrained"] += [item for item in undrained if item not in record["undrained"]]
+    if row is None and text not in record["unparsed"]:
+        record["unparsed"].append(text)
+    if row is not None:
+        record["last_row"] = row
+    if change:
+        record["pins"].append({"at": time.time(), "old": change[0], "new": change[1]})
+    record["updated_at"] = time.time()
+    conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", (key, json.dumps(record)))
+
+
 # Runnable Queued Send now rows. Keep this text identical in the partial index
 # and queued_send_now's drain; CASE keeps unrelated non-JSON kv values writable.
 QUEUED_SEND_NOW_RUNNABLE = (
@@ -4066,7 +4131,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     conn.execute("BEGIN IMMEDIATE")
                     old = conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
                     if old and old[0] != value:
-                        self._invalidate_satellite_runtime(conn, old[0])
+                        self._invalidate_satellite_runtime(conn, old[0], value)
                 conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (key, value))
 
         await self.submit(_op)
@@ -4769,9 +4834,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return value
 
     @staticmethod
-    def _invalidate_satellite_runtime(conn, previous_target=None):
+    def _invalidate_satellite_runtime(conn, previous_target=None, new_target=None):
         # Keep diagnostic fields on a reboot or pin change. Removing the
         # generation also prevents an older in-flight completion from publishing.
+        # Carry each row's known debt first, in this same transaction.
+        for key, raw in conn.execute("SELECT k, v FROM kv WHERE k GLOB 'event_push.runtime.*'").fetchall():
+            carry_satellite_obligation(conn, key[len("event_push.runtime."):], raw,
+                                       None if new_target is None else (previous_target, new_target))
         conn.execute("""
             UPDATE kv SET v=json_remove(json_set(v, '$.admitted', json('false')), '$.observation_generation')
             WHERE k GLOB 'event_push.runtime.*' AND json_valid(v)
@@ -8518,23 +8587,29 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 row = conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
                 try:
                     previous = json.loads(row[0]) if row else {}
-                except (TypeError, ValueError):
-                    previous = {}
+                except (TypeError, ValueError, RecursionError):
+                    previous = None
                 if not isinstance(previous, dict):
-                    previous = {}
+                    previous = None
                 target = conn.execute("SELECT v FROM kv WHERE k=?", (EVENT_PUSH_TARGET_SHA_KEY,)).fetchone()
                 valid_pid = pid if type(pid) is int and pid > 0 else None
                 pin = target[0] if target else ""
                 version_matches = version_ok and (not pin or pin == sha)
                 # Reuse this generation across matching pushes. Completing any
                 # of them may add useful events, even when their acks overlap.
-                same = (version_matches and previous.get("target_sha") == pin
+                same = (version_matches and previous is not None and previous.get("target_sha") == pin
                         and previous.get("sha") == sha and previous.get("pid") == valid_pid
                         and previous.get("incarnation") == incarnation and previous.get("observation_generation"))
                 now = time.time()
                 if same:
                     runtime = previous
                 else:
+                    # A replacement drops the last completed report: carry its debt first.
+                    gaps = (previous or {}).get("recovery_gaps")
+                    pending = (previous or {}).get("recovery_pending")
+                    if row and (previous is None or (isinstance(gaps, list) and gaps)
+                                or (type(pending) is int and pending > 0)):
+                        carry_satellite_obligation(conn, host, row[0])
                     runtime = {"sha": sha, "pid": valid_pid, "incarnation": incarnation,
                                "target_sha": pin, "observation_generation": uuid.uuid4().hex if version_matches else None,
                                "admitted": False, "observed_at": iso_now(), "observed_at_epoch": now,

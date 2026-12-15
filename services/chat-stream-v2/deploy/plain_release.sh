@@ -142,11 +142,34 @@ try:
     result = json.loads(sys.argv[2].splitlines()[-1])
 except (ValueError, IndexError):
     result = {}
+result = result if isinstance(result, dict) else {}
 rc = int(sys.argv[1])
-# PARTIAL passes only for offline optional hosts; a quota-limited canary skipped the zero-gaps proof.
-partial = rc == 2 and result.get("status") == "PARTIAL" and not result.get("quota_exhausted")
-status = "PASS" if rc == 0 else "PARTIAL" if partial else "failed"
-print(status, *(["pending:", *result["pending"]] if result.get("pending") else []))
+# Required peers are proven or the tool failed. Optional peers never decide the release,
+# but each must be explicitly delivered, pending or failed; anything else is a failure.
+# A quota-limited canary skipped the zero-gaps proof.
+PENDING = {"behind", "admitted_undelivered", "open_obligation", "never_observed"}
+FAILED = {"new_gaps_on_pin", "contradictory"}
+opt, reasons = result.get("optional"), result.get("reasons")
+explicit = optional = False
+if isinstance(opt, dict) and isinstance(reasons, dict):
+    pend, fail, done = opt.get("pending"), opt.get("failed"), opt.get("delivered")
+    if isinstance(pend, list) and isinstance(fail, dict) and isinstance(done, list):
+        hosts = [*pend, *fail, *done]
+        explicit = (all(isinstance(h, str) and h for h in hosts) and len(set(hosts)) == len(hosts)
+                    and set(hosts) == set(reasons) and all(reasons[h] in PENDING for h in pend)
+                    and all(fail[h] in FAILED and reasons[h] == fail[h] for h in fail)
+                    and all(reasons[h] == "delivered" for h in done)
+                    and result.get("recovery_required") == [h for h in pend if reasons[h] == "open_obligation"]
+                    and result.get("pending") == [*pend, *fail] and isinstance(result.get("obligations"), dict)
+                    and set(result["obligations"]) == set(reasons)  # null: no record; delivered needs null
+                    and all(result["obligations"][h] is None for h in done)
+                    and not result.get("quota_exhausted"))
+        optional = bool(pend or fail)
+bare_rollback = rc == 0 and result.get("action") == "rollback" and "status" not in result
+status = ("PASS" if bare_rollback or (rc == 0 and explicit and not optional and result.get("status") == "PASS")
+          else "PARTIAL" if rc == 2 and explicit and optional and result.get("status") == "PARTIAL" else "failed")
+print(status, *(["pending:", *result["pending"]] if result.get("pending") else []),
+      *(f"{host}={reason}" for host, reason in (reasons.items() if isinstance(reasons, dict) else ())))
 print(json.dumps({**result, "status": status, "exit_code": rc}))
 ' "$rc" "$out")
   summary=${PIN_RECORD%%$'\n'*} PIN_RECORD=${PIN_RECORD#*$'\n'}

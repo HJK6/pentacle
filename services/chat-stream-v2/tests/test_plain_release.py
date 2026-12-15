@@ -285,6 +285,9 @@ if pathlib.Path(sys.argv[1]).name == 'event_push_pin.py':
         import signal
         os.kill(os.getppid(), signal.SIGINT)
         sys.exit(130)
+    if 'FIXTURE_PIN_RESULT' in os.environ:  # a fixed tool result, to exercise the release's strict parse
+        print(os.environ['FIXTURE_PIN_RESULT'])
+        sys.exit(int(os.environ['FIXTURE_PIN_RC']))
     service = pathlib.Path(sys.argv[1]).resolve().parents[1]
     sys.path[:0] = [str(service), str(service.parent)]
     import importlib.util, time
@@ -1567,3 +1570,99 @@ def test_quota_only_partial_is_a_pin_failure_without_the_zero_gaps_proof(rig, tm
     assert result.returncode == 8 and "peer pin failed" in result.stdout, result
     pin = only_record(records)["pin"]
     assert pin["status"] == "failed" and pin["quota_exhausted"]
+
+
+def obligation(db, host):
+    import sqlite3
+    row = sqlite3.connect(db).execute("SELECT v FROM kv WHERE k=?", ("event_push.obligation." + host,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_awake_gapped_optional_peer_never_vetoes_and_its_gaps_are_carried(rig, tmp_path, dry):
+    import time
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path, peers=("peer-a", "laptop"),
+                                                                optional=("laptop",))
+    gaps = [{"stream_id": "laptop:placeholder", "reason": "source_file_replaced"}]
+    store_kv(db, [("event_push.runtime.laptop", json.dumps({
+        "sha": shas["prior"], "target_sha": shas["prior"], "incarnation": "laptop-boot", "admitted": True,
+        "observation_generation": "g1", "observed_at": "fixture", "observed_at_epoch": time.time(),
+        "useful_events": 0, "recovery_pending": 0, "recovery_gaps": gaps}))])
+    result = invoke(env, shas["target"], *(["--dry-run"] if dry else []))
+    if dry:  # the dry run stays read-only
+        assert result.returncode == 0 and obligation(db, "laptop") is None, result
+        assert store_kv(db)[PIN_KEYS[0]] == shas["prior"]
+        return
+    assert result.returncode == 0 and "laptop=open_obligation" in result.stdout, result
+    assert store_kv(db)[PIN_KEYS[0]] == shas["target"]
+    pin = only_record(records)["pin"]
+    assert pin["status"] == "PARTIAL" and pin["reasons"] == {"laptop": "open_obligation"}
+    assert pin["recovery_required"] == ["laptop"] and pin["obligations"]["laptop"]["gaps"] == 1
+    assert (obligation(db, "laptop") or {}).get("gaps") == gaps
+
+
+def _partial(target, **change):
+    result = {"action": "stage", "status": "PARTIAL", "readback": target, "target_sha": target,
+              "pending": ["laptop"], "quota_exhausted": [], "recovery_required": [], "obligations": {"laptop": None},
+              "optional": {"pending": [], "failed": {"laptop": "contradictory"}, "delivered": []},
+              "reasons": {"laptop": "contradictory"}}
+    return {**result, **change}
+
+
+RECORD_ENTRY = {"sha256": "0" * 64, "gaps": 0, "undrained": 0, "unparsed": 0, "pins": 1, "pending": None}
+
+
+def _open(target, entry):
+    return _partial(target, reasons={"laptop": "open_obligation"}, recovery_required=["laptop"],
+                    optional={"pending": ["laptop"], "failed": {}, "delivered": []}, obligations=entry)
+
+
+def _delivered(target, entry):
+    return _partial(target, status="PASS", pending=[], reasons={"laptop": "delivered"}, obligations=entry,
+                    optional={"pending": [], "failed": {}, "delivered": ["laptop"]})
+
+
+@pytest.mark.parametrize("case, rc, expect", [
+    ("optional_failure_is_explicit", 2, "PARTIAL"),
+    ("no_optional_block", 2, "failed"),
+    ("unknown_reason", 2, "failed"),
+    ("recovery_required_mismatch", 2, "failed"),
+    ("pending_mismatch", 2, "failed"),
+    ("quota", 2, "failed"),
+    ("pass_with_pending", 0, "failed"),
+    ("partial_status_pass", 2, "failed"),
+    ("open_obligation_before_any_record", 2, "PARTIAL"),  # e.g. undrained rows that appeared after the move
+    ("open_obligation_missing_entry", 2, "failed"),
+    ("delivered_without_record", 0, "PASS"),
+    ("delivered_with_record", 0, "failed"),
+    ("delivered_missing_entry", 0, "failed"),
+])
+def test_pin_result_parse_is_strict_and_optional_failures_stay_visible(rig, tmp_path, case, rc, expect):
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path, peers=("peer-a", "laptop"),
+                                                                optional=("laptop",))
+    target = shas["target"]
+    result = {
+        "optional_failure_is_explicit": _partial(target),
+        "no_optional_block": {k: v for k, v in _partial(target).items() if k != "optional"},
+        "unknown_reason": _partial(target, reasons={"laptop": "asleep"},
+                                   optional={"pending": [], "failed": {"laptop": "asleep"}, "delivered": []}),
+        "recovery_required_mismatch": _partial(target, recovery_required=["laptop"]),
+        "pending_mismatch": _partial(target, pending=[]),
+        "quota": _partial(target, quota_exhausted=[{"class": "untested", "reason": "quota_exhausted"}]),
+        "pass_with_pending": _partial(target, status="PASS"),
+        "partial_status_pass": _partial(target, status="PASS"),
+        "open_obligation_before_any_record": _open(target, {"laptop": None}),
+        "open_obligation_missing_entry": _open(target, {}),
+        "delivered_without_record": _delivered(target, {"laptop": None}),
+        "delivered_with_record": _delivered(target, {"laptop": RECORD_ENTRY}),
+        "delivered_missing_entry": _delivered(target, {}),
+    }[case]
+    env.update(FIXTURE_PIN_RESULT=json.dumps(result), FIXTURE_PIN_RC=str(rc))
+    run = invoke(env, target)
+    pin = only_record(records)["pin"]
+    if expect != "failed":
+        assert run.returncode == 0 and f"laptop={result['reasons']['laptop']}" in run.stdout, run
+        assert pin["status"] == expect and pin["optional"] == result["optional"]
+    else:
+        assert run.returncode == 8 and "peer pin failed" in run.stdout, run
+        assert pin["status"] == "failed"

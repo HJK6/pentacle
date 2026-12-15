@@ -284,11 +284,11 @@ def test_required_satellite_not_pushing_now_refuses_before_stage(tmp_path, monke
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('optional', [False, True])
-def test_online_satellite_with_recovery_gaps_refuses_before_stage(tmp_path, monkeypatch, optional):
-    """It refuses to self-update while gapped, and a moved pin would refuse its pushes."""
+def test_online_required_satellite_with_recovery_gaps_refuses_before_stage(tmp_path, monkeypatch):
+    """It refuses to self-update while gapped, and a moved pin would refuse its pushes.
+    An optional host never vetoes; its gaps are carried (test_event_push_obligation_carry)."""
     monkeypatch.setattr(event_push_pin, 'SATELLITE_HOSTS', ('workstation',))
-    monkeypatch.setattr(event_push_pin, 'OPTIONAL_SATELLITE_HOSTS', ('workstation',) if optional else ())
+    monkeypatch.setattr(event_push_pin, 'OPTIONAL_SATELLITE_HOSTS', ())
     monkeypatch.setattr(event_push_pin, '_load_gate_evidence', lambda path, sha: {'sha': sha})
     async def run():
         db = str(tmp_path / 'sessions.db')
