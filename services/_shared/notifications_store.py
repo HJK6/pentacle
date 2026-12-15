@@ -50,7 +50,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .question_card import is_secret_card
+from .question_card import QUESTION_SKIP_TEXT, is_secret_answer_text, is_secret_card
 from .notification_errors import ErrorNotificationMixin, init_schema as init_error_schema
 
 
@@ -617,8 +617,8 @@ def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> 
     if secret and answer.get("text") is not None:
         # A secret question has no text box: its one text answer is the daemon's own "Saved as <name>"
         # (the daemon refuses every client text before it reaches this store).
-        if not isinstance(answer["text"], str) or not answer["text"].strip():
-            raise InvalidNotification("answer text must be non-empty")
+        if not is_secret_answer_text(answer["text"]):
+            raise InvalidNotification("a secret question takes only the skip or Saved as <name>")
         return {**answer, "selections": [], "note": None}
     note = answer.get("note")
     if note is not None and not isinstance(note, str):
@@ -641,6 +641,8 @@ def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> 
         raise InvalidNotification("text is only valid for free_text questions")
     if custom_text is not None:
         envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
+        if secret and custom_text != QUESTION_SKIP_TEXT:
+            raise InvalidNotification("a secret question takes only the skip or Saved as <name>")
         if envelope.get("allow_custom") is not True and not secret:
             raise InvalidNotification("custom_text is not allowed for this question")
         if response_mode not in {"single_choice", "multi_choice"}:

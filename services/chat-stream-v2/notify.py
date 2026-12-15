@@ -1409,6 +1409,11 @@ class Notify:
 
     async def _prompt_answer(self, msg: dict, request_id: str) -> dict:
         qid = str(msg.get("question_id") or "")
+        if msg.get("custom_text") == QUESTION_SKIP_TEXT and msg.get("text") is None and not any(
+                msg.get(key) is not None for key in ("note", "value", "selections")):
+            # A secret card's Skip as the web sends it. Every other custom_text stays refused below.
+            if _is_secret_question(await self._db.call("get_agent_question", qid)):
+                msg = {**{k: v for k, v in msg.items() if k != "custom_text"}, "text": QUESTION_SKIP_TEXT}
         invalid = self._answer_payload_error(msg, request_id, qid, self._prompt_error)
         if invalid is not None:
             return invalid

@@ -258,13 +258,26 @@ def _secret_object(value: Any, field: str, *, required: Iterable[str], optional:
         raise CardFormatError(field=exc.field, rule=rule, message=exc.message) from None
 
 
+def valid_secret_name(name: Any) -> bool:
+    """A secret's name: one to four parts joined by /, each matching SECRET_NAME_PART."""
+    parts = name.split("/") if isinstance(name, str) else []
+    return bool(parts) and len(parts) <= SECRET_NAME_PARTS_MAX and all(
+        SECRET_NAME_PART.fullmatch(part) for part in parts)
+
+
+SAVED_AS = "Saved as "
+
+
+def is_secret_answer_text(text: Any) -> bool:
+    """The only text a secret question may carry: the shared skip, or the daemon's own `Saved as <name>`."""
+    return isinstance(text, str) and (
+        text == QUESTION_SKIP_TEXT or (text.startswith(SAVED_AS) and valid_secret_name(text[len(SAVED_AS):])))
+
+
 def _secret(value: Any) -> None:
     field = "card.secret"
     _secret_object(value, field, required=("name", "used_by", "fields"))
-    name = value["name"]
-    parts = name.split("/") if isinstance(name, str) else []
-    if (not parts or len(parts) > SECRET_NAME_PARTS_MAX
-            or not all(SECRET_NAME_PART.fullmatch(part) for part in parts)):
+    if not valid_secret_name(value["name"]):
         _fail(f"{field}.name", "secret_name",
               "must be lower-case words joined by - and up to four parts joined by /")
     _secret_text(value["used_by"], f"{field}.used_by", SECRET_USED_BY_MAX)

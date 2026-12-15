@@ -311,3 +311,96 @@ async def test_the_rejection_log_never_quotes_an_action_kind_it_does_not_know(tm
         Notify._log_notification_rejection("notification.resolve", {"error_code": "notification_invalid"},
                                            {"action_kind": value, "type": "notification.resolve"})
     assert not any(value in record.getMessage() for record in caplog.records)
+
+
+# -- repair 1: M5 (prompt.answer takes the skip as custom_text) and M6 (the store's own check) ----------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth", [OPERATOR, SEAT_RELAY], ids=["operator", "seat-relay"])
+async def test_prompt_answer_takes_the_skip_as_custom_text_on_a_secret_question(tmp_path, auth):
+    async with fixture(tmp_path, host="fixture") as env:
+        nid = await _secret(env)
+        reply = await _answer(env[0], "q-secret", auth, custom_text=QUESTION_SKIP_TEXT)
+        assert reply["type"] == "prompt.answer.ok", reply
+        assert f"custom_text={QUESTION_SKIP_TEXT}" in _answer_block(await _deliver(env, nid))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    lambda v: {"custom_text": v},
+    lambda v: {"custom_text": QUESTION_SKIP_TEXT + v},
+    lambda v: {"custom_text": QUESTION_SKIP_TEXT, "text": v},
+    lambda v: {"custom_text": QUESTION_SKIP_TEXT, "note": v},
+    lambda v: {"custom_text": QUESTION_SKIP_TEXT, "selections": ["none"]},
+    lambda v: {"custom_text": [v]},
+], ids=["other", "skip-plus", "with-text", "with-note", "with-selection", "list"])
+async def test_every_other_custom_text_on_prompt_answer_stays_refused(tmp_path, caplog, fields):
+    value = canary()
+    caplog.set_level(logging.DEBUG)
+    async with fixture(tmp_path, host="fixture") as env:
+        await _secret(env)
+        reply = await _answer(env[0], "q-secret", OPERATOR, **fields(value))
+        assert reply["type"] == "prompt.error" and value not in json.dumps(reply), reply
+        question = await env[0]._db.call("get_agent_question", "q-secret")
+        assert question["state"] == "open" and question["answer"] is None
+    assert not any(value in r.getMessage() for r in caplog.records)
+    assert value.encode() not in _everything_the_daemon_wrote(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_custom_text_on_prompt_answer_is_still_refused_for_an_ordinary_question(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify, _q, _c, _p, _s, store = env
+        row = await store.fetch_session("fixture", "v2-test")
+        case = {"title": "T", "body": "B", "response_mode": "single_choice",
+                "options": [{"label": "Yes", "value": "yes"}], "card": None}
+        await notify.prompt(_ask(case, "q-plain", typed=False, producer="fixture:v2-test",
+                                 generation=row["session_generation"]))
+        reply = await _answer(notify, "q-plain", OPERATOR, custom_text=QUESTION_SKIP_TEXT)
+        assert reply["error_code"] == "prompt_invalid"
+
+
+async def _store_resolve(notify, nid, **fields):
+    from _shared.notifications_store import InvalidNotification  # noqa: F401
+    provenance = {"by": "operator", "actor_class": "direct_operator", "actor_verified": True}
+    return await notify._db.call("resolve_notification", nid, action_kind="resolved", by="operator",
+                                 actor_provenance=provenance, **fields)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    lambda v: {"selections": [], "text": v},
+    lambda v: {"selections": [], "text": "Saved as " + v},
+    lambda v: {"selections": [], "text": "Saved as cloudflare/api-token " + v},
+    lambda v: {"selections": [], "text": "Saved as Bad Name"},
+    lambda v: {"selections": [], "text": "Saved as a/b/c/d/e"},
+    lambda v: {"selections": [], "text": "saved as cloudflare/api-token"},
+    lambda v: {"selections": [], "text": QUESTION_SKIP_TEXT + v},
+    lambda v: {"custom_text": v},
+    lambda v: {"custom_text": "Saved as cloudflare/api-token"},
+], ids=["text", "saved-as-junk", "saved-as-tail", "saved-as-space", "saved-as-five-parts", "lower-case",
+        "skip-plus", "custom-other", "custom-saved-as"])
+async def test_the_store_itself_refuses_any_text_on_a_secret_question_but_the_skip_and_saved_as(tmp_path, fields):
+    from _shared.notifications_store import InvalidNotification
+    value = canary()
+    async with fixture(tmp_path, host="fixture") as env:
+        nid = await _secret(env)
+        with pytest.raises(InvalidNotification) as raised:
+            await _store_resolve(env[0], nid, **fields(value))
+        assert value not in str(raised.value)
+        assert (await env[0]._db.call("get_agent_question", "q-secret"))["state"] == "open"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    {"selections": [], "text": "Saved as cloudflare/api-token"},
+    {"selections": [], "text": "Saved as a/b-c/d/e0"},
+    {"selections": [], "text": QUESTION_SKIP_TEXT},
+    {"custom_text": QUESTION_SKIP_TEXT},
+])
+async def test_the_store_takes_the_skip_and_the_daemons_own_saved_as(tmp_path, fields):
+    async with fixture(tmp_path, host="fixture") as env:
+        nid = await _secret(env)
+        record = await _store_resolve(env[0], nid, **fields)
+        assert record["state"] == "resolved"
