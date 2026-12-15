@@ -152,6 +152,8 @@ export type PentacleTranscriptItem = {
   // sendState (which stays tied to the client-side hold).
   providerQueued?: boolean;
   eventKey?: string;
+  /** Immutable sequence assigned by the daemon to this transcript event. */
+  daemonSeq?: number;
   optimisticId?: string;
   correlatedDaemonSeq?: number | null;
   messageId?: string;
@@ -1814,6 +1816,7 @@ function buildSessionTranscriptRows(
       displayRule: item.displayRule,
       ...(item.disclosure ? { disclosure: item.disclosure } : {}),
       eventKey: renderEventKey(event.stream_id, authoritativeSeq, event.optimistic_id),
+      ...(Number.isSafeInteger(event.daemon_seq) && event.daemon_seq > 0 ? { daemonSeq: event.daemon_seq } : {}),
       optimisticId: event.optimistic_id,
       correlatedDaemonSeq: event.correlatedDaemonSeq,
       ...(event.event_id || event.message_id
