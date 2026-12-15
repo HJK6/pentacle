@@ -384,6 +384,8 @@ async function refreshJourney(ctx) {
     const newer = await stageFixture(scratch, { generation: 'b', additional: false });
     await wait(ctx, `!!document.querySelector('.design-tile[title="Delivery update"] .design-unread')`, 'new design appears on Home', 15000);
     rollback({ library, project, revision: first });
+    // The server notices a selection change on its next scan; open the board once it lists the first version.
+    await wait(ctx, `fetch('/api/designs').then(r => r.json()).then(c => c.projects.some(p => p.id === ${JSON.stringify(project)} && p.sync === 'verified' && p.revision_id === ${JSON.stringify(first)}))`, 'first version listed again', 15000);
     await open(ctx, design + route + '/' + prototype);
     await activeFrame(ctx);
     const camera = await session.eval(cameraExpression);
