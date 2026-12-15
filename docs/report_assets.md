@@ -36,6 +36,7 @@ Required rules:
 - Every block has a unique stable `id`. Prefer keeping the same id for the same logical paragraph/list/table/callout, and give new content a new id.
 - Comments are lightweight, per-revision feedback and do **not** carry across revisions: re-publishing an `asset_id` clears the prior comments (a revision is a fresh document). Within a single revision, if a commented block disappears before you re-publish, Pentacle shows the comment in the unanchored bucket with the saved excerpt.
 - Payloads share the normal asset body cap and must not embed images.
+- Every row has a `revision`: 1 when first published, one more on each publish of the same row, and unchanged by the review status or the read mark. `asset.get`, `asset.list` and the asset update broadcast return it.
 
 ## Vocabulary
 
@@ -107,6 +108,8 @@ agent-orch asset comments resolve <asset_id> <comment_id> --note "addressed in v
 ```
 
 The agent then **regenerates the report** — re-publishing the same `asset_id` (which **clears** the prior comments — a revision is a fresh document) or publishing a new one — and the operator re-comments if needed. There is no Approve step, and no review status the operator manages. Closing a report's tab **deletes** the asset and its comments (and closes any pop-out of it); closing the chat never deletes an asset.
+
+A report that needs the operator's decision is asked as a report review card (`agent-orch prompt ask --kind review --subkind report --report-asset <asset_id>`, see [Typed question cards](typed_question_cards.md#report-review)): accept, reject with a reason, or comment and submit feedback. While that card is open the row cannot be deleted (`report_card_open`), and publishing it again clears the card and tells the asking seat.
 
 ## Spec-Anchored Reports
 

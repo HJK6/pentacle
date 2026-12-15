@@ -16,17 +16,18 @@ An operator question is a title, a body and up to five options. A **typed card**
 |---|---|
 | `v` | the integer 1, required |
 | `kind` | required: `approval`, `decision`, `action`, `input`, `check` or `review` |
-| `subkind` | optional. `approval`: `spend`, `send`, `limit`, `permission`, `routine`. `action`: `code`. Not on other kinds |
+| `subkind` | optional. `approval`: `spend`, `send`, `limit`, `permission`, `routine`. `action`: `code`. `review`: `report`. Not on other kinds |
 | `recommended` | optional option `value`; `single_choice` only; not on `check`, `review` or subkind `routine`. Clients mark and preselect it |
 | `deadline` | optional, one line, 60 |
 | `blocks` | optional, up to 6, shown between the title and the answer area in the given order |
 | `blocks_after` | optional, up to 2 `text` blocks, shown after the options |
 | `input` | required on `input`; allowed on `action` with subkind `code`; not elsewhere |
-| `design` | required on `review`; not elsewhere |
+| `design` | required on `review` without subkind `report`; not elsewhere |
+| `report` | required on `review` with subkind `report`; not elsewhere |
 
 Types are strict: numbers are finite JSON numbers (not strings or booleans), every list holds the stated count, text is a single trimmed non-empty line, and a key not listed is refused. Limits count Unicode code points.
 
-Kind rules: `input` uses `free_text` and no options; every other kind uses `single_choice` (`decision` may use `multi_choice`, without `recommended`); `routine` has exactly two options; `review` has exactly one, the approval; an `action` without `input` gives its done option first.
+Kind rules: `input` uses `free_text` and no options; every other kind uses `single_choice` (`decision` may use `multi_choice`, without `recommended`); `routine` has exactly two options; `review` has exactly one, the approval, and a report review exactly three, `accept`, `reject` and `feedback` in that order, without `recommended`; an `action` without `input` gives its done option first.
 
 ## Blocks
 
@@ -61,9 +62,23 @@ With a `card`, an option key outside these is refused. Without one, extra option
 
 `design` (review): `{project_id, design_id, revision_id, label, screens}`. Ids follow the Design id rule `^[a-z0-9][a-z0-9-]{0,79}$`; `revision_id` is 64 hex; `label` 24 (for example `revision 3`); `screens` is 1–12 of `{view_id, title 60, blob, w, h}`, all from the one revision named, each `view_id` once. An ask that includes `design.current` is refused. On every delivery the daemon adds `card.design.current`: `true` when the Design library's selected revision for `project_id` on the daemon host equals `revision_id`, `false` when it differs, `null` when the library cannot be read (root: `PENTACLE_DESIGN_LIBRARY_ROOT`, else `~/agent-workspace/design-library`, file `projects/<project_id>/current.json`). A `project_id` outside the Design id rule gives `null` without any read. It is computed when the question is serialised and never stored; it is the only key a client receives that the ask did not carry.
 
+## Report review
+
+`report` (review, subkind `report`): `{asset_id, stream_id, revision, title}`. `asset_id` follows the asset id rule (trimmed, up to 512); `stream_id` is the publisher's `host:session`, which with `asset_id` names one report row; `revision` is the row's publication (a positive integer, see [Report Assets](report_assets.md#publish-contract)); `title` is the report's title, 80. The body stays complete on its own, so a client without the card shows the body and the three options.
+
+When the question is asked, the daemon checks the row the card names; these checks do not run on delivery, so a later publish never hides a card. Rules: `report_missing` (no such row on this host), `report_not_report` (the row is not a `report`), `report_unauthorized` (the asking seat, the producer named on the question, neither owns the row nor shares its `spec_id`: the rule by which it later reads the comments), `report_stale` (`revision` is not the current publication), `report_card_open` (another open question, Later included, names the same row; the message names it). An identical replay of an ask the daemon holds returns the stored question without the checks.
+
+While the card is open:
+
+- Publishing the row again clears the question, so it leaves every client as a question closed elsewhere does, and queues one line to the asking seat through the outbox that carries the snooze notice: `[notification.superseded] notification_id=<id> asset_id=<asset_id> revision=<new revision>`. That publication's comments are gone; ask a new card.
+- An answer for a card whose `revision` is no longer current is refused with `report_stale`, and nothing reaches the asker.
+- `asset.delete` of the row is refused with `report_card_open` and the question's `question_id` and `title`. Once the question is answered, skipped or cleared, delete works as before.
+
+Answers use the usual transport: Accept is `selections: ['accept']`; Reject is `selections: ['reject']` with the reason as `custom_text`; Submit feedback is `selections: ['feedback']` with `custom_text` `<n> comments` (`1 comment`). The comments stay in the report's comment store: after every answer the asking agent reads `agent-orch asset comments <asset_id> --unresolved` (with `--session <publisher>` when the row is not its own), treats `reject` without a reason as incomplete and text without a selection as feedback in words. Answers never change `review_status`.
+
 ## Refusals
 
-A violation is refused at ask time with the existing `QuestionFormatError` shape (`field`, `rule`, `message`, `limit`, `actual`); the command applies the same checks first and prints them. Rules begin `card_`, `option_` or `design_`; a missing blob is `card_blob_missing`. This validates the new field only: a question without `card` is accepted exactly as before, and a `card` key, which used to be kept without being read, is now checked. A card already stored that does not pass is not served; clients get the question without `card`.
+A violation is refused at ask time with the existing `QuestionFormatError` shape (`field`, `rule`, `message`, `limit`, `actual`); the command applies the same checks first and prints them. Rules begin `card_`, `option_`, `design_` or `report_`; a missing blob is `card_blob_missing`. This validates the new field only: a question without `card` is accepted exactly as before, and a `card` key, which used to be kept without being read, is now checked. A card already stored that does not pass is not served; clients get the question without `card`.
 
 ## Answers do not change
 
@@ -95,13 +110,16 @@ A retry with the same time and a clear (`until: null`) queue nothing. A notice i
 agent-orch prompt ask --title … --body … --option … --kind approval --subkind spend --recommended approve
 agent-orch prompt ask … --card-file card.json          # blocks, input; image blocks and option images may give "path"
 agent-orch prompt ask … --kind review --design-project P --design-board B --design-label "revision 3" [--design-view V …]
+agent-orch prompt ask --title … --body … --kind review --subkind report --report-asset A [--report-session host:session]
 ```
 
 `--kind`, `--subkind`, `--recommended` and `--deadline` build a card without blocks. `--card-file` is a JSON `card` object; an `image` block or option image may give `path` (PNG or JPEG) instead of `blob`, and the command uploads it. Flags and file combine; a key given both ways is an error. `--option-json` accepts `group`, `chip`, `entry` and `image`.
 
 `--kind review` reads the board from the Design library on this host and fills `card.design`: with `--design-view` those screens in the order given, otherwise every screen of the board that is not a prototype, in board order (more than 12 fails and says how many). All screens come from one read of the verified current revision; if the selected revision changes while the command is resolving, it fails and nothing is asked. A board under review is not republished while its card is open: close the card, publish, ask again.
 
-The inline fallback printed when the daemon is unreachable keeps today's fields and leaves `card` out.
+`--subkind report --report-asset A` reads the report row on this host's daemon by the rule of `agent-orch asset comments` and fills `card.report` (the row's publisher, current `revision` and title, cut to 80 code points with an ellipsis) and the three options Accept, Reject and Submit feedback; `--option` is refused. Without `--report-session` the asker's own row is read; `--report-session` names a spec-mate's row (give `--spec-id` too). A row the daemon will not return is refused before anything is asked.
+
+The inline fallback printed when the daemon is unreachable keeps today's fields and leaves `card` out; a report review keeps its three options.
 
 ## Examples
 
