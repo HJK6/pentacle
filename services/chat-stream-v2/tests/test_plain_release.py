@@ -112,6 +112,8 @@ def rig(tmp_path):
     shared = src / "services/_shared/provider_cli_release.py"
     shared.parent.mkdir(parents=True, exist_ok=True)
     shared.write_bytes((service.parent / "_shared/provider_cli_release.py").read_bytes())
+    for name in ("spawn_defaults.json", "spawn_profiles.py", ".gitignore"):  # the settings a runtime checkout serves
+        (shared.parent / name).write_bytes((service.parent / "_shared" / name).read_bytes())
     git(src, "add", "services")
     root = commit(src, requirements, "requirements")
     prior = commit(src, "version", "prior")
@@ -311,6 +313,32 @@ if pathlib.Path(sys.argv[1]).name == 'event_push_pin.py':
         return written
     pin.Store.stage_event_push_target_sha = follow(pin.Store.stage_event_push_target_sha)
     pin.Store.rollback_event_push_target_sha = follow(pin.Store.rollback_event_push_target_sha)
+    if 'FIXTURE_PIN_DRIFT' in os.environ:  # the real drift check against what the runtime checkout itself resolves
+        runtime = pathlib.Path(os.environ['PENTACLE_RELEASE_RUNTIME_CHECKOUT']) / 'services/_shared/spawn_profiles.py'
+        rspec = importlib.util.spec_from_file_location('runtime_profiles', runtime)
+        rmod = importlib.util.module_from_spec(rspec)
+        sys.modules['runtime_profiles'] = rmod
+        rspec.loader.exec_module(rmod)
+        live = rmod.resolve_test_profile()
+        from tools import spawn_fleet_smoke
+        class Reached(Exception):
+            pass
+        def canary(command, **kwargs):
+            snapshot = json.loads(pathlib.Path(command[command.index('--test-profile-snapshot') + 1]).read_text())
+            def rpc(payload, expected):
+                if payload['type'] == 'spawn_catalog_get':
+                    return {'type': 'spawn_catalog_get.ok', 'catalog_version': 'fixture', 'test_prompt_profile': live}
+                raise Reached('reached spawn')
+            try:
+                spawn_fleet_smoke.run_cell(command[3], 'codex', 'promptless', rpc=rpc, wait_ready=None,
+                    wait_event=None, verify_teardown=None, test_profile_snapshot=snapshot)
+            except Exception as exc:
+                failure = str(exc)
+            ok = 'reached spawn' in failure
+            return subprocess.CompletedProcess(command, 0 if ok else 1, json.dumps(
+                {'ok': ok, 'status': 'PASS' if ok else 'FAIL', 'failures': [] if ok else [failure], 'untested': []}), failure)
+        pin.subprocess.run = canary
+        sys.exit(pin.main(sys.argv[2:]))
     quota = [{'class': 'untested', 'reason': 'quota_exhausted'}] if 'FIXTURE_PIN_QUOTA' in os.environ else []
     pin.subprocess.run = lambda command, **kwargs: subprocess.CompletedProcess(command, 2 if quota else 0, json.dumps(
         {'ok': not quota, 'status': 'UNTESTED' if quota else 'PASS', 'failures': [], 'untested': quota}), '')
@@ -1461,6 +1489,22 @@ def test_release_moves_the_peer_pin_last(rig, tmp_path):
     record = only_record(records)
     assert record["exit_code"] == 0 and record["pin"]["status"] == "PASS"
     assert record["pin"]["readback"] == shas["target"]
+
+
+def test_release_pin_resolves_the_test_profile_with_the_runtime_checkout_settings(rig, tmp_path):
+    """The tooling tree has no host-local settings file; the runtime checkout the daemon serves from does."""
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
+    local = rt / "services/_shared/spawn_defaults.local.json"
+    local.write_text(json.dumps({"schema_version": 1, "max_live_seats_per_commissioner": 5}))
+    assert not (DEPLOY.parent.parent / "_shared/spawn_defaults.local.json").exists()
+    env["FIXTURE_PIN_DRIFT"] = "1"
+    result = invoke(env, shas["target"])
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    assert store_kv(db)[PIN_KEYS[0]] == shas["target"]
+    [call] = json.loads(state.read_text())["pin_calls"]
+    assert call["argv"][-2:] == ["--runtime-settings-dir", str(rt / "services/_shared")]
+    assert only_record(records)["pin"]["status"] == "PASS"
+    assert git(rt, "status", "--porcelain") == ""
 
 
 def test_no_satellites_means_no_pin_and_no_evidence(rig, tmp_path):
