@@ -1028,3 +1028,60 @@ def test_bootstrap_capture_cannot_land_on_successor_generation():
     asyncio.run(presence.refresh_active_working())
     assert sessions.get(sid)["working"] is True
     assert blocker.checked_calls == 2
+
+
+def _primed_idle_seat_with_clock():
+    """An observed, idle remote seat (its one priming capture already ran)."""
+    from datetime import datetime, timedelta, timezone
+
+    start = datetime(2026, 12, 15, 7, 24, 0, tzinfo=timezone.utc)
+    sid, sessions, tmux, hosts, presence, frames = _cold_generation_presence()
+    sessions._inv[sid]["created_at"] = start.isoformat()
+    clock = {"ms": int(start.timestamp() * 1000) + 60_000}
+    presence._now_ms = lambda: clock["ms"]
+    asyncio.run(presence.refresh_active_working())
+    assert tmux.checked_calls == 1 and sessions.get(sid)["working"] is False
+
+    def deliver(kind):
+        at = datetime.fromtimestamp(clock["ms"] / 1000, timezone.utc) - timedelta(seconds=1)
+        sessions.apply_genuine_activity_event(sid, {
+            "kind": kind, "timestamp": at.isoformat().replace("+00:00", "Z"),
+            "text": "brief", "raw": {"from_stream_id": "thoth:v2-lead", "tell_id": "t"},
+        })
+    return sid, sessions, tmux, presence, clock, deliver
+
+
+@pytest.mark.parametrize("kind", ["TELL", "THINKING"])
+def test_tell_started_turn_enters_fast_capture_without_genuine_activity(kind):
+    # spec_pentacle__tell_turn_capture_cadence_2026_12: a turn started by an
+    # agent tell (thinking, then text, no tool) records no genuine activity
+    # until its text lands, so it read idle the whole turn. Any recorded event
+    # within the active window now makes the seat hot.
+    sid, sessions, tmux, presence, clock, deliver = _primed_idle_seat_with_clock()
+    deliver(kind)
+    assert not sessions.get(sid).get("genuine_activity_at")
+    assert sessions.get(sid).get("last_event_at")
+    tmux.preview = "ready\n❯\nWorking (2s · thinking)\n"
+    asyncio.run(presence.refresh_active_working())
+    assert tmux.checked_calls == 2
+    assert sessions.get(sid)["working"] is True
+
+
+def test_seat_without_recent_event_stays_off_fast_capture():
+    sid, sessions, tmux, presence, clock, deliver = _primed_idle_seat_with_clock()
+    for _ in range(3):
+        clock["ms"] += 1000
+        asyncio.run(presence.refresh_active_working())
+    assert tmux.checked_calls == 1
+
+
+def test_recent_event_window_ends_after_active_ttl():
+    sid, sessions, tmux, presence, clock, deliver = _primed_idle_seat_with_clock()
+    deliver("TELL")
+    ttl_ms = int(presence.cfg.working_active_ttl_s * 1000)
+    clock["ms"] += ttl_ms - 2000  # event is ttl - 1 s old: still hot
+    asyncio.run(presence.refresh_active_working())
+    assert tmux.checked_calls == 2
+    clock["ms"] += 2000  # event is ttl + 1 s old and the capture read idle
+    asyncio.run(presence.refresh_active_working())
+    assert tmux.checked_calls == 2
