@@ -1187,7 +1187,8 @@ try {
 
   // secret.put: the values of a secret entry card, to the daemon's store. Nothing here logs the payload.
   secretPut({ question_id, values } = {}) {
-    return this.sendCommand({ type: 'secret.put', question_id, values }, 'secret.put');
+    // The store writes can be slow; a reply that never comes leaves the outcome unknown, not failed.
+    return this.sendCommand({ type: 'secret.put', question_id, values }, 'secret.put', { timeoutMs: 90000 });
   }
 
   notificationResolve(args) {

@@ -26,7 +26,9 @@ const SECRET_ERRORS = {
   secret_write_failed: 'The secret store did not take it. Nothing was saved; try again.',
   secret_record_failed: 'It was saved but the card could not be answered. Try again.',
   unavailable: 'Saving is unavailable here.',
-  failed: 'It was not saved. Try again.',
+  // No reply: the daemon may still have saved it and answered the card.
+  timed_out: 'No reply came back, so it may or may not be saved. If the card stays open, try again.',
+  failed: 'No reply came back, so it may or may not be saved. If the card stays open, try again.',
 };
 
 function text(value) {

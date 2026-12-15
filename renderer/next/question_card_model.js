@@ -129,12 +129,12 @@ function isSecretCard(card) {
   return card?.kind === 'input' && card.subkind === 'secret' && !!card.secret;
 }
 
-// The values Save sends, one trimmed line per field, or null while a field is empty.
+// The values Save sends, exactly as typed, or null while a field is blank.
 function secretValues(card, values) {
   const out = {};
   for (const field of card.secret.fields) {
-    const value = typeof values?.[field.id] === 'string' ? values[field.id].trim() : '';
-    if (!value) return null;
+    const value = typeof values?.[field.id] === 'string' ? values[field.id] : '';
+    if (!value.trim()) return null;
     out[field.id] = value;
   }
   return out;

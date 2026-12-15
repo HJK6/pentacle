@@ -202,7 +202,7 @@ test('a refused save keeps the card and its values with fixed words, never the t
   unknown.type(unknown.field('token'), value);
   unknown.save().click();
   await until(() => !unknown.$('#card .nq-secret-error').hidden);
-  assert.equal(unknown.$('#card .nq-secret-error').textContent, 'It was not saved. Try again.');
+  assert.equal(unknown.$('#card .nq-secret-error').textContent, 'No reply came back, so it may or may not be saved. If the card stays open, try again.');
   assert.equal(unknown.document.body.textContent.includes(`transport ${value}`), false);
   assert.equal(unknown.document.body.textContent.includes(`boom ${value}`), false);
 });
@@ -308,4 +308,47 @@ test('a build that cannot read the card draws the body and the one decline, and 
   assert.equal(s.$('#card .nq-secret-field'), null, 'an unreadable card is not drawn as a secret card');
   assert.equal(s.$('#card textarea'), null, 'and has no text field');
   assert.equal(s.$('#card input'), null);
+});
+
+test('a value is sent exactly as typed, spaces kept, and a blank field keeps Save disabled', async t => {
+  const s = setup(t);
+  s.type(s.field('token'), '   ');
+  assert.equal(s.save().disabled, true, 'blank is not a value');
+  const value = ` ${canary()} `;
+  s.type(s.field('token'), value);
+  s.save().click();
+  await flush();
+  assert.deepEqual(s.puts[0].values, { token: value });
+});
+
+// ---------------------------------------------------------------- the web host's bridge
+test('the bridge passes only the question and the name back, and on a refusal only the rule or timed_out', async () => {
+  const { registerNotificationIpcHandlers } = require('../main/notification_ipc_bridge');
+  const value = canary();
+  const handlers = new Map();
+  const ipcMain = { handle: (channel, fn) => handlers.set(channel, fn) };
+  let next = null;
+  const sent = [];
+  registerNotificationIpcHandlers(ipcMain, { secretPut: async payload => { sent.push(payload); return next(); } });
+  const put = args => handlers.get('chat-stream:secret-put')(null, args);
+  next = async () => ({ type: 'secret.put.ok', ok: true, question_id: 'q-secret', name: 'cloudflare/api-token', echo: value });
+  assert.deepEqual(await put({ question_id: 'q-secret', values: { token: value }, extra: 'x' }), { ok: true, question_id: 'q-secret', name: 'cloudflare/api-token' });
+  assert.deepEqual(sent[0], { question_id: 'q-secret', values: { token: value } }, 'only the two fields go on');
+  next = async () => { throw { type: 'secret.put.error', error_code: 'secret_write_failed', error: 'secret_write_failed', message: `boom ${value}` }; };
+  assert.deepEqual(await put({ question_id: 'q-secret', values: {} }), { ok: false, error: 'secret_write_failed' });
+  next = async () => { throw { type: 'secret.put.error', error: 'timed_out', message: 'secret.put timed out after 90000ms' }; };
+  assert.deepEqual(await put({}), { ok: false, error: 'timed_out' });
+  for (const thrown of [new Error(`socket ${value}`), { error_code: `x_${value}` }, { error: value }]) {
+    next = async () => { throw thrown; };
+    const reply = await put({});
+    assert.deepEqual(reply, { ok: false, error: 'failed' });
+  }
+});
+
+test('a timed-out save says the outcome is unknown', async t => {
+  const s = setup(t, { put: async () => ({ ok: false, error: 'timed_out' }) });
+  s.type(s.field('token'), canary());
+  s.save().click();
+  await until(() => !s.$('#card .nq-secret-error').hidden);
+  assert.match(s.$('#card .nq-secret-error').textContent, /may or may not be saved/);
 });

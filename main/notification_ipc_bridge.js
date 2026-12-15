@@ -65,7 +65,7 @@ function registerNotificationIpcHandlers(ipcMain, chatStreamClient, normalizeErr
       return { ok: true, question_id: reply?.question_id, name: reply?.name };
     } catch (error) {
       const code = error && typeof error === 'object' && typeof error.error_code === 'string' && /^secret_[a-z_]+$/.test(error.error_code)
-        ? error.error_code : 'failed';
+        ? error.error_code : error && error.error === 'timed_out' ? 'timed_out' : 'failed';
       return { ok: false, error: code };
     }
   });
