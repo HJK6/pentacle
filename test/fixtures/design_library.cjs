@@ -29,8 +29,20 @@ async function revision(root, options = {}) {
       delete view.prepared_content_sha256;
     }
     const shot = `screenshots/${view.id}.png`;
-    fs.writeFileSync(path.join(imported.dir, shot), PNG);
+    // `stills` tells pictures apart; trailing bytes leave the PNG drawable.
+    fs.writeFileSync(path.join(imported.dir, shot), options.stills ? Buffer.concat([PNG, Buffer.from(options.stills(view))]) : PNG);
     view.screenshots = [{ name: view.title, path: shot }];
+  }
+  if (options.thumbnails) {
+    // Thumbnails as a publish records them, encoder bytes stood in by a tag.
+    m.profile.thumbnail = { encoder: 'fixture', quality: 0.8, max_width: 640, thumbnailer_sha256: 'd'.repeat(64) };
+    m.input_id = L.inputIdentity(m.provenance, m.profile);
+    fs.mkdirSync(path.join(imported.dir, 'thumbnails'));
+    for (const view of m.views) {
+      view.thumbnail = { path: `thumbnails/${view.id}.webp`, ...L.thumbnailSize(view.viewport) };
+      const tag = typeof options.thumbnails === 'function' ? options.thumbnails(view) : options.thumbnails === true ? view.id : options.thumbnails + view.id;
+      fs.writeFileSync(path.join(imported.dir, view.thumbnail.path), 'RIFF fixture webp ' + tag);
+    }
   }
   m.state = 'recorded';
   if (options.mediaBytes) {
@@ -56,8 +68,13 @@ const page = text => `<!doctype html><html><body><h1>${text}</h1></body></html>`
 // Browser work for `publish` and `recordRevision`: no browser is launched, and
 // each capture writes a distinct picture so a reused one is recognizable.
 const PROFILE = { browser: 'fake-1', browser_sha256: 'a'.repeat(64), ffmpeg: 'fake', ffmpeg_sha256: 'b'.repeat(64), launch_sha256: 'c'.repeat(64) };
+// A thumbnail is a pure function of its picture, its size and the encoder settings.
 function browser(profile = PROFILE) {
-  const captured = [];
-  return { captured, profile, hooks: { captureProfile: async () => structuredClone(profile), capture: async ({ file }) => { captured.push(path.basename(file, '.png')); fs.writeFileSync(file, Buffer.concat([PNG, Buffer.from('capture ' + captured.length)])); } } };
+  const captured = [], thumbnails = [];
+  return { captured, thumbnails, profile, hooks: {
+    captureProfile: async () => structuredClone(profile),
+    capture: async ({ file }) => { captured.push(path.basename(file, '.png')); fs.writeFileSync(file, Buffer.concat([PNG, Buffer.from('capture ' + captured.length)])); },
+    thumbnail: async ({ png, width, height, settings, file }) => { thumbnails.push(path.basename(file, '.webp')); fs.writeFileSync(file, 'RIFF fake webp ' + L.sha256(L.canonical({ png: L.sha256(png), width, height, settings }))); },
+  } };
 }
 module.exports = { PNG, HTML, drop, revision, pages, page, browser, PROFILE };
