@@ -1233,11 +1233,11 @@ async function openCustomLater(t, sendBridge) {
   const controller = s.window.PentacleChatStore;
   await flush();
   s.$('button[aria-label="Questions (1)"]').click();
-  const action = label => [...s.window.document.querySelectorAll('.questions-popover button')]
+  const action = label => [...s.window.document.querySelectorAll('.questions-face button')]
     .find(button => button.textContent === label);
   action('Later').click();
   action('Something else').click();
-  const input = s.$('.questions-popover .next-question-later textarea');
+  const input = s.$('.questions-face .next-question-later textarea');
   input.value = 'After the review';
   input.dispatchEvent(new s.window.Event('input', { bubbles: true }));
   action('Send to front desk').click();
@@ -1265,8 +1265,8 @@ async function openCustomLater(t, sendBridge) {
     assert.equal(delivered[0].client_origin, true);
     assert.equal(delivered[0].receiptDirectMatch, true);
     assert.ok(Number.isFinite(delivered[0].correlatedDaemonSeq));
-    assert.equal(s.$('.questions-popover .next-question-later [role="status"]')?.textContent, 'Message sent');
-    assert.equal(s.$('.questions-popover .next-question-later [role="alert"]'), null);
+    assert.equal(s.$('.questions-face .next-question-later [role="status"]')?.textContent, 'Message sent');
+    assert.equal(s.$('.questions-face .next-question-later [role="alert"]'), null);
     assert.equal(action('Sending…'), undefined);
   }
   return { action, attempts, echo, frames, assertSent, $: s.$ };
@@ -1284,7 +1284,7 @@ test('custom Later confirms a correlated assistant USER event after the send row
 test('custom Later clears a definitive error after retrying the same optimistic ID', async t => {
   const later = await openCustomLater(t, async (_, count) =>
     count === 1 ? { ok: false, error: 'Fixture send refused' } : { ok: true });
-  assert.equal(later.$('.questions-popover .next-question-later [role="alert"]')?.textContent, 'Fixture send refused');
+  assert.equal(later.$('.questions-face .next-question-later [role="alert"]')?.textContent, 'Fixture send refused');
   later.action('Retry').click();
   await flush();
   const [original, retry] = later.attempts;
@@ -1322,10 +1322,110 @@ test('custom Later keeps the matching landed frame over a different USER and lat
   later.echo(attempt, 'another-optimistic-id');
   assert.equal(later.action('Sending…')?.disabled, true, 'matching text on another ID is insufficient');
   later.echo(attempt);
-  const beforeReply = later.$('.questions-popover .next-question-later [role="status"]')?.textContent;
+  const beforeReply = later.$('.questions-face .next-question-later [role="status"]')?.textContent;
   finishDispatch({ ok: false, error: 'Reply lost after commit' });
   await flush();
   later.assertSent();
   assert.equal(beforeReply, 'Message sent', 'confirmation does not wait for the transport reply');
   assert.equal(later.attempts.length, 1);
+});
+
+// ---- Questions is a face of the Lanes seat (spec_pentacle__web_question_card_types_2026_12, item 1)
+async function openSeatShell(t, questionCount = 2, width = 1440) {
+  const streamId = 'fixture:front-desk';
+  const notifications = Array.from({ length: questionCount }, (_, index) => ({
+    notification_id: `seat-notice-${index}`, producer: 'agent_question.v1', title: `Seat question ${index + 1}`,
+    state: 'open', answer_to_stream_id: 'fixture:asker',
+    question: {
+      question_id: `seat-question-${index}`, title: `Seat question ${index + 1}`, body: 'Pick one.', producer_stream_id: 'fixture:asker',
+      spec_id: null, state: 'open', snoozed_until: null, response_mode: 'single_choice', options: [{ label: 'Approve', value: 'yes' }],
+    },
+  }));
+  const transport = { version: 1, onNavigate: cb => { transport.navigate = cb; }, onShowing: () => {}, ready: () => {}, setAttention: () => {} };
+  const s = openShell(t, width, null, false, window => {
+    window.structuredClone = structuredClone;
+    window.eval(chatCoreBundle);
+    window.pentacleShell = transport;
+    t.after(() => window.PentacleChatStore.dispose());
+  }, {
+    onChatStreamFrame() {},
+    getChatStreamState: async () => ({
+      connected: true,
+      sessions: [{ stream_id: streamId, host: 'fixture', provider: 'composite', session_kind: 'assistant_composite' }],
+      events: [], notifications,
+    }),
+    promptList: async () => ({ ok: true, questions: notifications.map(item => item.question) }),
+    promptSnooze: async () => ({ ok: true }),
+  });
+  await flush(); await flush();
+  const shown = selector => { const node = s.$(selector); return !!node && !node.hidden && !node.closest('[hidden]'); };
+  const all = selector => [...s.window.document.querySelectorAll(selector)];
+  return { s, transport, shown, all, label: name => s.$(`button[aria-label^="${name}"]`) };
+}
+
+test('the question mark and the Lanes button open, swap and close one seat; no question popover exists', async t => {
+  const { s, shown, label, all } = await openSeatShell(t);
+  assert.equal(s.$('.questions-popover'), null);
+  if (shown('.lanes-card')) label('Lanes').click();
+  assert.equal(shown('.lanes-card'), false);
+  label('Questions').click();
+  assert.equal(shown('.lanes-card'), true);
+  assert.equal(shown('.questions-face'), true);
+  assert.equal(shown('.lanes-face'), false);
+  assert.equal(label('Questions').classList.contains('on'), true);
+  assert.equal(s.$('.popover')?.hidden !== false, true, 'no popover opens');
+  label('Lanes').click();
+  assert.equal(shown('.lanes-card'), true);
+  assert.equal(shown('.lanes-face'), true);
+  assert.equal(shown('.questions-face'), false);
+  assert.equal(label('Lanes').classList.contains('on'), true);
+  assert.equal(label('Questions').classList.contains('on'), false);
+  label('Lanes').click();
+  assert.equal(shown('.lanes-card'), false, 'pressing the showing face closes the seat');
+  label('Questions').click();
+  assert.equal(shown('.questions-face'), true);
+  label('Questions').click();
+  assert.equal(shown('.lanes-card'), false);
+  assert.equal(all('.lanes-card').length, 1, 'one seat, not two');
+});
+
+test('each face keeps its place while the other shows or the seat is closed', async t => {
+  const { s, shown, label, all } = await openSeatShell(t);
+  label('Questions').click();
+  all('.nq-row')[1].click();
+  assert.equal(s.$('.nq-title').textContent, 'Seat question 2');
+  label('Lanes').click();
+  label('Questions').click();
+  assert.equal(s.$('.nq-title').textContent, 'Seat question 2');
+  label('Questions').click();
+  assert.equal(shown('.lanes-card'), false);
+  label('Questions').click();
+  assert.equal(s.$('.nq-title').textContent, 'Seat question 2');
+  assert.equal(label('Questions').dataset.count, '2', 'the rail count is unchanged');
+});
+
+test('a shell navigation to questions opens the seat on Questions, to lanes swaps, and repeating either leaves it open', async t => {
+  const { s, transport, shown } = await openSeatShell(t);
+  transport.navigate('questions');
+  assert.equal(shown('.questions-face'), true);
+  transport.navigate('questions');
+  assert.equal(shown('.questions-face'), true);
+  assert.equal(shown('.lanes-card'), true);
+  transport.navigate('lanes');
+  assert.equal(shown('.lanes-face'), true);
+  assert.equal(shown('.questions-face'), false);
+  transport.navigate('lanes');
+  assert.equal(shown('.lanes-face'), true);
+  transport.navigate('questions');
+  assert.equal(shown('.questions-face'), true);
+  assert.equal(s.$('.questions-popover'), null);
+});
+
+test('under 600 px the Questions face takes the stage like Lanes and the seat shows Lanes after a reload', async t => {
+  const phone = await openSeatShell(t, 2, 480);
+  phone.label('Questions').click();
+  assert.equal(phone.shown('.questions-face'), true);
+  const reloaded = await openSeatShell(t);
+  assert.equal(reloaded.s.$('.lanes-face').hidden, false);
+  assert.equal(reloaded.s.$('.questions-face').hidden, true);
 });

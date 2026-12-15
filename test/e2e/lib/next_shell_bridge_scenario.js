@@ -53,7 +53,7 @@ async function nextShellBridge({ session, report, url, fixture, timeoutMs }) {
       lanes: "document.querySelector('.lanes-card').hidden === false",
       dashboards: "document.querySelector('.rail-button[aria-label=Dashboards]').getAttribute('aria-pressed') === 'true'",
       chats: "document.querySelector('.chats-button').getAttribute('aria-expanded') === 'true'",
-      questions: "document.querySelector('.questions-popover')?.hidden === false",
+      questions: "document.querySelector('.questions-face')?.hidden === false && document.querySelector('.lanes-card').hidden === false",
     };
     for (const [view, condition] of Object.entries(destinations)) {
       for (let repeat = 0; repeat < 2; repeat++) {
