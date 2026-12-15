@@ -1,98 +1,149 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { createLibraryReader, contained, fileState, ID, HASH, sha256, designLinkPreview } = require('../lib/design_library.cjs');
+const zlib = require('node:zlib');
+const { promisify } = require('node:util');
+const { ID, HASH, designLinkPreview } = require('../lib/design_library.cjs');
+const { createLiveLibrary, publicItem, publicManifest, MEDIA_TYPES } = require('../lib/design_live_library.cjs');
 
-function publicItem(item, kind) {
-  const out = { id: item.id, title: item.title, kind, entry: item.entry, surface: item.surface || item.screen || '', variant: item.variant || '', group: item.group || '', viewport: item.viewport, approval_ref: item.approval_ref || null, compatibility: item.compatibility, generated: item.generated || null, screenshots: item.screenshots || [], video: item.video || null, prototype: !!item.prepared };
-  if (kind === 'flow') out.steps = item.steps.map(s => ({ name: s.name, action: s.action }));
-  return out;
+// Bytes at a revision or hash address never change; server-built JSON can.
+const IMMUTABLE = 'private, max-age=31536000, immutable';
+const compressors = { br: promisify(zlib.brotliCompress), gzip: promisify(zlib.gzip) };
+
+function encoding(header = '') {
+  const accepted = new Map(String(header).split(',').map(part => {
+    const [name, ...params] = part.trim().toLowerCase().split(';');
+    const q = params.map(p => /^\s*q=([\d.]+)\s*$/.exec(p)).find(Boolean);
+    return [name, q ? Number(q[1]) : 1];
+  }));
+  return ['br', 'gzip'].find(name => accepted.get(name) > 0) || null;
 }
-function publicManifest(m) {
-  return { project_id: m.project_id, title: m.title, revision_id: m.revision_id, source_revision: m.source_revision, source_kind: m.provenance.source_kind, source_url: m.provenance.source_url || null, imported_at: m.imported_at, complete: m.complete, missing_paths: m.missing_paths, authority: 'Claude Design', status: 'Mirror / local candidates', views: m.views.map(v => publicItem(v, 'view')), flows: m.flows.map(f => publicItem(f, 'flow')) };
-}
-function createDesignRoutes({ libraryRoot } = {}) {
-  const reader = createLibraryReader(libraryRoot);
-  const json = (res, status, value, head = false, ifNoneMatch) => {
-    const body = Buffer.from(JSON.stringify(value));
-    const headers = { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
-    if (ifNoneMatch !== undefined) {
-      const etag = '"' + sha256(body) + '"';
-      headers.etag = etag;
-      headers['cache-control'] = 'private, no-store';
-      if (ifNoneMatch.split(',').some(value => {
-        const validator = value.trim();
-        return validator === '*' || validator === etag || validator === 'W/' + etag;
-      })) {
-        res.writeHead(304, { etag, 'cache-control': headers['cache-control'] }).end();
-        return;
-      }
-    }
-    res.writeHead(status, headers).end(head ? undefined : body);
-  };
+
+function createDesignRoutes({ libraryRoot, pollMs, sweepMs, workerFile } = {}) {
+  const live = createLiveLibrary(libraryRoot, { pollMs, sweepMs, workerFile });
+  // Compressed documents by hash, newest last; a few cover the screens open at once.
+  const packed = new Map();
+
+  async function documentBody(digest, text, coding) {
+    const key = digest + ':' + (coding || 'identity');
+    if (packed.has(key)) { const body = packed.get(key); packed.delete(key); packed.set(key, body); return body; }
+    const raw = Buffer.from(JSON.stringify({ document: text }));
+    const body = coding ? await compressors[coding](raw) : raw;
+    packed.set(key, body);
+    if (packed.size > 24) packed.delete(packed.keys().next().value);
+    return body;
+  }
+
   function handle(req, res, urlPath) {
     if (urlPath !== '/api/designs' && !urlPath.startsWith('/api/designs/') && !urlPath.startsWith('/design-media/')) return false;
-    const head = req.method === 'HEAD';
-    if (!['GET', 'HEAD'].includes(req.method)) { json(res, 405, { error: 'method not allowed' }, head); return true; }
-    try {
-      if (urlPath === '/api/designs') {
-        const catalog = reader.catalog();
-        json(res, 200, { ...catalog, projects: catalog.projects.map(p => ({ ...p, manifest: p.manifest ? publicManifest(p.manifest) : null })) }, head, req.headers['if-none-match'] ?? ''); return true;
-      }
-      const isMedia = urlPath.startsWith('/design-media/');
-      const rest = urlPath.slice(isMedia ? '/design-media/'.length : '/api/designs/'.length);
-      const [project, revision, ...parts] = rest.split('/');
-      if (!ID.test(project) || !HASH.test(revision)) throw new Error('invalid route');
-      const loaded = reader.revision(project, revision), manifest = loaded.manifest;
-      if (!isMedia) {
-        if (!parts.length) { json(res, 200, publicManifest(manifest), head); return true; }
-        const id = parts[0]; if (parts.length !== 1 || !ID.test(id)) throw new Error('invalid item');
-        const item = [...manifest.views, ...manifest.flows].find(v => v.id === id);
-        if (!item) throw new Error('unknown item');
-        const value = { item: publicItem(item, manifest.views.includes(item) ? 'view' : 'flow') };
-        const prepared = item.prepared || manifest.views.find(v => v.entry === item.entry)?.prepared;
-        if (prepared) value.document = fs.readFileSync(contained(loaded.dir, prepared), 'utf8');
-        json(res, 200, value, head); return true;
-      }
-      // URL strings are never filesystem parameters until the exact manifest
-      // allowlist has admitted them. Percent encodings are deliberately refused.
-      let asset = parts.join('/');
-      if (parts[0] === 'design-preview') {
-        const [, design, view] = parts;
-        if (![2, 3].includes(parts.length) || !ID.test(design) || (view !== undefined && !ID.test(view))) {
-          throw new Error('invalid design preview');
-        }
-        asset = designLinkPreview(loaded, design, view).file.path;
-      }
-      const allow = new Set([...manifest.views, ...manifest.flows].flatMap(i => [...(i.screenshots || []).map(s => s.path), ...(i.video ? [i.video] : [])]));
-      if (!allow.has(asset)) throw new Error('unknown media');
-      const ext = path.extname(asset).toLowerCase();
-      const type = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.mp4': 'video/mp4' }[ext];
-      if (!type) throw new Error('unsupported media');
-      const file = contained(loaded.dir, asset), size = manifest.files.find(f => f.path === asset)?.size;
-      const headers = { 'content-type': type, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff', 'accept-ranges': 'bytes' };
-      const range = req.headers.range;
-      let start = 0, end = size - 1;
-      if (range) {
-        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-        if (!match || (!match[1] && !match[2])) { res.writeHead(416, { ...headers, 'content-range': `bytes */${size}` }).end(); return true; }
-        if (match[1]) { start = Number(match[1]); end = match[2] ? Math.min(Number(match[2]), end) : end; }
-        else start = Math.max(0, size - Number(match[2]));
-        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= size || Number(match[2]) === 0 && !match[1]) { res.writeHead(416, { ...headers, 'content-range': `bytes */${size}` }).end(); return true; }
-        headers['content-range'] = `bytes ${start}-${end}/${size}`;
-      }
-      headers['content-length'] = end - start + 1;
-      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-      if (fileState(fs.fstatSync(fd, { bigint: true })) !== loaded.fileStates.get(asset)) { fs.closeSync(fd); throw new Error('media changed'); }
-      res.writeHead(range ? 206 : 200, headers);
-      if (head || size === 0) { fs.closeSync(fd); res.end(); }
-      else {
-        const stream = fs.createReadStream(file, { fd, autoClose: true, start, end, highWaterMark: 64 * 1024 });
-        stream.on('error', () => res.destroy()); res.on('close', () => stream.destroy()); stream.pipe(res);
-      }
-    } catch { json(res, 404, { error: 'design unavailable or still syncing' }, head); }
+    const started = process.hrtime.bigint(), head = req.method === 'HEAD';
+    const send = (status, headers, body, file) => {
+      if (res.headersSent) { file?.destroy(); res.destroy(); return; }
+      headers['server-timing'] = 'designs;dur=' + (Number(process.hrtime.bigint() - started) / 1e6).toFixed(2);
+      res.writeHead(status, headers);
+      if (!file) { res.end(head ? undefined : body); return; }
+      file.on('error', () => res.destroy()); res.on('close', () => file.destroy()); file.pipe(res);
+    };
+    const json = (status, value) => {
+      const body = Buffer.from(JSON.stringify(value));
+      send(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }, body);
+    };
+    const notFound = () => json(404, { error: 'design unavailable or still syncing' });
+    if (!['GET', 'HEAD'].includes(req.method)) { json(405, { error: 'method not allowed' }); return true; }
+    serve(req, urlPath, { send, json, head }).catch(() => notFound());
     return true;
   }
-  return { handle, reader };
+
+  function stream(req, record, rel, type, { send, head }) {
+    const fd = live.open(record, rel), size = fs.fstatSync(fd).size;
+    const headers = { 'content-type': type, 'cache-control': IMMUTABLE, 'x-content-type-options': 'nosniff', 'accept-ranges': 'bytes' };
+    const range = req.headers.range;
+    let start = 0, end = size - 1;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      const refuse = () => { fs.closeSync(fd); send(416, { ...headers, 'content-range': `bytes */${size}` }); };
+      if (!match || (!match[1] && !match[2])) { refuse(); return; }
+      if (match[1]) { start = Number(match[1]); end = match[2] ? Math.min(Number(match[2]), end) : end; }
+      else start = Math.max(0, size - Number(match[2]));
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= size || Number(match[2]) === 0 && !match[1]) { refuse(); return; }
+      headers['content-range'] = `bytes ${start}-${end}/${size}`;
+    }
+    headers['content-length'] = end - start + 1;
+    if (head || size === 0) { fs.closeSync(fd); send(range ? 206 : 200, headers); return; }
+    send(range ? 206 : 200, headers, undefined, fs.createReadStream(null, { fd, autoClose: true, start, end, highWaterMark: 64 * 1024 }));
+  }
+
+  async function serve(req, urlPath, reply) {
+    const { send, json } = reply;
+    const coding = encoding(req.headers['accept-encoding']);
+    if (urlPath === '/api/designs') {
+      const listing = await live.listing(), tag = req.headers['if-none-match'];
+      const headers = { etag: listing.etag, 'cache-control': 'private, no-store', vary: 'accept-encoding' };
+      if (tag !== undefined && tag.split(',').some(value => ['*', listing.etag, 'W/' + listing.etag].includes(value.trim()))) { send(304, headers); return; }
+      const body = coding ? listing[coding] : listing.body;
+      send(200, { ...headers, 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, 'x-content-type-options': 'nosniff', ...(coding ? { 'content-encoding': coding } : {}) }, body);
+      return;
+    }
+    const isMedia = urlPath.startsWith('/design-media/');
+    const [project, revision, ...parts] = urlPath.slice(isMedia ? '/design-media/'.length : '/api/designs/'.length).split('/');
+    if (!ID.test(project)) throw new Error('invalid route');
+    if (revision === 'sha256') {
+      if (parts.length !== 1) throw new Error('invalid hash address');
+      if (isMedia) {
+        const match = /^([a-f0-9]{64})\.(png|webp|jpe?g)$/.exec(parts[0]);
+        if (!match) throw new Error('invalid hash address');
+        for (const found of live.media(project, match[1]).filter(found => found.ext === '.' + match[2])) {
+          try { stream(req, found.record, found.path, found.type, reply); return; } catch { /* another revision may still hold intact bytes */ }
+        }
+        throw new Error('unknown media');
+      }
+      if (!HASH.test(parts[0])) throw new Error('invalid hash address');
+      for (const found of live.documents(project, parts[0])) {
+        let text;
+        try { text = readChecked(found.record, found.path); } catch { continue; }
+        const body = await documentBody(parts[0], text, coding);
+        send(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, 'cache-control': IMMUTABLE, 'x-content-type-options': 'nosniff', vary: 'accept-encoding', ...(coding ? { 'content-encoding': coding } : {}) }, body);
+        return;
+      }
+      throw new Error('unknown document');
+    }
+    if (!HASH.test(revision)) throw new Error('invalid route');
+    const loaded = live.record(project, revision);
+    if (!loaded) throw new Error('revision not verified');
+    const manifest = loaded.manifest;
+    if (!isMedia) {
+      if (!parts.length) { json(200, publicManifest(manifest)); return; }
+      const id = parts[0]; if (parts.length !== 1 || !ID.test(id)) throw new Error('invalid item');
+      const item = [...manifest.views, ...manifest.flows].find(v => v.id === id);
+      if (!item) throw new Error('unknown item');
+      const digests = new Map(manifest.files.map(f => [f.path, f.sha256]));
+      const value = { item: publicItem(item, manifest.views.includes(item) ? 'view' : 'flow', digests) };
+      const prepared = item.prepared || manifest.views.find(v => v.entry === item.entry)?.prepared;
+      if (prepared) value.document = readChecked(loaded, prepared);
+      json(200, value); return;
+    }
+    // URL strings are never filesystem parameters until the exact manifest
+    // allowlist has admitted them. Percent encodings are deliberately refused.
+    let asset = parts.join('/');
+    if (parts[0] === 'design-preview') {
+      const [, design, view] = parts;
+      if (![2, 3].includes(parts.length) || !ID.test(design) || (view !== undefined && !ID.test(view))) {
+        throw new Error('invalid design preview');
+      }
+      asset = designLinkPreview(loaded, design, view).file.path;
+    }
+    const allow = new Set([...manifest.views, ...manifest.flows].flatMap(i => [...(i.screenshots || []).map(s => s.path), ...(i.video ? [i.video] : [])]));
+    if (!allow.has(asset)) throw new Error('unknown media');
+    const type = { ...MEDIA_TYPES, '.mp4': 'video/mp4' }[path.extname(asset).toLowerCase()];
+    if (!type) throw new Error('unsupported media');
+    stream(req, loaded, asset, type, reply);
+  }
+
+  function readChecked(record, rel) {
+    const fd = live.open(record, rel);
+    try { return fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
+  }
+
+  return { handle, live, close: () => live.close() };
 }
-module.exports = { createDesignRoutes, publicItem, publicManifest };
+module.exports = { createDesignRoutes, publicItem, publicManifest, encoding };

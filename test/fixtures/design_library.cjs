@@ -32,6 +32,16 @@ async function revision(root, options = {}) {
     fs.writeFileSync(path.join(imported.dir, shot), PNG);
     view.screenshots = [{ name: view.title, path: shot }];
   }
+  if (options.thumbnails) {
+    // Thumbnails as a publish records them, encoder bytes stood in by a tag.
+    m.profile.thumbnail = { encoder: 'fixture', quality: 0.8, max_width: 640, thumbnailer_sha256: 'd'.repeat(64) };
+    m.input_id = L.inputIdentity(m.provenance, m.profile);
+    fs.mkdirSync(path.join(imported.dir, 'thumbnails'));
+    for (const view of m.views) {
+      view.thumbnail = { path: `thumbnails/${view.id}.webp`, ...L.thumbnailSize(view.viewport) };
+      fs.writeFileSync(path.join(imported.dir, view.thumbnail.path), 'RIFF fixture webp ' + (options.thumbnails === true ? view.id : options.thumbnails + view.id));
+    }
+  }
   m.state = 'recorded';
   if (options.mediaBytes) {
     fs.mkdirSync(path.join(imported.dir, 'videos'));
