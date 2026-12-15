@@ -908,12 +908,18 @@ async function loadBoard(ctx) {
     [`/api/designs/load/sha256/${digest(view.prepared)}`, view.id + ' document'],
   ]));
   // A request answered from the memory or disk cache never reaches the server.
-  const fetched = [], requested = [], fromCache = new Set();
+  const fetched = [], requested = [], fromCache = new Set(), pending = new Set();
+  let changedAt = Date.now();
   const record = raw => {
     let event; try { event = JSON.parse(raw); } catch { return; }
+    if (event.method === 'Network.loadingFinished' || event.method === 'Network.loadingFailed') {
+      if (pending.delete(event.params.requestId)) changedAt = Date.now();
+      return;
+    }
     if (event.method === 'Network.requestWillBeSent') {
       const where = new URL(event.params.request.url).pathname;
       if (named.has(where)) requested.push(named.get(where));
+      if (/^\/(design-media|api\/designs)\//.test(where)) { pending.add(event.params.requestId); changedAt = Date.now(); }
       return;
     }
     if (event.method === 'Network.requestServedFromCache') { fromCache.add(event.params.requestId); return; }
@@ -924,6 +930,16 @@ async function loadBoard(ctx) {
     fetched.push({ id: event.params.requestId, name: named.get(where.pathname) || where.pathname, cached: !!(response.fromDiskCache || response.fromServiceWorker) });
   };
   const fromServer = () => fetched.filter(entry => !entry.cached && !fromCache.has(entry.id)).map(entry => entry.name);
+  // A picture still loading when the board opens again is not in the cache yet;
+  // wait until every Design request has ended and none started for half a second.
+  const settled = async () => {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    const deadline = Date.now() + 15000;
+    while (pending.size || Date.now() - changedAt < 500) {
+      assert.ok(Date.now() < deadline, `Design requests still loading after 15 s: ${pending.size}`);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  };
   const sharp = `(() => { const image = document.querySelector('.is-current[data-view="s5"] .design-still-full'); return !!image && image.complete && image.naturalWidth > 0; })()`;
   session.ws.on('message', record);
   try {
@@ -942,7 +958,7 @@ async function loadBoard(ctx) {
       }).map(node => node.dataset.view);
     })())`);
     await wait(ctx, `!!document.querySelector('[data-view="s1"] img')`, 'nearby thumbnails');
-    await new Promise(resolve => setTimeout(resolve, 1500));
+    await settled();
     // Every picture or document request names a hash address of the board; none goes by revision.
     const unnamed = fromServer().filter(name => name.startsWith('/'));
     ctx.report.ok('E1 every picture and document is asked for by hash', unnamed.length === 0, unnamed.join(', '));
@@ -969,7 +985,7 @@ async function loadBoard(ctx) {
     await open(ctx, address);
     await boardReady(ctx);
     await wait(ctx, sharp, 'current screen sharp again');
-    await new Promise(resolve => setTimeout(resolve, 1500));
+    await settled();
     const again = fromServer();
     ctx.report.ok('E2 a second open requests no picture and no document', again.length === 0, again.join(', '));
 
@@ -985,7 +1001,7 @@ async function loadBoard(ctx) {
     await open(ctx, address);
     await boardReady(ctx);
     await wait(ctx, sharp, 'edited screen sharp');
-    await new Promise(resolve => setTimeout(resolve, 1500));
+    await settled();
     const refetched = fromServer().sort();
     ctx.report.ok('E3 after one view changes only that view’s pictures and document are fetched', JSON.stringify(refetched) === JSON.stringify(['s5 document', 's5 picture', 's5 thumbnail']), refetched.join(', '));
   } finally {
