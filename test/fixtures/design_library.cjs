@@ -56,8 +56,13 @@ const page = text => `<!doctype html><html><body><h1>${text}</h1></body></html>`
 // Browser work for `publish` and `recordRevision`: no browser is launched, and
 // each capture writes a distinct picture so a reused one is recognizable.
 const PROFILE = { browser: 'fake-1', browser_sha256: 'a'.repeat(64), ffmpeg: 'fake', ffmpeg_sha256: 'b'.repeat(64), launch_sha256: 'c'.repeat(64) };
+// A thumbnail is a pure function of its picture, its size and the encoder settings.
 function browser(profile = PROFILE) {
-  const captured = [];
-  return { captured, profile, hooks: { captureProfile: async () => structuredClone(profile), capture: async ({ file }) => { captured.push(path.basename(file, '.png')); fs.writeFileSync(file, Buffer.concat([PNG, Buffer.from('capture ' + captured.length)])); } } };
+  const captured = [], thumbnails = [];
+  return { captured, thumbnails, profile, hooks: {
+    captureProfile: async () => structuredClone(profile),
+    capture: async ({ file }) => { captured.push(path.basename(file, '.png')); fs.writeFileSync(file, Buffer.concat([PNG, Buffer.from('capture ' + captured.length)])); },
+    thumbnail: async ({ png, width, height, settings, file }) => { thumbnails.push(path.basename(file, '.webp')); fs.writeFileSync(file, 'RIFF fake webp ' + L.sha256(L.canonical({ png: L.sha256(png), width, height, settings }))); },
+  } };
 }
 module.exports = { PNG, HTML, drop, revision, pages, page, browser, PROFILE };
