@@ -135,7 +135,6 @@ function mountReport(api, form, item, card, current) {
     }
     commentUi = {
       paint() {
-        if (!compose.isConnected) return;
         const rec = draft.comment;
         const recording = voice.live(rec);
         boxApi.field.hidden = recording;
@@ -147,7 +146,14 @@ function mountReport(api, form, item, card, current) {
       },
     };
     commentUi.paint();
-    return { submit };
+    // The box shut (Escape, a press elsewhere, a comment sent) or moved to another part: a recording
+    // made for this part is thrown away, never carried to the next one.
+    function close() {
+      const rec = draft.comment;
+      draft.comment = null;
+      if (voice.live(rec)) void voice.dropRecording(api, item, rec);
+    }
+    return { submit, close };
   }
 
   function reportAnswer(choice, text) {
@@ -176,10 +182,18 @@ function mountReport(api, form, item, card, current) {
       accept.append(icon(doc, 'ok', 14, 2.6), make(doc, 'span', 'nq-approve-label', null, 'Accept'));
       return accept;
     },
-    footerKey: () => { const count = reports.info(report).unresolved || 0; return count > 0 ? `feedback:${count}` : 'decide'; },
+    footerKey: () => {
+      const info = reports.info(report);
+      const count = info.unresolved || 0;
+      return count > 0 ? `feedback:${count}` : info.unresolved === null && !info.error ? 'counting' : 'decide';
+    },
+    // Reject and Accept wait until the comments on this publication are counted.
+    counting: () => { const info = reports.info(report); return info.unresolved === null && !info.error; },
     rejectOpen: () => !!draft.reject,
     paint() {
       const info = reports.info(report);
+      // A comment made while the reason box is open turns the answer into Submit feedback: the box closes.
+      if ((info.unresolved || 0) > 0 && draft.reject) { void cancelReject(); return; }
       const age = info.asset?.updated_at ? relativeTime(info.asset.updated_at, Date.now()) : '';
       meta.textContent = age ? `Report · ${age}` : 'Report';
       const open = reports.showing(report);

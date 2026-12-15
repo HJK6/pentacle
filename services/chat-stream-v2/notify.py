@@ -1167,6 +1167,9 @@ class Notify:
                 envelope.pop("spec_id", None)
                 return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
         if self._lane_rulings is not None and not assistant_proxy:
+            if await self._db.call("get_agent_question", question_id) is None:
+                # A held ask is checked now, as well as when it is released.
+                await self._require_report(envelope)
             try:
                 held = await self._lane_rulings.request_question(frozen, auth, spec_omitted=spec_omitted)
             except ValueError as exc:
@@ -1232,8 +1235,8 @@ class Notify:
     async def _require_report(self, envelope: dict) -> None:
         """A report card names a current report its asker may read and no other open card names.
 
-        Run when the question is published (a held ask is checked again on release), never on
-        delivery, so a later publish of the report does not hide the card.
+        Run when the question is asked, when a held ask is released and when it is published,
+        never on delivery, so a later publish of the report does not hide the card.
         """
         report = _card_report(envelope)
         if report is None:
@@ -1244,6 +1247,9 @@ class Notify:
             row = await self.report_assets.report_row(report["stream_id"], report["asset_id"])
             if row is not None:
                 may_read = await self.report_assets.report_may_read(str(envelope.get("producer_stream_id") or ""), row)
+        if row is not None and isinstance(row.get("revision"), int):
+            # A publish whose hook failed left a card for an older publication: clear it now.
+            await self._clear_report_cards(report["stream_id"], report["asset_id"], row["revision"])
         question_id = str(envelope.get("question_id") or "")
         open_ids = [question["question_id"] for question in await self._db.call("list_agent_questions", open_only=True)
                     if question["question_id"] != question_id and _same_report(_card_report(question.get("envelope")), report)]
@@ -1274,19 +1280,23 @@ class Notify:
         Each leaves every client as a question closed elsewhere, and its asker is told once
         through the outbox. Returns the cleared question ids.
         """
+        async with self._host_transfer_lock:
+            return await self._clear_report_cards(stream_id, asset_id, revision)
+
+    async def _clear_report_cards(self, stream_id: str, asset_id: str, revision: int) -> list[str]:
+        """`report_published` for a caller that already holds the transfer lock, or needs none."""
         cleared: list[str] = []
         target = {"stream_id": stream_id, "asset_id": asset_id}
-        async with self._host_transfer_lock:
-            for question in await self._db.call("list_agent_questions", open_only=True):
-                report = _card_report(question.get("envelope"))
-                if not _same_report(report, target) or report.get("revision") == revision:
-                    continue
-                nid = str(question.get("notification_id") or "")
-                if not nid or not await self._db.call("expire_open_question", nid, reason="report_superseded"):
-                    continue
-                cleared.append(str(question["question_id"]))
-                await self._broadcast_notification_by_id(nid)
-                await self._queue_superseded_notice(question, asset_id, revision)
+        for question in await self._db.call("list_agent_questions", open_only=True):
+            report = _card_report(question.get("envelope"))
+            if not _same_report(report, target) or report.get("revision") == revision:
+                continue
+            nid = str(question.get("notification_id") or "")
+            if not nid or not await self._db.call("expire_open_question", nid, reason="report_superseded"):
+                continue
+            cleared.append(str(question["question_id"]))
+            await self._broadcast_notification_by_id(nid)
+            await self._queue_superseded_notice(question, asset_id, revision)
         return cleared
 
     async def _queue_superseded_notice(self, question: dict, asset_id: str, revision: int) -> None:

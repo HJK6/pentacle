@@ -76,6 +76,52 @@ async def test_each_ask_time_check_refuses(tmp_path, label, change, rule):
 
 
 @pytest.mark.asyncio
+async def test_a_report_card_asked_before_the_assets_are_wired_is_refused(tmp_path):
+    # main.py joins Notify to Assets after both are built; until then report_assets is None.
+    async with fixture(tmp_path, host="fixture") as env:
+        assert env[0].report_assets is None
+        reply = await _ask_report(env, "q-report")
+        assert reply.get("ok") is False and reply.get("rule") == "report_missing", reply
+        assert await env[0]._db.call("list_agent_questions", open_only=True) == []
+
+
+class Holding:
+    """A lane ruling that holds every ask it is given."""
+
+    def __init__(self):
+        self.held = []
+
+    async def question_row(self, *args):
+        return None
+
+    async def request_question(self, frozen, auth, *, spec_omitted):
+        self.held.append(frozen["envelope"]["question_id"])
+        return {"type": "prompt.ask.held", "ruling_request_id": "ruling-1", "ruling_state": "pending",
+                "authority_stream_id": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label, change, rule", [
+    ("missing", lambda r: r.rows.clear(), "report_missing"),
+    ("not a report", lambda r: r.rows[(PUBLISHER, ASSET)].update(content_type="dashboard-catalog"), "report_not_report"),
+    ("not the asker's", lambda r: r.readers.clear(), "report_unauthorized"),
+    ("published again", lambda r: r.rows[(PUBLISHER, ASSET)].update(revision=2), "report_stale"),
+])
+async def test_a_held_ask_is_checked_when_it_is_asked(tmp_path, label, change, rule):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        reports, rulings = Reports(), Holding()
+        notify.report_assets, notify._lane_rulings = reports, rulings
+        change(reports)
+        reply = await _ask_report(env, "q-held")
+        assert reply.get("ok") is False and reply.get("rule") == rule, (label, reply)
+        assert rulings.held == [], "a card that fails its checks is not held for a ruling"
+        notify.report_assets = Reports()
+        held = await _ask_report(env, "q-held")
+        assert held["type"] == "prompt.ask.held" and rulings.held == ["q-held"], held
+
+
+@pytest.mark.asyncio
 async def test_a_second_card_for_the_same_row_is_refused_and_a_replay_is_not(tmp_path):
     async with fixture(tmp_path, host="fixture") as env:
         env[0].report_assets = Reports()
@@ -133,12 +179,23 @@ async def test_the_three_answers_travel_as_today(tmp_path):
     async with fixture(tmp_path, host="fixture") as env:
         notify, queue, comms, provider, sessions, store = env
         notify.report_assets = Reports()
-        for qid, extra in (("q-accept", {"selections": ["accept"]}),
-                           ("q-reject", {"selections": ["reject"], "custom_text": "The host table is out of date"}),
-                           ("q-feedback", {"selections": ["feedback"], "custom_text": "3 comments"})):
+        for qid, extra, text in (("q-accept", {"selections": ["accept"]}, None),
+                                 ("q-reject", {"selections": ["reject"], "custom_text": "The host table is out of date"},
+                                  "The host table is out of date"),
+                                 ("q-feedback", {"selections": ["feedback"], "custom_text": "3 comments"}, "3 comments")):
             nid = (await _ask_report(env, qid))["question"]["notification_id"]
             reply = await notify.notification({"type": "notification.resolve", "request_id": qid, "notification_id": nid,
                                                "_auth_context": OPERATOR, "action_kind": "resolved", **extra})
             assert reply["type"] == "notification.resolve.ok", reply
             answer = (await notify._db.call("get_agent_question", qid))["answer"]
             assert answer["selections"] == extra["selections"], answer
+            # The stored text is the reason or the count; Accept stores none.
+            assert answer["custom_text"] == text, answer
+            before = len(provider.pastes)
+            await queue.drain_once(kinds=["notification_answer"], force=True)
+            assert len(provider.pastes) == before + 1, provider.pastes
+            # What the asker receives: the selection, the same text, and no text line for Accept.
+            lines = provider.pastes[-1].splitlines()
+            assert f"answer={extra['selections'][0]}" in lines, lines
+            texts = [line for line in lines if line.startswith("custom_text=")]
+            assert texts == ([] if text is None else [f"custom_text={text}"]), lines

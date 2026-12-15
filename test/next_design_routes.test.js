@@ -28,6 +28,7 @@ const IDENTITY = {
 };
 const ASSETS = {
   '/next/xterm.css': '/* fixture xterm stylesheet */',
+  '/next/report.css': '/* fixture report viewer stylesheet */',
   '/next/style.css': '/* fixture Next stylesheet */',
   '/next/chat_core.bundle.js': '/* fixture chat core */',
   '/next/bundle.js': '/* fixture Next bundle */',
