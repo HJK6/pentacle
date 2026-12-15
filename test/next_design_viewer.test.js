@@ -129,3 +129,17 @@ test('Design retries a failed first load and resolves deleted targets at their s
   assert.equal(ui.handled.at(-1), null);
   assert.match(ui.root.querySelector('.design-notice').textContent, /no longer available/);
 });
+
+test('Home tiles draw from thumbnails by hash, and from the picture when a view has none', async t => {
+  const ui = setup(t), next = sample(1);
+  const sha = 'a'.repeat(64);
+  next.projects[0].manifest.views[0].thumbnail = { path: 'thumbnails/first.webp', width: 640, height: 480, sha256: sha };
+  ui.response(next, 1);
+  await ui.viewer.open();
+  assert.equal(ui.root.querySelector('.design-tile-still').getAttribute('src'), '/design-media/delivery/sha256/' + sha + '.webp');
+  delete next.projects[0].manifest.views[0].thumbnail;
+  next.projects[0].revision_id = '9';
+  ui.response(next, 2);
+  await ui.viewer.refresh();
+  assert.equal(ui.root.querySelector('.design-tile-still').getAttribute('src'), '/design-media/delivery/9/screenshots/first.png');
+});

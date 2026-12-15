@@ -7,11 +7,28 @@ const svgNamespace = 'http://www.w3.org/2000/svg';
 let markerNumber = 0;
 const pointerIcon = '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="m3.6 2.4 9.4 4.8L9 8.5l2.3 4.3-1.7.9-2.3-4.3L4.3 12z"/></svg>';
 
+// Pictures and documents are addressed by their hash when the listing names it,
+// so a browser keeps them across revisions; otherwise by revision.
+function hashMediaUrl(project, record) {
+  const extension = /\.(png|webp|jpe?g)$/i.exec(record?.path || '')?.[1]?.toLowerCase();
+  return record?.sha256 && extension ? '/design-media/' + project.id + '/sha256/' + record.sha256 + '.' + extension : '';
+}
+
 function designMediaUrl(project, view) {
-  const file = view?.screenshots?.[0]?.path;
-  if (!file) return '';
-  return '/design-media/' + project.id + '/' + project.revision_id + '/' +
-    file.split('/').map(encodeURIComponent).join('/');
+  const shot = view?.screenshots?.[0];
+  if (!shot?.path) return '';
+  return hashMediaUrl(project, shot) || '/design-media/' + project.id + '/' + project.revision_id + '/' +
+    shot.path.split('/').map(encodeURIComponent).join('/');
+}
+
+// The small picture of a view; a view without one uses its full picture.
+function designThumbnailUrl(project, view) {
+  return hashMediaUrl(project, view?.thumbnail) || designMediaUrl(project, view);
+}
+
+function designDocumentUrl(project, view) {
+  return view?.document_sha256 ? '/api/designs/' + project.id + '/sha256/' + view.document_sha256
+    : ['/api/designs', project.id, project.revision_id, view.id].join('/');
 }
 
 function element(document, tag, className, parent, text) {
@@ -167,11 +184,6 @@ function mountDesignCanvas(root, options) {
     const name = button(document, title, node.title, node.title, 'screen', node.view);
     name.dataset.moveView = node.view;
     const payload = element(document, 'div', 'design-screen-payload', area);
-    const image = designMediaUrl(project, item);
-    if (image) {
-      const still = element(document, 'img', 'design-still', payload);
-      still.src = image; still.alt = ''; still.draggable = false; still.decoding = 'async';
-    }
     const target = button(document, payload, node.title, '', 'screen', node.view);
     target.className = 'design-screen-hit';
     const prototype = item?.variant === 'prototype';
@@ -184,11 +196,58 @@ function mountDesignCanvas(root, options) {
     }
     const restart = prototype ? button(document, title, 'Start over', 'Start over', 'restart') : null;
     if (restart) restart.className = 'design-restart';
-    screenElements.set(node.view, { area, title, payload, item, restart });
+    screenElements.set(node.view, { area, title, payload, item, restart, small: null, full: null });
   }
 
   [...sections, ...nodes.filter(node => node.type !== 'section')].forEach(node => makeNode(node, nodes.indexOf(node)));
   layoutArrows();
+
+  // A screen is drawn from its thumbnail once it is within a viewport of the
+  // visible area, and gets its full picture while visible and drawn wider than
+  // the thumbnail's pixels; a full picture once loaded stays. The current
+  // screen's picture and document come before any picture out of view.
+  let nearbyReady = !current;
+  function still(entry, kind, url) {
+    if (entry[kind] || !url) return entry[kind];
+    const image = element(document, 'img', 'design-still' + (kind === 'full' ? ' design-still-full' : ''));
+    image.alt = ''; image.draggable = false; image.decoding = 'async';
+    if (kind === 'full') {
+      if (entry.small) entry.small.after(image); else entry.payload.prepend(image);
+      const settle = () => { entry.settled = true; release(); };
+      image.addEventListener('load', settle, { once: true });
+      image.addEventListener('error', settle, { once: true });
+    } else entry.payload.prepend(image);
+    image.src = url;
+    return entry[kind] = image;
+  }
+  function paintPictures() {
+    const { width, height } = viewSize();
+    if (!width || !height) return;
+    const scale = camera.z * (window.devicePixelRatio || 1);
+    const near = [];
+    // A view without a thumbnail has only its full picture, drawn at every size.
+    const small = entry => entry.item?.thumbnail ? still(entry, 'small', designThumbnailUrl(project, entry.item))
+      : still(entry, 'full', designMediaUrl(project, entry.item));
+    const sharpen = (id, entry) => {
+      if (id === current || byView.get(id).w * scale > entry.item?.thumbnail?.width) still(entry, 'full', designMediaUrl(project, entry.item));
+    };
+    if (screenElements.has(current)) sharpen(current, screenElements.get(current));
+    for (const [id, entry] of screenElements) {
+      const screen = byView.get(id);
+      const left = camera.x + screen.x * camera.z, top = camera.y + screen.y * camera.z;
+      const right = left + screen.w * camera.z, bottom = top + screen.h * camera.z;
+      if (right > 0 && left < width && bottom > 0 && top < height) { small(entry); sharpen(id, entry); }
+      else if (right > -width && left < 2 * width && bottom > -height && top < 2 * height) near.push(entry);
+    }
+    if (nearbyReady) near.forEach(small);
+  }
+  function release() {
+    if (nearbyReady || frameRequest) return;
+    const entry = current && screenElements.get(current);
+    if (entry?.full && !entry.settled) return;
+    nearbyReady = true;
+    paintPictures();
+  }
 
   function dropFrame() {
     frameRequest?.abort();
@@ -200,12 +259,11 @@ function mountDesignCanvas(root, options) {
   async function loadFrame() {
     dropFrame();
     const entry = screenElements.get(current);
-    if (!entry?.item?.prototype) return;
+    if (!entry?.item?.prototype) { release(); return; }
     const request = new window.AbortController();
     frameRequest = request;
     try {
-      const url = ['/api/designs', project.id, project.revision_id, current].join('/');
-      const reply = await fetch(url, { signal: request.signal });
+      const reply = await fetch(designDocumentUrl(project, entry.item), { signal: request.signal });
       if (!reply.ok) return;
       const data = await reply.json();
       if (request.signal.aborted || typeof data.document !== 'string') return;
@@ -220,6 +278,8 @@ function mountDesignCanvas(root, options) {
     } catch (error) {
       // A missing prepared document leaves the recorded screen visible.
       if (!request.signal.aborted) entry.area.dataset.preview = 'still';
+    } finally {
+      if (frameRequest === request) { frameRequest = null; release(); }
     }
   }
 
@@ -272,6 +332,7 @@ function mountDesignCanvas(root, options) {
     for (const { anchor, label, length } of labelItems) {
       anchor.classList.toggle('too-short', length * camera.z < label.offsetWidth + 12);
     }
+    paintPictures();
     if (frame && current) {
       const ideal = fitScreen(byView.get(current), viewSize(), phone()).z;
       const acceptsInput = camera.z >= ideal * 0.7;
@@ -496,4 +557,4 @@ function mountDesignCanvas(root, options) {
   };
 }
 
-module.exports = { designMediaUrl, mountDesignCanvas, pointerIcon };
+module.exports = { designDocumentUrl, designMediaUrl, designThumbnailUrl, mountDesignCanvas, pointerIcon };

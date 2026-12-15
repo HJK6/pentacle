@@ -67,3 +67,72 @@ test('Design addresses resolve current boards, missing screens and missing desig
   assert.equal(getDesignTarget([project], { ...target, design_id: 'missing' }).missing, true);
   assert.deepEqual(getDesignTarget([project], null), { project: null, design: null, screen: null, missing: false });
 });
+
+const { JSDOM } = require('jsdom');
+const { mountDesignCanvas } = require('../renderer/next/design_canvas');
+
+// Forty web screens in rows of four, as a board lays out loose frames.
+function largeBoard({ hashes = true, bare = [] } = {}) {
+  const hex = (kind, id) => (kind + id).padEnd(64, '0').replace(/[^a-f0-9]/g, 'a');
+  const views = [], nodes = [];
+  for (let i = 0; i < 40; i++) {
+    const id = 's' + i;
+    views.push({
+      id, title: id, prototype: true,
+      screenshots: [{ path: `screenshots/${id}.png`, ...(hashes ? { sha256: hex('b', id) } : {}) }],
+      thumbnail: hashes && !bare.includes(id) ? { path: `thumbnails/${id}.webp`, width: 640, height: 400, sha256: hex('c', id) } : null,
+      ...(hashes ? { document_sha256: hex('d', id) } : {}),
+    });
+    nodes.push({ type: 'screen', view: id, title: id, x: (i % 4) * 1600, y: Math.floor(i / 4) * 1220, w: 1440, h: 900 });
+  }
+  return { project: { id: 'web', revision_id: 'f'.repeat(64), manifest: { views } }, design: { id: 'web', nodes } };
+}
+function board(t, options = {}) {
+  const dom = new JSDOM('<main id="app"></main>', { url: 'http://example.test/next/design' });
+  const { window } = dom, log = [];
+  Object.defineProperties(window.HTMLElement.prototype, { clientWidth: { get: () => 1440 }, clientHeight: { get: () => 900 } });
+  Object.defineProperty(window.HTMLImageElement.prototype, 'src', {
+    get() { return this.getAttribute('src'); },
+    set(value) { log.push(value); this.setAttribute('src', value); },
+  });
+  const { project, design } = largeBoard(options);
+  const fetch = async url => { log.push(url); return Response.json({ document: '<p>live</p>' }); };
+  const canvas = mountDesignCanvas(window.document.getElementById('app'), { project, design, phone: () => false, fetch, onBack() {}, ...options.mount });
+  t.after(() => { canvas.destroy(); window.close(); });
+  const pictures = id => [...window.document.querySelectorAll(`[data-view="${id}"] img`)].map(img => img.getAttribute('src'));
+  const loadCurrent = id => window.document.querySelector(`[data-view="${id}"] .design-still-full`).dispatchEvent(new window.Event('load'));
+  return { window, canvas, log, pictures, loadCurrent };
+}
+const media = (kind, id, ext) => `/design-media/web/sha256/${(kind + id).padEnd(64, '0').replace(/[^a-f0-9]/g, 'a')}.${ext}`;
+
+test('a screen opened from its address asks for its picture and document first, then thumbnails of the screens near it only', async t => {
+  const b = board(t, { mount: { screenId: 's5' } });
+  const documentUrl = '/api/designs/web/sha256/' + 'ds5'.padEnd(64, '0').replace(/[^a-f0-9]/g, 'a');
+  assert.deepEqual(b.log, [media('b', 's5', 'png'), media('c', 's5', 'webp'), documentUrl], 'nothing out of view before the screen and its document');
+  await new Promise(setImmediate);
+  assert.equal(b.log.length, 3, 'out-of-view thumbnails wait for the screen’s picture');
+  b.loadCurrent('s5');
+  const after = b.log.slice(3);
+  assert.ok(after.length > 0 && after.every(url => /\.webp$/.test(url)), 'then only thumbnails');
+  for (const id of ['s1', 's4', 's6', 's9']) assert.deepEqual(b.pictures(id), [media('c', id, 'webp')], id + ' is within a viewport');
+  for (const id of ['s3', 's13', 's20', 's39']) assert.deepEqual(b.pictures(id), [], id + ' is further than a viewport');
+});
+
+test('a screen zoomed past its thumbnail gets its full picture and keeps it; a view without a thumbnail uses its picture', t => {
+  const b = board(t, { bare: ['s17'] });
+  assert.deepEqual(b.log.filter(url => url.endsWith('.png')), [media('b', 's17', 'png')], 'the whole board is drawn from thumbnails');
+  b.canvas.selectScreen('s10');
+  b.canvas.handleKey('0');
+  for (let i = 0; i < 12 && !b.pictures('s9').some(url => url.endsWith('.png')); i++) b.canvas.handleKey('+');
+  const sharp = ['s9', 's10'].filter(id => b.pictures(id).includes(media('b', id, 'png')));
+  assert.ok(sharp.length > 0, 'a visible screen drawn wider than 640 px has its picture');
+  b.canvas.handleKey('0');
+  for (const id of sharp) assert.ok(b.pictures(id).includes(media('b', id, 'png')), id + ' keeps it');
+  assert.deepEqual(b.pictures('s17'), [media('b', 's17', 'png')]);
+});
+
+test('a listing without hashes uses revision addresses', async t => {
+  const b = board(t, { hashes: false, mount: { screenId: 's0' } });
+  const revision = 'f'.repeat(64);
+  assert.deepEqual(b.log, [`/design-media/web/${revision}/screenshots/s0.png`, `/api/designs/web/${revision}/s0`]);
+});
