@@ -1,0 +1,510 @@
+{
+ "type": "work_lanes.inventory",
+ "lanes": [
+  {
+   "lane_id": "wl-seat",
+   "title": "Seat only",
+   "summary": "Ship the sample candidate to the sample host",
+   "state": "active",
+   "state_reason": "",
+   "blocker": null,
+   "owner_kind": null,
+   "version": 4,
+   "updated_at": "2026-10-07T19:00:00.000Z",
+   "first_admitted_at": "2026-10-07T17:00:00.000Z",
+   "done_at": null,
+   "lead": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "qualifies": true,
+    "status": "open",
+    "visibility": "default",
+    "presence": {
+     "online": true,
+     "working": false,
+     "capture_liveness": "idle",
+     "last_activity": "2026-10-07T18:55:00Z"
+    },
+    "status_card": {
+     "goal": "Deploy daemon",
+     "active_step": "Await window",
+     "update": null,
+     "eta_at": "2026-10-07T21:00:00Z",
+     "eta_set_at": "2026-10-07T18:00:00Z",
+     "updated_at": "2026-10-07T18:50:00Z"
+    },
+    "eta_stale": false
+   },
+   "visible_chat": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "kind": "session",
+    "available": "open"
+   },
+   "last_update": null,
+   "activity": null,
+   "project_id": "p1",
+   "progress_at": "2026-12-15T05:50:00Z",
+   "goals": [
+    {
+     "goal_id": "g_000000000000000000000000",
+     "title": "Goal 0",
+     "rank": 0,
+     "state": "in_progress",
+     "done": 1,
+     "total": 2,
+     "pos": 0
+    },
+    {
+     "goal_id": "g_000000000000000000000001",
+     "title": "Goal 1",
+     "rank": 1,
+     "state": "not_started",
+     "done": 0,
+     "total": 1,
+     "pos": 1
+    }
+   ],
+   "goals_total": 2,
+   "goal_road": "mq",
+   "goal_counts": [
+    1,
+    0,
+    1,
+    0
+   ],
+   "default_goal": {
+    "state": "in_progress",
+    "done": 1,
+    "total": 3
+   },
+   "members": [
+    {
+     "spec_id": "a",
+     "title": "a",
+     "status": "in_progress",
+     "terminal": null,
+     "ac_checked": 0,
+     "ac_total": 1,
+     "estimate": null,
+     "estimate_exempt": false,
+     "status_text": null,
+     "next_action_text": null,
+     "seats": [
+      {
+       "stream_id": "s",
+       "role": null,
+       "host": null,
+       "visibility": null,
+       "parent_stream_id": null,
+       "activity": "working",
+       "last_activity": null
+      }
+     ],
+     "goal_id": "g_000000000000000000000000"
+    }
+   ],
+   "members_total": 1
+  },
+  {
+   "lane_id": "wl-noroad",
+   "title": "No road",
+   "summary": "Ship the sample candidate to the sample host",
+   "state": "active",
+   "state_reason": "",
+   "blocker": null,
+   "owner_kind": null,
+   "version": 4,
+   "updated_at": "2026-10-07T19:00:00.000Z",
+   "first_admitted_at": "2026-10-07T17:00:00.000Z",
+   "done_at": null,
+   "lead": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "qualifies": true,
+    "status": "open",
+    "visibility": "default",
+    "presence": {
+     "online": true,
+     "working": false,
+     "capture_liveness": "idle",
+     "last_activity": "2026-10-07T18:55:00Z"
+    },
+    "status_card": {
+     "goal": "Deploy daemon",
+     "active_step": "Await window",
+     "update": null,
+     "eta_at": "2026-10-07T21:00:00Z",
+     "eta_set_at": "2026-10-07T18:00:00Z",
+     "updated_at": "2026-10-07T18:50:00Z"
+    },
+    "eta_stale": false
+   },
+   "visible_chat": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "kind": "session",
+    "available": "open"
+   },
+   "last_update": null,
+   "activity": null,
+   "progress_at": "2026-12-15T05:30:00Z",
+   "goals": [
+    {
+     "goal_id": "g_000000000000000000000000",
+     "title": "Goal 0",
+     "rank": 0,
+     "state": "in_progress",
+     "done": 0,
+     "total": 2
+    },
+    {
+     "goal_id": "g_000000000000000000000001",
+     "title": "Goal 1",
+     "rank": 1,
+     "state": "not_started",
+     "done": 0,
+     "total": 1
+    }
+   ],
+   "goals_total": 3,
+   "goal_counts": [
+    1,
+    0,
+    2,
+    0
+   ],
+   "detail_revision": "rev-1"
+  },
+  {
+   "lane_id": "wl-badroad",
+   "title": "Bad road",
+   "summary": "Ship the sample candidate to the sample host",
+   "state": "active",
+   "state_reason": "",
+   "blocker": null,
+   "owner_kind": null,
+   "version": 4,
+   "updated_at": "2026-10-07T19:00:00.000Z",
+   "first_admitted_at": "2026-10-07T17:00:00.000Z",
+   "done_at": null,
+   "lead": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "qualifies": true,
+    "status": "open",
+    "visibility": "default",
+    "presence": {
+     "online": true,
+     "working": false,
+     "capture_liveness": "idle",
+     "last_activity": "2026-10-07T18:55:00Z"
+    },
+    "status_card": {
+     "goal": "Deploy daemon",
+     "active_step": "Await window",
+     "update": null,
+     "eta_at": "2026-10-07T21:00:00Z",
+     "eta_set_at": "2026-10-07T18:00:00Z",
+     "updated_at": "2026-10-07T18:50:00Z"
+    },
+    "eta_stale": false
+   },
+   "visible_chat": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "kind": "session",
+    "available": "open"
+   },
+   "last_update": null,
+   "activity": null,
+   "progress_at": "2026-12-15T04:00:00Z",
+   "goals": [
+    {
+     "goal_id": "g_000000000000000000000000",
+     "title": "Goal 0",
+     "rank": 0,
+     "state": "not_started",
+     "done": 0,
+     "total": 1
+    }
+   ],
+   "goals_total": 1,
+   "goal_road": "xyz",
+   "default_goal": {
+    "state": "bogus",
+    "done": 0,
+    "total": 1
+   }
+  },
+  {
+   "lane_id": "wl-idle",
+   "title": "Idle project lane",
+   "summary": "Ship the sample candidate to the sample host",
+   "state": "active",
+   "state_reason": "",
+   "blocker": null,
+   "owner_kind": null,
+   "version": 4,
+   "updated_at": "2026-10-07T19:00:00.000Z",
+   "first_admitted_at": "2026-10-07T17:00:00.000Z",
+   "done_at": null,
+   "lead": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "qualifies": true,
+    "status": "open",
+    "visibility": "default",
+    "presence": {
+     "online": true,
+     "working": false,
+     "capture_liveness": "idle",
+     "last_activity": "2026-10-07T18:55:00Z"
+    },
+    "status_card": {
+     "goal": "Deploy daemon",
+     "active_step": "Await window",
+     "update": null,
+     "eta_at": "2026-10-07T21:00:00Z",
+     "eta_set_at": "2026-10-07T18:00:00Z",
+     "updated_at": "2026-10-07T18:50:00Z"
+    },
+    "eta_stale": false
+   },
+   "visible_chat": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "kind": "session",
+    "available": "open"
+   },
+   "last_update": null,
+   "activity": null,
+   "project_id": "p1",
+   "progress_at": "2026-12-14T22:00:00Z",
+   "goals": [],
+   "goals_total": 0,
+   "goal_counts": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "lane_id": "wl-paused",
+   "title": "Paused",
+   "summary": "Ship the sample candidate to the sample host",
+   "state": "paused",
+   "state_reason": "",
+   "blocker": null,
+   "owner_kind": null,
+   "version": 4,
+   "updated_at": "2026-10-07T19:00:00.000Z",
+   "first_admitted_at": "2026-10-07T17:00:00.000Z",
+   "done_at": null,
+   "lead": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "qualifies": true,
+    "status": "open",
+    "visibility": "default",
+    "presence": {
+     "online": true,
+     "working": false,
+     "capture_liveness": "idle",
+     "last_activity": "2026-10-07T18:55:00Z"
+    },
+    "status_card": {
+     "goal": "Deploy daemon",
+     "active_step": "Await window",
+     "update": null,
+     "eta_at": "2026-10-07T21:00:00Z",
+     "eta_set_at": "2026-10-07T18:00:00Z",
+     "updated_at": "2026-10-07T18:50:00Z"
+    },
+    "eta_stale": false
+   },
+   "visible_chat": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "kind": "session",
+    "available": "open"
+   },
+   "last_update": null,
+   "activity": null,
+   "state_at": "2026-12-14T10:00:00Z",
+   "progress_at": "2026-12-14T09:00:00Z",
+   "goals": [
+    {
+     "goal_id": "g_000000000000000000000000",
+     "title": "Goal 0",
+     "rank": 0,
+     "state": "not_started",
+     "done": 0,
+     "total": 1
+    }
+   ],
+   "goals_total": 1,
+   "goal_road": "q",
+   "goal_counts": [
+    0,
+    0,
+    1,
+    0
+   ]
+  },
+  {
+   "lane_id": "wl-parked",
+   "title": "Parked",
+   "summary": "Ship the sample candidate to the sample host",
+   "state": "paused",
+   "state_reason": "",
+   "blocker": null,
+   "owner_kind": null,
+   "version": 4,
+   "updated_at": "2026-10-07T19:00:00.000Z",
+   "first_admitted_at": "2026-10-07T17:00:00.000Z",
+   "done_at": null,
+   "lead": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "qualifies": true,
+    "status": "open",
+    "visibility": "default",
+    "presence": {
+     "online": true,
+     "working": false,
+     "capture_liveness": "idle",
+     "last_activity": "2026-10-07T18:55:00Z"
+    },
+    "status_card": {
+     "goal": "Deploy daemon",
+     "active_step": "Await window",
+     "update": null,
+     "eta_at": "2026-10-07T21:00:00Z",
+     "eta_set_at": "2026-10-07T18:00:00Z",
+     "updated_at": "2026-10-07T18:50:00Z"
+    },
+    "eta_stale": false
+   },
+   "visible_chat": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "kind": "session",
+    "available": "open"
+   },
+   "last_update": null,
+   "activity": null,
+   "state_at": "2026-12-01T10:00:00Z",
+   "parked": {
+    "at": "2026-12-01T10:00:00Z",
+    "reason": "Later"
+   },
+   "goals": [],
+   "goals_total": 0
+  },
+  {
+   "lane_id": "wl-question",
+   "title": "Needs you",
+   "summary": "Ship the sample candidate to the sample host",
+   "state": "active",
+   "state_reason": "",
+   "blocker": null,
+   "owner_kind": null,
+   "version": 4,
+   "updated_at": "2026-10-07T19:00:00.000Z",
+   "first_admitted_at": "2026-10-07T17:00:00.000Z",
+   "done_at": null,
+   "lead": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "qualifies": true,
+    "status": "open",
+    "visibility": "default",
+    "presence": {
+     "online": true,
+     "working": false,
+     "capture_liveness": "idle",
+     "last_activity": "2026-10-07T18:55:00Z"
+    },
+    "status_card": {
+     "goal": "Deploy daemon",
+     "active_step": "Await window",
+     "update": null,
+     "eta_at": "2026-10-07T21:00:00Z",
+     "eta_set_at": "2026-10-07T18:00:00Z",
+     "updated_at": "2026-10-07T18:50:00Z"
+    },
+    "eta_stale": false
+   },
+   "visible_chat": {
+    "stream_id": "fixture-host:v2-lead0001",
+    "generation": "gen-lead-0001",
+    "kind": "session",
+    "available": "open"
+   },
+   "last_update": null,
+   "activity": null,
+   "progress_at": "2026-12-15T05:55:00Z",
+   "goals": [
+    {
+     "goal_id": "g_000000000000000000000000",
+     "title": "Goal 0",
+     "rank": 0,
+     "state": "in_progress",
+     "done": 0,
+     "total": 1,
+     "pos": 0
+    }
+   ],
+   "goals_total": 1,
+   "goal_road": "m",
+   "goal_counts": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "members": [
+    {
+     "spec_id": "q",
+     "title": "q",
+     "status": "in_progress",
+     "terminal": null,
+     "ac_checked": 0,
+     "ac_total": 1,
+     "estimate": null,
+     "estimate_exempt": false,
+     "status_text": null,
+     "next_action_text": null,
+     "open_questions": {
+      "count": 1,
+      "first_question_id": null
+     },
+     "goal_id": "g_000000000000000000000000"
+    }
+   ],
+   "members_total": 1
+  }
+ ],
+ "counts": {
+  "open": 7,
+  "active": 5,
+  "paused": 2,
+  "blocked": 0
+ },
+ "truncated": false,
+ "generated_at": "2026-12-15T06:00:00Z",
+ "projects": [
+  {
+   "project_id": "p1",
+   "title": "Project One",
+   "icon": "pentacle",
+   "version": 1,
+   "lanes": [
+    "wl-seat",
+    "wl-idle"
+   ]
+  }
+ ]
+}

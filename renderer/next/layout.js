@@ -1,13 +1,13 @@
 'use strict';
 
 const CARD_KEYS = Object.freeze(['chat', 'chat2', 'dash', 'lanes']);
-const MIN_WIDTH = Object.freeze({ assistant: 280, chat: 312, chat2: 312, dash: 312, lanes: 356 });
+const MIN_WIDTH = Object.freeze({ assistant: 280, chat: 312, chat2: 312, dash: 312, lanes: 492 });
 const RAIL_WIDTH = 60;
 const PHONE_WIDTH = 600;
-const AUTO_LANES_STAGE_WIDTH = 900;
+const AUTO_LANES_STAGE_WIDTH = 1036;
 const PICTURE_WITH_LANES_WIDTH = MIN_WIDTH.chat + MIN_WIDTH.dash + MIN_WIDTH.lanes;
 const GAP = 12, EDGE = 44, TOP = 26, STICK = 8, LIFT = 7;
-const LANE_DRAWN = 344;
+const LANE_DRAWN = 480;
 const SEATS = Object.freeze(['assistant', ...CARD_KEYS]);
 const SHARE = Object.freeze({ assistant: 420, chat: 420, chat2: 420, dash: 640 });
 const AUTO_SHARE = Object.freeze({ assistant: 1, chat: 1, chat2: 1, dash: 2.2 });
@@ -58,7 +58,7 @@ function touch(state, key) {
 
 /**
  * Create a fresh layout. Until its first layout action, lanes follow the mock's
- * room default: open when the stage beside the 60 px rail is at least 900 px.
+ * room default: open when the stage beside the 60 px rail is at least 1036 px.
  */
 function createLayoutState(width, rail) {
   width = readWidth(width);

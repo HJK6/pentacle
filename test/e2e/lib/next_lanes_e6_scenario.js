@@ -378,7 +378,7 @@ async function nextLaneLinks(ctx) {
     await clickAndCheck(ctx, laneSelector, 'click lane name');
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'click lane name opens lane');
     check(ctx, 'clicking the lane name opens the exact lane',
-      await ctx.session.eval(`document.querySelector('.next-lanes-lane-title')?.textContent === ${json(LANE_TITLE)}`));
+      await ctx.session.eval(`document.querySelector('.next-lanes-hero-title')?.textContent === ${json(LANE_TITLE)}`));
     await closeToAllLanes(ctx, 'lane', LANE_TITLE);
 
     await clickAndCheck(ctx, goalSelector, 'click goal name');
@@ -390,7 +390,7 @@ async function nextLaneLinks(ctx) {
     await focusPredecessorThenTab(ctx, laneSelector, updateSelector, 'lane name');
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'Tab then Enter opens lane');
     check(ctx, 'Tab then Enter on the lane name opens its lane',
-      await ctx.session.eval(`document.querySelector('.next-lanes-lane-title')?.textContent === ${json(LANE_TITLE)}`));
+      await ctx.session.eval(`document.querySelector('.next-lanes-hero-title')?.textContent === ${json(LANE_TITLE)}`));
     await closeToAllLanes(ctx, 'lane', LANE_TITLE);
 
     await focusPredecessorThenTab(ctx, goalSelector, laneSelector, 'unique goal name');
@@ -410,13 +410,13 @@ async function nextLaneLinks(ctx) {
     await focusSuccessorThenShiftTab(ctx, updateSelector, laneSelector);
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'Shift+Tab then Enter opens update card lane');
     check(ctx, 'Shift+Tab then Enter on the exact update card opens its lane',
-      await ctx.session.eval(`document.querySelector('.next-lanes-lane-title')?.textContent === ${json(LANE_TITLE)}`));
+      await ctx.session.eval(`document.querySelector('.next-lanes-hero-title')?.textContent === ${json(LANE_TITLE)}`));
     await closeToAllLanes(ctx, 'lane', LANE_TITLE);
 
     await clickAndCheck(ctx, `${updateSelector}[data-update-id="${laneUpdateData.update_id}"]`, 'click lane update card');
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'exact update card opens lane');
     check(ctx, 'the exact stored lane-update card opens its own lane',
-      await ctx.session.eval(`document.querySelector('.next-lanes-lane-title')?.textContent === ${json(LANE_TITLE)}`),
+      await ctx.session.eval(`document.querySelector('.next-lanes-hero-title')?.textContent === ${json(LANE_TITLE)}`),
       { laneId, updateId: laneUpdateData.update_id });
   } catch (error) {
     primaryError = error;

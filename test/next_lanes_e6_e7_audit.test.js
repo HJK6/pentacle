@@ -35,7 +35,7 @@ test('E7 proves root stage fit, exact live question card, derived rail geometry,
   assert.match(e7, /card\.about === expectedAbout/);
   assert.match(e7, /card\.hasForm === true && card\.hasSent === false/);
   assert.doesNotMatch(e7, /next-question-(?:lane|goal)-title/);
-  assert.match(e7, /\.next-lanes-lane-title/);
+  assert.match(e7, /\.next-lanes-hero-title/);
   assert.match(e7, /\.next-lanes-goal-title/);
   assert.match(e7, /const expectedAbout = level === 'spec' \? null/);
   assert.match(e7, /level === 'lane' \? `\$\{lane\.goals\[0\]\.title\} · \$\{member\.title\}` : member\.title/);

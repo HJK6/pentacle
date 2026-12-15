@@ -309,7 +309,7 @@ async function run(repoRoot, options, injected = {}) {
         }
         target = output;
       }
-      const testArgs = ['--test', `--test-reporter=${path.join(__dirname, 'test-case-reporter.js')}`];
+      const testArgs = ['--import', path.join(__dirname, 'shared-lanes-resolve.js'), '--test', `--test-reporter=${path.join(__dirname, 'test-case-reporter.js')}`];
       const receipt = path.join(outDir, `${index}-collection.json`);
       if (options.collectCases) {
         testArgs.push(`--test-reporter-destination=${receipt}`);

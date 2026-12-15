@@ -48,7 +48,7 @@ async function questionListOrder(ctx, expectedQuestionIds) {
 }
 
 function rowSelector(laneId) {
-  return `.next-lanes-row-open[data-lane-id=${JSON.stringify(laneId)}]`;
+  return `.next-lanes-card[data-lane-id=${JSON.stringify(laneId)}]`;
 }
 
 function readExpression(laneId, revision, goalId = null) {
@@ -237,7 +237,7 @@ async function captureScene(ctx, questionId, lane, level, goalId = null, member 
   acceptedQuestionIds = [questionId], questionOrder = [questionId]) {
   if (level === 'lane') {
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'
-      && document.querySelector('.next-lanes-lane-title')?.textContent.trim() === ${JSON.stringify(lane.inventory.title)}
+      && document.querySelector('.next-lanes-hero-title')?.textContent.trim() === ${JSON.stringify(lane.inventory.title)}
       && ${readExpression(lane.inventory.lane_id, lane.detailRevision)}`, 'lane title and full members read');
   } else if (level === 'goal') {
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === ${JSON.stringify(level)}
@@ -303,7 +303,7 @@ async function phoneScenario(ctx, ownedIds, hooks) {
   hooks.push(await H.enterNext(ctx, PHONE_WIDTH));
   await H.installLaneBridge(ctx, { frame, versions: H.laneDetailVersions([lane]) });
   await wait(ctx, `document.querySelector('[aria-label="Questions (2)"]')
-    && document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(laneId)}]')`,
+    && document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(laneId)}]')`,
     'fixture inventory and question count are rendered');
   const initial = await phoneGeometry(ctx);
   const initialRailHeight = initial.rail.rect?.height;
@@ -322,7 +322,7 @@ async function phoneScenario(ctx, ownedIds, hooks) {
 
   await ctx.session.click('[aria-label="Lanes"]');
   await wait(ctx, `!document.querySelector('.lanes-card').hidden
-    && !!document.querySelector('.next-lanes-row-open[data-lane-id=${JSON.stringify(laneId)}]')`, 'phone lanes card opens');
+    && !!document.querySelector('.next-lanes-card[data-lane-id=${JSON.stringify(laneId)}]')`, 'phone lanes card opens');
   const rootGeometry = await phoneGeometry(ctx);
   assertFullPhoneStage(ctx, 'E7 all-lanes root view fills the available phone stage', rootGeometry);
   await ctx.session.click(rowSelector(laneId));
@@ -368,7 +368,7 @@ async function phoneScenario(ctx, ownedIds, hooks) {
   await captureScene(ctx, q1.question_id, lane, 'goal', goalId, memberA, [q1.question_id, q2.question_id], questionOrder);
   await ctx.session.click('.next-lanes-back');
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'
-    && document.querySelector('.next-lanes-lane-title')?.textContent.trim() === ${JSON.stringify(lane.inventory.title)}
+    && document.querySelector('.next-lanes-hero-title')?.textContent.trim() === ${JSON.stringify(lane.inventory.title)}
     && ${readExpression(laneId, REVISION)}`, 'phone Back returns to the loaded lane');
   await captureScene(ctx, q1.question_id, lane, 'lane', null, memberA, [q1.question_id, q2.question_id], questionOrder);
 
