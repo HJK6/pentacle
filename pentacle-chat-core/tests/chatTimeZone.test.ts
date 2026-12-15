@@ -102,7 +102,7 @@ test('a range whose last end is marked converts both ends; a fully marked range 
   assert.equal(localizeUtcInText('range 18:00 – 19:00 UTC', AT, CT), 'range 12:00 PM CST – 1:00 PM CST');
   assert.equal(localizeUtcInText('range 18:00—19:00 UTC', AT, CT), 'range 12:00 PM CST—1:00 PM CST');
   assert.equal(localizeUtcInText('18:00-19:00 UTC', AT, CT), '12:00 PM CST-1:00 PM CST');
-  assert.equal(localizeUtcInText('02:30-06:15Z', AT, CT), 'Dec 13, 8:30 PM CST-12:15 AM CST');
+  assert.equal(localizeUtcInText('02:30-06:15Z', AT, CT), 'Dec 13, 8:30 PM CST-Dec 14, 12:15 AM CST');
   assert.equal(localizeUtcInText('18:00 UTC–19:00 UTC', AT, CT), '12:00 PM CST–1:00 PM CST');
   assert.equal(localizeUtcInText('Deploy - 18:30 UTC', AT, CT), 'Deploy - 12:30 PM CST');
 });
@@ -125,10 +125,19 @@ test('undated marked ranges convert both ends with every dated-range connector, 
     ['15:00 through 16:00 UTC', '9:00 AM CST through 10:00 AM CST', '8:30 PM GMT+5:30 through 9:30 PM GMT+5:30'],
     ['15:00 thru 16:00 UTC', '9:00 AM CST thru 10:00 AM CST', '8:30 PM GMT+5:30 thru 9:30 PM GMT+5:30'],
     ['no heavy work 15:00–16:00Z today', 'no heavy work 9:00 AM CST–10:00 AM CST today', 'no heavy work 8:30 PM GMT+5:30–9:30 PM GMT+5:30 today'],
-    // Each end carries its date when its device-zone day is not the message's, like a single bare clock.
-    ['02:00–03:00Z', 'Dec 14, 8:00 PM CST–Dec 14, 9:00 PM CST', '7:30 AM GMT+5:30–8:30 AM GMT+5:30'],
+    // The start carries its date when its device-zone day is not the message's; the end only when its day differs from the start's, as on a dated range.
+    ['02:00–03:00Z', 'Dec 14, 8:00 PM CST–9:00 PM CST', '7:30 AM GMT+5:30–8:30 AM GMT+5:30'],
     // An end before the start is the next UTC day.
-    ['23:00–01:00Z', '5:00 PM CST–7:00 PM CST', 'Dec 16, 4:30 AM GMT+5:30–Dec 16, 6:30 AM GMT+5:30'],
+    ['23:00–01:00Z', '5:00 PM CST–7:00 PM CST', 'Dec 16, 4:30 AM GMT+5:30–6:30 AM GMT+5:30'],
+    // An end on another day than the start carries its date.
+    ['20:00–07:00Z', '2:00 PM CST–Dec 16, 1:00 AM CST', 'Dec 16, 1:30 AM GMT+5:30–12:30 PM GMT+5:30'],
+    // Both ends marked, with every connector the first end may carry its own marker.
+    ['15:00Z-16:00Z', '9:00 AM CST-10:00 AM CST', '8:30 PM GMT+5:30-9:30 PM GMT+5:30'],
+    ['16:25Z-17:45Z', '10:25 AM CST-11:45 AM CST', '9:55 PM GMT+5:30-11:15 PM GMT+5:30'],
+    ['16:25 UTC-17:45 UTC', '10:25 AM CST-11:45 AM CST', '9:55 PM GMT+5:30-11:15 PM GMT+5:30'],
+    ['15:00Z–16:00Z', '9:00 AM CST–10:00 AM CST', '8:30 PM GMT+5:30–9:30 PM GMT+5:30'],
+    ['15:00 UTC to 16:00 UTC', '9:00 AM CST to 10:00 AM CST', '8:30 PM GMT+5:30 to 9:30 PM GMT+5:30'],
+    ['15:00Z -- 16:00Z', '9:00 AM CST -- 10:00 AM CST', '8:30 PM GMT+5:30 -- 9:30 PM GMT+5:30'],
   ];
   for (const [text, chicago, kolkata] of cases) {
     assert.equal(localizeUtcInText(text, CONTEXT, CT), chicago, text);
@@ -142,7 +151,7 @@ test('undated marked ranges keep the never-a-wrong-day guards', () => {
     'tomorrow 15:00–16:00Z', 'tonight 15:00–16:00 UTC', 'Tue 15:00–16:00Z', 'on Friday at 15:00–16:00 UTC', 'today 15:00–16:00Z',
     '2026-12-15 15:00–16:00 UTC', '15.12.2026 15:00–16:00Z', 'on the 15th, 15:00–16:00Z',
     'between 15:00 and 16:00 UTC', '15:00–16:00 UTC+5', '15:00–16:00 UTC +5', '25:00–26:00Z', '15:00–16:61Z', '15:00–16:00:99Z',
-    'at 14:00–15:00–16:00Z', 'v1.15:00–16:00Z', 'see /15:00–16:00Z', '15:00–16:00',
+    'at 14:00–15:00–16:00Z', '15:00 UTC-05:00', 'v1.15:00–16:00Z', 'see /15:00–16:00Z', '15:00–16:00',
   ]) assert.equal(localizeUtcInText(text, CONTEXT, CT), text, text);
   // Code, URLs and a start split into an earlier node stay as written.
   assert.equal(localizeUtcInText('`15:00–16:00Z`', CONTEXT, CT), '`15:00–16:00Z`');

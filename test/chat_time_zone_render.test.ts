@@ -115,11 +115,12 @@ test('a time inside emphasis, code or a link sees the text before it, across inl
 test('chat prose converts an undated range whose last end is marked, with the zone shown, in the device zone', () => {
   // The operator's own forms: en dash, hyphen and `to`, with Z or UTC, and a single time.
   const cases: Array<[string, string, string]> = [
-    ['no heavy work 15:00–16:00Z today', 'no heavy work 9:00 AM CST–10:00 AM CST today', 'no heavy work Dec 14, 8:30 PM GMT+5:30–Dec 14, 9:30 PM GMT+5:30 today'],
-    ['drill window 16:25-17:45Z', 'drill window 10:25 AM CST-11:45 AM CST', 'drill window Dec 14, 9:55 PM GMT+5:30-Dec 14, 11:15 PM GMT+5:30'],
-    ['drill window 16:25–17:45 UTC', 'drill window 10:25 AM CST–11:45 AM CST', 'drill window Dec 14, 9:55 PM GMT+5:30–Dec 14, 11:15 PM GMT+5:30'],
-    ['from 15:00 to 16:00 UTC', 'from 9:00 AM CST to 10:00 AM CST', 'from Dec 14, 8:30 PM GMT+5:30 to Dec 14, 9:30 PM GMT+5:30'],
-    ['**15:00–16:00Z**', '9:00 AM CST–10:00 AM CST', 'Dec 14, 8:30 PM GMT+5:30–Dec 14, 9:30 PM GMT+5:30'],
+    ['no heavy work 15:00–16:00Z today', 'no heavy work 9:00 AM CST–10:00 AM CST today', 'no heavy work Dec 14, 8:30 PM GMT+5:30–9:30 PM GMT+5:30 today'],
+    ['drill window 16:25-17:45Z', 'drill window 10:25 AM CST-11:45 AM CST', 'drill window Dec 14, 9:55 PM GMT+5:30-11:15 PM GMT+5:30'],
+    ['drill window 16:25–17:45 UTC', 'drill window 10:25 AM CST–11:45 AM CST', 'drill window Dec 14, 9:55 PM GMT+5:30–11:15 PM GMT+5:30'],
+    ['from 15:00 to 16:00 UTC', 'from 9:00 AM CST to 10:00 AM CST', 'from Dec 14, 8:30 PM GMT+5:30 to 9:30 PM GMT+5:30'],
+    ['**15:00–16:00Z**', '9:00 AM CST–10:00 AM CST', 'Dec 14, 8:30 PM GMT+5:30–9:30 PM GMT+5:30'],
+    ['15:00Z-16:00Z today', '9:00 AM CST-10:00 AM CST today', 'Dec 14, 8:30 PM GMT+5:30-9:30 PM GMT+5:30 today'],
     ['reset at 16:00Z', 'reset at 10:00 AM CST', 'reset at Dec 14, 9:30 PM GMT+5:30'],
     ['reset at 16:00 UTC', 'reset at 10:00 AM CST', 'reset at Dec 14, 9:30 PM GMT+5:30'],
   ];

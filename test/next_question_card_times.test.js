@@ -55,6 +55,15 @@ function plain() {
   };
 }
 
+// An option delivered without a `value`: the answer is the label as written, never the converted label.
+function noValue() {
+  const notification = plain();
+  notification.notification_id = 'n-novalue';
+  notification.question.question_id = 'q-novalue';
+  notification.question.options = [{ label: 'Wait until 16:00 UTC', description: 'Back at 13:30Z' }, { label: 'Stop now', value: 'stop' }];
+  return notification;
+}
+
 function setup(notifications) {
   const dom = new JSDOM('<!doctype html><html><body><div id="card"></div></body></html>', { url: 'https://example.test/' });
   const calls = [];
@@ -100,6 +109,21 @@ for (const [zone, want] of ZONES) {
       s.$('.next-question-send').click();
       await new Promise(resolve => setTimeout(resolve, 20));
       assert.deepEqual(s.calls[0][2], { selections: ['keep-16:00 UTC'], submit: true });
+    });
+  });
+}
+
+for (const [zone, want] of ZONES) {
+  test(`${zone}: an option with no value sends its label as written, and draws the converted label`, async t => {
+    await under(zone, async () => {
+      const s = setup([noValue()]);
+      t.after(() => s.dispose());
+      s.$('.nq-row').click();
+      assert.ok(s.text().includes(`Wait until ${want.reset}`), s.text());
+      s.$$('.next-question-option')[0].click();
+      s.$('.next-question-send').click();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.deepEqual(s.calls[0][2], { selections: ['Wait until 16:00 UTC'], submit: true });
     });
   });
 }

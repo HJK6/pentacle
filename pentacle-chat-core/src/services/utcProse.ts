@@ -21,9 +21,10 @@ const ISO_UTC = new RegExp(`(?<![\\w.:/-])(?:(${anyCase(WEEKDAY)})\\.?,?\\s+)?(\
 // whole phrase is rewritten. Numeric dates (`12/15`, `15-12-2026`) stay ambiguous and never match.
 const RANGE_JOIN = '\\s*(?:–|—|-{1,2}|~|→)\\s*|\\s+(?:to|until|till|through|thru)\\s+';
 // A bare clock time with a UTC marker, or an undated range whose last end carries the marker
-// (`15:00–16:00Z`, `15:00 to 16:00 UTC`): the first end needs none of its own. Whether the text
-// before it makes the conversion unsafe is decided in `unsafeBefore`.
-const CLOCK_UTC = new RegExp(`(?<![\\w.:-])(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?(?:(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?)?(?:\\s?UTC|Z)(?![\\w:+-]|\\s[+-]\\d|\\.\\d)`, 'g');
+// (`15:00–16:00Z`, `15:00 to 16:00 UTC`, `15:00Z-16:00Z`): the first end may carry its own marker
+// or none. Whether the text before it makes the conversion unsafe is decided in `unsafeBefore`.
+const CLOCK_MARK = '(?:\\s?UTC|Z)';
+const CLOCK_UTC = new RegExp(`(?<![\\w.:-])(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?(?:${CLOCK_MARK}?(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?${CLOCK_MARK}(?![\\w:+-]|\\s[+-]\\d|\\.\\d)|${CLOCK_MARK}(?![\\w:+-]|\\s[+-]\\d|\\.\\d))`, 'g');
 const DATE_PHRASE_UTC = new RegExp([
   `(?<![\\w.:/-])${WEEKDAY_PREFIX}`,
   `(?:(${MONTH})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH})\\.?)`,
@@ -175,8 +176,7 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
     || phraseStarts.some((start) => start < offset && !iso.slice(start, offset).includes('\n'));
   // Clock times are rewritten only outside text the ISO pass already produced:
   // an ISO result contains no "UTC"/"Z" marker, so the passes cannot overlap.
-  const clocks = iso.replace(CLOCK_UTC, (match, h, mi, join, h2, mi2, offset: number, whole: string) => {
-    if (offset < boundary) return match;
+  const convertClock = (match: string, h: string, mi: string, join: string | undefined, h2: string, mi2: string, offset: number, whole: string) => {
     const hour = Number(h);
     const minute = Number(mi);
     if (!inRange(hour, minute) || unsafeBefore(whole, offset) || afterPhrase(offset)) return match;
@@ -188,8 +188,21 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
     // An end before the start is on the next UTC day.
     let end = onContextDay(Number(h2), Number(mi2));
     if (end < instant) end += 24 * 60 * 60 * 1000;
-    return `${format()(instant, contextInstant)}${join}${format()(end, contextInstant)}`;
-  });
+    // As on a dated range, the end carries a date only when its device-zone day differs from the start's.
+    return `${format()(instant, contextInstant)}${join}${format()(end, instant)}`;
+  };
+  // The search starts at the segment: a range whose first end is in `before` is not matched as a whole,
+  // so its last end converts alone as a single clock does.
+  const clockPattern = new RegExp(CLOCK_UTC.source, 'g');
+  clockPattern.lastIndex = boundary;
+  let clocks = iso.slice(0, boundary);
+  let copied = boundary;
+  for (let found = clockPattern.exec(iso); found; found = clockPattern.exec(iso)) {
+    const [match, h, mi, join, h2, mi2] = found;
+    clocks += iso.slice(copied, found.index) + convertClock(match, h, mi, join, h2, mi2, found.index, iso);
+    copied = found.index + match.length;
+  }
+  clocks += iso.slice(copied);
   return clocks.replace(DATE_PHRASE_UTC, (match, ...groups) => {
     const [wk, monthA, dayA, dayB, monthB, year, h, mi, s, marker, join, h2, mi2, s2] = groups as Array<string | undefined>;
     const offset = groups[groups.length - 2] as number;
