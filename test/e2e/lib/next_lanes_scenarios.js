@@ -918,6 +918,93 @@ async function nextQuestionAnswerRun(ctx, ownedIds, hooks) {
   check(ctx, 'answered spec retains You said after reload', await ctx.session.eval(`document.querySelector('.next-lanes-you-said')?.textContent.includes(${sel(typed)})`));
 }
 
+// A session update redraws the lane card and its question cards while he is typing: each box he typed in keeps focus, caret and text.
+async function nextQuestionFocusRun(ctx, ownedIds, hooks) {
+  const specId = 'spec_gate__next_question_focus_comment';
+  const choices = [{ label: 'Keep fixture value', value: 'keep' }, { label: 'Change fixture value', value: 'change' }];
+  const question = await H.seedQuestion(ctx, ownedIds, {
+    key: 'focus-comment', specId, title: 'Comment through lane refresh', options: choices, allowCustom: true,
+  });
+  const lane = F.makeOrdinaryLane({ laneId: F.ORDINARY_A_ID, title: 'Fixture question focus lane',
+    goalTitle: 'Fixture question focus goal', memberCount: 2, questionSpecIds: [specId],
+    questionIdsBySpec: { [specId]: [question.question_id] } });
+  await install(ctx, hooks, 1440, [lane], F.inventoryFrame([lane]));
+  await wait(ctx, `!!document.querySelector('[aria-label="Questions (1)"]')`, 'one durable question appears');
+  await ctx.session.click(rowSelector(lane.inventory.lane_id));
+  await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'
+    && !!document.querySelector('.next-lanes-scroll .next-question-card[data-question-id="${question.question_id}"] .next-question-option')`,
+  'the lane card shows the question');
+
+  const card = `.next-lanes-scroll .next-question-card[data-question-id="${question.question_id}"]`;
+  const note = `${card} .next-question-form > .next-question-own`;
+  const later = `${card} .next-question-later .next-question-own`;
+  const boxState = selector => ctx.session.eval(`(() => {const field=document.querySelector(${sel(selector)});
+    return {active:!!field&&document.activeElement===field,body:document.activeElement===document.body,
+      value:field?.value||'',caret:field?.selectionStart??null};})()`);
+  // The same store update the live app gets: the lane card is redrawn and its question cards are mounted again.
+  const sessionsUpdate = async displayName => {
+    await ctx.session.eval('window.__questionFocusOriginalLane = document.querySelector(".next-lanes-scroll"); true');
+    const update = await ctx.session.eval(`(() => {
+      const store=window.PentacleChatStore;
+      const before=store.getState().sessions||[];
+      const target=before.find(session=>session.stream_id===${sel(H.PRODUCER)});
+      if(!target) return {applied:false,reason:'fixture session is missing'};
+      store.applyFrame({type:'session.inventory',sessions:before.map(session=>session.stream_id===target.stream_id
+        ? {...session,display_name:${sel(displayName)}} : session)});
+      return {applied:true,displayName:store.getState().sessions.find(session=>session.stream_id===target.stream_id)?.display_name||''};
+    })()`);
+    await wait(ctx, 'window.__questionFocusOriginalLane !== document.querySelector(".next-lanes-scroll")',
+      'the queued lane render replaces the original question card mount');
+    return update;
+  };
+
+  await realPointerClick(ctx, `${card} .next-question-option:nth-child(1)`);
+  await realPointerClick(ctx, note);
+  await ctx.session.send('Input.insertText', { text: '0123456' });
+  const placed = await ctx.session.eval(`(() => {const field=document.querySelector(${sel(note)});
+    field?.setSelectionRange(3,3);return {active:document.activeElement===field,value:field?.value||'',caret:field?.selectionStart??null};})()`);
+  check(ctx, 'answer note is typed and the caret is placed at 3', placed.active && placed.value === '0123456' && placed.caret === 3, placed);
+  const first = await sessionsUpdate('Web gate sessions update');
+  const noteBefore = await boxState(note);
+  await ctx.session.send('Input.insertText', { text: 'X' });
+  const noteAfter = await boxState(note);
+  check(ctx, 'sessions update keeps note focus, caret and insertion across the lane remount',
+    first.applied && first.displayName === 'Web gate sessions update'
+      && noteBefore.active && noteBefore.caret === 3 && noteAfter.active && noteAfter.value === '012X3456' && noteAfter.caret === 4,
+    { first, noteBefore, noteAfter });
+  await ctx.session.screenshot(path.join(ctx.report.dir, 'next-question-focus-note-after-lane-update.png'));
+
+  // The Later box shares the note's class, so the first box in the form must not take its focus.
+  const press = label => ctx.session.eval(`(() => {const form=document.querySelector(${sel(`${card} .next-question-form`)});
+    const button=[...(form?.querySelectorAll('button')||[])].find(candidate => candidate.textContent === ${sel(label)});
+    if (!button) return {pressed:false,buttons:[...(form?.querySelectorAll('button')||[])].map(candidate => candidate.textContent)};
+    button.click();return {pressed:true};})()`);
+  const laterPress = await press('Later');
+  check(ctx, 'the question card offers Later', laterPress.pressed, laterPress);
+  const customPress = await press('Something else');
+  check(ctx, 'Later offers a free-text return time', customPress.pressed, customPress);
+  await wait(ctx, `!!document.querySelector(${sel(later)})`, 'the Later box opens');
+  await realPointerClick(ctx, later);
+  await ctx.session.send('Input.insertText', { text: 'tomorrow' });
+  const laterPlaced = await ctx.session.eval(`(() => {const field=document.querySelector(${sel(later)});
+    field?.setSelectionRange(3,3);return {active:document.activeElement===field,value:field?.value||'',caret:field?.selectionStart??null};})()`);
+  check(ctx, 'Later text is typed and the caret is placed at 3', laterPlaced.active && laterPlaced.value === 'tomorrow' && laterPlaced.caret === 3, laterPlaced);
+  const second = await sessionsUpdate('Web gate sessions update again');
+  const laterBefore = await boxState(later);
+  await ctx.session.send('Input.insertText', { text: 'X' });
+  const laterAfter = await boxState(later);
+  const noteKept = await boxState(note);
+  check(ctx, 'sessions update keeps Later focus, caret and insertion, and leaves the answer note alone',
+    second.applied && laterBefore.active && laterBefore.caret === 3 && laterAfter.active && laterAfter.value === 'tomXorrow' && laterAfter.caret === 4
+      && !noteKept.active && noteKept.value === '012X3456',
+    { second, laterBefore, laterAfter, noteKept });
+  await ctx.session.screenshot(path.join(ctx.report.dir, 'next-question-focus-later-after-lane-update.png'));
+
+  const status = await fixtureRequest(ctx.runtime, H.PRODUCER, { type: 'prompt.status', question_id: question.question_id });
+  check(ctx, 'the question is still open: nothing typed for Later was sent as an answer', status?.question?.state === 'open'
+    && await ctx.session.eval(`!!document.querySelector('[aria-label="Questions (1)"]')`), { state: status?.question?.state });
+}
+
 async function nextQuestionUncertainRun(ctx, ownedIds, hooks) {
   const choices = [{ label: 'Use fixture value', value: 'use' }, { label: 'Keep fixture value', value: 'keep' }];
   const before = await H.seedQuestion(ctx, ownedIds, { key: 'e5-before', title: 'Synthetic retry answer', options: choices });
@@ -1255,6 +1342,7 @@ module.exports = {
   nextQuestionAnswer: isolated(nextQuestionAnswerRun),
   nextQuestionSkip: isolated(nextQuestionSkipRun),
   nextQuestionNote: isolated(nextQuestionNoteRun),
+  nextQuestionFocus: isolated(nextQuestionFocusRun),
   nextQuestionUncertain: isolated(nextQuestionUncertainRun),
   nextTypedQuestionsDaemon: isolated((ctx, ownedIds, hooks) => require('./next_typed_questions_scenario').typedQuestionsDaemon(ctx, ownedIds, hooks)),
 };

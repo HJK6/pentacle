@@ -911,6 +911,129 @@ test('a spec\'s question card draws the same typed body and shares the draft wit
   assert.deepEqual(s.calls[0][2], { selections: ['decline'], custom_text: 'shared note', submit: true });
 });
 
+test('a refresh keeps the note box he is typing in focused, with its caret and text, in the mount that had it', async t => {
+  const item = notice('spend', { question: { spec_id: 'spec-a' } });
+  const inventory = { lanes: [{ lane_id: 'lane-a', title: 'Pentacle', members_total: 1, progress: { members: [{ spec_id: 'spec-a', title: 'Spec A' }] } }] };
+  const s = setup([item], { inventory });
+  t.after(() => s.dispose());
+  s.control.mountCards(s.document.getElementById('lane'), { level: 'spec', specId: 'spec-a' });
+  s.open('spend');
+  s.$$('#card .next-question-option')[1].click();
+  const own = s.document.querySelector('#lane .next-question-own');
+  s.type(own, 'Keep the first part');
+  own.focus();
+  own.setSelectionRange(5, 5);
+
+  s.control.update({ notifications: [notice('spend', { question: { spec_id: 'spec-a' }, notification: { body: 'Refreshed body' } })] });
+
+  const refreshed = s.document.querySelector('#lane .next-question-own');
+  assert.notEqual(refreshed, own);
+  assert.equal(s.document.activeElement, refreshed);
+  assert.equal(refreshed.value, 'Keep the first part');
+  assert.equal(refreshed.selectionStart, 5);
+  assert.equal(refreshed.selectionEnd, 5);
+  assert.equal(s.document.querySelector('#card .next-question-own').value, 'Keep the first part', 'the other mount shows the same draft');
+  assert.notEqual(s.document.activeElement, s.document.querySelector('#card .next-question-own'));
+});
+
+test('a refresh that answers the question he was typing in, or leaves focus elsewhere, moves no focus', async t => {
+  const a = notice('spend'); const b = notice('send');
+  const s = setup([a, b]);
+  t.after(() => s.dispose());
+  const outside = s.document.createElement('input');
+  s.document.body.appendChild(outside);
+  s.open('spend');
+  const own = s.$('.next-question-own');
+  s.type(own, 'half a note');
+  own.focus();
+  s.control.update({ notifications: [b] });
+  assert.equal(s.document.activeElement, s.document.body, 'the card he typed in is gone and the next one is not given his focus');
+  s.type(s.$('.next-question-own'), 'a note elsewhere');
+  outside.focus();
+  s.control.update({ notifications: [notice('send', { notification: { body: 'Refreshed body' } })] });
+  assert.equal(s.document.activeElement, outside);
+  assert.equal(s.$('.next-question-own').value, 'a note elsewhere');
+});
+
+const enter = (s, box) => box.dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+const laterBoxOf = s => {
+  s.$$('.next-question-form button').find(button => button.textContent === 'Later').click();
+  s.$$('.next-question-later button').find(button => button.textContent === 'Something else').click();
+  return s.$('.next-question-later .next-question-own');
+};
+
+for (const [label, ask, askAgain] of [
+  ['a typed card', () => notice('spend'), () => notice('spend', { notification: { body: 'Refreshed body' } })],
+  ['an untyped card', () => plain('p1'), () => ({ ...plain('p1'), body: 'Refreshed body' })],
+]) {
+  test(`a refresh keeps focus, caret and text in the Later box of ${label}, and sends nothing`, async t => {
+    const s = setup([ask()], { cc: { promptSnooze: async () => ({ ok: true }) } });
+    t.after(() => s.dispose());
+    s.open(ask().question.question_id.replace(/^q-/, ''));
+    const note = s.$('.next-question-form > .next-question-own');
+    const later = laterBoxOf(s);
+    s.type(later, 'tomorrow after');
+    later.focus();
+    later.setSelectionRange(8, 8);
+
+    s.control.update({ notifications: [askAgain()] });
+
+    const refreshed = s.$('.next-question-later .next-question-own');
+    assert.notEqual(refreshed, later);
+    assert.equal(s.document.activeElement, refreshed, 'focus stays in the Later box, not the answer note');
+    assert.equal(refreshed.value, 'tomorrow after');
+    assert.equal(refreshed.selectionStart, 8);
+    assert.equal(refreshed.selectionEnd, 8);
+    assert.equal(s.$('.next-question-form > .next-question-own').value, note.value, 'the answer note is untouched');
+    s.type(s.document.activeElement, 'tomorrow afternoon');
+    enter(s, s.document.activeElement);
+    await flush();
+    assert.equal(s.calls.length, 0, 'words meant for Later are not sent as the answer');
+  });
+}
+
+test('a refresh keeps focus, caret and text in the review feedback box and sends nothing', async t => {
+  const { s, item } = reviewSetup(t, { fresh: true });
+  await flush();
+  s.$('.nq-footer-main .nq-secondary').click();
+  const box = s.$('.nq-feedback-text');
+  s.type(box, 'Hide the price');
+  box.focus();
+  box.setSelectionRange(4, 4);
+
+  s.control.update({ notifications: [{ ...item, body: 'Refreshed body' }] });
+
+  const refreshed = s.$('.nq-feedback-text');
+  assert.notEqual(refreshed, box);
+  assert.equal(s.document.activeElement, refreshed);
+  assert.equal(refreshed.value, 'Hide the price');
+  assert.equal(refreshed.selectionStart, 4);
+  assert.equal(refreshed.selectionEnd, 4);
+  await flush();
+  assert.equal(s.calls.length, 0);
+});
+
+test('a redraw that leaves his box in place does not focus or select it again', async t => {
+  const item = notice('spend', { question: { spec_id: 'spec-a' } });
+  const inventory = { lanes: [{ lane_id: 'lane-a', title: 'Pentacle', members_total: 1, progress: { members: [{ spec_id: 'spec-a', title: 'Spec A' }] } }] };
+  const s = setup([item], { inventory });
+  t.after(() => s.dispose());
+  s.open('spend');
+  const own = s.$('.next-question-own');
+  s.type(own, 'mid composition');
+  own.focus();
+  own.setSelectionRange(3, 3);
+  const calls = [];
+  const { focus, setSelectionRange } = own;
+  own.focus = (...args) => { calls.push('focus'); return focus.apply(own, args); };
+  own.setSelectionRange = (...args) => { calls.push('setSelectionRange'); return setSelectionRange.apply(own, args); };
+  const captured = s.control.captureFocus();
+  assert.ok(captured);
+  s.control.restoreFocus(captured);
+  assert.deepEqual(calls, []);
+  assert.equal(s.document.activeElement, own);
+});
+
 test('a malformed card is drawn with today\'s form and stays answerable', async t => {
   const item = notice('spend');
   item.question.card.blocks[0].type = 'video';

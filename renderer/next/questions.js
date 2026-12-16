@@ -1476,6 +1476,7 @@ function createQuestions(options = {}) {
   }
 
   function renderAll() {
+    const focus = captureEditableFocus();
     // A secret card answered or closed elsewhere takes what was typed on it with it.
     if (secretEntries.size) {
       const open = new Set(getSnapshot().list.map(item => item.id));
@@ -1488,6 +1489,47 @@ function createQuestions(options = {}) {
         continue;
       }
       renderMount(mount);
+    }
+    restoreEditableFocus(focus);
+  }
+
+  // A redraw replaces the form. Restore the active field and selection within the same question and mount.
+  // A form can hold several such boxes (answer note, Later, review feedback); focus goes back only to the same one.
+  const ownRole = box => (box.closest('.next-question-later') ? 'later' : box.classList.contains('nq-feedback-text') ? 'feedback' : 'note');
+
+  function captureEditableFocus() {
+    const active = doc?.activeElement;
+    if (!active?.classList?.contains('next-question-own')) return null;
+    const form = active.closest('.next-question-form');
+    const container = [...mounts.keys()].find(candidate => candidate.contains(active));
+    if (!form || !container) return null;
+    const mount = mounts.get(container);
+    return {
+      container,
+      kind: mount.kind,
+      scope: mount.kind === 'cards' ? scopeKey(mount.context) : '',
+      questionId: form.dataset.questionId || '',
+      role: ownRole(active),
+      selectionStart: active.selectionStart,
+      selectionEnd: active.selectionEnd,
+      selectionDirection: active.selectionDirection,
+    };
+  }
+
+  function restoreEditableFocus(focus) {
+    if (!focus?.questionId) return;
+    let container = focus.container;
+    if (!mounts.has(container) || container.isConnected === false) {
+      container = [...mounts].find(([, mount]) => mount.kind === focus.kind
+        && (mount.kind !== 'cards' || scopeKey(mount.context) === focus.scope))?.[0];
+    }
+    const form = container && [...container.querySelectorAll('.next-question-form')]
+      .find(candidate => candidate.dataset.questionId === focus.questionId);
+    const target = form && [...form.querySelectorAll('.next-question-own')].find(candidate => ownRole(candidate) === focus.role);
+    if (!target || target === doc.activeElement || target.disabled || typeof target.focus !== 'function') return;
+    target.focus({ preventScroll: true });
+    if (Number.isFinite(focus.selectionStart) && Number.isFinite(focus.selectionEnd)) {
+      target.setSelectionRange(focus.selectionStart, focus.selectionEnd, focus.selectionDirection);
     }
   }
 
@@ -1560,7 +1602,10 @@ function createQuestions(options = {}) {
   const assetFrame = frame => reports.frame(frame);
   const reportClosed = () => { reports.closed(); for (const id of reportCardIds) syncForms(id); };
 
-  return { update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose, assetFrame, reportClosed };
+  return {
+    update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose,
+    assetFrame, reportClosed, captureFocus: captureEditableFocus, restoreFocus: restoreEditableFocus,
+  };
 }
 
 module.exports = {
