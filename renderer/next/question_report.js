@@ -104,6 +104,8 @@ function mountReport(api, form, item, card, current) {
     const said = await voice.finishRecording(api, item, rec, isCurrent);
     if (!said) return;
     rec.text = [rec.text.trim(), said].filter(Boolean).join('\n');
+    // The count may have failed while it was transcribed: keep what was said and send nothing.
+    if (undecided()) { api.syncForms(item.id); return; }
     const prepared = reportAnswer('reject', rec.text);
     if (prepared) await api.send(item, false, prepared);
     else api.syncForms(item.id);

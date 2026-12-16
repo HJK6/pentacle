@@ -50,8 +50,11 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
         }
         reading = 'comments';
         await readComments(entry);
-        entry.error = '';
-        entry.failed = '';
+        // A comments-only read does not clear a report that could not be read: that needs the report again.
+        if (asset || entry.failed !== 'report') {
+          entry.error = '';
+          entry.failed = '';
+        }
       } catch (error) {
         entry.error = error?.message || 'The report could not be read.';
         // Which read failed, for the card's own words: 'report' or 'comments'.
@@ -78,7 +81,14 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
   async function commentCall(entry, method, args) {
     const reply = await cc[method]?.({ ...target(entry.report), ...args });
     if (!reply || reply.ok === false) throw new Error(reply?.error || 'The comment could not be saved.');
-    await readComments(entry);
+    // The comment is saved; a recount that fails puts the card in the same failed-read state as any read.
+    try {
+      await readComments(entry);
+      if (entry.failed === 'comments') { entry.error = ''; entry.failed = ''; }
+    } catch (error) {
+      entry.error = error?.message || 'The comments could not be read.';
+      entry.failed = 'comments';
+    }
     updateComments(viewKey(entry), entry.comments);
     onChange?.();
   }
@@ -135,7 +145,7 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
       if (!host) return;
       owner = { id: item.id, key: entry.key, host, composer, title, root: null };
       mountViewer(entry);
-      void load(entry, { asset: !entry.asset });
+      void load(entry, { asset: !entry.asset || entry.failed === 'report' });
     },
     showing: report => !!seat?.showing && seat.showing() === keyOf(report),
     // The report opened for a question closes with it, unless the seat has moved on to something else.
@@ -157,7 +167,7 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
       if (!entry) return;
       if (frame.type === 'asset.removed') { entry.asset = null; entry.error = 'The report was deleted.'; onChange?.(); return; }
       const republished = entry.asset && frame.revision !== undefined && frame.revision !== entry.asset.revision;
-      void load(entry, { asset: !entry.asset || republished });
+      void load(entry, { asset: !entry.asset || republished || entry.failed === 'report' });
     },
   };
 }
