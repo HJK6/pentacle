@@ -18,11 +18,13 @@ from typing import Any
 from usage_admission import epoch
 
 MAX_FILES = 64
+MAX_DIRECTORY_ENTRIES = 256
 MAX_BYTES = 64 * 1024
 MAX_RECORDS = 256
 # Two milliseconds for provider and local timestamp truncation.
 ACTIVATION_UNCERTAINTY_S = 0.002
 _NAME = re.compile(r'agent-([A-Za-z0-9_-]+)\.jsonl\Z')
+_META = re.compile(r'agent-.*\.meta\.json\Z')
 
 
 def sanitize_record(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -74,122 +76,141 @@ class ChildReader:
         finally:
             os.close(base)
 
-    def poll(self, parent: str, native: str, generation: str, *, not_before: float) -> dict[str, Any]:
-        """Return spans; call acknowledge only after the receiving store commits.
+    @staticmethod
+    def _close_scan(state: dict[str, Any]) -> None:
+        iterator, fd = state.pop('iterator', None), state.pop('directory', None)
+        if iterator is not None:
+            iterator.close()
+        if fd is not None:
+            os.close(fd)
 
-        First visit establishes existing file offsets before activation. No file
-        seen in that baseline is read from the beginning. Invalid files and
-        source changes set ``gap``; they never become zero usage.
+    def poll(self, parent: str, native: str, generation: str, *, not_before: float) -> dict[str, Any]:
+        """Advance a bounded directory frontier, then ACK only committed spans.
+
+        Activation is immediate; pre-existing files are baselined over bounded
+        passes without replaying their contents. The open directory iterator is
+        the frontier, so a large directory eventually gets a complete pass.
         """
         key = (parent, generation)
         state = self.parents.get(key)
-        first = state is None
-        if first:
-            state = {'activation': None, 'files': {}}
+        if state is None:
+            state = {'activation': max(not_before, self.clock()), 'files': {}, 'baseline': True}
+            self.parents[key] = state
         directory = self._directory(parent, native)
         if directory is None:
-            if first:
-                state['activation'] = max(not_before, self.clock())
-                self.parents[key] = state
-            return {'activation': state['activation'], 'spans': [], 'gap': False}
+            gap = state.get('iterator') is not None
+            self._close_scan(state)
+            state['baseline'] = False
+            return {'activation': state['activation'], 'spans': [], 'gap': gap}
+        opened = os.fstat(directory)
+        if state.get('iterator') is not None:
+            prior = os.fstat(state['directory'])
+            if (prior.st_dev, prior.st_ino) != (opened.st_dev, opened.st_ino):
+                self._close_scan(state)
+                state['baseline'] = True
+                gap = True
+            else:
+                gap = False
+                os.close(directory)
+                directory = state['directory']
+        else:
+            gap = False
+        if state.get('iterator') is None:
+            state['directory'] = directory
+            state['iterator'] = os.scandir(directory)
         spans = []
-        gap = False
-        overflow = False
         read_budget = MAX_BYTES
-        try:
-            with os.scandir(directory) as entries:
-                files = []
-                for entry in entries:
-                    if len(files) >= MAX_FILES:
-                        gap = True
-                        overflow = True
-                        break
-                    files.append(entry.name)
-            for name in sorted(files):
-                if not first and read_budget <= 0:
-                    break
-                match = _NAME.fullmatch(name)
-                if not match:
-                    gap = True
-                    continue
+        visited = matched = 0
+        while visited < MAX_DIRECTORY_ENTRIES and matched < MAX_FILES and read_budget > 0:
+            try:
+                entry = next(state['iterator'])
+            except StopIteration:
+                self._close_scan(state)
+                state['baseline'] = False
+                break
+            visited += 1
+            name = entry.name
+            if _META.fullmatch(name):
+                continue
+            match = _NAME.fullmatch(name)
+            if not match:
+                gap = True
+                continue
+            matched += 1
+            try:
+                fd = os.open(name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=state['directory'])
                 try:
-                    fd = os.open(name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=directory)
-                    try:
-                        st = os.fstat(fd)
-                        if not stat.S_ISREG(st.st_mode):
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        gap = True
+                        continue
+                    ident = (st.st_dev, st.st_ino)
+                    cursor = state['files'].get(name)
+                    if state['baseline']:
+                        partial = st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b'\n'
+                        state['files'][name] = Cursor(ident, st.st_size, partial)
+                        continue
+                    if cursor is None:
+                        cursor = state['files'][name] = Cursor(ident, 0)
+                    if cursor.identity != ident or st.st_size < cursor.offset:
+                        gap = True
+                        partial = st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b'\n'
+                        state['files'][name] = Cursor(ident, st.st_size, partial)
+                        continue
+                    if st.st_size == cursor.offset:
+                        continue
+                    os.lseek(fd, cursor.offset, os.SEEK_SET)
+                    chunk = os.read(fd, read_budget)
+                    read_budget -= len(chunk)
+                    last = chunk.rfind(b'\n')
+                    if last < 0:
+                        if len(chunk) >= MAX_BYTES:
+                            gap = True
+                            digest = hashlib.sha256(f'{os.path.abspath(parent)}\0{name}\0{ident[0]}\0{ident[1]}'.encode()).hexdigest()
+                            spans.append({'name': name, 'identity': ident, 'end': cursor.offset + len(chunk),
+                                          'records': [], 'digest': digest, 'agent_id': match.group(1),
+                                          'discard_prefix_after': True})
+                        continue
+                    consumed = chunk[:last + 1]
+                    if cursor.discard_prefix:
+                        first_line = consumed.find(b'\n') + 1
+                        consumed = consumed[first_line:]
+                    records = []
+                    pos = cursor.offset + (last + 1 - len(consumed))
+                    end = pos
+                    for line in consumed.splitlines(keepends=True):
+                        if len(records) >= MAX_RECORDS:
+                            break
+                        end += len(line)
+                        try:
+                            record = json.loads(line)
+                        except (ValueError, UnicodeDecodeError):
                             gap = True
                             continue
-                        ident = (st.st_dev, st.st_ino)
-                        cursor = state['files'].get(name)
-                        if first:
-                            partial = st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b'\n'
-                            state['files'][name] = Cursor(ident, st.st_size, partial)
+                        if not isinstance(record, dict) or record.get('type') != 'assistant':
                             continue
-                        if cursor is None:
-                            cursor = state['files'][name] = Cursor(ident, 0)
-                        if cursor.identity != ident or st.st_size < cursor.offset:
+                        if (record.get('isSidechain') is not True or record.get('sessionId') != native
+                                or record.get('agentId') != match.group(1)):
                             gap = True
-                            partial = st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b'\n'
-                            state['files'][name] = Cursor(ident, st.st_size, partial)
                             continue
-                        if st.st_size == cursor.offset:
+                        stamp = epoch(record.get('timestamp'))
+                        if stamp is None or stamp <= state['activation'] + ACTIVATION_UNCERTAINTY_S:
+                            gap = True
                             continue
-                        os.lseek(fd, cursor.offset, os.SEEK_SET)
-                        chunk = os.read(fd, read_budget)
-                        read_budget -= len(chunk)
-                        last = chunk.rfind(b'\n')
-                        if last < 0:
-                            if len(chunk) >= MAX_BYTES:
-                                gap = True
-                                digest = hashlib.sha256(f'{os.path.abspath(parent)}\0{name}\0{ident[0]}\0{ident[1]}'.encode()).hexdigest()
-                                spans.append({'name': name, 'identity': ident, 'end': cursor.offset + len(chunk),
-                                              'records': [], 'digest': digest, 'agent_id': match.group(1),
-                                              'discard_prefix_after': True})
+                        message = record.get('message')
+                        if not isinstance(message, dict) or 'usage' not in message:
                             continue
-                        consumed = chunk[:last + 1]
-                        if cursor.discard_prefix:
-                            first_line = consumed.find(b'\n') + 1
-                            consumed = consumed[first_line:]
-                        records = []
-                        pos = cursor.offset + (last + 1 - len(consumed))
-                        end = pos
-                        for line in consumed.splitlines(keepends=True):
-                            if len(records) >= MAX_RECORDS:
-                                break
-                            end += len(line)
-                            try:
-                                record = json.loads(line)
-                            except (ValueError, UnicodeDecodeError):
-                                gap = True
-                                continue
-                            if not isinstance(record, dict) or record.get('type') != 'assistant':
-                                continue
-                            if (record.get('isSidechain') is not True or record.get('sessionId') != native
-                                    or record.get('agentId') != match.group(1)):
-                                gap = True
-                                continue
-                            stamp = epoch(record.get('timestamp'))
-                            if stamp is None or stamp <= state['activation'] + ACTIVATION_UNCERTAINTY_S:
-                                gap = True
-                                continue
-                            message = record.get('message')
-                            if not isinstance(message, dict) or 'usage' not in message:
-                                continue
-                            records.append(record)
-                        digest = hashlib.sha256(f'{os.path.abspath(parent)}\0{name}\0{ident[0]}\0{ident[1]}'.encode()).hexdigest()
-                        spans.append({'name': name, 'identity': ident, 'end': end, 'records': records,
-                                      'digest': digest, 'agent_id': match.group(1)})
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    gap = True
-            if first:
-                if overflow:
-                    return {'activation': None, 'spans': [], 'gap': True}
-                state['activation'] = max(not_before, self.clock())
-                self.parents[key] = state
-        finally:
-            os.close(directory)
+                        records.append(record)
+                    digest = hashlib.sha256(f'{os.path.abspath(parent)}\0{name}\0{ident[0]}\0{ident[1]}'.encode()).hexdigest()
+                    spans.append({'name': name, 'identity': ident, 'end': end, 'records': records,
+                                  'digest': digest, 'agent_id': match.group(1)})
+                finally:
+                    os.close(fd)
+            except OSError:
+                gap = True
+        # A delayed baseline may skip bytes written after activation.
+        if state['baseline'] and state.get('iterator') is not None:
+            gap = True
         return {'activation': state['activation'], 'spans': spans, 'gap': gap}
 
     def acknowledge(self, parent: str, generation: str, span: dict[str, Any]) -> None:
@@ -200,7 +221,13 @@ class ChildReader:
             cursor.discard_prefix = bool(span.get('discard_prefix_after'))
 
     def forget(self, parent: str, generation: str) -> None:
-        self.parents.pop((parent, generation), None)
+        state = self.parents.pop((parent, generation), None)
+        if state is not None:
+            self._close_scan(state)
+
+    def close(self) -> None:
+        for parent, generation in list(self.parents):
+            self.forget(parent, generation)
 
 
 class ChildCoverageFile:

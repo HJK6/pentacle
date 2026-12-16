@@ -72,6 +72,9 @@ and child errors do not block the parent push. After rollback, an older rollup
 may include child records in its overall Claude total but cannot label the
 source classes; restore the newer reader to see the split.
 
+Session and generation usage totals now include observed subagent tokens, a
+display change; clients outside this repository were not traced.
+
 ## Codex ledger row versus response rows
 
 The cumulative Codex ledger row is the per-field maximum of the rollout's `token_count.info.total_token_usage`.

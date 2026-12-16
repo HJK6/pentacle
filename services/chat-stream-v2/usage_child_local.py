@@ -37,16 +37,20 @@ class LocalChildUsage:
     async def run_forever(self) -> None:
         loop = asyncio.get_running_loop()
         next_scan = 0.0
-        while True:
-            await self.signal.wait(SCAN_INTERVAL_S)
-            delay = next_scan - loop.time()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            try:
-                await self.run_once()
-            except Exception as exc:
-                log.warning('local child pass failed: %s', type(exc).__name__)
-            next_scan = loop.time() + SCAN_INTERVAL_S
+        try:
+            while True:
+                await self.signal.wait(SCAN_INTERVAL_S)
+                delay = next_scan - loop.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                try:
+                    await self.run_once()
+                except Exception as exc:
+                    log.warning('local child pass failed: %s', type(exc).__name__)
+                next_scan = loop.time() + SCAN_INTERVAL_S
+
+        finally:
+            self.reader.close()
 
     async def run_once(self) -> None:
         rows = sorted((row for row in self.sessions.list_open()

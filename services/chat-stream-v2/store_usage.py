@@ -157,7 +157,7 @@ def snapshot_conn(conn, row: dict[str, Any]) -> dict[str, Any]:
 class UsageStoreMixin:
     async def note_child_coverage(self, *, host: str, stream_id: str, generation: str,
                                   producer: str, activated_at: str | None, status: str) -> None:
-        """Keep observed activation and uncertainty; a marker never proves completeness."""
+        """active_unknown records activity; it is never proof of coverage."""
         if producer not in ('local', 'satellite') or status not in ('active_unknown', 'unknown'):
             raise ValueError('invalid child coverage')
         coverage = (host, stream_id, generation, producer, activated_at or '', status)

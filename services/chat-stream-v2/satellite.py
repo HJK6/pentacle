@@ -1913,6 +1913,7 @@ class Satellite:
                 self._write_child_coverage(None, 'unknown')
                 self._child_token = None
                 self._child_pending = None
+                self._child_reader.close()
                 self._child_reader = ChildReader()
                 self._child_marked = set()
         elif kind != 'event.push.ok' or (getattr(self, '_child_token', None) and not isinstance(child_ack, dict)
@@ -1921,6 +1922,7 @@ class Satellite:
                 self._write_child_coverage(None, 'unknown')
             self._child_token = None
             self._child_pending = None
+            self._child_reader.close()
             self._child_reader = ChildReader()
             self._child_marked = set()
         self._apply_unfenced_ack(ack)
@@ -2190,6 +2192,7 @@ class Satellite:
             self._write_child_coverage(None, 'unknown')
         self._child_token = None
         self._child_pending = None
+        self._child_reader.close()
         self._child_reader = ChildReader()
         self._child_marked = set()
         self._unfenced_enabled = False  # re-learned from this connection's first ack
