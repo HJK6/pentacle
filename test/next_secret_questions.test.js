@@ -43,7 +43,7 @@ function memoryStorage() {
   return { map, getItem: key => (map.has(key) ? map.get(key) : null), setItem: (key, value) => { map.set(key, String(value)); }, removeItem: key => { map.delete(key); } };
 }
 
-function setup(t, { id = 'secret', put = async () => ({ ok: true, question_id: `q-${id}`, name: 'x' }), cc = {} } = {}) {
+function setup(t, { id = 'secret', put = async () => ({ ok: true, question_id: `q-${id}`, name: 'x' }), cc = {}, notification = null } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="card"></div></body></html>', { url: 'https://example.test/', pretendToBeVisual: true });
   const { document, window } = dom.window;
   const resolves = [];
@@ -52,7 +52,7 @@ function setup(t, { id = 'secret', put = async () => ({ ok: true, question_id: `
   const storage = memoryStorage();
   const snapshots = [];
   const control = createQuestions({
-    document, notifications: [notice(id)], receiptMs: 30, storage,
+    document, notifications: [notification || notice(id)], receiptMs: 30, storage,
     cc: {
       notificationResolve: async (...args) => { resolves.push(args); return { ok: true }; },
       secretPut: async args => { puts.push(JSON.parse(JSON.stringify(args))); return put(args); },
@@ -104,6 +104,43 @@ test('the card face: kind line with the lock, title, body, one field, the two fa
 });
 
 // ---------------------------------------------------------------- item 14: the field
+// A field id every plain object already answers to (`constructor`) is refused by the reader, and the
+// card's own store for what is typed has no inherited names, so such a field could not start shown.
+test('a field id of "constructor" is not read as a secret card', async t => {
+  const odd = notice();
+  odd.question.card.secret.fields[0].id = 'constructor';
+  const s = setup(t, { notification: odd });
+  await flush();
+  assert.equal(s.$('#card .nq-secret-field'), null, 'not drawn as a secret card');
+  assert.equal(s.$('#card textarea'), null, 'and has no text field');
+  assert.equal(s.$('#card input'), null);
+});
+
+test('a field named like an inherited property starts hidden and empty', async t => {
+  const cardModel = require('../renderer/next/question_card_model');
+  const cardOf = cardModel.cardOf;
+  // Past the reader, as a card the reader let through would be.
+  cardModel.cardOf = notification => {
+    const card = cardOf(notification);
+    if (card?.secret) card.secret.fields = card.secret.fields.map(field => ({ ...field, id: 'constructor' }));
+    return card;
+  };
+  t.after(() => { cardModel.cardOf = cardOf; });
+  const s = setup(t);
+  await flush();
+  const input = s.field('constructor');
+  assert.equal(input.tagName, 'INPUT');
+  assert.equal(input.type, 'password', 'starts hidden');
+  assert.equal(input.value, '', 'and empty');
+  assert.equal(s.save().disabled, true, 'Save waits for a value');
+  const value = canary();
+  s.type(input, value);
+  s.save().click();
+  await flush();
+  assert.deepEqual(Object.keys(s.puts[0].values), ['constructor']);
+  assert.equal(s.puts[0].values.constructor, value);
+});
+
 test('a secret field is hidden as typed, is not completed or spell-checked, and the eye shows and hides it keeping the value and the cursor', async t => {
   const s = setup(t);
   const value = canary();
@@ -196,7 +233,7 @@ test('a refused save keeps the card and its values with fixed words, never the t
   s.type(s.field('token'), value);
   s.save().click();
   await until(() => !s.$('#card .nq-secret-error').hidden);
-  assert.equal(s.$('#card .nq-secret-error').textContent, 'The secret store did not take it. Nothing was saved; try again.');
+  assert.equal(s.$('#card .nq-secret-error').textContent, 'The secret store did not take it. Some fields may not be saved: check and enter the whole set again.');
   assert.equal(s.field('token').value, value, 'the value stays in the field');
   assert.equal(s.save().disabled, false, 'he can try again');
   assert.equal(s.$('#card .next-question-sent-label'), null);
@@ -353,4 +390,92 @@ test('a timed-out save says the outcome is unknown', async t => {
   s.save().click();
   await until(() => !s.$('#card .nq-secret-error').hidden);
   assert.match(s.$('#card .nq-secret-error').textContent, /may or may not be saved/);
+});
+
+test('while a save is in flight, Skip, the decline and Later are inactive and ignore input, and the card then reads Saved', async t => {
+  let release;
+  const s = setup(t, { put: () => new Promise(resolve => { release = () => resolve({ ok: true }); }) });
+  s.$$('#card .nq-footer-later button').find(button => button.textContent === 'Later').click();
+  s.type(s.field('token'), canary());
+  s.save().click();
+  await flush();
+  assert.equal(s.puts.length, 1);
+  const press = control => {
+    control.click();
+    control.dispatchEvent(new s.window.MouseEvent('click', { bubbles: true }));
+  };
+  const skip = s.$('#card .next-question-skip');
+  const decline = s.$('#card .nq-secret-chips .nq-chip');
+  const later = s.$$('#card .nq-footer-later button').find(button => button.textContent === 'Later');
+  const preset = s.$$('#card .next-question-later button')[0];
+  for (const [name, control] of [['Skip', skip], ['decline', decline], ['Later', later], ['a Later preset', preset]]) {
+    assert.ok(control, `${name} is drawn`);
+    assert.equal(control.disabled, true, `${name} is disabled while saving`);
+    press(control);
+  }
+  await flush(20);
+  assert.equal(s.resolves.length, 0, 'no skip or decline was sent');
+  assert.equal(s.snoozes.length, 0, 'nothing went to Later');
+  release();
+  await until(() => s.$('#card .next-question-sent-label'));
+  assert.equal(s.$('#card .next-question-sent-label').textContent, 'Saved');
+  assert.equal(s.resolves.length, 0);
+});
+
+test('a save in flight stays in flight across leaving and reopening the card: Skip, the decline and Later stay inactive', async t => {
+  let release;
+  const s = setup(t, { put: () => new Promise(resolve => { release = () => resolve({ ok: true }); }) });
+  const value = canary();
+  s.type(s.field('token'), value);
+  s.save().click();
+  await flush();
+  s.$('#card .nq-back').click();
+  await flush();
+  s.$('.nq-row[data-question-id="q-secret"]').click();
+  await flush();
+  assert.equal(s.field('token').value, '', 'what was typed is not kept');
+  assert.equal(s.document.body.innerHTML.includes(value), false);
+  const skip = s.$('#card .next-question-skip');
+  const decline = s.$('#card .nq-secret-chips .nq-chip');
+  const later = s.$$('#card .nq-footer-later button').find(button => button.textContent === 'Later');
+  for (const [name, control] of [['Skip', skip], ['decline', decline], ['Later', later]]) {
+    assert.equal(control.disabled, true, `${name} is disabled while the save is still in flight`);
+    control.dispatchEvent(new s.window.MouseEvent('click', { bubbles: true }));
+  }
+  assert.equal(s.save().textContent, 'Saving…');
+  await flush(20);
+  assert.equal(s.resolves.length, 0);
+  assert.equal(s.snoozes.length, 0);
+  release();
+  await until(() => s.$('#card .next-question-sent-label'));
+  assert.equal(s.$('#card .next-question-sent-label').textContent, 'Saved');
+});
+
+// The edge set every reader refuses at either end of a secret card's text (phone, web reader and daemon
+// checker alike): the union of JavaScript's \s and Python's isspace(), as explicit code points.
+const EDGE_SET = [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x85, 0xA0, 0x1680,
+  0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+  0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF];
+
+test('the shared edge cards and every edge character at either end of a secret text are refused by the reader', () => {
+  const { parseQuestionCard } = require('../pentacle-chat-core/src/services/questionCard.ts');
+  const edges = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'services', 'chat-stream-v2', 'tests', 'fixtures', 'secret_card_edges_v1.json'), 'utf8')).cards;
+  assert.deepEqual(edges.map(card => card.id), ['secret-label-bom', 'secret-label-nel']);
+  for (const edge of edges) assert.equal(parseQuestionCard({ card: edge.card, response_mode: edge.response_mode, options: edge.options }), null, edge.id);
+  const base = CARDS.find(candidate => candidate.id === 'secret');
+  const read = change => {
+    const card = JSON.parse(JSON.stringify(base.card));
+    change(card.secret);
+    return parseQuestionCard({ card, response_mode: base.response_mode, options: base.options });
+  };
+  assert.ok(read(() => {}), 'the fixture card itself is read');
+  assert.ok(read(secret => { secret.fields[0].label = 'API token'; }), 'inside a text it is kept');
+  for (const point of EDGE_SET) {
+    for (const text of [String.fromCodePoint(point) + 'API token', 'API token' + String.fromCodePoint(point)]) {
+      const hex = `U+${point.toString(16).toUpperCase().padStart(4, '0')}`;
+      assert.equal(read(secret => { secret.used_by = text; }), null, `used_by ${hex}`);
+      assert.equal(read(secret => { secret.fields[0].label = text; }), null, `label ${hex}`);
+      assert.equal(read(secret => { secret.fields[0].placeholder = text; }), null, `placeholder ${hex}`);
+    }
+  }
 });

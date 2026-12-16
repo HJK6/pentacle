@@ -182,7 +182,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
       primaryButton.textContent = plainAction ? (hasText ? 'Send answer' : options[0].label) : primaryLabel();
       primaryButton.dataset.paintDisabled = String(!plainAction && !model.primaryAnswer(notification, card, draft, multi));
     }
-    if (report) for (const control of footerHost.querySelectorAll('button')) control.dataset.paintDisabled = String(report.counting());
+    if (report) for (const control of footerHost.querySelectorAll('button')) control.dataset.paintDisabled = String(report.undecided());
     if (chipsHost) {
       chipsHost.replaceChildren();
       const chips = hasText ? options : options.slice(1);
@@ -396,7 +396,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     review?.paint();
     report?.paint();
     secret?.paint();
-    const blocked = api.isBlocked(item);
+    const blocked = api.isBlocked(item) || !!secret?.busy();
     form.querySelectorAll('button,textarea,input').forEach(control => {
       control.disabled = blocked || control.dataset.laterDisabled === 'true' || control.dataset.paintDisabled === 'true';
     });

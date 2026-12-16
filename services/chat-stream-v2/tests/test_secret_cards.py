@@ -379,8 +379,9 @@ async def _store_resolve(notify, nid, **fields):
     lambda v: {"selections": [], "text": QUESTION_SKIP_TEXT + v},
     lambda v: {"custom_text": v},
     lambda v: {"custom_text": "Saved as cloudflare/api-token"},
+    lambda v: {"selections": [], "text": "Saved as a/b-c/d/e0"},
 ], ids=["text", "saved-as-junk", "saved-as-tail", "saved-as-space", "saved-as-five-parts", "lower-case",
-        "skip-plus", "custom-other", "custom-saved-as"])
+        "skip-plus", "custom-other", "custom-saved-as", "saved-as-another-name"])
 async def test_the_store_itself_refuses_any_text_on_a_secret_question_but_the_skip_and_saved_as(tmp_path, fields):
     from _shared.notifications_store import InvalidNotification
     value = canary()
@@ -395,7 +396,6 @@ async def test_the_store_itself_refuses_any_text_on_a_secret_question_but_the_sk
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fields", [
     {"selections": [], "text": "Saved as cloudflare/api-token"},
-    {"selections": [], "text": "Saved as a/b-c/d/e0"},
     {"selections": [], "text": QUESTION_SKIP_TEXT},
     {"custom_text": QUESTION_SKIP_TEXT},
 ])
@@ -404,3 +404,109 @@ async def test_the_store_takes_the_skip_and_the_daemons_own_saved_as(tmp_path, f
         nid = await _secret(env)
         record = await _store_resolve(env[0], nid, **fields)
         assert record["state"] == "resolved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["Saved as cloudflare/api-token", QUESTION_SKIP_TEXT])
+async def test_the_store_keeps_no_extra_keys_on_a_secret_answer(tmp_path, text):
+    value = canary()
+    async with fixture(tmp_path, host="fixture") as env:
+        nid = await _secret(env)
+        answer = {"text": text, "selections": [], "by": "operator", "at": "2026-12-16T00:00:00Z",
+                  "extra": value, "answer_text": value, "spawn": {"k": value}}
+        await env[0]._db.call("answer_agent_question_for_notification", nid, answer)
+        stored = (await env[0]._db.call("get_agent_question", "q-secret"))["answer"]
+        kept = {key: item for key, item in stored.items() if not key.startswith("actor_")}  # added on read
+        assert kept == {"text": text, "selections": [], "note": None, "by": "operator", "at": stored["at"]}
+        assert value not in json.dumps(stored)
+
+
+@pytest.mark.asyncio
+async def test_a_stored_secret_card_that_no_longer_validates_is_never_served_as_a_plain_question(tmp_path, monkeypatch):
+    import notify as notify_module
+    from _shared.question_card import CardFormatError
+
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        nid = await _secret(env)
+        await _asked(env, _cases()["secret-login"], "q-login", typed=True)
+
+        def refuse(card, **_kwargs):  # the checker now refuses what was stored before it tightened
+            raise CardFormatError(field="card.secret.fields[0].id", rule="secret_field_id", message="refused")
+        monkeypatch.setattr(notify_module, "validate_question_card", refuse)
+        listed = await notify.notification({"type": "notification.list", "request_id": "l", "_auth_context": OPERATOR})
+        snapshot = await notify.snapshot_notifications()
+        for records in (listed["notifications"], snapshot):
+            mine = [record for record in records if record.get("notification_id") == nid]
+            assert mine and all("question" not in record for record in mine), mine
+            assert not any((record.get("question") or {}).get("question_id") in {"q-secret", "q-login"}
+                           for record in records)
+        assert (await notify._db.call("get_agent_question", "q-secret"))["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_the_open_question_list_withholds_a_stored_secret_card_that_no_longer_validates_but_its_asker_sees_it(
+        tmp_path, monkeypatch):
+    import notify as notify_module
+    from _shared.question_card import CardFormatError
+
+    async with fixture(tmp_path, host="fixture") as env:
+        notify, store = env[0], env[5]
+        await _secret(env)
+        await _asked(env, _cases()["secret-login"], "q-login", typed=True)
+        await _asked(env, _cases()["secret"], "q-again", typed=True)
+
+        def refuse(card, **_kwargs):
+            if card["secret"]["name"] == "portal/bids":
+                return None
+            raise CardFormatError(field="card.secret.fields[0].id", rule="secret_field_id", message="refused")
+        monkeypatch.setattr(notify_module, "validate_question_card", refuse)
+        listed = await notify.prompt({"type": "prompt.list", "request_id": "l", "open": True, "_auth_context": OPERATOR})
+        ids = {question["question_id"] for question in listed["questions"]}
+        assert "q-login" in ids, "a card that still validates is listed"
+        assert not ids & {"q-secret", "q-again"}, ids
+        row = await store.fetch_session("fixture", "v2-test")
+        asker = {**SEAT_RELAY, "session_generation": row["session_generation"]}
+        own = await notify.prompt({"type": "prompt.list", "request_id": "l2", "open": True,
+                                   "producer_stream_id": "fixture:v2-test", "_auth_context": asker})
+        assert {"q-secret", "q-again"} <= {question["question_id"] for question in own["questions"]}
+        cancelled = await notify.prompt({"type": "prompt.cancel", "request_id": "c", "question_id": "q-secret",
+                                         "_auth_context": asker})
+        assert cancelled.get("ok") is True, cancelled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["decline", "skip as custom_text"])
+async def test_the_store_keeps_only_the_canonical_decline_or_skip_and_no_extra_key(tmp_path, shape):
+    value = canary()
+    async with fixture(tmp_path, host="fixture") as env:
+        nid = await _secret(env)
+        content = {"selections": ["none"]} if shape == "decline" else {"custom_text": QUESTION_SKIP_TEXT}
+        answer = {**content, "by": "operator", "at": "2026-12-16T00:00:00Z", "extra": value, "label": "x",
+                  "source": {"message_id": "m-1"}, "answer_text": value, "spawn": {"k": value}}
+        await env[0]._db.call("answer_agent_question_for_notification", nid, answer)
+        stored = (await env[0]._db.call("get_agent_question", "q-secret"))["answer"]
+        kept = {key: item for key, item in stored.items() if not key.startswith("actor_")}  # added on read
+        assert value not in json.dumps(stored)
+        expected_content = ({"selections": ["none"], "note": None, "choice": True,
+                             "value": {"schema_version": 1, "question_id": "q-secret", "answer": "none"}}
+                            if shape == "decline" else
+                            {"selections": [], "note": None, "custom_text": QUESTION_SKIP_TEXT})
+        assert kept == {"by": "operator", "at": stored["at"], "label": "x", "source": {"message_id": "m-1"},
+                        **expected_content}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [
+    {"selections": ["none"], "note": "example-value-1"},
+    {"custom_text": QUESTION_SKIP_TEXT, "note": "example-value-1"},
+    {"selections": ["none"], "custom_text": QUESTION_SKIP_TEXT},
+    {"selections": ["none"], "value": {"answer": "none", "extra": "example-value-1"}},
+], ids=["decline with a note", "skip with a note", "decline and skip", "decline with a value carrying more"])
+async def test_the_store_refuses_a_decline_or_skip_that_carries_anything_else(tmp_path, answer):
+    from _shared.notifications_store import InvalidNotification
+    async with fixture(tmp_path, host="fixture") as env:
+        nid = await _secret(env)
+        with pytest.raises(InvalidNotification):
+            await env[0]._db.call("answer_agent_question_for_notification", nid, dict(answer))
+        assert (await env[0]._db.call("get_agent_question", "q-secret"))["state"] == "open"

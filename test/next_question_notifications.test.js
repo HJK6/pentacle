@@ -23,3 +23,26 @@ test('ignores unrelated notifications and malformed frames', () => {
   index.frame(null);
   assert.deepEqual(index.values(), []);
 });
+
+// A stored secret card that no longer validates: the daemon serves its notification without the question and
+// leaves it out of prompt.list(open), so the merge has nothing to rebuild a plain question from. Before, the
+// open list carried its envelope and the merge rebuilt a plain question with a text box and Later.
+test('a withheld secret question is rebuilt by neither the snapshot nor the open list', async () => {
+  const withheld = { notification_id: 'n-secret', producer: 'agent_question.v1', state: 'open', title: 'T', body: 'B',
+    actions: [{ action_id: 'a0', kind: 'yes_no', label: 'I don’t have it' }] };
+  const envelope = { title: 'T', body: 'B', response_mode: 'single_choice', options: [{ label: 'I don’t have it', value: 'none' }],
+    card: { v: 1, kind: 'input', subkind: 'secret', secret: { name: 'a/b', used_by: 'x', fields: [{ id: 'constructor', label: 'L', secret: true }] } } };
+  const listed = { question_id: 'q-secret', notification_id: 'n-secret', producer_stream_id: 'host-a:seat-1', state: 'open', envelope };
+  const opened = lists => {
+    const index = createQuestionNotifications(() => {}, { promptList: async () => ({ ok: true, questions: lists }) });
+    index.frame({ type: 'snapshot', notifications: [withheld] });
+    return index;
+  };
+  const now = opened([]);
+  await now.refreshIdentities();
+  assert.equal(now.values().some(record => record.question), false, 'no question to draw');
+  const before = opened([listed]);
+  await before.refreshIdentities();
+  assert.equal(before.values().some(record => record.question?.question_id === 'q-secret'), true,
+    'what the open list used to carry is rebuilt into a plain question');
+});

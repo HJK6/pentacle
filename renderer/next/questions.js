@@ -24,7 +24,7 @@ const SECRET_ERRORS = {
   secret_not_secret_card: 'This card is no longer known.',
   secret_question_closed: 'This card is no longer open.',
   secret_values_invalid: 'Each field needs one line of text, up to 4096 bytes.',
-  secret_write_failed: 'The secret store did not take it. Nothing was saved; try again.',
+  secret_write_failed: 'The secret store did not take it. Some fields may not be saved: check and enter the whole set again.',
   secret_record_failed: 'It was saved but the card could not be answered. Try again.',
   unavailable: 'Saving is unavailable here.',
   // No reply: the daemon may still have saved it and answered the card.
@@ -367,6 +367,8 @@ function createQuestions(options = {}) {
   let projection;
   const later = createQuestionLater({
     ...options, document: doc, cc, redraw: renderAll,
+    // A secret card whose Save is in flight cannot be sent to Later.
+    isBusy: id => secretEntries.get(id)?.saving === true,
     onSnoozed: (item, until) => {
       localSnoozes.set(item.id, until);
       leaveQuestion(item.id);
@@ -933,13 +935,21 @@ function createQuestions(options = {}) {
 
   // What is typed on a secret entry card: kept here and not in the draft, so it is in no snapshot,
   // storage or answer, and thrown away when the question is answered, skipped, sent to Later or left.
+  // `values` and `shown` inherit nothing, so no field id reads as already typed or shown.
   const secretEntries = new Map();
   function secretEntry(id) {
-    if (!secretEntries.has(id)) secretEntries.set(id, { values: {}, shown: {}, saving: false, error: '' });
+    if (!secretEntries.has(id)) secretEntries.set(id, { values: Object.create(null), shown: Object.create(null), saving: false, error: '' });
     return secretEntries.get(id);
   }
+  // A card whose Save is in flight keeps its entry, emptied of what was typed, so leaving and reopening it
+  // still shows Saving… with Skip, the decline and Later inactive until the reply comes.
   function forgetSecret(onlyId) {
-    if (onlyId) secretEntries.delete(onlyId); else secretEntries.clear();
+    for (const [id, entry] of [...secretEntries]) {
+      if (onlyId && id !== onlyId) continue;
+      if (!entry.saving) { secretEntries.delete(id); continue; }
+      entry.values = Object.create(null);
+      entry.shown = Object.create(null);
+    }
   }
 
   // Save on a secret card: the values go to the store with secret.put, never through notification.resolve.

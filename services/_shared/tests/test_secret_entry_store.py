@@ -25,6 +25,10 @@ def _canary() -> str:
     return "".join(random.SystemRandom().choice(string.ascii_letters + string.digits) for _ in range(24))
 
 
+class ParameterNotFound(Exception):
+    """Named as boto3's modeled SSM error is, which is how the store recognises it."""
+
+
 class FakeSsm:
     """The slice of boto3's SSM client the store uses, in memory."""
 
@@ -40,6 +44,15 @@ class FakeSsm:
         self.params[kwargs["Name"]] = {"Value": kwargs["Value"], "Type": kwargs["Type"],
                                        "LastModifiedDate": datetime.datetime(2026, 12, 15, 4, 0, tzinfo=datetime.timezone.utc)}
         return {"Version": 1}
+
+    def delete_parameter(self, **kwargs):
+        self.calls.append(("delete_parameter", kwargs))
+        if self.fail_with is not None:
+            raise self.fail_with(kwargs["Name"])
+        if kwargs["Name"] not in self.params:
+            raise ParameterNotFound(kwargs["Name"])
+        del self.params[kwargs["Name"]]
+        return {}
 
     def get_parameters_by_path(self, **kwargs):
         self.calls.append(("get_parameters_by_path", kwargs))
@@ -120,6 +133,33 @@ def test_botocore_errors_that_quote_the_value_are_not_carried():
             SsmSecretStore(FakeSsm(fail_with=make), prefix="/p/").put("a", "token", value)
         text = "".join(traceback.format_exception(raised.value))
         assert value not in text
+
+
+def test_delete_removes_one_field_and_an_absent_one_is_not_an_error():
+    client = FakeSsm()
+    store = SsmSecretStore(client, prefix="/p/")
+    store.put("a", "user", "someone")
+    store.put("a", "token", "example-value-1")
+    store.delete("a", "token")
+    store.delete("a", "token")
+    assert list(client.params) == ["/p/a/user"]
+    assert [kwargs for verb, kwargs in client.calls if verb == "delete_parameter"] == [{"Name": "/p/a/token"}] * 2
+
+
+def test_botocore_parameter_not_found_on_delete_is_not_an_error():
+    botocore_exceptions = pytest.importorskip("botocore.exceptions")
+
+    def not_found(name):
+        return botocore_exceptions.ClientError({"Error": {"Code": "ParameterNotFound", "Message": "x"}},
+                                               "DeleteParameter")
+    SsmSecretStore(FakeSsm(fail_with=not_found), prefix="/p/").delete("a", "token")
+
+
+def test_a_failed_delete_raises_only_the_fixed_error():
+    with pytest.raises(SecretStoreError) as raised:
+        SsmSecretStore(FakeSsm(fail_with=lambda name: RuntimeError(f"boom {name}")), prefix="/p/").delete("a", "t")
+    assert "boom" not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
 
 
 def test_get_fields_reads_every_field_of_a_name_with_decryption():

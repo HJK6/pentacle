@@ -19,11 +19,19 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
     const key = keyOf(report);
     let entry = rows.get(key);
     if (!entry) {
-      entry = { key, report, asset: null, comments: [], unresolved: null, error: '', loading: null };
+      entry = { key, report, asset: null, comments: [], unresolved: null, error: '', failed: '', failures: { report: '', comments: '' }, loading: null };
       rows.set(key, entry);
       void load(entry);
     }
     return entry;
+  }
+
+  // Each read keeps its own failure until that same read succeeds: reading the comments never clears a report
+  // that could not be read, nor the reverse. `error` and `failed` are what the card shows, the report first.
+  function mark(entry, kind, message) {
+    entry.failures[kind] = message;
+    entry.error = entry.failures.report || entry.failures.comments;
+    entry.failed = entry.failures.report ? 'report' : entry.failures.comments ? 'comments' : '';
   }
 
   async function readComments(entry) {
@@ -41,16 +49,19 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
       return entry.loading;
     }
     entry.loading = (async () => {
+      let reading = 'report';
       try {
         if (asset) {
           const reply = await cc.assetGet?.(target(entry.report));
           if (!reply || reply.ok === false || !reply.asset) throw new Error(reply?.error || 'The report could not be read.');
           entry.asset = reply.asset;
+          mark(entry, 'report', '');
         }
+        reading = 'comments';
         await readComments(entry);
-        entry.error = '';
+        mark(entry, 'comments', '');
       } catch (error) {
-        entry.error = error?.message || 'The report could not be read.';
+        mark(entry, reading, error?.message || (reading === 'report' ? 'The report could not be read.' : 'The comments could not be read.'));
       } finally {
         entry.loading = null;
       }
@@ -73,7 +84,13 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
   async function commentCall(entry, method, args) {
     const reply = await cc[method]?.({ ...target(entry.report), ...args });
     if (!reply || reply.ok === false) throw new Error(reply?.error || 'The comment could not be saved.');
-    await readComments(entry);
+    // The comment is saved; a recount that fails puts the card in the same failed-read state as any read.
+    try {
+      await readComments(entry);
+      mark(entry, 'comments', '');
+    } catch (error) {
+      mark(entry, 'comments', error?.message || 'The comments could not be read.');
+    }
     updateComments(viewKey(entry), entry.comments);
     onChange?.();
   }
@@ -115,15 +132,22 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
 
   return {
     keyOf,
-    // { asset, unresolved, error } for the card; the first read starts on first use.
+    // { asset, unresolved, error, failed, loading } for the card; the first read starts on first use.
     info: report => row(report),
+    // The card's Retry after a failed read: the report and its comments are read again.
+    retry(report) {
+      const entry = row(report);
+      const reading = load(entry, { asset: true });
+      onChange?.();
+      return reading;
+    },
     open(item, report, { title, composer } = {}) {
       const entry = row(report);
       const host = seat?.open?.(entry.key, (typeof title === 'function' ? title() : title) || '');
       if (!host) return;
       owner = { id: item.id, key: entry.key, host, composer, title, root: null };
       mountViewer(entry);
-      void load(entry, { asset: !entry.asset });
+      void load(entry, { asset: !entry.asset || !!entry.failures.report });
     },
     showing: report => !!seat?.showing && seat.showing() === keyOf(report),
     // The report opened for a question closes with it, unless the seat has moved on to something else.
@@ -143,9 +167,9 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
       const key = owner && frame.asset_id ? `${owner}/${frame.asset_id}` : null;
       const entry = key && rows.get(key);
       if (!entry) return;
-      if (frame.type === 'asset.removed') { entry.asset = null; entry.error = 'The report was deleted.'; onChange?.(); return; }
+      if (frame.type === 'asset.removed') { entry.asset = null; mark(entry, 'report', 'The report was deleted.'); onChange?.(); return; }
       const republished = entry.asset && frame.revision !== undefined && frame.revision !== entry.asset.revision;
-      void load(entry, { asset: !entry.asset || republished });
+      void load(entry, { asset: !entry.asset || republished || !!entry.failures.report });
     },
   };
 }

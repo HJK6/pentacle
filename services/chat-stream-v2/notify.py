@@ -33,6 +33,7 @@ from contextlib import asynccontextmanager, nullcontext
 
 from error_adapters import FAMILY_CODES, adapt
 import asyncio
+import contextlib
 import copy
 import functools
 import json
@@ -410,6 +411,18 @@ def _servable_card(card: dict, envelope: dict) -> bool:
     return True
 
 
+def _is_own_asker(msg: dict, question: dict) -> bool:
+    auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+    stream_id = _nullable_text(auth.get("stream_id"))
+    return (auth.get("token_verified") is True and bool(stream_id)
+            and stream_id == _nullable_text(question.get("producer_stream_id")))
+
+
+def _unservable_secret(question: dict) -> bool:
+    envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
+    return _is_secret_envelope(envelope) and not _servable_card(envelope["card"], envelope)
+
+
 class Notify:
     """Questions + notifications, lifted. Injected with v2's `broadcast` (server
     fan-out) and `comms` (the one injection path for answer-back)."""
@@ -644,6 +657,12 @@ class Notify:
             client_record.pop("question", None)
             return client_record
         question = await self._agent_question_for_notification(record)
+        if question is not None and _unservable_secret(question):
+            # A stored secret card that no longer passes the checker is not served at all: without its
+            # card a client would draw a plain question, with a text box, voice and Later.
+            log.warning("secret question withheld: its stored card no longer validates question=%s",
+                        question.get("question_id"))
+            question = None
         if question is not None:
             client_record["question"] = self._question_client_payload(question)
             # The bound assistant is hidden; its cards belong to the composite chat.
@@ -970,6 +989,17 @@ class Notify:
     # -- prompt.* dispatch (lifted) ---------------------------------------
 
     async def prompt(self, msg: dict[str, Any]) -> dict[str, Any]:
+        # A secret card's name is held outside the host-transfer lock, the order secret.put takes them.
+        try:
+            question = await self._secret_question_answered_by(msg)
+        except Exception as exc:  # noqa: BLE001 - never answer a card whose lock could not be found
+            log.warning("prompt refused: its question could not be read error=%s", type(exc).__name__)
+            return self._prompt_error(str(msg.get("request_id") or ""), "question_read_failed",
+                                      message="the question could not be read; try again")
+        async with self._secret_name_held(question):
+            return await self._prompt_dispatch(msg)
+
+    async def _prompt_dispatch(self, msg: dict[str, Any]) -> dict[str, Any]:
         async with self._host_transfer_lock:
             await self.project_host_transfer()
             auth = msg.get('_auth_context') or {}
@@ -1417,6 +1447,42 @@ class Notify:
             material["envelope"]["card"] = envelope["card"]
         return material
 
+    @contextlib.asynccontextmanager
+    async def _secret_name_held(self, question: dict | None):
+        """Hold a secret card's name, as ``secret.put`` does, while another answer or Later is applied to it.
+
+        A skip, decline or Later sent while a save is writing waits for that save, and then finds the card
+        answered; it can never answer the card over a value that was stored.
+        """
+        envelope = (question or {}).get("envelope") if isinstance(question, dict) else None
+        secret = envelope["card"].get("secret") if _is_secret_envelope(envelope) else None
+        name = secret.get("name") if isinstance(secret, dict) else None
+        if not isinstance(name, str) or not name:
+            yield
+            return
+        async with self.secret_entry.name_lock(name):
+            yield
+
+    async def _secret_question_answered_by(self, msg: dict[str, Any]) -> dict | None:
+        """The question a prompt.answer, prompt.snooze or notification.resolve acts on, read only to find a
+        secret card's name; None for any other verb. The id is read exactly as that verb's own route reads it,
+        so every id form that reaches a card also finds its lock. A failed read raises: the caller refuses the
+        request rather than let it run without the lock."""
+        verb = str(msg.get("type") or "")
+        if verb == "prompt.answer":  # _prompt_answer: str(question_id or "")
+            key, read = str(msg.get("question_id") or ""), "get_agent_question"
+        elif verb == "prompt.snooze":  # _prompt_snooze takes only an exact string id
+            raw = msg.get("question_id")
+            key, read = (raw if isinstance(raw, str) else ""), "get_agent_question"
+        elif verb == "notification.resolve":  # _notif_resolve: str(notification_id or "")
+            key, read = str(msg.get("notification_id") or ""), "get_agent_question_for_notification"
+        else:
+            return None
+        if not key:
+            return None
+        await self._await_ready()
+        return await self._db.call(read, key)
+
     async def _prompt_answer(self, msg: dict, request_id: str) -> dict:
         qid = str(msg.get("question_id") or "")
         if msg.get("custom_text") == QUESTION_SKIP_TEXT and msg.get("text") is None and not any(
@@ -1583,7 +1649,8 @@ class Notify:
         qid = _nullable_text(msg.get("question_id"))
         try:
             await self._await_ready()
-            return await self._voice_answer(msg, request_id, qid)
+            async with self._secret_name_held(await self._db.call("get_agent_question", qid) if qid else None):
+                return await self._voice_answer(msg, request_id, qid)
         except InvalidNotification as exc:
             return self._voice_error(request_id, "prompt_invalid", question_id=qid, message=str(exc))
         except NotificationNotFound:
@@ -1870,6 +1937,10 @@ class Notify:
             limit=raw_limit if isinstance(raw_limit, int) else None,
         )
         questions = await self._sweep_stale_open_questions(questions)
+        # A stored secret card that no longer validates is withheld here as from every notification frame;
+        # only its own asker still lists it, to cancel it.
+        questions = [question for question in questions
+                     if not _unservable_secret(question) or _is_own_asker(msg, question)]
         if self._lane_rulings is not None:
             auth = msg.get("_auth_context") or {}
             producer = str(auth.get("stream_id") or "")
@@ -2014,9 +2085,17 @@ class Notify:
             # Await owns a short setup lock; parking must not block answers or
             # host transfer. Keep the normal error/diagnostic dispatch path.
             return await self._notification_dispatch_logged(msg)
-        async with self._host_transfer_lock:
-            await self.project_host_transfer()
-            return await self._notification_dispatch_logged(msg)
+        try:
+            question = await self._secret_question_answered_by(msg)
+        except Exception as exc:  # noqa: BLE001 - never answer a card whose lock could not be found
+            log.warning("notification refused: its question could not be read error=%s", type(exc).__name__)
+            return self._notif_error(str(msg.get("request_id") or ""), "question_read_failed",
+                                     notification_id=str(msg.get("notification_id") or ""),
+                                     message="the question could not be read; try again")
+        async with self._secret_name_held(question):
+            async with self._host_transfer_lock:
+                await self.project_host_transfer()
+                return await self._notification_dispatch_logged(msg)
 
     async def _notification_dispatch_logged(self, msg: dict[str, Any]) -> dict[str, Any]:
         verb = str(msg.get("type") or "")

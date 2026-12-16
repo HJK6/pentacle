@@ -169,6 +169,7 @@ test('malformed secret cards read as nothing', () => {
     ['secret as text', (q) => { q.card.secret.fields[0].secret = 'true'; }],
     ['a duplicate field id', (q) => { q.card.secret.fields.push({ ...q.card.secret.fields[0] }); }],
     ['a field id over 24', (q) => { q.card.secret.fields[0].id = 'a'.repeat(25); }],
+    ['a field id every object already has', (q) => { q.card.secret.fields[0].id = 'constructor'; }],
     ['a label over 40', (q) => { q.card.secret.fields[0].label = 'x'.repeat(41); }],
     ['a placeholder over 40', (q) => { q.card.secret.fields[0].placeholder = 'x'.repeat(41); }],
     ['a value on the card', (q) => { q.card.secret.fields[0].value = 'x'; }],

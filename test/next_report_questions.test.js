@@ -50,9 +50,9 @@ const until = async (check, ms = 2000) => { const end = Date.now() + ms; while (
 const comment = (id, blockId, body, resolved = false) => ({ comment_id: id, section_id: 'moves', block_id: blockId, body, created_at: '2026-12-15T03:00:00Z', resolved });
 
 // The daemon's asset and comment calls for the one report row, recorded.
-function daemon({ comments = [], assetFails = false, holdComments = false } = {}) {
+function daemon({ comments = [], assetFails = false, commentsFail = false, holdComments = false } = {}) {
   const log = [];
-  const state = { comments: comments.slice(), seq: 0 };
+  const state = { comments: comments.slice(), seq: 0, assetFails, commentsFail };
   let hold = holdComments ? new Promise(resolve => { state.release = resolve; }) : null;
   const row = args => { assert.equal(args.stream_id, STREAM); assert.equal(args.asset_id, ASSET); };
   return {
@@ -60,8 +60,8 @@ function daemon({ comments = [], assetFails = false, holdComments = false } = {}
     state,
     releaseComments: () => state.release?.(),
     cc: {
-      assetGet: async args => { log.push(['assetGet', args]); row(args); return assetFails ? { ok: false, error: 'asset_not_found' } : { ok: true, asset: { asset_id: ASSET, title: REPORT.title, body: REPORT, revision: 1, updated_at: new Date(Date.now() - 12 * 60000).toISOString() } }; },
-      assetCommentsList: async args => { log.push(['assetCommentsList', args]); row(args); const snapshot = state.comments.slice(); if (hold) { const wait = hold; hold = null; await wait; } return { ok: true, comments: snapshot }; },
+      assetGet: async args => { log.push(['assetGet', args]); row(args); return state.assetFails ? { ok: false, error: 'asset_not_found' } : { ok: true, asset: { asset_id: ASSET, title: REPORT.title, body: REPORT, revision: 1, updated_at: new Date(Date.now() - 12 * 60000).toISOString() } }; },
+      assetCommentsList: async args => { log.push(['assetCommentsList', args]); row(args); if (state.commentsFail) return { ok: false, error: 'asset_comments_unavailable' }; const snapshot = state.comments.slice(); if (hold) { const wait = hold; hold = null; await wait; } return { ok: true, comments: snapshot }; },
       assetCommentAdd: async args => { log.push(['assetCommentAdd', args]); row(args); state.comments.push(comment(`c${++state.seq}`, args.block_id, args.body)); return { ok: true }; },
       assetCommentEdit: async args => { log.push(['assetCommentEdit', args]); row(args); return { ok: true }; },
       assetCommentDelete: async args => { log.push(['assetCommentDelete', args]); row(args); state.comments = state.comments.filter(c => c.comment_id !== args.comment_id); return { ok: true }; },
@@ -101,10 +101,10 @@ function dictation({ text = 'the dates are wrong', fail = false } = {}) {
   };
 }
 
-function setup(t, { comments, voice = { supported: () => false }, assetFails, holdComments, item = notice(), inventory } = {}) {
+function setup(t, { comments, voice = { supported: () => false }, assetFails, commentsFail, holdComments, item = notice(), inventory } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="card"></div><div id="lane"></div></body></html>', { url: 'https://example.test/' });
   const { document, window } = dom.window;
-  const backend = daemon({ comments, assetFails, holdComments });
+  const backend = daemon({ comments, assetFails, commentsFail, holdComments });
   const resolves = [];
   const report = seat(document);
   const control = createQuestions({
@@ -188,6 +188,35 @@ test('a report that cannot be read says so in the seat', async t => {
   s.$('#card .nq-report-tile').click();
   await until(() => s.report.host.querySelector('.nq-report-state')?.textContent === 'asset_not_found');
 });
+
+for (const [what, fails, words] of [['the report', 'assetFails', 'The report could not be read.'],
+  ['its comments', 'commentsFail', 'The comments on the report could not be read.']]) {
+  test(`when ${what} cannot be read, Reject and Accept stay disabled and the card shows the error with a Retry that re-reads`, async t => {
+    const s = setup(t, { [fails]: true });
+    await until(() => s.$('#card .nq-report-error') && !s.$('#card .nq-report-error').hidden);
+    assert.equal(s.$('#card .nq-report-error-text').textContent, words);
+    assert.deepEqual(footerLabels(s), ['Reject', 'Accept']);
+    for (const name of ['.nq-report-reject', '.nq-report-accept']) {
+      const control = s.$(`#card ${name}`);
+      assert.equal(control.disabled, true, `${name} is disabled`);
+      control.click();
+      control.dispatchEvent(new s.window.MouseEvent('click', { bubbles: true }));
+    }
+    await flush();
+    assert.equal(s.resolves.length, 0, 'nothing was answered');
+    assert.equal(s.$('#card .nq-reject').hidden, true, 'the reason box stays shut');
+    const reads = s.backend.log.length;
+    s.backend.state[fails] = false;
+    s.$('#card .nq-report-retry').click();
+    await until(() => s.$('#card .nq-report-error').hidden);
+    assert.ok(s.backend.log.slice(reads).some(([name]) => name === 'assetGet'), 'Retry reads the report again');
+    assert.ok(s.backend.log.slice(reads).some(([name]) => name === 'assetCommentsList'), 'and its comments');
+    assert.equal(s.$('#card .nq-report-accept').disabled, false);
+    s.$('#card .nq-report-accept').click();
+    await flush();
+    assert.deepEqual(s.resolves[0][2], { selections: ['accept'], submit: true });
+  });
+}
 
 // ---------------------------------------------------------------- items 9, 10: Accept and Reject
 test('Accept answers at once with accept and no text, and the receipt reads Accepted', async t => {
@@ -478,4 +507,96 @@ test('Reject and Accept wait until the comments are counted, and a comment frame
   held.backend.releaseComments();
   await until(() => held.$('#card .nq-report-feedback'));
   assert.deepEqual(footerLabels(held), ['Submit feedback1']);
+});
+
+const frameFor = revision => ({ type: 'asset.update', session_key: { host: 'fixture', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision });
+
+test('a comment saved whose recount fails keeps the decision disabled with the error and a Retry', async t => {
+  const s = setup(t);
+  await openReport(s);
+  s.backend.state.commentsFail = true;
+  block(s, 'b1').querySelector('.slot-asset-report-comment-pin').click();
+  s.type(s.report.host.querySelector('.slot-asset-report-comment-input'), 'Tuesday was the 8th.');
+  s.report.host.querySelector('.slot-asset-report-comment-submit').click();
+  await until(() => !s.$('#card .nq-report-error').hidden);
+  assert.equal(s.$('#card .nq-report-error-text').textContent, 'The comments on the report could not be read.');
+  for (const control of s.$$('#card .nq-footer-main button')) {
+    assert.equal(control.disabled, true, control.textContent);
+    control.dispatchEvent(new s.window.MouseEvent('click', { bubbles: true }));
+  }
+  await flush();
+  assert.equal(s.resolves.length, 0, 'nothing is answered on a count that could not be read');
+  s.backend.state.commentsFail = false;
+  s.$('#card .nq-report-retry').click();
+  await until(() => s.$('#card .nq-report-error').hidden);
+  assert.equal(s.$('#card .nq-report-feedback .nq-count').textContent, '1');
+});
+
+test('after a failed re-read of the report, only a report that reads again clears the error', async t => {
+  const s = setup(t);
+  await openReport(s);
+  s.backend.state.assetFails = true;
+  s.control.assetFrame(frameFor(2));
+  await until(() => !s.$('#card .nq-report-error').hidden);
+  assert.equal(s.$('#card .nq-report-error-text').textContent, 'The report could not be read.');
+  const reads = () => s.backend.log.filter(([name]) => name === 'assetGet').length;
+  const before = reads();
+  s.control.assetFrame(frameFor(1));
+  await until(() => reads() === before + 1);
+  await flush(20);
+  assert.equal(s.$('#card .nq-report-error').hidden, false, 'a comment change reads the report again, and it still fails');
+  assert.equal(s.$('#card .nq-report-accept').disabled, true);
+  s.backend.state.assetFails = false;
+  s.$('#card .nq-report-tile').click();
+  await until(() => s.$('#card .nq-report-error').hidden);
+  assert.equal(s.$('#card .nq-report-accept').disabled, false, 'opening the report reads it again');
+});
+
+test('a count that fails while a spoken Reject is transcribed sends nothing and keeps what was said', async t => {
+  const voice = dictation();
+  const s = setup(t, { voice });
+  await flush();
+  s.$('#card .nq-report-reject').click();
+  s.$('#card .nq-reject .nq-mic').click();
+  await flush();
+  s.$('#card .nq-reject-send').click();
+  await flush();
+  s.backend.state.commentsFail = true;
+  s.control.assetFrame(frameFor(1));
+  await until(() => !s.$('#card .nq-report-error').hidden);
+  voice.finish();
+  await flush(20);
+  assert.equal(s.resolves.length, 0, 'no reject is sent while the count cannot be read');
+  assert.equal(s.$('#card .nq-reject-text').value, 'the dates are wrong', 'what was said stays in the box');
+  assert.equal(s.$('#card .nq-reject-send').disabled, true);
+});
+
+test('a report that could not be read stays failed through a comment recount that fails and then recovers', async t => {
+  const s = setup(t);
+  await openReport(s);
+  s.backend.state.assetFails = true;
+  s.control.assetFrame(frameFor(2));
+  await until(() => !s.$('#card .nq-report-error').hidden);
+  const comment = async (blockId, body) => {
+    block(s, blockId).querySelector('.slot-asset-report-comment-pin').click();
+    s.type(s.report.host.querySelector('.slot-asset-report-comment-input'), body);
+    s.report.host.querySelector('.slot-asset-report-comment-submit').click();
+    await flush(20);
+  };
+  s.backend.state.commentsFail = true;
+  await comment('b1', 'Tuesday was the 8th.');
+  s.backend.state.commentsFail = false;
+  await comment('b2', 'And the 9th.');
+  await until(() => s.$('#card .nq-report-feedback'));
+  assert.equal(s.$('#card .nq-report-error').hidden, false, 'the report itself has still not been read again');
+  assert.equal(s.$('#card .nq-report-error-text').textContent, 'The report could not be read.');
+  const submit = s.$('#card .nq-report-feedback');
+  assert.equal(submit.disabled, true);
+  submit.dispatchEvent(new s.window.MouseEvent('click', { bubbles: true }));
+  await flush();
+  assert.equal(s.resolves.length, 0, 'no feedback is sent without a report that was read');
+  s.backend.state.assetFails = false;
+  s.$('#card .nq-report-retry').click();
+  await until(() => s.$('#card .nq-report-error').hidden);
+  assert.equal(s.$('#card .nq-report-feedback').disabled, false);
 });

@@ -33,18 +33,32 @@ def _secret_cards_on(monkeypatch):
 class FakeStore:
     """In-memory stand-in for the entered-secrets store."""
 
-    def __init__(self, fail_on=None, fail_with=None, after_write=None):
+    def __init__(self, fail_on=None, fail_with=None, after_write=None, fail_field=None, fail_read=False):
         self.values: dict[tuple[str, str], str] = {}
         self.writes: list[tuple[str, str]] = []
+        self.deletes: list[tuple[str, str]] = []
         self.fail_on, self.fail_with, self.after_write = fail_on, fail_with, after_write
+        self.fail_field, self.fail_read = fail_field, fail_read
 
     def put(self, name, field_id, value):
         if self.fail_on is not None and len(self.writes) + 1 == self.fail_on:
             raise self.fail_with(value)
+        if field_id == self.fail_field:
+            self.fail_field = None
+            raise SecretStoreError("the secret store refused the write")
         self.values[(name, field_id)] = value
         self.writes.append((name, field_id))
         if self.after_write:
             self.after_write()
+
+    def get_fields(self, name):
+        if self.fail_read:
+            raise SecretStoreError("the secret store could not be read")
+        return {field_id: value for (held, field_id), value in self.values.items() if held == name}
+
+    def delete(self, name, field_id):
+        self.values.pop((name, field_id), None)
+        self.deletes.append((name, field_id))
 
 
 class Trust:
@@ -376,3 +390,276 @@ async def test_an_unexpected_error_anywhere_in_the_call_is_a_fixed_message_never
         reply = await _put(_handler(notify, FakeStore()), Trust(), values={"token": value})
         assert reply["error_code"] == "secret_failed" and reply["message"] == secret_entry.MESSAGES["secret_failed"]
         assert value not in json.dumps(reply) and not any(value in r.getMessage() for r in caplog.records)
+
+
+class SlowStore(FakeStore):
+    """A store whose writes take a while, so two saves for one card overlap."""
+
+    def put(self, name, field_id, value):
+        import time
+        time.sleep(0.05)
+        super().put(name, field_id, value)
+
+
+@pytest.mark.asyncio
+async def test_two_saves_at_once_for_one_card_store_and_answer_exactly_one(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = SlowStore()
+        entry = _handler(notify, store)
+        first = {"user": "someone-1", "password": "example-value-1"}
+        second = {"user": "someone-2", "password": "example-value-2"}
+        replies = await asyncio.gather(_put(entry, Trust(), values=dict(first)),
+                                       _put(entry, Trust(), values=dict(second)))
+        kinds = sorted(reply["type"] for reply in replies)
+        assert kinds == ["secret.put.error", "secret.put.ok"], replies
+        winner = first if replies[0]["type"] == "secret.put.ok" else second
+        loser = next(reply for reply in replies if reply["type"] == "secret.put.error")
+        assert loser["error_code"] == "secret_question_closed"
+        assert len(store.writes) == 2
+        assert store.values == {("portal/bids", "user"): winner["user"],
+                                ("portal/bids", "password"): winner["password"]}
+        assert entry._locks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failure_on_the_second_field_puts_the_earlier_pair_back(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = FakeStore()
+        store.values = {("portal/bids", "user"): "someone-old", ("portal/bids", "password"): "example-value-old"}
+        store.fail_field = "password"
+        reply = await _put(_handler(notify, store), Trust(),
+                           values={"user": "someone-new", "password": "example-value-new"})
+        assert reply["error_code"] == "secret_write_failed"
+        assert store.values == {("portal/bids", "user"): "someone-old",
+                                ("portal/bids", "password"): "example-value-old"}
+        assert (await notify._db.call("get_agent_question", "q-secret"))["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_a_failure_on_the_second_field_with_nothing_saved_before_leaves_nothing(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = FakeStore(fail_field="password")
+        reply = await _put(_handler(notify, store), Trust(),
+                           values={"user": "someone-new", "password": "example-value-new"})
+        assert reply["error_code"] == "secret_write_failed"
+        assert store.values == {}
+        assert store.deletes == [("portal/bids", "user")]
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_cannot_be_read_first_writes_nothing(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = FakeStore(fail_read=True)
+        reply = await _put(_handler(notify, store), Trust(),
+                           values={"user": "someone-new", "password": "example-value-new"})
+        assert reply["error_code"] == "secret_write_failed"
+        assert not store.writes and store.values == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_put_back_is_logged_by_class_only_and_still_answers_nothing(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = FakeStore(fail_field="password")
+
+        def broken_delete(name, field_id):
+            raise RuntimeError("store said example-value-new")
+        store.delete = broken_delete
+        reply = await _put(_handler(notify, store), Trust(),
+                           values={"user": "someone-new", "password": "example-value-new"})
+        assert reply["error_code"] == "secret_write_failed"
+        assert (await notify._db.call("get_agent_question", "q-secret"))["state"] == "open"
+        logged = " ".join(r.getMessage() for r in caplog.records)
+        assert "RuntimeError" in logged and "example-value-new" not in logged
+
+
+class GatedStore(FakeStore):
+    """A store that holds the write of one chosen value until released, then optionally refuses it."""
+
+    def __init__(self, hold_value, refuse=False):
+        super().__init__()
+        import threading
+        self.hold_value, self.refuse = hold_value, refuse
+        self.reached, self.release = threading.Event(), threading.Event()
+
+    def put(self, name, field_id, value):
+        if value == self.hold_value:
+            self.hold_value = None
+            self.reached.set()
+            self.release.wait(5)
+            if self.refuse:
+                raise SecretStoreError("the secret store refused the write")
+        super().put(name, field_id, value)
+
+
+async def _reached(store):
+    while not store.reached.is_set():
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_two_cards_for_one_name_save_one_after_the_other_and_a_failed_one_leaves_the_other_whole(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login", qid="q-a")
+        await _secret(env, "secret-login", qid="q-b")
+        store = GatedStore("example-value-a", refuse=True)
+        entry = _handler(notify, store)
+        first = asyncio.ensure_future(_put(entry, Trust(), qid="q-a",
+                                           values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        second = asyncio.ensure_future(_put(entry, Trust(), qid="q-b",
+                                            values={"user": "someone-b", "password": "example-value-b"}))
+        await asyncio.sleep(0.2)
+        store.release.set()
+        a, b = await asyncio.gather(first, second)
+        assert a["error_code"] == "secret_write_failed"
+        assert b["type"] == "secret.put.ok", b
+        assert store.values == {("portal/bids", "user"): "someone-b", ("portal/bids", "password"): "example-value-b"}
+        assert entry._locks == {}
+
+
+@pytest.mark.asyncio
+async def test_saves_for_different_names_do_not_wait_for_each_other(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login", qid="q-a")
+        await _secret(env, "secret", qid="q-b")
+        store = GatedStore("example-value-a")
+        entry = _handler(notify, store)
+        first = asyncio.ensure_future(_put(entry, Trust(), qid="q-a",
+                                           values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        other = await asyncio.wait_for(_put(entry, Trust(), qid="q-b", values={"token": "example-value-b"}), 2)
+        assert other["type"] == "secret.put.ok"
+        store.release.set()
+        assert (await first)["type"] == "secret.put.ok"
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_mid_save_keeps_the_name_until_its_write_ends_so_a_retry_never_mixes(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = GatedStore("someone-a")
+        entry = _handler(notify, store)
+        lost = Trust()
+        first = asyncio.ensure_future(_put(entry, lost, values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        lost.held = False  # the operator's socket closes: the server cancels its request
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        retry = asyncio.ensure_future(_put(entry, Trust(), values={"user": "someone-b", "password": "example-value-b"}))
+        await asyncio.sleep(0.2)
+        assert not retry.done() and store.writes == [], "the retry waits for the write still running"
+        store.release.set()
+        reply = await retry
+        assert reply["type"] == "secret.put.ok", reply
+        assert store.values == {("portal/bids", "user"): "someone-b", ("portal/bids", "password"): "example-value-b"}
+        assert store.writes[-2:] == [("portal/bids", "user"), ("portal/bids", "password")]
+        question = await notify._db.call("get_agent_question", "q-secret")
+        assert question["answer"]["text"] == "Saved as portal/bids"
+        assert entry._locks == {}
+
+
+def _route(kind, notify, nid):
+    from _shared.question_card import QUESTION_SKIP_TEXT
+    if kind == "skip by resolve":
+        return notify.notification({"type": "notification.resolve", "request_id": "r-skip", "notification_id": nid,
+                                    "custom_text": QUESTION_SKIP_TEXT, "_auth_context": OPERATOR})
+    if kind == "decline by prompt.answer":
+        return notify.prompt({"type": "prompt.answer", "request_id": "r-decline", "question_id": "q-secret",
+                              "selections": ["none"], "_auth_context": OPERATOR})
+    return notify.prompt({"type": "prompt.snooze", "request_id": "r-later", "question_id": "q-secret",
+                          "until": "2099-01-01T00:00:00Z", "_auth_context": OPERATOR})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["skip by resolve", "decline by prompt.answer", "later by prompt.snooze"])
+async def test_a_skip_decline_or_later_sent_during_a_save_waits_for_it_and_never_answers_over_it(tmp_path, kind):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        nid = await _secret(env, "secret-login")
+        store = GatedStore("example-value-a")
+        notify._secret_entry = secret_entry.SecretEntry(notify, store=store)
+        saving = asyncio.ensure_future(_put(notify.secret_entry, Trust(),
+                                            values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        other = asyncio.ensure_future(_route(kind, notify, nid))
+        await asyncio.sleep(0.2)
+        assert not other.done(), f"{kind} waits while the save holds the name"
+        store.release.set()
+        reply = await saving
+        assert reply["type"] == "secret.put.ok", reply
+        await other
+        question = await notify._db.call("get_agent_question", "q-secret")
+        assert question["answer"]["text"] == "Saved as portal/bids"
+        assert store.values == {("portal/bids", "user"): "someone-a", ("portal/bids", "password"): "example-value-a"}
+
+
+@pytest.mark.asyncio
+async def test_a_decline_sent_with_a_numeric_question_id_during_a_save_waits_for_it(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login", qid="123")
+        store = GatedStore("example-value-a")
+        notify._secret_entry = secret_entry.SecretEntry(notify, store=store)
+        saving = asyncio.ensure_future(_put(notify.secret_entry, Trust(), qid="123",
+                                            values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        other = asyncio.ensure_future(notify.prompt({"type": "prompt.answer", "request_id": "r-decline",
+                                                     "question_id": 123, "selections": ["none"],
+                                                     "_auth_context": OPERATOR}))
+        await asyncio.sleep(0.2)
+        assert not other.done(), "a numeric id routes to the same card, so it waits for the same lock"
+        store.release.set()
+        assert (await saving)["type"] == "secret.put.ok"
+        await other
+        question = await notify._db.call("get_agent_question", "123")
+        assert question["answer"]["text"] == "Saved as portal/bids"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["prompt.answer", "notification.resolve"])
+async def test_an_answer_whose_card_cannot_be_read_first_is_refused_never_sent_unlocked(tmp_path, verb):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        nid = await _secret(env, "secret-login")
+        store = GatedStore("example-value-a")
+        notify._secret_entry = secret_entry.SecretEntry(notify, store=store)
+        saving = asyncio.ensure_future(_put(notify.secret_entry, Trust(),
+                                            values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        real_call, failed = notify._db.call, []
+
+        async def flaky(name, *args, **kwargs):
+            if name in {"get_agent_question", "get_agent_question_for_notification"} and not failed:
+                failed.append(name)
+                raise RuntimeError("database busy")
+            return await real_call(name, *args, **kwargs)
+        notify._db.call = flaky
+        if verb == "prompt.answer":
+            reply = await notify.prompt({"type": "prompt.answer", "request_id": "r", "question_id": "q-secret",
+                                         "selections": ["none"], "_auth_context": OPERATOR})
+        else:
+            reply = await notify.notification({"type": "notification.resolve", "request_id": "r",
+                                               "notification_id": nid, "selections": ["none"],
+                                               "_auth_context": OPERATOR})
+        notify._db.call = real_call
+        assert failed, "the first read failed"
+        assert reply.get("ok") is not True and reply["type"].endswith(".error"), reply
+        store.release.set()
+        assert (await saving)["type"] == "secret.put.ok"
+        question = await notify._db.call("get_agent_question", "q-secret")
+        assert question["answer"]["text"] == "Saved as portal/bids"

@@ -55,6 +55,12 @@ MIMES = ("image/png", "image/jpeg")
 DESIGN_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 SECRET_NAME_PART = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 SECRET_FIELD_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
+# Names every plain object already has. A field id among them could read a client's store for the field
+# as already holding something; of these only `constructor` matches SECRET_FIELD_ID, the rest are listed
+# so the rule reads the same as the clients' copy.
+SECRET_FIELD_ID_RESERVED = frozenset({
+    "constructor", "__proto__", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+    "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _STREAM_ID_RE = re.compile(r"^[^\s:]+:[^\s:]+$")
 
@@ -238,15 +244,25 @@ def _input(value: Any) -> None:
         _text(value["placeholder"], f"{field}.placeholder", INPUT_PLACEHOLDER_MAX)
 
 
+# A secret card's text may not begin or end with one of these, the same explicit set on the phone and in the
+# web reader: the union of JavaScript's \s and Python's isspace(), which each language's own trim disagrees on.
+SECRET_TEXT_EDGES = frozenset(
+    [*map(chr, range(0x09, 0x0E)), *map(chr, range(0x1C, 0x21)), "\u0085", "\u00a0", "\u1680",
+     *map(chr, range(0x2000, 0x200B)), "\u2028", "\u2029", "\u202f", "\u205f", "\u3000", "\ufeff"])
+
+
 def _secret_text(value: Any, field: str, limit: int) -> str:
     """A one-line trimmed string, refused under the secret rule of ``field``."""
     rule = {"used_by": "secret_used_by", "label": "secret_field_label",
             "placeholder": "secret_field_placeholder"}[field.rsplit(".", 1)[-1]]
     try:
-        return _text(value, field, limit)
+        _text(value, field, limit)
     except CardFormatError as exc:
         raise CardFormatError(field=exc.field, rule=rule, message=exc.message,
                               limit=exc.limit, actual=exc.actual) from None
+    if value[0] in SECRET_TEXT_EDGES or value[-1] in SECRET_TEXT_EDGES:
+        _fail(field, rule, "must not start or end with whitespace")
+    return value
 
 
 def _secret_object(value: Any, field: str, *, required: Iterable[str], optional: Iterable[str] = ()) -> dict:
@@ -291,6 +307,8 @@ def _secret(value: Any) -> None:
         _secret_object(item, at, required=("id", "label", "secret"), optional=("placeholder",))
         if not isinstance(item["id"], str) or not SECRET_FIELD_ID.fullmatch(item["id"]):
             _fail(f"{at}.id", "secret_field_id", "must be lower-case letters, digits and dashes, up to 24")
+        if item["id"] in SECRET_FIELD_ID_RESERVED:
+            _fail(f"{at}.id", "secret_field_id", f"{item['id']!r} is reserved; choose another id")
         if item["id"] in seen:
             _fail(f"{at}.id", "secret_field_duplicate", "names a field already listed")
         seen.add(item["id"])
