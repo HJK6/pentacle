@@ -19,6 +19,7 @@ import pytest
 
 from agent_orch import cli, secret_cli
 from agent_orch.secret_cli import Redactor, redaction_forms
+from _shared.secret_entry_store import SecretStoreError, SecretStoreUnavailable
 
 MARK = b"[secret]"
 
@@ -280,3 +281,41 @@ def test_a_bad_name_is_refused_before_the_store_is_asked(name):
 def test_a_name_the_card_rule_allows_is_looked_up(name):
     store = FakeStore({name: {"v": "abcdefgh123"}})
     assert _run(store, name, {"S": "v"}, ["true"])[0] == 0 and store.asked == [name]
+
+
+class _RaisingStore:
+    def __init__(self, exc):
+        self._exc = exc
+
+    def get_fields(self, name):
+        raise self._exc
+
+    def list_entries(self):
+        raise self._exc
+
+
+def test_secret_run_names_a_missing_dependency():
+    # A store that cannot load boto3 makes run say the dependency is missing, not "could not be read".
+    store = _RaisingStore(SecretStoreUnavailable(
+        "the secret store needs the boto3 package, which is not installed in this runtime"))
+    status, out, err, warn = _run(store, "cloudflare/api-token", {"V": "token"}, ["true"])
+    assert status == 1 and out == b""
+    assert "boto3" in warn and "could not be read" not in warn
+
+
+def test_secret_run_other_store_errors_stay_generic_and_value_free():
+    # Any other store failure keeps the fixed generic message and never echoes the error text.
+    store = _RaisingStore(SecretStoreError("boom-abcdefgh123"))
+    status, out, err, warn = _run(store, "cloudflare/api-token", {"V": "token"}, ["true"])
+    assert status == 1
+    assert warn.strip() == "agent-orch secret run: the secret store could not be read"
+    assert "boom-abcdefgh123" not in warn
+
+
+def test_secret_list_names_a_missing_dependency(monkeypatch, capsys):
+    monkeypatch.setattr(secret_cli, "default_store", lambda: _RaisingStore(SecretStoreUnavailable(
+        "the secret store needs the boto3 package, which is not installed in this runtime")))
+    status = secret_cli.list_command(object())
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "boto3" in captured.err and "could not be read" not in captured.err
