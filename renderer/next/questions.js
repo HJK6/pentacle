@@ -24,7 +24,7 @@ const SECRET_ERRORS = {
   secret_not_secret_card: 'This card is no longer known.',
   secret_question_closed: 'This card is no longer open.',
   secret_values_invalid: 'Each field needs one line of text, up to 4096 bytes.',
-  secret_write_failed: 'The secret store did not take it. Nothing was saved; try again.',
+  secret_write_failed: 'The secret store did not take it. Some fields may not be saved: check and enter the whole set again.',
   secret_record_failed: 'It was saved but the card could not be answered. Try again.',
   unavailable: 'Saving is unavailable here.',
   // No reply: the daemon may still have saved it and answered the card.

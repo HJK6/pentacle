@@ -233,7 +233,7 @@ test('a refused save keeps the card and its values with fixed words, never the t
   s.type(s.field('token'), value);
   s.save().click();
   await until(() => !s.$('#card .nq-secret-error').hidden);
-  assert.equal(s.$('#card .nq-secret-error').textContent, 'The secret store did not take it. Nothing was saved; try again.');
+  assert.equal(s.$('#card .nq-secret-error').textContent, 'The secret store did not take it. Some fields may not be saved: check and enter the whole set again.');
   assert.equal(s.field('token').value, value, 'the value stays in the field');
   assert.equal(s.save().disabled, false, 'he can try again');
   assert.equal(s.$('#card .next-question-sent-label'), null);
