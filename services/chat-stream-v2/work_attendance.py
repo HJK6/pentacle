@@ -81,13 +81,24 @@ def grantor_conn(conn, auth, grantee, spec, *, spawn_parent=None):
     return actor, "parent" if actor == spawn_parent else "peer", generation
 
 
+def release_grant(row, grant):
+    """An independent grant issued to a lead or nexus role; a later role change confers nothing."""
+    if grant_class(row, grant) not in RELEASE_GRANTORS:
+        return False
+    if "grantee_role" in grant:
+        return grant["grantee_role"] in LEAD_ROLES
+    # A classed grant without the grantee's role is ambiguous. A legacy spawn grant counts only
+    # while no post-hoc role change is recorded for the seat.
+    return not grant.get("grantor_class") and not row.get("_role_set")
+
+
 def release_ids(row):
     """Items this lead or nexus was independently commissioned to release; planners certify none."""
     if row.get("role") not in LEAD_ROLES:
         return set()
     ids = normalize_spec_ids(row.get("spec_ids"), row.get("spec_id"))
     return {grant["spec_id"] for grant in normalize_spec_binding_provenance(row.get("spec_binding_provenance"), spec_ids=ids)
-            if grant_class(row, grant) in RELEASE_GRANTORS}
+            if release_grant(row, grant)}
 
 
 def item_seat(row, stream, desk=None):

@@ -5198,12 +5198,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         defer_child_watch_notices: bool = False,
         role_provenance: tuple[str, str | None, str | None] | None = None,
         authority_holder: tuple[str, str | None] | None = None,
+        write_check: Callable[[sqlite3.Connection], None] | None = None,
         **fields: Any,
     ) -> dict[str, Any] | None:
         """Patch named columns on one row. Returns the row, or None if absent.
 
         `role_provenance` writes the role source in the same transaction;
-        `authority_holder` refuses unless that seat still holds lifecycle authority."""
+        `authority_holder` refuses unless that seat still holds lifecycle authority;
+        `write_check` may refuse by raising, inside the same transaction as the write."""
         if {"objective", "objective_source", "account_binding"}.intersection(fields):
             raise ValueError("objective, objective_source and account_binding are immutable within a session generation")
         fields = _normalize_session_fields(fields)
@@ -5229,6 +5231,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 current = _session_for_stream_conn(conn, f"{host}:{session_name}")
                 if spec_binding_source(current) != expected_spec_source:
                     raise SpecInputsUnavailable("spec_inputs_changed")
+            if write_check is not None:
+                write_check(conn)
             if expected_generation is not None:
                 current = conn.execute(
                     "SELECT created_at FROM sessions WHERE host=? AND session_name=?",

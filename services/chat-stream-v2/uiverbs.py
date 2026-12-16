@@ -487,6 +487,17 @@ class UIVerbs:
             from work_attendance import RELEASE_GRANTORS, grant_class, grantor_conn
             principal, grantor, generation = await self.store.submit(
                 lambda conn: grantor_conn(conn, msg.get("_auth_context"), stream_id, spec_id))
+            issued = (principal, grantor, generation, source.get("role"), source.get("session_generation"))
+
+            def write_check(conn):
+                # The grantor and the grantee's role and generation must still hold at the write.
+                from store_watch_wake import _session as current_session
+                from work_attendance import grantor_conn as recheck
+                target = current_session(conn, stream_id) or {}
+                if (*recheck(conn, msg.get("_auth_context"), stream_id, spec_id),
+                        target.get("role"), target.get("session_generation")) != issued:
+                    raise VerbError("work_grant_changed", "the grantor or the seat changed during the attach; "
+                                    "read the seat and retry", spec_id=spec_id)
             held = next((binding for binding in bindings if same(binding["spec_id"], spec_id)), None)
             if held is not None and grantor in RELEASE_GRANTORS and grant_class(source, held) not in RELEASE_GRANTORS:
                 # An authorized grant confirms an item the seat only attended.
@@ -499,9 +510,13 @@ class UIVerbs:
                     "granting_principal": principal,
                     "granted_at": iso_now(),
                     "grantor_class": grantor,
+                    "grantee_role": str(source.get("role") or ""),
                     **({"grantor_generation": generation} if generation else {}),
                 })
+            else:
+                write_check = None  # nothing new is granted
         else:
+            write_check = None
             legacy_unassigned = assigned is None and len(spec_ids) > 1
             spec_ids = [existing for existing in spec_ids if not same(existing, spec_id)]
             bindings = [binding for binding in bindings if not same(binding["spec_id"], spec_id)]
@@ -515,6 +530,7 @@ class UIVerbs:
                 host,
                 name,
                 expected_spec_source=source_check, attendance_gate=action, attendance_available=available,
+                write_check=write_check,
                 attendance_admission=admission,
                 spec_id=first_spec_id,
                 spec_ids=spec_ids,

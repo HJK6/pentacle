@@ -102,7 +102,7 @@ from _shared.spawn_profiles import (  # noqa: E402
     validate_v2,
 )
 from store_specs import EXPLICIT_GRANTS  # noqa: E402
-from work_attendance import grant_class, grantor_conn  # noqa: E402
+from work_attendance import grant_class, grantor_conn, release_grant  # noqa: E402
 from store import STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.spawnctl")
@@ -686,17 +686,37 @@ class SpawnCtl:
         explicit = canonical_explicit
 
         granted_at = iso_now()
-        if inherited:
-            def source_identity(value: str | None) -> str | None:
-                if not callable(canonicalizer):
-                    return None
-                try:
-                    identity = canonicalizer(value)
-                except Exception:
-                    return None
-                normalized = str(identity or "").strip()
-                return normalized or None
 
+        def source_identity(value: str | None) -> str | None:
+            if not callable(canonicalizer):
+                return None
+            try:
+                identity = canonicalizer(value)
+            except Exception:
+                return None
+            normalized = str(identity or "").strip()
+            return normalized or None
+
+        def carried(source_binding, spec_id):
+            """True succession keeps a held grant's kind, original grantor and the class proved
+            against the predecessor, so a self-attachment stays one."""
+            return {
+                **{key: source_binding[key] for key in
+                   ("provenance", "granting_principal", "granted_at", "grantor_generation", "grantee_role")
+                   if key in source_binding},
+                "spec_id": spec_id,
+                "grantor_class": grant_class(source_row, source_binding),
+                # A legacy grant records the role it was proved under, so the carried copy stays exact.
+                **({} if "grantee_role" in source_binding else {"grantee_role": str(
+                    source_row.get("role") or "") if release_grant(source_row, source_binding) else ""}),
+                "carried_from": source_id,
+                "carried_generation": str(source_row.get("session_generation") or ""),
+            }
+
+        held = normalize_spec_binding_provenance(
+            source_row.get("spec_binding_provenance"), spec_ids=source_row.get("spec_ids"),
+        ) if msg.get("handoff_from_stream_id") and source_row else ()
+        if inherited:
             provenance: list[dict[str, str]] = []
             for spec_id in explicit:
                 source_binding = next(
@@ -709,17 +729,7 @@ class SpawnCtl:
                 if source_binding is None:
                     continue
                 if msg.get("handoff_from_stream_id") and source_binding["provenance"] in EXPLICIT_GRANTS:
-                    # True succession: the held grant keeps its kind, original grantor and the
-                    # class proved against the predecessor, so a self-attachment stays one.
-                    provenance.append({
-                        **{key: source_binding[key] for key in
-                           ("provenance", "granting_principal", "granted_at", "grantor_generation")
-                           if key in source_binding},
-                        "spec_id": spec_id,
-                        "grantor_class": grant_class(source_row, source_binding),
-                        "carried_from": source_id,
-                        "carried_generation": str(source_row.get("session_generation") or ""),
-                    })
+                    provenance.append(carried(source_binding, spec_id))
                     continue
                 provenance.append({
                     "spec_id": spec_id,
@@ -742,9 +752,15 @@ class SpawnCtl:
                     spec_id=missing, spec_resolution="source_binding_missing",
                 )
         else:
-            # The grantor is the authenticated caller, never a request field.
+            # The grantor is the authenticated caller, never a request field. A handoff naming a
+            # subset of its predecessor's items carries each held grant rather than minting one.
             provenance = []
             for spec_id in explicit:
+                source_binding = next((binding for binding in held if binding["provenance"] in EXPLICIT_GRANTS
+                                       and source_identity(binding["spec_id"]) == spec_id), None)
+                if source_binding is not None:
+                    provenance.append(carried(source_binding, spec_id))
+                    continue
                 principal, grantor, generation = await self.store.submit(
                     lambda conn, spec_id=spec_id: grantor_conn(
                         conn, msg.get("_auth_context"), f"{host}:{name}", spec_id,
@@ -755,6 +771,7 @@ class SpawnCtl:
                     "granting_principal": principal,
                     "granted_at": granted_at,
                     "grantor_class": grantor,
+                    "grantee_role": str(msg.get("role") or ""),
                     **({"grantor_generation": generation} if generation else {}),
                 })
 

@@ -92,6 +92,8 @@ def reconcile_dispositions_conn(conn, now):
     state = _state_conn(conn)
     registry = _registry(state)
     owners = _owners(conn)
+    from release_accountability import record_transfers_conn
+    record_transfers_conn(conn, {id(row): row for _, _, row in owners.values()}.values(), now)
     specs = {value[0] for value in owners.values()}
     observations = {}
     from store_watch_wake import _session

@@ -1072,3 +1072,22 @@ async def test_only_an_authorized_attach_confirms_a_self_attached_item(env):
     row, binding = await grant({"operator_authenticated": True, "operator_principal": "operator:fixture"})
     assert (binding["granting_principal"], grant_class(row, binding)) == ("operator", "operator")
     assert spec in release_ids({**row, "role": "lead"})
+
+
+@pytest.mark.asyncio
+async def test_attach_rechecks_the_grantor_inside_the_durable_write(env, monkeypatch):
+    import work_attendance
+    from work_attendance import release_ids
+    spec = item(env.root, "demo__race")
+    ctl, sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    lead = await seat(env.store, "lead", role="lead")
+    grantor = await seat(env.store, "lanelead", role="lead")
+    answers = iter([("host-a:lanelead", "lane_lead", grantor[1]), ("host-a:lanelead", "peer", grantor[1])])
+    monkeypatch.setattr(work_attendance, "grantor_conn", lambda *args, **kwargs: next(answers))
+    auth = {"token_verified": True, "stream_id": grantor[0], "session_generation": grantor[1]}
+    # The lane lead is replaced between classification and the write: no grant is recorded.
+    with pytest.raises(Exception) as caught:
+        await spec_update(env, ctl, sessions, "attach", lead[0], spec, auth)
+    assert getattr(caught.value, "code", None) == "work_grant_changed"
+    row = await env.store.fetch_session(HOST, "lead")
+    assert spec not in release_ids(row)

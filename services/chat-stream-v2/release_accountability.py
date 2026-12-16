@@ -34,6 +34,19 @@ def ensure_schema(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS v2_release_outcomes_spec ON v2_release_outcomes(spec_id, accepted_at)")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_release_certifications (
         certification_id TEXT PRIMARY KEY, request_json TEXT NOT NULL, created_at REAL NOT NULL)""")
+    # A carried grant consumes that exact predecessor generation's custody for good.
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_release_transfers (
+        spec_id TEXT NOT NULL, from_stream_id TEXT NOT NULL, from_generation TEXT NOT NULL,
+        to_stream_id TEXT NOT NULL, recorded_at REAL NOT NULL,
+        PRIMARY KEY (spec_id, from_stream_id, from_generation))""")
+
+
+def record_transfers_conn(conn, rows, now):
+    """Called in each session mutation transaction with the open leads' rows."""
+    conn.executemany("INSERT OR IGNORE INTO v2_release_transfers VALUES (?,?,?,?,?)", [
+        (grant["spec_id"], grant["carried_from"], grant["carried_generation"], row["stream_id"], now)
+        for row in rows for grant in _grants(row)
+        if grant.get("carried_from") and grant.get("carried_generation") and grant.get("spec_id")])
 
 
 def _refs(value, field, spec, *, required=False):
@@ -59,7 +72,8 @@ def _entry(raw):
     if not isinstance(candidate, str) or not candidate.strip() or len(candidate) > REF:
         raise ReportStatusRefusal("report_release_invalid", spec, "name the candidate identity")
     entry = {"spec_id": spec, "outcome": outcome, "candidate": candidate.strip(),
-             "evidence": _refs(raw.get("evidence"), "evidence", spec),
+             # An acceptance stands on its review evidence; a deployment also on its readback.
+             "evidence": _refs(raw.get("evidence"), "evidence", spec, required=outcome == "accepted"),
              # The certifying lead's own installed readback; retained builder or QA evidence cannot stand in.
              "installed": _refs(raw.get("installed"), "installed", spec, required=outcome == "deployed")}
     withdraws = raw.get("withdraws")
@@ -84,13 +98,18 @@ def holder_cause(conn, stream, generation, spec):
         return "authority_unverified"
     if not item_lead_live(row) or not item_seat(row, stream, desk):
         return "not_live_lead"
+    row["_role_set"] = conn.execute("SELECT 1 FROM v2_session_role WHERE host=? AND session_name=?",
+                                    (row["host"], row["session_name"])).fetchone() is not None
     if spec not in release_ids(row):
         return "not_granted"
-    # A true handoff moves the grant; the predecessor keeps none even while its pane survives.
+    # A true handoff moves the grant for good; closing or detaching the successor cannot return it.
+    if conn.execute("SELECT 1 FROM v2_release_transfers WHERE spec_id=? AND from_stream_id=? AND from_generation=?",
+                    (spec, stream, generation)).fetchone():
+        return "handed_off"
     for other in attendance_rows_conn(conn, [spec]):
         if other["stream_id"] != stream and any(
                 grant.get("spec_id") == spec and grant.get("carried_from") == stream
-                for grant in _grants(other)):
+                and grant.get("carried_generation") == generation for grant in _grants(other)):
             return "handed_off"
     return None
 
@@ -207,14 +226,15 @@ def certification_conn(conn, certification_id):
 
 
 def release_state_conn(conn, spec):
-    """The latest verified shipment of an item that no later withdrawal superseded."""
-    for row in conn.execute("SELECT report_id,outcome,stream_id,accepted_at FROM v2_release_outcomes "
-                            "WHERE spec_id=? AND outcome IN ('deployed','accepted') "
-                            "ORDER BY accepted_at DESC, report_id DESC", (spec,)):
-        if not _withdrawn(conn, row["report_id"], spec):
-            return {"shipped": row["outcome"] == "deployed", "certified_outcome": row["outcome"],
-                    "report_id": row["report_id"], "certified_by": row["stream_id"]}
-    return {"shipped": False, "certified_outcome": None, "report_id": None, "certified_by": None}
+    """Any unwithdrawn deployment keeps the item shipped; a later acceptance cannot hide it."""
+    rows = [row for row in conn.execute(
+        "SELECT report_id,outcome,stream_id,accepted_at FROM v2_release_outcomes "
+        "WHERE spec_id=? AND outcome IN ('deployed','accepted') ORDER BY accepted_at DESC, report_id DESC", (spec,))
+        if not _withdrawn(conn, row["report_id"], spec)]
+    shipment = next((row for row in rows if row["outcome"] == "deployed"), None)
+    cited = shipment or (rows[0] if rows else None)
+    return {"shipped": shipment is not None, "certified_outcome": rows[0]["outcome"] if rows else None,
+            "report_id": cited["report_id"] if cited else None, "certified_by": cited["stream_id"] if cited else None}
 
 
 def pending_closure_conn(conn, observe):

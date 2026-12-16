@@ -111,7 +111,7 @@ def test_context_child_and_forged_caller_gain_no_release(tmp_path, monkeypatch):
             assert release_ids({**context, "role": "lead", "host": "alpha", "session_name": "child"}) == set()
             # An explicit split commission names the authenticated parent; a forged caller field is ignored.
             split = await ctl._resolve_spec_binding(
-                {"spec_ids": [IDS[1]], "parent_stream_id": "alpha:lead", "caller_stream_id": "alpha:forged",
+                {"spec_ids": [IDS[1]], "role": "lead", "parent_stream_id": "alpha:lead", "caller_stream_id": "alpha:forged",
                  "from_stream_id": "alpha:forged",
                  "_auth_context": {"token_verified": True, "stream_id": "alpha:lead"}}, "alpha", "split")
             grant = split["spec_binding_provenance"][0]
@@ -139,6 +139,8 @@ def _commission(*specs, principal="fixture:boss", kind="spawn_explicit", grantor
 
 async def _lead(f, name, specs, provenance, role="lead"):
     from unittest.mock import patch
+    # A grant records the grantee's role when issued, as the daemon does.
+    provenance = [{"grantee_role": role, **grant} for grant in provenance]
     with patch("time.time", return_value=f.clock):
         row = await f.sessions.open("fixture", name, provider="shell", no_watch=True, pane_status="pane_alive",
                                     role=role, spec_ids=list(specs), assigned_spec_id=specs[0],
@@ -226,5 +228,135 @@ async def test_release_results_certify_only_the_accountable_lead_and_survive_res
         await f.report("next", "withdraw", **_release(withdrawal))
         assert await f.store.submit(lambda conn: owed_dispositions_conn(conn)["shipped_pending_closure"]) == []
         assert successor
+    finally:
+        f.store.stop()
+
+
+# ---- QA 69760839 blocking subjects: each fails on 48f76ebe ----
+
+def test_explicit_subset_handoff_carries_held_grants_and_leaves_omitted_custody(tmp_path, monkeypatch):
+    from work_attendance import grant_class, release_ids
+    from work_owed import owed_dispositions_conn
+
+    async def run():
+        store = Store(":memory:"); store.start()
+        try:
+            ctl = SpawnCtl(store, assemble_sessions(store, local_host="alpha"), specs=_catalog(tmp_path, monkeypatch))
+            await store.open_session("alpha", "old", role="lead", assigned_spec_id=IDS[0],
+                                     spec_ids=IDS, spec_binding_provenance=_incident("alpha:old"))
+            row = await store.fetch_session("alpha", "old")
+            auth = {"token_verified": True, "stream_id": "alpha:old", "session_generation": row["session_generation"]}
+            binding = await ctl._resolve_spec_binding({"spec_ids": IDS[:2], "handoff": True,
+                                                       "handoff_from_stream_id": "alpha:old", "_auth_context": auth},
+                                                      "alpha", "next")
+            await store.open_session("alpha", "next", role="lead", **binding)
+            successor = await store.fetch_session("alpha", "next")
+            assert release_ids(successor) == set(IDS[:2])
+            assert {grant_class(successor, g) for g in successor["spec_binding_provenance"]} == {"legacy_spawn"}
+            assert {g["carried_from"] for g in successor["spec_binding_provenance"]} == {"alpha:old"}
+            # The omitted items stay with the predecessor and become its visible debt when it ends.
+            await store.update_session("alpha", "old", status="closed")
+            owed = await store.submit(lambda conn: {(d["spec_id"], d["closing_stream_id"])
+                                                     for d in owed_dispositions_conn(conn)["items"]})
+            assert {(spec, "alpha:old") for spec in IDS[2:]} <= owed
+            assert not {spec for spec, _ in owed} & set(IDS[:2])
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_transferred_generation_never_regains_authority(tmp_path, monkeypatch):
+    from release_accountability import certification_conn, certify_conn
+
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    f = Fixture(tmp_path)
+    try:
+        await f.scan()
+        old = await _lead(f, "old", [SPEC], _commission(SPEC))
+        await f.report("old", "r1", **_release(SHIP))
+        auth = {"token_verified": True, "stream_id": "fixture:old", "session_generation": old}
+        msg = {"spec_id": SPEC, "report_id": "r1", "operation": "completed",
+               "expected": {"spec.md": "1" * 64, "summary.md": "2" * 64}}
+        ticket = await f.store._external_work_txn(lambda conn: certify_conn(conn, msg, auth))
+        valid = lambda: f.store.submit(lambda conn: certification_conn(conn, ticket["certification_id"])["certified"])
+        mid = await _lead(f, "mid", [SPEC], _commission(SPEC, carried_from="fixture:old", carried_generation=old))
+        assert await valid() is False
+        await _lead(f, "last", [SPEC], _commission(SPEC, carried_from="fixture:mid", carried_generation=mid))
+        await f.store.update_session("fixture", "mid", status="closed")
+        assert await valid() is False
+        await f.store.update_session("fixture", "last", status="closed")
+        assert await valid() is False
+        f.store.stop(); f.open_store()
+        assert await valid() is False
+    finally:
+        f.store.stop()
+
+
+@pytest.mark.asyncio
+async def test_role_change_confers_no_release_authority(tmp_path, monkeypatch):
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    f = Fixture(tmp_path)
+    try:
+        await f.scan()
+        await _lead(f, "worker", [SPEC], _commission(SPEC), role="worker")
+        assert await _refused(f, "worker", "r0", _release(SHIP)) == "report_release_unauthorized"
+        await f.store.update_session("fixture", "worker", role="lead")
+        assert await _refused(f, "worker", "r1", _release(SHIP)) == "report_release_unauthorized"
+        # A grant naming its class but not the grantee's role is ambiguous, so it confers nothing either.
+        await f.sessions.open("fixture", "vague", provider="shell", no_watch=True, pane_status="pane_alive",
+                              role="lead", spec_ids=[SPEC], assigned_spec_id=SPEC,
+                              spec_binding_provenance=_commission(SPEC))
+        assert await _refused(f, "vague", "r2", _release(SHIP)) == "report_release_unauthorized"
+    finally:
+        f.store.stop()
+
+
+@pytest.mark.asyncio
+async def test_later_acceptance_cannot_hide_an_unwithdrawn_deployment(tmp_path, monkeypatch):
+    from release_accountability import release_state_conn
+    from work_owed import owed_dispositions_conn
+
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    f = Fixture(tmp_path)
+    try:
+        await f.scan()
+        await _lead(f, "lead", [SPEC], _commission(SPEC))
+        await f.report("lead", "r1", **_release(SHIP))
+        f.clock += 2
+        bare = {"spec_id": SPEC, "outcome": "accepted", "candidate": "other"}
+        assert await _refused(f, "lead", "r2", _release(bare)) == "report_release_invalid"
+        await f.report("lead", "r3", **_release({**bare, "evidence": ["review:operator"]}))
+        state = await f.store.submit(lambda conn: release_state_conn(conn, SPEC))
+        assert state["shipped"] is True and state["report_id"] == "r1"
+        pending = await f.store.submit(lambda conn: owed_dispositions_conn(conn)["shipped_pending_closure"])
+        assert [p["report_id"] for p in pending] == ["r1"]
+    finally:
+        f.store.stop()
+
+
+@pytest.mark.asyncio
+async def test_pending_shipment_reaches_active_item_tracking(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from work_item_tracking import activate, collect
+
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    monkeypatch.setenv("PENTACLE_ITEM_TRACKING_RELEASE", "1")
+    f = Fixture(tmp_path)
+    try:
+        await f.scan()
+        lead = await _lead(f, "lead", [SPEC], _commission(SPEC))
+        await f.report("lead", "r1", **_release(SHIP))
+
+        def conditions(conn):
+            stamp = datetime.fromtimestamp(f.clock, timezone.utc).isoformat()
+            activate(conn, stamp)
+            found = collect(conn, [], stamp)[0].get(SPEC, {}).get("shipped_pending_closure")
+            return (found["event_id"], found["actor"]) if found else None
+        assert await f.store.submit(conditions) == ("r1", "fixture:lead")
+        f.store.stop(); f.open_store()
+        assert await f.store.submit(conditions) == ("r1", "fixture:lead")
+        await _lead(f, "next", [SPEC], _commission(SPEC, carried_from="fixture:lead", carried_generation=lead))
+        assert await f.store.submit(conditions) == ("r1", "fixture:next")
     finally:
         f.store.stop()
