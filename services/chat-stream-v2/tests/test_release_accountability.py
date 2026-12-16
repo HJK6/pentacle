@@ -153,7 +153,7 @@ def _release(*entries):
 
 
 SHIP = {"spec_id": SPEC, "outcome": "deployed", "candidate": "abc1234", "evidence": ["report:builder", "report:qa"],
-        "installed": ["readback:thoth"]}
+        "installed": ["readback:host-a"]}
 
 
 async def _refused(f, name, identity, details):

@@ -102,7 +102,7 @@ from _shared.spawn_profiles import (  # noqa: E402
     validate_v2,
 )
 from store_specs import EXPLICIT_GRANTS  # noqa: E402
-from work_attendance import grant_class, grantor_conn  # noqa: E402
+from work_attendance import grant_class, grantor_conn, release_cause_conn, successor_grant, successor_grants_conn  # noqa: E402
 from store import STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.spawnctl")
@@ -715,7 +715,6 @@ class SpawnCtl:
         held = normalize_spec_binding_provenance(
             source_row.get("spec_binding_provenance"), spec_ids=source_row.get("spec_ids"),
         ) if msg.get("handoff_from_stream_id") and source_row else ()
-        from release_accountability import release_cause_conn, successor_grant
         release_causes = await self.store.submit(lambda conn: {
             grant["spec_id"]: release_cause_conn(conn, source_id, source_row.get("session_generation"), grant["spec_id"])
             for grant in held}) if held else {}
@@ -2785,7 +2784,6 @@ class SpawnCtl:
                     open_flds[field] = resume_prior_row[field]
             # The new generation holds each grant with only the release right the prior one had;
             # the prior role history and transfers are judged before the reopen retires them.
-            from release_accountability import successor_grants_conn
             prior_generation = resume_prior_row.get("session_generation")
             if resume_prior_row.get("spec_binding_provenance"):
                 open_flds["spec_binding_provenance"] = await self.store.submit(

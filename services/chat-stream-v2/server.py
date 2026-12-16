@@ -1118,7 +1118,6 @@ class Server:
             "work.report.get": self._on_work_report_get,
             "work.item.seats": self._on_work_item_seats,
             "work.lane.state": self._on_work_lane_state,
-            "work.release.certification": self._on_work_release_certification,
             "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
             "work_lanes.list": self._on_work_lanes_list,
@@ -5718,9 +5717,10 @@ class Server:
             except Exception:
                 # The consumer must distinguish an unreadable inventory from known absence.
                 log.warning("work item seat inventory unavailable")
+            # The release feature's reader is wired at assembly; core never imports it.
+            reader = getattr(self, "work_item_release", None)
             try:
-                from release_accountability import release_state_conn
-                release = await self.store.submit(lambda conn: release_state_conn(conn, ids[0]))
+                release = await reader(ids[0]) if reader is not None else None
             except Exception:
                 log.warning("work item release state unavailable", exc_info=True)
         response = {"type": "work.item.seats.ok", "known": seats is not None, "seats": seats or []}
@@ -5728,24 +5728,6 @@ class Server:
             # A reasoned drop must not erase a verified shipment; absence means the reader cannot exclude one.
             response["release"] = release
         return response
-
-    async def _on_work_release_certification(self, msg: dict[str, Any]) -> dict[str, Any]:
-        if not self._work_report_service_reader(msg):
-            raise VerbError("work_release_reader_required", "only the publisher reader rechecks a close request")
-        if any(not key.startswith("_") and key not in {
-            "type", "request_id", "certification_id", "from_stream_id", "stream_token",
-        } for key in msg):
-            raise VerbError("invalid_certification_lookup", "certification_id is the only lookup argument")
-        certification = msg.get("certification_id")
-        if not isinstance(certification, str) or not re.fullmatch(r"[a-f0-9]{32}", certification):
-            raise VerbError("invalid_certification_id", "certification_id must be a close request ID")
-        from release_accountability import certification_conn
-        try:
-            # Read through the writer so a handoff committed just before is always visible.
-            result = await self.store.submit(lambda conn: certification_conn(conn, certification))
-        except Exception as exc:
-            raise VerbError("unavailable", "release authority is unavailable") from exc
-        return {"type": "work.release.certification.ok", **result}
 
     async def _on_work_report_get(self, msg: dict[str, Any]) -> dict[str, Any]:
         if self.store is None:

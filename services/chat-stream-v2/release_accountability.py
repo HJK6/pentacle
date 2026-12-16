@@ -12,9 +12,9 @@ import re
 import time
 import uuid
 
-from store_specs import EXPLICIT_GRANTS, normalize_spec_ids
+from store_specs import normalize_spec_ids
 from store_watch_wake import _session
-from work_attendance import attendance_desk_conn, attendance_rows_conn, item_lead_live, item_seat, release_ids
+from work_attendance import attendance_desk_conn, attendance_rows_conn, held_grants, item_lead_live, item_seat, release_cause_conn
 from work_report_freshness import ReportStatusRefusal
 
 OUTCOMES = {"ready", "reviewed", "deployed", "accepted", "withdrawn"}
@@ -45,7 +45,7 @@ def record_transfers_conn(conn, rows, now):
     """Called in each session mutation transaction with the open leads' rows."""
     conn.executemany("INSERT OR IGNORE INTO v2_release_transfers VALUES (?,?,?,?,?)", [
         (grant["spec_id"], grant["carried_from"], grant["carried_generation"], row["stream_id"], now)
-        for row in rows for grant in _grants(row)
+        for row in rows for grant in held_grants(row)
         if grant.get("carried_from") and grant.get("carried_generation") and grant.get("spec_id")])
 
 
@@ -99,60 +99,6 @@ def holder_cause(conn, stream, generation, spec):
     if not item_lead_live(row) or not item_seat(row, stream, desk):
         return "not_live_lead"
     return release_cause_conn(conn, stream, generation, spec)
-
-
-def release_cause_conn(conn, stream, generation, spec):
-    """None while this exact seat generation's grant for the item confers release, else why not.
-
-    The one eligibility rule for certification, handoff, resume and regrant. It reads the seat's
-    recorded role history, so a legacy grant on a seat whose role was changed after spawn confers
-    nothing, and the durable transfers, so a handed-off generation never regains the item.
-    """
-    row = _session(conn, stream)
-    if not row or row.get("session_generation") != generation:
-        return "generation_changed"
-    row["_role_set"] = conn.execute("SELECT 1 FROM v2_session_role WHERE host=? AND session_name=?",
-                                    (row["host"], row["session_name"])).fetchone() is not None
-    if spec not in release_ids(row):
-        return "not_granted"
-    # A true handoff moves the grant for good; closing or detaching the successor cannot return it.
-    if conn.execute("SELECT 1 FROM v2_release_transfers WHERE spec_id=? AND from_stream_id=? AND from_generation=?",
-                    (spec, stream, generation)).fetchone():
-        return "handed_off"
-    for other in attendance_rows_conn(conn, [spec]):
-        if other["stream_id"] != stream and any(
-                grant.get("spec_id") == spec and grant.get("carried_from") == stream
-                and grant.get("carried_generation") == generation for grant in _grants(other)):
-            return "handed_off"
-    return None
-
-
-def successor_grant(grant, role, cause):
-    """A held grant as a successor generation holds it after a handoff or resume. A legacy grant
-    records the role it was proved under; a grant its source could not release keeps attendance
-    but carries `release_withheld` until a fresh eligible commission replaces it."""
-    successor = dict(grant)
-    if "grantee_role" not in successor:
-        successor["grantee_role"] = "" if cause else str(role or "")
-    successor.pop("release_withheld", None)
-    return {**successor, **({"release_withheld": cause} if cause else {})}
-
-
-def successor_grants_conn(conn, stream, generation, grants, role):
-    """Each explicit grant of this source generation as its successor generation may hold it."""
-    return [successor_grant(grant, role, release_cause_conn(conn, stream, generation, grant["spec_id"]))
-            if isinstance(grant, dict) and grant.get("provenance") in EXPLICIT_GRANTS and grant.get("spec_id")
-            else grant for grant in grants or []]
-
-
-def _grants(row):
-    raw = row.get("spec_binding_provenance")
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            return []
-    return [grant for grant in raw or [] if isinstance(grant, dict)]
 
 
 def validate_release(conn, report, reporter, context, now):
@@ -298,9 +244,35 @@ def pending_closure_conn(conn, observe):
     return sorted(items, key=lambda item: item["spec_id"])
 
 
-def release_handlers(store):
+def release_state_reader(store):
+    """The seats lookup's release state, read on the feature reader."""
+    async def read(spec):
+        return await store.read_feature(lambda conn: release_state_conn(conn, spec))
+    return read
+
+
+def release_handlers(store, service_reader):
     async def certify(msg):
         return {"type": "work.release.certify.ok", **await store._external_work_txn(
             lambda conn: certify_conn(conn, msg, msg.get("_auth_context") or {}))}
 
-    return {"work.release.certify": certify}
+    async def certification(msg):
+        from sessions import VerbError
+
+        if not service_reader(msg):
+            raise VerbError("work_release_reader_required", "only the publisher reader rechecks a close request")
+        if any(not key.startswith("_") and key not in {
+            "type", "request_id", "certification_id", "from_stream_id", "stream_token",
+        } for key in msg):
+            raise VerbError("invalid_certification_lookup", "certification_id is the only lookup argument")
+        certification_id = msg.get("certification_id")
+        if not isinstance(certification_id, str) or not re.fullmatch(r"[a-f0-9]{32}", certification_id):
+            raise VerbError("invalid_certification_id", "certification_id must be a close request ID")
+        try:
+            # A committed handoff is visible to the next feature read; the publisher rereads under its lock.
+            result = await store.read_feature(lambda conn: certification_conn(conn, certification_id))
+        except Exception as exc:
+            raise VerbError("unavailable", "release authority is unavailable") from exc
+        return {"type": "work.release.certification.ok", **result}
+
+    return {"work.release.certify": certify, "work.release.certification": certification}
