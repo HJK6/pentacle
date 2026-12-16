@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 import logging
+import store_call_diag
 from typing import Literal, Protocol
 
 from work_lane_progress import lane_progress, lane_estimate_missing, lane_status_behind, member_status_behind
@@ -158,10 +159,13 @@ class WorkLaneEpisodesStoreMixin:
         from store_work_lanes import _now, work_lane_rows_conn
         stamp = now_iso or _now()
 
+        phases = {}
+
         def evaluate(conn):
             # Publish this process-local snapshot on the same writer as the input fence.
             self._tracking_question_specs = None
-            conn.execute("BEGIN IMMEDIATE")
+            with store_call_diag.episode_phase(phases, "begin_wait"):
+                conn.execute("BEGIN IMMEDIATE")
             try:
                 # Re-read membership, observations, lead and routing in this writer
                 # transaction; never apply a projection captured before set_members.
@@ -173,20 +177,24 @@ class WorkLaneEpisodesStoreMixin:
                 import work_item_tracking as tracking
                 per_item = tracking.activate(conn, stamp)
                 snapshot = effective_membership_ids_conn(conn) if per_item else None
-                lanes = work_lane_rows_conn(conn, include_done=True, activity_inputs=per_item,
-                                            ids_snapshot=snapshot,
-                                            external_config=getattr(self, "external_work_config", None))
+                with store_call_diag.episode_phase(phases, "lane_rows_inclusive"):
+                    lanes = work_lane_rows_conn(conn, include_done=True, activity_inputs=per_item,
+                                                ids_snapshot=snapshot,
+                                                external_config=getattr(self, "external_work_config", None),
+                                                episode_phases=phases)
                 if per_item:
-                    tracking.reconcile(conn, lanes, stamp, getattr(self, "tracking_repeat_seconds", None),
-                                       question_specs=question_specs)
+                    with store_call_diag.episode_phase(phases, "item_tracking_inclusive"):
+                        tracking.reconcile(conn, lanes, stamp, getattr(self, "tracking_repeat_seconds", None),
+                                           question_specs=question_specs, episode_phases=phases)
                     import work_goal_tracking
                     from store_lifecycle_authority import configured, front_desk_principal
                     try:
                         desk = front_desk_principal(conn, configured(conn))
                     except ValueError:
                         desk = None
-                    work_goal_tracking.reconcile(conn, lanes, snapshot["state"], stamp, desk, goal_questions,
-                                                 getattr(self, "tracking_repeat_seconds", None))
+                    with store_call_diag.episode_phase(phases, "goal_tracking_inclusive"):
+                        work_goal_tracking.reconcile(conn, lanes, snapshot["state"], stamp, desk, goal_questions,
+                                                     getattr(self, "tracking_repeat_seconds", None))
                 for lane in lanes:
                     conn.execute("UPDATE v2_assistant_composite_lanes SET lead_reported_done=? WHERE lane_id=?",
                                  (lane["_lead_reported_done"], lane["lane_id"]))
@@ -230,6 +238,7 @@ class WorkLaneEpisodesStoreMixin:
                 conn.rollback()
                 raise
 
+        evaluate._episode_phase_ms = phases
         pending = await self.submit(evaluate)
         if sink is None:
             return

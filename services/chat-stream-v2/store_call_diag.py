@@ -12,6 +12,9 @@ import asyncio
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
+import math
+import time
+from contextlib import contextmanager
 import logging
 import re
 import sys
@@ -28,6 +31,93 @@ SUMMARY_INTERVAL_S = 3600.0
 TOP_N = 5
 UNGROUPED_TOP_N = 10
 WIRE_HISTORY_PAGE = "Store.fetch_wire_history_page"
+EPISODE_CALLBACK = "WorkLaneEpisodesStoreMixin.reconcile_work_lane_episodes.locals.evaluate"
+# These are fixed, aggregate wall times. Lane-row and observation fetch include
+# SQLite iteration and Python row/JSON work; they are nested within lane_rows.
+# Item and goal tracking include their own SQL and Python work. The callback's
+# existing execution_ms remains the outer bound, including unmeasured phases.
+# Observation query times cover the first query only. Sample fetch/decode times
+# cover at most the first 64 streamed rows; counts are emitted separately.
+EPISODE_PHASE_KEYS = frozenset(("begin_wait", "lane_rows_inclusive", "lane_query_fetch", "observation_fetch_decode",
+                                "lane_observation_query", "lane_observation_sample_fetch", "lane_observation_sample_decode",
+                                "tracking_observation_query", "tracking_observation_sample_fetch", "tracking_observation_sample_decode",
+                                "item_tracking_inclusive", "goal_tracking_inclusive"))
+
+
+@contextmanager
+def episode_phase(phases, name):
+    """Bounded diagnostic clocks; missing timing must never alter Store work."""
+    if phases is None:
+        yield
+        return
+    try:
+        started = time.monotonic()
+    except Exception:
+        started = None
+    try:
+        yield
+    finally:
+        if started is not None:
+            try:
+                phases[name] = phases.get(name, 0.0) + max(0.0, (time.monotonic() - started) * 1000.0)
+            except Exception:
+                pass
+
+
+def sampled_observation_rows(cursor, phases, prefix):
+    """Time at most the first 64 rows without fetching or decoding ahead.
+
+    The sample is a prefix, not a population estimate. After it, the cursor
+    continues one row at a time without diagnostic clocks.
+    """
+    count_key = "_" + prefix + "_sample_rows"
+    iterator = iter(cursor)
+    if phases is not None:
+        while phases.get(count_key, 0) < 64:
+            try:
+                with episode_phase(phases, prefix + "_observation_sample_fetch"):
+                    row = next(iterator)
+            except StopIteration:
+                return
+            with episode_phase(phases, prefix + "_observation_sample_decode"):
+                record = json.loads(row[1])
+            phases[count_key] = phases.get(count_key, 0) + 1
+            yield row, record
+    for row in iterator:
+        yield row, json.loads(row[1])
+
+
+def _safe_episode_samples(name, phases):
+    if name != EPISODE_CALLBACK or not isinstance(phases, dict):
+        return {}
+    try:
+        return {key: phases["_" + key + "_sample_rows"] for key in ("lane", "tracking")
+                if type(phases.get("_" + key + "_sample_rows")) is int
+                and 0 < phases["_" + key + "_sample_rows"] <= 64}
+    except Exception:
+        return {}
+
+
+def _safe_episode_phases(name, phases):
+    if name != EPISODE_CALLBACK or not isinstance(phases, dict):
+        return {}
+    try:
+        return {key: round(value, 3) for key, value in phases.items()
+                if key in EPISODE_PHASE_KEYS and type(value) in (int, float)
+                and 0 <= value <= 86400000 and math.isfinite(value)}
+    except Exception:
+        return {}
+
+
+def episode_phases_for(name, fn):
+    if name != EPISODE_CALLBACK:
+        return None
+    try:
+        return getattr(fn, "_episode_phase_ms", None)
+    except Exception:
+        return None
+
+
 GROUPS = (
     ("lane_reads", ("_WorkLanesStoreMixin.get_work_lane", "_WorkLanesStoreMixin.work_lane_snapshot",
                     "_WorkLanesStoreMixin.work_item_seats")),
@@ -174,7 +264,7 @@ class StoreCallDiag:
         self._tasks: set[asyncio.Task] = set()
 
     def record(self, name: str, quiet: bool, loop, queued: float, started: float, finished: float,
-               caller: str = UNKNOWN) -> None:
+               caller: str = UNKNOWN, episode_phases=None) -> None:
         try:
             if self._window_start is None:
                 if self._window_origin is None:
@@ -202,10 +292,15 @@ class StoreCallDiag:
             calls, queued_s, executed_s = self.ops.get(name, (0, 0.0, 0.0))
             self.ops[name] = (calls + 1, queued_s + queue_wait, executed_s + execution)
             if execution > SLOW_LINE_S:
-                log.info("store_call_slow %s", json.dumps(
-                    {"name": name, "caller": caller, "queue_ms": round(queue_wait * 1000, 3),
-                     "execution_ms": round(execution * 1000, 3),
-                     "worker": self.worker}, separators=(",", ":")))
+                line = {"name": name, "caller": caller, "queue_ms": round(queue_wait * 1000, 3),
+                        "execution_ms": round(execution * 1000, 3), "worker": self.worker}
+                phases = _safe_episode_phases(name, episode_phases)
+                if phases:
+                    line["episode_phase_ms"] = phases
+                samples = _safe_episode_samples(name, episode_phases)
+                if samples:
+                    line["episode_sample_rows"] = samples
+                log.info("store_call_slow %s", json.dumps(line, separators=(",", ":")))
                 if execution > ALERT_S and not quiet:
                     self._hand_off(name, loop)
         except Exception:

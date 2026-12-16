@@ -3881,7 +3881,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         fut.store_timestamps = (queued, started, finished)
                 # Record before answering, as the reader does, so a resumed caller sees its call.
                 if not expired:
-                    self.call_diag.record(name, quiet, loop, queued, started, finished, caller)
+                    phases = store_call_diag.episode_phases_for(name, fn)
+                    if phases is None:
+                        self.call_diag.record(name, quiet, loop, queued, started, finished, caller)
+                    else:
+                        self.call_diag.record(name, quiet, loop, queued, started, finished, caller, phases)
                 loop.call_soon_threadsafe(_set_exception if failed else _set_result, fut, outcome)
                 # A stop that found the queue full queued no sentinel; once
                 # closing, exit when the queue drains. Checked under the lock so

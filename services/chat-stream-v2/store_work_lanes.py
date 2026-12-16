@@ -17,6 +17,7 @@ import re
 import sqlite3
 import time
 import uuid
+import store_call_diag
 from typing import Any, Callable
 
 log = logging.getLogger(__name__)
@@ -704,7 +705,7 @@ def lane_events_conn(conn, lane_id: str, after: str | None = None) -> list[dict[
 
 def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None = None, external_config=None,
                         ids_snapshot: dict | None = None, activity_inputs: bool = False,
-                        attendance_inputs: bool = False) -> list[dict[str, Any]]:
+                        attendance_inputs: bool = False, episode_phases=None) -> list[dict[str, Any]]:
     states = WORK_STATES if include_done else OPEN_WORK_STATES
     # The coherent reader shares one identity resolution across its lane reads,
     # the filtered projection and the packet snapshot; other callers resolve here.
@@ -714,13 +715,17 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
     marks = ",".join("?" for _ in states)
     condition = f"work_state IN ({marks})" + (" AND lane_id=?" if lane_id is not None else "")
     parameters = (*states, lane_id) if lane_id is not None else states
-    lanes = [dict(r) for r in conn.execute(
-        f"SELECT * FROM v2_assistant_composite_lanes WHERE {condition}", parameters)]
+    with store_call_diag.episode_phase(episode_phases, "lane_query_fetch"):
+        lanes = [dict(r) for r in conn.execute(
+            f"SELECT * FROM v2_assistant_composite_lanes WHERE {condition}", parameters)]
     # Decode observations on demand: only the identities the selected lanes name.
     # This runs on the caller's connection and transaction (BEGIN IMMEDIATE in the
     # reconcile pass), so the rows it reads are the ones that transaction sees.
     named = [identity for lane in lanes for identity in effective_member_ids(conn, lane, ids_snapshot)]
-    snapshot = effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot)
+    snapshot = (effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot)
+                if episode_phases is None else
+                effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot,
+                                          episode_phases=episode_phases))
     route_dispatch_map = resolved_route_dispatch_map(conn, [lane["lane_id"] for lane in lanes])
     if activity_inputs:
         external, external_known = _activity_packets_conn(conn, external_config)
