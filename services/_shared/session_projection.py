@@ -21,27 +21,3 @@ def public_session_reply(response: dict[str, object]) -> dict[str, object]:
     return public
 
 
-
-
-def public_usage(value: object) -> object:
-    """Remove account binding from an outward usage snapshot."""
-    if not isinstance(value, dict):
-        return value
-    return {key: item for key, item in value.items() if key != "account_binding"}
-
-
-def public_report(value: object) -> object:
-    """Project report usage without changing its stored representation."""
-    if not isinstance(value, dict):
-        return value
-    result = dict(value)
-    if "usage_snapshot" in result:
-        result["usage_snapshot"] = public_usage(result["usage_snapshot"])
-    return result
-
-
-def public_session_usage(row: dict[str, object]) -> dict[str, object]:
-    result = dict(row)
-    if "usage" in result:
-        result["usage"] = public_usage(result["usage"])
-    return result

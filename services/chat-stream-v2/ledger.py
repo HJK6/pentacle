@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from commit_wake import CommitWake
-from sessions import TITLE_SOURCE_PLACEHOLDER, VerbError, _finish_despite_cancel
+from sessions import TITLE_SOURCE_PLACEHOLDER, VerbError, _finish_despite_cancel, public_report, public_usage
 from store import (
     QAAttestationUnverified,
     ReportReplayConflict,
@@ -58,7 +58,6 @@ SERVICES_ROOT = str(Path(__file__).resolve().parents[1])
 if SERVICES_ROOT not in sys.path:  # `_shared` is the fleet-wide schema, not a v2 copy
     sys.path.insert(0, SERVICES_ROOT)
 
-from _shared.session_projection import public_report, public_usage
 from _shared.report_payload_v1 import (  # noqa: E402
     PLACEHOLDER_CODES,
     REPORT_PAYLOAD_FIELDS,

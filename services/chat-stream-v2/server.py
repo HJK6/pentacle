@@ -56,7 +56,6 @@ except ImportError:  # pragma: no cover
     from websockets.exceptions import ConnectionClosed  # type: ignore[no-redef]
 
 from _shared import operator_auth
-from _shared.session_projection import public_report, public_session_usage
 from _shared.asset_schema import hosted_dashboard_policy
 from _shared.report_payload_v1 import is_advisor_rule_report
 from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
@@ -77,7 +76,7 @@ from seat_token_telemetry import (
     TOKEN_REASON_VERIFIED,
     TOKEN_REASON_WRONG_SEAT,
 )
-from sessions import VerbError, _finish_despite_cancel, with_bootstrap_state
+from sessions import VerbError, _finish_despite_cancel, public_report, public_session_usage, with_bootstrap_state
 from design_links import validate_design_link
 from store import FeatureReadTimeout, SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
 from daemon_identity import (
