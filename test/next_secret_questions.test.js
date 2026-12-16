@@ -43,7 +43,7 @@ function memoryStorage() {
   return { map, getItem: key => (map.has(key) ? map.get(key) : null), setItem: (key, value) => { map.set(key, String(value)); }, removeItem: key => { map.delete(key); } };
 }
 
-function setup(t, { id = 'secret', put = async () => ({ ok: true, question_id: `q-${id}`, name: 'x' }), cc = {} } = {}) {
+function setup(t, { id = 'secret', put = async () => ({ ok: true, question_id: `q-${id}`, name: 'x' }), cc = {}, notification = null } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="card"></div></body></html>', { url: 'https://example.test/', pretendToBeVisual: true });
   const { document, window } = dom.window;
   const resolves = [];
@@ -52,7 +52,7 @@ function setup(t, { id = 'secret', put = async () => ({ ok: true, question_id: `
   const storage = memoryStorage();
   const snapshots = [];
   const control = createQuestions({
-    document, notifications: [notice(id)], receiptMs: 30, storage,
+    document, notifications: [notification || notice(id)], receiptMs: 30, storage,
     cc: {
       notificationResolve: async (...args) => { resolves.push(args); return { ok: true }; },
       secretPut: async args => { puts.push(JSON.parse(JSON.stringify(args))); return put(args); },
@@ -104,6 +104,43 @@ test('the card face: kind line with the lock, title, body, one field, the two fa
 });
 
 // ---------------------------------------------------------------- item 14: the field
+// A field id every plain object already answers to (`constructor`) is refused by the reader, and the
+// card's own store for what is typed has no inherited names, so such a field could not start shown.
+test('a field id of "constructor" is not read as a secret card', async t => {
+  const odd = notice();
+  odd.question.card.secret.fields[0].id = 'constructor';
+  const s = setup(t, { notification: odd });
+  await flush();
+  assert.equal(s.$('#card .nq-secret-field'), null, 'not drawn as a secret card');
+  assert.equal(s.$('#card textarea'), null, 'and has no text field');
+  assert.equal(s.$('#card input'), null);
+});
+
+test('a field named like an inherited property starts hidden and empty', async t => {
+  const cardModel = require('../renderer/next/question_card_model');
+  const cardOf = cardModel.cardOf;
+  // Past the reader, as a card the reader let through would be.
+  cardModel.cardOf = notification => {
+    const card = cardOf(notification);
+    if (card?.secret) card.secret.fields = card.secret.fields.map(field => ({ ...field, id: 'constructor' }));
+    return card;
+  };
+  t.after(() => { cardModel.cardOf = cardOf; });
+  const s = setup(t);
+  await flush();
+  const input = s.field('constructor');
+  assert.equal(input.tagName, 'INPUT');
+  assert.equal(input.type, 'password', 'starts hidden');
+  assert.equal(input.value, '', 'and empty');
+  assert.equal(s.save().disabled, true, 'Save waits for a value');
+  const value = canary();
+  s.type(input, value);
+  s.save().click();
+  await flush();
+  assert.deepEqual(Object.keys(s.puts[0].values), ['constructor']);
+  assert.equal(s.puts[0].values.constructor, value);
+});
+
 test('a secret field is hidden as typed, is not completed or spell-checked, and the eye shows and hides it keeping the value and the cursor', async t => {
   const s = setup(t);
   const value = canary();

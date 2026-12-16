@@ -933,9 +933,10 @@ function createQuestions(options = {}) {
 
   // What is typed on a secret entry card: kept here and not in the draft, so it is in no snapshot,
   // storage or answer, and thrown away when the question is answered, skipped, sent to Later or left.
+  // `values` and `shown` inherit nothing, so no field id reads as already typed or shown.
   const secretEntries = new Map();
   function secretEntry(id) {
-    if (!secretEntries.has(id)) secretEntries.set(id, { values: {}, shown: {}, saving: false, error: '' });
+    if (!secretEntries.has(id)) secretEntries.set(id, { values: Object.create(null), shown: Object.create(null), saving: false, error: '' });
     return secretEntries.get(id);
   }
   function forgetSecret(onlyId) {
