@@ -419,3 +419,26 @@ async def test_the_store_keeps_no_extra_keys_on_a_secret_answer(tmp_path, text):
         kept = {key: item for key, item in stored.items() if not key.startswith("actor_")}  # added on read
         assert kept == {"text": text, "selections": [], "note": None, "by": "operator", "at": stored["at"]}
         assert value not in json.dumps(stored)
+
+
+@pytest.mark.asyncio
+async def test_a_stored_secret_card_that_no_longer_validates_is_never_served_as_a_plain_question(tmp_path, monkeypatch):
+    import notify as notify_module
+    from _shared.question_card import CardFormatError
+
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        nid = await _secret(env)
+        await _asked(env, _cases()["secret-login"], "q-login", typed=True)
+
+        def refuse(card, **_kwargs):  # the checker now refuses what was stored before it tightened
+            raise CardFormatError(field="card.secret.fields[0].id", rule="secret_field_id", message="refused")
+        monkeypatch.setattr(notify_module, "validate_question_card", refuse)
+        listed = await notify.notification({"type": "notification.list", "request_id": "l", "_auth_context": OPERATOR})
+        snapshot = await notify.snapshot_notifications()
+        for records in (listed["notifications"], snapshot):
+            mine = [record for record in records if record.get("notification_id") == nid]
+            assert mine and all("question" not in record for record in mine), mine
+            assert not any((record.get("question") or {}).get("question_id") in {"q-secret", "q-login"}
+                           for record in records)
+        assert (await notify._db.call("get_agent_question", "q-secret"))["state"] == "open"

@@ -410,6 +410,11 @@ def _servable_card(card: dict, envelope: dict) -> bool:
     return True
 
 
+def _unservable_secret(question: dict) -> bool:
+    envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
+    return _is_secret_envelope(envelope) and not _servable_card(envelope["card"], envelope)
+
+
 class Notify:
     """Questions + notifications, lifted. Injected with v2's `broadcast` (server
     fan-out) and `comms` (the one injection path for answer-back)."""
@@ -644,6 +649,12 @@ class Notify:
             client_record.pop("question", None)
             return client_record
         question = await self._agent_question_for_notification(record)
+        if question is not None and _unservable_secret(question):
+            # A stored secret card that no longer passes the checker is not served at all: without its
+            # card a client would draw a plain question, with a text box, voice and Later.
+            log.warning("secret question withheld: its stored card no longer validates question=%s",
+                        question.get("question_id"))
+            question = None
         if question is not None:
             client_record["question"] = self._question_client_payload(question)
             # The bound assistant is hidden; its cards belong to the composite chat.
