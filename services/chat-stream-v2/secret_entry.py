@@ -119,7 +119,19 @@ class SecretEntry:
         card = envelope.get("card")
         if not is_secret_card(card):
             return self._error(request_id, "secret_not_secret_card")
-        async with self.name_lock(card["secret"]["name"]):
+        # The locked part runs to its end even when the request is cancelled (the operator's socket
+        # closed): a store write already running in its thread would otherwise outlive the lock, and a
+        # retry could write beside it. The trust check before the answer still applies.
+        saving = asyncio.ensure_future(self._put_named(card["secret"]["name"], msg, request_id, values, qid,
+                                                       admission, principal))
+        saving.add_done_callback(lambda done: done.cancelled() or done.exception())
+        return await asyncio.shield(saving)
+
+    async def _put_named(self, name: str, msg: dict, request_id: Any, values: Any, qid: str, admission: Any,
+                         principal: str) -> dict[str, Any]:
+        async with self.name_lock(name):
+            if admission() != principal:
+                return self._error(request_id, "secret_unauthorized")
             return await self._put_locked(msg, request_id, values, qid, admission, principal)
 
     async def _put_locked(self, msg: dict, request_id: Any, values: Any, qid: str, admission: Any,

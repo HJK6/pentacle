@@ -544,3 +544,30 @@ async def test_saves_for_different_names_do_not_wait_for_each_other(tmp_path):
         assert other["type"] == "secret.put.ok"
         store.release.set()
         assert (await first)["type"] == "secret.put.ok"
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_mid_save_keeps_the_name_until_its_write_ends_so_a_retry_never_mixes(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = GatedStore("someone-a")
+        entry = _handler(notify, store)
+        lost = Trust()
+        first = asyncio.ensure_future(_put(entry, lost, values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        lost.held = False  # the operator's socket closes: the server cancels its request
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        retry = asyncio.ensure_future(_put(entry, Trust(), values={"user": "someone-b", "password": "example-value-b"}))
+        await asyncio.sleep(0.2)
+        assert not retry.done() and store.writes == [], "the retry waits for the write still running"
+        store.release.set()
+        reply = await retry
+        assert reply["type"] == "secret.put.ok", reply
+        assert store.values == {("portal/bids", "user"): "someone-b", ("portal/bids", "password"): "example-value-b"}
+        assert store.writes[-2:] == [("portal/bids", "user"), ("portal/bids", "password")]
+        question = await notify._db.call("get_agent_question", "q-secret")
+        assert question["answer"]["text"] == "Saved as portal/bids"
+        assert entry._locks == {}
