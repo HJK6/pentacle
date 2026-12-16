@@ -418,7 +418,7 @@ async def test_listener_serves_while_first_ledger_job_runs(tmp_path, monkeypatch
                                              "session_generation": bound["session_generation"]}}
                     with pytest.raises(ValueError, match="assistant_publish_tags_required"):
                         await composite.publish(msg, actor_stream_id=SEAT)
-                    assert (await composite.publish(msg | {"tags": ["none"]}, actor_stream_id=SEAT))["tags"] == ["none"]
+                    assert (await composite.publish(msg | {"tags": ["none"], "none_reason": "No work target in fixture"}, actor_stream_id=SEAT))["tags"] == ["none"]
                 finally:
                     await composite.stop()
     finally:

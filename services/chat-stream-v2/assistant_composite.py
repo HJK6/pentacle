@@ -243,7 +243,7 @@ def direct_dispatch_envelope(
     config: AssistantCompositeConfig, route: dict[str, Any], *, dispatch_id: str,
     target: str, generation: str, voice_answers: dict[str, Any] | None = None,
     batch: dict[str, Any] | None = None, strict_publication: bool | None = None,
-    publication_suffix: str = "", reminder_ref: str | None = None,
+    publication_suffix: str = "", reminder_ref: str | None = None, classify_first: bool = False,
 ) -> dict[str, Any]:
     """Freeze the trusted root instruction with its durable route intent."""
     if strict_publication is None:
@@ -264,6 +264,25 @@ def direct_dispatch_envelope(
         "--owes <none or safely quoted label> --message <safely quoted final answer>"
     )
     command += publication_suffix
+    if classify_first:
+        from store_routing import pending_replies_command
+        command = pending_replies_command(config.stream_id, dispatch_id)
+        instructions = (
+            "Look up pending replies now. Classify every landed input in that pass, then use its current "
+            "reply commands. Give one acknowledgment or final per exact work tag set within 60 seconds "
+            "of each landing. Only none and general_question sets may be split. No owed flags on an "
+            "acknowledgment. Use a label instead of --owes none for promised work. "
+            "Retry with the same key and payload. Only publication delivers the answer.\n")
+    else:
+        instructions = (
+            "Answer the operator's original input below. For this exact dispatch, compose "
+            "your final user-facing answer, then publish it to the originating assistant composite "
+            "before ending your own turn. Publish the exact answer with its Markdown "
+            "and whitespace preserved; do not make a separate plain-text version. "
+            "Use the same key and payload on a retry; "
+            "if publication fails, report that failure rather than claiming delivery. "
+            "Several inputs in one batch: answer all of them in this dispatch's single publication, "
+            "listing every input id in --reply-to-message-ids; never publish the same body twice.\n")
     original_json = json.dumps(original_input, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     wire_body = (
         "[canonical assistant direct dispatch — daemon authored]\n"
@@ -276,14 +295,7 @@ def direct_dispatch_envelope(
            f"agent-orch assistant owed <verb> --by-message {input_id})\n" if reminder_ref else "")
         + f"target_stream_id: {target}\n"
         f"target_generation: {generation}\n"
-        "Answer the operator's original input below. For this exact dispatch, compose "
-        "your final user-facing answer, then publish it to the originating assistant composite "
-        "before ending your own turn. Publish the exact answer with its Markdown "
-        "and whitespace preserved; do not make a separate plain-text version. "
-        "Use the same key and payload on a retry; "
-        "if publication fails, report that failure rather than claiming delivery. "
-        "Several inputs in one batch: answer all of them in this dispatch's single publication, "
-        "listing every input id in --reply-to-message-ids; never publish the same body twice.\n"
+        + instructions
         + (("Only a publish reaches the operator; turn text is never delivered. "
             f"Use --request-id publish:{dispatch_id}:ack --publish-kind status --response-state acknowledged "
             f"for an acknowledgment and publish:{dispatch_id} for the final. "
@@ -296,7 +308,7 @@ def direct_dispatch_envelope(
         "</assistant-original-input-json>"
         f"{voice_answers_v1.dispatch_block(voice_answers)}"
         f"{voice_context_dispatch_block(context)}"
-        f"{_dispatch_batch_block(batch)}"
+        f"{_dispatch_batch_block(batch) if not classify_first else ''}"
     )
     return {
         "origin": config.stream_id, "dispatch_id": dispatch_id,
@@ -1305,13 +1317,17 @@ class AssistantComposite:
                     strict_publication = (await self.store.strict_publication_state(self.config.stream_id))["enabled"]
                     reminder_ref = await self.owed.reminder_for(str(route.get("input_identity") or ""))
 
-                    def _direct_payload(open_dispatches: list[dict[str, Any]]):
-                        batch = _dispatch_batch(open_dispatches, dispatch_id, str(route.get("input_identity") or "")) if batchable else None
+                    def _direct_payload(open_dispatches: list[dict[str, Any]], enforcing: bool):
+                        ordinary = (batchable and not route.get("reply_to_message_id")
+                                    and str(route.get("actor_stream_id") or "").startswith("operator:")
+                                    and voice_context_from_route(route) is None)
+                        join = ordinary if enforcing else batchable
+                        batch = _dispatch_batch(open_dispatches, dispatch_id, route["input_identity"]) if join else None
                         direct_envelope = direct_dispatch_envelope(
                             self.config, route, dispatch_id=dispatch_id,
                             target=self.config.direct_primary_stream_id, generation=generation,
                             voice_answers=voice_answers, batch=batch, strict_publication=strict_publication,
-                            reminder_ref=reminder_ref,
+                            reminder_ref=reminder_ref, classify_first=enforcing and ordinary,
                             publication_suffix=(self.store.no_reply_final_suffix
                                                 if self.config.name == primary_assistant_name() else ""),
                         )
@@ -1759,16 +1775,18 @@ class AssistantComposite:
     async def publish(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
         if not self.enabled:
             raise ValueError("assistant_composite_disabled")
-        primary = (self.config.name == primary_assistant_name() and self.thread_ledger is not None
-                   and await self.thread_ledger.wait_ready())
+        # Ledger availability selects the filing path, never who can publish.
+        configured_primary = self.config.name == primary_assistant_name() and self.thread_ledger is not None
+        ledger_ready = configured_primary and await self.thread_ledger.wait_ready()
+        primary = ledger_ready
         publish_fields = {
             "type", "request_id", "composite_stream_id", "dispatch_id",
             "reply_to_message_id", "reply_to_question_id", "publish_kind", "message",
             "attachment_ids", "dashboard_link", "evidence_refs", "response_state", "reply_to_message_ids",
-            "note_type", "ref", "note_reason",
+            "reply_set", "reply_subset", "note_type", "ref", "note_reason",
             "owes", "owes_due", "owes_spec", "owes_lane", "closes",
         }
-        if primary:
+        if configured_primary:
             publish_fields.update(("tags", "none_reason"))
         if {str(key) for key in msg if not str(key).startswith("_")} - publish_fields:
             raise ValueError("assistant_publish_payload_invalid")
@@ -1839,6 +1857,14 @@ class AssistantComposite:
                 raise ValueError("assistant_publish_reply_unverified")
             if kind != "question" and reply_to_question_id != _optional_id(route.get("reply_to_question_id")):
                 raise ValueError("assistant_publish_question_unverified")
+        reply_set = _optional_id(msg.get("reply_set"))
+        if "reply_subset" in msg or "reply_set" in msg:
+            if (not reply_set or not configured_primary or proactive or not direct_route
+                    or msg.get("reply_to_message_ids") is not None or not dispatch_id or not reply_to_message_id):
+                raise ValueError("assistant_publish_payload_invalid")
+        reply_subset = _id_list(msg.get("reply_subset"), "assistant_publish_reply_unverified")
+        if "reply_subset" in msg and not reply_subset:
+            raise ValueError("assistant_publish_payload_invalid")
         reply_to_message_ids = None
         if msg.get("reply_to_message_ids") is not None:
             if proactive:
@@ -1898,6 +1924,11 @@ class AssistantComposite:
             canonical_payload["response_state"] = response_state
         if reply_to_message_ids is not None:
             canonical_payload["reply_to_message_ids"] = reply_to_message_ids
+        if reply_set is not None:
+            # The stable selector keys replay; the expansion is internal.
+            canonical_payload["reply_set"] = reply_set
+            if reply_subset:
+                canonical_payload["reply_subset"] = sorted(reply_subset)
         event = {
             "stream_id": self.config.stream_id,
             "provider": "composite",
@@ -1948,6 +1979,8 @@ class AssistantComposite:
             proactive_binding_name=self.config.name if proactive else None,
             proactive_env_binding=self._env_binding() if proactive else None,
             reply_to_message_ids=reply_to_message_ids,
+            reply_set=reply_set,
+            defer_tag_filing=configured_primary and not ledger_ready, desk_binding=self.owed.binding,
             owed_flags={k: msg[k] for k in ("owes", "owes_due", "owes_spec", "owes_lane", "closes") if k in msg},
             owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
             thread_tags_enabled=primary, tags=msg.get("tags"), tags_present="tags" in msg,
@@ -1980,7 +2013,59 @@ class AssistantComposite:
             "owed_id": stored.get("owed_id"),
             "closed_owed_ids": stored.get("closed_owed_ids", []),
             **({field: stored[field] for field in ("tags", "tags_unresolved")} if primary else {}),
+            **{field: stored[field] for field in ("deferred_filing", "deferred_pending", "reply_to_message_ids")
+               if field in stored},
         }
+
+    async def _classification_auth(self, msg, actor_stream_id):
+        """Verify the live caller the same way publication does: a verified
+        backend seat token on the strict primary, generation proven current."""
+        auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        if (auth.get("token_verified") is not True or auth.get("scoped_principal")
+                or auth.get("dot_principal") or not actor_stream_id or auth.get("stream_id") != actor_stream_id):
+            raise ValueError("assistant_classify_provenance_unverified")
+        if (not self.config.direct_primary or self.config.name != primary_assistant_name()
+                or self.thread_ledger is None or not self.enabled
+                or msg.get("composite_stream_id") not in (None, self.config.stream_id)):
+            raise ValueError("assistant_classify_not_primary")
+        dispatch_id = str(msg.get("dispatch_id") or "")
+        if not dispatch_id:
+            raise ValueError("assistant_classify_required_fields")
+        actor = str(actor_stream_id)
+        return dispatch_id, actor, await self._authenticated_generation(msg, actor)
+
+    async def classify(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
+        dispatch_id, actor, actor_generation = await self._classification_auth(msg, actor_stream_id)
+        request_id = str(msg.get("request_id") or "")
+        inputs = msg.get("inputs")
+        if not request_id or not isinstance(inputs, dict) or not inputs:
+            raise ValueError("assistant_classify_required_fields")
+        if msg.get("correct") is not True and "expected_revision" in msg:
+            raise ValueError("assistant_classify_revision_invalid")
+        ready = await self.thread_ledger.wait_ready()
+        if msg.get("correct") is True:
+            if not ready:
+                raise ValueError("thread_ledger_unavailable")
+            result = await self.thread_ledger.correct_assistant_classification(
+                stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
+                corrections=inputs, expected_revision=msg.get("expected_revision"),
+                actor_stream_id=actor, actor_generation=actor_generation)
+        else:
+            result = await self.thread_ledger.record_assistant_classification(
+                stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
+                inputs=inputs, actor_stream_id=actor, actor_generation=actor_generation,
+                defer_tag_filing=not ready, desk_binding=self.owed.binding)
+        from store_routing import pending_replies_command
+        return {"type": "assistant.classify.ok", **result,
+                "recovery_command": pending_replies_command(self.config.stream_id, dispatch_id)}
+
+    async def pending_replies(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
+        dispatch_id, actor, actor_generation = await self._classification_auth(msg, actor_stream_id)
+        result = await self.store.assistant_pending_replies(
+            stream_id=self.config.stream_id, dispatch_id=dispatch_id,
+            actor_stream_id=actor, actor_generation=actor_generation,
+            defer_tag_filing=not await self.thread_ledger.wait_ready())
+        return {"type": "assistant.pending-replies.ok", **result}
 
     async def operation(self, msg: dict[str, Any], *, actor_stream_id: str | None,
                         resolved_append: str | None = None) -> dict[str, Any]:

@@ -49,7 +49,8 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
         command = args[0]
         if refuse_reminder and command[2:4] == ["assistant", "publish"]:
             start = command.index("--tag")
-            return original_run(command[:start] + command[start+2:], **kwargs)
+            assert command[start+2] == "--none-reason"
+            return original_run(command[:start] + command[start+4:], **kwargs)
         return original_run(*args, **kwargs)
     monkeypatch.setattr(tool.subprocess, "run", recorded_run)
     async def journey():

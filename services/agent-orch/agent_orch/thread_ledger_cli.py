@@ -41,7 +41,11 @@ def register(subparsers, handler):
         command.add_argument("--stream", help="Stream containing the source record")
         command.add_argument("--tag", required=True, help="Target kind and ID, or enabled bare kind")
         if action == "add":
-            command.add_argument("--none-reason", help="One missing-place line with --tag none")
+            command.add_argument("--none-reason", help="Explain --tag none in one nonblank line of up to 200 characters")
+        else:
+            command.add_argument(
+                "--none-reason",
+                help="Give a one-line reason for none when removing the last required assistant tag")
 
     tags = verb(actions, "tags", "List a subject's live and retired tag episodes")
     tags.add_argument("--subject", required=True, help="Subject kind and source ID")

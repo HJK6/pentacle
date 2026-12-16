@@ -156,19 +156,44 @@ def test_tags_are_outside_the_canonical_payload_and_replay(tmp_path):
     run(tmp_path, body)
 
 
-def test_only_canonical_ack_gets_daemon_none(tmp_path):
+def test_acknowledgment_has_no_silent_none_default(tmp_path):
     async def body(h):
         await require_tags(h)
         route = await h.route("input")
         msg = reply(h, route)
         msg.update(request_id=msg["request_id"] + ":ack", publish_kind="status",
                    response_state="acknowledged")
-        result = await h.composite.publish(msg, actor_stream_id=ROOT)
-        assert result["tags"] == ["none"]
+        # No silent default: an unclassified acknowledgment is refused like any first reply.
+        with pytest.raises(ValueError, match="^assistant_publish_tags_required"):
+            await h.composite.publish(msg, actor_stream_id=ROOT)
+        assert await h.store.submit(lambda conn: conn.execute(
+            "SELECT 1 FROM v2_thread_tags").fetchone()) is None
+        # A none classification on an acknowledgment carries its own explicit reason.
+        classified = dict(msg, tags=["none"], none_reason="No work lane applies")
+        assert (await h.composite.publish(classified, actor_stream_id=ROOT))["tags"] == ["none"]
         rows = await h.store.submit(lambda conn: conn.execute(
-            "SELECT subject_kind, subject_stream, origin, set_by FROM v2_thread_tags"
-        ).fetchall())
-        assert list(map(tuple, rows)) == [("publication", ASSISTANT, "default", "daemon")]
+            "SELECT origin, set_by, none_reason FROM v2_thread_tags "
+            "WHERE subject_kind='publication' AND retired_at IS NULL").fetchall())
+        assert list(map(tuple, rows)) == [("publish", ROOT, "No work lane applies")]
+    run(tmp_path, body)
+
+
+def test_none_classification_requires_a_reason(tmp_path):
+    async def body(h):
+        await require_tags(h)
+        route = await h.route("input")
+        # Missing reason is refused atomically, with no tag written.
+        with pytest.raises(ValueError, match="assistant_publish_none_reason_required"):
+            await h.composite.publish(reply(h, route, tags=["none"]), actor_stream_id=ROOT)
+        assert await h.store.submit(lambda conn: conn.execute(
+            "SELECT 1 FROM v2_thread_tags").fetchone()) is None
+        # A blank reason is an invalid reason.
+        with pytest.raises(ValueError, match="assistant_publish_tags_invalid"):
+            await h.composite.publish(reply(h, route, tags=["none"], none_reason="   "), actor_stream_id=ROOT)
+        # A specific reason is accepted.
+        assert (await h.composite.publish(
+            reply(h, route, tags=["none"], none_reason="No work lane applies"),
+            actor_stream_id=ROOT))["tags"] == ["none"]
     run(tmp_path, body)
 
 
@@ -314,7 +339,8 @@ def test_receipt_matches_live_episode_attribution(tmp_path, targets):
         await require_tags(h)
         route = await h.route("input")
         before = instant(timestamp())
-        published = await h.composite.publish(reply(h, route, tags=targets), actor_stream_id=ROOT)
+        extra = {"none_reason": "No work lane applies"} if targets == ["none"] else {}
+        published = await h.composite.publish(reply(h, route, tags=targets, **extra), actor_stream_id=ROOT)
         episodes = (await h.ledger.request(
             "tags", {"subject": "publication:" + published["publication_key"]}, OPERATOR))["episodes"]
         assert [tag_text((item["target_kind"], item["target_id"])) for item in episodes] == targets == published["tags"]

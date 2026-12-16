@@ -71,6 +71,8 @@ def test_publish_precedes_action_prompt_and_url_is_absent_from_prompt():
     assert seen[0][seen[0].index('--note-type') + 1] == 'problem'
     assert seen[0][seen[0].index('--ref') + 1] == 'message:fixture'
     assert seen[0][seen[0].index('--tag') + 1] == 'none'
+    reason = seen[0][seen[0].index('--none-reason') + 1]
+    assert reason and URL not in reason and '://' not in reason
     assert len(seen[1][seen[1].index('--body') + 1]) <= 300
     assert seen[1][-4:] == ["--option", "Done", "--option", "Not yet"]
 

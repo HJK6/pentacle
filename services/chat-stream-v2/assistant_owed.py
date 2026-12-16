@@ -113,6 +113,18 @@ def source(conn,stream,kind,key):
     raise ValueError('assistant_owed_source_invalid')
 
 
+def publication_inputs(conn,stream,key):
+    """Every operator input a publication answered — for a combined
+    acknowledgment or final, all members sharing its one event — so an owed item
+    opened on that key refers to the full set. None if no such
+    publication exists."""
+    row=conn.execute('SELECT event_id FROM v2_assistant_composite_publications WHERE stream_id=? AND publication_key=?',(stream,key)).fetchone()
+    if row is None:return None
+    return sorted({r[0] for r in conn.execute(
+        'SELECT reply_to_message_id FROM v2_assistant_composite_publications '
+        'WHERE stream_id=? AND event_id=? AND reply_to_message_id IS NOT NULL',(stream,row['event_id'])).fetchall()})
+
+
 def open_item(conn,stream,args,actor,generation,now,*,opened_by='',source_ids=None,followup=True):
     label=text(args.get('label'))
     if bool(args.get('message_id'))==bool(args.get('publication_key')):raise ValueError('assistant_owed_source_invalid')
@@ -186,7 +198,9 @@ def publication_effects(conn,stream,key,payload,flags,actor,generation,*,duplica
     now=publication(conn,stream,key)['created_at']
     oid=None
     if flags.get('owes') not in (None,'none'):
-        if payload.get('dispatch_id') and not final:raise ValueError('assistant_owed_publication_invalid')
+        if payload.get('dispatch_id') and not final:
+            raise ValueError('assistant_owed_publication_invalid: acknowledge without owed flags, '
+                             'then open against the acknowledgment key, or use a final with --owes')
         args={'label':flags['owes'],'due':flags.get('owes_due'),'spec_id':flags.get('owes_spec'),'lane_id':flags.get('owes_lane')}
         args['message_id' if head else 'publication_key']=head or key
         oid=open_item(conn,stream,args,actor,generation,now,opened_by=key,source_ids=ids)['owed_id']
@@ -224,7 +238,9 @@ class OwedItems:
                 import owed_followup
                 self.authorize(conn,auth,action in {'open','close'}|set(owed_followup.ACTIONS))
                 now=self.stamp();nowdt=instant(now)
-                if action=='open':result={'item':open_item(conn,stream,args,auth.get('stream_id'),auth.get('session_generation'),now)}
+                if action=='open':
+                    src_ids=publication_inputs(conn,stream,args['publication_key']) if args.get('publication_key') else None
+                    result={'item':open_item(conn,stream,args,auth.get('stream_id'),auth.get('session_generation'),now,source_ids=src_ids)}
                 elif action=='close':
                     options=[(k,args[k]) for k in ('delivered_by','withdrawn_by','superseded_by','void') if args.get(k)]
                     if len(options)!=1:raise ValueError('assistant_owed_evidence_invalid')
