@@ -73,7 +73,11 @@ The grant freezes one command, destination, complete source generations, roles, 
 
 The first request binds a nonempty host/path/hash manifest immutably and increments the grant revision before spawning. Each prepared successor's prompt supplies its fresh attempt identity and pointer digest. It uses its own token with `assistant transfer ready --command-id … --attempt-id … --pointer-digest …`. Old attempt readiness never satisfies a new attempt. Only status/readiness is permitted before commit, and commit remains automatic after all original fences pass.
 
-Only `transfer_uncertain_notice`, `transfer_effect_busy` and `transfer_preparation_failed` may resume. Settle the original cause, then use the same command and grant:
+Only `transfer_uncertain_notice`, `transfer_effect_busy` and `transfer_preparation_failed` may resume.
+
+For `transfer_uncertain_notice` caused by a new [delivery outcome](tell_delivery_proof.md#outbox-delivery-outcomes-after-a-handoff), leave the drainer running. Pending attempts still block transfer. At the first drain at or after 30 minutes from input intent, an unproved attempt leaves the pending queue as `outcome_uncertain`. The desk receives one informational notice identifying the tell and seat unless an advisory was already queued on target loss. Compare the named tell with the original seat's submission evidence. If proof is missing, leave delivery uncertain. Never resend the outcome, run the underlying action or edit the store to unblock transfer.
+
+The advisory itself can block transfer while its own submission is pending. It has the same 30-minute bound from its own input intent and cannot generate another advisory. After the queue settles the pending attempts, resume with the same command and grant if still valid. For other refusals, settle the original cause before resuming.
 
 ```sh
 agent-orch assistant transfer resume --authorization-id grant-unique-id \

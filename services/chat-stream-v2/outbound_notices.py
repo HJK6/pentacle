@@ -462,15 +462,21 @@ class OutboundNoticeQueue:
                         from front_desk_digest import WAKE_TOKEN
                         message["_front_desk_wake_token"] = WAKE_TOKEN
                     reply = await self.comms.deliver_outbound_notice(message)
-                    if (reply.get("assistant_backend_ingress") == "persisted_suppressed"
-                            and reply.get("front_desk_disposition") == "hold"):
-                        # The hold transaction already took custody.
-                        return "terminal"
+                    if reply.get("assistant_backend_ingress") == "persisted_suppressed":
+                        disposition = reply.get("front_desk_disposition")
+                        if disposition == "hold":
+                            # The hold transaction already took custody.
+                            return "terminal"
+                        committed = await self.store.terminal_outbound_notice(
+                            row["notice_id"], owner=row["lease_owner"], reason="persisted_suppressed",
+                            next_action="routine ingress persisted without provider delivery",
+                            delivery_disposition="dropped" if disposition == "drop" else "record_only")
+                        return "terminal" if committed else "retry"
         except Exception as exc:  # Durable retry, including pre-input route changes.
             error = str(getattr(exc, "code", "") or type(exc).__name__)
         retry_at = self._retry_at(min(row["attempts"], 6))
         return await self.store.submit(lambda conn: outcome_custody.finish(
-            conn, row, error, retry_at, self.config.max_attempts))
+            conn, row, error, retry_at, self.config.max_attempts, PROOF_SETTLE_S))
 
     async def _deliver_claimed(self, row: dict[str, Any], *, lock_held: bool = False) -> str:
         kind = str(row.get("kind") or "")

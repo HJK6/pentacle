@@ -32,7 +32,7 @@ def destination(conn, meta):
     aliases = front_desk_aliases_conn(conn, desk)
     seen = set()
     for _ in range(ROUTE_MAX_DEPTH):
-        if not generation or target in seen or target in aliases:
+        if meta.get("desk_only") or not generation or target in seen or target in aliases:
             break
         seen.add(target)
         seat = _seat_conn(conn, target)
@@ -143,8 +143,8 @@ def prepare(conn, tell_id, delivery, token):
     """The caller inserts the pre-input receipt in this same BEGIN IMMEDIATE."""
     pair = delivery["to_stream_id"], delivery["notification_answer_generation"]
     row = _require_claim(conn, delivery["outbound_notice_id"], tell_id, pair, token)
-    conn.execute("UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.outcome_attempted',1) "
-                 "WHERE notice_id=?", (row["notice_id"],))
+    conn.execute("UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.outcome_attempted',1,"
+                 "'$.outcome_attempted_at',?) WHERE notice_id=?", (time.time(), row["notice_id"]))
 
 
 def _proven(row, meta, receipt):
@@ -162,7 +162,7 @@ def _proven(row, meta, receipt):
             and receipt["reply"].get("delivery_status") == "delivered")
 
 
-def finish(conn, claimed, error, retry_at, budget):
+def finish(conn, claimed, error, retry_at, budget, settle_s):
     """Re-read under the writer lock. Claim loss is a no-op, never a release."""
     from store_routing import _insert_outbound_notice_conn, _routing_iso_now
 
@@ -191,19 +191,42 @@ def finish(conn, claimed, error, retry_at, budget):
         if meta.get("outcome_attempted") or receipt:
             pair = meta.get("legacy_target", row["recipient_stream_id"]), meta["outcome_generation"]
             lost = destination(conn, meta) != pair
-            if lost and row["kind"] == OUTCOME and not meta.get("advisory_id"):
+            # Only the pre-input write starts this clock. Neither time waiting
+            # for a route nor a later claim changes the deadline.
+            now = time.time()
+            started = meta.get("outcome_attempted_at")
+            deadline = started + settle_s if started is not None else None
+            due = deadline is not None and now >= deadline
+            if (lost or due) and row["kind"] == OUTCOME and not meta.get("advisory_id"):
                 key = "uncertain:" + row["notice_id"]
                 body = (f"[delivery uncertain] Earlier attempt {row['tell_id']} to {pair[0]} "
                         "has no confirmed submission. Inspect that attempt only. Never resend or execute work.")
+                advisory_meta = {k: meta[k] for k in ("original_target", "original_generation")}
+                recipient = pair[0]
+                if due:
+                    advisory_meta["desk_only"] = True
+                    desk = destination(conn, advisory_meta)
+                    if desk:
+                        recipient = desk[0]
                 _insert_outbound_notice_conn(
                     conn, notice_id=key, dedupe_key=key, tell_id=key, kind=ADVISORY,
-                    recipient_stream_id=pair[0], body=build_notice_body(key, body),
-                    metadata={k: meta[k] for k in ("original_target", "original_generation")})
+                    recipient_stream_id=recipient, body=build_notice_body(key, body), metadata=advisory_meta)
                 meta["advisory_id"] = key
             error = "outcome_uncertain"
+            if due:
+                # The linked advisory and the non-delivery disposition commit
+                # together. An advisory never generates a second advisory.
+                meta["delivery_disposition"] = "uncertain"
+                conn.execute("UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason=?,last_error=?,"
+                             "metadata=?,next_action=?,lease_owner=NULL,lease_until=NULL WHERE notice_id=?",
+                             (_routing_iso_now(), error, error, json.dumps(meta),
+                              "reconcile the attempted tell at the desk, never resubmit", row["notice_id"]))
+                return "terminal"
             action = "read original proof only, never resubmit"
             if lost or not receipt or row["attempts"] >= budget:
-                retry_at = time.time() + PROOF_RECHECK_S
+                retry_at = now + PROOF_RECHECK_S
+            if deadline is not None:
+                retry_at = min(retry_at, deadline)
         conn.execute("UPDATE v2_outbound_notices SET metadata=?,last_error=?,next_action=?,next_attempt_at=?,"
                      "lease_owner=NULL,lease_until=NULL WHERE notice_id=?",
                      (json.dumps(meta), error, action, retry_at, row["notice_id"]))

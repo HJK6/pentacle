@@ -66,16 +66,25 @@ desk outcome can instead transfer custody to a digest hold in one transaction.
 Closed-sender recovery and uncertainty advisories wake the desk directly so an
 unresolved delivery reaches a live owner even without another desk wake.
 
-A pre-input refusal, including a changed session or unavailable watermark,
-retries with backoff capped at one minute. Neither the ordinary attempt budget
-nor the original notice's proof deadline discards these rows. Possible input
-pins the tell permanently to evidence-only recovery, including old attempts
-with missing receipts. Lost proof at a still-live target waits for readback.
-A lost target also creates one informational advisory naming the earlier tell.
-The advisory cannot issue another advisory, release work or create an outcome.
-Unproved rows remain pending and switch to hourly checks after receipt loss,
-loss of the target or the retry budget. Positive proof completes the original
-and cancels an advisory that has yet to attempt input.
+A backend that persists routine ingress without provider input settles the
+current claim as record-only. A pre-input refusal, including a changed
+session or unavailable watermark, retries with backoff capped at one minute.
+Neither the ordinary attempt budget nor the age of the notice discards it.
+
+The pre-input transaction pins a new attempt and starts a 30-minute proof
+deadline. Receipt loss, loss of the target or exhaustion of the retry budget
+moves the next proof check to the deadline. No subsequent claim can paste
+the outcome again. Losing the target queues one informational advisory
+identifying the tell and seat. Positive proof committed before settlement
+completes the original and cancels any unattempted advisory.
+
+At the first drain on or after the deadline, an unproved attempt leaves the
+queue with terminal reason `outcome_uncertain`, disposition `uncertain` and
+no delivery timestamp. That transaction queues the advisory if none exists,
+directly to the bound desk even if the original target is still live. With no
+desk the advisory waits for a binding. The advisory follows the same proof
+bound and cannot issue another advisory, release work or create an outcome.
+See [assistant transfer](assistant_transfer.md) for reconciliation and resume.
 
 ### Rollback to an older drainer
 

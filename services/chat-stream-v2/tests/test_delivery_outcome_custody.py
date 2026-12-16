@@ -157,6 +157,13 @@ def test_reclaimed_after_intent_uncertain_closure_only_advises_once(tmp_path, mo
         assert "[delivery outcome]" in first and "[delivery outcome]" not in second
         assert NOTICE in second and SENDER in second and "uncertain" in second.lower()
         assert "never" in second.lower() and "execute" in second.lower()
+        # The later proof deadline must reuse the early advisory.
+        monkeypatch.setattr("outbound_notices.PROOF_SETTLE_S", 0)
+        await queue.drain_once(force=True)
+        settled, same_advisory = await rows(h)
+        assert settled["terminal_reason"] == "outcome_uncertain"
+        assert same_advisory["notice_id"] == advisory["notice_id"]
+        assert len(h.tmux.inputs) == 2
     _run(tmp_path, journey, front_desk=True, digest=True)
 
 
@@ -302,7 +309,7 @@ def test_old_outcome_survives_pre_input_budget_and_live_receipt_loss(tmp_path, m
             await queue.deliver_now(NOTICE)
         [pinned] = await rows(h)
         assert not pinned["terminal_at"] and "uncertain" in pinned["last_error"]
-        assert pinned["next_attempt_at"] > time.time() + 3500
+        assert pinned["next_attempt_at"] == json.loads(pinned["metadata"])["outcome_attempted_at"] + 1800
         assert len(h.tmux.inputs) == 1
     _run(tmp_path, journey, front_desk=True)
 
@@ -387,4 +394,101 @@ def test_unproved_crash_recovery_pointer_alone_cannot_receive_outcome(tmp_path):
         queue = await enqueue(h)
         await queue.deliver_now(NOTICE)
         assert h.inputs_at(SEAT_A) == len(h.tmux.inputs) == 1
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_record_only_outcome_settles_under_claim_once(tmp_path, monkeypatch):
+    async def journey(h):
+        queue = await enqueue(h)
+        calls = []
+
+        async def suppress(msg):
+            calls.append(msg["tell_id"])
+            return {"type": "notice.ok", "delivery_status": "persisted", "action_committed": True,
+                    "submission_confirmed": False, "assistant_backend_ingress": "persisted_suppressed"}
+
+        monkeypatch.setattr(h.comms, "deliver_outbound_notice", suppress)
+        await queue.deliver_now(NOTICE)
+        await close(h)
+        for _ in range(3):
+            await queue.drain_once(force=True)
+        assert calls == [NOTICE]
+        [row] = await rows(h)
+        assert row["terminal_at"] and row["terminal_reason"] == "persisted_suppressed"
+        assert not row["delivered_at"] and not row["lease_owner"]
+        assert json.loads(row["metadata"])["delivery_disposition"] == "record_only"
+        assert not h.tmux.inputs
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("desk_target", [False, True])
+def test_attempt_bound_releases_transfer_and_advises_live_desk_once(tmp_path, monkeypatch, desk_target):
+    from types import SimpleNamespace
+
+    import outcome_custody
+    from store_host_transfer import TransferError, _pending_effects
+
+    async def journey(h):
+        queue = await enqueue(h)
+        if desk_target:
+            await close(h)
+        target = SEAT_A if desk_target else SENDER
+        await queue.deliver_now(NOTICE)
+        assert h.inputs_at(target) == 1
+
+        def erase(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_tell_deliveries WHERE tell_id=?", (NOTICE,))
+        await h.store.submit(erase)
+        now = time.time()
+        monkeypatch.setattr(outcome_custody, "time", SimpleNamespace(time=lambda: now))
+        await queue.deliver_now(NOTICE)
+        with pytest.raises(TransferError, match="transfer_uncertain_notice"):
+            await h.store.submit(lambda c: _pending_effects(c, [target]))
+        [pending] = await rows(h)
+        assert not pending["terminal_at"]
+
+        now += 1801
+        await queue.deliver_now(NOTICE)
+        await h.store.submit(lambda c: _pending_effects(c, [target]))
+        original, advisory = await rows(h)
+        assert original["terminal_at"] and original["terminal_reason"] == "outcome_uncertain"
+        assert not original["delivered_at"] and not original["lease_owner"]
+        assert original["recipient_stream_id"] == target
+        assert json.loads(original["metadata"])["delivery_disposition"] == "uncertain"
+        assert advisory["recipient_stream_id"] == SEAT_A
+        assert advisory["kind"] == "delivery_uncertain" and NOTICE in advisory["body"]
+        assert json.loads(original["metadata"])["advisory_id"] == advisory["notice_id"]
+        now = time.time()
+        for _ in range(3):
+            await queue.drain_once(force=True)
+        assert h.inputs_at(SEAT_A) == 1 + int(desk_target)
+        assert len(h.tmux.inputs) == 2
+        text = h.tmux.inputs[-1][1]
+        assert "[delivery outcome]" not in text and "Never resend or execute" in text
+        # Even if the advisory itself lacks proof, its own bound must release
+        # the desk without recursion or another input.
+        now += 1801
+        await queue.drain_once(force=True)
+        await h.store.submit(lambda c: _pending_effects(c, [SEAT_A, target]))
+        assert len(await rows(h)) == len(h.tmux.inputs) == 2
+    _run(tmp_path, journey, front_desk=True, digest=True)
+
+
+def test_stale_record_only_reply_cannot_settle_replacement_claim(tmp_path, monkeypatch):
+    async def journey(h):
+        queue = await enqueue(h)
+        fresh = None
+
+        async def reclaim(msg):
+            nonlocal fresh
+            await expire(h)
+            fresh = await h.store.claim_outbound_notice(NOTICE, owner=queue.owner, lease_s=60, force=True)
+            return {"assistant_backend_ingress": "persisted_suppressed"}
+
+        monkeypatch.setattr(h.comms, "deliver_outbound_notice", reclaim)
+        await queue.deliver_now(NOTICE)
+        [pending] = await rows(h)
+        assert fresh and pending["lease_owner"] == fresh["lease_owner"]
+        assert not pending["terminal_at"] and not h.tmux.inputs
     _run(tmp_path, journey, front_desk=True)
