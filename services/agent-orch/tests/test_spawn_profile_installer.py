@@ -53,7 +53,7 @@ def _localhost_bundle(tmp_path: Path, commit: str) -> tuple[Path, dict[str, obje
                 "sha256": installer._archive_member_sha256(archive, installer.RUNTIME_SELECTOR_PATH),
             },
             "asset_schema": {"sha256": installer._archive_member_sha256(archive, "services/_shared/asset_schema.py")},
-            "dependencies": {"websockets": dependency},
+            "dependencies": dependency,
         },
     }
     (bundle / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
@@ -668,7 +668,7 @@ def test_runtime_prepare_builds_a_launchable_final_release(tmp_path: Path) -> No
     assert prepared.returncode == 0, prepared.stderr
     runtime_python = release / "runtime" / "bin" / "python"
     verified = subprocess.run(
-        [str(runtime_python), "-I", "-c", "import agent_orch, websockets; from _shared import spawn_profiles"],
+        [str(runtime_python), "-I", "-c", "import agent_orch, websockets, boto3; from _shared import spawn_profiles"],
         text=True,
         capture_output=True,
     )
@@ -687,7 +687,7 @@ def test_runtime_prepare_builds_a_launchable_final_release(tmp_path: Path) -> No
                 "sha256": installer._sha256(services / "agent-orch" / "deploy" / "runtime_python.py"),
             },
             "asset_schema": {"sha256": installer._sha256(services / "_shared" / "asset_schema.py")},
-            "dependencies": {"websockets": dependency},
+            "dependencies": dependency,
         },
     }
     verified_release = subprocess.run(["sh", "-lc", installer._runtime_verify_command(str(release), manifest)], text=True, capture_output=True)
@@ -1339,6 +1339,7 @@ def test_full_cli_preflight_with_real_archive_and_missing_dependency_refusal(tmp
     bound = json.loads(receipt.read_text())
     assert bound["binding"]["commit"] == sha
     assert bound["binding"]["runtime_package"]["dependencies"]["websockets"]["sha256"]
+    assert bound["binding"]["runtime_package"]["dependencies"]["boto3"]["sha256"]
     empty_venv = tmp_path / "no-deps"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(empty_venv)], check=True)
     args[-1] = str(tmp_path / "bad-receipt.json")
@@ -1496,6 +1497,10 @@ def test_archive_is_portable_across_installed_dependency_wheels(tmp_path, monkey
     """
     from types import SimpleNamespace
 
+    # This test fakes a single installed distribution (websockets) under one site tree, so it
+    # exercises the per-package vendoring/portability path with that package alone; the full
+    # boto3 dependency set is covered by the real-archive and launchable-release tests.
+    monkeypatch.setattr(installer, "RUNTIME_DEPENDENCIES", (("websockets", ("websockets",)),))
     distribution = installer.importlib.metadata.distribution("websockets")
     source = Path(distribution.locate_file(""))
     metadata = next(source.glob("websockets-*.dist-info"))
