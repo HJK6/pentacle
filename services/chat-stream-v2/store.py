@@ -8107,8 +8107,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if inserted and stored is not None:
                 from store_work_lanes import record_latest_report_conn
                 stored["_latest_report_changed"] = record_latest_report_conn(conn, stored)
-                from work_expected_waits import end_for_report_conn
-                end_for_report_conn(conn, stored)
                 if self.report_accepted_projection is not None:
                     self.report_accepted_projection(conn, stored)
                 binding = store_exchange.direct_pair(conn, stream_id, stored.get("to_stream_id"))

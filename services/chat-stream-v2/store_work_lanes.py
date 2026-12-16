@@ -340,6 +340,14 @@ def ensure_latest_report_schema(conn) -> None:
 
 
 def record_latest_report_conn(conn, report: dict) -> bool:
+    """Report ingest for the lane read model: the item's latest event, and an early end to its wait."""
+    from work_expected_waits import end_for_report_conn
+    changed = _record_latest_report_conn(conn, report)
+    end_for_report_conn(conn, report)
+    return changed
+
+
+def _record_latest_report_conn(conn, report: dict) -> bool:
     attribution = (report.get("usage_snapshot") or {}).get("attribution") or {}
     spec_id = (report.get("status_freshness") or {}).get("spec_id") or attribution.get("spec_id")
     if (report.get("status") != "done" or report.get("completion_kind") == "seat_only"
