@@ -1108,6 +1108,8 @@ class Server:
             **{"coordination.hold." + action: self._on_coordination_hold for action in ("acquire", "release", "list")},
             **{f"coordination.queue.{action}": self._on_gate_queue for action in GATE_VERBS},
             "assistant.publish": self._on_assistant_publish,
+            "assistant.classify": self._on_assistant_classify,
+            "assistant.pending-replies": self._on_assistant_pending_replies,
             **{"assistant.owed." + action: self._on_assistant_owed
                for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume")},
             **{"assistant.priorities." + action: self._on_assistant_priorities for action in ("list", "add", "move", "remove", "owner")},
@@ -5522,6 +5524,36 @@ class Server:
                 "assistant_direct_actor_unverified", "assistant_direct_dispatch_unverified",
             }:
                 raise VerbError("publish_not_authorized", "file publication requires an authorized current publisher") from exc
+            code = str(exc).split(":", 1)[0]
+            if code in {"assistant_publish_classification_required", "assistant_publish_reply_incomplete",
+                        "assistant_publish_reply_uncovered", "assistant_publish_reply_tags_conflict",
+                        "assistant_publish_reply_set_unknown"}:
+                import shlex
+                recovery = shlex.join(["agent-orch", "assistant", "pending-replies",
+                                       "--dispatch-id", msg["dispatch_id"]])
+                raise VerbError(code, f"{code}: {recovery}") from exc
+            raise VerbError(code, str(exc)) from exc
+
+    async def _on_assistant_classify(self, msg: dict[str, Any]) -> dict[str, Any]:
+        composite = self._composite_for_message(msg)
+        auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        if composite is None or auth.get("token_verified") is not True:
+            raise VerbError("assistant_classify_unauthorized",
+                            "assistant.classify requires a verified backend stream token")
+        try:
+            return await composite.classify(msg, actor_stream_id=str(auth.get("stream_id") or "") or None)
+        except ValueError as exc:
+            raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
+
+    async def _on_assistant_pending_replies(self, msg: dict[str, Any]) -> dict[str, Any]:
+        composite = self._composite_for_message(msg)
+        auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        if composite is None or auth.get("token_verified") is not True:
+            raise VerbError("assistant_classify_unauthorized",
+                            "assistant.pending-replies requires a verified backend stream token")
+        try:
+            return await composite.pending_replies(msg, actor_stream_id=str(auth.get("stream_id") or "") or None)
+        except ValueError as exc:
             raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
 
     async def _assistant_question_operation(self, operation: str, msg: dict[str, Any]) -> dict[str, Any]:

@@ -159,7 +159,7 @@ def test_refused_publication_keeps_an_attempt_receipt(tmp_path):
 
         with pytest.raises(ValueError, match="^assistant_publish_tags_invalid$"):
             await harness.composite.publish({**request, "tags": []}, actor_stream_id=ROOT)
-        result = await harness.composite.publish({**request, "tags": ["none"]}, actor_stream_id=ROOT)
+        result = await harness.composite.publish({**request, "tags": ["none"], "none_reason": "No work target in fixture"}, actor_stream_id=ROOT)
         assert result["publication_key"] == "publisher-attempt"
         assert (await harness.composite.publish(request, actor_stream_id=ROOT))["duplicate"]
         assert await harness.store.read_feature(read_refusals) == recorded

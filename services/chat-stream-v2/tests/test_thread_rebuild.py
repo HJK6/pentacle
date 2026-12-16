@@ -52,7 +52,7 @@ def test_dispatch_and_pending_notice_are_independent(tmp_path):
         await h.store.submit(create)
         assert await h.store.submit(pending) == {
             "dispatches": [dispatch], "notices": ["dispatch_no_reply:" + dispatch]}
-        await h.composite.publish(reply(h, route, tags=["none"]), actor_stream_id=ROOT)
+        await h.composite.publish(reply(h, route, tags=["none"], none_reason="No target in this fixture"), actor_stream_id=ROOT)
         assert await h.store.submit(pending) == {
             "dispatches": [], "notices": ["dispatch_no_reply:" + dispatch]}
         def deliver(conn):
@@ -208,7 +208,7 @@ def test_delivered_notice_keeps_dispatch_open_and_cancellation_closes_only_notic
                              (notice,))
                 assert rollback_wait(conn) == {"dispatches": [dispatch], "notices": []}
         await h.store.submit(queued)
-        await h.composite.publish(reply(h, route, tags=["none"]), actor_stream_id=ROOT)
+        await h.composite.publish(reply(h, route, tags=["none"], none_reason="No target in this fixture"), actor_stream_id=ROOT)
         assert await h.store.submit(rollback_wait) == {"dispatches": [], "notices": []}
     run(tmp_path, body)
 

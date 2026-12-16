@@ -413,11 +413,9 @@ needed solely for presentation.
 
 With strict publication enabled, only an explicit `assistant publish` delivers a
 front-desk reply to the operator; turn text is never mirrored. The dispatch packet
-supplies `publish:<dispatch>` for a final and `publish:<dispatch>:ack` for an
-acknowledgment, and instructs the seat to end its turn with `done`. The original
-transcript remains intact. If a landed operator dispatch ends without any
-publication, a `dispatch_no_reply` notice immediately wakes the bound seat with
-both commands. After 300 seconds without a publication the chat gains one
+provides a recovery command or the acknowledgment and final commands. End
+the turn with `done`. A `dispatch_no_reply` notice gives the seat the current
+recovery path if the turn ends without a publication. After 300 seconds without a publication the chat gains one
 `unanswered` marker attached to the operator message. Desk-originated dispatches
 receive neither replies nor these reminders; use a proactive relay note instead.
 
@@ -431,38 +429,51 @@ remain available; Daff defaults to that behavior.
 
 ## Dispatch batching
 
-An operator input that arrives while the bound seat still has an open direct
-dispatch (resolved, not failed, and with no final prose publication yet) keeps
-its own dispatch id, envelope and single delivery. Nothing is resent, and no
-receipt changes. The daemon records `batched_into_dispatch_id` (the oldest open
-dispatch) and appends a batch block to the envelope listing
-`batch_head_dispatch_id`, `batch_dispatch_ids` and
-`batch_reply_to_message_ids`. Question answers, voice-answer takes and
-explicit replies are never batched. An input resolved for a new seat or
-generation never joins an older seat's open dispatches.
+Every input keeps its dispatch ID, delivery and deadline. On an ordinary direct
+dispatch with first-reply enforcement enabled, classify the pending messages
+before publishing. Acknowledge or answer within 60 seconds of each landing.
 
-To answer a batch, publish once under any one of its dispatch ids and pass
-every answered input in `--reply-to-message-ids` (including that dispatch's own
-`--reply-to-message-id`). Each listed id must be an open dispatch of the same
-seat and generation; any other id fails with
-`assistant_publish_reply_unverified`. The publication closes every other listed
-dispatch with its own closing row (`publication_key=publish:<dispatch>`,
-`merged_into_event_id` set to the publication's event). The reply's
-`closed_dispatch_ids` lists those dispatches in the order given. The batch gets
-one canonical event and one reply push. An input the publication does not list
-stays open. The seat answers it under its own dispatch id, and newer inputs
-batch into it. Never publish the same body twice.
-Publishing a member already closed by a batch under its own dispatch id returns
-`assistant_publication_idempotency_conflict`.
+1. Run `agent-orch assistant pending-replies --dispatch-id D`. Recover an
+   unfinished pass first. Otherwise use the returned `classify_command` with a
+   JSON map on stdin, such as `{"one":{"tags":["issue"]},"two":{"tags":["issue"]}}`.
+   Include every pending input with its exact enabled tags. On a mismatch,
+   refresh the list and fix the missing or stale entries.
+2. Use one returned `ack_command` or `final_command` per exact tag set,
+   replacing the message placeholder. For `none` and `general_question` only,
+   add `--reply-subset ID ...` to select up to 16 members including the anchor.
+   Keep one set per reply. Omitted messages keep their original deadlines.
+3. Both `assistant publish` and `send-file` take `--reply-set DIGEST` with the
+   supplied dispatch and input anchor. This covers the whole group even above
+   16 inputs. For text, an explicit `--reply-to-message-ids` list of up to 16
+   IDs including the anchor can replace the selector. Retry a file with
+   `--from-receipt` to reuse its upload. Preserve the original key and payload
+   on a retry. New arrivals wait for their own pass.
+
+The daemon verifies landed operator messages for the original seat and
+generation. Question answers, voice answers, context messages, explicit
+replies and desk relays keep their own paths. A committed transfer authorizes
+the successor. Rebinding alone leaves landed dispatches with the original seat.
+
+A single acknowledgment records `publish:<dispatch>:ack` for every member.
+It sends no push and leaves the finals open. Use no owed flags. A final
+records `publish:<dispatch>` per input, delivers once and can open a shared
+promise. Use `--owes none` only when no promise is needed. After a rebind,
+recover the acknowledgment key from `finals_open_passes` and tell the bound
+desk the key, inputs, label and target. The desk verifies membership, opens
+one item by publication key and closes it against the delivered result.
+
+To correct an unanswered member, use `assistant classify --correct` with
+the original dispatch and classification request ID and the corrections in
+`--inputs-json`. Fetch the refreshed commands after a correction. The
+original classification receipt remains replayable.
 
 ### Publication tags
 
-`assistant publish` accepts repeatable `--tag goal:<epic-id>` or
-`--tag lane:<lane-id>`, or the single tag `--tag none`. When
-`thread.tags.required` is on, a new publication without tags returns
-`assistant_publish_tags_required`. The canonical direct acknowledgment
-receives a daemon-set none. The publishing receipt gives the live tags
-and unresolved targets, including on a retry. See the [thread ledger](thread-ledger.md).
+A classified first reply derives its tags from the input decisions.
+Explicit tags must match. When `thread.tags.required` is on, other primary
+publications, including acknowledgments and files, require explicit tags.
+Use the [thread ledger](thread-ledger.md#publish-and-correct-tags) for the
+enabled choices, reasons and correction history.
 
 ## Direct-primary questions
 

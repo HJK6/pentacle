@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import math
+import shlex
 import sqlite3
 import time
 from typing import Any, Callable
@@ -225,6 +226,44 @@ CREATE TABLE IF NOT EXISTS v2_assistant_composite_question_bridges (
     state TEXT NOT NULL CHECK(state IN ('prepared','committed','failed')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+)
+"""
+# Keep classification receipts in core routing so a ledger outage cannot change coverage.
+ASSISTANT_CLASSIFICATION_PASSES_DDL = """
+CREATE TABLE IF NOT EXISTS v2_assistant_classification_passes (
+    stream_id TEXT NOT NULL,
+    owner_stream_id TEXT NOT NULL,
+    owner_generation TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    member_ids_json TEXT NOT NULL,
+    classification_json TEXT NOT NULL,
+    first_response_json TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'pending',
+    deferred_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (stream_id, owner_stream_id, owner_generation, request_id)
+)
+"""
+ASSISTANT_CLASSIFICATION_PASSES_OWNER_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_assistant_classification_owner "
+    "ON v2_assistant_classification_passes(stream_id,owner_stream_id,owner_generation,state)"
+)
+# One publication intent per key, reconciled atomically with its ledger projection.
+ASSISTANT_DEFERRED_TAG_FILING_DDL = """
+CREATE TABLE IF NOT EXISTS v2_assistant_deferred_tag_filing (
+    id INTEGER PRIMARY KEY,
+    stream_id TEXT NOT NULL,
+    publication_key TEXT NOT NULL,
+    tags_json TEXT NOT NULL,
+    none_reason TEXT,
+    actor_stream_id TEXT,
+    actor_generation TEXT,
+    created_at TEXT NOT NULL,
+    filed_at TEXT,
+    UNIQUE (stream_id, publication_key)
 )
 """
 
@@ -588,14 +627,542 @@ def _open_direct_dispatches_conn(conn: sqlite3.Connection, stream_id: str,
 
 
 def _closed_dispatch_ids_conn(conn: sqlite3.Connection, event_id: int, publication_key: str) -> list[str]:
+    # Only a final prose closure closes a dispatch; a merged acknowledgment leaves
+    # the final free, so a combined ack always replays with closed_dispatch_ids=[].
     return [row[0] for row in conn.execute(
         "SELECT dispatch_id FROM v2_assistant_composite_publications "
-        "WHERE merged_into_event_id=? AND publication_key<>? ORDER BY rowid", (event_id, publication_key))]
+        "WHERE merged_into_event_id=? AND publication_key<>? AND publish_kind='prose' "
+        "AND json_extract(canonical_payload_json,'$.response_state')='final' ORDER BY rowid",
+        (event_id, publication_key))]
 
 
 def _direct_acknowledgment(direct_dispatch, kind, payload, key, dispatch):
     return (direct_dispatch and kind == "status" and payload.get("response_state") == "acknowledged"
             and key == "publish:" + dispatch + ":ack")
+
+
+def _member_answered_conn(conn: sqlite3.Connection, stream_id: str, member_id: str) -> bool:
+    """A member input has had a first reply (acknowledgment or final/result)."""
+    return conn.execute(
+        "SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND reply_to_message_id=? "
+        "AND (publish_kind='result' OR json_extract(canonical_payload_json,'$.response_state') "
+        "IN ('acknowledged','final')) LIMIT 1", (stream_id, member_id)).fetchone() is not None
+
+
+def _member_finalized_conn(conn: sqlite3.Connection, stream_id: str, member_id: str) -> bool:
+    """A member input has had its final answer (a result or a final prose),
+    distinct from a mere acknowledgment."""
+    return conn.execute(
+        "SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND reply_to_message_id=? "
+        "AND (publish_kind='result' OR json_extract(canonical_payload_json,'$.response_state')='final') "
+        "LIMIT 1", (stream_id, member_id)).fetchone() is not None
+
+
+def _record_pass_response_conn(conn, stream_id, stored, payload):
+    """Update only live receipts, atomically with each accepted publication."""
+    state = payload.get("response_state")
+    if state not in {"acknowledged", "final"} and payload["publish_kind"] != "result":
+        return
+    ids = set(payload.get("reply_to_message_ids") or [payload["reply_to_message_id"]])
+    rows = conn.execute("""SELECT rowid,* FROM v2_assistant_classification_passes
+                           WHERE stream_id=? AND state IN ('pending','acknowledged')""", (stream_id,)).fetchall()
+    for row in rows:
+        members = json.loads(row["member_ids_json"])
+        covered = ids.intersection(members)
+        if not covered:
+            continue
+        conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?, terminal_reason='reply_received',
+                        lease_owner=NULL, lease_until=NULL WHERE terminal_at IS NULL AND delivered_at IS NULL
+                        AND notice_id IN (SELECT 'dispatch_no_reply:' || dispatch_id
+                            FROM v2_assistant_composite_publications WHERE event_id=? AND stream_id=?)""",
+                     (stored["created_at"], stored["event_id"], stream_id))
+        receipts = json.loads(row["first_response_json"])
+        for member in covered:
+            receipts.setdefault(member, {"publication_key": stored["publication_key"], "event_id": stored["event_id"],
+                                         "state": state, "created_at": stored["created_at"]})
+        status = "pending"
+        if len(receipts) == len(members):
+            status = "final" if all(_member_finalized_conn(conn, stream_id, m) for m in members) else "acknowledged"
+        conn.execute("UPDATE v2_assistant_classification_passes SET first_response_json=?,state=? WHERE rowid=?",
+                     (json.dumps(receipts, separators=(",", ":")), status, row["rowid"]))
+
+
+def _finals_open_passes_conn(conn, stream_id, owner_stream_id, owner_generation):
+    """Completed first replies with open finals and their stable handoff keys."""
+    out = []
+    for row in conn.execute(
+        "SELECT * FROM v2_assistant_classification_passes WHERE stream_id=? "
+        "AND owner_stream_id=? AND owner_generation=? AND state='acknowledged' ORDER BY created_at,rowid",
+        (stream_id, owner_stream_id, owner_generation)):
+        members = json.loads(row["member_ids_json"])
+        remaining = [m for m in members if not _member_finalized_conn(conn, stream_id, m)]
+        receipts = json.loads(row["first_response_json"])
+        out.append({"request_id": row["request_id"], "revision": row["revision"], "members": members,
+                    "acknowledgment_keys": sorted({receipts[m]["publication_key"] for m in remaining}),
+                    "dispatches": _input_dispatches(conn, stream_id, remaining),
+                    "first_responses": receipts, "remaining_finals": remaining})
+    return out
+
+
+def _original_owner(route):
+    # A transfer rewrites current custody, never the first carry predecessor.
+    carry = json.loads(route["route_json"] or "{}").get("carry") or []
+    if carry:
+        return carry[0]["from_stream_id"], carry[0]["from_generation"]
+    return route["route_target"], route["route_target_generation"]
+
+
+def _classification_owner_conn(conn, stream_id, dispatch_id, actor, generation):
+    from store_host_transfer import successor
+    route = _assistant_dispatch_conn(conn, stream_id, dispatch_id, actor, generation)
+    if route["routing_state"] != "resolved":
+        raise ValueError("assistant_classify_dispatch_state_invalid")
+    owner = _original_owner(route)
+    if (json.loads(route["route_json"] or "{}").get("admission_mode") != "direct_primary"
+            or successor(conn, *owner) != (actor, generation)):
+        raise ValueError("assistant_dispatch_actor_unverified")
+    return owner
+
+
+# Used for both the classification snapshot and the locked publication recheck.
+_ORDINARY_INPUT = """
+    r.routing_state='resolved' AND r.dispatch_id IS NOT NULL AND r.delivery_state='landed'
+    AND json_extract(r.route_json,'$.admission_mode')='direct_primary'
+    AND COALESCE(json_extract(r.route_json,'$.desk_dispatch'),0)=0
+    AND r.reply_to_message_id IS NULL AND r.reply_to_question_id IS NULL
+    AND json_extract(r.route_json,'$.input_meta.voice.context_v1') IS NULL
+    AND COALESCE(r.actor_stream_id,'') LIKE 'operator:%'
+    AND NOT EXISTS (SELECT 1 FROM v2_voice_answer_bindings v
+                    WHERE v.stream_id=r.stream_id AND v.input_identity=r.input_identity)
+"""
+
+
+def pending_replies_command(stream_id, dispatch_id):
+    return shlex.join(["agent-orch", "assistant", "pending-replies", "--composite-stream-id", stream_id,
+                       "--dispatch-id", dispatch_id])
+
+
+def _input_dispatches(conn, stream_id, members):
+    return dict(conn.execute(
+        "SELECT input_identity, dispatch_id FROM v2_assistant_composite_routes "
+        "WHERE stream_id=? AND input_identity IN (SELECT value FROM json_each(?))",
+        (stream_id, json.dumps(members))))
+
+
+def _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation):
+    rows = conn.execute(f"""
+        SELECT r.route_id,r.dispatch_id,r.input_identity,r.route_json,r.route_target,r.route_target_generation
+        FROM v2_assistant_composite_routes r
+        WHERE r.stream_id=? AND {_ORDINARY_INPUT}
+        AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
+                        WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
+                        AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')
+                             IN ('acknowledged','final')))
+        ORDER BY r.created_at,r.rowid""", (stream_id,))
+    return [dict(row) for row in rows if _original_owner(row) == (owner_stream_id, owner_generation)]
+
+
+def _classification_digest(members: list[str], classification: dict, revision: int) -> str:
+    payload = {"members": members, "classification": classification, "revision": revision}
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _pass_view(conn: sqlite3.Connection, stream_id: str, row: dict[str, Any]) -> dict[str, Any]:
+    """Nest the pass key to preserve the top-level RPC correlation id."""
+    return {
+        "request_id": row["request_id"],
+        "revision": row["revision"],
+        "members": json.loads(row["member_ids_json"]),
+        "first_responses": json.loads(row["first_response_json"]),
+        "classification": json.loads(row["classification_json"]),
+        "dispatches": _input_dispatches(conn, stream_id, json.loads(row["member_ids_json"])),
+        "reply_sets": _reply_sets_for_pass_conn(conn, stream_id, row),
+        "created_at": row["created_at"],
+    }
+
+
+def _classification_pass_conn(conn: sqlite3.Connection, stream_id: str, owner_stream_id: str,
+                              owner_generation: str, request_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM v2_assistant_classification_passes "
+        "WHERE stream_id=? AND owner_stream_id=? AND owner_generation=? AND request_id=?",
+        (stream_id, owner_stream_id, owner_generation, request_id)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_generation):
+    row = conn.execute(
+        "SELECT * FROM v2_assistant_classification_passes WHERE stream_id=? "
+        "AND owner_stream_id=? AND owner_generation=? AND state='pending' LIMIT 1",
+        (stream_id, owner_stream_id, owner_generation)).fetchone()
+    return dict(row) if row else None
+
+
+def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False) -> dict[str, dict]:
+    """Normalize each input's exact tags and optional none reason, reusing the
+    tag parser, exclusivity rule and single-line reason validator. Raises on any
+    invalid member so a classify request validates atomically."""
+    import thread_tags
+    kinds = thread_tags.routing_kinds(conn, unavailable=unavailable)
+    classification: dict[str, dict] = {}
+    for input_id, spec in sorted(inputs.items()):
+        if (not isinstance(spec, dict) or set(spec) - {"tags", "none_reason"}
+                or not isinstance(spec.get("tags"), list) or not spec["tags"]):
+            raise ValueError("assistant_classify_tags_invalid")
+        if replay:
+            kinds = [tag.partition(":")[0] for tag in spec["tags"] if isinstance(tag, str)]
+        try:
+            targets = list(dict.fromkeys(thread_tags.parse_tag(v, kinds) for v in spec["tags"]))
+            thread_tags.assert_tag_set(targets)
+        except ValueError as exc:
+            raise ValueError("assistant_classify_tags_invalid") from exc
+        reason = None
+        if "none_reason" in spec:
+            if targets != [thread_tags.NONE]:
+                raise ValueError("assistant_classify_tags_invalid")
+            try:
+                reason = thread_tags.normalize_none_reason(spec["none_reason"])
+            except ValueError as exc:
+                raise ValueError("assistant_classify_tags_invalid") from exc
+        if targets == [thread_tags.NONE] and reason is None:
+            raise ValueError("assistant_classify_none_reason_required")
+        entry: dict[str, Any] = {"tags": sorted(thread_tags.tag_text(t) for t in targets)}
+        if reason is not None:
+            entry["none_reason"] = reason
+        classification[input_id] = entry
+    return classification
+
+
+def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str, owner_stream_id: str,
+                                     owner_generation: str, request_id: str, member_ids: list[str],
+                                     classification: dict, pending_ids: set[str], now: str, deferred=None) -> dict[str, Any]:
+    """Require every landed, unanswered member under the writer lock."""
+    members = sorted(dict.fromkeys(member_ids))
+    digest = _classification_digest(members, classification, 1)
+    submitted_ids = set(member_ids)
+    if submitted_ids != pending_ids:
+        # No partial writes: name what is missing (landed, unclassified) or stale (gone).
+        return {"status": "coverage_mismatch", "pending": sorted(pending_ids),
+                "missing": sorted(pending_ids - submitted_ids),
+                "stale": sorted(submitted_ids - pending_ids)}
+    conn.execute(
+        """INSERT INTO v2_assistant_classification_passes(
+            stream_id,owner_stream_id,owner_generation,request_id,payload_digest,revision,
+            member_ids_json,classification_json,first_response_json,deferred_json,created_at,updated_at
+        ) VALUES (?,?,?,?,?,1,?,?,'{}',?,?,?)""",
+        (stream_id, owner_stream_id, owner_generation, request_id, digest,
+         json.dumps(members, separators=(",", ":")),
+         json.dumps(classification, sort_keys=True, separators=(",", ":"), ensure_ascii=False), deferred, now, now))
+    committed = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
+    return {"status": "committed", "receipt": {"request_id": request_id, "revision": 1,
+            "members": members, "classification": classification}, "pass": _pass_view(conn, stream_id, committed)}
+
+
+def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str, request_id: str,
+                   inputs: dict, actor_stream_id: str, actor_generation: str, unavailable=False) -> dict[str, Any]:
+    """Verify the owner and recover earlier decisions before checking new arrivals."""
+    owner_stream_id, owner_generation = _classification_owner_conn(
+        conn, stream_id, dispatch_id, actor_stream_id, actor_generation)
+    prior = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
+    if prior is not None:
+        # A previously admitted decision remains replayable across mode and
+        # enabled-kind changes. Never use the old key to admit a new decision.
+        try:
+            normalized = _validate_classification_inputs(conn, inputs, replay=True)
+        except ValueError as exc:
+            raise ValueError("assistant_classify_conflict") from exc
+        if prior["payload_digest"] != _classification_digest(sorted(inputs), normalized, 1):
+            raise ValueError("assistant_classify_conflict")
+        return {"status": "replayed", "receipt": {"request_id": request_id, "revision": 1,
+                "members": sorted(inputs), "classification": normalized}, "pass": _pass_view(conn, stream_id, prior)}
+    competing = _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_generation)
+    if competing is not None:
+        return {"status": "superseded", "pass": _pass_view(conn, stream_id, competing)}
+    classification = _validate_classification_inputs(conn, inputs, unavailable=unavailable)
+    pending_ids = {row["input_identity"]
+                   for row in _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation)}
+    return _record_classification_pass_conn(
+        conn, stream_id=stream_id, owner_stream_id=owner_stream_id, owner_generation=owner_generation,
+        request_id=request_id, member_ids=list(inputs), classification=classification,
+        pending_ids=pending_ids, now=_routing_iso_now(),
+        deferred=json.dumps([actor_stream_id, actor_generation]) if unavailable else None)
+
+
+def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str,
+                                 request_id: str, corrections: dict, actor_stream_id: str,
+                                 actor_generation: str, now: str) -> dict[str, Any]:
+    """Revise unanswered decisions while preserving the original request digest."""
+    owner_stream_id, owner_generation = _classification_owner_conn(
+        conn, stream_id, dispatch_id, actor_stream_id, actor_generation)
+    pass_row = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
+    if pass_row is None:
+        raise ValueError("assistant_classify_pass_unknown")
+    members = set(json.loads(pass_row["member_ids_json"]))
+    validated = _validate_classification_inputs(conn, corrections)
+    for member in corrections:
+        if member not in members:
+            raise ValueError("assistant_classify_correction_member_unknown")
+        if _member_answered_conn(conn, stream_id, member):
+            raise ValueError("assistant_classify_correction_member_answered")
+    import thread_tags
+    thread_tags.file_classification(conn, stream_id, validated, actor_stream_id, actor_generation, correction=True)
+    _revise_pass_conn(conn, pass_row, validated, now)
+    updated = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
+    return {"status": "corrected", "pass": _pass_view(conn, stream_id, updated)}
+
+
+def _revise_pass_conn(conn, row, changes, now):
+    classification = json.loads(row["classification_json"])
+    if all(classification[key] == value for key, value in changes.items()):
+        return
+    classification.update(changes)
+    conn.execute(
+        "UPDATE v2_assistant_classification_passes SET classification_json=?, revision=revision+1, updated_at=? "
+        "WHERE stream_id=? AND owner_stream_id=? AND owner_generation=? AND request_id=?",
+        (json.dumps(classification, sort_keys=True, separators=(",", ":"), ensure_ascii=False), now,
+         row["stream_id"], row["owner_stream_id"], row["owner_generation"], row["request_id"]))
+
+
+def sync_pending_correction_conn(conn, subject):
+    """A ledger correction and its outstanding coverage revision share one transaction."""
+    import thread_tags
+    _, stream_id, identity = subject
+    route = conn.execute("SELECT route_target,route_target_generation,route_json "
+                         "FROM v2_assistant_composite_routes WHERE stream_id=? AND input_identity=?",
+                         (stream_id, identity)).fetchone()
+    if not route:
+        return
+    row = _unfinished_pass_for_owner_conn(conn, stream_id, *_original_owner(route))
+    if (not row or identity not in json.loads(row["member_ids_json"])
+            or identity in json.loads(row["first_response_json"])):
+        return
+    live = [ep for ep in thread_tags.episodes(conn, subject) if ep["retired_at"] is None]
+    decision = {"tags": [thread_tags.tag_text((ep["target_kind"], ep["target_id"])) for ep in live]}
+    if len(live) == 1 and live[0]["none_reason"]:
+        decision["none_reason"] = live[0]["none_reason"]
+    _revise_pass_conn(conn, row, _validate_classification_inputs(conn, {identity: decision}), _routing_iso_now())
+
+
+def _requires_classification_conn(conn, route):
+    import thread_tags
+    stream_id = route["stream_id"]
+    if not _ordinary_operator_input_conn(conn, stream_id, route["dispatch_id"]):
+        return False
+    if thread_tags.setting(conn, thread_tags.ENFORCE) == "on":
+        return True
+    frozen = _unfinished_pass_for_owner_conn(conn, stream_id, *_original_owner(route))
+    return bool(frozen and route["input_identity"] in json.loads(frozen["member_ids_json"]))
+
+
+def _ordinary_operator_input_conn(conn, stream_id, dispatch_id):
+    return conn.execute(f"SELECT 1 FROM v2_assistant_composite_routes r "
+                        f"WHERE r.stream_id=? AND r.dispatch_id=? AND {_ORDINARY_INPUT}",
+                        (stream_id, dispatch_id)).fetchone() is not None
+
+
+def _deferred_pending_count_conn(conn: sqlite3.Connection, stream_id: str) -> int:
+    return conn.execute("""
+        SELECT (SELECT count(*) FROM v2_assistant_deferred_tag_filing
+                WHERE stream_id=? AND filed_at IS NULL) +
+               (SELECT coalesce(sum(json_array_length(member_ids_json)),0)
+                FROM v2_assistant_classification_passes WHERE stream_id=? AND deferred_json IS NOT NULL)
+        """, (stream_id, stream_id)).fetchone()[0]
+
+
+def _filing_status_conn(conn, stream_id, *, unavailable=False, desk_binding=None):
+    """Keep a single durable desk warning per outage. Never copy tags or reasons to the notice."""
+    pending = _deferred_pending_count_conn(conn, stream_id)
+    if pending and desk_binding:
+        from outbound_notices import ensure_notice_marker
+        desk = desk_binding(conn)
+        target, generation = desk.get("stream_id"), desk.get("generation")
+        marker = "assistant.filing_warning:" + stream_id
+        if target and generation and not conn.execute("SELECT 1 FROM kv WHERE k=?", (marker,)).fetchone():
+            notice = "filing-deferred:" + conn.execute("SELECT lower(hex(randomblob(16)))").fetchone()[0]
+            body = (f"Thread ledger unavailable. Tag filing deferred ({pending} pending). "
+                    "Continue classifying and replying. Check pending-replies for the current count.")
+            _insert_outbound_notice_conn(
+                conn, notice_id=notice, kind="assistant_filing_deferred", dedupe_key=notice,
+                recipient_stream_id=target, tell_id=notice, body=ensure_notice_marker(notice, body),
+                source_stream_id=stream_id, metadata={"generation": generation})
+            conn.execute("INSERT INTO kv(k,v) VALUES(?,?)", (marker, notice))
+    return {"deferred_filing": unavailable or bool(pending), "deferred_pending": pending}
+
+
+def _defer_publication_tags_conn(conn: sqlite3.Connection, stored: dict[str, Any], tags: Any, *,
+                                 actor_stream_id, actor_generation, tags_present: bool,
+                                 none_reason, none_reason_present: bool, now: str, derived_none=False) -> None:
+    """Validate before saving a filing intent in core storage."""
+    import thread_tags
+    required = thread_tags.setting(conn, thread_tags.REQUIRED) == "on"
+    targets, reason = thread_tags.validate_publication_tags(
+        conn, tags, tags_present=tags_present, none_reason=none_reason,
+        none_reason_present=none_reason_present, required=required and not derived_none, unavailable=True)
+    if targets is not None:
+        conn.execute(
+            "INSERT OR IGNORE INTO v2_assistant_deferred_tag_filing("
+            "stream_id,publication_key,tags_json,none_reason,actor_stream_id,actor_generation,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (stored["stream_id"], stored["publication_key"],
+             json.dumps([thread_tags.tag_text(target) for target in targets], separators=(",", ":")),
+             None if derived_none else reason, actor_stream_id, actor_generation, now))
+
+
+def _reconcile_deferred_tag_filing_conn(conn: sqlite3.Connection, stream_id: str) -> dict[str, Any]:
+    """Project deferred tags once in the caller's transaction without republishing."""
+    import thread_tags
+    # File source decisions before their derived publications. The marker and
+    # all projection changes commit together or remain retryable together.
+    decisions = 0
+    for saved in conn.execute(
+            "SELECT rowid,* FROM v2_assistant_classification_passes "
+            "WHERE stream_id=? AND deferred_json IS NOT NULL ORDER BY created_at,rowid", (stream_id,)).fetchall():
+        actor, generation = json.loads(saved["deferred_json"])
+        inputs = json.loads(saved["classification_json"])
+        thread_tags.file_classification(conn, stream_id, inputs, actor, generation, since=saved["updated_at"])
+        conn.execute("UPDATE v2_assistant_classification_passes SET deferred_json=NULL WHERE rowid=?",
+                     (saved["rowid"],))
+        decisions += len(inputs)
+    rows = conn.execute(
+        "SELECT * FROM v2_assistant_deferred_tag_filing WHERE stream_id=? AND filed_at IS NULL "
+        "ORDER BY created_at,id", (stream_id,)).fetchall()
+    now = _routing_iso_now()
+    for row in rows:
+        pub = conn.execute(
+            "SELECT * FROM v2_assistant_composite_publications WHERE stream_id=? AND publication_key=?",
+            (stream_id, row["publication_key"])).fetchone()
+        if pub is None:
+            raise ValueError("assistant_deferred_publication_missing")
+        subject = ("publication", stream_id, row["publication_key"])
+        if not thread_tags.episodes(conn, subject):
+            stored = dict(pub) | {"duplicate": False, "event": None}
+            reason = row["none_reason"]
+            thread_tags.publication_effects(
+                conn, stored, json.loads(row["tags_json"]), actor=row["actor_stream_id"],
+                generation=row["actor_generation"], is_ack=False, tags_present=True,
+                none_reason=reason, none_reason_present=reason is not None, deferred_at=row["created_at"])
+        conn.execute("UPDATE v2_assistant_deferred_tag_filing SET filed_at=? WHERE id=?", (now, row["id"]))
+    remaining = _deferred_pending_count_conn(conn, stream_id)
+    if not remaining:
+        marker = "assistant.filing_warning:" + stream_id
+        conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='filing_recovered'
+                        WHERE notice_id=(SELECT v FROM kv WHERE k=?) AND delivered_at IS NULL
+                        AND terminal_at IS NULL""", (now, marker))
+        conn.execute("DELETE FROM kv WHERE k=?", (marker,))
+    return {"filed": len(rows) + decisions, "remaining": remaining}
+
+
+def _reply_set_digest(request_id: str, revision: int, tags: list[str], members: list[str]) -> str:
+    """Bind a selector to the current revision, exact tags and remaining members."""
+    payload = {"request_id": request_id, "revision": int(revision),
+               "tags": sorted(tags), "members": sorted(members)}
+    return "rs-" + hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:40]
+
+
+def _reply_sets_for_pass_conn(conn: sqlite3.Connection, stream_id: str,
+                              pass_row: dict[str, Any]) -> list[dict[str, Any]]:
+    """One reply set per still-unanswered tag set in a pass: its tags, sorted
+    unanswered members and digest. ``none`` and ``general_question`` sets are
+    splittable, so the caller may also claim an explicit subset of their members."""
+    classification = json.loads(pass_row["classification_json"])
+    groups: dict[tuple, list[str]] = {}
+    receipts = json.loads(pass_row["first_response_json"])
+    for member in json.loads(pass_row["member_ids_json"]):
+        if member in receipts:
+            continue
+        groups.setdefault(tuple(sorted(classification.get(member, {}).get("tags", []))), []).append(member)
+    out = []
+    anchors = _input_dispatches(conn, stream_id, [min(group) for group in groups.values()])
+    for tags, group in groups.items():
+        members = sorted(group)
+        anchor = members[0]
+        dispatch = anchors[anchor]
+        digest = _reply_set_digest(pass_row["request_id"], pass_row["revision"], list(tags), members)
+        common = ["agent-orch", "assistant", "publish", "--composite-stream-id", stream_id,
+                  "--dispatch-id", dispatch, "--reply-to-message-id", anchor, "--reply-set", digest,
+                  "--request-id"]
+        key = "publish:" + dispatch
+        out.append({
+            "tags": list(tags), "members": members, "splittable": tags in {("none",), ("general_question",)},
+            "digest": digest,
+            "ack_command": shlex.join([*common, key + ":ack", "--publish-kind", "status",
+                                       "--response-state", "acknowledged", "--message", "<acknowledgment>"]),
+            "final_command": shlex.join([*common, key, "--publish-kind", "prose", "--response-state", "final",
+                                         "--owes", "none", "--message", "<final answer>"]),
+        })
+    return out
+
+
+def _resolve_first_reply_conn(conn, stream_id, payload, tags, tags_present):
+    """Resolve a fresh, direct publication under the writer lock. Frozen sets
+    remain binding even when new intake has been switched to compatibility mode.
+    """
+    import thread_tags
+    anchor = payload["reply_to_message_id"]
+    dispatch = payload["dispatch_id"]
+    selector = payload.get("reply_set")
+    explicit = payload.get("reply_to_message_ids")
+    covered = explicit if explicit is not None else [anchor]
+    if anchor not in covered:
+        raise ValueError("assistant_publish_reply_unverified")
+    route = conn.execute("SELECT route_target,route_target_generation,route_json,delivery_state "
+                         "FROM v2_assistant_composite_routes WHERE stream_id=? AND dispatch_id=?",
+                         (stream_id, dispatch)).fetchone()
+    if not route:
+        raise ValueError("assistant_publish_reply_unverified")
+    owner = _original_owner(route)
+    ordinary = _ordinary_operator_input_conn(conn, stream_id, dispatch)
+    answered = _member_answered_conn(conn, stream_id, anchor)
+    enforcing = thread_tags.setting(conn, thread_tags.ENFORCE) == "on"
+    frozen = _unfinished_pass_for_owner_conn(conn, stream_id, *owner)
+    if not enforcing and not frozen and not selector:
+        return explicit, None
+    if enforcing and route["delivery_state"] != "landed":
+        raise ValueError("assistant_publish_reply_uncovered")
+    if ordinary and answered and payload.get("response_state") == "acknowledged":
+        raise ValueError("assistant_publish_reply_uncovered")
+    if not ordinary or answered:
+        if selector:
+            raise ValueError("assistant_publish_reply_set_unknown")
+        # A final following an acknowledgment cannot smuggle an unanswered
+        # member past first-reply coverage. Excluded flows remain independent.
+        if len(covered) > 1 and (not ordinary or not all(
+                _member_answered_conn(conn, stream_id, mid) for mid in covered)):
+            raise ValueError("assistant_publish_reply_uncovered")
+        return explicit, None
+    if not frozen or anchor not in json.loads(frozen["member_ids_json"]):
+        if enforcing or selector:
+            raise ValueError("assistant_publish_classification_required")
+        if frozen and set(covered).intersection(json.loads(frozen["member_ids_json"])):
+            raise ValueError("assistant_publish_reply_uncovered")
+        return explicit, None
+
+    if payload.get("response_state") not in {"acknowledged", "final"} and payload["publish_kind"] != "result":
+        raise ValueError("assistant_publish_reply_incomplete")
+    group = next((g for g in _reply_sets_for_pass_conn(conn, stream_id, frozen) if anchor in g["members"]), None)
+    if group is None or selector and selector != group["digest"]:
+        raise ValueError("assistant_publish_reply_set_unknown")
+    if selector:
+        if "reply_subset" in payload and not group["splittable"]:
+            raise ValueError("assistant_publish_reply_incomplete")
+        covered = payload.get("reply_subset", group["members"])
+    if anchor not in covered or not set(covered).issubset(group["members"]):
+        raise ValueError("assistant_publish_reply_uncovered")
+    if not group["splittable"] and set(covered) != set(group["members"]):
+        raise ValueError("assistant_publish_reply_incomplete")
+    eligible = {r["input_identity"] for r in _pending_ordinary_inputs_conn(conn, stream_id, *owner)}
+    if not set(covered).issubset(eligible):
+        raise ValueError("assistant_publish_reply_uncovered")
+    if tags_present:
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            raise ValueError("assistant_publish_tags_invalid")
+        if sorted(set(tags)) != group["tags"]:
+            raise ValueError("assistant_publish_reply_tags_conflict")
+    return covered if selector else explicit, group["tags"]
 
 
 def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication_key, dispatch_id, reply_to_message_id,
@@ -739,15 +1306,19 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
         if any(json.loads(row["canonical_payload_json"]).get("response_state") == "final"
                for row in previous_finals):
             raise ValueError("assistant_direct_final_already_published")
-    # Dispatch batching: one final may also close the caller's other open
-    # dispatches it lists; each keeps its own row, pointing at this event.
+    # Dispatch batching: one visible reply covers the caller's other open
+    # dispatches it lists; each keeps its own row, pointing at this event. A
+    # final prose closes each member; a combined acknowledgment records each
+    # member's ack receipt and leaves its final free.
+    combined_ack = _direct_acknowledgment(
+        direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id)
     closing: list[dict[str, Any]] = []
     if reply_to_message_ids is not None:
         if reply_to_message_id not in reply_to_message_ids:
             raise ValueError("assistant_publish_reply_unverified")
         others = [i for i in dict.fromkeys(reply_to_message_ids) if i != reply_to_message_id]
         if others:
-            if not (direct_single_final and publish_kind == "prose"):
+            if not (direct_single_final and publish_kind == "prose") and not combined_ack:
                 raise ValueError("assistant_publish_reply_unverified")
             from store_host_transfer import successor
             open_inputs = {
@@ -792,11 +1363,13 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
         ),
     )
     for member in closing:
+        member_kind, member_state = ("status", "acknowledged") if combined_ack else ("prose", "final")
+        member_key = "publish:" + member["dispatch_id"] + (":ack" if combined_ack else "")
         member_payload = {
             "composite_stream_id": stream_id, "dispatch_id": member["dispatch_id"],
             "reply_to_message_id": member["input_identity"],
             "reply_to_question_id": member["reply_to_question_id"],
-            "publish_kind": "prose", "response_state": "final",
+            "publish_kind": member_kind, "response_state": member_state,
             "merged_into_publication_key": publication_key,
         }
         member_json = json.dumps(member_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -805,16 +1378,18 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
                 publication_key,stream_id,payload_digest,canonical_payload_json,dispatch_id,
                 reply_to_message_id,reply_to_question_id,publish_kind,attachment_ids_json,
                 evidence_refs_json,event_id,created_at,merged_into_event_id
-            ) VALUES (?,?,?,?,?,?,?,'prose','[]','[]',?,?,?)""",
-            ("publish:" + member["dispatch_id"], stream_id,
+            ) VALUES (?,?,?,?,?,?,?,?,'[]','[]',?,?,?)""",
+            (member_key, stream_id,
              hashlib.sha256(member_json.encode("utf-8")).hexdigest(), member_json,
              member["dispatch_id"], member["input_identity"], member["reply_to_question_id"],
-             event_id, stamp, event_id),
+             member_kind, event_id, stamp, event_id),
         )
-        conn.execute(
-            "UPDATE v2_assistant_composite_routes SET answered_by_event_id=?, updated_at=? "
-            "WHERE stream_id=? AND dispatch_id=?", (event_id, stamp, stream_id, member["dispatch_id"]),
-        )
+        if not combined_ack:
+            # Only a final closes the dispatch; an acknowledgment leaves it open.
+            conn.execute(
+                "UPDATE v2_assistant_composite_routes SET answered_by_event_id=?, updated_at=? "
+                "WHERE stream_id=? AND dispatch_id=?", (event_id, stamp, stream_id, member["dispatch_id"]),
+            )
     for attachment in event.get('attachments') or []:
         conn.execute("INSERT INTO v2_attachment_refs(owner_kind,owner_id,stream_id,upload_id,blob_sha) VALUES ('publication',?,?,?,?)",
             (publication_key, stream_id, attachment['upload_id'], attachment['key']))
@@ -822,7 +1397,7 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
         "SELECT * FROM v2_assistant_composite_publications WHERE publication_key=?", (publication_key,),
     ).fetchone())
     stored.update({"event": dict(event) | {"daemon_seq": event_id}, "duplicate": False,
-                   "closed_dispatch_ids": [member["dispatch_id"] for member in closing]})
+                   "closed_dispatch_ids": [] if combined_ack else [member["dispatch_id"] for member in closing]})
     return stored
 
 
@@ -1735,7 +2310,7 @@ class _RoutingStoreMixin:
         predispatch_only: bool = False,
         decision_observation: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        """``direct_batch(open_dispatches) -> (route_payload, batched_into_dispatch_id)``
+        """``direct_batch(open_dispatches, enforcing) -> (route_payload, batched_into_dispatch_id)``
         builds a direct route's payload from the target's other open dispatches
         inside this transaction, so membership and resolution commit together.
         ``predispatch_only`` refuses retention once any dispatch/delivery was allocated.
@@ -1776,11 +2351,17 @@ class _RoutingStoreMixin:
                 payload = route_payload
                 batched_into = None
                 if direct_batch is not None:
+                    import thread_tags
+                    from v2_runtime import primary_assistant_name
+                    binding = self._assistant_mirror_binding.get(row["stream_id"])
+                    enforcing = bool(binding and binding[4] == primary_assistant_name()
+                                     and thread_tags.setting(conn, thread_tags.ENFORCE) == "on")
+                    find_open = _pending_ordinary_inputs_conn if enforcing else _open_direct_dispatches_conn
                     payload, batched_into = direct_batch([
-                        item for item in _open_direct_dispatches_conn(
+                        item for item in find_open(
                             conn, row["stream_id"], route_target, route_target_generation)
                         if item["route_id"] != route_id
-                    ])
+                    ], enforcing)
                 prior_payload = json.loads(row["route_json"] or "{}")
                 merged_payload = dict(payload) if payload is not None else dict(prior_payload)
                 origin = prior_payload.get("direct_binding_origin")
@@ -1872,6 +2453,48 @@ class _RoutingStoreMixin:
             ).fetchone()
             return dict(row) if row is not None else None
         return await self.submit(_op)
+
+    async def assistant_pending_replies(
+        self, *, stream_id: str, dispatch_id: str, actor_stream_id: str, actor_generation: str,
+        defer_tag_filing=False,
+    ) -> dict[str, Any]:
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            owner_stream_id, owner_generation = _classification_owner_conn(
+                conn, stream_id, dispatch_id, actor_stream_id, actor_generation)
+            pending = _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation)
+            pending_ids = [row["input_identity"] for row in pending]
+            unfinished = _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_generation)
+            # Acknowledged passes with open finals stay discoverable for owed
+            # handoff and post-rebind recovery.
+            finals_open = _finals_open_passes_conn(conn, stream_id, owner_stream_id, owner_generation)
+            import thread_tags
+            base = {"dispatch_id": dispatch_id, "owner": [owner_stream_id, owner_generation],
+                    "mode": thread_tags.setting(conn, thread_tags.ENFORCE),
+                    "enabled_tags": [*thread_tags.routing_kinds(conn, unavailable=defer_tag_filing), "none"],
+                    "dispatches": {r["input_identity"]: r["dispatch_id"] for r in pending},
+                    "recovery_command": pending_replies_command(stream_id, dispatch_id),
+                    "finals_open_passes": finals_open,
+                    **_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing)}
+            if unfinished is None:
+                if pending_ids:
+                    key = "classify:" + pending[0]["dispatch_id"]
+                    base["classify_command"] = shlex.join([
+                        "agent-orch", "assistant", "classify", "--composite-stream-id", stream_id,
+                        "--dispatch-id", dispatch_id, "--request-id", key, "--inputs-json", "-"])
+                return {**base, "unfinished_pass": None, "pending_inputs": pending_ids}
+            members = json.loads(unfinished["member_ids_json"])
+            member_set = set(members)
+            answered = sorted(json.loads(unfinished["first_response_json"]))
+            answered_set = set(answered)
+            return {
+                **base,
+                "unfinished_pass": {
+                    **_pass_view(conn, stream_id, unfinished), "answered": answered,
+                    "remaining": [m for m in members if m not in answered_set],
+                },
+                "later_arrivals": [i for i in pending_ids if i not in member_set],
+            }
+        return await self.read_feature(_op)
 
     async def authorize_assistant_composite_dispatch(
         self, *, stream_id: str, dispatch_id: str, actor: str, generation: str,
@@ -1994,6 +2617,9 @@ class _RoutingStoreMixin:
         proactive_binding_name: str | None = None,
         proactive_env_binding: dict[str, str] | None = None,
         reply_to_message_ids: list[str] | None = None,
+        reply_set: str | None = None,
+        defer_tag_filing: bool = False,
+        desk_binding=None,
         owed_flags: dict | None = None,
         owed_authorize=None,
         thread_tags_enabled: bool = False,
@@ -2018,7 +2644,29 @@ class _RoutingStoreMixin:
                 saved_payload, saved_event = canonical_payload, event
                 prior = conn.execute("SELECT canonical_payload_json FROM v2_assistant_composite_publications "
                                      "WHERE publication_key=?", (publication_key,)).fetchone()
+                # Reuse saved membership on an authenticated retry, including after corrections.
+                effective_reply_ids = reply_to_message_ids
+                derived_tags = None
                 prior_payload = json.loads(prior[0]) if prior else None
+                if prior is None and direct_single_final and (thread_tags_enabled or defer_tag_filing):
+                    effective_reply_ids, derived_tags = _resolve_first_reply_conn(
+                        conn, stream_id, canonical_payload, tags, tags_present)
+                if reply_set:
+                    # Persist the full membership alongside the selector. On a retry
+                    # reuse exactly that expansion, then compare the complete payload.
+                    if prior_payload is not None:
+                        effective_reply_ids = prior_payload.get("reply_to_message_ids")
+                    if effective_reply_ids is not None:
+                        saved_payload = dict(saved_payload, reply_to_message_ids=effective_reply_ids)
+                        saved_event = dict(event, reply_to_message_ids=effective_reply_ids,
+                                           raw=dict(event["raw"], reply_to_message_ids=effective_reply_ids))
+                if derived_tags or prior_payload and "classification_digest" in prior_payload:
+                    normalized = (sorted(set(tags)) if isinstance(tags, list) and
+                                  all(isinstance(t, str) for t in tags) else tags)
+                    intent = json.dumps([normalized, none_reason, owed_flags], sort_keys=True, separators=(",", ":"))
+                    saved_payload = dict(saved_payload, classification_digest=hashlib.sha256(intent.encode()).hexdigest())
+                publication_tags = derived_tags or tags
+                derived_none = derived_tags == ["none"]
                 strip_fields = (prior_payload is not None and not ({"note_type", "ref"} & prior_payload.keys())) if prior else not strict
                 if proactive_binding_name is not None and strip_fields:
                     from strict_publication import NOTE_FIELDS
@@ -2039,27 +2687,47 @@ class _RoutingStoreMixin:
                     proactive_binding_name=proactive_binding_name,
                     proactive_env_binding=proactive_env_binding,
                     strict_publication=strict,
-                    reply_to_message_ids=reply_to_message_ids,
+                    reply_to_message_ids=effective_reply_ids,
                 )
                 from assistant_owed import publication_effects
-                if owed_authorize is not None and (owed_flags or {}).keys() & {"owes", "closes"}:
+                # A former desk retains direct dispatch authority. A declaration
+                # of no work and an immutable replay make no owed mutation.
+                no_work = (direct_single_final and publish_kind == "prose"
+                           and canonical_payload.get("response_state") == "final"
+                           and owed_flags == {"owes": "none"})
+                if owed_authorize is not None and owed_flags and not no_work and not stored["duplicate"]:
                     owed_authorize(conn)
-                stored.update(publication_effects(conn,stream_id,publication_key,canonical_payload,
+                stored.update(publication_effects(conn,stream_id,publication_key,saved_payload,
                     owed_flags or {},actor_stream_id,actor_generation,duplicate=stored.get("duplicate",False)))
                 if thread_tags_enabled:
                     stored.update(thread_tags.publication_effects(
-                        conn, stored, tags, actor=actor_stream_id, generation=actor_generation,
+                        conn, stored, publication_tags, actor=actor_stream_id, generation=actor_generation,
                         is_ack=_direct_acknowledgment(
                             direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
-                        tags_present=tags_present, none_reason=none_reason,
-                        none_reason_present=none_reason_present,
+                        tags_present=tags_present or bool(derived_tags), none_reason=none_reason,
+                        none_reason_present=none_reason_present, derived_none=derived_none,
                     ))
+                elif defer_tag_filing and not stored["duplicate"]:
+                    _defer_publication_tags_conn(
+                        conn, stored, publication_tags, actor_stream_id=actor_stream_id,
+                        actor_generation=actor_generation, tags_present=tags_present or bool(derived_tags),
+                        derived_none=derived_none, none_reason=none_reason, none_reason_present=none_reason_present,
+                        now=_routing_iso_now())
+                if thread_tags_enabled or defer_tag_filing:
+                    if effective_reply_ids or "classification_digest" in saved_payload:
+                        stored["reply_to_message_ids"] = effective_reply_ids or [reply_to_message_id]
+                    if direct_single_final and not stored["duplicate"]:
+                        _record_pass_response_conn(conn, stream_id, stored, saved_payload)
+                    stored.update(_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing,
+                                                       desk_binding=desk_binding))
                 conn.commit()
                 return stored
             except thread_tags.PublicationTagsRequired:
                 # Roll back all publication effects. Keep the safe attempt record
                 # on this same writer turn before the caller receives the refusal.
                 conn.rollback()
+                if defer_tag_filing:
+                    raise
                 with conn:
                     thread_tags.record_publication_refusal(
                         conn, publication_key=publication_key, stream_id=stream_id,

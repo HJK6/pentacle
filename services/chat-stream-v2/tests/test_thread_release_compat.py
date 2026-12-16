@@ -134,7 +134,8 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
     with daemon(tmp_path) as (restarted, cli):
         first_wire, first_after_restart = dispatch(restarted, "first-after-restart")
         assert "--tag" in first_wire
-        cli(*publish_args(first_after_restart, "first-after-restart", "After restart"), "--tag", "none")
+        cli(*publish_args(first_after_restart, "first-after-restart", "After restart"),
+            "--tag", "none", "--none-reason", "No work lane applies")
         for setting in ("thread.tags.required", "thread.filing.enabled"):
             assert cli("thread-ledger", "setting", "get", setting, "--json")["value"] == "on"
             cli("thread-ledger", "setting", "set", setting, "off", "--json")
@@ -167,7 +168,8 @@ def test_text_publication_new_tags_and_reason_over_real_socket(tmp_path):
 
 @pytest.mark.parametrize("command", ["send-file", "send-image", "send-design-link"])
 def test_file_publication_tags_over_real_socket(tmp_path, monkeypatch, capsys, command):
-    _assert_file_publication_tags(tmp_path, monkeypatch, capsys, command, ["none"], None)
+    # A none file publication now carries an explicit reason (enforced regime).
+    _assert_file_publication_tags(tmp_path, monkeypatch, capsys, command, ["none"], "No work lane applies")
 
 
 @pytest.mark.parametrize("command", ["send-file", "send-image", "send-design-link"])

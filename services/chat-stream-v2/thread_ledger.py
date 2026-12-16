@@ -6,12 +6,16 @@ from contextlib import ExitStack
 import json
 import logging
 import sqlite3
+from typing import Any
 
 from retention import RetentionError
 from server import VerbError
 from store import FeatureReadTimeout
 import store_host_transfer
-from store_routing import _assistant_actor_conn
+from store_routing import (
+    _assistant_actor_conn, _classify_conn, _correct_classification_conn, _filing_status_conn,
+    _reconcile_deferred_tag_filing_conn, _routing_iso_now,
+)
 from store_work_index import effective_membership_ids_conn
 from thread_filing import (
     SOURCES, SPEC_CHANGES, initialize_notice_cursor, message_entry, read_page, source_cutoff,
@@ -537,6 +541,62 @@ class ThreadLedger:
     async def write(self, fn):
         return await self.store.submit(fn)
 
+    async def record_assistant_classification(
+        self, *, stream_id: str, dispatch_id: str, request_id: str, inputs: dict,
+        actor_stream_id: str, actor_generation: str, defer_tag_filing=False, desk_binding=None,
+    ) -> dict[str, Any]:
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = _classify_conn(
+                    conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
+                    inputs=inputs, actor_stream_id=actor_stream_id, actor_generation=actor_generation,
+                    unavailable=defer_tag_filing)
+                if result["status"] == "committed" and not defer_tag_filing:
+                    tags.file_classification(conn, stream_id, result["pass"]["classification"],
+                                                    actor_stream_id, actor_generation)
+                result.update(_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing,
+                                                  desk_binding=desk_binding))
+                conn.commit()
+                return result
+            except BaseException:
+                conn.rollback()
+                raise
+        return await self.write(_op)
+
+    async def correct_assistant_classification(
+        self, *, stream_id: str, dispatch_id: str, request_id: str, corrections: dict,
+        actor_stream_id: str, actor_generation: str,
+    ) -> dict[str, Any]:
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = _correct_classification_conn(
+                    conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
+                    corrections=corrections, actor_stream_id=actor_stream_id,
+                    actor_generation=actor_generation, now=_routing_iso_now())
+                result.update(_filing_status_conn(conn, stream_id))
+                conn.commit()
+                return result
+            except BaseException:
+                conn.rollback()
+                raise
+        return await self.write(_op)
+
+    async def reconcile_deferred_tag_filing(self, *, stream_id: str) -> dict[str, Any]:
+        """Replay tag intents captured during a ledger outage, once the ledger is
+        back. Called after a successful ledger initialization."""
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = _reconcile_deferred_tag_filing_conn(conn, stream_id)
+                conn.commit()
+                return result
+            except BaseException:
+                conn.rollback()
+                raise
+        return await self.write(_op)
+
     async def initialize(self):
         def initialize_tables(conn):
             with conn:
@@ -551,13 +611,16 @@ class ThreadLedger:
                 initialize_notice_cursor(conn)
                 if tags.setting(conn, tags.FILING) == "on":
                     tags.ensure_filing_started(conn)
-                suffix = tags.TAG_ARGUMENT if tags.setting(conn, tags.REQUIRED) == "on" else ""
+                suffix = tags.tag_argument(conn)
             self.store.no_reply_final_suffix = suffix
             self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
         try:
             await self.write(initialize_tables)
             if self.shadow is not None:
                 await self.shadow.start(self)
+            # Do not admit newer ledger corrections until pending projections commit.
+            if self.composite_stream is not None:
+                await self.reconcile_deferred_tag_filing(stream_id=self.composite_stream)
             self.available = True
         except Exception as exc:
             self.init_error = f"{type(exc).__name__}: {exc}"
@@ -683,19 +746,50 @@ class ThreadLedger:
                 entry = _find_subject(conn, args, role, actor, correcting=True,
                                       questions_path=self.questions_path)
                 target = tags.parse_tag(args.get("tag"), tags.setting(conn, tags.KINDS).split(","))
+                if action == "tag.add" and target == tags.GENERAL_QUESTION and any(
+                        not tags.is_exclusive(live) for live in tags.live_tags(conn, entry.subject)):
+                    # general_question may not join a work set; reclassify by removing the work tags first.
+                    raise ValueError("thread_tag_invalid")
+                primary_subject = (entry.subject[0] in {"operator_message", "publication"}
+                                   and entry.subject[1] == self.composite_stream)
+                require_reason = primary_subject and tags.setting(conn, tags.REQUIRED) == "on"
                 none_reason = None
-                if "none_reason" in args:
-                    if action != "tag.add" or target != tags.NONE:
+                if action == "tag.add":
+                    if target == tags.NONE and require_reason and "none_reason" not in args:
+                        raise ValueError("thread_tag_none_reason_required")
+                    # A reason is a none decision; it rides only with none itself.
+                    if "none_reason" in args and target != tags.NONE:
                         raise ValueError("thread_tag_invalid")
-                    none_reason = tags.normalize_none_reason(args["none_reason"])
+                    if "none_reason" in args:
+                        none_reason = tags.normalize_none_reason(args["none_reason"])
+                else:
+                    # Removing the last live tag collapses the subject to none, so
+                    # under required tagging it carries a none decision and needs a
+                    # nonblank reason (atomic refusal without one). A reason on a
+                    # non-collapsing removal has nowhere to land, so reject it.
+                    live = tags.live_tags(conn, entry.subject)
+                    collapses = target in live and len(live) == 1
+                    if "none_reason" in args:
+                        if not collapses:
+                            raise ValueError("thread_tag_invalid")
+                        none_reason = tags.normalize_none_reason(args["none_reason"])
+                    if collapses and require_reason and none_reason is None:
+                        raise ValueError("thread_tag_none_reason_required")
                 row = tags.apply_tag(conn, entry, target, action.split(".")[1],
                                      origin="correction", actor=actor, generation=generation,
                                      none_reason=none_reason)
+                if primary_subject and entry.subject[0] == "operator_message" and row:
+                    from store_routing import sync_pending_correction_conn
+                    sync_pending_correction_conn(conn, entry.subject)
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
                 value = tags.set_setting(conn, name, args.get("value"))
-                return {"name": name, "value": value, "text": f"{name} {value}"}
+                text = f"{name} {value}"
+                if name == tags.ENFORCE:
+                    text += (" — classify pending inputs before first reply" if value == "on" else
+                             " — compatibility mode for new inputs. Drain existing passes with pending-replies.")
+                return {"name": name, "value": value, "text": text}
             reached, paused = progress(conn)
             heading = progress_text(reached, paused)
             result = {"reached": reached, "paused": paused}
@@ -797,8 +891,8 @@ class ThreadLedger:
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
                     result = operation(conn)
-                if action == "setting.set" and result["name"] == tags.REQUIRED:
-                    self.store.no_reply_final_suffix = tags.TAG_ARGUMENT if result["value"] == "on" else ""
+                if action == "setting.set" and result["name"] in {tags.REQUIRED, tags.KINDS}:
+                    self.store.no_reply_final_suffix = tags.tag_argument(conn)
                 if action == "setting.set" and result["name"] == tags.FILING:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result

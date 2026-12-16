@@ -89,6 +89,9 @@ from store_work_lane_episodes import WorkLaneEpisodesStoreMixin
 from store_screen_lease import SCREEN_LEASE_DDL, ScreenLeaseStoreMixin, release_holder_conn
 from store_external_work import EXTERNAL_WORK_DDL, _ExternalWorkStoreMixin
 from store_routing import (
+    ASSISTANT_CLASSIFICATION_PASSES_DDL,
+    ASSISTANT_CLASSIFICATION_PASSES_OWNER_INDEX_DDL,
+    ASSISTANT_DEFERRED_TAG_FILING_DDL,
     ASSISTANT_COMPOSITE_LANES_DDL,
     ASSISTANT_COMPOSITE_OPERATIONS_DDL,
     ASSISTANT_COMPOSITE_PUBLICATIONS_DDL,
@@ -3584,7 +3587,20 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute(ASSISTANT_COMPOSITE_OPERATIONS_DDL)
             conn.execute(ASSISTANT_COMPOSITE_TERMINAL_REPORTS_DDL)
             conn.execute(ASSISTANT_COMPOSITE_QUESTION_BRIDGES_DDL)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_assistant_reply_input "
+                         "ON v2_assistant_composite_publications(stream_id, reply_to_message_id)")
+            conn.execute(ASSISTANT_CLASSIFICATION_PASSES_DDL)
+            conn.execute(ASSISTANT_CLASSIFICATION_PASSES_OWNER_INDEX_DDL)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_assistant_open_passes ON "
+                         "v2_assistant_classification_passes(stream_id,state) WHERE state IN ('pending','acknowledged')")
+            conn.execute(ASSISTANT_DEFERRED_TAG_FILING_DDL)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_assistant_filing_pending "
+                         "ON v2_assistant_deferred_tag_filing(stream_id) WHERE filed_at IS NULL")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_assistant_classification_pending "
+                         "ON v2_assistant_classification_passes(stream_id) WHERE deferred_json IS NOT NULL")
             conn.execute(VOICE_ANSWER_BINDINGS_DDL)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_assistant_voice_input "
+                         "ON v2_voice_answer_bindings(stream_id,input_identity)")
             conn.execute(VOICE_ANSWER_ACKS_DDL)
             if "route_target_generation" not in {
                 r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_composite_routes)")
@@ -4562,6 +4578,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 final += self.no_reply_final_suffix
             body = (f"No reply was published for dispatch {dispatch_id}.\n"
                     f"Message: {str(route['body'] or '')[:80]}\nAcknowledgment: {ack}\nFinal: {final}")
+            from store_routing import _requires_classification_conn, pending_replies_command
+            if (self._assistant_mirror_binding[composite_stream_id][4] == primary_assistant_name()
+                    and _requires_classification_conn(conn, route)):
+                body = (f"No reply was published for dispatch {dispatch_id}. Recover pending replies now.\n"
+                        + pending_replies_command(composite_stream_id, dispatch_id))
             _insert_outbound_notice_conn(conn, notice_id=notice_id, kind="dispatch_no_reply",
                                          dedupe_key=notice_id, recipient_stream_id=source_stream_id,
                                          tell_id=notice_id, body=ensure_notice_marker(notice_id, body))

@@ -79,7 +79,9 @@ def publish_url(url, operation_id, ref, *, command=_command, verify=verify_front
     try:
         published = command(["assistant", "publish", "--proactive", "--request-id", operation_id + "-url",
             "--composite-stream-id", composite, "--publish-kind", "prose", "--note-type", "problem",
-            "--ref", ref, "--tag", "none", "--message", url])
+            "--ref", ref, "--tag", "none",
+            "--none-reason", "Operator login has no work target",
+            "--message", url])
         if published.get("type") != "assistant.publish.ok" or not published.get("publication_key"):
             raise AccountError("operator_delivery_failed")
     except AccountError as exc:

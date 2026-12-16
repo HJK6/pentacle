@@ -15,18 +15,26 @@ and `issue` means an operator-reported problem with a product or delivered
 work. These three tags take no ID and can join other tags. Follow-up messages
 use the places they continue.
 
-`none` is exclusive. Use `--tag none --none-reason "Missing an intake lane"`
-to flag a missing place with a single line of at most 200 characters. Plain
-`none` is still valid. The reason stays in the explicitly tagged episode,
-so the publication and its inherited operator tags count as one flag.
+When enabled, `general_question` stands alone for a knowledge question
+unrelated to existing work. It takes no ID. A question about work keeps
+that work's tags.
+
+Use `none` alone for an input with no suitable target. Each classification
+and every new required primary assistant `none` decision needs a nonblank
+reason on one line of at most 200 characters. Use `none_reason` in a
+classification or `--tag none --none-reason "Missing an intake lane"` on
+a publication. Omit private details and links. A derived reply reuses the
+original reasons without duplicating the flags.
+
 The daemon stores well-formed targets and reports
 unresolved goals and lanes. An unavailable work index makes
 `tags_unresolved` null. A retry returns the current live tags for that
 publication, including any corrections, and keeps the original publish key
 and payload rules.
 
-A reply passes supplied tags to the operator messages it answers. Real targets
-join existing real targets. An untagged operator message can receive `none`.
+Classified sources retain their own decisions. For other replies, real
+targets join existing real targets. An untagged operator message can
+receive `none`.
 For a direct chat, the daemon tags a landed operator message using the seat's
 assignment when it files the entry. It finds the first turn-final reply
 following the proven input in the same seat session and provider transcript.
@@ -52,7 +60,10 @@ episode and records a new setter and time.
 Direct corrections accept the same enabled tag kinds. A corrective
 `tag add --tag none --none-reason TEXT` can create or update a flag. A changed
 reason retires the old episode and keeps its history. Adding a real tag
-resolves the flag, and removing the last real target gives plain `none`.
+resolves the flag. When removing the last required primary assistant tag,
+include `--none-reason TEXT` with `tag remove`. A correction to an unanswered
+input invalidates its pending reply commands. Refresh them with
+[`pending-replies`](assistant.md#dispatch-batching).
 
 ## Read the ledger
 
@@ -585,10 +596,14 @@ agent-orch thread-ledger rebuild
 on the next request. Settings persist across restarts. `thread.tags.kinds`
 defaults to `goal,lane` and accepts a comma-separated list. Custom kinds accept
 IDs of 1–128 letters, digits, underscores, hyphens, dots or colons.
-To enable bare kinds, read the existing value and append `management,idea,issue`
-without dropping any other configured kinds. Existing explicit ID forms
-continue to work. Install compatible daemon and CLI releases and verify the
-current front desk has the updated help before delivering the new instruction.
+Install compatible daemon and CLI releases and update automated publishers
+before enabling new kinds. Append `management,idea,issue,general_question`
+as needed to the existing list, preserving configured kinds. Verify the
+current desk has the new help. Set `thread.first_reply_enforcement` to `on`
+to require classified first replies on the primary assistant. It defaults
+to `off`. Routing continues during a ledger outage. A desk warning and the
+`deferred_pending` count track work until healthy startup reconciles it.
+Corrections wait for recovery.
 
 The outbox advances up to 200 raw records per source per pass and checks up
 to 200 waiting replies and 200 waiting answers. An idle pass checks on the
@@ -677,24 +692,25 @@ WHERE r.refused_at >= :start_utc AND r.refused_at < :end_utc
 ORDER BY r.refused_at, r.id;
 ```
 
-Household reminders and account login links explicitly publish with `--tag
+Household reminders and account login links supply a short reason and publish with `--tag
 none`. A refusal is reported to the front desk and logs its error code. If a
 tagged retry cannot clear a live refusal, switch `thread.tags.required` off
 while the front desk investigates. Filing can continue.
 
 ## Rollback
 
-If the new tags cause a publication refusal, the front desk can use existing
-goal, lane or plain `none` tags and use the requirement switch as needed.
+Set `thread.first_reply_enforcement` to `off` first. New inputs outside a
+frozen pass use the previous reply behavior. Drain existing passes with
+`pending-replies`, verify zero deferred filings and preserve replayable
+receipts. Keep the receipt-aware reader through the replay window.
 Keep the compatible daemon, CLI and enabled kinds in place until a reviewed
 restoration of the prior tagging instruction is confirmed delivered to the
 current front desk binding. Confirm its help and the daemon's guideline
 delivery record for that same binding before restoring earlier settings or
 binaries. The additive tag data stays in the ledger.
 
-Switch off the requirement and filing first. Withdraw the instruction that
+Before retiring tagging altogether, switch off the requirement and filing. Withdraw the instruction that
 asks the front desk to tag publications. Wait for both lists in the audit to
 empty before restoring a release that does not accept the `tags` field. A
-dispatch stays open until its final publication. A no-reply notice stays open
-until delivery or cancellation, even after its dispatch's final publication.
+dispatch stays open until its final publication. A classified first response cancels any queued no-reply notice for each covered dispatch.
 The old daemon leaves the additive tables and all source records intact.

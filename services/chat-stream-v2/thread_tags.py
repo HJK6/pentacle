@@ -20,6 +20,8 @@ from _shared.work_goals import EPIC_ID, LANE_ID
 
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
+# Turning this off drains frozen passes and restores compatibility for new input.
+ENFORCE = "thread.first_reply_enforcement"
 FILING = "thread.filing.enabled"
 DELIVERY_SHADOW = "thread.delivery.shadow.enabled"
 REQUEST_DELIVERY = "thread.delivery.request.enabled"
@@ -42,7 +44,7 @@ CHECK_OFF_REASON = "fleet_check_off"
 CHECK_WITHDRAWN = (CHECK_OFF_REASON, "fleet_gap_released")
 CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
-    REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
+    REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
     **{name: "off" if field == "mode" else str(CHECK_KEYS[key]) for name, (key, field) in CHECK_SETTINGS.items()},
@@ -50,9 +52,8 @@ DEFAULTS = {
 # Managed desk copies, item reminders, parent reports and subscriber timing always use the
 # rows. The keys stay readable; a stored off is not in effect and cannot be set again.
 RETIRED = frozenset({SUBSCRIPTION_DELIVERY, PARENT_REPORT_DELIVERY, SUBSCRIBER_TIMING})
-TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"
+TAG_ARGUMENT = " --tag <goal:id, lane:id or none> (none requires --none-reason)"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
-TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
 KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")
 GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
@@ -61,7 +62,10 @@ SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_re
                  "ruling", "spec_change", "report", "notice", "delivery", "request"} | QUESTION_KINDS
 SUBJECT_MATCH = "subject_kind=? AND subject_stream=? AND subject_id=?"
 NONE = ("none", "")
-BARE_KINDS = frozenset({"management", "idea", "issue"})
+# general_question is exclusively bare and cannot share a subject with other tags.
+BARE_KINDS = frozenset({"management", "idea", "issue", "general_question"})
+BARE_ONLY = frozenset({"general_question"})
+GENERAL_QUESTION = ("general_question", "")
 LANE_EVENT_TABLE = "v2_work_lane_events"
 PUBLICATION_TABLE = "v2_assistant_composite_publications"
 RECEIPT_TABLE = "v2_send_receipts"
@@ -154,8 +158,10 @@ DDL = (
 
 
 class PublicationTagsRequired(ValueError):
-    def __init__(self):
-        super().__init__(TAG_REQUIRED_ERROR)
+    def __init__(self, conn, *, unavailable=False):
+        choices = ", ".join("--tag " + (kind if kind in BARE_KINDS else kind + ":<id>")
+                            for kind in routing_kinds(conn, unavailable=unavailable))
+        super().__init__(f"{TAG_REQUIRED_CODE}: use {choices} or --tag none --none-reason '<reason>'")
 
 
 def initialize(conn):
@@ -221,6 +227,21 @@ def setting(conn, name):
         except ValueError:
             pass
     return DEFAULTS[name]
+
+
+def routing_kinds(conn, *, unavailable=False):
+    """The validated kind setting lives in core kv, independently of ledger tables."""
+    if unavailable and not conn.execute("SELECT 1 FROM kv WHERE k=?", (KINDS,)).fetchone():
+        return ["goal", "lane", *sorted(BARE_KINDS)]
+    return setting(conn, KINDS).split(",")
+
+
+def tag_argument(conn):
+    if setting(conn, REQUIRED) != "on":
+        return ""
+    kinds = routing_kinds(conn)
+    choices = ", ".join(kind if kind in BARE_KINDS else kind + ":id" for kind in kinds)
+    return f" --tag <{choices} or none> (none requires --none-reason)"
 
 
 def set_setting(conn, name, value):
@@ -300,9 +321,21 @@ def parse_tag(value, kinds):
             return value, ""
         kind, separator, identity = value.partition(":")
         pattern = {"goal": EPIC_ID, "lane": LANE_ID}.get(kind, GENERIC_ID)
-        if separator and kind in kinds and pattern.fullmatch(identity):
+        if separator and kind in kinds and kind not in BARE_ONLY and pattern.fullmatch(identity):
             return kind, identity
     raise ValueError("thread_tag_invalid")
+
+
+def is_exclusive(target):
+    """A tag that must be the only tag on its subject or reply."""
+    return target == NONE or target == GENERAL_QUESTION
+
+
+def assert_tag_set(targets):
+    """One classification must be a single exact set: an exclusive tag (none or
+    general_question) may not share the set with any other tag."""
+    if len(targets) > 1 and any(is_exclusive(target) for target in targets):
+        raise ValueError("thread_tag_invalid")
 
 
 def tag_text(target):
@@ -472,8 +505,10 @@ def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, no
     if action == "remove" and selected is None:
         return None
     now = timestamp()
+    # Adding an exclusive tag (none or general_question) retires the rest; adding
+    # any other tag retires a live exclusive tag. A set is never left mixed.
     retire = [selected] if action == "remove" else [
-        row for key, row in live.items() if key == NONE or target == NONE]
+        row for key, row in live.items() if is_exclusive(key) or is_exclusive(target)]
     conn.executemany("UPDATE v2_thread_tags SET retired_by=?,retired_generation=?,retired_at=? "
                      "WHERE id=? AND retired_at IS NULL",
                      ((actor, generation, now, row["id"]) for row in retire))
@@ -878,34 +913,75 @@ def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=
     return None
 
 
+def file_classification(conn, stream_id, inputs, actor, generation, *, correction=False, since=None):
+    """Project exact decisions, keeping per-input reasons and retirement history."""
+    for identity, decision in inputs.items():
+        route = conn.execute(f"SELECT * FROM {ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
+                             (stream_id, identity)).fetchone()
+        entry = operator_entry(route)
+        if entry is None:
+            raise ValueError("assistant_classify_dispatch_state_invalid")
+        if since and any(r["set_at"] > since and r["origin"] == "correction"
+                         for r in episodes(conn, entry.subject)):
+            continue
+        # The decisions were validated on admission. A later kinds change
+        # cannot invalidate the filing of a previously accepted decision.
+        targets = [tuple(value.split(":", 1)) if ":" in value else (value, "") for value in decision["tags"]]
+        add_tags(conn, entry, targets, origin="correction" if correction else "classify",
+                 actor=actor, generation=generation, none_reason=decision.get("none_reason"))
+        for target in live_tags(conn, entry.subject):
+            if target not in targets:
+                apply_tag(conn, entry, target, "remove", origin="correction", actor=actor, generation=generation)
+
+
+def validate_publication_tags(conn, tags, *, tags_present, none_reason, none_reason_present, required,
+                              unavailable=False, accepted=False):
+    """Validate a publication's classification tags and optional none reason,
+    returning (targets, reason) with targets None when none were supplied. Shared
+    by live filing and deferred (ledger-outage) filing so both enforce the same
+    rules. Raises PublicationTagsRequired when a required tag is missing, or
+    assistant_publish_* on an invalid tag set or reason. Writes nothing."""
+    if not tags_present:
+        if none_reason_present:
+            raise ValueError("assistant_publish_tags_invalid")
+        if required:
+            # No silent acknowledgment default: every first reply, an
+            # acknowledgment included, carries an explicit classification.
+            raise PublicationTagsRequired(conn, unavailable=unavailable)
+        return None, None
+    kinds = routing_kinds(conn, unavailable=unavailable)
+    try:
+        if not isinstance(tags, list) or not tags:
+            raise ValueError("thread_tag_invalid")
+        if accepted:
+            kinds = [value.split(":", 1)[0] for value in tags]
+        targets = list(dict.fromkeys(parse_tag(value, kinds) for value in tags))
+        assert_tag_set(targets)
+        reason = None
+        if none_reason_present:
+            if targets != [NONE]:
+                raise ValueError("thread_tag_invalid")
+            reason = normalize_none_reason(none_reason)
+    except ValueError as exc:
+        raise ValueError("assistant_publish_tags_invalid") from exc
+    if targets == [NONE] and reason is None and required:
+        # A none classification must say what is missing; never a silent default.
+        raise ValueError("assistant_publish_none_reason_required")
+    return targets, reason
+
+
 def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_present,
-                        none_reason=None, none_reason_present=False):
+                        none_reason=None, none_reason_present=False, deferred_at=None, derived_none=False):
     subject = ("publication", stored["stream_id"], stored["publication_key"])
+    required = setting(conn, REQUIRED) == "on"
     if not stored["duplicate"]:
-        if not tags_present:
-            if none_reason_present:
-                raise ValueError("assistant_publish_tags_invalid")
-            if setting(conn, REQUIRED) == "on":
-                if not is_ack:
-                    raise PublicationTagsRequired()
-                add_tags(conn, publication_entry(conn, stored, event=stored["event"]), [NONE], origin="default")
-        else:
-            kinds = setting(conn, KINDS).split(",")
-            try:
-                if not isinstance(tags, list) or not tags:
-                    raise ValueError("thread_tag_invalid")
-                targets = list(dict.fromkeys(parse_tag(value, kinds) for value in tags))
-                if NONE in targets and len(targets) > 1:
-                    raise ValueError("thread_tag_invalid")
-                reason = None
-                if none_reason_present:
-                    if targets != [NONE]:
-                        raise ValueError("thread_tag_invalid")
-                    reason = normalize_none_reason(none_reason)
-            except ValueError as exc:
-                raise ValueError("assistant_publish_tags_invalid") from exc
+        targets, reason = validate_publication_tags(
+            conn, tags, tags_present=tags_present, none_reason=none_reason,
+            none_reason_present=none_reason_present, required=required and not deferred_at and not derived_none,
+            accepted=bool(deferred_at))
+        if targets is not None:
             add_tags(conn, publication_entry(conn, stored, event=stored["event"]), targets,
-                     origin="publish", actor=actor, generation=generation, none_reason=reason)
+                     origin="publish", actor=actor, generation=generation, none_reason=None if derived_none else reason)
             payload = json.loads(stored["canonical_payload_json"])
             inputs = [stored["reply_to_message_id"], *(payload.get("reply_to_message_ids") or [])]
             for identity in dict.fromkeys(filter(None, inputs)):
@@ -913,6 +989,10 @@ def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_p
                     f"SELECT * FROM {ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
                     (stored["stream_id"], identity)).fetchone()
                 entry = operator_entry(row)
+                if entry and any(ep["origin"] == "classify" or
+                                 (deferred_at and ep["origin"] == "correction" and ep["set_at"] > deferred_at)
+                                 for ep in episodes(conn, entry.subject)):
+                    continue
                 if entry is not None and (targets != [NONE] or not live_tags(conn, entry.subject)):
                     add_tags(conn, entry, targets, origin="reply", actor=actor, generation=generation)
     targets = live_tags(conn, subject)

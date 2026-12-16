@@ -41,10 +41,20 @@ async def run(root):
         blobs=assemble_blobs(str(root/'blobs'),attachment_store=store);await blobs.start()
         server.blobs=blobs;comms.blob_store=blobs;server.handlers.update(blobs.wire_handlers())
         composite=AssistantComposite(store,config=AssistantCompositeConfig(enabled=True,name='assistant',stream_id=chat,direct_primary_stream_id=target,direct_primary_generation=generation,strict_publication_default=True),dispatch=_production_dispatcher(comms),publication_attachments=server._assistant_publication_attachments)
+        async def count_push(*, message_id, **kwargs):
+            with (root / "pushes").open("a") as pushes:
+                print(message_id, file=pushes)
+        composite.reply_push = count_push
         server.assistant_composite=composite;composite.owed.server=server;composite.owed.attach(queue)
         if ledger_mode:
             from thread_filing import ThreadLedgerFiling
-            await server.thread_ledger.initialize()
+            if '--ledger-fail' in sys.argv:
+                from unittest.mock import patch
+                with patch("thread_tags.initialize", side_effect=RuntimeError("fixture ledger unavailable")):
+                    await server.thread_ledger.initialize()
+                assert not server.thread_ledger.available
+            else:
+                await server.thread_ledger.initialize()
             composite.thread_ledger = server.thread_ledger
             queue.thread_filing = ThreadLedgerFiling(server.thread_ledger)
             server.notify = notify
@@ -61,7 +71,7 @@ async def run(root):
         port=await server.bind();counter=0
         async def user(text):
             nonlocal counter
-            counter+=1;identity=f'provider-{counter}'
+            counter+=1;identity=f'provider-{os.getpid()}-{counter}'
             event=normalize_codex_rollout_record({'type':'response_item','timestamp':iso_now(),'payload':{'type':'message','id':identity,'role':'user','content':[{'type':'input_text','text':text}]}},host='fixture-host',session_name='v2-test',session_id='synthetic-transcript')[0]
             event = await store.stamp_event_with_send_receipt(event)
             await store.append_session_events_lifecycle_cas([{'stream_id':target,'event':event,'identity':identity,'lifecycle':await store.fetch_open_session_lifecycle(target,pane_pid='4242')}],limit=100)

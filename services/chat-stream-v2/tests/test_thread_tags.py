@@ -97,6 +97,40 @@ def test_direct_seat_corrects_new_tags_and_flags_only_its_own_subjects(tmp_path)
     run(tmp_path, body)
 
 
+def test_last_tag_removal_requires_reason_under_required(tmp_path):
+    """Removing the last live tag collapses the subject to none, so under
+    required tagging it carries a none decision and needs a nonblank reason
+    (Validation case 8). The refusal is atomic; a reason on a non-collapsing
+    removal has nowhere to land and is rejected."""
+    async def body(h):
+        await h.route("owned")
+        caller = auth(h)
+        ledger = h.ledger
+        await ledger.request("setting.set", {"name": "thread.tags.kinds", "value": "goal,lane,issue"}, OPERATOR)
+        await ledger.request("setting.set", {"name": "thread.tags.required", "value": "on"}, OPERATOR)
+        args = {"subject": "operator_message:owned"}
+        await ledger.request("tag.add", args | {"tag": "goal:" + GOAL}, caller)
+        await ledger.request("tag.add", args | {"tag": "issue"}, caller)
+
+        # A non-collapsing removal (two live tags) rejects a stray reason.
+        with pytest.raises(ValueError, match="thread_tag_invalid"):
+            await ledger.request("tag.remove", args | {"tag": "issue", "none_reason": "nope"}, caller)
+        await ledger.request("tag.remove", args | {"tag": "issue"}, caller)
+
+        # Removing the last tag with no reason is refused atomically.
+        with pytest.raises(ValueError, match="thread_tag_none_reason_required"):
+            await ledger.request("tag.remove", args | {"tag": "goal:" + GOAL}, caller)
+        live = (await ledger.request("tags", args, caller))["episodes"]
+        assert [(r["target_kind"], r["target_id"]) for r in live if r["retired_at"] is None] == [("goal", GOAL)]
+
+        # With a reason it collapses to none carrying that reason.
+        collapsed = (await ledger.request(
+            "tag.remove", args | {"tag": "goal:" + GOAL, "none_reason": "No home lane yet"}, caller))["episode"]
+        assert collapsed["target_kind"] == "none" and collapsed["none_reason"] == "No home lane yet"
+
+    run(tmp_path, body)
+
+
 def test_missing_place_audit_counts_active_flags_at_flag_time(tmp_path, monkeypatch):
     import thread_tags
 

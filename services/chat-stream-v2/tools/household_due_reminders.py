@@ -279,6 +279,7 @@ class Publisher:
         reply = self.rpc(["assistant", "publish", "--proactive", "--composite-stream-id",
                           self.config["composite_stream_id"], "--publish-kind", "prose", "--response-state", "final",
                           "--note-type", "reminder", "--ref", ref, "--tag", "none",
+                          "--none-reason", "Scheduled household reminder outside a work lane",
                           "--request-id", request_id, "--message", message], self.seat_env(binding))
         if reply.get("type") != "assistant.publish.ok":
             raise Failure("publish_unconfirmed")
