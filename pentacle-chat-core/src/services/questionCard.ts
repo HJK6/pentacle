@@ -22,6 +22,9 @@ const STREAM_ID = /^[^\s:]+:[^\s:]+$/;
 const REPORT_OPTIONS = ['accept', 'reject', 'feedback'];
 const SECRET_NAME_PART = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SECRET_FIELD_ID = /^[a-z0-9][a-z0-9-]{0,23}$/;
+// Names every plain object already has; a field id among them is refused (same rule as the daemon's checker).
+const SECRET_FIELD_ID_RESERVED = new Set(['constructor', '__proto__', '__defineGetter__', '__defineSetter__', '__lookupGetter__',
+  '__lookupSetter__', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', 'toLocaleString', 'toString', 'valueOf']);
 export const SECRET_DECLINE_VALUE = 'none';
 export const SECRET_DECLINE_LABEL = 'I don\u2019t have it';
 const OPTION_KEYS = new Set(['label', 'value', 'description', 'group', 'chip', 'entry', 'image']);
@@ -118,7 +121,7 @@ function secret(value: unknown): value is PentacleQuestionCardSecret {
   if (parts.length < 1 || parts.length > 4 || !parts.every((part) => SECRET_NAME_PART.test(part))) return false;
   if (!line(value.used_by, 60)) return false;
   if (!list(value.fields, 1, 2, (field): field is Obj => isObj(field) && keys(field, ['id', 'label', 'secret'], ['placeholder'])
-    && typeof field.id === 'string' && SECRET_FIELD_ID.test(field.id) && line(field.label, 40) && typeof field.secret === 'boolean'
+    && typeof field.id === 'string' && SECRET_FIELD_ID.test(field.id) && !SECRET_FIELD_ID_RESERVED.has(field.id) && line(field.label, 40) && typeof field.secret === 'boolean'
     && (field.placeholder === undefined || line(field.placeholder, 40)))) return false;
   const fields = value.fields as Obj[];
   return new Set(fields.map((field) => field.id)).size === fields.length && fields.some((field) => field.secret === true);

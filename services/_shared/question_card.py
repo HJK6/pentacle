@@ -55,6 +55,12 @@ MIMES = ("image/png", "image/jpeg")
 DESIGN_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 SECRET_NAME_PART = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 SECRET_FIELD_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
+# Names every plain object already has. A field id among them could read a client's store for the field
+# as already holding something; of these only `constructor` matches SECRET_FIELD_ID, the rest are listed
+# so the rule reads the same as the clients' copy.
+SECRET_FIELD_ID_RESERVED = frozenset({
+    "constructor", "__proto__", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+    "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _STREAM_ID_RE = re.compile(r"^[^\s:]+:[^\s:]+$")
 
@@ -291,6 +297,8 @@ def _secret(value: Any) -> None:
         _secret_object(item, at, required=("id", "label", "secret"), optional=("placeholder",))
         if not isinstance(item["id"], str) or not SECRET_FIELD_ID.fullmatch(item["id"]):
             _fail(f"{at}.id", "secret_field_id", "must be lower-case letters, digits and dashes, up to 24")
+        if item["id"] in SECRET_FIELD_ID_RESERVED:
+            _fail(f"{at}.id", "secret_field_id", f"{item['id']!r} is reserved; choose another id")
         if item["id"] in seen:
             _fail(f"{at}.id", "secret_field_duplicate", "names a field already listed")
         seen.add(item["id"])

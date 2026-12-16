@@ -179,6 +179,8 @@ REFUSALS = {
     "field id twenty-five": (_with(_set(F0 + ["id"], "a" * 25)), "secret_field_id"),
     "field id with slash": (_with(_set(F0 + ["id"], "a/b")), "secret_field_id"),
     "field id not a string": (_with(_set(F0 + ["id"], 1)), "secret_field_id"),
+    # A name every plain object already has would make the client's own store for the field read it.
+    "field id constructor": (_with(_set(F0 + ["id"], "constructor")), "secret_field_id"),
     "field ids repeat": (_with(lambda c: c["card"]["secret"].update(fields=[
         {"id": "a", "label": "A", "secret": True}, {"id": "a", "label": "B", "secret": False}])),
         "secret_field_duplicate"),
