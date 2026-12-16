@@ -24,6 +24,7 @@ from fleet_guidance import GuidanceHandler
 from outbound_notices import NoticeDecision, build_notice_body
 import thread_delivery_resolver as resolver
 import thread_tags as tags
+import work_expected_waits as expected_waits
 from store_routing import _insert_outbound_notice_conn
 from store_work_lanes import _session_conn
 from store_work_index import _decode_observations, _state_conn, effective_membership_ids_conn
@@ -184,11 +185,15 @@ def classify(conn, now, desk, *, only=None, items=None, notes=None):
     observations = _decode_observations(conn, specs, state) if state["available"] else {}
     owners, uncertain, seats, waits = seat_facts(attendance_rows_conn(conn, specs) if keyed else attendance_rows_conn(conn), desk, now)
     marks = ",".join("?" * len(specs))
-    rows = conn.execute("SELECT spec_id,until_at FROM v2_work_item_deferrals" + (f" WHERE spec_id IN ({marks})" if keyed else f" LIMIT {SCAN_LIMIT + 1}"),
+    rows = conn.execute("SELECT spec_id,until_at,wait_kind,ended_at FROM v2_work_item_deferrals"
+                        + (f" WHERE spec_id IN ({marks})" if keyed else f" LIMIT {SCAN_LIMIT + 1}"),
                         specs if keyed else ()).fetchall()
     if not keyed and len(rows) > SCAN_LIMIT:
         notes.append("deferrals_capped")
-    deferred = {spec for spec, until in rows[:SCAN_LIMIT] if (_epoch(until) or 0) > now}
+    # An expected wait holds only while the shared verdict does: not ended and with a next check.
+    deferred = {spec for spec, until, kind, ended in rows[:SCAN_LIMIT] if (_epoch(until) or 0) > now
+                and expected_waits.deferring(dict(until_at=until, wait_kind=kind, ended_at=ended),
+                                             ((observations.get(spec) or {}).get("member") or {}), now)}
     try:
         rows = conn.execute(
             f"""SELECT s.source FROM v2_host_transfer_seats s JOIN v2_host_transfers t USING(command_id)

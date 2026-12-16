@@ -1,4 +1,5 @@
 """Fleet gap routing replay: each case reaches exactly one intended recipient or stays silent."""
+from datetime import datetime, timezone
 import json
 
 import pytest
@@ -138,7 +139,7 @@ def test_silent_cases(tmp_path, case):
         elif case == "future_wait":
             def defer(conn):
                 with conn:
-                    conn.execute("INSERT INTO v2_work_item_deferrals VALUES (?,?,?,?)",
+                    conn.execute("INSERT INTO v2_work_item_deferrals (spec_id,until_at,deferred_by,reason) VALUES (?,?,?,?)",
                                  (SPEC, "2999-01-01T00:00:00+00:00", "operator", "waiting on a vendor"))
             await h.store.submit(defer)
         elif case == "healthy_lead":
@@ -177,7 +178,7 @@ def test_an_expired_wait_and_an_expired_eta_count_again(tmp_path):
 
         def defer(conn):
             with conn:
-                conn.execute("INSERT INTO v2_work_item_deferrals VALUES (?,?,?,?)",
+                conn.execute("INSERT INTO v2_work_item_deferrals (spec_id,until_at,deferred_by,reason) VALUES (?,?,?,?)",
                              (SPEC, "2000-01-01T00:00:00+00:00", "operator", "wait"))
         await h.store.submit(defer)
         await seat(h, "builder", role="builder", specs=[SPEC], card={"eta_at": "2000-01-01T00:00:00Z"})
@@ -313,4 +314,30 @@ def test_a_desk_handoff_after_the_notice_moves_it_to_the_successor_once(tmp_path
         assert after["recipient_stream_id"] == successor["stream"]
         assert after["meta"]["recipient_generation"] == successor["generation"]
         assert len(await notices(h)) == 1
+    run(tmp_path, body)
+
+
+@pytest.mark.parametrize("case", ["valid", "ended", "next_action_missing"])
+def test_an_expected_wait_holds_coverage_only_while_its_verdict_holds(tmp_path, case):
+    """A 60-day expected wait holds like a reminder; an ended one or one without a next check counts again."""
+    async def body(h):
+        feature, clock = await start(h)
+        await closed_lane_lead(h)
+        until = datetime.fromtimestamp(clock() + 60 * 86400, timezone.utc).isoformat()
+
+        def defer(conn):
+            with conn:
+                conn.execute("INSERT INTO v2_work_item_deferrals (spec_id,until_at,deferred_by,reason,wait_kind,"
+                             "registered_at,blocked_by_open,ended_at,ended_reason) VALUES (?,?,?,?,?,?,?,?,?)",
+                             (SPEC, until, "operator", "thirty-day comparison", "expected", OLD, "[]",
+                              OLD if case == "ended" else None, "next_action_missing" if case == "ended" else None))
+                if case != "next_action_missing":
+                    record = json.loads(conn.execute("SELECT record_json FROM v2_work_item_observations WHERE spec_id=?",
+                                                     (SPEC,)).fetchone()[0])
+                    record["member"]["next_action_text"] = "Compare wake counts."
+                    conn.execute("UPDATE v2_work_item_observations SET record_json=? WHERE spec_id=?",
+                                 (json.dumps(record), SPEC))
+        await h.store.submit(defer)
+        await settle(feature, clock)
+        assert len(await notices(h)) == (0 if case == "valid" else 1)
     run(tmp_path, body)

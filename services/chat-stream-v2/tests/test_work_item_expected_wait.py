@@ -166,7 +166,7 @@ async def test_failure_report_ends_wait_early_and_ignores_unrelated_or_stale(tmp
         await dispatch(s)
         # The report's own notices go to its parent; the review goes to the lane lead once.
         reviews = [target for target, text in inputs if "ended early" in text]
-        assert reviews == [LEAD]
+        assert reviews == [LEAD], [x for _, x in inputs]
 
 
 @pytest.mark.asyncio
@@ -273,3 +273,74 @@ async def test_due_review_follows_lead_handoff_and_in_flight_blocks_renewal(tmp_
         assert await s.queue._deliver_claimed(claimed) != "retry"
         assert [target for target, _ in inputs] == ["fixture:v2-next"]
         assert (await register(s, desk, due + 10 * DAY, reason="Comparison moved.", renew=True))["type"] == "work.defer.ok"
+
+
+@pytest.mark.asyncio
+async def test_offset_deadline_is_stored_in_utc_and_expires_exactly(tmp_path, monkeypatch, tracking_clock):
+    from datetime import datetime, timedelta, timezone
+
+    async with instance(tmp_path) as s:
+        await adopt(s, kind="stale")
+        inputs = record_recipient_input(s, monkeypatch)
+        await seed(s, tracking_clock[0])
+        desk = await grant(s, FD)
+        due = tracking_clock[0] + 20 * DAY
+        local = datetime.fromtimestamp(due, timezone(timedelta(hours=-5))).isoformat()
+        reply = await request(s, token=desk, until=local, reason=REASON, expected_wait=True)
+        assert reply["until"] == timestamp(due), reply
+        tracking_clock[0] = due - 1
+        await sweep(s, tracking_clock)
+        assert await dispatch(s) == 0
+        tracking_clock[0] = due
+        await sweep(s, tracking_clock)
+        assert await dispatch(s) == 1 and len(inputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_unavailable_index_refuses_registration_and_never_ends_a_wait(tmp_path, tracking_clock):
+    async with instance(tmp_path) as s:
+        await adopt(s, kind="stale")
+        await seed(s, tracking_clock[0])
+        desk = await grant(s, FD)
+        assert (await register(s, desk, tracking_clock[0] + 30 * DAY))["type"] == "work.defer.ok"
+        await seed(s, tracking_clock[0], next_action="")
+        await s.store.submit(lambda conn: _index(conn, False))
+        await sweep(s, tracking_clock)
+        assert (await wait_row(s))["ended_at"] is None
+        refused = await register(s, desk, tracking_clock[0] + 31 * DAY, renew=True, reason="Moved.")
+        assert refused["error_code"] == "work_deferral_not_blocked", refused
+
+
+def _index(conn, available):
+    from store_work_index import _state_conn
+    state = _state_conn(conn)
+    state["available"] = available
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO v2_work_index_state VALUES (1,?)", (json.dumps(state),))
+
+
+@pytest.mark.asyncio
+async def test_thirty_day_observation_returns_once_on_the_review_day_then_repeats_as_before(
+        tmp_path, monkeypatch, tracking_clock):
+    async with instance(tmp_path) as s:
+        await adopt(s, kind="stale")
+        inputs = record_recipient_input(s, monkeypatch)
+        await seed(s, tracking_clock[0])
+        desk = await grant(s, FD)
+        start = tracking_clock[0]
+        assert (await register(s, desk, start + 30 * DAY))["type"] == "work.defer.ok"
+        for day in range(1, 30):
+            tracking_clock[0] = start + day * DAY
+            await sweep(s, tracking_clock)
+            await dispatch(s)
+            assert inputs == [], day
+        tracking_clock[0] = start + 30 * DAY
+        await sweep(s, tracking_clock)
+        await dispatch(s)
+        assert [target for target, text in inputs if "tracking initial" in text and "is due for review" in text] == [LEAD]
+        # Later deliveries are the existing unresolved-reminder repeats, never a second initial review.
+        tracking_clock[0] += 3600
+        await sweep(s, tracking_clock)
+        await dispatch(s)
+        assert sum("tracking initial" in text for _, text in inputs) == 1
+        assert "repeat 1" in inputs[-1][1] and "is due for review" in inputs[-1][1]
