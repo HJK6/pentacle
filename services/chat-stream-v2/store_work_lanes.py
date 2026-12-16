@@ -369,7 +369,8 @@ def enrich_latest_reports_conn(conn, members: list[dict]) -> None:
     from work_expected_waits import rows_conn
     waits = rows_conn(conn, ids)
     for member in members:
-        member["_wait"] = waits.get(member["spec_id"])
+        if member["spec_id"] in waits:
+            member["_wait"] = waits[member["spec_id"]]
         row = reports.get(member["spec_id"])
         member["_latest_event"] = {"kind": row[0], "at": row[1]} if row else None
         member["_latest_report_id"] = row[2] if row else None
