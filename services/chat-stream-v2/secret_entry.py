@@ -56,8 +56,10 @@ class SecretEntry:
     def __init__(self, notify: Any, store: Any = None) -> None:
         self._notify = notify
         self._store = store
-        # One lock per question id, held from the open check to the answer, so two saves for one card
-        # cannot both write. An entry lives only while a save for that id is running.
+        # One lock per secret name, the store's own key: held from the open check through the writes, any
+        # put-back and the answer, so two saves to one name (one card or two cards naming it) never mix.
+        # The daemon's other answers to a secret card take it too. An entry lives only while it is held
+        # or awaited.
         self._locks: dict[str, list] = {}
 
     @property
@@ -67,8 +69,8 @@ class SecretEntry:
         return self._store
 
     @contextlib.asynccontextmanager
-    async def _question_lock(self, qid: str):
-        entry = self._locks.setdefault(qid, [asyncio.Lock(), 0])
+    async def name_lock(self, name: str):
+        entry = self._locks.setdefault(name, [asyncio.Lock(), 0])
         entry[1] += 1
         try:
             async with entry[0]:
@@ -76,7 +78,7 @@ class SecretEntry:
         finally:
             entry[1] -= 1
             if not entry[1]:
-                del self._locks[qid]
+                del self._locks[name]
 
     def wire_handlers(self) -> dict[str, Callable[..., Awaitable[Any]]]:
         return {"secret.put": self.put}
@@ -110,7 +112,14 @@ class SecretEntry:
         qid = msg.get("question_id")
         if not isinstance(qid, str) or not qid:
             return self._error(request_id, "secret_question_unknown")
-        async with self._question_lock(qid):
+        question = await notify.secret_question(qid)
+        if question is None:
+            return self._error(request_id, "secret_question_unknown")
+        envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
+        card = envelope.get("card")
+        if not is_secret_card(card):
+            return self._error(request_id, "secret_not_secret_card")
+        async with self.name_lock(card["secret"]["name"]):
             return await self._put_locked(msg, request_id, values, qid, admission, principal)
 
     async def _put_locked(self, msg: dict, request_id: Any, values: Any, qid: str, admission: Any,

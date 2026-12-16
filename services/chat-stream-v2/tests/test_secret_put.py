@@ -481,3 +481,66 @@ async def test_a_failed_put_back_is_logged_by_class_only_and_still_answers_nothi
         assert (await notify._db.call("get_agent_question", "q-secret"))["state"] == "open"
         logged = " ".join(r.getMessage() for r in caplog.records)
         assert "RuntimeError" in logged and "example-value-new" not in logged
+
+
+class GatedStore(FakeStore):
+    """A store that holds the write of one chosen value until released, then optionally refuses it."""
+
+    def __init__(self, hold_value, refuse=False):
+        super().__init__()
+        import threading
+        self.hold_value, self.refuse = hold_value, refuse
+        self.reached, self.release = threading.Event(), threading.Event()
+
+    def put(self, name, field_id, value):
+        if value == self.hold_value:
+            self.hold_value = None
+            self.reached.set()
+            self.release.wait(5)
+            if self.refuse:
+                raise SecretStoreError("the secret store refused the write")
+        super().put(name, field_id, value)
+
+
+async def _reached(store):
+    while not store.reached.is_set():
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_two_cards_for_one_name_save_one_after_the_other_and_a_failed_one_leaves_the_other_whole(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login", qid="q-a")
+        await _secret(env, "secret-login", qid="q-b")
+        store = GatedStore("example-value-a", refuse=True)
+        entry = _handler(notify, store)
+        first = asyncio.ensure_future(_put(entry, Trust(), qid="q-a",
+                                           values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        second = asyncio.ensure_future(_put(entry, Trust(), qid="q-b",
+                                            values={"user": "someone-b", "password": "example-value-b"}))
+        await asyncio.sleep(0.2)
+        store.release.set()
+        a, b = await asyncio.gather(first, second)
+        assert a["error_code"] == "secret_write_failed"
+        assert b["type"] == "secret.put.ok", b
+        assert store.values == {("portal/bids", "user"): "someone-b", ("portal/bids", "password"): "example-value-b"}
+        assert entry._locks == {}
+
+
+@pytest.mark.asyncio
+async def test_saves_for_different_names_do_not_wait_for_each_other(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login", qid="q-a")
+        await _secret(env, "secret", qid="q-b")
+        store = GatedStore("example-value-a")
+        entry = _handler(notify, store)
+        first = asyncio.ensure_future(_put(entry, Trust(), qid="q-a",
+                                           values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        other = await asyncio.wait_for(_put(entry, Trust(), qid="q-b", values={"token": "example-value-b"}), 2)
+        assert other["type"] == "secret.put.ok"
+        store.release.set()
+        assert (await first)["type"] == "secret.put.ok"
