@@ -128,7 +128,7 @@ def recipient_generation_key(kind: str) -> str | None:
         return "root_generation"
     if kind == "spawn_delivery_failed":
         return "parent_generation"
-    if kind == "owed_due":
+    if kind in {"owed_due", "assistant_filing_deferred"}:
         return "generation"
     if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NOTICE_KIND_NOTIFICATION_SUPERSEDED}:
         return "producer_session_generation"
@@ -540,7 +540,7 @@ class OutboundNoticeQueue:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
                 message["_notification_answer_generation"] = metadata["root_generation"]
-            if kind == "dispatch_no_reply":
+            if kind in {"dispatch_no_reply", "assistant_filing_deferred"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS or kind == NOTICE_KIND_GUIDANCE_BATCH:
@@ -558,7 +558,7 @@ class OutboundNoticeQueue:
                 if metadata.get("family") == "work_lane.v1" and metadata.get("policy_mode") == "immediate":
                     from front_desk_digest import WAKE_TOKEN
                     message["_front_desk_wake_token"] = WAKE_TOKEN
-            if kind == "owed_due":
+            if kind in {"owed_due", "assistant_filing_deferred"}:
                 message["_notification_answer_generation"] = metadata["generation"]
             if kind in {"gate_queue", "screen_lease_contended"} and metadata.get("authority_generation"):
                 # Desk-addressed: the claim retargets to the current desk first.

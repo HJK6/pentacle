@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import sys
 
@@ -148,6 +149,14 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
         proactive = getattr(args, 'proactive', False)
         correlation = {k: getattr(args, k, None) for k in
             ('dispatch_id', 'reply_to_message_id', 'publish_kind', 'request_id')}
+        selector = getattr(args, 'reply_set', None)
+        subset = getattr(args, 'reply_subset', None)
+        if selector is not None or subset is not None:
+            if proactive or not target or not _nonempty(selector):
+                raise AttachmentError('publish_correlation_invalid')
+            correlation['reply_set'] = selector
+            if subset is not None:
+                correlation['reply_subset'] = subset
         if proactive:
             if not target:
                 raise AttachmentError('publish_target_required')
@@ -238,6 +247,13 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
                 result['event_id'] = response['event_id']
             if type(response.get('duplicate')) is bool:
                 result['duplicate'] = response['duplicate']
+            if type(response.get('deferred_filing')) is bool and type(response.get('deferred_pending')) is int:
+                result.update(deferred_filing=response['deferred_filing'], deferred_pending=response['deferred_pending'])
+            for field in ('closed_dispatch_ids', 'reply_to_message_ids'):
+                ids = response.get(field)
+                if isinstance(ids, list) and all(isinstance(i, str) and re.fullmatch(r'[A-Za-z0-9_.:-]+', i)
+                                                 for i in ids):
+                    result[field] = ids
             owed_id = response.get('owed_id')
             if owed_id is None and 'owed_id' in response:
                 result['owed_id'] = None
@@ -251,7 +267,7 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
                 if field == 'tags_unresolved' and field in response and value is None:
                     result[field] = None
                 elif isinstance(value, list) and all(isinstance(item, str) and (
-                        item in {'none', 'management', 'idea', 'issue'}
+                        item in {'none', 'management', 'idea', 'issue', 'general_question'}
                         or re.fullmatch(r'[^\x00-\x1f\x7f:,]+:[A-Za-z0-9_.:-]+', item))
                         for item in value):
                     result[field] = value
@@ -268,10 +284,19 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             'assistant_publish_ref_not_found', 'assistant_publish_ref_kind_not_allowed',
             'assistant_publish_duplicate_text', 'assistant_publish_desk_dispatch',
             'assistant_publish_reason_required', 'assistant_publish_repeat',
-            'assistant_publish_tags_required', 'assistant_publish_tags_invalid') else 'publish_failed'
+            'assistant_publish_tags_required', 'assistant_publish_tags_invalid', 'assistant_publish_none_reason_required',
+            'assistant_publish_reply_incomplete', 'assistant_publish_reply_uncovered', 'assistant_publish_reply_tags_conflict',
+            'assistant_publish_reply_set_unknown', 'assistant_publish_classification_required',
+            'assistant_owed_publication_invalid', 'assistant_publish_owes_required') else 'publish_failed'
         result = {'type': 'assistant.publish.error', 'error_code': safe, 'upload_id': upload_id}
         if safe == 'assistant_publish_tags_required':
-            result['error'] = 'Use --tag goal:<id>, --tag lane:<id> or --tag none.'
+            result['error'] = ('Use an enabled --tag goal:<id>, lane:<id>, management, idea, issue, '
+                               'general_question or --tag none --none-reason <reason>.')
+        if safe in ('assistant_publish_reply_incomplete', 'assistant_publish_reply_uncovered',
+                    'assistant_publish_reply_tags_conflict', 'assistant_publish_reply_set_unknown',
+                    'assistant_publish_classification_required') and correlation.get('dispatch_id'):
+            result['recovery_command'] = shlex.join(['agent-orch', 'assistant', 'pending-replies',
+                                                    '--dispatch-id', correlation['dispatch_id']])
         if code in ('assistant_publish_duplicate_text', 'assistant_publish_repeat') and isinstance(response.get('error'), str):
             prefix, _, event_id = response['error'].partition(':')
             if prefix == code and event_id.isdecimal():

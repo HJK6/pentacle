@@ -1993,6 +1993,14 @@ def assistant_publish(args: argparse.Namespace) -> int:
             payload.pop(key)
     if reply_ids:
         payload["reply_to_message_ids"] = reply_ids
+    if getattr(args, "reply_set", None) is not None or getattr(args, "reply_subset", None):
+        if not args.reply_set or reply_ids or proactive:
+            print("agent-orch assistant publish: --reply-set needs a dispatch anchor and excludes explicit reply IDs",
+                  file=sys.stderr)
+            return 2
+        payload["reply_set"] = args.reply_set
+        if args.reply_subset:
+            payload["reply_subset"] = args.reply_subset
     if getattr(args, "response_state", None) is not None:
         payload["response_state"] = args.response_state
     for field in ("note_type", "ref"):
@@ -2006,6 +2014,40 @@ def assistant_publish(args: argparse.Namespace) -> int:
     if getattr(args, "none_reason", None) is not None:
         payload["none_reason"] = args.none_reason
     return _assistant_call(args, payload)
+
+
+def assistant_classify(args: argparse.Namespace) -> int:
+    raw = getattr(args, "inputs_json", None)
+    if raw in (None, "-"):
+        raw = sys.stdin.read()
+    try:
+        inputs = json.loads(raw)
+    except (TypeError, ValueError):
+        print("agent-orch assistant classify: --inputs-json must be JSON", file=sys.stderr)
+        return 2
+    if not isinstance(inputs, dict) or not inputs:
+        print("agent-orch assistant classify: inputs must be a non-empty object", file=sys.stderr)
+        return 2
+    payload = {
+        "type": "assistant.classify", "request_id": args.request_id,
+        "composite_stream_id": args.composite_stream_id, "dispatch_id": args.dispatch_id,
+        "inputs": inputs,
+    }
+    revision = getattr(args, "expected_revision", None)
+    if args.correct != (revision is not None) or revision is not None and revision < 1:
+        print("agent-orch assistant classify: use --correct with --expected-revision from pending-replies",
+              file=sys.stderr)
+        return 2
+    if args.correct:
+        payload.update(correct=True, expected_revision=revision)
+    return _assistant_call(args, payload)
+
+
+def assistant_pending_replies(args: argparse.Namespace) -> int:
+    return _assistant_call(args, {
+        "type": "assistant.pending-replies", "composite_stream_id": args.composite_stream_id,
+        "dispatch_id": args.dispatch_id,
+    })
 
 
 def assistant_brief(args):
@@ -6668,6 +6710,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--reply-to-message-ids", nargs="+",
         help="every input this one publication answers (dispatch batch), including --reply-to-message-id",
     )
+    for publication in (assistant_publish_parser, send_file_parser):
+        publication.add_argument("--reply-set", help="Cover a complete group from pending-replies or classify, including 17+ inputs")
+        publication.add_argument("--reply-subset", nargs="+", metavar="ID",
+                            help="With --reply-set, select up to 16 none or general_question inputs including the anchor")
     assistant_publish_parser.add_argument("--reply-to-question-id")
     assistant_publish_parser.add_argument(
         "--publish-kind", choices=("prose", "question", "result", "status"), required=True,
@@ -6679,8 +6725,8 @@ def build_parser() -> argparse.ArgumentParser:
     assistant_publish_parser.add_argument("--message", required=True)
     for publication in (assistant_publish_parser, send_file_parser, send_image_parser, design_link_parser):
         publication.add_argument("--tag", dest="tags", action="append",
-                                 help="Publication goal:<id>, lane:<id>, management, idea, issue, or none (repeatable)")
-        publication.add_argument("--none-reason", help="One missing-place line with --tag none")
+                                 help="Publication goal:<id>, lane:<id>, management, idea, issue, general_question, or none (repeatable)")
+        publication.add_argument("--none-reason", help="Explain --tag none in one nonblank line of up to 200 characters")
     for owed_flags_parser in (assistant_publish_parser, send_file_parser):
         owed_flags_parser.add_argument("--owes")
         owed_flags_parser.add_argument("--owes-due")
@@ -6688,6 +6734,28 @@ def build_parser() -> argparse.ArgumentParser:
         target.add_argument("--owes-spec")
         target.add_argument("--owes-lane")
         owed_flags_parser.add_argument("--closes", action="append")
+    classify_parser = assistant_sub.add_parser(
+        "classify", help="classify each pending input by its exact tags before replying")
+    classify_parser.add_argument("--request-id", required=True)
+    classify_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
+    classify_parser.add_argument("--dispatch-id", required=True)
+    classify_parser.add_argument(
+        "--inputs-json",
+        help='JSON map input_id -> {"tags": ["goal:<id>"|"lane:<id>"|"management"|"idea"|"issue"|"general_question"|"none"], '
+             '"none_reason": "..."}; omit or pass - to read stdin')
+    classify_parser.add_argument(
+        "--correct", action="store_true",
+        help="correct tags of named, still-unanswered members of an existing pass: bumps the pass revision, invalidates stale --reply-set digests, preserves the member list and accepted replies")
+    classify_parser.add_argument("--expected-revision", type=int,
+                                 help="Required with --correct. Use the current pass revision from pending-replies")
+    classify_parser.add_argument("--timeout", type=float, default=30.0)
+    classify_parser.set_defaults(func=assistant_classify)
+    pending_parser = assistant_sub.add_parser(
+        "pending-replies", help="list the still-unanswered operator inputs to classify before a first reply")
+    pending_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
+    pending_parser.add_argument("--dispatch-id", required=True)
+    pending_parser.add_argument("--timeout", type=float, default=30.0)
+    pending_parser.set_defaults(func=assistant_pending_replies)
     priorities_parser = assistant_sub.add_parser("priorities", help="read and manage ranked priorities")
     priorities_sub = priorities_parser.add_subparsers(dest="priorities_action", required=True)
     for action in ("list", "add", "move", "remove", "owner"):
