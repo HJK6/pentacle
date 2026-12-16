@@ -244,15 +244,25 @@ def _input(value: Any) -> None:
         _text(value["placeholder"], f"{field}.placeholder", INPUT_PLACEHOLDER_MAX)
 
 
+# A secret card's text may not begin or end with one of these, the same explicit set on the phone and in the
+# web reader: the union of JavaScript's \s and Python's isspace(), which each language's own trim disagrees on.
+SECRET_TEXT_EDGES = frozenset(
+    [*map(chr, range(0x09, 0x0E)), *map(chr, range(0x1C, 0x21)), "\u0085", "\u00a0", "\u1680",
+     *map(chr, range(0x2000, 0x200B)), "\u2028", "\u2029", "\u202f", "\u205f", "\u3000", "\ufeff"])
+
+
 def _secret_text(value: Any, field: str, limit: int) -> str:
     """A one-line trimmed string, refused under the secret rule of ``field``."""
     rule = {"used_by": "secret_used_by", "label": "secret_field_label",
             "placeholder": "secret_field_placeholder"}[field.rsplit(".", 1)[-1]]
     try:
-        return _text(value, field, limit)
+        _text(value, field, limit)
     except CardFormatError as exc:
         raise CardFormatError(field=exc.field, rule=rule, message=exc.message,
                               limit=exc.limit, actual=exc.actual) from None
+    if value[0] in SECRET_TEXT_EDGES or value[-1] in SECRET_TEXT_EDGES:
+        _fail(field, rule, "must not start or end with whitespace")
+    return value
 
 
 def _secret_object(value: Any, field: str, *, required: Iterable[str], optional: Iterable[str] = ()) -> dict:

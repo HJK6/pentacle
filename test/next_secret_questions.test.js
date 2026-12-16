@@ -450,3 +450,32 @@ test('a save in flight stays in flight across leaving and reopening the card: Sk
   await until(() => s.$('#card .next-question-sent-label'));
   assert.equal(s.$('#card .next-question-sent-label').textContent, 'Saved');
 });
+
+// The edge set every reader refuses at either end of a secret card's text (phone, web reader and daemon
+// checker alike): the union of JavaScript's \s and Python's isspace(), as explicit code points.
+const EDGE_SET = [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x85, 0xA0, 0x1680,
+  0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+  0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF];
+
+test('the shared edge cards and every edge character at either end of a secret text are refused by the reader', () => {
+  const { parseQuestionCard } = require('../pentacle-chat-core/src/services/questionCard.ts');
+  const edges = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'services', 'chat-stream-v2', 'tests', 'fixtures', 'secret_card_edges_v1.json'), 'utf8')).cards;
+  assert.deepEqual(edges.map(card => card.id), ['secret-label-bom', 'secret-label-nel']);
+  for (const edge of edges) assert.equal(parseQuestionCard({ card: edge.card, response_mode: edge.response_mode, options: edge.options }), null, edge.id);
+  const base = CARDS.find(candidate => candidate.id === 'secret');
+  const read = change => {
+    const card = JSON.parse(JSON.stringify(base.card));
+    change(card.secret);
+    return parseQuestionCard({ card, response_mode: base.response_mode, options: base.options });
+  };
+  assert.ok(read(() => {}), 'the fixture card itself is read');
+  assert.ok(read(secret => { secret.fields[0].label = 'API token'; }), 'inside a text it is kept');
+  for (const point of EDGE_SET) {
+    for (const text of [String.fromCodePoint(point) + 'API token', 'API token' + String.fromCodePoint(point)]) {
+      const hex = `U+${point.toString(16).toUpperCase().padStart(4, '0')}`;
+      assert.equal(read(secret => { secret.used_by = text; }), null, `used_by ${hex}`);
+      assert.equal(read(secret => { secret.fields[0].label = text; }), null, `label ${hex}`);
+      assert.equal(read(secret => { secret.fields[0].placeholder = text; }), null, `placeholder ${hex}`);
+    }
+  }
+});

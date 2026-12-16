@@ -42,6 +42,14 @@ function line(value: unknown, max: number): value is string {
   return typeof value === 'string' && value.trim() === value && value.length > 0 && [...value].length <= max && !/[\r\n]/.test(value);
 }
 
+// A secret card's text may not begin or end with one of these, the same explicit set on the phone and in the
+// daemon's checker: the union of JavaScript's \s and Python's isspace(), which each language's own trim disagrees on.
+const SECRET_TEXT_EDGE = /^[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]|[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]$/;
+
+function secretLine(value: unknown, max: number): value is string {
+  return line(value, max) && !SECRET_TEXT_EDGE.test(value);
+}
+
 function list<T>(value: unknown, min: number, max: number, each: (item: unknown) => item is T): value is T[] {
   return Array.isArray(value) && value.length >= min && value.length <= max && value.every(each);
 }
@@ -119,10 +127,10 @@ function secret(value: unknown): value is PentacleQuestionCardSecret {
   if (!isObj(value) || !keys(value, ['name', 'used_by', 'fields'])) return false;
   const parts = typeof value.name === 'string' ? value.name.split('/') : [];
   if (parts.length < 1 || parts.length > 4 || !parts.every((part) => SECRET_NAME_PART.test(part))) return false;
-  if (!line(value.used_by, 60)) return false;
+  if (!secretLine(value.used_by, 60)) return false;
   if (!list(value.fields, 1, 2, (field): field is Obj => isObj(field) && keys(field, ['id', 'label', 'secret'], ['placeholder'])
-    && typeof field.id === 'string' && SECRET_FIELD_ID.test(field.id) && !SECRET_FIELD_ID_RESERVED.has(field.id) && line(field.label, 40) && typeof field.secret === 'boolean'
-    && (field.placeholder === undefined || line(field.placeholder, 40)))) return false;
+    && typeof field.id === 'string' && SECRET_FIELD_ID.test(field.id) && !SECRET_FIELD_ID_RESERVED.has(field.id) && secretLine(field.label, 40) && typeof field.secret === 'boolean'
+    && (field.placeholder === undefined || secretLine(field.placeholder, 40)))) return false;
   const fields = value.fields as Obj[];
   return new Set(fields.map((field) => field.id)).size === fields.length && fields.some((field) => field.secret === true);
 }

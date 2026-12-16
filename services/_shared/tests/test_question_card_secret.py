@@ -229,3 +229,41 @@ def test_other_input_cards_keep_their_rules():
     with pytest.raises(CardFormatError) as raised:
         validate_question_card(plain, response_mode="single_choice", options=[{"label": "a", "value": "a"}])
     assert raised.value.rule == "card_response_mode"
+
+
+# The edge set every reader refuses at either end of a secret card's text (phone, web reader and this
+# checker alike): the union of JavaScript's \s and Python's isspace(), as explicit code points.
+EDGE_SET = [*range(0x09, 0x0E), *range(0x1C, 0x20), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B),
+            0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF]
+EDGES = SERVICES / "chat-stream-v2/tests/fixtures/secret_card_edges_v1.json"
+
+
+def test_the_shared_edge_cards_are_refused_and_both_copies_match():
+    assert EDGES.read_bytes() == (SERVICES / "agent-orch/tests/fixtures/secret_card_edges_v1.json").read_bytes()
+    cards = json.loads(EDGES.read_text())["cards"]
+    assert [card["id"] for card in cards] == ["secret-label-bom", "secret-label-nel"]
+    for case in cards:
+        with pytest.raises(CardFormatError) as raised:
+            _check(copy.deepcopy(case))
+        assert raised.value.rule == "secret_field_label", case["id"]
+
+
+@pytest.mark.parametrize("where", ["used_by", "label", "placeholder"])
+@pytest.mark.parametrize("point", EDGE_SET, ids=[f"U+{p:04X}" for p in EDGE_SET])
+def test_a_secret_text_starting_or_ending_with_an_edge_character_is_refused(where, point):
+    rule = {"used_by": "secret_used_by", "label": "secret_field_label", "placeholder": "secret_field_placeholder"}[where]
+    for text in (chr(point) + "API token", "API token" + chr(point)):
+        case = _case()
+        if where == "used_by":
+            case["card"]["secret"]["used_by"] = text
+        else:
+            case["card"]["secret"]["fields"][0][where] = text
+        with pytest.raises(CardFormatError) as raised:
+            _check(case)
+        assert raised.value.rule == rule
+
+
+def test_an_edge_character_inside_a_secret_text_is_kept():
+    case = _case()
+    case["card"]["secret"]["fields"][0]["label"] = "API token"
+    _check(case)
