@@ -169,6 +169,14 @@ RUNTIME_DEPENDENCIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("six", ("six",)),
 )
 
+# `six` only ships as a dependency of older `python-dateutil` (< 3); modern python-dateutil dropped
+# it, so a build host with a current boto3 install legitimately has no `six` distribution. Vendor it
+# when present and skip it when absent: its presence tracks whether this host's python-dateutil
+# actually imports it, and the runtime verify imports only the modules each release's manifest
+# records, so a skipped `six` is never required of a runtime that does not carry it. Everything else
+# is mandatory; a missing mandatory dependency still fails the build loudly.
+_OPTIONAL_RUNTIME_DEPENDENCIES: frozenset[str] = frozenset({"six"})
+
 # A vendored copy must not depend on the build host's OS/architecture/Python ABI, so compiled
 # accelerators and bytecode are left out (every dependency here has a pure-Python import path).
 _DEPENDENCY_IGNORE = shutil.ignore_patterns(
@@ -179,10 +187,12 @@ _DEPENDENCY_IGNORE = shutil.ignore_patterns(
 _DIST_INFO_IGNORE = shutil.ignore_patterns("WHEEL", "RECORD", "INSTALLER", "REQUESTED", "direct_url.json")
 
 
-def _vendor_one_dependency(dist_name: str, import_names: tuple[str, ...], destination: Path) -> dict[str, str]:
+def _vendor_one_dependency(dist_name: str, import_names: tuple[str, ...], destination: Path) -> dict[str, str] | None:
     try:
         distribution = importlib.metadata.distribution(dist_name)
     except importlib.metadata.PackageNotFoundError as exc:
+        if dist_name in _OPTIONAL_RUNTIME_DEPENDENCIES:
+            return None  # absent optional dependency: skip it, do not fail the build
         raise ValueError("runtime_dependency_missing") from exc
     source_root = Path(distribution.locate_file("")).resolve()
     bundle = destination / "runtime-deps" / dist_name
@@ -209,7 +219,9 @@ def _vendor_one_dependency(dist_name: str, import_names: tuple[str, ...], destin
 def _runtime_dependency_bundle(destination: Path) -> tuple[Path, dict[str, dict[str, str]]]:
     dependencies: dict[str, dict[str, str]] = {}
     for dist_name, import_names in RUNTIME_DEPENDENCIES:
-        dependencies[dist_name] = _vendor_one_dependency(dist_name, import_names, destination)
+        record = _vendor_one_dependency(dist_name, import_names, destination)
+        if record is not None:
+            dependencies[dist_name] = record
     return destination / "runtime-deps", dependencies
 
 

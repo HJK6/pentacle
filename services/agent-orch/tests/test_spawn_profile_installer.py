@@ -353,6 +353,28 @@ def test_archive_refuses_when_the_runtime_dependency_is_missing(tmp_path, monkey
     assert not (destination / "manifest.json").exists()
 
 
+def test_optional_dependency_absent_is_skipped_not_fatal(tmp_path, monkeypatch) -> None:
+    """`six` ships only with older python-dateutil; a build host on a current boto3 install has no
+    `six` distribution. The bundle must still build, skipping `six`, rather than raise
+    runtime_dependency_missing (the hosted-CI failure mode on an interpreter without `six`)."""
+    assert "six" in installer._OPTIONAL_RUNTIME_DEPENDENCIES
+    real = installer.importlib.metadata.distribution
+
+    def missing_six(name):
+        if name == "six":
+            raise installer.importlib.metadata.PackageNotFoundError(name)
+        return real(name)
+
+    monkeypatch.setattr(installer.importlib.metadata, "distribution", missing_six)
+    destination = tmp_path / "bundle"
+    destination.mkdir()
+    _dir, dependencies = installer._runtime_dependency_bundle(destination)
+    assert "six" not in dependencies
+    assert {"websockets", "boto3", "botocore", "jmespath", "s3transfer",
+            "python-dateutil", "urllib3"} <= set(dependencies)
+    assert not (destination / "runtime-deps" / "six").exists()
+
+
 def test_remote_passes_one_shell_quoted_command() -> None:
     seen = []
 
