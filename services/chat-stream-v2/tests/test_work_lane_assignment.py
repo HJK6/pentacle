@@ -1114,3 +1114,37 @@ async def test_operator_regrant_replaces_an_ineligible_legacy_grant_after_a_role
     assert await holder() is None
     grant = next(g for g in result["session"]["spec_binding_provenance"] if g["spec_id"] == spec)
     assert (grant["grantor_class"], grant["grantee_role"]) == ("operator", "lead")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flip", [None, "role_change", "transfer"])
+async def test_handoff_refuses_a_release_right_that_lapsed_before_it_was_recorded(env, flip):
+    """Eligibility is read at selection; a role change or transfer landing before the handoff's
+    serialized intent write must not carry a stale release right."""
+    import time
+    from work_attendance import release_ids
+    target = item(env.root, "demo__window")
+    ctl, _sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    pred = await seat(env.store, "lead", target, assigned=target)  # a legacy spawn grant, eligible
+    original = env.store.record_spawn_intent
+
+    async def flipped(*args, **kwargs):
+        if flip == "role_change":
+            await env.store.update_session(HOST, "lead", role="lead",
+                                           role_provenance=("role_set", "operator", "2026-10-09T00:00:00Z"))
+        elif flip == "transfer":
+            def transfer(conn):
+                conn.execute("INSERT INTO v2_release_transfers VALUES (?,?,?,?,?)",
+                             (target, pred[0], pred[1], f"{HOST}:elsewhere", time.time()))
+                conn.commit()
+            await env.store.submit(transfer)
+        return await original(*args, **kwargs)
+    env.monkeypatch.setattr(env.store, "record_spawn_intent", flipped)
+    msg = agent(pred, parent=False, name="successor", role="lead", handoff=True, handoff_from_stream_id=pred[0])
+    if flip is None:
+        await ctl.spawn(msg, HOST)
+        assert release_ids(await env.store.fetch_session(HOST, "successor")) == {target}
+        return
+    assert (await refused(ctl, msg)).code == "spec_source_changed"
+    successor = await env.store.fetch_session(HOST, "successor")
+    assert successor is None or successor.get("status") != "open" or target not in release_ids(successor)

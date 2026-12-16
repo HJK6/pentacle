@@ -6434,6 +6434,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             for stream_id, expected in expected_spec_sources:
                 if spec_binding_source(_session_for_stream_conn(conn, stream_id)) != expected:
                     raise SpecInputsUnavailable("spec_inputs_changed")
+            # A carried release right must still hold for its source generation when the
+            # handoff is recorded: a role change or transfer since selection refuses it.
+            carried = [grant for grant in ((payload.get("open_fields") or {}).get("spec_binding_provenance") or [])
+                       if isinstance(grant, dict) and grant.get("carried_from") and not grant.get("release_withheld")]
+            if carried:
+                from work_attendance import release_cause_conn
+                if any(release_cause_conn(conn, grant["carried_from"], grant.get("carried_generation"),
+                                          grant.get("spec_id")) is not None for grant in carried):
+                    raise SpecInputsUnavailable("spec_inputs_changed")
             held = conn.execute(
                 "SELECT request_id FROM v2_stream_reservations WHERE host=? AND session_name=?",
                 (host, session_name),
