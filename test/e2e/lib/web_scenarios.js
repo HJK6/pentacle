@@ -708,6 +708,7 @@ const SCENARIOS = [
   ['next-lanes-root', require('./next_lanes_scenarios').nextLanesRoot],
   ['next-lanes-projects', require('./next_lanes_scenarios').nextLanesProjects],
   ['next-lanes-drill', require('./next_lanes_scenarios').nextLanesDrill],
+  ['next-lanes-waiting', require('./next_lanes_scenarios').nextLanesWaiting],
   ['next-lanes-stop-layout', require('./next_lanes_scenarios').nextLanesStopLayout],
   ['next-questions-list', require('./next_lanes_scenarios').nextQuestionsList],
   ['next-question-answer', require('./next_lanes_scenarios').nextQuestionAnswer],

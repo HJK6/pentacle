@@ -928,6 +928,7 @@ module.exports = {
   pageLaneDetail,
   makeL11,
   makeL11RevisionB,
+  makeLane,
   makeL65,
   makeMember,
   makeOrdinaryLane,
