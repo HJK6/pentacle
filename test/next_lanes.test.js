@@ -851,6 +851,87 @@ test('fresh spec mount hydrates stored answers and keeps the blocked reason unti
   dom.window.close();
 });
 
+// A lane update redraws the spec's question cards while the operator is typing: the same box keeps focus, caret and text.
+function commentFocusFixture(notifications) {
+  const { dom, root } = makeDom();
+  const document = root.ownerDocument;
+  const outside = document.createElement('input');
+  document.body.appendChild(outside);
+  const item = lane({ members: [member('spec-a'), member('spec-b')], members_total: 2 });
+  const reads = readController({ getRead: (_laneId, kind) => kind === 'members'
+    ? { status: 'held', reply: heldReply(item.lane_id, item.goals, item.members) }
+    : { status: 'idle', reply: null } });
+  const asked = id => {
+    const base = notification();
+    return { ...base, notification_id: `notice-${id}`, question: { ...base.question, question_id: id, spec_id: 'spec-a', allow_custom: true } };
+  };
+  const questions = createQuestions({ document, inventory: inventory([item]), notifications: notifications.map(asked), laneReads: reads });
+  let control;
+  questions.subscribe(() => control?.render());
+  control = mountLanesCard(root, { getState: () => ({ inventory: inventory([item]) }), reads, questions });
+  control.openSpec({ laneId: item.lane_id, goalId: 'goal-a', specId: 'spec-a', specTitle: 'Synthetic spec spec-a' });
+  const own = () => root.querySelector('.next-question-own');
+  const typeAndFocus = (value, caret) => {
+    const field = own();
+    field.value = value;
+    field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    field.focus();
+    field.setSelectionRange(caret, caret);
+    return field;
+  };
+  const refresh = (change = {}) => {
+    questions.update({ inventory: inventory([{ ...item, title: 'Renamed lane' }]), ...change });
+    control.render();
+  };
+  return { dom, root, document, outside, questions, control, own, typeAndFocus, refresh, asked, finish() { control.destroy(); questions.dispose(); dom.window.close(); } };
+}
+
+test('a lane redraw keeps the comment box focused with its caret and typed text', () => {
+  const f = commentFocusFixture(['question-a']);
+  const original = f.typeAndFocus('Keep the first part', 5);
+  assert.equal(f.document.activeElement, original);
+
+  f.control.render();
+  const afterRender = f.own();
+  assert.notEqual(afterRender, original);
+  assert.equal(f.document.activeElement, afterRender);
+  assert.equal(afterRender.value, 'Keep the first part');
+  assert.equal(afterRender.selectionStart, 5);
+  assert.equal(afterRender.selectionEnd, 5);
+
+  f.refresh();
+  const afterUpdate = f.own();
+  assert.notEqual(afterUpdate, afterRender);
+  assert.equal(f.document.activeElement, afterUpdate);
+  assert.equal(afterUpdate.value, 'Keep the first part');
+  assert.equal(afterUpdate.selectionStart, 5);
+  assert.equal(afterUpdate.selectionEnd, 5);
+  f.finish();
+});
+
+test('a lane redraw gives focus to no card when the focused question is answered or removed', () => {
+  const f = commentFocusFixture(['question-a', 'question-b']);
+  f.typeAndFocus('half a comment', 4);
+  f.refresh({ notifications: [f.asked('question-b')] });
+  assert.equal(f.root.querySelector('.next-question-form').dataset.questionId, 'question-b');
+  assert.notEqual(f.document.activeElement, f.own());
+  assert.equal(f.root.contains(f.document.activeElement), false);
+  f.refresh({ notifications: [] });
+  assert.equal(f.own(), null);
+  assert.equal(f.root.contains(f.document.activeElement), false);
+  f.finish();
+});
+
+test('a lane redraw leaves focus outside the question cards where it is', () => {
+  const f = commentFocusFixture(['question-a']);
+  f.typeAndFocus('typed earlier', 3);
+  f.outside.focus();
+  f.refresh();
+  assert.equal(f.document.activeElement, f.outside);
+  assert.equal(f.own().value, 'typed earlier');
+  f.finish();
+});
+
 test('item rows and details agree across stored stages, lead presence, age and lane lifecycle', () => {
   const now = Date.parse('2026-11-10T12:00:00Z');
   const stages = [

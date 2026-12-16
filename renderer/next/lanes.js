@@ -1122,6 +1122,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     model.routeGoalId = ui.route.goalId;
     model.goalTitle = model.title;
     const scrollTop = scrollPositions.get(routeKey(ui.route)) || 0;
+    const questionFocus = questions?.captureFocus?.();
     unmountQuestionHosts();
     currentBody = drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, deps });
     bodyKey = routeKey(ui.route);
@@ -1129,6 +1130,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     if (model.level === 'all') { fitMap(model); if (scrollTop && currentBody) currentBody.scrollTop = scrollTop; }
     requiredRead(model);
     queueVisibleGoalReads();
+    questions?.restoreFocus?.(questionFocus);
     return model;
   }
 
