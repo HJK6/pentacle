@@ -1042,3 +1042,33 @@ async def test_seat_cannot_start_a_guarded_schedule_through_its_dispatch_key(gua
     # An unguarded key of the same form stays an ordinary request.
     other = await ctl.spawn(agent(caller, name="plain", key="schedule:sched-0fedcba9:1"), HOST)
     assert other["type"] == "spawn.ok" and tmux.created == 1
+
+
+# ---- release grants on attach (spec_pentacle__handoff_release_accountability_2026_12) ----
+
+@pytest.mark.asyncio
+async def test_only_an_authorized_attach_confirms_a_self_attached_item(env):
+    from work_attendance import attendance_ids, grant_class, release_ids
+    spec = item(env.root, "demo__mobile")
+    ctl, sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    lead = await seat(env.store, "lead", role="lead")
+    peer = await seat(env.store, "peer", role="lead")
+    seat_auth = lambda caller: {"token_verified": True, "stream_id": caller[0], "session_generation": caller[1]}
+
+    async def grant(auth, forged=None):
+        msg_auth = dict(auth)
+        result = await spec_update(env, ctl, sessions, "attach", lead[0], spec, msg_auth)
+        row = result["session"]
+        binding = next(g for g in row["spec_binding_provenance"] if g["spec_id"] == spec)
+        return row, binding
+
+    row, binding = await grant(seat_auth(lead))
+    assert (binding["granting_principal"], grant_class(row, binding)) == (lead[0], "self")
+    assert spec in attendance_ids(row) and spec not in release_ids({**row, "role": "lead"})
+    # Another seat, even one claiming to be the operator in a request field, confers nothing.
+    row, binding = await grant({**seat_auth(peer), "operator_authenticated": True})
+    assert grant_class(row, binding) == "self"
+    # The authenticated operator confirms it.
+    row, binding = await grant({"operator_authenticated": True, "operator_principal": "operator:fixture"})
+    assert (binding["granting_principal"], grant_class(row, binding)) == ("operator", "operator")
+    assert spec in release_ids({**row, "role": "lead"})

@@ -483,11 +483,16 @@ class UIVerbs:
         if action in {"attach", "assign"}:
             if not any(same(existing, spec_id) for existing in spec_ids):
                 spec_ids.append(spec_id)
-            if not any(same(binding["spec_id"], spec_id) for binding in bindings):
-                # Classify the authenticated caller now; a self-attachment never later reads as a grant.
-                from work_attendance import grantor_conn
-                principal, grantor, generation = await self.store.submit(
-                    lambda conn: grantor_conn(conn, msg.get("_auth_context"), stream_id, spec_id))
+            # Classify the authenticated caller now; a self-attachment never later reads as a grant.
+            from work_attendance import RELEASE_GRANTORS, grant_class, grantor_conn
+            principal, grantor, generation = await self.store.submit(
+                lambda conn: grantor_conn(conn, msg.get("_auth_context"), stream_id, spec_id))
+            held = next((binding for binding in bindings if same(binding["spec_id"], spec_id)), None)
+            if held is not None and grantor in RELEASE_GRANTORS and grant_class(source, held) not in RELEASE_GRANTORS:
+                # An authorized grant confirms an item the seat only attended.
+                bindings.remove(held)
+                held = None
+            if held is None:
                 bindings.append({
                     "spec_id": spec_id,
                     "provenance": "operator_v2",

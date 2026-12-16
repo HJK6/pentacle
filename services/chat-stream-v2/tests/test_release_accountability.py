@@ -202,6 +202,12 @@ async def test_release_results_certify_only_the_accountable_lead_and_survive_res
             await f.store._external_work_txn(lambda conn: certify_conn(conn, call(SPEC), forged))
         check = lambda: f.store.submit(lambda conn: certification_conn(conn, ticket["certification_id"]))
         assert (await check())["certified"] is True
+        # A lost reply retries to the same request; a dead lead loses authority until it is live again.
+        again = await f.store._external_work_txn(lambda conn: certify_conn(conn, call(SPEC), call(SPEC)["_auth_context"]))
+        assert again["certification_id"] == ticket["certification_id"]
+        await f.store.update_session("fixture", "lead", pane_status="pane_dead")
+        assert (await check())["cause"] == "not_live_lead"
+        await f.store.update_session("fixture", "lead", pane_status="pane_alive")
 
         # Shipped and still open: the exception survives a daemon restart.
         f.store.stop(); f.open_store()

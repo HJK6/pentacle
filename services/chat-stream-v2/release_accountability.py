@@ -20,7 +20,8 @@ from work_report_freshness import ReportStatusRefusal
 OUTCOMES = {"ready", "reviewed", "deployed", "accepted", "withdrawn"}
 # Deployment is the shipped outcome; acceptance closes work with no runtime release.
 CERTIFYING = {"deployed", "accepted"}
-OPERATIONS = {"completed", "deprecated"}
+# A projection hands work off or tracks it; completion alone needs a certifying outcome.
+OPERATIONS = {"completed", "deprecated", "tracked", "handed_off"}
 REVISION = re.compile(r"[a-f0-9]{64}")
 REF = 300
 
@@ -165,8 +166,8 @@ def certify_conn(conn, msg, auth):
     if (not ids or not isinstance(report_id, str) or not report_id.strip() or operation not in OPERATIONS
             or not isinstance(expected, dict) or set(expected) != {"spec.md", "summary.md"}
             or not all(isinstance(value, str) and REVISION.fullmatch(value) for value in expected.values())):
-        raise VerbError("work_release_invalid", "name one spec, its release report, completed or deprecated, "
-                        "and both document revisions")
+        raise VerbError("work_release_invalid", "name one spec, its release report, an operation of "
+                        + ", ".join(sorted(OPERATIONS)) + ", and both document revisions")
     spec = ids[0]
     outcome = _outcome(conn, report_id, spec)
     if outcome is None or (outcome["stream_id"], outcome["generation"]) != (actor, generation):

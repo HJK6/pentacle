@@ -155,7 +155,7 @@ def add_work_parser(subparsers) -> None:
     certify = sub.add_parser("certify", help="as the accountable lead, request one item's close from your release report")
     certify.add_argument("spec_id")
     certify.add_argument("--report", required=True, help="your done report whose release section covers the item")
-    certify.add_argument("--operation", choices=("completed", "deprecated"), default="completed")
+    certify.add_argument("--operation", choices=("completed", "deprecated", "tracked", "handed_off"), default="completed")
     certify.add_argument("--expected-spec", required=True, help="current spec.md revision")
     certify.add_argument("--expected-summary", required=True, help="current summary.md revision")
     certify.add_argument("--timeout", type=float, default=30.0)
