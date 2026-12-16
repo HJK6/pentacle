@@ -265,6 +265,29 @@ export function mapSwing(a: MapPoint, b: MapPoint, t: number): MapPoint {
   return { x: radius * Math.cos(angle), y: radius * Math.sin(angle) };
 }
 
+/**
+ * Join adjacent visible members at their current centres, behind their opaque marks.
+ * Each gap takes the short arc, including across the ±π seam. Use the mean radius
+ * while the two marks are moving between rings.
+ */
+export function projectConnector(ids: readonly string[], positions: ReadonlyMap<string, MapPoint>, cx: number, cy: number): string | null {
+  let previous: MapPoint | undefined;
+  let path = '';
+  for (const id of ids) {
+    const point = positions.get(id);
+    if (!point) continue;
+    if (previous) {
+      const r = (Math.hypot(previous.x, previous.y) + Math.hypot(point.x, point.y)) / 2;
+      // Break a half-circle tie in dot order, even with trigonometric rounding.
+      const clockwise = previous.x * point.y - previous.y * point.x >= -1e-9;
+      if (!path) path = `M ${cx + previous.x} ${cy + previous.y}`;
+      path += ` A ${r} ${r} 0 0 ${clockwise ? 1 : 0} ${cx + point.x} ${cy + point.y}`;
+    }
+    previous = point;
+  }
+  return path || null;
+}
+
 type ProjectNode = MapName & { entry: ReadableLaneEntry; group?: string; inner?: boolean };
 type ProjectPlace = MapPoint & { node: ProjectNode; ring: 'in' | 'out' };
 type ProjectPlan = {
@@ -414,7 +437,9 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
     if (!opened) continue;
     const plan = result.plans[entry.id], taken = [...plan.inner.map(p => p.box), ...plan.outer.map(p => p.box)], ps = dots[entry.id].map(id => opened[id]).filter(Boolean), w = 14 + 6.9 * entry.title.length;
     const gaps = ps.slice(1).map((b, i) => {
-      const a = ps[i], r = (Math.hypot(a.x,a.y) + Math.hypot(b.x,b.y)) / 2, start = Math.atan2(a.y,a.x), delta = ((Math.atan2(b.y,b.x)-start+3*Math.PI)%(2*Math.PI))-Math.PI, angle = start + delta/2;
+      const a = ps[i], r = (Math.hypot(a.x,a.y) + Math.hypot(b.x,b.y)) / 2, start = Math.atan2(a.y,a.x), delta = ((Math.atan2(b.y,b.x)-start+3*Math.PI)%(2*Math.PI))-Math.PI;
+      // Opposite lanes have two equal gaps. Match the connector's clockwise tie break.
+      const angle = start + (delta <= -Math.PI + 1e-12 ? Math.PI : delta) / 2;
       return {x:r*Math.cos(angle), y:r*Math.sin(angle), off:Math.abs(i+1-ps.length/2)};
     });
     const free = gaps.filter(g => { const box: MapBox = [g.x-w/2,g.y-7,g.x+w/2,g.y+7]; return box[0] > 4-width/2 && box[2] < width/2-4 && !taken.some(b => touches(box,b,1)); }).sort((a,b) => a.off-b.off || a.y-b.y)[0];

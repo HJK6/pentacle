@@ -1,6 +1,6 @@
 'use strict';
 
-const test = require('node:test');
+const nodeTest = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const {
@@ -110,6 +110,15 @@ function answeredRecord(id, answeredAt, selections, options = [
     answer: { selections },
     envelope: { spec_id: 'spec-a', options },
   };
+}
+
+// A receipt expires by a timer and by the clock, so a slow host could let a 50 ms receipt lapse between a
+// click and its assertion. Every test here runs on a frozen clock that moves only by an explicit tick.
+function test(name, run) {
+  return nodeTest(name, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    return run(t);
+  });
 }
 
 async function flush(turns = 8) {
@@ -396,7 +405,7 @@ test('multi-choice allows several presets but the answer payload still contains 
   dom.window.close();
 });
 
-test('accepted answers show a 2.6 second receipt, lower the count, hide paging, then advance', async () => {
+test('accepted answers show a 2.6 second receipt, lower the count, hide paging, then advance', async (t) => {
   assert.equal(RECEIPT_MS, 2600);
   const q1 = notification('question-one', {
     question: { ...notification('question-one').question, spec_id: 'spec-one', options: [{ label: 'Keep', value: 'keep' }] },
@@ -425,7 +434,7 @@ test('accepted answers show a 2.6 second receipt, lower the count, hide paging, 
   questions.update({ notifications: [q2] });
   assert.equal(document.querySelector('.next-question-card').dataset.questionId, 'question-one');
   assert.equal(document.querySelector('.next-question-sent-label').textContent, 'Answer sent');
-  await new Promise((resolve) => setTimeout(resolve, 55));
+  t.mock.timers.tick(55);
   assert.equal(document.querySelector('.next-question-card').dataset.questionId, 'question-two');
   assert.equal(questions.getSnapshot().openCount, 1);
   questions.dispose();
@@ -672,7 +681,7 @@ test('a lost reply for a selected answer with a note restores both in the receip
 });
 
 test('a skipped card remains quiet for the receipt interval and then leaves', async t => {
-  t.mock.timers.enable({apis:['setTimeout']});const q=openItem({question:{allow_custom:true}});const {document,dom}=docWithMounts();
+  const q=openItem({question:{allow_custom:true}});const {document,dom}=docWithMounts();
   const questions=createQuestions({document,notifications:[q],inventory:inventory([lane('lane-a',[member('spec-a')])]),cc:{notificationResolve:async()=>({ok:true})}});
   questions.mountCards(document.getElementById('lane'),{level:'lane',laneId:'lane-a'});document.querySelector('.next-question-skip').click();await flush();
   let card=document.querySelector('.next-question-card');assert.ok(card.classList.contains('is-skipped'));assert.equal(card.querySelector('.next-question-card-label').textContent,'Skipped');

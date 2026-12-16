@@ -39,7 +39,7 @@ test('age and hours floor and round without inventing missing values', () => {
 });
 test('sentences and seat counts respect missing data and truncated lists', () => {
   const member: WorkLaneMember = { spec_id: 'a', status: 'blocked', status_line: 'Working', blocked_line: 'approval', open_questions: { count: 1, first_question_id: null } };
-  assert.equal(readableSentence(member), 'Blocked on approval');
+  assert.equal(readableSentence(member), 'approval');
   assert.equal(readableSentence({ ...member, blocked_line: null }), null);
   assert.equal(readableSentence({ ...member, status: 'in_progress' }), 'Waiting on your answer.');
   assert.equal(readableSeatCount({ ...member, seats: [seat('working')], seats_total: 2 }), '1+ on it now');
@@ -168,7 +168,7 @@ test('queued-only sentence appears without moving backlog, while blocked/questio
   const member: WorkLaneMember = { spec_id: 'a', status: 'backlog', status_line: 'Lead status.', external: [external('queued')] };
   assert.equal(readableSentence(member), 'Waiting for Dot');
   assert.equal(readable.readableItemKind(member), 'later');
-  assert.equal(readableSentence({ ...member, status: 'blocked', blocked_line: 'approval' }), 'Blocked on approval');
+  assert.equal(readableSentence({ ...member, status: 'blocked', blocked_line: 'approval' }), 'approval');
   assert.equal(readableSentence({ ...member, status: 'blocked' }), null);
   assert.equal(readableSentence({ ...member, open_questions: { count: 1, first_question_id: null } }), 'Waiting on your answer.');
   for (const state of ['working', 'review'] as const) assert.equal(readableSentence({ ...member, external: [...member.external!, external(state)] }), 'Lead status.');

@@ -182,6 +182,7 @@ test('lane page: lead goals come from readableLeadGoals with a ring at 36, a bar
   const lead = new Set(readableLeadGoals(input.lane).map(stop => stop.goal.goal_id));
   const item = rig({ inventory });
   item.control.openLane('wl-road');
+  item.root.querySelector('[data-lanes-action="toggle-finished-goals"]').click();
   const stops = [...item.root.querySelectorAll('.next-lanes-stop')];
   assert.equal(stops.length, 6);
   for (const stop of stops) {
@@ -223,16 +224,18 @@ test('lane page: an item in hand is the phone\'s ItemRow: title, age on the righ
   done(item);
 });
 
-test('lane page: each road segment has its kind: solid done, live working, open moving, faint otherwise; the last stop has no segment unless it is working', () => {
+test('lane page: each group ends its own rail unless the final goal is working', () => {
   const item = rig({ inventory: roadInventory() });
   item.control.openLane('wl-road');
   const kind = id => byId(item.root, `next-lanes-rail-${id}`)?.dataset.kind ?? null;
-  assert.deepEqual([GID.a, GID.b, GID.c, GID.d, GID.e, GID.f].map(kind), ['live', 'open', 'faint', 'faint', 'faint', null]);
+  assert.deepEqual([GID.a, GID.b, GID.c, GID.d, GID.e, GID.f].map(kind), ['live', 'open', 'faint', 'faint', null, null]);
   done(item);
   const last = rig({ inventory: roadInventory({ goal_road: 'dw', goal_classes: 'dw-', goal_counts: [1, 0, 0, 1], goals: roadLane().goals.slice(0, 2).map((goal, index) => ({ ...goal, ...(index ? {} : { state: 'done', done: 2, total: 2, working: false }) })), goals_total: 2 }) });
   last.control.openLane('wl-road');
   assert.equal(byId(last.root, 'next-lanes-rail-' + GID.b)?.dataset.kind, 'live', 'a working last stop keeps its segment');
-  assert.equal(byId(last.root, 'next-lanes-rail-' + GID.a)?.dataset.kind, 'solid');
+  last.root.querySelector('[data-lanes-action="toggle-finished-goals"]').click();
+  assert.ok(byId(last.root, 'next-lanes-stop-' + GID.a));
+  assert.equal(byId(last.root, 'next-lanes-rail-' + GID.a), null);
   done(last);
 });
 
@@ -243,6 +246,7 @@ test('lane page: a parked goal shows Parked and its date; every other stop word 
   const item = rig({ inventory, reads: held });
   item.control.openLane('wl-road');
   const model = buildLanesViewModel({ inventory, reads: held, route: { level: 'lane', laneId: 'wl-road' }, now: NOW });
+  item.root.querySelector('[data-lanes-action="toggle-finished-goals"]').click();
   for (const stop of model.stops) {
     const key = stop.isDefault ? 'default' : stop.goalId;
     const drawn = byId(item.root, `next-lanes-stop-word-${key}`);

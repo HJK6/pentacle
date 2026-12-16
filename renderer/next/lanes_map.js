@@ -1,6 +1,6 @@
 'use strict';
 
-const { lanesMapStates, mapSwing, projectDotAt } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
+const { lanesMapStates, mapSwing, projectConnector, projectDotAt } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
 const { readableAge } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
 
 // The lanes map of the lanes card: the phone's map (`lanesMapStates` and its two-circle plan, drawn here as DOM over one
@@ -53,6 +53,7 @@ function mapFrame(states, from, to, t, { reduced = false } = {}) {
     const ids = states.dots[place.node.id], index = ids ? ids.indexOf(laneId) : -1;
     return index >= 0 ? projectDotAt(place, place.ring === 'in' ? plan.size : OUTER_SIZE, index, ids.length) : place;
   };
+  const positions = new Map();
   const nodes = [];
   const links = [];
   for (const id of new Set([...Object.keys(A), ...Object.keys(B)])) {
@@ -68,6 +69,7 @@ function mapFrame(states, from, to, t, { reduced = false } = {}) {
     const scale = !a ? mix(isProject ? 0.55 : small, 1, t) : !b ? mix(1, isProject ? 0.55 : small, isProject ? clamp(t / 0.45) : t) : 1;
     const label = !a ? clamp((t - (isProject ? 0.7 : 0.5)) / (isProject ? 0.3 : 0.5)) : !b ? clamp(1 - t / 0.3) : 1;
     if (opacity <= 0) continue;
+    positions.set(id, point);
     nodes.push({
       id, x: plan.cx + point.x, y: plan.cy + point.y, size, scale, opacity, label, ring: current.ring, entry, isProject,
       group: current.node.group || null, dots: isProject ? states.dots[id] || [] : null, place: current,
@@ -86,16 +88,13 @@ function mapFrame(states, from, to, t, { reduced = false } = {}) {
     });
   }
   const arcs = [...new Set([from, to])].filter(Boolean).flatMap(id => {
-    const opened = states.at[id], statePlan = states.plans[id];
-    const points = opened ? (states.dots[id] || []).map(laneId => opened[laneId]).filter(Boolean) : [];
-    if (!points.length || !statePlan) return [];
-    const first = points[0], last = points[points.length - 1], r = Math.hypot(first.x, first.y);
-    const a0 = Math.atan2(first.y, first.x) - (statePlan.size / 2 + 9) / r, a1 = Math.atan2(last.y, last.x) + (statePlan.size / 2 + 9) / r;
+    const d = projectConnector(states.dots[id] || [], positions, plan.cx, plan.cy);
+    if (!d) return [];
     const entering = id === to;
     const name = states.names[id];
     return [{
       id,
-      d: `M ${plan.cx + r * Math.cos(a0)} ${plan.cy + r * Math.sin(a0)} A ${r} ${r} 0 ${Math.abs(a1 - a0) > Math.PI ? 1 : 0} 1 ${plan.cx + r * Math.cos(a1)} ${plan.cy + r * Math.sin(a1)}`,
+      d,
       opacity: 0.7 * (entering ? clamp((t - 0.2) / 0.6) : clamp(1 - (t - 0.2) / 0.6)),
       name: name ? { title: name.title, x: plan.cx + name.x, y: plan.cy + name.y, opacity: entering ? clamp((t - 0.6) / 0.4) : clamp(1 - t / 0.4) } : null,
     }];
