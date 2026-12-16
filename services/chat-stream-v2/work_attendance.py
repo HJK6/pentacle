@@ -195,12 +195,20 @@ def stale_spawn_grant_conn(conn, provenance, reads, resume=None):
                     entry.get("granting_principal"), entry.get("grantor_class"), entry.get("grantor_generation") or None):
                 return True
     if resume:
+        # Recompute the resume's rights against that exact prior holder, before the reopen retires
+        # its role history, and compare eligibility with the rights the spawn prepared.
         stream, generation = resume
-        for entry in entries:
-            if (isinstance(entry, dict) and entry.get("provenance") in EXPLICIT_GRANTS
-                    and not entry.get("release_withheld")
-                    and release_cause_conn(conn, stream, generation, entry.get("spec_id")) is not None):
-                return True
+        prior = _session(conn, stream)
+        if not prior or prior.get("session_generation") != generation:
+            return True
+        rights = successor_grants_conn(conn, stream, generation, normalize_spec_binding_provenance(
+            prior.get("spec_binding_provenance"), spec_ids=prior.get("spec_ids")), prior.get("role"))
+
+        def eligible(grants):
+            return {grant["spec_id"]: not grant.get("release_withheld") for grant in grants
+                    if isinstance(grant, dict) and grant.get("provenance") in EXPLICIT_GRANTS}
+        if eligible(rights) != eligible(entries):
+            return True
     return False
 
 
