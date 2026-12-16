@@ -397,7 +397,12 @@ def test_managed_attempt_bound_terminal_enqueues_one_outcome(tmp_path):
 
 def test_lease_renewed_during_pane_step():
     async def body(store):
-        rival = OutboundNoticeQueue(store, _PendingComms(), config=_config(), owner="rival")
+        # Timings are scaled up deliberately. The pane step (6 x 0.6s = 3.6s) runs longer than a single
+        # lease (3.0s), so the owner keeps its claim ONLY if the renewal task (every lease_s/3 ~= 1.0s)
+        # is working -- that is what this test proves. The ~1s of renewal slack dwarfs event-loop
+        # scheduling jitter, so it holds on loaded CI runners. (The former 0.1s lease / 0.06s cadence
+        # gave only ~33ms of slack and flaked on hosted runners by letting the lease lapse at the tail.)
+        rival = OutboundNoticeQueue(store, _PendingComms(), config=_config(lease_s=3.0), owner="rival")
         stolen = []
 
         class _SlowPane:
@@ -406,13 +411,13 @@ def test_lease_renewed_during_pane_step():
             async def deliver_outbound_notice(self, message, *, check_existing=False):
                 self.calls += 1
                 for _ in range(6):
-                    await asyncio.sleep(0.06)
+                    await asyncio.sleep(0.6)
                     stolen.append(await store.claim_outbound_notice(
-                        message["tell_id"], owner=rival.owner, lease_s=0.1, force=True))
+                        message["tell_id"], owner=rival.owner, lease_s=0.5, force=True))
                 return {"type": "tell.ok", "delivery_status": "delivered", "submission_confirmed": True}
 
         pane = _SlowPane()
-        queue = OutboundNoticeQueue(store, pane, config=_config())
+        queue = OutboundNoticeQueue(store, pane, config=_config(lease_s=3.0))
         await _enqueue(queue, "n-slow", age_s=1.0)
         assert await queue.deliver_now("n-slow") is True
         assert stolen == [None] * 6 and pane.calls == 1
