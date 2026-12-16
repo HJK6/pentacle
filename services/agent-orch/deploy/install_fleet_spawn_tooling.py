@@ -154,30 +154,75 @@ def _tree_sha256(root: Path) -> str:
     return digest.hexdigest()
 
 
-def _runtime_dependency_bundle(destination: Path) -> tuple[Path, dict[str, str]]:
+# The pure-Python packages the agent-orch runtime needs beyond the standard library, so the
+# bare `python -I` release runtime can import them. Each entry is a distribution name and the
+# top-level import names it installs (a package directory, or a single module file like six.py).
+# websockets is the fleet transport; boto3 and its dependency tree back `secret list`/`secret run`.
+RUNTIME_DEPENDENCIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("websockets", ("websockets",)),
+    ("boto3", ("boto3",)),
+    ("botocore", ("botocore",)),
+    ("jmespath", ("jmespath",)),
+    ("s3transfer", ("s3transfer",)),
+    ("python-dateutil", ("dateutil",)),
+    ("urllib3", ("urllib3",)),
+    ("six", ("six",)),
+)
+
+# `six` only ships as a dependency of older `python-dateutil` (< 3); modern python-dateutil dropped
+# it, so a build host with a current boto3 install legitimately has no `six` distribution. Vendor it
+# when present and skip it when absent: its presence tracks whether this host's python-dateutil
+# actually imports it, and the runtime verify imports only the modules each release's manifest
+# records, so a skipped `six` is never required of a runtime that does not carry it. Everything else
+# is mandatory; a missing mandatory dependency still fails the build loudly.
+_OPTIONAL_RUNTIME_DEPENDENCIES: frozenset[str] = frozenset({"six"})
+
+# A vendored copy must not depend on the build host's OS/architecture/Python ABI, so compiled
+# accelerators and bytecode are left out (every dependency here has a pure-Python import path).
+_DEPENDENCY_IGNORE = shutil.ignore_patterns(
+    "__pycache__", "*.pyc", "*.pyo", "*.so", "*.so.*", "*.pyd", "*.dll", "*.dylib",
+)
+# Wheel tags, installed-file hashes and installer provenance describe the source installation,
+# not this portable copy. Keep upstream metadata, entry points and licenses; bind identity to bytes.
+_DIST_INFO_IGNORE = shutil.ignore_patterns("WHEEL", "RECORD", "INSTALLER", "REQUESTED", "direct_url.json")
+
+
+def _vendor_one_dependency(dist_name: str, import_names: tuple[str, ...], destination: Path) -> dict[str, str] | None:
     try:
-        distribution = importlib.metadata.distribution("websockets")
+        distribution = importlib.metadata.distribution(dist_name)
     except importlib.metadata.PackageNotFoundError as exc:
+        if dist_name in _OPTIONAL_RUNTIME_DEPENDENCIES:
+            return None  # absent optional dependency: skip it, do not fail the build
         raise ValueError("runtime_dependency_missing") from exc
     source_root = Path(distribution.locate_file("")).resolve()
-    package = source_root / "websockets"
-    dist_info = sorted(source_root.glob("websockets-*.dist-info"))
-    if not package.is_dir() or len(dist_info) != 1:
+    bundle = destination / "runtime-deps" / dist_name
+    bundle.mkdir(parents=True, exist_ok=True)
+    copied = False
+    for import_name in import_names:
+        package = source_root / import_name
+        module = source_root / f"{import_name}.py"
+        if package.is_dir():
+            shutil.copytree(package, bundle / import_name, ignore=_DEPENDENCY_IGNORE)
+            copied = True
+        elif module.is_file():
+            shutil.copy2(module, bundle / module.name)
+            copied = True
+    dist_info = sorted(source_root.glob(f"{dist_name.replace('-', '_')}-*.dist-info"))
+    if not copied or len(dist_info) != 1:
         raise ValueError("runtime_dependency_missing")
-    bundle = destination / "runtime-deps" / "websockets"
-    # websockets has a pure-Python fallback for its optional speedups. Shipping
-    # the build host's accelerator or bytecode makes this fleet bundle depend on
-    # OS/architecture/Python ABI, even when the dependency source is identical.
-    shutil.copytree(package, bundle / "websockets", ignore=shutil.ignore_patterns(
-        "__pycache__", "*.pyc", "*.pyo", "*.so", "*.so.*", "*.pyd", "*.dll", "*.dylib",
-    ))
-    # Wheel tags, installed-file hashes and installer provenance describe the
-    # source installation, not this portable copy. Preserve upstream metadata,
-    # entry points and licenses; bind identity only to the bytes we ship.
-    shutil.copytree(dist_info[0], bundle / dist_info[0].name, ignore=shutil.ignore_patterns(
-        "WHEEL", "RECORD", "INSTALLER", "REQUESTED", "direct_url.json",
-    ))
-    return bundle, {"version": distribution.version, "sha256": _tree_sha256(bundle)}
+    shutil.copytree(dist_info[0], bundle / dist_info[0].name, ignore=_DIST_INFO_IGNORE)
+    # Record the import names so a release is verified (and rolled back to) against the exact
+    # modules it actually vendored, never a list fixed in the current installer.
+    return {"version": distribution.version, "sha256": _tree_sha256(bundle), "imports": list(import_names)}
+
+
+def _runtime_dependency_bundle(destination: Path) -> tuple[Path, dict[str, dict[str, str]]]:
+    dependencies: dict[str, dict[str, str]] = {}
+    for dist_name, import_names in RUNTIME_DEPENDENCIES:
+        record = _vendor_one_dependency(dist_name, import_names, destination)
+        if record is not None:
+            dependencies[dist_name] = record
+    return destination / "runtime-deps", dependencies
 
 
 def _archive_member_sha256(archive: Path, path: str) -> str:
@@ -280,16 +325,16 @@ def _archive(repo: Path, commit: str, destination: Path, stamp: str | None = Non
         support_sha256 = _archive_member_sha256(archive, runtime_support_module)
         selector_sha256 = _archive_member_sha256(archive, RUNTIME_SELECTOR_PATH)
         requires_python = _agent_orch_requires_python(repo, commit)
-        dependency_bundle, dependency = _runtime_dependency_bundle(destination)
+        runtime_deps_dir, dependencies = _runtime_dependency_bundle(destination)
         with tarfile.open(archive, "a") as bundle:
-            bundle.add(dependency_bundle.parent, arcname="runtime-deps", filter=_runtime_tar_member)
+            bundle.add(runtime_deps_dir, arcname="runtime-deps", filter=_runtime_tar_member)
         manifest["runtime_package"] = {
             "path": runtime_package,
             "sha256": runtime_tree,
             "requires_python": requires_python,
             "interpreter_selector": {"path": RUNTIME_SELECTOR_PATH, "sha256": selector_sha256},
             "asset_schema": {"path": runtime_support_module, "sha256": support_sha256},
-            "dependencies": {"websockets": dependency},
+            "dependencies": dependencies,
         }
     except ValueError as exc:
         # Only a commit without the runtime package archives without one; a
@@ -605,13 +650,14 @@ requires_python = sys.argv[2]
 runtime = release / 'runtime'
 package = release / 'app' / 'services' / 'agent-orch'
 support_module = release / 'app' / 'services' / '_shared' / 'asset_schema.py'
-dependency_bundle = release / 'app' / 'runtime-deps' / 'websockets'
+runtime_deps = release / 'app' / 'runtime-deps'
+dependency_bundles = sorted(path for path in runtime_deps.iterdir() if path.is_dir()) if runtime_deps.is_dir() else []
 selector = release / 'app' / 'services' / 'agent-orch' / 'deploy' / 'runtime_python.py'
 if not (package / 'agent_orch').is_dir():
     raise SystemExit('runtime_package_missing')
 if not support_module.is_file():
     raise SystemExit('runtime_support_module_missing')
-if not dependency_bundle.is_dir():
+if not dependency_bundles:
     raise SystemExit('runtime_dependency_missing')
 if not selector.is_file():
     raise SystemExit('runtime_interpreter_selector_missing')
@@ -626,12 +672,13 @@ site = pathlib.Path(site)
 shutil.copytree(package / 'agent_orch', site / 'agent_orch')
 (pathlib.Path(site) / 'pentacle_release.pth').write_text(str(release / 'app' / 'services') + '\\n', encoding='utf-8')
 shutil.copy2(support_module, pathlib.Path(site) / 'asset_schema.py')
-for path in dependency_bundle.iterdir():
-    target = site / path.name
-    if path.is_dir():
-        shutil.copytree(path, target)
-    else:
-        shutil.copy2(path, target)
+for dependency_bundle in dependency_bundles:
+    for path in dependency_bundle.iterdir():
+        target = site / path.name
+        if path.is_dir():
+            shutil.copytree(path, target)
+        else:
+            shutil.copy2(path, target)
 launcher = runtime / 'bin' / 'agent-orch'
 launcher.write_text('#!' + str(python) + ' -I\\nfrom agent_orch.cli import main\\nraise SystemExit(main())\\n', encoding='utf-8')
 launcher.chmod(0o755)
@@ -665,20 +712,16 @@ if launcher_path.read_text(encoding='utf-8') != expected_launcher:
     raise SystemExit('runtime_launcher_tampered')
 agent = importlib.import_module('agent_orch')
 shared = importlib.import_module('_shared.spawn_profiles')
-dependency = importlib.import_module('websockets')
 support = importlib.import_module('asset_schema')
 agent_root = pathlib.Path(agent.__file__).resolve().parent
 shared_path = pathlib.Path(shared.__file__).resolve()
-dependency_path = pathlib.Path(dependency.__file__).resolve()
 site_packages = pathlib.Path(importlib.import_module('site').getsitepackages()[0]).resolve()
 support_path = site_packages / 'asset_schema.py'
 source_root = release / 'app' / 'services' / 'agent-orch' / 'agent_orch'
 source_support = release / 'app' / 'services' / '_shared' / 'asset_schema.py'
-for name, path in {'agent_orch':agent_root, 'shared_contract':shared_path, 'source_package':source_root, 'dependency':dependency_path, 'support_module':support_path, 'source_support':source_support}.items():
+for name, path in {'agent_orch':agent_root, 'shared_contract':shared_path, 'source_package':source_root, 'support_module':support_path, 'source_support':source_support}.items():
     if not path.is_relative_to(release):
         raise SystemExit('runtime_path_outside_release:' + name + ':' + str(path))
-if not dependency_path.is_relative_to(runtime):
-    raise SystemExit('runtime_dependency_outside_runtime')
 def tree_hash(root):
     digest = hashlib.sha256()
     files = sorted((path for path in root.rglob('*') if path.is_file() and '__pycache__' not in path.parts), key=lambda path: path.relative_to(root).as_posix())
@@ -698,24 +741,53 @@ if support_manifest:
 dependency_manifest = json.loads(sys.argv[5])
 if not dependency_manifest:
     raise SystemExit('runtime_dependency_manifest_missing')
-expected_dependency = dependency_manifest.get('sha256')
-expected_version = dependency_manifest.get('version')
-dependency_source = release / 'app' / 'runtime-deps' / 'websockets'
-def dependency_hash(root):
+runtime_deps = release / 'app' / 'runtime-deps'
+def vendored_hash(root):
     digest = hashlib.sha256()
-    files = []
-    for path in (root / 'websockets', *root.glob('websockets-*.dist-info')):
-        if path.is_dir():
-            files.extend(item for item in path.rglob('*') if item.is_file() and '__pycache__' not in item.parts)
+    files = sorted((item for item in root.rglob('*') if item.is_file() and '__pycache__' not in item.parts), key=lambda item: item.relative_to(root).as_posix())
     if not files:
         raise SystemExit('runtime_dependency_missing')
-    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
-        digest.update(path.relative_to(root).as_posix().encode('utf-8') + b'\\0')
-        digest.update(path.read_bytes())
+    for item in files:
+        digest.update(item.relative_to(root).as_posix().encode('utf-8') + b'\\0')
+        digest.update(item.read_bytes())
     return digest.hexdigest()
-dependency_site = dependency_path.parent.parent
-if not isinstance(expected_dependency, str) or not isinstance(expected_version, str) or dependency_hash(dependency_source) != expected_dependency or dependency_hash(dependency_site) != expected_dependency or importlib.metadata.version('websockets') != expected_version:
-    raise SystemExit('runtime_dependency_hash_mismatch')
+def installed_hash(source_dir):
+    # Hash the same top-level entries under site-packages that were vendored for this
+    # dependency, relative to site-packages so a clean install matches the vendored tree
+    # hash exactly and a post-stage edit to an installed file changes it.
+    files = []
+    for entry in source_dir.iterdir():
+        target = site_packages / entry.name
+        if target.is_dir():
+            files.extend(item for item in target.rglob('*') if item.is_file() and '__pycache__' not in item.parts)
+        elif target.is_file():
+            files.append(target)
+    if not files:
+        raise SystemExit('runtime_dependency_missing')
+    digest = hashlib.sha256()
+    for item in sorted(files, key=lambda item: item.relative_to(site_packages).as_posix()):
+        digest.update(item.relative_to(site_packages).as_posix().encode('utf-8') + b'\\0')
+        digest.update(item.read_bytes())
+    return digest.hexdigest()
+for dep_name, record in sorted(dependency_manifest.items()):
+    expected_dependency = record.get('sha256')
+    expected_version = record.get('version')
+    source_dir = release / 'app' / 'runtime-deps' / dep_name
+    if not isinstance(expected_dependency, str) or not isinstance(expected_version, str) or not source_dir.is_dir():
+        raise SystemExit('runtime_dependency_hash_mismatch')
+    if not source_dir.resolve().is_relative_to(release):
+        raise SystemExit('runtime_path_outside_release:dependency:' + str(source_dir))
+    if vendored_hash(source_dir) != expected_dependency or installed_hash(source_dir) != expected_dependency or importlib.metadata.version(dep_name) != expected_version:
+        raise SystemExit('runtime_dependency_hash_mismatch')
+    # Import exactly the modules THIS release's manifest declares for the dependency, under the
+    # same bare `python -I` the launcher runs and from inside the runtime. Driving this from the
+    # release's own manifest (not a list fixed in the current installer) keeps rollback to an
+    # older release working: a websockets-only predecessor declares only websockets and is never
+    # asked to import boto3. Older manifests without 'imports' fall back to the distribution name.
+    for import_name in (record.get('imports') or [dep_name]):
+        module_path = pathlib.Path(importlib.import_module(import_name).__file__).resolve()
+        if not module_path.is_relative_to(runtime):
+            raise SystemExit('runtime_dependency_outside_runtime')
 if getattr(shared, 'CATALOG_VERSION', None) != expected_catalog:
     raise SystemExit('runtime_catalog_mismatch')
 """
@@ -726,7 +798,7 @@ if getattr(shared, 'CATALOG_VERSION', None) != expected_catalog:
         f"test -f {_remote_quote(source_selector)}",
         f"test \"$(python3 -c {hash_file} {_remote_quote(source_selector)})\" = {_remote_quote(selector_sha256)}",
         f"{_remote_quote(runtime + '/bin/python')} -I {_remote_quote(source_selector)} --check {_remote_quote(requires_python)}",
-        f"{_remote_quote(runtime + '/bin/python')} -I -c {_remote_quote(script)} {_remote_quote(release)} {_remote_quote(str(package['sha256']))} {_remote_quote(str(manifest['catalog_version']))} {_remote_quote(json.dumps(dict(package.get('asset_schema') or {}), sort_keys=True))} {_remote_quote(json.dumps(dict(package.get('dependencies') or {}).get('websockets') or {}, sort_keys=True))}",
+        f"{_remote_quote(runtime + '/bin/python')} -I -c {_remote_quote(script)} {_remote_quote(release)} {_remote_quote(str(package['sha256']))} {_remote_quote(str(manifest['catalog_version']))} {_remote_quote(json.dumps(dict(package.get('asset_schema') or {}), sort_keys=True))} {_remote_quote(json.dumps(dict(package.get('dependencies') or {}), sort_keys=True))}",
     ))
 
 

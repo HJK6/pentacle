@@ -24,7 +24,7 @@ from typing import Any, BinaryIO, Mapping, Sequence, TextIO
 
 import _shared  # noqa: F401 - puts the shared package on the path as in a release
 from _shared.question_card import valid_secret_name
-from _shared.secret_entry_store import SecretStoreError, SsmSecretStore
+from _shared.secret_entry_store import SecretStoreError, SecretStoreUnavailable, SsmSecretStore
 
 MARK = b"[secret]"
 SHORT_VALUE = 8
@@ -115,6 +115,10 @@ def run_secret(name: str, env: Mapping[str, str], argv: Sequence[str], *, store:
         return 2
     try:
         fields = store.get_fields(name)
+    except SecretStoreUnavailable as exc:
+        # Fixed, value-free message: name the missing dependency instead of "could not be read".
+        warn.write(f"agent-orch secret run: {exc}\n")
+        return 1
     except SecretStoreError:
         warn.write("agent-orch secret run: the secret store could not be read\n")
         return 1
@@ -196,6 +200,9 @@ def run_command(args: Any) -> int:
 def list_command(args: Any) -> int:
     try:
         entries = default_store().list_entries()
+    except SecretStoreUnavailable as exc:
+        print(f"agent-orch secret list: {exc}", file=sys.stderr)
+        return 1
     except Exception:  # noqa: BLE001
         print("agent-orch secret list: the secret store could not be read", file=sys.stderr)
         return 1
