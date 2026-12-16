@@ -367,6 +367,8 @@ function createQuestions(options = {}) {
   let projection;
   const later = createQuestionLater({
     ...options, document: doc, cc, redraw: renderAll,
+    // A secret card whose Save is in flight cannot be sent to Later.
+    isBusy: id => secretEntries.get(id)?.saving === true,
     onSnoozed: (item, until) => {
       localSnoozes.set(item.id, until);
       leaveQuestion(item.id);

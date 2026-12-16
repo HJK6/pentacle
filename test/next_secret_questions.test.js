@@ -391,3 +391,33 @@ test('a timed-out save says the outcome is unknown', async t => {
   await until(() => !s.$('#card .nq-secret-error').hidden);
   assert.match(s.$('#card .nq-secret-error').textContent, /may or may not be saved/);
 });
+
+test('while a save is in flight, Skip, the decline and Later are inactive and ignore input, and the card then reads Saved', async t => {
+  let release;
+  const s = setup(t, { put: () => new Promise(resolve => { release = () => resolve({ ok: true }); }) });
+  s.$$('#card .nq-footer-later button').find(button => button.textContent === 'Later').click();
+  s.type(s.field('token'), canary());
+  s.save().click();
+  await flush();
+  assert.equal(s.puts.length, 1);
+  const press = control => {
+    control.click();
+    control.dispatchEvent(new s.window.MouseEvent('click', { bubbles: true }));
+  };
+  const skip = s.$('#card .next-question-skip');
+  const decline = s.$('#card .nq-secret-chips .nq-chip');
+  const later = s.$$('#card .nq-footer-later button').find(button => button.textContent === 'Later');
+  const preset = s.$$('#card .next-question-later button')[0];
+  for (const [name, control] of [['Skip', skip], ['decline', decline], ['Later', later], ['a Later preset', preset]]) {
+    assert.ok(control, `${name} is drawn`);
+    assert.equal(control.disabled, true, `${name} is disabled while saving`);
+    press(control);
+  }
+  await flush(20);
+  assert.equal(s.resolves.length, 0, 'no skip or decline was sent');
+  assert.equal(s.snoozes.length, 0, 'nothing went to Later');
+  release();
+  await until(() => s.$('#card .next-question-sent-label'));
+  assert.equal(s.$('#card .next-question-sent-label').textContent, 'Saved');
+  assert.equal(s.resolves.length, 0);
+});

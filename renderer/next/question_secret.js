@@ -108,7 +108,11 @@ function mountSecret(api, form, item, card) {
     const chip = make(doc, 'button', 'nq-chip', chips, option.label);
     chip.type = 'button';
     chip.dataset.optionValue = String(option.value);
-    chip.addEventListener('click', () => { api.forgetSecret(item.id); void api.send(item, false, model.optionAnswer(item.notification, option.value)); });
+    chip.addEventListener('click', () => {
+      if (entry.saving) return;
+      api.forgetSecret(item.id);
+      void api.send(item, false, model.optionAnswer(item.notification, option.value));
+    });
   }
 
   const error = make(doc, 'p', 'nq-feedback-error nq-secret-error', form);
@@ -126,13 +130,19 @@ function mountSecret(api, form, item, card) {
   return {
     // The footer's buttons: Skip, and Save with the lock, disabled until every field has a value.
     footer(button) {
-      button('Skip', 'next-question-skip', () => { api.forgetSecret(item.id); void api.send(item, true); });
+      button('Skip', 'next-question-skip', () => {
+        if (entry.saving) return;
+        api.forgetSecret(item.id);
+        void api.send(item, true);
+      });
       const saveButton = button('', 'next-question-send nq-primary nq-secret-save', save);
       saveButton.append(icon(doc, 'lock', 13, 2.4), make(doc, 'span', '', null, entry.saving ? 'Saving…' : 'Save'));
       return saveButton;
     },
     footerKey: () => (entry.saving ? 'saving' : 'idle'),
     saveDisabled: () => entry.saving || !model.secretValues(card, entry.values),
+    // While Save is in flight the whole card is inactive, so it cannot also be skipped, declined or sent to Later.
+    busy: () => entry.saving,
     paint() { for (const painter of painters) painter(); },
   };
 }

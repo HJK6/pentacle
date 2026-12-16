@@ -396,7 +396,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     review?.paint();
     report?.paint();
     secret?.paint();
-    const blocked = api.isBlocked(item);
+    const blocked = api.isBlocked(item) || !!secret?.busy();
     form.querySelectorAll('button,textarea,input').forEach(control => {
       control.disabled = blocked || control.dataset.laterDisabled === 'true' || control.dataset.paintDisabled === 'true';
     });

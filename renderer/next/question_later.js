@@ -6,7 +6,7 @@ const {
   questionSnoozeSupported,
 } = require('../../pentacle-chat-core/src/services/questionSnooze.ts');
 
-function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage, laterMessageState, redraw, onSnoozed, now = () => Date.now() }) {
+function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage, laterMessageState, redraw, onSnoozed, isBusy = () => false, now = () => Date.now() }) {
   const states = new Map();
 
   function stateFor(id) {
@@ -35,7 +35,7 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
 
   async function snooze(item, until) {
     const state = stateFor(item.id);
-    if (state.sending) return;
+    if (state.sending || isBusy(item.id)) return;
     state.sending = true;
     state.error = '';
     redraw();
@@ -79,6 +79,7 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
     if (!typedAllowed && state.mode === 'custom') state.mode = 'presets';
     const sendStatus = state.sendId ? laterMessageState?.(state.sendId) : null;
     const later = button(actions, 'Later', () => {
+      if (isBusy(item.id)) return;
       state.mode = state.mode ? null : state.sendId && sendStatus?.status !== 'sent' ? 'custom' : 'presets';
       if (sendStatus?.status === 'sent') {
         state.sendId = '';
