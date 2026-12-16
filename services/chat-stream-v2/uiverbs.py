@@ -485,7 +485,7 @@ class UIVerbs:
                 spec_ids.append(spec_id)
             # Classify the authenticated caller now; a self-attachment never later reads as a grant.
             from release_accountability import release_cause_conn
-            from work_attendance import LEAD_ROLES, RELEASE_GRANTORS, grant_class, grantor_conn
+            from work_attendance import LEAD_ROLES, RELEASE_GRANTORS, grant_class
 
             def classify(conn):
                 # The grantor, the grantee's role and generation, and whether its existing grant
@@ -497,8 +497,8 @@ class UIVerbs:
                         target.get("session_generation"),
                         release_cause_conn(conn, stream_id, target.get("session_generation"), spec_id))
             issued = await self.store.submit(classify)
-            principal, grantor, generation, _role, _generation, held_cause = issued
-            if (_role, _generation) != (source.get("role"), source.get("session_generation")):
+            principal, grantor, generation, seat_role, seat_generation, held_cause = issued
+            if (seat_role, seat_generation) != (source.get("role"), source.get("session_generation")):
                 raise VerbError("work_grant_changed", "the seat changed during the attach; read the seat and retry",
                                 spec_id=spec_id)
 
