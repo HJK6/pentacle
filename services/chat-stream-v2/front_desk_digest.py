@@ -228,7 +228,8 @@ class FrontDeskDigest:
             try:
                 await self.store.enqueue_outbound_notice(notice_id=nid, tell_id=nid,
                     kind=HELD_KIND, dedupe_key=dedupe, recipient_stream_id=target_stream_id,
-                    source_stream_id=msg.get('from_stream_id'), body=body, metadata=metadata)
+                    source_stream_id=msg.get('from_stream_id'), body=body, metadata=metadata,
+                    **({"outcome_claim": (identity, msg["_outcome_claim"])} if "_outcome_claim" in msg else {}))
             except ValueError as exc:
                 if str(exc).startswith('outbound_notice_conflict'):
                     retained = await self._retained_tell_hold(target_stream_id, body, msg, identity, verb=verb)

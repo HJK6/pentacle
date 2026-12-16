@@ -7,6 +7,7 @@ Store.submit worker boundary through the composed façade.
 
 from __future__ import annotations
 
+import outcome_custody
 from retention import history_query, next_receipt_rowid
 from _shared.advisor_rule import OPERATOR_ORIGIN
 
@@ -361,7 +362,7 @@ def _insert_outbound_notice_conn(
 
 
 
-DELIVERY_OUTCOME_KIND = "delivery_outcome"
+DELIVERY_OUTCOME_KIND = outcome_custody.OUTCOME
 # Terminal reasons that leave a needed delivery unmade. Pool refusals,
 # suppression, hold/drop dispositions and feature supersessions are excluded.
 ADVERSE_TERMINAL_REASONS = (
@@ -381,7 +382,7 @@ ADVERSE_TRANSPORT_CODES = frozenset({
 
 
 def adverse_terminal(kind: str, reason: str, transport_code: str | None) -> bool:
-    if kind == DELIVERY_OUTCOME_KIND or reason.startswith(SUPERSESSION_REASONS):
+    if kind in outcome_custody.KINDS or reason.startswith(SUPERSESSION_REASONS):
         return False
     return reason.startswith(ADVERSE_TERMINAL_REASONS) or transport_code in ADVERSE_TRANSPORT_CODES
 
@@ -391,7 +392,7 @@ def enqueue_delivery_outcome_conn(
 ) -> dict[str, Any] | None:
     """Insert the one outcome notice for an adverse terminal; caller owns the
     transaction. The dedupe key makes a replay return the existing row."""
-    if row["kind"] == DELIVERY_OUTCOME_KIND:
+    if row["kind"] in outcome_custody.KINDS:
         return None
     metadata = row.get("metadata") or "{}"
     metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
@@ -418,7 +419,8 @@ def enqueue_delivery_outcome_conn(
         return _insert_outbound_notice_conn(
             conn, notice_id=key, kind=DELIVERY_OUTCOME_KIND, dedupe_key=key, recipient_stream_id=target,
             tell_id=key, body=build_notice_body(key, body),
-            metadata={"original_notice_id": row["notice_id"], "original_kind": row["kind"],
+            metadata={**outcome_custody.origin(conn, target),
+                      "original_notice_id": row["notice_id"], "original_kind": row["kind"],
                       "original_recipient": row["recipient_stream_id"], "reason": reason[:400],
                       "next_action": next_action[:400]},
         )
@@ -440,7 +442,7 @@ def _retarget_front_desk_notice_conn(
     *,
     subscriber_role_binding: Callable | None = None,
 ) -> str | None:
-    """Resolve a claimed FD-purpose notice's logical recipient to the current FD.
+    """Resolve an outcome through its own custody rules, or an FD notice to the current FD.
 
     Only a notice addressed to a proved primary-bound seat qualifies: a
     front-desk digest, a child report, or an advisor/ruling result or
@@ -462,6 +464,8 @@ def _retarget_front_desk_notice_conn(
     metadata = json.loads(row.get("metadata") or "{}")
     if not isinstance(metadata, dict):
         return None
+    if row["kind"] in outcome_custody.KINDS:
+        return outcome_custody.claim(conn, row, metadata)
     from work_item_tracking import resolved_notice
     tracking = row["kind"] == "work_item_tracking" or resolved_notice(row, metadata)
     completion = (row["kind"] == "spec_completion_subscription"
@@ -517,7 +521,7 @@ def _retarget_front_desk_notice_conn(
     elif not front_desk:
         return None
     if not (tracking or completion or report
-            or row["kind"] in {"assistant_lane_ruling_result", "operator_close_children", DELIVERY_OUTCOME_KIND,
+            or row["kind"] in {"assistant_lane_ruling_result", "operator_close_children",
                                "gate_queue", "screen_lease_contended"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
@@ -3759,6 +3763,7 @@ class _RoutingStoreMixin:
         metadata: dict[str, Any] | None = None,
         created_at: str | None = None,
         watch_fact: dict[str, Any] | None = None,
+        outcome_claim: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """Insert the notice and satisfy subscriptions in the same transaction."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -3768,6 +3773,9 @@ class _RoutingStoreMixin:
                     recipient_stream_id=recipient_stream_id, tell_id=tell_id, body=body,
                     source_stream_id=source_stream_id, episode_id=episode_id,
                     metadata=metadata, created_at=created_at)
+                if outcome_claim is not None:
+                    conn.execute("BEGIN IMMEDIATE")
+                    outcome_custody.hold(conn, notice, outcome_claim)
                 return coalesce_notice_conn(conn, notice, watch_fact)
         return await self.submit(_op)
 
@@ -3857,10 +3865,10 @@ class _RoutingStoreMixin:
                        WHERE notice_id=?""", (now + FRONT_DESK_NOTICE_DEFER_S, notice_id))
                 conn.commit()
                 return None
-            conn.commit()
             row = conn.execute(
                 "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)
             ).fetchone()
+            conn.commit()
             return None if row is None else dict(row)
 
         return await self.submit(_op)

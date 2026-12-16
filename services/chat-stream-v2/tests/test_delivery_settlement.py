@@ -216,12 +216,12 @@ def _excluded_terminal_enqueues_nothing(reply):
     _run(body)
 
 
-def test_outcome_notice_terminal_enqueues_nothing(clock):
+def test_outcome_transport_refusal_retries_without_recursion(clock):
     async def body(store):
         queue = OutboundNoticeQueue(store, _RaisingComms("unknown_session"), config=_config())
         await _enqueue(queue, "n-o", kind="delivery_outcome", age_s=1.0)
         await queue.deliver_now("n-o")
-        assert (await _row(store, "n-o"))["terminal_at"]
+        assert not (await _row(store, "n-o"))["terminal_at"]
         assert [o["notice_id"] for o in await _outcomes(store)] == ["n-o"]
     _run(body)
 
@@ -665,7 +665,25 @@ def test_replaced_recipient_routes_to_current_seat(tmp_path):
     _harness_run(tmp_path, journey, front_desk=True)
 
 
-def test_outcome_to_closed_sender_is_dropped_with_log_line(clock, caplog):
+def test_closed_sender_outcome_falls_back_to_bound_desk(tmp_path):
+    from test_assistant_composite_addressing import SEAT_A, SENDER, _run as run_harness
+
+    async def journey(h):
+        await h.store.mark_closed(SENDER.split(":")[0], SENDER.split(":")[1],
+                                  closed_at="2026-12-13T00:00:00Z", pane_status="pane_dead",
+                                  expected_generation=None)
+        original = {"notice_id": "closed-sender", "kind": "test", "recipient_stream_id": SEAT_A,
+                    "source_stream_id": SENDER, "metadata": "{}"}
+        saved = await h.store.submit(lambda c: store_routing.enqueue_delivery_outcome_conn(
+            c, original, "unproved_after_deadline"))
+        claimed = await h.store.claim_outbound_notice(saved["notice_id"], owner="fixture", lease_s=30, force=True)
+        assert claimed["recipient_stream_id"] == SEAT_A
+        assert json.loads(claimed["metadata"])["original_target"] == SENDER
+
+    run_harness(tmp_path, journey, front_desk=True)
+
+
+def test_outcome_to_closed_sender_waits_without_desk(clock):
     async def body(store):
         await store.mark_closed("fixture-host", "child", closed_at="2026-12-13T00:00:00Z", pane_status="pane_dead",
                                 expected_generation=None)
@@ -673,12 +691,12 @@ def test_outcome_to_closed_sender_is_dropped_with_log_line(clock, caplog):
         await _enqueue(queue, "n-closed", age_s=1.0)
         await queue.deliver_now("n-closed")
         [outcome] = await _outcomes(store)
-        assert outcome["recipient_stream_id"] == "fixture-host:child"
-        with caplog.at_level("WARNING"):
-            await queue.deliver_now(outcome["notice_id"])
-        assert (await _row(store, outcome["notice_id"]))["terminal_at"]
-        assert len(await _outcomes(store)) == 1
-        assert any("delivery outcome dropped" in r.getMessage() for r in caplog.records)
+        transport = _ReplyComms({"delivery_status": "delivered"})
+        queue.comms = transport
+        assert not await queue.deliver_now(outcome["notice_id"])
+        [waiting] = await _outcomes(store)
+        assert not waiting["terminal_at"] and not waiting["lease_owner"]
+        assert waiting["next_attempt_at"] > NOW and not transport.calls
     _run(body)
 
 
