@@ -201,7 +201,9 @@ def _vendor_one_dependency(dist_name: str, import_names: tuple[str, ...], destin
     if not copied or len(dist_info) != 1:
         raise ValueError("runtime_dependency_missing")
     shutil.copytree(dist_info[0], bundle / dist_info[0].name, ignore=_DIST_INFO_IGNORE)
-    return {"version": distribution.version, "sha256": _tree_sha256(bundle)}
+    # Record the import names so a release is verified (and rolled back to) against the exact
+    # modules it actually vendored, never a list fixed in the current installer.
+    return {"version": distribution.version, "sha256": _tree_sha256(bundle), "imports": list(import_names)}
 
 
 def _runtime_dependency_bundle(destination: Path) -> tuple[Path, dict[str, dict[str, str]]]:
@@ -765,12 +767,15 @@ for dep_name, record in sorted(dependency_manifest.items()):
         raise SystemExit('runtime_path_outside_release:dependency:' + str(source_dir))
     if vendored_hash(source_dir) != expected_dependency or installed_hash(source_dir) != expected_dependency or importlib.metadata.version(dep_name) != expected_version:
         raise SystemExit('runtime_dependency_hash_mismatch')
-# The runtime must actually import the fleet transport and the AWS client the CLI uses,
-# under the same bare `python -I` the launcher runs, and from inside the runtime.
-for import_name in ('websockets', 'boto3'):
-    module_path = pathlib.Path(importlib.import_module(import_name).__file__).resolve()
-    if not module_path.is_relative_to(runtime):
-        raise SystemExit('runtime_dependency_outside_runtime')
+    # Import exactly the modules THIS release's manifest declares for the dependency, under the
+    # same bare `python -I` the launcher runs and from inside the runtime. Driving this from the
+    # release's own manifest (not a list fixed in the current installer) keeps rollback to an
+    # older release working: a websockets-only predecessor declares only websockets and is never
+    # asked to import boto3. Older manifests without 'imports' fall back to the distribution name.
+    for import_name in (record.get('imports') or [dep_name]):
+        module_path = pathlib.Path(importlib.import_module(import_name).__file__).resolve()
+        if not module_path.is_relative_to(runtime):
+            raise SystemExit('runtime_dependency_outside_runtime')
 if getattr(shared, 'CATALOG_VERSION', None) != expected_catalog:
     raise SystemExit('runtime_catalog_mismatch')
 """

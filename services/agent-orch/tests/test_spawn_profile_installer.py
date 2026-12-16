@@ -1239,6 +1239,39 @@ def test_actual_local_stage_activate_and_rollback_without_ssh(tmp_path):
     assert calls
 
 
+def test_rollback_to_websockets_only_predecessor_does_not_require_boto3(tmp_path, monkeypatch):
+    """Regression: a release that predates boto3 vendoring declares only websockets in its manifest.
+    Rolling back to it must verify it against ITS OWN manifest and never import boto3 (which that
+    runtime does not carry), or the pointer is never restored and the newer release stays active."""
+    root = tmp_path / ".local/share/pentacle/releases"
+    target = installer._targets(["here"], "here", {}, {"here": ("localhost", str(root))})[0]
+
+    def local_only(argv, **kwargs):
+        assert argv[0] == "sh", argv
+        return subprocess.run(argv, **kwargs)
+
+    old, new = "a" * 40, "b" * 40
+    full = installer.RUNTIME_DEPENDENCIES
+    # Old release: websockets only — a genuine pre-boto3 predecessor.
+    monkeypatch.setattr(installer, "RUNTIME_DEPENDENCIES", (("websockets", ("websockets",)),))
+    old_bundle, old_manifest = _localhost_bundle(tmp_path, old)
+    assert set(old_manifest["runtime_package"]["dependencies"]) == {"websockets"}
+    # New release: the full boto3 tree.
+    monkeypatch.setattr(installer, "RUNTIME_DEPENDENCIES", full)
+    new_bundle, new_manifest = _localhost_bundle(tmp_path, new)
+    assert "boto3" in new_manifest["runtime_package"]["dependencies"]
+
+    assert installer.stage(target, old_bundle, old, old_manifest, dry_run=False, runner=local_only) == "staged_verified"
+    installer.activate(target, old, old_manifest, None, dry_run=False, runner=local_only)
+    assert installer.stage(target, new_bundle, new, new_manifest, dry_run=False, runner=local_only) == "staged_verified"
+    installer.activate(target, new, new_manifest, str(root / old), dry_run=False, runner=local_only)
+    assert (root / "active").resolve() == root / new
+    # Before the fix, rollback's verify imported boto3 in the websockets-only runtime, raised
+    # ModuleNotFoundError and left `new` active. The pointer must now reach `old`.
+    installer.rollback(target, str(root / old), stamp=new_manifest["stamp"], dry_run=False, runner=local_only)
+    assert (root / "active").resolve() == root / old
+
+
 @pytest.fixture
 def preflight_main(monkeypatch, tmp_path):
     lock = tmp_path / "rollout.lock"

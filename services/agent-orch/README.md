@@ -681,7 +681,10 @@ The daemon stores `handoff_from_stream_id` on the session row and echoes it in `
 
 Before opening an update window or activating its web release, run the **full
 installer entrypoint** with the absolute prepared Python 3.11+ interpreter whose
-environment contains `websockets`. A stage-only helper call does not check that
+environment contains every runtime dependency the release vendors: `websockets`
+and boto3's runtime tree (`boto3`, `botocore`, `jmespath`, `s3transfer`,
+`python-dateutil`, `urllib3`, `six`). A missing one fails preflight with
+`runtime_dependency_missing`. A stage-only helper call does not check that
 environment. Use the same immutable source, repository and host configuration
 that the window will install:
 
