@@ -571,3 +571,38 @@ async def test_a_disconnect_mid_save_keeps_the_name_until_its_write_ends_so_a_re
         question = await notify._db.call("get_agent_question", "q-secret")
         assert question["answer"]["text"] == "Saved as portal/bids"
         assert entry._locks == {}
+
+
+def _route(kind, notify, nid):
+    from _shared.question_card import QUESTION_SKIP_TEXT
+    if kind == "skip by resolve":
+        return notify.notification({"type": "notification.resolve", "request_id": "r-skip", "notification_id": nid,
+                                    "custom_text": QUESTION_SKIP_TEXT, "_auth_context": OPERATOR})
+    if kind == "decline by prompt.answer":
+        return notify.prompt({"type": "prompt.answer", "request_id": "r-decline", "question_id": "q-secret",
+                              "selections": ["none"], "_auth_context": OPERATOR})
+    return notify.prompt({"type": "prompt.snooze", "request_id": "r-later", "question_id": "q-secret",
+                          "until": "2099-01-01T00:00:00Z", "_auth_context": OPERATOR})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["skip by resolve", "decline by prompt.answer", "later by prompt.snooze"])
+async def test_a_skip_decline_or_later_sent_during_a_save_waits_for_it_and_never_answers_over_it(tmp_path, kind):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        nid = await _secret(env, "secret-login")
+        store = GatedStore("example-value-a")
+        notify._secret_entry = secret_entry.SecretEntry(notify, store=store)
+        saving = asyncio.ensure_future(_put(notify.secret_entry, Trust(),
+                                            values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        other = asyncio.ensure_future(_route(kind, notify, nid))
+        await asyncio.sleep(0.2)
+        assert not other.done(), f"{kind} waits while the save holds the name"
+        store.release.set()
+        reply = await saving
+        assert reply["type"] == "secret.put.ok", reply
+        await other
+        question = await notify._db.call("get_agent_question", "q-secret")
+        assert question["answer"]["text"] == "Saved as portal/bids"
+        assert store.values == {("portal/bids", "user"): "someone-a", ("portal/bids", "password"): "example-value-a"}

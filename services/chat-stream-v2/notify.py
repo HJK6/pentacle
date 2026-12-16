@@ -33,6 +33,7 @@ from contextlib import asynccontextmanager, nullcontext
 
 from error_adapters import FAMILY_CODES, adapt
 import asyncio
+import contextlib
 import copy
 import functools
 import json
@@ -981,6 +982,11 @@ class Notify:
     # -- prompt.* dispatch (lifted) ---------------------------------------
 
     async def prompt(self, msg: dict[str, Any]) -> dict[str, Any]:
+        # A secret card's name is held outside the host-transfer lock, the order secret.put takes them.
+        async with self._secret_name_held(await self._secret_question_answered_by(msg)):
+            return await self._prompt_dispatch(msg)
+
+    async def _prompt_dispatch(self, msg: dict[str, Any]) -> dict[str, Any]:
         async with self._host_transfer_lock:
             await self.project_host_transfer()
             auth = msg.get('_auth_context') or {}
@@ -1428,6 +1434,37 @@ class Notify:
             material["envelope"]["card"] = envelope["card"]
         return material
 
+    @contextlib.asynccontextmanager
+    async def _secret_name_held(self, question: dict | None):
+        """Hold a secret card's name, as ``secret.put`` does, while another answer or Later is applied to it.
+
+        A skip, decline or Later sent while a save is writing waits for that save, and then finds the card
+        answered; it can never answer the card over a value that was stored.
+        """
+        envelope = (question or {}).get("envelope") if isinstance(question, dict) else None
+        secret = envelope["card"].get("secret") if _is_secret_envelope(envelope) else None
+        name = secret.get("name") if isinstance(secret, dict) else None
+        if not isinstance(name, str) or not name:
+            yield
+            return
+        async with self.secret_entry.name_lock(name):
+            yield
+
+    async def _secret_question_answered_by(self, msg: dict[str, Any]) -> dict | None:
+        """The question a prompt.answer, prompt.snooze or notification.resolve acts on, read only to find a
+        secret card's name; any other verb, or a failed read, is None."""
+        verb = str(msg.get("type") or "")
+        try:
+            if self._db._store is None:
+                return None
+            if verb in {"prompt.answer", "prompt.snooze"} and isinstance(msg.get("question_id"), str):
+                return await self._db.call("get_agent_question", msg["question_id"])
+            if verb == "notification.resolve" and isinstance(msg.get("notification_id"), str):
+                return await self._db.call("get_agent_question_for_notification", msg["notification_id"])
+        except Exception:  # noqa: BLE001 - the verb itself reports a bad id
+            return None
+        return None
+
     async def _prompt_answer(self, msg: dict, request_id: str) -> dict:
         qid = str(msg.get("question_id") or "")
         if msg.get("custom_text") == QUESTION_SKIP_TEXT and msg.get("text") is None and not any(
@@ -1594,7 +1631,8 @@ class Notify:
         qid = _nullable_text(msg.get("question_id"))
         try:
             await self._await_ready()
-            return await self._voice_answer(msg, request_id, qid)
+            async with self._secret_name_held(await self._db.call("get_agent_question", qid) if qid else None):
+                return await self._voice_answer(msg, request_id, qid)
         except InvalidNotification as exc:
             return self._voice_error(request_id, "prompt_invalid", question_id=qid, message=str(exc))
         except NotificationNotFound:
@@ -2025,9 +2063,10 @@ class Notify:
             # Await owns a short setup lock; parking must not block answers or
             # host transfer. Keep the normal error/diagnostic dispatch path.
             return await self._notification_dispatch_logged(msg)
-        async with self._host_transfer_lock:
-            await self.project_host_transfer()
-            return await self._notification_dispatch_logged(msg)
+        async with self._secret_name_held(await self._secret_question_answered_by(msg)):
+            async with self._host_transfer_lock:
+                await self.project_host_transfer()
+                return await self._notification_dispatch_logged(msg)
 
     async def _notification_dispatch_logged(self, msg: dict[str, Any]) -> dict[str, Any]:
         verb = str(msg.get("type") or "")

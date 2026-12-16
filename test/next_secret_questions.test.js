@@ -421,3 +421,32 @@ test('while a save is in flight, Skip, the decline and Later are inactive and ig
   assert.equal(s.$('#card .next-question-sent-label').textContent, 'Saved');
   assert.equal(s.resolves.length, 0);
 });
+
+test('a save in flight stays in flight across leaving and reopening the card: Skip, the decline and Later stay inactive', async t => {
+  let release;
+  const s = setup(t, { put: () => new Promise(resolve => { release = () => resolve({ ok: true }); }) });
+  const value = canary();
+  s.type(s.field('token'), value);
+  s.save().click();
+  await flush();
+  s.$('#card .nq-back').click();
+  await flush();
+  s.$('.nq-row[data-question-id="q-secret"]').click();
+  await flush();
+  assert.equal(s.field('token').value, '', 'what was typed is not kept');
+  assert.equal(s.document.body.innerHTML.includes(value), false);
+  const skip = s.$('#card .next-question-skip');
+  const decline = s.$('#card .nq-secret-chips .nq-chip');
+  const later = s.$$('#card .nq-footer-later button').find(button => button.textContent === 'Later');
+  for (const [name, control] of [['Skip', skip], ['decline', decline], ['Later', later]]) {
+    assert.equal(control.disabled, true, `${name} is disabled while the save is still in flight`);
+    control.dispatchEvent(new s.window.MouseEvent('click', { bubbles: true }));
+  }
+  assert.equal(s.save().textContent, 'Saving…');
+  await flush(20);
+  assert.equal(s.resolves.length, 0);
+  assert.equal(s.snoozes.length, 0);
+  release();
+  await until(() => s.$('#card .next-question-sent-label'));
+  assert.equal(s.$('#card .next-question-sent-label').textContent, 'Saved');
+});

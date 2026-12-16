@@ -941,8 +941,15 @@ function createQuestions(options = {}) {
     if (!secretEntries.has(id)) secretEntries.set(id, { values: Object.create(null), shown: Object.create(null), saving: false, error: '' });
     return secretEntries.get(id);
   }
+  // A card whose Save is in flight keeps its entry, emptied of what was typed, so leaving and reopening it
+  // still shows Saving… with Skip, the decline and Later inactive until the reply comes.
   function forgetSecret(onlyId) {
-    if (onlyId) secretEntries.delete(onlyId); else secretEntries.clear();
+    for (const [id, entry] of [...secretEntries]) {
+      if (onlyId && id !== onlyId) continue;
+      if (!entry.saving) { secretEntries.delete(id); continue; }
+      entry.values = Object.create(null);
+      entry.shown = Object.create(null);
+    }
   }
 
   // Save on a secret card: the values go to the store with secret.put, never through notification.resolve.
