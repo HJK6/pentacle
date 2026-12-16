@@ -58,6 +58,7 @@ SERVICES_ROOT = str(Path(__file__).resolve().parents[1])
 if SERVICES_ROOT not in sys.path:  # `_shared` is the fleet-wide schema, not a v2 copy
     sys.path.insert(0, SERVICES_ROOT)
 
+from _shared.session_projection import public_report, public_usage
 from _shared.report_payload_v1 import (  # noqa: E402
     PLACEHOLDER_CODES,
     REPORT_PAYLOAD_FIELDS,
@@ -515,7 +516,7 @@ class Ledger:
         notice_delivery = row.pop("_notice_delivery", None)
         reply: dict[str, Any] = {
             "type": "report.ok",
-            "usage_snapshot": row.get("usage_snapshot"),
+            "usage_snapshot": public_usage(row.get("usage_snapshot")),
             "report_id": row["report_id"],
             "ledger_row_id": row["ledger_row_id"],
             "durability_ack": True,
@@ -1265,7 +1266,7 @@ class Ledger:
             "source": source,
             "result_kind": "report",
             "consumption_semantics": "idempotent_durable_row",
-            "report": row,
+            "report": public_report(row),
             "report_id": row["report_id"],
             "ledger_row_id": row["ledger_row_id"],
             "status": row["status"],

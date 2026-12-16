@@ -26,6 +26,15 @@ function errorPayload(id, code, message) {
   return { id, ok: false, error: { code, message } };
 }
 
+function publicSessionUsageFrame(frame) {
+  if (!frame || typeof frame !== 'object' || !Array.isArray(frame.sessions)) return frame;
+  return { ...frame, sessions: frame.sessions.map((row) => {
+    if (!row || typeof row !== 'object' || !row.usage || typeof row.usage !== 'object' || Array.isArray(row.usage)) return row;
+    const { account_binding: _binding, ...usage } = row.usage;
+    return { ...row, usage };
+  }) };
+}
+
 function createWsBridge({ table, logger = console } = {}) {
   const connections = new Map();
   const authorizedSenders = new WeakSet();
@@ -129,7 +138,8 @@ function createWsBridge({ table, logger = console } = {}) {
       try {
         const result = await entry.handler(connection.event, ...args);
         if (entry.mode === 'send') return undefined;  // fire-and-forget, like ipcRenderer.send
-        return rawSend(socket, { id, ok: true, result: result === undefined ? null : result });
+        const outward = method === 'chat-stream:get-state' ? publicSessionUsageFrame(result) : result;
+        return rawSend(socket, { id, ok: true, result: outward === undefined ? null : outward });
       } catch (e) {
         logger.warn(`[web] ${method} threw: ${e && e.message}`);
         if (entry.mode === 'send') return undefined;
@@ -139,7 +149,9 @@ function createWsBridge({ table, logger = console } = {}) {
 
     /** Push an event to every connected socket. */
     broadcast(event, ...args) {
-      for (const socket of connections.keys()) rawSend(socket, { event, args });
+      const outward = event === 'chat-stream:frame' && ['snapshot', 'session.inventory'].includes(args[0]?.type)
+        ? [publicSessionUsageFrame(args[0]), ...args.slice(1)] : args;
+      for (const socket of connections.keys()) rawSend(socket, { event, args: outward });
     },
 
     /** Tear every connection down (host shutdown). */

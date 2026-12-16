@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pytest
 from unittest.mock import patch
 
 from context_adapters import ContextReading
@@ -419,4 +420,45 @@ def test_context_only_update_flushes_to_an_already_connected_client() -> None:
         finally:
             store.stop()
 
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("surface", ["hello", "inventory"])
+def test_mobile_hello_and_inventory_hide_usage_binding_without_changing_cli_summary(surface):
+    async def run():
+        row = {**_rows()[0], 'usage': {'tokens': {'output': 3}, 'account_binding': {'alias': 'fixture'}}}
+        server = assemble_server(sessions=_Rows([row]))
+        mobile, cli = LocalSocket(), LocalSocket()
+        for client in (mobile, cli):
+            _attach(server, client)
+        server._uses_mobile_summary = lambda ws: ws is mobile
+        hello = json.dumps({'type': 'hello', 'subscribe': {'events_mode': 'summary'}})
+        mobile_hello = await server._dispatch(hello, websocket=mobile)
+        cli_hello = await server._dispatch(hello, websocket=cli)
+        mobile_row = next(x for x in mobile_hello if x['type'] == 'snapshot')['sessions'][0]
+        cli_row = next(x for x in cli_hello if x['type'] == 'snapshot')['sessions'][0]
+        frame = server._frame_for_client(mobile, 'session.inventory', {'type': 'session.inventory', 'sessions': [row]})
+        selected = mobile_row if surface == 'hello' else frame['sessions'][0]
+        assert 'account_binding' not in selected['usage']
+        assert cli_row['usage']['account_binding']['alias'] == 'fixture'
+        assert mobile_row['usage']['tokens']['output'] == 3
+        assert row['usage']['account_binding']['alias'] == 'fixture'
+    asyncio.run(run())
+
+
+def test_mobile_and_cli_inventory_broadcasts_keep_distinct_projections():
+    async def run():
+        server = assemble_server(sessions=_Rows(_rows()))
+        mobile, cli = LocalSocket(), LocalSocket()
+        for ws in (mobile, cli):
+            _attach(server, ws)
+            server._client_events_mode[ws] = 'summary'
+            server._client_include_subagents[ws] = True
+        server._uses_mobile_summary = lambda ws: ws is mobile
+        sent = {}
+        server._enqueue = lambda ws, _type, encoded: sent.setdefault(ws, json.loads(encoded)) is not None
+        row = {**_rows()[0], 'usage': {'tokens': {'output': 3}, 'account_binding': {'alias': 'fixture'}}}
+        await server.broadcast({'type': 'session.inventory', 'sessions': [row]})
+        assert 'account_binding' not in sent[mobile]['sessions'][0]['usage']
+        assert sent[cli]['sessions'][0]['usage']['account_binding']['alias'] == 'fixture'
     asyncio.run(run())

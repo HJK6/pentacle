@@ -56,6 +56,7 @@ except ImportError:  # pragma: no cover
     from websockets.exceptions import ConnectionClosed  # type: ignore[no-redef]
 
 from _shared import operator_auth
+from _shared.session_projection import public_report, public_session_usage
 from _shared.asset_schema import hosted_dashboard_policy
 from _shared.report_payload_v1 import is_advisor_rule_report
 from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
@@ -3828,9 +3829,10 @@ class Server:
             # broadcast. Full-size inventory frames head-of-line-block the
             # focused-liveness pong on a slow link (focused_heartbeat churn).
             if self._client_events_mode.get(websocket) == "summary":
-                projected = self._summary_snapshot_sessions(
-                    projected, mobile=self._uses_mobile_summary(websocket),
-                )
+                mobile = self._uses_mobile_summary(websocket)
+                projected = self._summary_snapshot_sessions(projected, mobile=mobile)
+                if mobile:
+                    projected = [public_session_usage(row) for row in projected]
             return {**payload, "sessions": projected}
         if frame_type == "chat.event":
             event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
@@ -4200,6 +4202,8 @@ class Server:
             snapshot_sessions = self._summary_snapshot_sessions(
                 snapshot_sessions, mobile=mobile_summary,
             )
+            if mobile_summary:
+                snapshot_sessions = [public_session_usage(row) for row in snapshot_sessions]
         snapshot: dict[str, Any] = {
             "type": "snapshot",
             "events_mode": events_mode,
@@ -4440,7 +4444,7 @@ class Server:
             "session": session,
             "recent_events": recent_events,
             "send_frames": dict(SEND_FRAMES_NOT_IMPLEMENTED),
-            "existing_report": existing_report,
+            "existing_report": public_report(existing_report),
             "close_audit": close_audit,
             "lane_ruling": (await self.lane_rulings.latest_for_target(stream_id)) if self.lane_rulings else None,
             "restore": (await self.authority_restore.status()) if (
