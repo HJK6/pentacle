@@ -413,7 +413,8 @@ def test_handoff_withholds_release_from_a_role_changed_legacy_source(tmp_path, m
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["role_changed_legacy", "handed_off", "fresh_commission", "legacy_lead"])
+@pytest.mark.parametrize("case", ["role_changed_legacy", "handed_off", "fresh_commission", "legacy_lead",
+                                  "carried_recipient", "lapsed_in_window"])
 def test_resume_never_restores_a_denied_or_transferred_release_right(tmp_path, monkeypatch, case):
     """A native resume opens a new generation from the closed row; it must not launder authority."""
     import time
@@ -432,8 +433,11 @@ def test_resume_never_restores_a_denied_or_transferred_release_right(tmp_path, m
             prior = await retained(store, account, path, closed=False)
             stream, generation, spec = prior["stream_id"], prior["session_generation"], IDS[0]
             grant = _grant(spec, "spawn_explicit")
-            if case in {"handed_off", "fresh_commission"}:
+            if case in {"handed_off", "fresh_commission", "carried_recipient", "lapsed_in_window"}:
                 grant = {**grant, "grantor_class": "operator", "grantee_role": "lead"}
+            if case == "carried_recipient":
+                # The rightful holder of a grant handed to it; its predecessor is revoked for good.
+                grant = {**grant, "carried_from": f"{HOST}:pred", "carried_generation": "g-pred"}
             await store.update_session(HOST, NAME, role="worker" if case == "role_changed_legacy" else "lead",
                                        spec_ids=[spec], assigned_spec_id=spec, spec_binding_provenance=[grant])
             if case == "role_changed_legacy":
@@ -449,6 +453,15 @@ def test_resume_never_restores_a_denied_or_transferred_release_right(tmp_path, m
                     conn.commit()
                 await store.submit(transfer)
                 await store.update_session(HOST, "successor", status="closed")
+            if case == "carried_recipient":
+                recipient = await store.fetch_session(HOST, NAME)
+
+                def transfer(conn):
+                    record_transfers_conn(conn, [recipient], time.time())
+                    conn.commit()
+                await store.submit(transfer)
+                await store.update_session(HOST, NAME, pane_status="pane_alive")
+                assert await store.submit(lambda conn: holder_cause(conn, stream, generation, spec)) is None
             await store.mark_closed(HOST, NAME, closed_at="2026-01-12T00:00:00Z", pane_status="pane_dead",
                                     expected_generation=generation)
             tmux = ResumeTmux()
@@ -456,14 +469,32 @@ def test_resume_never_restores_a_denied_or_transferred_release_right(tmp_path, m
                            machine=launch.local_machine(HOST, cwd=str(tmp_path), codex_bin=account.executable))
             ctl.account_runtime = runtime
             _install_successful_spawn(ctl, runtime.sessions, tmux)
-            await ctl.spawn({"provider": "codex", "resume_session_id": RESUME_ID, "model": "gpt-6-luna",
-                             "effort": "low", "_auth_context": AUTH, "request_id": "resume-release"}, HOST)
+            resume = {"provider": "codex", "resume_session_id": RESUME_ID, "model": "gpt-6-luna",
+                      "effort": "low", "_auth_context": AUTH, "request_id": "resume-release"}
+            if case == "lapsed_in_window":
+                # The prior generation's right is read, then transferred before the intent is recorded.
+                original = store.record_spawn_intent
+
+                async def lapsed(*args, **kwargs):
+                    def transfer(conn):
+                        conn.execute("INSERT INTO v2_release_transfers VALUES (?,?,?,?,?)",
+                                     (spec, stream, generation, f"{HOST}:elsewhere", time.time()))
+                        conn.commit()
+                    await store.submit(transfer)
+                    return await original(*args, **kwargs)
+                monkeypatch.setattr(store, "record_spawn_intent", lapsed)
+                with pytest.raises(VerbError) as caught:
+                    await ctl.spawn(resume, HOST)
+                assert caught.value.code == "spec_source_changed"
+                assert (await store.fetch_session(HOST, NAME))["session_generation"] == generation
+                return
+            await ctl.spawn(resume, HOST)
             resumed = await store.fetch_session(HOST, NAME)
             assert resumed["session_generation"] != generation
             assert attendance_ids(resumed) == {spec}  # the follow-up survives the resume
             await store.update_session(HOST, NAME, pane_status="pane_alive")
             holder = lambda: store.submit(lambda conn: holder_cause(conn, stream, resumed["session_generation"], spec))
-            if case in {"fresh_commission", "legacy_lead"}:
+            if case in {"fresh_commission", "legacy_lead", "carried_recipient"}:
                 assert await holder() is None  # an eligible commission resumes intact
                 return
             assert await holder() == "not_granted"

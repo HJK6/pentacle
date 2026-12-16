@@ -36,7 +36,10 @@ attach to a lead whose existing grant confers no release replaces it with a
 fresh commission under the same in-write recheck. A spawn decides each fresh
 commission's grantor class and each carried release right on the writer, and
 the transaction that records the spawn intent decides them again; a change in
-between refuses the spawn as `spec_source_changed`. A schedule records the
+between refuses the spawn as `spec_source_changed`. That recheck covers only the
+decisions this spawn makes: a handoff's carried rights against its actual
+source, and a native resume's rights against the resumed seat's own prior
+generation, never a grant's historical `carried_from` hop. A schedule records the
 classes it was admitted with, but its execution decides them again from the
 owner's authority at that time.
 

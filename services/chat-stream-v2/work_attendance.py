@@ -174,20 +174,32 @@ def settle_spawn_grants_conn(conn, provenance, reads):
     return settled
 
 
-def stale_spawn_grant_conn(conn, provenance, reads):
-    """True when a grant settled before the spawn's intent write no longer holds inside it."""
-    for entry in provenance or []:
-        if not isinstance(entry, dict) or not entry.get("grantor_class"):
-            continue
-        if entry.get("carried_from"):
-            if not entry.get("release_withheld") and release_cause_conn(
-                    conn, entry["carried_from"], entry.get("carried_generation"), entry.get("spec_id")) is not None:
+def stale_spawn_grant_conn(conn, provenance, reads, resume=None):
+    """True when a decision this spawn made before its intent write no longer holds inside it.
+
+    Only decisions the spawn is making are rechecked, never historical hops: each fresh
+    commission's grantor, each grant a handoff is carrying now, against its actual source, and
+    on a native resume each grant's release right for the resumed seat's immediately prior
+    generation. A grant recorded as withheld claimed no release and needs no recheck."""
+    entries = provenance or []
+    for index, kind, spec in (reads or {}).get("items", ()):
+        entry = entries[index] if index < len(entries) and isinstance(entries[index], dict) else {}
+        if kind == "carry":
+            if (entry.get("carried_from") == reads["source"] and not entry.get("release_withheld")
+                    and release_cause_conn(conn, reads["source"], reads["source_generation"], spec) is not None):
                 return True
-        elif reads and any(kind == "grant" and spec == entry.get("spec_id") for _, kind, spec in reads["items"]):
-            principal, grantor, generation = grantor_conn(conn, reads["auth"], reads["grantee"], entry["spec_id"],
+        elif entry.get("spec_id") == spec and not entry.get("carried_from"):
+            principal, grantor, generation = grantor_conn(conn, reads["auth"], reads["grantee"], spec,
                                                           spawn_parent=reads["spawn_parent"])
             if (principal, grantor, generation or None) != (
-                    entry.get("granting_principal"), entry["grantor_class"], entry.get("grantor_generation") or None):
+                    entry.get("granting_principal"), entry.get("grantor_class"), entry.get("grantor_generation") or None):
+                return True
+    if resume:
+        stream, generation = resume
+        for entry in entries:
+            if (isinstance(entry, dict) and entry.get("provenance") in EXPLICIT_GRANTS
+                    and not entry.get("release_withheld")
+                    and release_cause_conn(conn, stream, generation, entry.get("spec_id")) is not None):
                 return True
     return False
 

@@ -6425,7 +6425,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, host: str, session_name: str, payload: dict[str, Any], *,
         request_id: str | None = None, nonce: str | None = None,
         expected_spec_sources=(), prepared_qa=None, lane_admission=None, small_item_spec_id=None,
-        grant_reads=None,
+        grant_reads=None, resumed_from=None,
     ) -> bool:
         """Persist what it would take to finish this spawn's row, BEFORE the
         pane exists. Written to the reservation the spawn already holds."""
@@ -6435,12 +6435,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             for stream_id, expected in expected_spec_sources:
                 if spec_binding_source(_session_for_stream_conn(conn, stream_id)) != expected:
                     raise SpecInputsUnavailable("spec_inputs_changed")
-            # Every grant decided before this write must still hold in it: a fresh commission's
-            # grantor class, and a carried release right for its source generation.
+            # Every grant decision this spawn made before this write must still hold in it: a fresh
+            # commission's grantor class, a handoff's carried release right for its source generation,
+            # and a resume's release rights for the resumed seat's prior generation.
             provenance = (payload.get("open_fields") or {}).get("spec_binding_provenance")
             if provenance:
                 from work_attendance import stale_spawn_grant_conn
-                if stale_spawn_grant_conn(conn, provenance, grant_reads):
+                if stale_spawn_grant_conn(conn, provenance, grant_reads, resumed_from):
                     raise SpecInputsUnavailable("spec_inputs_changed")
             held = conn.execute(
                 "SELECT request_id FROM v2_stream_reservations WHERE host=? AND session_name=?",
