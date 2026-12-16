@@ -6425,6 +6425,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, host: str, session_name: str, payload: dict[str, Any], *,
         request_id: str | None = None, nonce: str | None = None,
         expected_spec_sources=(), prepared_qa=None, lane_admission=None, small_item_spec_id=None,
+        grant_reads=None,
     ) -> bool:
         """Persist what it would take to finish this spawn's row, BEFORE the
         pane exists. Written to the reservation the spawn already holds."""
@@ -6434,14 +6435,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             for stream_id, expected in expected_spec_sources:
                 if spec_binding_source(_session_for_stream_conn(conn, stream_id)) != expected:
                     raise SpecInputsUnavailable("spec_inputs_changed")
-            # A carried release right must still hold for its source generation when the
-            # handoff is recorded: a role change or transfer since selection refuses it.
-            carried = [grant for grant in ((payload.get("open_fields") or {}).get("spec_binding_provenance") or [])
-                       if isinstance(grant, dict) and grant.get("carried_from") and not grant.get("release_withheld")]
-            if carried:
-                from work_attendance import release_cause_conn
-                if any(release_cause_conn(conn, grant["carried_from"], grant.get("carried_generation"),
-                                          grant.get("spec_id")) is not None for grant in carried):
+            # Every grant decided before this write must still hold in it: a fresh commission's
+            # grantor class, and a carried release right for its source generation.
+            provenance = (payload.get("open_fields") or {}).get("spec_binding_provenance")
+            if provenance:
+                from work_attendance import stale_spawn_grant_conn
+                if stale_spawn_grant_conn(conn, provenance, grant_reads):
                     raise SpecInputsUnavailable("spec_inputs_changed")
             held = conn.execute(
                 "SELECT request_id FROM v2_stream_reservations WHERE host=? AND session_name=?",

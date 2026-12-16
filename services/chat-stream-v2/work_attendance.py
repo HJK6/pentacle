@@ -146,6 +146,52 @@ def successor_grants_conn(conn, stream, generation, grants, role):
             else grant for grant in grants or []]
 
 
+# A carried grant keeps these keys from its source, then names its own item and hop.
+CARRIED_KEYS = ("provenance", "granting_principal", "granted_at", "grantor_generation", "grantee_role")
+CARRY_HOP_KEYS = ("spec_id", "grantor_class", "carried_from", "carried_generation")
+
+
+def settle_spawn_grants_conn(conn, provenance, reads):
+    """Complete the grants a spawn binding leaves pending: the grantor class of each fresh
+    commission, from the authenticated caller, and the release right of each carried grant,
+    judged on its source generation. A spawn settles on the writer; schedule admission, which
+    only records the result, may settle on the feature reader."""
+    settled = [dict(entry) for entry in provenance]
+    for index, kind, spec in reads["items"]:
+        entry = settled[index]
+        if kind == "carry":
+            cause = release_cause_conn(conn, reads["source"], reads["source_generation"], spec)
+            settled[index] = {**successor_grant({key: entry[key] for key in CARRIED_KEYS if key in entry},
+                                                reads["source_role"], cause),
+                              **{key: entry[key] for key in CARRY_HOP_KEYS}}
+        else:
+            principal, grantor, generation = grantor_conn(conn, reads["auth"], reads["grantee"], spec,
+                                                          spawn_parent=reads["spawn_parent"])
+            settled[index] = {"spec_id": entry["spec_id"], "provenance": entry["provenance"],
+                              "granting_principal": principal, "granted_at": entry["granted_at"],
+                              "grantor_class": grantor, "grantee_role": entry["grantee_role"],
+                              **({"grantor_generation": generation} if generation else {})}
+    return settled
+
+
+def stale_spawn_grant_conn(conn, provenance, reads):
+    """True when a grant settled before the spawn's intent write no longer holds inside it."""
+    for entry in provenance or []:
+        if not isinstance(entry, dict) or not entry.get("grantor_class"):
+            continue
+        if entry.get("carried_from"):
+            if not entry.get("release_withheld") and release_cause_conn(
+                    conn, entry["carried_from"], entry.get("carried_generation"), entry.get("spec_id")) is not None:
+                return True
+        elif reads and any(kind == "grant" and spec == entry.get("spec_id") for _, kind, spec in reads["items"]):
+            principal, grantor, generation = grantor_conn(conn, reads["auth"], reads["grantee"], entry["spec_id"],
+                                                          spawn_parent=reads["spawn_parent"])
+            if (principal, grantor, generation or None) != (
+                    entry.get("granting_principal"), entry["grantor_class"], entry.get("grantor_generation") or None):
+                return True
+    return False
+
+
 def held_grants(row):
     raw = row.get("spec_binding_provenance")
     if isinstance(raw, str):

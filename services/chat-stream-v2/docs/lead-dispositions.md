@@ -33,7 +33,12 @@ its source generation could not release arrives with `release_withheld` naming
 why. A resume judges the prior generation before the reopen retires its role
 history, so resuming never restores a denied or handed-off right. An authorized
 attach to a lead whose existing grant confers no release replaces it with a
-fresh commission under the same in-write recheck.
+fresh commission under the same in-write recheck. A spawn decides each fresh
+commission's grantor class and each carried release right on the writer, and
+the transaction that records the spawn intent decides them again; a change in
+between refuses the spawn as `spec_source_changed`. A schedule records the
+classes it was admitted with, but its execution decides them again from the
+owner's authority at that time.
 
 ## Release results and close requests
 

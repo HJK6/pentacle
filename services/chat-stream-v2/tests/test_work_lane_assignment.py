@@ -1148,3 +1148,51 @@ async def test_handoff_refuses_a_release_right_that_lapsed_before_it_was_recorde
     assert (await refused(ctl, msg)).code == "spec_source_changed"
     successor = await env.store.fetch_session(HOST, "successor")
     assert successor is None or successor.get("status") != "open" or target not in release_ids(successor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,flip", [("ordinary", None), ("ordinary", "in_window"), ("scheduled", None),
+                                       ("scheduled", "before_execution"), ("scheduled", "in_window")])
+async def test_a_new_grant_is_decided_on_authority_at_its_serialized_write(env, path, flip):
+    """A fresh commission's grantor class comes from the caller's authority when the spawn is
+    recorded: a schedule re-decides it at execution, and a change after the read refuses it."""
+    from work_attendance import release_ids
+    target = item(env.root, "demo__grantwin")
+    ctl, _sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    await lane(env.store, "wl-grant", target)
+    lead = await seat(env.store, "lanelead", target, assigned=target)
+    await env.store.update_session(HOST, "lanelead", pane_status="pane_alive")
+
+    async def bind(stream, generation):
+        await env.store.submit(lambda conn: (conn.execute(
+            "UPDATE v2_assistant_composite_lanes SET bound_stream_id=?,bound_generation=? WHERE lane_id='wl-grant'",
+            (stream, generation)), conn.commit()))
+    await bind(*lead)
+    owner = {"token_verified": True, "stream_id": lead[0], "session_generation": lead[1]}
+    msg = agent(lead, parent=False, name="commissioned", role="lead", spec=target)
+    if path == "scheduled":
+        admitted = await ctl.admit_schedule({**msg, "provider": "claude", "_auth_context": owner}, HOST,
+                                            admission_name="schedule-grantwin")
+        assert {g["grantor_class"] for g in admitted["spec_binding"]["spec_binding_provenance"]} == {"lane_lead"}
+        # The fired spawn runs as the scheduler on the owner's behalf, as window_schedule builds it.
+        msg = {**msg, "_auth_context": {"service_authenticated": True, "service_actor": "daemon:scheduler", **owner}}
+    if flip == "before_execution":
+        await bind("host-a:elsewhere", "other")
+    original = env.store.record_spawn_intent
+
+    async def flipped(*args, **kwargs):
+        if flip == "in_window":
+            await bind("host-a:elsewhere", "other")
+        return await original(*args, **kwargs)
+    env.monkeypatch.setattr(env.store, "record_spawn_intent", flipped)
+    if flip == "in_window":
+        assert (await refused(ctl, msg)).code == "spec_source_changed"
+        row = await env.store.fetch_session(HOST, "commissioned")
+        assert row is None or row.get("status") != "open"
+        return
+    await ctl.spawn(msg, HOST)
+    row = await env.store.fetch_session(HOST, "commissioned")
+    grant = next(g for g in row["spec_binding_provenance"] if g["spec_id"] == target)
+    expected = "peer" if flip == "before_execution" else "lane_lead"
+    assert grant["grantor_class"] == expected
+    assert release_ids(row) == (set() if expected == "peer" else {target})

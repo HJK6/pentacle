@@ -26,6 +26,16 @@ def _catalog(tmp_path, monkeypatch):
     return SpecsSubsystem(session_summaries=lambda: [], changed_callback=lambda _ids: None)
 
 
+async def _bind(ctl, *args):
+    """Resolve a binding and settle its grant reads on the writer, as SpawnCtl._spawn_impl does."""
+    from work_attendance import settle_spawn_grants_conn
+    binding = await ctl._resolve_spec_binding(*args)
+    if getattr(binding, "grant_reads", None):
+        binding["spec_binding_provenance"] = await ctl.store.submit(lambda conn: settle_spawn_grants_conn(
+            conn, binding["spec_binding_provenance"], binding.grant_reads))
+    return binding
+
+
 def _grant(spec, kind, principal="operator"):
     return {"spec_id": spec, "provenance": kind, "granting_principal": principal, "granted_at": GRANTED}
 
@@ -41,7 +51,7 @@ def test_handoff_keeps_independently_granted_release_attendance(tmp_path, monkey
                        _grant(IDS[4], "parent_inherited", "alpha:parent")]
             await store.open_session("alpha", "old", role="lead", assigned_spec_id=IDS[0],
                                      spec_ids=IDS, spec_binding_provenance=granted)
-            binding = await ctl._resolve_spec_binding(
+            binding = await _bind(ctl, 
                 {"handoff": True, "handoff_from_stream_id": "alpha:old",
                  "_auth_context": {"token_verified": True, "stream_id": "alpha:old"}}, "alpha", "new")
             await store.open_session("alpha", "new", role="lead", **binding)
@@ -61,7 +71,7 @@ def _incident(principal_self):
 
 
 async def _handoff(ctl, store, source, target):
-    binding = await ctl._resolve_spec_binding(
+    binding = await _bind(ctl, 
         {"handoff": True, "handoff_from_stream_id": f"alpha:{source}",
          "_auth_context": {"token_verified": True, "stream_id": f"alpha:{source}"}}, "alpha", target)
     await store.open_session("alpha", target, role="lead", **binding)
@@ -104,13 +114,13 @@ def test_context_child_and_forged_caller_gain_no_release(tmp_path, monkeypatch):
             await store.open_session("alpha", "lead", role="lead", assigned_spec_id=IDS[0],
                                      spec_ids=IDS[:2], spec_binding_provenance=_incident("alpha:lead")[:2])
             # A child spawned without its own ids inherits context only.
-            context = await ctl._resolve_spec_binding(
+            context = await _bind(ctl, 
                 {"parent_stream_id": "alpha:lead",
                  "_auth_context": {"token_verified": True, "stream_id": "alpha:lead"}}, "alpha", "child")
             assert {g["provenance"] for g in context["spec_binding_provenance"]} == {"parent_inherited"}
             assert release_ids({**context, "role": "lead", "host": "alpha", "session_name": "child"}) == set()
             # An explicit split commission names the authenticated parent; a forged caller field is ignored.
-            split = await ctl._resolve_spec_binding(
+            split = await _bind(ctl, 
                 {"spec_ids": [IDS[1]], "role": "lead", "parent_stream_id": "alpha:lead", "caller_stream_id": "alpha:forged",
                  "from_stream_id": "alpha:forged",
                  "_auth_context": {"token_verified": True, "stream_id": "alpha:lead"}}, "alpha", "split")
@@ -118,7 +128,7 @@ def test_context_child_and_forged_caller_gain_no_release(tmp_path, monkeypatch):
             assert (grant["granting_principal"], grant["grantor_class"]) == ("alpha:lead", "parent")
             assert release_ids({**split, "role": "lead", "host": "alpha", "session_name": "split"}) == {IDS[1]}
             # Unauthenticated requests cannot commission release.
-            bare = await ctl._resolve_spec_binding(
+            bare = await _bind(ctl, 
                 {"spec_ids": [IDS[2]], "caller_stream_id": "operator"}, "alpha", "bare")
             assert bare["spec_binding_provenance"][0]["grantor_class"] == "unauthenticated"
             assert release_ids({**bare, "role": "lead", "host": "alpha", "session_name": "bare"}) == set()
@@ -246,7 +256,7 @@ def test_explicit_subset_handoff_carries_held_grants_and_leaves_omitted_custody(
                                      spec_ids=IDS, spec_binding_provenance=_incident("alpha:old"))
             row = await store.fetch_session("alpha", "old")
             auth = {"token_verified": True, "stream_id": "alpha:old", "session_generation": row["session_generation"]}
-            binding = await ctl._resolve_spec_binding({"spec_ids": IDS[:2], "handoff": True,
+            binding = await _bind(ctl, {"spec_ids": IDS[:2], "handoff": True,
                                                        "handoff_from_stream_id": "alpha:old", "_auth_context": auth},
                                                       "alpha", "next")
             await store.open_session("alpha", "next", role="lead", **binding)
@@ -389,7 +399,7 @@ def test_handoff_withholds_release_from_a_role_changed_legacy_source(tmp_path, m
             auth = {"token_verified": True, "stream_id": "alpha:old", "session_generation": source["session_generation"]}
             msg = {"handoff": True, "handoff_from_stream_id": "alpha:old", "_auth_context": auth,
                    **({"spec_ids": IDS[:2]} if explicit else {})}
-            await store.open_session("alpha", "new", role="lead", **await ctl._resolve_spec_binding(msg, "alpha", "new"))
+            await store.open_session("alpha", "new", role="lead", **await _bind(ctl, msg, "alpha", "new"))
             await store.update_session("alpha", "old", status="closed")
             successor = await store.fetch_session("alpha", "new")
             # The follow-up always moves; release authority moves only from an eligible source.
