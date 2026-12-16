@@ -606,3 +606,60 @@ async def test_a_skip_decline_or_later_sent_during_a_save_waits_for_it_and_never
         question = await notify._db.call("get_agent_question", "q-secret")
         assert question["answer"]["text"] == "Saved as portal/bids"
         assert store.values == {("portal/bids", "user"): "someone-a", ("portal/bids", "password"): "example-value-a"}
+
+
+@pytest.mark.asyncio
+async def test_a_decline_sent_with_a_numeric_question_id_during_a_save_waits_for_it(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login", qid="123")
+        store = GatedStore("example-value-a")
+        notify._secret_entry = secret_entry.SecretEntry(notify, store=store)
+        saving = asyncio.ensure_future(_put(notify.secret_entry, Trust(), qid="123",
+                                            values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        other = asyncio.ensure_future(notify.prompt({"type": "prompt.answer", "request_id": "r-decline",
+                                                     "question_id": 123, "selections": ["none"],
+                                                     "_auth_context": OPERATOR}))
+        await asyncio.sleep(0.2)
+        assert not other.done(), "a numeric id routes to the same card, so it waits for the same lock"
+        store.release.set()
+        assert (await saving)["type"] == "secret.put.ok"
+        await other
+        question = await notify._db.call("get_agent_question", "123")
+        assert question["answer"]["text"] == "Saved as portal/bids"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["prompt.answer", "notification.resolve"])
+async def test_an_answer_whose_card_cannot_be_read_first_is_refused_never_sent_unlocked(tmp_path, verb):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        nid = await _secret(env, "secret-login")
+        store = GatedStore("example-value-a")
+        notify._secret_entry = secret_entry.SecretEntry(notify, store=store)
+        saving = asyncio.ensure_future(_put(notify.secret_entry, Trust(),
+                                            values={"user": "someone-a", "password": "example-value-a"}))
+        await _reached(store)
+        real_call, failed = notify._db.call, []
+
+        async def flaky(name, *args, **kwargs):
+            if name in {"get_agent_question", "get_agent_question_for_notification"} and not failed:
+                failed.append(name)
+                raise RuntimeError("database busy")
+            return await real_call(name, *args, **kwargs)
+        notify._db.call = flaky
+        if verb == "prompt.answer":
+            reply = await notify.prompt({"type": "prompt.answer", "request_id": "r", "question_id": "q-secret",
+                                         "selections": ["none"], "_auth_context": OPERATOR})
+        else:
+            reply = await notify.notification({"type": "notification.resolve", "request_id": "r",
+                                               "notification_id": nid, "selections": ["none"],
+                                               "_auth_context": OPERATOR})
+        notify._db.call = real_call
+        assert failed, "the first read failed"
+        assert reply.get("ok") is not True and reply["type"].endswith(".error"), reply
+        store.release.set()
+        assert (await saving)["type"] == "secret.put.ok"
+        question = await notify._db.call("get_agent_question", "q-secret")
+        assert question["answer"]["text"] == "Saved as portal/bids"

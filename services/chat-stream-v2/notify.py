@@ -990,7 +990,13 @@ class Notify:
 
     async def prompt(self, msg: dict[str, Any]) -> dict[str, Any]:
         # A secret card's name is held outside the host-transfer lock, the order secret.put takes them.
-        async with self._secret_name_held(await self._secret_question_answered_by(msg)):
+        try:
+            question = await self._secret_question_answered_by(msg)
+        except Exception as exc:  # noqa: BLE001 - never answer a card whose lock could not be found
+            log.warning("prompt refused: its question could not be read error=%s", type(exc).__name__)
+            return self._prompt_error(str(msg.get("request_id") or ""), "question_read_failed",
+                                      message="the question could not be read; try again")
+        async with self._secret_name_held(question):
             return await self._prompt_dispatch(msg)
 
     async def _prompt_dispatch(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -1459,18 +1465,23 @@ class Notify:
 
     async def _secret_question_answered_by(self, msg: dict[str, Any]) -> dict | None:
         """The question a prompt.answer, prompt.snooze or notification.resolve acts on, read only to find a
-        secret card's name; any other verb, or a failed read, is None."""
+        secret card's name; None for any other verb. The id is read exactly as that verb's own route reads it,
+        so every id form that reaches a card also finds its lock. A failed read raises: the caller refuses the
+        request rather than let it run without the lock."""
         verb = str(msg.get("type") or "")
-        try:
-            if self._db._store is None:
-                return None
-            if verb in {"prompt.answer", "prompt.snooze"} and isinstance(msg.get("question_id"), str):
-                return await self._db.call("get_agent_question", msg["question_id"])
-            if verb == "notification.resolve" and isinstance(msg.get("notification_id"), str):
-                return await self._db.call("get_agent_question_for_notification", msg["notification_id"])
-        except Exception:  # noqa: BLE001 - the verb itself reports a bad id
+        if verb == "prompt.answer":  # _prompt_answer: str(question_id or "")
+            key, read = str(msg.get("question_id") or ""), "get_agent_question"
+        elif verb == "prompt.snooze":  # _prompt_snooze takes only an exact string id
+            raw = msg.get("question_id")
+            key, read = (raw if isinstance(raw, str) else ""), "get_agent_question"
+        elif verb == "notification.resolve":  # _notif_resolve: str(notification_id or "")
+            key, read = str(msg.get("notification_id") or ""), "get_agent_question_for_notification"
+        else:
             return None
-        return None
+        if not key:
+            return None
+        await self._await_ready()
+        return await self._db.call(read, key)
 
     async def _prompt_answer(self, msg: dict, request_id: str) -> dict:
         qid = str(msg.get("question_id") or "")
@@ -2074,7 +2085,14 @@ class Notify:
             # Await owns a short setup lock; parking must not block answers or
             # host transfer. Keep the normal error/diagnostic dispatch path.
             return await self._notification_dispatch_logged(msg)
-        async with self._secret_name_held(await self._secret_question_answered_by(msg)):
+        try:
+            question = await self._secret_question_answered_by(msg)
+        except Exception as exc:  # noqa: BLE001 - never answer a card whose lock could not be found
+            log.warning("notification refused: its question could not be read error=%s", type(exc).__name__)
+            return self._notif_error(str(msg.get("request_id") or ""), "question_read_failed",
+                                     notification_id=str(msg.get("notification_id") or ""),
+                                     message="the question could not be read; try again")
+        async with self._secret_name_held(question):
             async with self._host_transfer_lock:
                 await self.project_host_transfer()
                 return await self._notification_dispatch_logged(msg)
