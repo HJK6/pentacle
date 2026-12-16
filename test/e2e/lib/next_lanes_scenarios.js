@@ -1363,6 +1363,8 @@ async function waitingPage(ctx) {
       cls:[...stop.classList].find(name => name.startsWith('s-'))})),
     sections:[...document.querySelectorAll('.next-lanes-section')].map(n => [...n.classList].find(name => name.startsWith('next-lanes-section-') && name !== 'next-lanes-section-toggle')),
     facts:Object.fromEntries([...document.querySelectorAll('.next-lanes-fact')].map(n => [n.querySelector('.next-lanes-fact-label')?.textContent || '', n.querySelector('.next-lanes-fact-value')?.textContent || ''])),
+    stage:document.querySelector('.next-lanes-stage')?.textContent || null,
+    rowStages:[...document.querySelectorAll('.next-lanes-member-stage')].map(n => n.textContent),
   }))()`);
 }
 
@@ -1395,6 +1397,8 @@ async function nextLanesWaitingRun(ctx, _ownedIds, hooks) {
     && !shown.goalPage.sections.includes('next-lanes-section-blocked'), shown.goalPage);
   check(ctx, 'the item shows the wait and the shipped fact beside its raw reason', /^Until Jan 8 · Thirty-day comparison\.$/.test(shown.itemPage.facts.Waiting || '')
     && shown.itemPage.facts.Shipped === 'release-fixture' && !('Review' in shown.itemPage.facts), shown.itemPage);
+  check(ctx, 'the waiting item and its goal row read Waiting, not Blocked', shown.itemPage.stage === 'Waiting'
+    && shown.goalPage.rowStages.includes('Waiting') && !shown.goalPage.rowStages.includes('Blocked'), { item: shown.itemPage.stage, rows: shown.goalPage.rowStages });
 
   const due = waitingLane('due');
   await install(ctx, hooks, 1440, [due], F.inventoryFrame([due]));
@@ -1405,6 +1409,7 @@ async function nextLanesWaitingRun(ctx, _ownedIds, hooks) {
     && !returned.goalPage.sections.includes('next-lanes-section-waiting')
     && /^Wait due · was until Jan 8 · Thirty-day comparison\.$/.test(returned.itemPage.facts.Review || '') && !('Waiting' in returned.itemPage.facts),
     returned);
+  check(ctx, 'a returned wait is a real blocker again: its item reads Blocked', returned.itemPage.stage === 'Blocked', returned.itemPage.stage);
 }
 
 module.exports = {
