@@ -411,6 +411,13 @@ def _servable_card(card: dict, envelope: dict) -> bool:
     return True
 
 
+def _is_own_asker(msg: dict, question: dict) -> bool:
+    auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+    stream_id = _nullable_text(auth.get("stream_id"))
+    return (auth.get("token_verified") is True and bool(stream_id)
+            and stream_id == _nullable_text(question.get("producer_stream_id")))
+
+
 def _unservable_secret(question: dict) -> bool:
     envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
     return _is_secret_envelope(envelope) and not _servable_card(envelope["card"], envelope)
@@ -1919,6 +1926,10 @@ class Notify:
             limit=raw_limit if isinstance(raw_limit, int) else None,
         )
         questions = await self._sweep_stale_open_questions(questions)
+        # A stored secret card that no longer validates is withheld here as from every notification frame;
+        # only its own asker still lists it, to cancel it.
+        questions = [question for question in questions
+                     if not _unservable_secret(question) or _is_own_asker(msg, question)]
         if self._lane_rulings is not None:
             auth = msg.get("_auth_context") or {}
             producer = str(auth.get("stream_id") or "")

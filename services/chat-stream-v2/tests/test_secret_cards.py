@@ -442,3 +442,34 @@ async def test_a_stored_secret_card_that_no_longer_validates_is_never_served_as_
             assert not any((record.get("question") or {}).get("question_id") in {"q-secret", "q-login"}
                            for record in records)
         assert (await notify._db.call("get_agent_question", "q-secret"))["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_the_open_question_list_withholds_a_stored_secret_card_that_no_longer_validates_but_its_asker_sees_it(
+        tmp_path, monkeypatch):
+    import notify as notify_module
+    from _shared.question_card import CardFormatError
+
+    async with fixture(tmp_path, host="fixture") as env:
+        notify, store = env[0], env[5]
+        await _secret(env)
+        await _asked(env, _cases()["secret-login"], "q-login", typed=True)
+        await _asked(env, _cases()["secret"], "q-again", typed=True)
+
+        def refuse(card, **_kwargs):
+            if card["secret"]["name"] == "portal/bids":
+                return None
+            raise CardFormatError(field="card.secret.fields[0].id", rule="secret_field_id", message="refused")
+        monkeypatch.setattr(notify_module, "validate_question_card", refuse)
+        listed = await notify.prompt({"type": "prompt.list", "request_id": "l", "open": True, "_auth_context": OPERATOR})
+        ids = {question["question_id"] for question in listed["questions"]}
+        assert "q-login" in ids, "a card that still validates is listed"
+        assert not ids & {"q-secret", "q-again"}, ids
+        row = await store.fetch_session("fixture", "v2-test")
+        asker = {**SEAT_RELAY, "session_generation": row["session_generation"]}
+        own = await notify.prompt({"type": "prompt.list", "request_id": "l2", "open": True,
+                                   "producer_stream_id": "fixture:v2-test", "_auth_context": asker})
+        assert {"q-secret", "q-again"} <= {question["question_id"] for question in own["questions"]}
+        cancelled = await notify.prompt({"type": "prompt.cancel", "request_id": "c", "question_id": "q-secret",
+                                         "_auth_context": asker})
+        assert cancelled.get("ok") is True, cancelled
