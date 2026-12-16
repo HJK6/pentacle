@@ -125,3 +125,100 @@ def test_context_child_and_forged_caller_gain_no_release(tmp_path, monkeypatch):
         finally:
             store.stop()
     asyncio.run(run())
+
+
+# Release results through the real report writer, close requests and pending closure.
+from test_report_status_freshness import Fixture, SPEC, OTHER  # noqa: E402
+from sessions import VerbError  # noqa: E402
+
+
+def _commission(*specs, principal="fixture:boss", kind="spawn_explicit", grantor="parent", **extra):
+    return [{"spec_id": spec, "provenance": kind, "granting_principal": principal, "granted_at": GRANTED,
+             "grantor_class": grantor, **extra} for spec in specs]
+
+
+async def _lead(f, name, specs, provenance, role="lead"):
+    from unittest.mock import patch
+    with patch("time.time", return_value=f.clock):
+        row = await f.sessions.open("fixture", name, provider="shell", no_watch=True, pane_status="pane_alive",
+                                    role=role, spec_ids=list(specs), assigned_spec_id=specs[0],
+                                    spec_binding_provenance=provenance)
+    return row["session_generation"]
+
+
+def _release(*entries):
+    return {"details": {"release": list(entries)}}
+
+
+SHIP = {"spec_id": SPEC, "outcome": "deployed", "candidate": "abc1234", "evidence": ["report:builder", "report:qa"],
+        "installed": ["readback:thoth"]}
+
+
+async def _refused(f, name, identity, details):
+    with pytest.raises(VerbError) as caught:
+        await f.report(name, identity, **details)
+    return caught.value.code
+
+
+@pytest.mark.asyncio
+async def test_release_results_certify_only_the_accountable_lead_and_survive_restart(tmp_path, monkeypatch):
+    from release_accountability import certification_conn, release_state_conn
+    from work_owed import owed_dispositions_conn
+
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    f = Fixture(tmp_path)
+    try:
+        await f.scan()
+        generation = await _lead(f, "lead", [SPEC, OTHER], _commission(SPEC, OTHER))
+        await f.seat("qa", role="qa")
+        await f.seat("worker", role="worker")
+        await _lead(f, "selfie", [SPEC], _commission(SPEC, principal="fixture:selfie", kind="operator_v2",
+                                                     grantor="self"))
+        # A reviewer, a self-attached lead, a duplicate and an unproved deployment are all refused.
+        assert await _refused(f, "worker", "worker-release", _release(SHIP)) == "report_release_unauthorized"
+        assert await _refused(f, "selfie", "self-release", _release(SHIP)) == "report_release_unauthorized"
+        assert await _refused(f, "lead", "twice", _release(SHIP, SHIP)) == "report_release_duplicate"
+        bare = {**SHIP, "installed": []}
+        assert await _refused(f, "lead", "bare", _release(bare)) == "report_release_invalid"
+        # One release names exactly what shipped; the reviewed sibling is not shipped.
+        reviewed = {"spec_id": OTHER, "outcome": "reviewed", "candidate": "abc1234"}
+        await f.report("lead", "release", **_release(SHIP, reviewed))
+        # A generic done report or QA verdict records nothing.
+        await f.report("qa", "verdict", qa_verdict="accept", target_sha="a" * 40)
+        states = await f.store.submit(lambda conn: [release_state_conn(conn, s)["shipped"] for s in (SPEC, OTHER)])
+        assert states == [True, False]
+
+        call = lambda spec: {"type": "work.release.certify", "spec_id": spec, "report_id": "release",
+                             "operation": "completed", "expected": {"spec.md": "1" * 64, "summary.md": "2" * 64},
+                             "_auth_context": {"token_verified": True, "stream_id": "fixture:lead",
+                                               "session_generation": generation}}
+        from release_accountability import certify_conn
+        ticket = await f.store._external_work_txn(lambda conn: certify_conn(conn, call(SPEC), call(SPEC)["_auth_context"]))
+        with pytest.raises(VerbError) as caught:
+            await f.store._external_work_txn(lambda conn: certify_conn(conn, call(OTHER), call(OTHER)["_auth_context"]))
+        assert caught.value.code == "work_release_uncertified"
+        forged = {**call(SPEC)["_auth_context"], "stream_id": "fixture:worker"}
+        with pytest.raises(VerbError):
+            await f.store._external_work_txn(lambda conn: certify_conn(conn, call(SPEC), forged))
+        check = lambda: f.store.submit(lambda conn: certification_conn(conn, ticket["certification_id"]))
+        assert (await check())["certified"] is True
+
+        # Shipped and still open: the exception survives a daemon restart.
+        f.store.stop(); f.open_store()
+        pending = await f.store.submit(lambda conn: owed_dispositions_conn(conn)["shipped_pending_closure"])
+        assert [(p["spec_id"], p["recipient_stream_id"]) for p in pending] == [(SPEC, "fixture:lead")]
+
+        # A true handoff moves authority: the old close request goes stale and the reminder follows.
+        successor = await _lead(f, "next", [SPEC], _commission(SPEC, carried_from="fixture:lead",
+                                                                carried_generation=generation))
+        assert (await check())["cause"] == "handed_off"
+        pending = await f.store.submit(lambda conn: owed_dispositions_conn(conn)["shipped_pending_closure"])
+        assert pending[0]["recipient_stream_id"] == "fixture:next"
+        # Only the current holder can withdraw the result, and withdrawal clears the exception.
+        withdrawal = {"spec_id": SPEC, "outcome": "withdrawn", "candidate": "abc1234", "withdraws": "release"}
+        assert await _refused(f, "lead", "old-withdraw", _release(withdrawal)) == "report_release_unauthorized"
+        await f.report("next", "withdraw", **_release(withdrawal))
+        assert await f.store.submit(lambda conn: owed_dispositions_conn(conn)["shipped_pending_closure"]) == []
+        assert successor
+    finally:
+        f.store.stop()

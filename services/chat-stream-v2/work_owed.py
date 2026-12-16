@@ -303,7 +303,11 @@ def owed_dispositions_conn(conn, *, now=None, root_binding=None, spec_id=None):
     items.sort(key=lambda item: (item["closed_at"], item["spec_id"], item["closing_stream_id"]))
     unknown = sum(item["quality"] == "unknown" for item in items)
     from store_watch_wake import _fleet_interval
+    from release_accountability import pending_closure_conn
+    pending = [item for item in pending_closure_conn(conn, lambda spec: _observation(conn, state, spec))
+               if spec_id is None or item["spec_id"] == spec_id]
     return {"total": len(items), "counts_by_repo": dict(sorted(Counter(i["repo"] for i in items).items())),
+            "shipped_pending_closure": pending,
             "unknown_count": unknown, "quality": "degraded" if unknown or not state.get("available") else "fresh",
             "digest_delivery": "enabled" if _fleet_interval("PENTACLE_LANE_DIGEST_S", 1800) else "disabled",
             "query": "agent-orch work owed --json", "items": items}

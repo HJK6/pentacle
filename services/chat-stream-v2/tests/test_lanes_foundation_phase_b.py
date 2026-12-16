@@ -175,7 +175,8 @@ def test_case_10_item_seats(tmp_path, monkeypatch):
         request = {"spec_id": "  spec_" + identity + "  "}
         expected = {"type": "work.item.seats.ok", "request_id": "read", "known": True, "seats": [
             {"stream_id": f"host-a:{name}", "role": role}
-            for name, role in [("qa", "qa"), ("roleless", None), ("worker", "worker")]]}
+            for name, role in [("qa", "qa"), ("roleless", None), ("worker", "worker")]],
+            "release": {"shipped": False, "certified_outcome": None, "report_id": None, "certified_by": None}}
         assert await rpc("work.item.seats", **request) == expected
         assert await rpc("work.item.seats", Peer("127.0.0.1"), **request) == expected
         assert await rpc("work.item.seats", remote, **request) == {

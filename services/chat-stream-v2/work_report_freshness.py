@@ -97,6 +97,8 @@ def _helper_witness(conn, reporter, spec, authenticated):
 
 def apply_report_gate(conn, report, reporter, context, now):
     """Called after replay and binding CAS. Only daemon-computed evidence is consumed."""
+    from release_accountability import validate_release
+    validate_release(conn, report, reporter, context, now)
     if report["status"] != "done":
         return
     stream, generation = reporter["stream_id"], reporter["session_generation"]

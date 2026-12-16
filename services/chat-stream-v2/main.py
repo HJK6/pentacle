@@ -609,7 +609,9 @@ def assemble_server(**kwargs) -> Server:
     server.handlers.update(Household().wire_handlers())
     if server.store is not None:
         from work_owed import owed_handlers
+        from release_accountability import release_handlers
         server.handlers.update(owed_handlers(server.store))
+        server.handlers.update(release_handlers(server.store))
     from store_work_projects import WorkProjects
     server.work_projects = WorkProjects(server, server._work_lanes_reader)
     server.handlers.update(server.work_projects.wire_handlers())

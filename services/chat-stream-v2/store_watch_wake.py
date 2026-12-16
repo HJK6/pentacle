@@ -942,7 +942,7 @@ def _evaluate_fleet_conn(conn, observations, root_binding, now):
         sections["unattended_work"] = {**{k: v for k, v in unattended.items() if k != "omitted"},
                                        "items": unattended["items"][:8]}
         sections["owed_dispositions"] = {**owed, "items": owed["items"][:8]}
-        owes = bool(owed["total"])
+        owes = bool(owed["total"] or owed["shipped_pending_closure"])
     facts = _json(facts)
     digest = hashlib.sha256(facts.encode()).hexdigest()
     sequence = state["sequence"]

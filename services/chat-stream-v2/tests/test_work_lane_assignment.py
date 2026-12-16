@@ -805,6 +805,12 @@ async def test_handoff_preserves_only_explicitly_continued_item_grants(env, expl
     second = item(env.root, "demo__grant")
     ctl, _sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
     predecessor = await seat(env.store, "lead", first, second, assigned=first)
+    if not explicit:
+        # A held grant now carries through any true handoff; only a context-only tag stays behind.
+        row = await env.store.fetch_session(HOST, "lead")
+        await env.store.update_session(HOST, "lead", spec_ids=row["spec_ids"], spec_binding_provenance=[
+            {**grant, "provenance": "parent_inherited", "granting_principal": "host-a:parent"}
+            if grant["spec_id"] == second else grant for grant in row["spec_binding_provenance"]])
     await env.store.update_session(HOST, "lead", pane_status="pane_alive")
     desk = await env.store.open_session(*FD.split(":", 1), provider="codex", visibility="visible", pane_pid="4242")
     composite = AssistantComposite(env.store, config=_config(desk["session_generation"]))
@@ -813,7 +819,8 @@ async def test_handoff_preserves_only_explicitly_continued_item_grants(env, expl
         lanes = Env(env.store, composite, desk["session_generation"])
         adopted = (await lanes.adopt(state="paused", owner="operator", lead=predecessor, members=[first, second]))["lane"]
         await seed_routed_lane_input(env.store, adopted, predecessor)
-        assert await env.store.submit(assigned_owners_conn) == {first: [predecessor[0]], second: [predecessor[0]]}
+        assert await env.store.submit(assigned_owners_conn) == (
+            {first: [predecessor[0]], second: [predecessor[0]]} if explicit else {first: [predecessor[0]]})
         named = {"spec_ids": [first, second]} if explicit else {}
         msg = agent(predecessor, parent=False, name="successor", role="lead", handoff=True,
                     handoff_from_stream_id=predecessor[0], **named)
@@ -822,7 +829,7 @@ async def test_handoff_preserves_only_explicitly_continued_item_grants(env, expl
         successor = await env.store.update_session(HOST, "successor", pane_status="pane_alive")
         assert successor["assigned_spec_id"] == first and successor["spec_ids"] == [first, second]
         assert {grant["provenance"] for grant in successor["spec_binding_provenance"]} == (
-            {"spawn_explicit"} if explicit else {"handoff_inherited"})
+            {"spawn_explicit"} if explicit else {"spawn_explicit", "handoff_inherited"})
         assert await env.store.submit(assigned_owners_conn) == (
             {first: [successor["stream_id"]], second: [successor["stream_id"]]} if explicit
             else {first: [successor["stream_id"]]})

@@ -20,7 +20,8 @@ async def _read(config, verb, fields, *, timeout):
     """One attempt bounded to twenty seconds, using the launcher's reader identity when present."""
     timeout = min(20.0, max(0.01, timeout))
     deadline = time.monotonic() + timeout
-    prefix = {"work.report.get": "work-report", "work.item.seats": "work-seats", "work.lane.state": "work-lane"}[verb]
+    prefix = {"work.report.get": "work-report", "work.item.seats": "work-seats", "work.lane.state": "work-lane",
+              "work.release.certification": "work-certification"}[verb]
     request_id = f"{prefix}-{uuid.uuid4()}"
     try:
         async with asyncio.timeout(timeout):
@@ -70,6 +71,15 @@ def seats_main(argv) -> int:
 
 async def get_lane_state(config, lane_id, *, timeout=20.0):
     return await _read(config, "work.lane.state", {"lane_id": lane_id}, timeout=timeout)
+
+
+async def get_certification(config, certification_id, *, timeout=20.0):
+    return await _read(config, "work.release.certification", {"certification_id": certification_id}, timeout=timeout)
+
+
+def certification_main(argv):
+    return _main(argv, command="agent-orch work certification", field="certification_id",
+                 lookup=get_certification, ok_type="work.release.certification.ok")
 
 
 def lane_state_main(argv):

@@ -7791,6 +7791,9 @@ def main(argv: list[str] | None = None) -> int:
     if list(effective_argv[:2]) == ["work", "lane-state"]:
         from .work_report_cli import lane_state_main
         return lane_state_main(effective_argv[2:])
+    if list(effective_argv[:2]) == ["work", "certification"]:
+        from .work_report_cli import certification_main
+        return certification_main(effective_argv[2:])
     if list(effective_argv[:2]) == ["report", "get"]:
         from .work_report_cli import main as report_get_main
         return report_get_main(effective_argv[2:])
