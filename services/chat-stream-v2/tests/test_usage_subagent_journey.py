@@ -4,6 +4,7 @@ Boundary: a known, fenced parent transcript and its child file; no live service.
 """
 import json
 import sqlite3
+from pathlib import Path
 
 from test_usage_ac10_journeys import HOST, PANE, SID, _journey, _now, _reply
 from satellite import _DiscoveredPane
@@ -21,6 +22,14 @@ def test_known_child_record_reaches_parent_generation(tmp_path, monkeypatch):
             def __getattr__(self, name): return getattr(real_time, name)
         monkeypatch.setattr(event_push_module, 'time', Clock())
         monkeypatch.setattr(satellite_module, 'time', Clock())
+        try:
+            import usage_child_remote as remote_module
+        except ModuleNotFoundError:
+            remote_module = None
+        remote = remote_module.RemoteChildUsage(j.store, j.ws.ep.sessions) if remote_module else None
+        if remote:
+            monkeypatch.setattr(remote_module, 'time', Clock())
+            j.ws.ep.hooks.on_child_usage = remote.offer
         if hasattr(j.sat, '_child_reader'):
             j.sat._child_reader.clock = lambda: wall[0]
         await j.stats()
@@ -38,6 +47,10 @@ def test_known_child_record_reaches_parent_generation(tmp_path, monkeypatch):
         panes = {'v2-child-usage': _DiscoveredPane('v2-child-usage', 'claude', str(parent), pane_pid=int(PANE))}
         await j.cycle(panes)
         await j.cycle(panes)  # baseline established before the new child appears
+        if remote and remote.jobs:
+            import asyncio
+            await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+            await j.cycle(panes)
         stamp = datetime.fromtimestamp(wall[0] + .5, timezone.utc).isoformat(timespec='milliseconds')
         wall[0] += 1
         child_dir = tmp_path / SID / 'subagents'
@@ -47,7 +60,10 @@ def test_known_child_record_reaches_parent_generation(tmp_path, monkeypatch):
         bad['message']['usage']['input_tokens'] = -1
         (child_dir / 'agent-child.jsonl').write_text(json.dumps(child) + '\n' + json.dumps(bad) + '\n')
         for _ in range(3):
-            await j.cycle(panes)
+            ack = await j.cycle(panes)
+            if remote and (ack.get('usage_child') or {}).get('pending'):
+                import asyncio
+                await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
         with sqlite3.connect(j.db) as conn:
             rows = conn.execute("SELECT record_key FROM v2_usage_records WHERE stream_id=? AND generation=?",
                                 (f'{HOST}:v2-child-usage', 'gen-a')).fetchall()
@@ -72,6 +88,10 @@ def test_known_child_record_reaches_parent_generation(tmp_path, monkeypatch):
         forged_item['parent_digest'] = 'f' * 64
         forged_item['records'][0]['message']['id'] = 'unproven-child'
         refused = await j.ws.ep.handle_push(forged)
+        if (refused.get('usage_child') or {}).get('pending'):
+            import asyncio
+            await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+            refused = await j.ws.ep.handle_push(forged)
         assert refused['usage_child']['error'] in ('child_parent_unproven', 'source_identity_mismatch')
         with sqlite3.connect(j.db) as conn:
             after = conn.execute("SELECT tokens FROM v2_usage_state WHERE stream_id=? AND generation=?",
@@ -106,23 +126,34 @@ def test_local_ingest_child_record_reaches_ledger(tmp_path, monkeypatch):
         ingest = None
         try:
             await h.open(account)
-            import ingest as ingest_module
             import time as real_time
             wall = [real_time.time()]
-            monkeypatch.setattr(ingest_module, 'time', lambda: wall[0], raising=False)
-            initial_wall = wall[0]
-            monkeypatch.setattr(ingest_module, 'monotonic', lambda: real_time.monotonic() + wall[0] - initial_wall)
             ingest = h.ingest()
+            try:
+                import usage_child_local as local_module
+            except ModuleNotFoundError:
+                local_module = None
+            feature = local_module.LocalChildUsage(store, h.sessions, ingest, local_host='h') if local_module else None
+            if feature:
+                monkeypatch.setattr(local_module, 'time', lambda: wall[0])
+                feature.reader.clock = lambda: wall[0]
+                ingest.hooks.on_child_usage_ready = feature.wake
+                await feature.run_once()
+                assert feature.reader.parents == {}
             await ingest.run_pass()
+            if feature: await feature.run_once()
             child_dir = root / SID / 'subagents'
             child_dir.mkdir(parents=True)
             from datetime import datetime, timezone
             stamp = datetime.fromtimestamp(wall[0] + .5, timezone.utc).isoformat(timespec='milliseconds')
             wall[0] += 1
             child = {**_reply('local-child-record', stamp, 7), 'isSidechain': True, 'agentId': 'child'}
-            (child_dir / 'agent-child.jsonl').write_text(json.dumps(child) + '\n')
+            bad = {**_reply('invalid-local-child', stamp, 7), 'isSidechain': True, 'agentId': 'child'}
+            bad['message']['usage']['input_tokens'] = -1
+            (child_dir / 'agent-child.jsonl').write_text(json.dumps(child) + '\n' + json.dumps(bad) + '\n')
             for _ in range(3):
                 await ingest.run_pass()
+                if feature: await feature.run_once()
             with sqlite3.connect(db) as conn:
                 rows = conn.execute('SELECT record_key FROM v2_usage_records WHERE stream_id=?',
                                     ('h:v2-root',)).fetchall()
@@ -133,6 +164,8 @@ def test_local_ingest_child_record_reaches_ledger(tmp_path, monkeypatch):
                                      'WHERE record_key=?', ('local-child-record',)).fetchone()
                 provenance = conn.execute('SELECT observed_at,model FROM v2_usage_provenance '
                                           'WHERE record_key=?', ('local-child-record',)).fetchone()
+                assert conn.execute("SELECT status FROM v2_usage_child_coverage WHERE stream_id='h:v2-root'").fetchone()[0] == 'unknown'
+                assert conn.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='invalid-local-child'").fetchone()[0] == 0
             assert child and child[0] == 'child' and len(child[1]) == 64
             assert provenance and provenance[0] and provenance[1] == 'claude-opus-5-5'
         finally:
@@ -159,18 +192,18 @@ def test_local_child_failure_does_not_block_parent(tmp_path, monkeypatch):
                    'home': str(tmp_path / 'account'), 'transcript_root': str(root)}
         ingest = None
         try:
-            import ingest as ingest_module
-            import time as real_time
-            offset = [0.0]
-            monkeypatch.setattr(ingest_module, 'monotonic', lambda: real_time.monotonic() + offset[0])
-            await h.open(account); ingest = h.ingest(); await ingest.run_pass()
-            offset[0] = 2.0
+            from usage_child_local import LocalChildUsage
+            await h.open(account); ingest = h.ingest()
+            feature = LocalChildUsage(store, h.sessions, ingest, local_host='h')
+            ingest.hooks.on_child_usage_ready = feature.wake
+            await ingest.run_pass(); await feature.run_once()
             def fail(*_args, **_kwargs):
                 raise OSError('unavailable')
-            monkeypatch.setattr(ingest._child_reader, 'poll', fail)
+            monkeypatch.setattr(feature.reader, 'poll', fail)
             with parent.open('a') as f:
                 f.write(json.dumps(_reply('parent-two', _now(), 9)) + '\n')
             await ingest.run_pass()
+            await feature.run_once()
             with sqlite3.connect(db) as conn:
                 rows = conn.execute('SELECT record_key FROM v2_usage_records').fetchall()
                 coverage = conn.execute('SELECT status FROM v2_usage_child_coverage').fetchall()
@@ -187,9 +220,7 @@ def test_local_child_failure_does_not_block_parent(tmp_path, monkeypatch):
 def test_old_daemon_ignores_probe_without_blocking_parent(tmp_path, monkeypatch):
     """An old peer never grants child capability; parent delivery still works."""
     async def body(j):
-        async def old_peer(_msg, _host):
-            return None
-        monkeypatch.setattr(j.ws.ep, '_record_child_usage', old_peer)
+        j.ws.ep.hooks.on_child_usage = lambda _msg, _host: None
         await j.stats()
         await j.open('v2-old-peer', 'gen-a')
         await j.stats()
@@ -207,7 +238,8 @@ def test_local_and_satellite_share_child_identity(tmp_path, monkeypatch):
     import time as real_time
     from datetime import datetime, timezone
     import event_push as event_push_module
-    import ingest as ingest_module
+    import usage_child_remote as remote_module
+    import usage_child_local as local_module
     import satellite as satellite_module
     from event_push import EventPush
     from ingest import _close_stream
@@ -233,18 +265,21 @@ def test_local_and_satellite_share_child_identity(tmp_path, monkeypatch):
                 def time(self): return wall[0]
                 def __getattr__(self, name): return getattr(real_time, name)
             monkeypatch.setattr(event_push_module, 'time', Clock())
+            monkeypatch.setattr(remote_module, 'time', Clock())
             monkeypatch.setattr(satellite_module, 'time', Clock())
-            monkeypatch.setattr(ingest_module, 'time', lambda: wall[0])
-            initial_wall = wall[0]
-            monkeypatch.setattr(ingest_module, 'monotonic', lambda: real_time.monotonic() + wall[0] - initial_wall)
+            monkeypatch.setattr(local_module, 'time', lambda: wall[0])
             ing = h.ingest()
-            ing._child_reader.clock = lambda: wall[0]
-            await ing.run_pass()
+            feature = local_module.LocalChildUsage(store, h.sessions, ing, local_host='h')
+            feature.reader.clock = lambda: wall[0]
+            ing.hooks.on_child_usage_ready = feature.wake
+            await ing.run_pass(); await feature.run_once()
             async def stats_handler(_host, _stats): return None
             async def secret(): return 'secret'
             ep = EventPush(store, lambda _f: asyncio.sleep(0), _Alerts(), recent_limit=20,
                            sessions=h.sessions, host_secrets={'h': 'host-secret'}, host_stats_handler=stats_handler)
             ep._secret = secret
+            remote = remote_module.RemoteChildUsage(store, h.sessions)
+            ep.hooks.on_child_usage = remote.offer
             ws = _Loop(ep)
             sat = Satellite(SatelliteConfig(host='h', checkout=str(tmp_path), host_secret='host-secret',
                                             push_secret='secret', history_bytes=-1))
@@ -258,13 +293,19 @@ def test_local_and_satellite_share_child_identity(tmp_path, monkeypatch):
                 sat._apply_ack(ack, high_water)
                 return ack
             await cycle(); await cycle()
+            if remote.jobs:
+                await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+                await cycle()
             stamp = datetime.fromtimestamp(wall[0] + .5, timezone.utc).isoformat(timespec='milliseconds')
             wall[0] += 1
             child_dir = root / SID / 'subagents'; child_dir.mkdir(parents=True)
             (child_dir / 'agent-child.jsonl').write_text(json.dumps({**_reply('dual-child', stamp, 7),
                 'isSidechain': True, 'agentId': 'child'}) + '\n')
-            await ing.run_pass()
-            first_ack = await cycle(); second_ack = await cycle()
+            await ing.run_pass(); await feature.run_once()
+            first_ack = await cycle()
+            if remote.jobs:
+                await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+            second_ack = await cycle()
             assert any((ack.get('usage_child') or {}).get('accepted') is True for ack in (first_ack, second_ack))
             assert any((frame.get('usage_child') or {}).get('item', {}).get('records') for frame in ws.frames)
             with sqlite3.connect(db) as conn:
@@ -304,6 +345,9 @@ def test_legacy_parent_replay_through_event_push_stays_unclassified(tmp_path, mo
 def test_bad_child_block_cannot_reject_parent_delivery(tmp_path, monkeypatch):
     """Child protocol failures remain isolated from the parent event and usage."""
     async def body(j):
+        from usage_child_remote import RemoteChildUsage
+        remote = RemoteChildUsage(j.store, j.ws.ep.sessions)
+        j.ws.ep.hooks.on_child_usage = remote.offer
         await j.stats(); await j.open('v2-bad-child', 'gen-a'); await j.stats()
         original_send = j.ws.send
         async def send(raw):
@@ -330,3 +374,244 @@ def test_satellite_child_exception_does_not_block_parent(tmp_path, monkeypatch):
         assert ack['type'] == 'event.push.ok'
         assert j.state(f'{HOST}:v2-child-failure', 'gen-a')['output'] == 13
     _journey(tmp_path, monkeypatch, body)
+
+
+def test_local_wake_follows_parent_usage_and_never_waits_for_feature(tmp_path, monkeypatch):
+    """A stalled feature observes committed parent usage without delaying its offset."""
+    import asyncio
+    from commit_wake import CommitWake
+    from ingest import _close_stream
+    from store import Store
+    from test_ingest_provider_root_binding import Harness
+    from usage_child_local import LocalChildUsage
+
+    async def run():
+        root = tmp_path / 'account' / 'projects'; root.mkdir(parents=True)
+        parent = root / f'{SID}.jsonl'
+        parent.write_text(json.dumps(_reply('parent-wake', _now(), 17)) + '\n')
+        store = Store(str(tmp_path / 'wake.db')); store.start()
+        h = Harness(store, monkeypatch, parent, provider='claude')
+        account = {'provider': 'claude', 'host': 'h', 'alias': 'test', 'generation': 'account-gen',
+                   'home': str(tmp_path / 'account'), 'transcript_root': str(root)}
+        ing = None; task = None
+        try:
+            await h.open(account); ing = h.ingest()
+            feature = LocalChildUsage(store, h.sessions, ing, local_host='h')
+            feature.signal = CommitWake(boot=False)
+            started, release = asyncio.Event(), asyncio.Event()
+            async def stalled_feature():
+                row = await store.fetch_session('h', 'v2-root')
+                assert row['usage']['tokens']['output'] == 17
+                started.set()
+                await release.wait()
+            monkeypatch.setattr(feature, 'run_once', stalled_feature)
+            ing.hooks.on_child_usage_ready = feature.wake
+            task = asyncio.create_task(feature.run_forever())
+            await asyncio.wait_for(ing.run_pass(), timeout=3)
+            await asyncio.wait_for(started.wait(), timeout=3)
+            assert ing._streams['h:v2-root'].offset == parent.stat().st_size
+            assert not task.done()
+        finally:
+            if task:
+                task.cancel()
+                try: await task
+                except asyncio.CancelledError: pass
+            if ing:
+                for state in ing._streams.values(): _close_stream(state)
+            store.stop()
+    asyncio.run(run())
+
+
+def test_remote_child_interruption_after_parent_ack_marks_unknown(tmp_path, monkeypatch):
+    """A lost in-flight child becomes unknown while the parent ACK remains valid."""
+    async def body(j):
+        import asyncio
+        import time as real_time
+        from datetime import datetime, timezone
+        import event_push as event_push_module
+        import satellite as satellite_module
+        import usage_child_remote as remote_module
+        wall = [real_time.time()]
+        class Clock:
+            def time(self): return wall[0]
+            def __getattr__(self, name): return getattr(real_time, name)
+        monkeypatch.setattr(event_push_module, 'time', Clock())
+        monkeypatch.setattr(satellite_module, 'time', Clock())
+        monkeypatch.setattr(remote_module, 'time', Clock())
+        j.sat._child_reader.clock = lambda: wall[0]
+        remote = remote_module.RemoteChildUsage(j.store, j.ws.ep.sessions)
+        j.ws.ep.hooks.on_child_usage = remote.offer
+        await j.stats()
+        account = {'provider': 'claude', 'host': HOST, 'alias': 'test', 'generation': 'account-gen',
+                   'home': str(tmp_path), 'transcript_root': str(tmp_path)}
+        await j.ws.ep.sessions.open(HOST, 'v2-interrupt-child', provider='claude', pane_pid=PANE,
+            session_generation='gen-a', created_at=_now(-1),
+            observer_binding={'executable': '/usr/bin/claude', 'pane_pid': PANE, 'pane_started_at': 'x'},
+            account_binding=account)
+        wall[0] = real_time.time() + 1
+        await j.stats()
+        parent = tmp_path / f'{SID}.jsonl'
+        parent.write_text(json.dumps(_reply('before-interruption', _now(), 10)) + '\n')
+        panes = {'v2-interrupt-child': _DiscoveredPane('v2-interrupt-child', 'claude', str(parent), pane_pid=int(PANE))}
+        await j.cycle(panes)  # parent and probe
+        await j.cycle(panes)  # baseline coverage job
+        await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+        await j.cycle(panes)  # child coverage ACK
+        started, release = asyncio.Event(), asyncio.Event()
+        async def stalled(*_args):
+            started.set()
+            await release.wait()
+            return {'version': 1, 'accepted': True}
+        monkeypatch.setattr(remote, '_admit', stalled)
+        stamp = datetime.fromtimestamp(wall[0] + .5, timezone.utc).isoformat(timespec='milliseconds')
+        wall[0] += 1
+        child_dir = tmp_path / SID / 'subagents'; child_dir.mkdir(parents=True)
+        (child_dir / 'agent-child.jsonl').write_text(json.dumps({**_reply('interrupted-child', stamp, 7),
+            'isSidechain': True, 'agentId': 'child'}) + '\n')
+        with parent.open('a') as f:
+            f.write(json.dumps(_reply('parent-acked', stamp, 9)) + '\n')
+        ack = await asyncio.wait_for(j.cycle(panes), 3)
+        await asyncio.wait_for(started.wait(), 3)
+        assert ack['type'] == 'event.push.ok' and ack['usage_child']['pending'] is True
+        with sqlite3.connect(j.db) as conn:
+            assert conn.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='parent-acked'").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='interrupted-child'").fetchone()[0] == 0
+        task = next(iter(remote.jobs.values()))[1]
+        task.cancel()
+        try: await task
+        except asyncio.CancelledError: pass
+        restarted = remote_module.RemoteChildUsage(j.store, j.ws.ep.sessions)
+        j.ws.ep.hooks.on_child_usage = restarted.offer
+        retry = await j.cycle(panes)
+        assert retry['usage_child']['error'] == 'child_capability_missing'
+        marker = tmp_path / '.local' / 'state' / 'pentacle-satellite' / 'child_usage.json'
+        assert json.loads(marker.read_text())['status'] == 'unknown'
+        with sqlite3.connect(j.db) as conn:
+            assert conn.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='interrupted-child'").fetchone()[0] == 0
+    _journey(tmp_path, monkeypatch, body)
+
+
+def _killed_child_admission_server(db_path, signal):
+    """Subprocess fixture: commit a parent, ACK pending child, then stall child."""
+    import asyncio
+    import hashlib
+    import hmac
+    from event_push import EventPush
+    from main import assemble_sessions
+    from satellite import Satellite
+    from store import Store
+    from test_usage_ac10_journeys import _Alerts
+    from usage_child_reader import sanitize_record
+    from usage_child_remote import RemoteChildUsage
+
+    async def run():
+        store = Store(db_path); store.start()
+        sessions = assemble_sessions(store, local_host='lab')
+        await sessions.open('lab', 'parent', provider='claude', pane_pid='4242', session_generation='g',
+            created_at=_now(-1), observer_binding={'executable': '/usr/bin/claude', 'pane_pid': '4242',
+                                                     'pane_started_at': 'x'})
+        ep = EventPush(store, lambda _f: asyncio.sleep(0), _Alerts(), recent_limit=20,
+                       sessions=sessions, host_secrets={'lab': 'fixture-host'})
+        async def secret(): return 'fixture-push'
+        ep._secret = secret
+        remote = RemoteChildUsage(store, sessions); ep.hooks.on_child_usage = remote.offer
+        proof = hmac.new(b'fixture-host', (f"event.push.v1\0lab\0{'a' * 40}\0" + "12345").encode(), hashlib.sha256).hexdigest()
+        common = {'type': 'event.push', 'host': 'lab', 'push_secret': 'fixture-push', 'satellite_sha': 'a' * 40,
+                  'satellite_pid': 12345, 'satellite_incarnation': 'fixture', 'source_host_proof': proof,
+                  'wire_version': 1, 'events': []}
+        probe = await ep.handle_push({**common, 'request_id': 1, 'usage_child': {'version': 1, 'probe': True}})
+        token = probe['usage_child']['token']
+        started = asyncio.Event()
+        async def stalled(*_args):
+            started.set()
+            await asyncio.Event().wait()
+        remote._admit = stalled
+        parent = Satellite._sanitize_usage_records('claude', [_reply('kill-parent', _now(), 17)])
+        item = {'stream_id': 'lab:parent', 'provider': 'claude', 'session_generation': 'g',
+                'source_pane_pid': '4242', 'native_session_id': SID,
+                'source_file_identity_digest': 'b' * 64, 'records': parent}
+        child_record = {**_reply('interrupted-child', _now(), 7), 'isSidechain': True, 'agentId': 'child'}
+        child = {'version': 1, 'token': token, 'item': {
+            'stream_id': 'lab:parent', 'session_generation': 'g', 'native_session_id': SID,
+            'source_pane_pid': '4242', 'parent_digest': 'b' * 64, 'child_digest': 'c' * 64,
+            'agent_id': 'child', 'records': [sanitize_record(child_record)], 'gap': False}}
+        ack = await ep.handle_push({**common, 'request_id': 2, 'usage': [item], 'usage_child': child})
+        await started.wait()
+        signal.send({'parent_ok': ack['type'] == 'event.push.ok',
+                     'parent_recorded': ack['usage_recorded'],
+                     'pending': ack['usage_child'].get('pending'), 'token': token})
+        await asyncio.Event().wait()
+    asyncio.run(run())
+
+
+def test_process_kill_after_parent_ack_leaves_child_gap_unknown(tmp_path, monkeypatch):
+    """Kill the actual admission process after parent ACK and before child commit."""
+    import multiprocessing
+    from satellite import Satellite, SatelliteConfig
+    from usage_child_reader import ChildCoverageFile
+    from usage_child_remote import RemoteChildUsage
+    monkeypatch.setenv('HOME', str(tmp_path))
+    db = tmp_path / 'kill.db'
+    ctx = multiprocessing.get_context('spawn')
+    receive, send = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=_killed_child_admission_server, args=(str(db), send))
+    process.start(); send.close()
+    try:
+        assert receive.poll(15), 'server did not acknowledge the parent in time'
+        proof = receive.recv()
+        assert proof['parent_ok'] and proof['parent_recorded'] == 1 and proof['pending'] is True
+        process.kill(); process.join(5)
+        assert not process.is_alive() and process.exitcode != 0
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='kill-parent'").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='interrupted-child'").fetchone()[0] == 0
+        marker = ChildCoverageFile()
+        marker.write(activated_at='2026-01-01T00:00:00Z', status='active_unknown')
+        sat = Satellite(SatelliteConfig(host='lab', checkout=str(tmp_path), host_secret='fixture-host'))
+        sat._child_token = proof['token']
+        sat._child_pending = {'item': {}, 'path': '', 'generation': 'g', 'span': None, 'marker': ('lab:parent', 'g')}
+        restarted = RemoteChildUsage(None)
+        reply = restarted.offer({'satellite_pid': 12345, 'satellite_incarnation': 'fixture',
+                                  'usage_child': {'version': 1, 'token': proof['token'], 'item': {}}}, 'lab')
+        assert reply['error'] == 'child_capability_missing'
+        sat._apply_ack({'type': 'event.push.ok', 'usage_child': reply}, {})
+        assert json.loads(Path(marker.path).read_text())['status'] == 'unknown'
+    finally:
+        if process.is_alive(): process.kill(); process.join(5)
+        receive.close()
+
+
+def test_legacy_parent_duplicate_through_local_ingest_stays_unclassified(tmp_path, monkeypatch):
+    """A live duplicate of a pre-upgrade parent keeps the original ledger behavior."""
+    import asyncio
+    from ingest import _close_stream
+    from store import Store
+    from test_ingest_provider_root_binding import Harness
+
+    async def run():
+        root = tmp_path / 'account' / 'projects'; root.mkdir(parents=True)
+        parent = root / f'{SID}.jsonl'
+        parent.write_text(json.dumps(_reply('legacy-local', _now(), 19)) + '\n')
+        db = tmp_path / 'legacy.db'; store = Store(str(db)); store.start()
+        h = Harness(store, monkeypatch, parent, provider='claude')
+        account = {'provider': 'claude', 'host': 'h', 'alias': 'test', 'generation': 'account-gen',
+                   'home': str(tmp_path / 'account'), 'transcript_root': str(root)}
+        ing = None
+        try:
+            await h.open(account); ing = h.ingest(); await ing.run_pass()
+            with sqlite3.connect(db) as conn:
+                conn.execute("DELETE FROM v2_usage_source_class WHERE record_key='legacy-local'")
+                before = conn.execute("SELECT tokens,reasons FROM v2_usage_state WHERE stream_id='h:v2-root'").fetchone()
+            with parent.open('a') as f:
+                f.write(json.dumps(_reply('legacy-local', _now(), 19)) + '\n')
+            await ing.run_pass()
+            with sqlite3.connect(db) as conn:
+                after = conn.execute("SELECT tokens,reasons FROM v2_usage_state WHERE stream_id='h:v2-root'").fetchone()
+                assert conn.execute("SELECT count(*) FROM v2_usage_source_class WHERE record_key='legacy-local'").fetchone()[0] == 0
+                assert conn.execute("SELECT count(*) FROM v2_usage_unplaced WHERE record_key='legacy-local'").fetchone()[0] == 0
+            assert before == after
+        finally:
+            if ing:
+                for state in ing._streams.values(): _close_stream(state)
+            store.stop()
+    asyncio.run(run())

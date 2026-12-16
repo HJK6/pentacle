@@ -135,3 +135,23 @@ def test_parent_wire_sanitizer_does_not_relabel_sidechain():
     record['message']['usage'] = {'input_tokens': 1, 'cache_read_input_tokens': 0,
                                   'cache_creation_input_tokens': 0, 'output_tokens': 1}
     assert Satellite._sanitize_usage_records('claude', [record]) == []
+
+
+def test_satellite_restart_marks_prior_capture_unknown(tmp_path, monkeypatch):
+    import asyncio
+    from satellite import Satellite, SatelliteConfig
+    from usage_child_reader import ChildCoverageFile
+    monkeypatch.setenv('HOME', str(tmp_path))
+    marker = ChildCoverageFile()
+    marker.write(activated_at='2026-01-01T00:00:00Z', status='active_unknown')
+    async def run():
+        sat = Satellite(SatelliteConfig(host='lab', checkout=str(tmp_path), disabled=True, first_delay_s=30))
+        task = asyncio.create_task(sat._session(None))
+        try:
+            await asyncio.sleep(0)
+            assert json.loads(Path(marker.path).read_text())['status'] == 'unknown'
+        finally:
+            task.cancel()
+            try: await task
+            except asyncio.CancelledError: pass
+    asyncio.run(run())

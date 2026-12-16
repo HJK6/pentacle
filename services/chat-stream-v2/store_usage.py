@@ -160,15 +160,14 @@ class UsageStoreMixin:
         """Keep observed activation and uncertainty; a marker never proves completeness."""
         if producer not in ('local', 'satellite') or status not in ('active_unknown', 'unknown'):
             raise ValueError('invalid child coverage')
-        def write(conn):
-            with conn:
-                conn.execute('''INSERT INTO v2_usage_child_coverage VALUES (?,?,?,?,?,?,?)
-                    ON CONFLICT(host,stream_id,generation,producer,activated_at) DO UPDATE SET
-                    updated_at=excluded.updated_at,status=CASE
-                        WHEN v2_usage_child_coverage.status='unknown' OR excluded.status='unknown'
-                        THEN 'unknown' ELSE excluded.status END''',
-                    (host, stream_id, generation, producer, activated_at or '', iso_now(), status))
-        await self.submit(write)
+        coverage = (host, stream_id, generation, producer, activated_at or '', status)
+        def unchanged(conn):
+            row = conn.execute('''SELECT status FROM v2_usage_child_coverage WHERE host=? AND stream_id=?
+                AND generation=? AND producer=? AND activated_at=?''', coverage[:5]).fetchone()
+            return row is not None and (row[0] == status or row[0] == 'unknown')
+        if await self.read_feature(unchanged):
+            return
+        await self.record_usage_checked({}, [], native_session_id='', collection_host=host, coverage_only=coverage)
 
     async def record_provenance(self, host: str, items: list[dict[str, Any]], *,
                                 dry_run: bool = False, version: int = 1) -> dict[str, Any]:
@@ -207,6 +206,7 @@ class UsageStoreMixin:
         timing: dict[str, Any] | None = None,
         source_class: str = 'parent', child_digest: str | None = None,
         source_origin: str | None = None,
+        coverage_only: tuple[str, str, str, str, str, str] | None = None,
     ) -> dict[str, Any]:
         """One native span: fence, identities, deltas and diagnostics commit together.
 
@@ -218,6 +218,23 @@ class UsageStoreMixin:
         """
         from store_specs import _session_row
 
+        if coverage_only is not None:
+            host, stream_id, generation, producer, activated_at, status = coverage_only
+            if (host != collection_host or not stream_id.startswith(host + ':') or not generation
+                    or producer not in ('local', 'satellite') or status not in ('active_unknown', 'unknown')):
+                raise ValueError('invalid child coverage')
+            def write_coverage(conn):
+                with conn:
+                    conn.execute('''INSERT INTO v2_usage_child_coverage VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(host,stream_id,generation,producer,activated_at) DO UPDATE SET
+                        updated_at=excluded.updated_at,status=CASE
+                            WHEN v2_usage_child_coverage.status='unknown' OR excluded.status='unknown'
+                            THEN 'unknown' ELSE excluded.status END
+                        WHERE v2_usage_child_coverage.status != 'unknown'
+                          AND v2_usage_child_coverage.status != excluded.status''',
+                        (host, stream_id, generation, producer, activated_at, iso_now(), status))
+                return {'accepted': True}
+            return await self.submit(write_coverage)
         provider = expected.get('provider')
         if provider not in FIELDS or collection_host != expected.get('host'):
             return {'accepted': False, 'snapshot': None, 'reason': 'unauthorized_source_host',

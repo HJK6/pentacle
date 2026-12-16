@@ -1237,6 +1237,9 @@ async def run(args: argparse.Namespace) -> int:
         provenance=provenance_sink,
     )
     attach_event_push_reactions(event_push)
+    from usage_child_remote import RemoteChildUsage
+    remote_child_usage = RemoteChildUsage(store, sessions, inventory_emitter)
+    event_push.hooks.on_child_usage = remote_child_usage.offer
     server.handlers.update(event_push.wire_handlers())
     from watch_wake import WatchWake, run_reconcile_callbacks
     watch_wake = WatchWake(
@@ -1578,6 +1581,10 @@ async def run(args: argparse.Namespace) -> int:
                         provenance=provenance_sink, alerts=alerts,
                         started_monotonic=daemon_started_monotonic)
         attach_ingest_reactions(ingest, presence)
+        from usage_child_local import LocalChildUsage
+        local_child_usage = LocalChildUsage(store, sessions, ingest, local_host=args.local_host)
+        ingest.hooks.on_child_usage_ready = local_child_usage.wake
+        tasks.append(asyncio.create_task(local_child_usage.run_forever(), name='usage-child-local'))
         # S2 PR 2: send and tell proof waiters read the queue map, hint the
         # ingest task and wake on its commit signal.
         comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake

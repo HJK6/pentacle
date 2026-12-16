@@ -532,6 +532,7 @@ class Satellite:
         self._child_frontier = None
         self._child_marked: set[tuple[str, str]] = set()
         self._child_coverage_last = None
+        self._child_gap_seen = False
         #: Live provenance awaiting a daemon ack, keyed so a re-collected span
         #: never duplicates an item; backfill remains the completeness authority.
         self._pass_provenance: dict[str, list[dict]] = {}
@@ -1374,6 +1375,10 @@ class Satellite:
             self._write_child_coverage(None, 'unknown')
 
     def _write_child_coverage(self, activated_at: str | None, status: str) -> None:
+        if status == 'unknown':
+            self._child_gap_seen = True
+        elif getattr(self, '_child_gap_seen', False):
+            status = 'unknown'
         marker = (activated_at, status)
         if getattr(self, '_child_coverage_last', None) == marker:
             return
@@ -2181,7 +2186,7 @@ class Satellite:
         cfg = self.config
         delay = cfg.interval_s if cfg.first_delay_s is None else cfg.first_delay_s
         self._provenance_supported = None  # re-probe the (possibly redeployed) daemon
-        if getattr(self, '_child_token', None):
+        if getattr(self, '_child_token', None) or os.path.exists(ChildCoverageFile().path):
             self._write_child_coverage(None, 'unknown')
         self._child_token = None
         self._child_pending = None

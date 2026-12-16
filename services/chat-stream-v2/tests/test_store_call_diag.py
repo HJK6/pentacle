@@ -207,7 +207,7 @@ FEATURE_GROUPS = (
     "thread_ledger", "desk_heartbeat", "retro_guidance",
     "mirror_lookup", "lane_lifecycle", "watch_wake", "window_schedule", "owed_items", "external_work",
     "front_desk_digest", "outbound_finisher", "voice_reconcile", "capacity_retry", "work_index_sweep",
-    "nudge_history_tail", "nudge_states", "usage_provenance", "session_lineage", "composite_activity",
+    "nudge_history_tail", "nudge_states", "usage_provenance", "usage_accounting", "session_lineage", "composite_activity",
     "desk_child_transfer", "overdue_reminders", "work_projects", "commissioner_capacity", "question_guard",
 )
 

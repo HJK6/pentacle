@@ -47,8 +47,10 @@ Cached input is not added a second time. Claude's native `uncached_input`,
 
 ## Forward Claude child usage
 
-Local ingest and authenticated satellites observe child files only beneath an
-identity-bound Claude parent. The collector starts from a per-process forward
+An independent local observer and authenticated satellites observe child files
+only beneath an identity-bound Claude parent. Local ingest wakes the observer
+after parent usage is recorded; observation never waits on the chat path. The
+collector starts from a per-process forward
 boundary and does not recover pre-activation or interrupted spans. The daemon
 checks parent generation, source identity and record time before crediting a
 child. Live duplicate delivery shares the parent ledger's record key; a

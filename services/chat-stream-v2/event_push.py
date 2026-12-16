@@ -47,12 +47,11 @@ import json
 import logging
 import os
 import re
-import secrets
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping
 
-from usage_admission import clock_band, epoch, iso_ms, parse_clock
+from usage_admission import iso_ms
 from store_usage import is_store_contention
 
 from ingest import (_identity_key, broadcast_assistant_mirror, codex_source_pane_pid, mirror_fates_for,
@@ -107,6 +106,7 @@ class EventPushHooks:
     on_event_appended: Callable[[dict[str, Any]], Awaitable[None]] = _ignore_async
     on_batch_broadcast: Callable[[list[str]], Awaitable[None]] = _ignore_async  # lifecycle-proven stream ids
     on_pin_verdict: Callable[[str | None, str | None, bool], Awaitable[None]] = _ignore_async
+    on_child_usage: Callable[[dict, str], Any] = _ignore
 
 
 class EventPush:
@@ -165,85 +165,6 @@ class EventPush:
         #: keeps and re-sends them).
         self._loss_locks: dict[str, asyncio.Lock] = {}
         self._loss_high_water: dict[tuple[str, int, str], int] = {}
-        self._child_capabilities: dict[tuple[str, int, str], tuple[str, float]] = {}
-
-    async def _record_child_usage(self, msg: dict, host: str) -> dict[str, Any]:
-        """Isolated child capability and admission; never rejects parent traffic."""
-        block = msg.get('usage_child')
-        pid, incarnation = msg.get('satellite_pid'), msg.get('satellite_incarnation')
-        if (not isinstance(block, dict) or block.get('version') != 1 or type(pid) is not int
-                or not isinstance(incarnation, str) or not incarnation or len(incarnation) > 128):
-            return {'version': 1, 'error': 'bad_child_block'}
-        key = (host, pid, incarnation)
-        if block.get('probe') is True and set(block) == {'version', 'probe'}:
-            token, activated = secrets.token_hex(16), time.time()
-            if len(self._child_capabilities) >= 1024:
-                self._child_capabilities.clear()
-            self._child_capabilities[key] = (token, activated)
-            return {'version': 1, 'token': token, 'activated_at': iso_ms(activated)}
-        capability = self._child_capabilities.get(key)
-        if capability is None or block.get('token') != capability[0]:
-            return {'version': 1, 'error': 'child_capability_missing'}
-        item = block.get('item')
-        timing = self._v2_timing(msg)
-        clock = parse_clock(timing.get('clock')) if timing else None
-        if not isinstance(item, dict) or clock is None:
-            return {'version': 1, 'error': 'child_clock_unavailable'}
-        sid, gen, native = item.get('stream_id'), item.get('session_generation'), item.get('native_session_id')
-        digest, child_digest, pid_text = item.get('parent_digest'), item.get('child_digest'), item.get('source_pane_pid')
-        agent, records, gap = item.get('agent_id'), item.get('records'), item.get('gap')
-        if (not isinstance(sid, str) or len(sid) > 256 or not sid.startswith(host + ':')
-                or not isinstance(gen, str) or not gen or len(gen) > 256
-                or not isinstance(native, str) or not native or len(native) > 256
-                or not isinstance(pid_text, str) or not pid_text or len(pid_text) > 32
-                or not isinstance(digest, str) or _HEX64.fullmatch(digest) is None
-                or not isinstance(child_digest, str) or _HEX64.fullmatch(child_digest) is None
-                or not isinstance(agent, str) or len(agent) > 128 or re.fullmatch(r'[A-Za-z0-9_-]+', agent) is None
-                or not isinstance(records, list) or len(records) > 256 or type(gap) is not bool):
-            return {'version': 1, 'error': 'bad_child_item'}
-        row = await self.store.fetch_session(host, sid.split(':', 1)[1])
-        if (not row or row.get('status') != 'open' or row.get('provider') != 'claude'
-                or row.get('session_generation') != gen or str(row.get('pane_pid') or '') != pid_text):
-            return {'version': 1, 'error': 'child_parent_mismatch'}
-        offset, uncertainty = clock_band(None, clock)
-        valid_records = []
-        for record in records:
-            stamp = epoch(record.get('transcript_ts')) if isinstance(record, dict) else None
-            message = record.get('message') if isinstance(record, dict) else None
-            usage = message.get('usage') if isinstance(message, dict) else None
-            if (not isinstance(record, dict) or record.get('isSidechain') is not True
-                    or record.get('sessionId') != native or record.get('agentId') != agent
-                    or set(record) != {'type', 'sessionId', 'isSidechain', 'agentId', 'transcript_ts', 'message'}
-                    or record.get('type') != 'assistant' or not isinstance(message, dict)
-                    or set(message) != {'id', 'usage', 'model'} or not isinstance(usage, dict)
-                    or set(usage) != {'input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'}
-                    or not isinstance(message.get('id'), str) or not message['id'].strip() or len(message['id']) > 256
-                    or any(type(value) is not int or value < 0 for value in usage.values())
-                    or (message.get('model') is not None and (not isinstance(message['model'], str)
-                        or not message['model'].strip() or len(message['model']) > 128))
-                    or stamp is None or stamp + offset - uncertainty <= capability[1] + .002):
-                gap = True
-                continue
-            valid_records.append(record)
-        records = valid_records
-        await self.store.note_child_coverage(host=host, stream_id=sid, generation=gen, producer='satellite',
-                                             activated_at=iso_ms(capability[1]),
-                                             status='unknown' if gap else 'active_unknown')
-        if records:
-            outcome = await self.store.record_usage_checked(row, records, native_session_id=native,
-                collection_host=host, source_file_identity_digest=digest, source_class='child',
-                child_digest=child_digest, source_origin='satellite', timing=timing)
-            if not outcome.get('accepted'):
-                return {'version': 1, 'error': outcome.get('reason') or 'child_refused'}
-            if outcome.get('refused') or any(x not in ('recorded', 'replayed') for x in outcome.get('merge_outcomes', ())):
-                await self.store.note_child_coverage(host=host, stream_id=sid, generation=gen,
-                    producer='satellite', activated_at=iso_ms(capability[1]), status='unknown')
-                if any(item.get('transient') for item in outcome.get('refused', ())):
-                    return {'version': 1, 'error': 'child_transient'}
-            projected = await self._project_usage([{'stream_id': sid, 'snapshot': outcome.get('snapshot')}])
-            if projected and self.inventory_emitter is not None:
-                await self.inventory_emitter.emit_if_changed()
-        return {'version': 1, 'accepted': True}
 
     def wire_handlers(self) -> dict[str, Callable[[dict], Awaitable[dict]]]:
         return {"event.push": self.handle_push, "host.stats": self.handle_host_stats}
@@ -943,13 +864,6 @@ class EventPush:
         # Provenance runs after usage so this push's ledger rows can match.
         # It never touches token totals, and its failure is reported in its own
         # ack block rather than failing the already-durable events and usage.
-        child_ack = None
-        if 'usage_child' in msg:
-            try:
-                child_ack = await self._record_child_usage(msg, authenticated_source_host)
-            except Exception as exc:  # isolate child accounting from parent delivery
-                log.warning('child usage failed host=%s: %s', host, type(exc).__name__)
-                child_ack = {'version': 1, 'error': 'child_failed'}
         provenance_ack = None
         if "usage_provenance" in msg:
             if self.provenance is None:
@@ -1004,8 +918,6 @@ class EventPush:
         }
         if provenance_ack is not None:
             reply["usage_provenance"] = provenance_ack
-        if child_ack is not None:
-            reply['usage_child'] = child_ack
         if unfenced_ack is not None:
             # Present on every v2 ack, so a v2 satellite knows this daemon
             # admits held spans; its absence (a v1 daemon) clears that flag.
@@ -1016,6 +928,16 @@ class EventPush:
             reply["losses_conflict"] = unfenced_ack["losses_conflict"]
             reply["usage_recorded"] += unfenced_ack["counts"]["recorded"]
             reply["usage_replayed"] += unfenced_ack["counts"]["replayed"]
+        # Offer only after all parent awaits. The feature hook is synchronous
+        # and schedules independent work; it can never hold the parent ACK.
+        if 'usage_child' in msg:
+            try:
+                child_ack = self.hooks.on_child_usage(msg, authenticated_source_host)
+                if child_ack is not None:
+                    reply['usage_child'] = child_ack
+            except Exception as exc:
+                log.warning('child usage offer failed host=%s: %s', host, type(exc).__name__)
+                reply['usage_child'] = {'version': 1, 'error': 'child_failed'}
         return reply
 
     async def _stream_lifecycle_state(self, stream_id: str) -> tuple[str, str]:
