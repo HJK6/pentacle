@@ -160,6 +160,7 @@ test('title: occupies a free gap between lanes, or is absent when no gap exists'
   const entries=readableLaneEntries({projects:[p]},[lane('a','working',null,false,'p'),lane('b','working',null,false,'p')]);
   const s=lanesMapStates(entries,390), title=s.names.p;
   assert.ok(title); assert.equal(title.title,'X');
+  assert.ok(title.y < 0, 'the title sits on the upper arc when the two lanes are opposite');
   const a=s.at.p.a,b=s.at.p.b;
   assert.ok(Math.abs(Math.hypot(title.x,title.y)-(Math.hypot(a.x,a.y)+Math.hypot(b.x,b.y))/2)<1e-6);
   const one=lanesMapStates(readableLaneEntries({projects:[{...p,lanes:['a']}]},[lane('a','working',null,false,'p')]),390);

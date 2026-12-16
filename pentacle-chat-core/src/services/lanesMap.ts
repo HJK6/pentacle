@@ -437,7 +437,9 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
     if (!opened) continue;
     const plan = result.plans[entry.id], taken = [...plan.inner.map(p => p.box), ...plan.outer.map(p => p.box)], ps = dots[entry.id].map(id => opened[id]).filter(Boolean), w = 14 + 6.9 * entry.title.length;
     const gaps = ps.slice(1).map((b, i) => {
-      const a = ps[i], r = (Math.hypot(a.x,a.y) + Math.hypot(b.x,b.y)) / 2, start = Math.atan2(a.y,a.x), delta = ((Math.atan2(b.y,b.x)-start+3*Math.PI)%(2*Math.PI))-Math.PI, angle = start + delta/2;
+      const a = ps[i], r = (Math.hypot(a.x,a.y) + Math.hypot(b.x,b.y)) / 2, start = Math.atan2(a.y,a.x), delta = ((Math.atan2(b.y,b.x)-start+3*Math.PI)%(2*Math.PI))-Math.PI;
+      // Opposite lanes have two equal gaps. Match the connector's clockwise tie break.
+      const angle = start + (delta <= -Math.PI + 1e-12 ? Math.PI : delta) / 2;
       return {x:r*Math.cos(angle), y:r*Math.sin(angle), off:Math.abs(i+1-ps.length/2)};
     });
     const free = gaps.filter(g => { const box: MapBox = [g.x-w/2,g.y-7,g.x+w/2,g.y+7]; return box[0] > 4-width/2 && box[2] < width/2-4 && !taken.some(b => touches(box,b,1)); }).sort((a,b) => a.off-b.off || a.y-b.y)[0];
