@@ -484,11 +484,17 @@ class UIVerbs:
             if not any(same(existing, spec_id) for existing in spec_ids):
                 spec_ids.append(spec_id)
             if not any(same(binding["spec_id"], spec_id) for binding in bindings):
+                # Classify the authenticated caller now; a self-attachment never later reads as a grant.
+                from work_attendance import grantor_conn
+                principal, grantor, generation = await self.store.submit(
+                    lambda conn: grantor_conn(conn, msg.get("_auth_context"), stream_id, spec_id))
                 bindings.append({
                     "spec_id": spec_id,
                     "provenance": "operator_v2",
-                    "granting_principal": str(msg.get("from_stream_id") or "operator").strip() or "operator",
+                    "granting_principal": principal,
                     "granted_at": iso_now(),
+                    "grantor_class": grantor,
+                    **({"grantor_generation": generation} if generation else {}),
                 })
         else:
             legacy_unassigned = assigned is None and len(spec_ids) > 1

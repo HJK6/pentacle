@@ -101,6 +101,8 @@ from _shared.spawn_profiles import (  # noqa: E402
     resolve_spawn,
     validate_v2,
 )
+from store_specs import EXPLICIT_GRANTS  # noqa: E402
+from work_attendance import grant_class, grantor_conn  # noqa: E402
 from store import STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.spawnctl")
@@ -706,6 +708,19 @@ class SpawnCtl:
                 )
                 if source_binding is None:
                     continue
+                if msg.get("handoff_from_stream_id") and source_binding["provenance"] in EXPLICIT_GRANTS:
+                    # True succession: the held grant keeps its kind, original grantor and the
+                    # class proved against the predecessor, so a self-attachment stays one.
+                    provenance.append({
+                        **{key: source_binding[key] for key in
+                           ("provenance", "granting_principal", "granted_at", "grantor_generation")
+                           if key in source_binding},
+                        "spec_id": spec_id,
+                        "grantor_class": grant_class(source_row, source_binding),
+                        "carried_from": source_id,
+                        "carried_generation": str(source_row.get("session_generation") or ""),
+                    })
+                    continue
                 provenance.append({
                     "spec_id": spec_id,
                     "provenance": (
@@ -727,20 +742,21 @@ class SpawnCtl:
                     spec_id=missing, spec_resolution="source_binding_missing",
                 )
         else:
-            principal = str(
-                msg.get("caller_stream_id")
-                or msg.get("from_stream_id")
-                or "operator"
-            ).strip() or "operator"
-            provenance = [
-                {
+            # The grantor is the authenticated caller, never a request field.
+            provenance = []
+            for spec_id in explicit:
+                principal, grantor, generation = await self.store.submit(
+                    lambda conn, spec_id=spec_id: grantor_conn(
+                        conn, msg.get("_auth_context"), f"{host}:{name}", spec_id,
+                        spawn_parent=str(msg.get("parent_stream_id") or "") or None))
+                provenance.append({
                     "spec_id": spec_id,
                     "provenance": "spawn_explicit",
                     "granting_principal": principal,
                     "granted_at": granted_at,
-                }
-                for spec_id in explicit
-            ]
+                    "grantor_class": grantor,
+                    **({"grantor_generation": generation} if generation else {}),
+                })
 
         auth = msg.get("_auth_context") or {}
         if auth.get("service_authenticated") and auth.get("service_actor") == "daemon:scheduler":

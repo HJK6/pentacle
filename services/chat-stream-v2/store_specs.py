@@ -16,6 +16,10 @@ SPEC_JSON_COLUMNS = ("spec_ids", "qualified_spec_ids", "spec_binding_provenance"
 SPEC_BINDING_PROVENANCE_KINDS = frozenset(
     {"spawn_explicit", "parent_inherited", "handoff_inherited", "operator_v2"}
 )
+# Independent grants: the only provenance that confers release attendance.
+EXPLICIT_GRANTS = frozenset({"operator_v2", "spawn_explicit"})
+# Optional issue-time grantor facts, and the hop a true handoff records on a held grant.
+GRANT_FIELDS = ("grantor_class", "grantor_generation", "carried_from", "carried_generation")
 
 def _enc(column: str, value: Any) -> Any:
     if column in JSON_COLUMNS or column in SPEC_JSON_COLUMNS:
@@ -139,12 +143,16 @@ def normalize_spec_binding_provenance(
             or not granted_at
         ):
             continue
-        normalized.append({
+        entry = {
             "spec_id": binding_spec_id,
             "provenance": provenance,
             "granting_principal": granting_principal,
             "granted_at": granted_at,
-        })
+        }
+        for field in GRANT_FIELDS:
+            if str(row.get(field) or "").strip():
+                entry[field] = str(row[field]).strip()
+        normalized.append(entry)
         seen.add(binding_spec_id)
     return normalized
 
@@ -180,8 +188,7 @@ def task_owner(row: dict[str, Any] | None) -> bool:
                 and not row.get("_fd_backend")
                 and row.get("provider") != "composite"
                 and not str(row.get("stream_id") or "").endswith(":assistant")
-                and not AssistantPolicy(None, "").protects(row)
-                and effective_assignment(row))
+                and not AssistantPolicy(None, "").protects(row))
 
 
 def carried_assignment(row: dict[str, Any] | None) -> str | None:

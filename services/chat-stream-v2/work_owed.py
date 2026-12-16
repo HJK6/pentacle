@@ -37,6 +37,8 @@ def _save(conn, state, registry):
 
 
 def _owners(conn):
+    """Each item a live lead attends, or a planner's assignment, keyed by item and generation."""
+    from work_attendance import LEAD_ROLES, attendance_ids
     owners = {}
     for raw in conn.execute("SELECT s.*,g.generation AS session_generation FROM sessions s "
                             "JOIN v2_session_generations g USING(host,session_name) "
@@ -45,9 +47,11 @@ def _owners(conn):
         row["stream_id"] = f"{row['host']}:{row['session_name']}"
         from store_work_lanes import fd_backend_conn
         row["_fd_backend"] = fd_backend_conn(conn, row["stream_id"])
-        spec = effective_assignment(row)
-        if task_owner(row):
-            stream = f"{row['host']}:{row['session_name']}"
+        if not task_owner(row):
+            continue
+        stream = row["stream_id"]
+        specs = attendance_ids(row) if row.get("role") in LEAD_ROLES else {effective_assignment(row)} - {None}
+        for spec in sorted(specs):
             key = json.dumps([spec, stream, row["session_generation"]], separators=(",", ":"))
             owners[key] = (spec, stream, row)
     return owners

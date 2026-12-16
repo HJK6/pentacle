@@ -5,13 +5,11 @@ from datetime import datetime, timezone
 from typing import NamedTuple
 import time
 
-from store_specs import effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids
+from store_specs import EXPLICIT_GRANTS, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids
 from store_watch_wake import _session
 from store_work_index import _state_conn
 from work_owed import _observation, disposition_commands
 
-
-EXPLICIT_GRANTS = {"operator_v2", "spawn_explicit"}
 
 
 class Attendance(NamedTuple):
@@ -36,6 +34,60 @@ def attendance_ids(row):
         assigned = None
     return {grant["spec_id"] for grant in grants if grant["provenance"] in EXPLICIT_GRANTS} | (
         {assigned} if assigned else set())
+
+
+# Grantor classes that independently commission release responsibility. Self-attachment,
+# inherited context and an unverifiable legacy attach confer working attendance at most.
+RELEASE_GRANTORS = frozenset({"operator", "desk", "lane_lead", "parent", "scheduler", "legacy_spawn"})
+
+
+def grant_class(row, grant):
+    """The grantor class recorded at issue, or the class a legacy grant can still prove."""
+    if grant["provenance"] not in EXPLICIT_GRANTS:
+        return "context"
+    if grant.get("grantor_class"):
+        return grant["grantor_class"]
+    stream = row.get("stream_id") or f"{row.get('host')}:{row.get('session_name')}"
+    if grant["granting_principal"] == stream:
+        return "self"
+    if grant["provenance"] == "spawn_explicit":
+        return "legacy_spawn"
+    return "operator" if grant["granting_principal"] == "operator" else "legacy_attach"
+
+
+def grantor_conn(conn, auth, grantee, spec, *, spawn_parent=None):
+    """(principal, class, generation) from the authenticated caller, validated when the grant is issued."""
+    from store_lifecycle_authority import _actor
+    from store_work_index import effective_membership_conn
+    from work_item_tracking import item_lead_conn
+
+    kind, actor, generation = _actor(auth or {})
+    if kind == "operator":
+        return "operator", "operator", None
+    if kind != "seat":
+        service = (auth or {}).get("service_actor") if (auth or {}).get("service_authenticated") else None
+        return (str(service), "scheduler" if service == "daemon:scheduler" else "service", None) if service else (
+            "unauthenticated", "unauthenticated", None)
+    if actor == grantee:
+        return actor, "self", generation
+    try:
+        desk = attendance_desk_conn(conn)
+    except ValueError:
+        desk = None
+    if desk and (actor, generation) == desk:
+        return actor, "desk", generation
+    if item_lead_conn(conn, spec, effective_membership_conn(conn, spec_ids=[spec])) == (actor, generation):
+        return actor, "lane_lead", generation
+    return actor, "parent" if actor == spawn_parent else "peer", generation
+
+
+def release_ids(row):
+    """Items this lead or nexus was independently commissioned to release; planners certify none."""
+    if row.get("role") not in LEAD_ROLES:
+        return set()
+    ids = normalize_spec_ids(row.get("spec_ids"), row.get("spec_id"))
+    return {grant["spec_id"] for grant in normalize_spec_binding_provenance(row.get("spec_binding_provenance"), spec_ids=ids)
+            if grant_class(row, grant) in RELEASE_GRANTORS}
 
 
 def item_seat(row, stream, desk=None):
