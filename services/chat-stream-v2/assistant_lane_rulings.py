@@ -1517,9 +1517,9 @@ class AssistantLaneRulings:
                     (new_state, ruling, reason, conditions, key, digest, rid),
                 )
                 self._audit_conn(conn, rid, "ruling", actor_stream_id, actor_generation, ruling)
-                return dict(conn.execute(
-                    "SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?", (rid,)
-                ).fetchone())
+                saved = conn.execute("SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?",
+                                     (rid,)).fetchone()
+                return effective_ruling(conn, saved) if request["action"] == "spawn" else dict(saved)
         try:
             async with self._authority_lock:
                 row = await self._fetch(rid)

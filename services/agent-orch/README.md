@@ -59,6 +59,12 @@ corrupt ruling still blocks release. Consent, account and ownership checks
 continue to apply. A corrupt ruling returns `assistant_ruling_intent_corrupt`.
 Reconcile the original action before attempting another launch.
 
+An applied audit entry means the server reserved the seat. Launch can still
+fail afterwards. If approval is waiting for release or a decision attempt
+failed, retry the original key without the flag and check the result. Only
+after a fresh cap refusal should you supply the flag again. A new winning
+reservation requires a new decision and creates a separate audit entry.
+
 ## Outbound credentials
 
 `agent_orch/send_boundary.py` owns credential loading and websocket serialization.

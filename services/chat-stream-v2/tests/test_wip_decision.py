@@ -370,3 +370,35 @@ async def test_corruption_at_each_snapshot_boundary(env, stage):
         assert not await env.store.spawn_record_for_key(HOST, KEY)
     finally:
         await server.lane_rulings.stop()
+
+
+@pytest.mark.parametrize("front_desk", [False, True], ids=["legacy", "front-desk"])
+async def test_ordinary_approval_follows_transferred_requester(tmp_path, front_desk):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from test_host_transfer_authority import ADVISOR, OLD, claim_bundle, fixture, prepare_bundle
+
+    async with fixture(tmp_path, authority=True, front_desk=front_desk) as (store, server, composite, gateway, *_):
+        row, *_ = await claim_bundle(store, server, gateway, composite)
+        rulings = server.lane_rulings
+        intent = {"type": "spawn", "request_id": KEY, "idempotency_key": KEY, "role": "lead",
+                  "objective": "Continue work", "parent_stream_id": OLD, "session_name": "child", "host": "node-a"}
+        request = await rulings._create(
+            action="spawn", key="spawn:" + KEY, intent=intent, requester=OLD,
+            requester_generation=row["sources"][OLD]["session_generation"], binding=await rulings.binding(),
+            target="node-a:child", target_generation="", covered=True)
+        assert request["state"] == "pending"
+        members = {part["source"]: part for part in await prepare_bundle(store, server, row)}
+        await server.host_transfer.commit(row)
+        spawn = AsyncMock(return_value={"type": "spawn.ok", "stream_id": "node-a:child"})
+        server.spawnctl = SimpleNamespace(spawn=spawn)
+        result = await rulings.ruling(
+            {"ruling_request_id": request["ruling_request_id"], "ruling": "approve", "request_id": "approve-moved"},
+            actor_stream_id=members[ADVISOR]["target"], actor_generation=members[ADVISOR]["target_generation"])
+        assert result["state"] == "done", result.get("outcome")
+        spawn.assert_awaited_once()
+        released = spawn.await_args.args[0]
+        auth = released["_auth_context"]
+        assert released["parent_stream_id"] == auth["stream_id"] == members[OLD]["target"]
+        assert auth["session_generation"] == members[OLD]["target_generation"]
+        assert "wip_decision" not in auth
