@@ -56,6 +56,8 @@ EMPTY_STATE = {"available": False, "root_configured": False, "snapshot_at": None
 def ensure_work_index_schema(conn) -> None:
     for statement in DDL:
         conn.execute(statement)
+    from work_expected_waits import ensure_schema
+    ensure_schema(conn)
     for name, statement in OBSERVATION_INDEX_DDL:
         try:
             conn.execute(statement)

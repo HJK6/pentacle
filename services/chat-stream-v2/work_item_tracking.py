@@ -11,6 +11,7 @@ import uuid
 import store_call_diag
 
 import thread_delivery_resolver as resolver
+import work_expected_waits as expected_waits
 
 from outbound_notices import ensure_notice_marker
 from store_lifecycle_authority import configured, front_desk_principal
@@ -171,15 +172,18 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, questio
     stale_before = now - stale_h * 3600
     select = " WHERE o.spec_id=?" if spec_id else ""
     with store_call_diag.episode_phase(episode_phases, "tracking_observation_query"):
-        rows = conn.execute("""SELECT o.spec_id,o.record_json,d.until_at,d.deferred_by,d.reason
+        rows = conn.execute("""SELECT o.spec_id,o.record_json,d.until_at,d.deferred_by,d.reason,d.wait_kind,
+                            d.ended_at,d.ended_reason
                             FROM v2_work_item_observations o LEFT JOIN v2_work_item_deferrals d USING (spec_id)""" + select,
                             (spec_id,) if spec_id else ())
     for row, decoded in store_call_diag.sampled_observation_rows(rows, episode_phases, "tracking", json.loads):
-        identity, _, until_at, deferred_by, reason = row
+        identity, _, until_at, deferred_by, reason, wait_kind, ended_at, ended_reason = row
         record = _observed_record(decoded, state)
         member = record["member"]
         conditions = uncertain[identity]
-        deferred = until_at and now < epoch(until_at)
+        deferral = dict(until_at=until_at, deferred_by=deferred_by, reason=reason, wait_kind=wait_kind,
+                        ended_at=ended_at, ended_reason=ended_reason) if until_at else None
+        deferred = expected_waits.deferring(deferral, member, now)
         if not state["available"] or member.get("observation", {}).get("quality") != "fresh":
             conditions.update(ROW_CONDITIONS - {"blocked_idle"} if deferred else ROW_CONDITIONS)
             continue
@@ -188,14 +192,15 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, questio
             if question_specs is None or not (until_at or clock):
                 conditions.add("blocked_idle")
             elif identity not in question_specs and (until_at or epoch(clock) < stale_before):
-                context = (f"Deferred by {deferred_by} until {until_at}. Now due. {reason}"
-                           if until_at else
+                context = (expected_waits.due_context(deferral) if until_at else
                            f"Blocked with no update for over {str(stale_h).removesuffix('.0')} hours.")
                 action = (f"{context} Do one: clear the blocker and move the item to its real status; "
                           "if it needs the operator, have the front desk ask him with a card for this item; "
-                          f"for an outside wait, run agent-orch work defer {identity} --until <time> "
-                          "--reason <text> and name the party; or, if the operator has set it aside, "
-                          "move it to backlog with the reason.")
+                          + (expected_waits.renew_action(identity) + "; "
+                             if wait_kind == expected_waits.WAIT_KIND else
+                             f"for an outside wait, run agent-orch work defer {identity} --until <time> "
+                             "--reason <text> and name the party; ")
+                          + "or, if the operator has set it aside, move it to backlog with the reason.")
                 causes[identity]["blocked_idle"] = cause(
                     "blocked_idle", "progress_checkpoint", identity, at=until_at or clock, action=action)
                 if until_at:
@@ -404,33 +409,68 @@ def mutate_deferral_conn(conn, msg, auth, stamp):
         desk_pair = (desk["stream_id"], desk["session_generation"]) if desk else None
         if (actor, generation) != desk_pair and (actor, generation) != item_lead_conn(conn, spec, snapshot):
             raise VerbError("work_deferral_unauthorized", "requires the operator, front desk or bound lane lead")
+    expected, renew = msg.get("expected_wait", False), msg.get("renew", False)
+    if expected not in (True, False) or renew not in (True, False) or (renew and not expected):
+        raise VerbError("work_deferral_invalid", "--renew applies only to --expected-wait")
     if "clear" in msg:
-        if msg["clear"] is not True or "until" in msg or "reason" in msg:
-            raise VerbError("work_deferral_invalid", "--clear cannot be combined with a deadline or reason")
+        if msg["clear"] is not True or "until" in msg or "reason" in msg or expected:
+            raise VerbError("work_deferral_invalid", "--clear cannot be combined with a deadline, reason or wait")
         removed = conn.execute("DELETE FROM v2_work_item_deferrals WHERE spec_id=?", (spec,)).rowcount
         return {"spec_id": spec, "cleared": bool(removed)}
     reason = msg.get("reason")
     if not isinstance(reason, str) or not (0 < len(reason.strip()) <= UPDATE_TEXT_MAX):
         raise VerbError("work_deferral_invalid", f"a reason of 1 to {UPDATE_TEXT_MAX} characters is required")
+    days = expected_waits.MAX_DAYS if expected else 14
     try:
         until = datetime.fromisoformat(msg["until"])
         now = datetime.fromisoformat(stamp)
-        valid = until.utcoffset() is not None and now < until <= now + timedelta(days=14)
+        valid = until.utcoffset() is not None and now < until <= now + timedelta(days=days)
     except (KeyError, TypeError, ValueError, OverflowError):
         valid = False
     if not valid:
-        raise VerbError("work_deferral_invalid", "use a timezone-qualified deadline within the next 14 days")
+        raise VerbError("work_deferral_invalid", f"use a timezone-qualified deadline within the next {days} days")
     member = snapshot["members"].get(spec) or {}
     if (not snapshot["state"]["available"] or member.get("status") != "blocked"
             or member.get("observation", {}).get("quality") != "fresh"):
         raise VerbError("work_deferral_not_blocked", "a current blocked item is required")
+    existing = expected_waits.row_conn(conn, spec)
+    current = existing if existing and existing["wait_kind"] == expected_waits.WAIT_KIND else None
+    if current and not renew:
+        raise VerbError("work_deferral_expected_wait",
+                        "this item has an expected wait; " + expected_waits.renew_action(spec) + ", or clear it")
+    if renew and not current:
+        raise VerbError("work_deferral_invalid", "there is no expected wait to renew")
     until_at = until.astimezone(timezone.utc).isoformat()
     deferred_by = "the operator" if kind == "operator" else actor
     reason = " ".join(reason.split())
-    conn.execute("""INSERT INTO v2_work_item_deferrals (spec_id,until_at,deferred_by,reason) VALUES (?,?,?,?)
-        ON CONFLICT(spec_id) DO UPDATE SET until_at=excluded.until_at,deferred_by=excluded.deferred_by,
-        reason=excluded.reason""", (spec, until_at, deferred_by, reason))
-    return {"spec_id": spec, "until": until_at, "deferred_by": deferred_by, "reason": reason}
+    if not expected:
+        conn.execute("""INSERT INTO v2_work_item_deferrals (spec_id,until_at,deferred_by,reason) VALUES (?,?,?,?)
+            ON CONFLICT(spec_id) DO UPDATE SET until_at=excluded.until_at,deferred_by=excluded.deferred_by,
+            reason=excluded.reason""", (spec, until_at, deferred_by, reason))
+        return {"spec_id": spec, "until": until_at, "deferred_by": deferred_by, "reason": reason}
+    if not expected_waits.has_next_action(member):
+        raise VerbError("work_deferral_next_action_missing",
+                        "write the next check in the item's Next action, then retry this command")
+    try:
+        desk = front_desk_principal(conn, configured(conn))
+    except ValueError:
+        desk = None
+    lane = _item_lane(conn, spec, snapshot)
+    owner, _ = resolver.lane_owner(conn, lane["lane_id"] if lane else None,
+                                   (desk["stream_id"], desk["session_generation"]) if desk else None)
+    if not owner:
+        raise VerbError("work_deferral_no_recipient", "the item needs a lane lead or a bound front desk to return to")
+    if current and epoch(stamp) >= epoch(current["until_at"]) and not expected_waits.due_review_delivered_conn(conn, spec, current):
+        raise VerbError("work_deferral_review_pending",
+                        "the due review for this wait has not been delivered yet; the wait is unchanged. "
+                        "Retry the renewal after the review reaches its recipient.")
+    blocked_by = expected_waits.open_dependencies_conn(conn, snapshot["records"].get(spec) or {}, snapshot["state"])
+    conn.execute("""INSERT OR REPLACE INTO v2_work_item_deferrals
+        (spec_id,until_at,deferred_by,reason,wait_kind,registered_at,blocked_by_open,ended_at,ended_reason)
+        VALUES (?,?,?,?,?,?,?,NULL,NULL)""",
+        (spec, until_at, deferred_by, reason, expected_waits.WAIT_KIND, stamp, json.dumps(blocked_by)))
+    return {"spec_id": spec, "until": until_at, "deferred_by": deferred_by, "reason": reason,
+            "expected_wait": True, "renewed": bool(current), "recipient": list(owner)}
 
 
 def deferral_handlers(store):
@@ -511,6 +551,7 @@ def _copy_to_desk(conn, last, meta, lead, desk, stamp, *, lane):
 
 
 def reconcile(conn, lanes, stamp, repeat_seconds=None, *, question_specs=None, episode_phases=None):
+    expected_waits.end_invalid_conn(conn, stamp, question_specs)
     observed, uncertain, available = collect(conn, lanes, stamp, question_specs=question_specs, episode_phases=episode_phases)
     apply_grace(conn, observed, uncertain, available, stamp, persist=True)
     if repeat_seconds is None:
