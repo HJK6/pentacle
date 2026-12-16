@@ -3,11 +3,13 @@ from datetime import datetime, timedelta
 
 from _shared.work_goals import goal_id
 from test_work_lane_episodes import NOW, member
+import work_expected_waits as expected_waits
 from work_lanes_projection import build_frame, project_lane
 
 LATER = (datetime.fromisoformat(NOW.replace("Z", "+00:00")) + timedelta(days=30)).isoformat()
 SOONER = (datetime.fromisoformat(NOW.replace("Z", "+00:00")) + timedelta(days=5)).isoformat()
 PAST = (datetime.fromisoformat(NOW.replace("Z", "+00:00")) - timedelta(seconds=1)).isoformat()
+WIRE = expected_waits.wire_time(LATER)
 
 
 def wait(until=LATER, ended=None):
@@ -53,14 +55,14 @@ def test_all_waiting_goal_moves_below_actionable_goals_and_legacy_fields_stay_bl
     by_id = {goal["goal_id"]: goal for goal in shown["goals"]}
     waiting, actionable = by_id[goal_id("epic_a")], by_id[goal_id("epic_b")]
     assert (waiting["pos"], waiting["view_pos"], actionable["view_pos"]) == (0, 1, 0)
-    assert waiting["wait"] == {"items": 1, "next_check": LATER}
+    assert waiting["wait"] == {"items": 1, "next_check": WIRE}
     assert waiting["blocked"] == 1 and waiting["waiting"] == 1
-    assert shown["waiting"] == {"items": 1, "next_check": LATER, "activity": "waiting"}
+    assert shown["waiting"] == {"items": 1, "next_check": WIRE, "activity": "waiting"}
     assert shown["visibility_counts"]["waiting"] == 1
     observed = next(m for m in shown["members"] if m["spec_id"] == "spec_demo__observe")
     assert observed["status"] == "blocked"
-    assert observed["expected_wait"] == {"state": "waiting", "until": LATER, "reason": "Thirty-day comparison.",
-                                         "by": "the operator", "registered_at": NOW}
+    assert observed["expected_wait"] == {"state": "waiting", "until": WIRE, "reason": "Thirty-day comparison.",
+                                         "by": "the operator", "registered_at": expected_waits.wire_time(NOW)}
 
 
 def test_mixed_goal_keeps_its_place_and_shows_its_breakdown():
@@ -132,7 +134,7 @@ def test_shipped_marker_passes_through_a_legitimate_wait_and_unplaced_members_wa
     shown = project(source)
     observed = shown["members"][0]
     assert observed["shipped"] == shipped and observed["expected_wait"]["state"] == "waiting"
-    assert shown["default_goal"]["wait"] == {"items": 1, "next_check": LATER}
+    assert shown["default_goal"]["wait"] == {"items": 1, "next_check": WIRE}
     assert shown["goal_classes"] == "b" and shown["goal_view_classes"] == "x"
     plain = project(lane([item("spec_demo__observe", "blocked")], []))
     assert "shipped" not in plain["members"][0]

@@ -178,7 +178,7 @@ test('ten-goal shared fixture preserves complete road with eight selected record
 });
 
 test('expected-wait view fields replace the shown letters, road, positions and counts; raw frames stay legacy', () => {
-  const until = '2027-01-08T19:00:00+00:00';
+  const until = '2027-01-08T19:00:00Z';
   const second = { ...goal, goal_id: 'g_' + 'c'.repeat(24), rank: 18, state: 'not_started', done: 0, total: 1,
     pos: 1, view_pos: 0, blocked: 1, waiting: 1, wait: { items: 1, next_check: until } };
   const first = { ...goal, pos: 0, view_pos: 1 };

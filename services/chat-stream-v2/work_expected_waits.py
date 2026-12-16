@@ -24,6 +24,11 @@ def epoch(stamp):
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
+def wire_time(stamp):
+    """Lane wire timestamps are whole-second UTC with a Z suffix, as every client parser expects."""
+    return datetime.fromtimestamp(int(epoch(stamp)), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def iso(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
 
@@ -62,8 +67,8 @@ def view(member: dict, now_iso: str, *, index_available: bool, questions=None):
     row = member.get("_wait")
     if not row:
         return None
-    result = {"until": row["until_at"], "reason": row["reason"], "by": row["deferred_by"],
-              "registered_at": row["registered_at"]}
+    result = {"until": wire_time(row["until_at"]), "reason": row["reason"], "by": row["deferred_by"],
+              "registered_at": wire_time(row["registered_at"]) if row["registered_at"] else None}
     fresh = index_available and (member.get("observation") or {}).get("quality") == "fresh"
     if not fresh or member.get("status") != "blocked":
         state = "unverified"

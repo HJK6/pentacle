@@ -186,7 +186,7 @@ test('item section In progress requires a projected lead, preserving active work
 
 test('expected waits: x letters read as waiting, keep their road place and never read as blocked', async () => {
   const { readableDots, readableItemKind, readableItemOrder, readableLaneWord, readableQueuedLine, readableRoad, readableStopWord } = await import('../src/services/readableLanes');
-  const until = '2027-01-08T19:00:00+00:00';
+  const until = '2027-01-08T19:00:00Z';
   const day = new Date(until);
   const label = `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][day.getMonth()]} ${day.getDate()}`;
   const queued = { ...goal, state: 'not_started' as const, goal_id: 'a', title: 'A', rank: 1, pos: 0 };
