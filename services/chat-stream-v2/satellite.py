@@ -76,6 +76,7 @@ from mirror import _provider_from_session_name
 from logging_config import configure_logging
 from usage_accounting import FLAG_KIND as PROVENANCE_FLAG_KIND, native_provenance
 from usage_admission import iso_ms
+from usage_child_reader import ChildCoverageFile, ChildReader, sanitize_record
 from usage_hold import DEFAULT_PATH as DEFAULT_HELD_SPAN_PATH, HeldSpans
 from usage_provenance import (
     BACKFILL_BATCH, DEFAULT_CODEX_ROOT, MAX_ITEMS as PROVENANCE_MAX_ITEMS,
@@ -524,6 +525,13 @@ class Satellite:
         self._pending_usage: dict[str, dict[str, object]] = {}
         self._pass_usage: dict[str, dict[str, object]] = {}
         self._usage_path_streams: dict[str, set[str]] = {}
+        self._child_reader = ChildReader()
+        self._child_token = None
+        self._child_not_before = 0.0
+        self._child_pending = None
+        self._child_frontier = None
+        self._child_marked: set[tuple[str, str]] = set()
+        self._child_coverage_last = None
         #: Live provenance awaiting a daemon ack, keyed so a re-collected span
         #: never duplicates an item; backfill remains the completeness authority.
         self._pass_provenance: dict[str, list[dict]] = {}
@@ -769,7 +777,7 @@ class Satellite:
                                 "type": "event_msg",
                                 "payload": {"type": "token_count", "info": {"total_token_usage": allowed}},
                             })
-            elif provider == "claude" and record.get("type") == "assistant":
+            elif provider == "claude" and record.get("type") == "assistant" and not record.get('isSidechain'):
                 message = record.get("message")
                 usage = message.get("usage") if isinstance(message, dict) else None
                 message_id = message.get("id") if isinstance(message, dict) else None
@@ -1191,6 +1199,10 @@ class Satellite:
         # creates a new binding; the daemon-issued checkpoint is the authority.
         for name, tail in list(self._tails.items()):
             if name not in discovered:
+                if hasattr(self, '_child_reader'):
+                    self._child_reader.forget(tail.path, str((tail.binding or {}).get('generation') or ''))
+                    self._child_marked.discard((f'{self.config.host}:{name}',
+                                                str((tail.binding or {}).get('generation') or '')))
                 if tail.binding:
                     self._retain_chat_tail(tail)
                 self._tails.pop(name, None)
@@ -1306,7 +1318,71 @@ class Satellite:
                 self._hold_pass(f"{self.config.host}:{name}")
                 self._queue_provenance(self._pass_provenance.get(f"{self.config.host}:{name}") or ())
         self._save_chat_checkpoint()
+        try:
+            self._collect_child_usage()
+        except Exception as exc:  # child observation cannot interrupt parent delivery
+            log.warning('child usage pass failed: %s', type(exc).__name__)
+            self._write_child_coverage(None, 'unknown')
         return events, high_water, capped
+
+    def _collect_child_usage(self) -> None:
+        """At most one bound parent per pass, independently of parent offsets."""
+        if not getattr(self, '_child_token', None) or getattr(self, '_child_pending', None) is not None or self._clock_within(FENCED_CLOCK_MAX_AGE_S) is None:
+            return
+        eligible = sorted(name for name, tail in self._tails.items()
+                          if tail.provider == 'claude' and tail.path and tail.provider_session_id
+                          and tail.binding and not tail.recovery_gap)
+        if not eligible:
+            return
+        name = next((n for n in eligible if self._child_frontier is None or n > self._child_frontier), eligible[0])
+        self._child_frontier = name
+        tail = self._tails[name]
+        sid = f'{self.config.host}:{name}'
+        fence = self._usage_fences.get(sid) or {}
+        generation = str(fence.get('session_generation') or '')
+        account = fence.get('account_binding')
+        if (not generation or fence.get('provider') != 'claude'
+                or str(fence.get('source_pane_pid') or '') != tail.source_pane_pid
+                or tail.binding.get('generation') != generation or not isinstance(account, dict)):
+            return
+        from provider_accounts import transcript_allowed
+        if not transcript_allowed(tail.path, 'claude', account):
+            return
+        try:
+            parent_digest = self._source_file_identity_digest(tail.path)
+            if tail.binding.get('file_digest') != parent_digest:
+                return
+            result = self._child_reader.poll(tail.path, tail.provider_session_id, generation,
+                                             not_before=self._child_not_before)
+            spans = result['spans']
+            marker = (sid, generation)
+            if not spans and not result['gap'] and marker in self._child_marked:
+                return
+            span = spans[0] if spans else None
+            records = [sanitize_record(record) for record in span['records']] if span else []
+            gap = bool(result['gap'] or any(record is None for record in records))
+            if gap and any(record is None for record in records):
+                records = [record for record in records if record is not None]
+            item = {'stream_id': sid, 'session_generation': generation,
+                    'native_session_id': tail.provider_session_id, 'source_pane_pid': tail.source_pane_pid,
+                    'parent_digest': parent_digest, 'child_digest': span['digest'] if span else '0' * 64,
+                    'agent_id': span['agent_id'] if span else 'coverage', 'records': records, 'gap': gap}
+            self._child_pending = {'item': item, 'path': tail.path, 'generation': generation, 'span': span,
+                                   'marker': marker}
+        except (OSError, ValueError) as exc:
+            log.warning('child usage source unavailable stream=%s: %s', sid, type(exc).__name__)
+            self._write_child_coverage(None, 'unknown')
+
+    def _write_child_coverage(self, activated_at: str | None, status: str) -> None:
+        marker = (activated_at, status)
+        if getattr(self, '_child_coverage_last', None) == marker:
+            return
+        try:
+            ChildCoverageFile().write(activated_at=activated_at, status=status)
+            self._child_coverage_last = marker
+        except Exception as exc:  # missing marker is unknown
+            # Missing marker is unknown. Parent delivery must continue.
+            log.warning('child usage coverage unavailable: %s', type(exc).__name__)
 
     def _skip_oversized_line(self, st: _StreamTail, size: int) -> int:
         """A record longer than max_read_bytes can never fit one read (nor the
@@ -1776,6 +1852,13 @@ class Satellite:
             frame["source_host_proof"] = proof
         self._attach_unfenced(frame)
         self._attach_provenance(frame)
+        if self.config.host_secret:
+            token = getattr(self, '_child_token', None)
+            pending_child = getattr(self, '_child_pending', None)
+            if token is None:
+                frame['usage_child'] = {'version': 1, 'probe': True}
+            elif pending_child is not None:
+                frame['usage_child'] = {'version': 1, 'token': token, 'item': pending_child['item']}
         from copy import deepcopy
         sources = []
         for source in deepcopy(frame.get('chat_sources', [])):
@@ -1806,6 +1889,35 @@ class Satellite:
         """Advance acked offsets and read the version verdict. Returns a target
         SHA to update to, or None."""
         kind = str(ack.get("type") or "")
+        child_ack = ack.get('usage_child')
+        if kind == 'event.push.ok' and isinstance(child_ack, dict) and child_ack.get('version') == 1:
+            token = child_ack.get('token')
+            if isinstance(token, str) and len(token) == 32:
+                self._child_token = token
+                self._child_not_before = time.time()
+                self._write_child_coverage(child_ack.get('activated_at'), 'active_unknown')
+            elif child_ack.get('accepted') is True and getattr(self, '_child_pending', None) is not None:
+                pending = self._child_pending
+                if pending['item']['gap']:
+                    self._write_child_coverage(None, 'unknown')
+                if pending['span'] is not None:
+                    self._child_reader.acknowledge(pending['path'], pending['generation'], pending['span'])
+                self._child_marked.add(pending['marker'])
+                self._child_pending = None
+            elif child_ack.get('error') not in (None, 'child_transient'):
+                self._write_child_coverage(None, 'unknown')
+                self._child_token = None
+                self._child_pending = None
+                self._child_reader = ChildReader()
+                self._child_marked = set()
+        elif kind != 'event.push.ok' or (getattr(self, '_child_token', None) and not isinstance(child_ack, dict)
+                                           and getattr(self, '_child_pending', None) is not None):
+            if getattr(self, '_child_token', None):
+                self._write_child_coverage(None, 'unknown')
+            self._child_token = None
+            self._child_pending = None
+            self._child_reader = ChildReader()
+            self._child_marked = set()
         self._apply_unfenced_ack(ack)
         if kind == "event.push.error":
             log.warning("push rejected: %s", ack.get("error"))
@@ -2069,6 +2181,12 @@ class Satellite:
         cfg = self.config
         delay = cfg.interval_s if cfg.first_delay_s is None else cfg.first_delay_s
         self._provenance_supported = None  # re-probe the (possibly redeployed) daemon
+        if getattr(self, '_child_token', None):
+            self._write_child_coverage(None, 'unknown')
+        self._child_token = None
+        self._child_pending = None
+        self._child_reader = ChildReader()
+        self._child_marked = set()
         self._unfenced_enabled = False  # re-learned from this connection's first ack
         try:
             self._held_spans()

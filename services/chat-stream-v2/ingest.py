@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from statistics import median
-from time import monotonic, process_time
+from time import monotonic, process_time, time
 from typing import Any, Awaitable, Callable
 
 from claude_jsonl_norm import normalize_claude_jsonl_records_grouped
@@ -61,6 +61,9 @@ from store import ENTRY_DROPPED
 from tell_proof import is_native_input_event
 from tmux_transport import TRANSCRIPT_DIRS, _exec
 from provider_accounts import transcript_allowed
+from usage_admission import iso_ms
+from usage_child_reader import ChildReader, sanitize_record
+from usage_provenance import source_file_identity_digest
 from v2_runtime import env_number
 import ingest_checkpoint as checkpoint
 
@@ -502,6 +505,10 @@ class Ingest:
         self.inventory_emitter = inventory_emitter
         self.hooks = IngestHooks()
         self._streams: dict[str, _StreamIngest] = {}
+        self._child_reader = ChildReader()
+        self._child_frontier: str | None = None
+        self._next_child_scan = 0.0
+        self._child_coverage_cache: dict[tuple[str, str, str], tuple[str, float]] = {}
         self._last_visited_sid: str | None = None
         self._previous_inventory: tuple[str, ...] = ()
         self._started_monotonic = monotonic() if started_monotonic is None else started_monotonic
@@ -918,7 +925,11 @@ class Ingest:
             if sid not in open_ids:
                 stale = self._streams.pop(sid, None)
                 if stale is not None:
+                    self._child_reader.forget(stale.path, stale.generation)
                     _close_stream(stale)
+                for key in list(self._child_coverage_cache):
+                    if key[0] == sid:
+                        self._child_coverage_cache.pop(key, None)
                 self.queue_map.forget(sid)
 
         # Scheduling state uses identities, not indices into a mutable registry.
@@ -944,6 +955,7 @@ class Ingest:
         budget = cfg.max_events_per_pass
         appended = 0
         visits = []
+        child_ready: set[str] = set()
         owner = asyncio.current_task()
         for row in rows:
             if budget <= 0:
@@ -954,11 +966,24 @@ class Ingest:
             # advance the frontier, as must zero inserts and handled failures.
             self._last_visited_sid = sid
             outcome, n, wall_ms, timing = await self._visit_stream(row, budget, now, owner)
+            if outcome in ('ingested', 'idle'):
+                child_ready.add(sid)
             backoff_skips += outcome == "backoff"
             idle_skips += outcome == "idle"
             budget -= n
             appended += n
             visits.append((sid, wall_ms, timing))
+        # One source per pass, after all parent visits. Child failures cannot
+        # change the parent's event offset or prevent its durable admission.
+        child_rows = [row for row in rows if row.get('provider') == 'claude'
+                      and row.get('stream_id') in self._streams and row.get('stream_id') in child_ready]
+        if child_rows and monotonic() >= self._next_child_scan:
+            child_rows.sort(key=lambda row: row['stream_id'])
+            selected = next((row for row in child_rows if self._child_frontier is None
+                             or row['stream_id'] > self._child_frontier), child_rows[0])
+            self._child_frontier = selected['stream_id']
+            await self._scan_local_child(selected)
+            self._next_child_scan = monotonic() + 1.0
         finished = monotonic()
         pass_ms = (finished - pass_started) * 1000
         if pass_ms > 5000:
@@ -1021,6 +1046,96 @@ class Ingest:
 
     def _writer_ops(self):
         return dict(getattr(getattr(self.store, "call_diag", None), "ops", None) or {})
+
+    async def _mark_local_child(self, sid: str, generation: str, activation: str | None, status: str) -> None:
+        key = (sid, generation, activation or '')
+        previous = self._child_coverage_cache.get(key)
+        if previous and previous[0] == 'unknown':
+            status = 'unknown'
+        if previous and previous[0] == status and monotonic() - previous[1] < 60:
+            return
+        await self.store.note_child_coverage(host=self.local_host, stream_id=sid, generation=generation,
+                                             producer='local', activated_at=activation, status=status)
+        self._child_coverage_cache[key] = (status, monotonic())
+
+    async def _scan_local_child(self, row: dict[str, Any]) -> None:
+        sid = str(row.get('stream_id') or '')
+        current = self.sessions.get(sid) or row
+        generation = str(current.get('session_generation') or '')
+        st = self._streams.get(sid)
+        binding = current.get('observer_binding')
+        account = current.get('account_binding')
+        transcript = binding.get('transcript') if isinstance(binding, dict) else None
+        if (not generation or current.get('status') != 'open' or not st or not st.path
+                or not st.session_id or st.fd is None or not isinstance(transcript, dict)
+                or not isinstance(account, dict) or st.identity_incident_id or st.checkpoint_hold):
+            return
+        try:
+            persisted = await self.store.fetch_session(self.local_host, str(current.get('session_name') or ''))
+            if not persisted or persisted.get('session_generation') != generation:
+                return
+            if persisted.get('observer_binding') != binding:
+                current = persisted
+                binding = current.get('observer_binding')
+                account = current.get('account_binding')
+                transcript = binding.get('transcript') if isinstance(binding, dict) else None
+                self.sessions.apply_durable(sid, observer_binding=binding)
+            if (not generation or current.get('status') != 'open' or not st or not st.path
+                    or not st.session_id or st.fd is None or not isinstance(transcript, dict)
+                    or transcript.get('path') != st.path or transcript.get('session_id') != st.session_id
+                    or not isinstance(account, dict) or not transcript_allowed(st.path, 'claude', account)):
+                return
+            _, name = self.sessions.split(sid)
+            if await self._provider_root(current, name) is None:
+                return
+            opened = await asyncio.to_thread(os.fstat, st.fd)
+            path_stat = await asyncio.to_thread(os.stat, st.path, follow_symlinks=False)
+            bound_id = transcript.get('file_id')
+            if (not isinstance(bound_id, (list, tuple)) or len(bound_id) < 2
+                    or tuple(bound_id[:2]) != (opened.st_dev, opened.st_ino)
+                    or (opened.st_dev, opened.st_ino) != (path_stat.st_dev, path_stat.st_ino)):
+                raise ValueError('parent_source_changed')
+            source_digest = source_file_identity_digest(st.path)
+            after = await asyncio.to_thread(os.stat, st.path, follow_symlinks=False)
+            if (opened.st_dev, opened.st_ino) != (after.st_dev, after.st_ino):
+                raise ValueError('parent_source_changed')
+            result = await asyncio.to_thread(self._child_reader.poll, st.path, st.session_id, generation,
+                                             not_before=time())
+            activation = result['activation']
+            await self._mark_local_child(sid, generation, iso_ms(activation) if activation is not None else None,
+                                         'unknown' if result['gap'] else 'active_unknown')
+            for span in result['spans']:
+                records = [sanitize_record(record) for record in span['records']]
+                if any(record is None for record in records):
+                    await self._mark_local_child(sid, generation, iso_ms(activation), 'unknown')
+                    records = [record for record in records if record is not None]
+                if records:
+                    now = time()
+                    outcome = await self.store.record_usage_checked(current, records,
+                        native_session_id=st.session_id, collection_host=self.local_host,
+                        source_file_identity_digest=source_digest, source_class='child', child_digest=span['digest'],
+                        source_origin='local',
+                        timing={'clock': {'offset_s': 0.0, 'rtt_s': 0.0, 'server_now': iso_ms(now)},
+                                'receipt_now': now})
+                    if not outcome.get('accepted') or outcome.get('refused') or any(
+                        fate not in ('recorded', 'replayed') for fate in outcome.get('merge_outcomes', ())
+                    ):
+                        await self._mark_local_child(sid, generation, iso_ms(activation), 'unknown')
+                        if not outcome.get('accepted') or any(item.get('transient') for item in outcome.get('refused', ())):
+                            continue
+                    refreshed = await self.store.fetch_session(self.local_host, current['session_name'])
+                    if refreshed:
+                        current = refreshed
+                        self.sessions.apply_durable(sid, observer_binding=current.get('observer_binding'),
+                                                    usage=current.get('usage'))
+                self._child_reader.acknowledge(st.path, generation, span)
+        except Exception as exc:  # child failure never affects parent ingestion
+            log.warning('local child usage unavailable stream=%s: %s', sid, type(exc).__name__)
+            try:
+                if generation:
+                    await self._mark_local_child(sid, generation, None, 'unknown')
+            except Exception:
+                pass  # absent marker is unknown too
 
     # -- per-stream ingest -------------------------------------------------
 
