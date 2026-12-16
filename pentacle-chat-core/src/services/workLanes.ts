@@ -60,8 +60,17 @@ export type WorkLaneSeat = {
 };
 
 /** Detail-only (work_lanes.show) goal facts over the goal's full membership. */
+export type WorkLaneWait = { items: number; next_check: string };
+/** A blocked item's registered observation. Only `waiting` is Waiting; the others return it as Blocked. */
+export type WorkLaneExpectedWait = {
+  state: 'waiting' | 'due' | 'ended' | 'question' | 'unverified';
+  until: string; reason: string; by: string | null; registered_at: string | null; ended_reason?: string | null;
+};
 export type WorkLaneGoalDetail = {
   moving?: number; blocked?: number; working?: boolean;
+  /** Blocked members whose expected wait is valid; `blocked` stays the raw count. */
+  waiting?: number;
+  wait?: WorkLaneWait;
   /** Hours left over open, non-exempt members; null when unknown or incomplete. */
   left_h?: number | null;
   progress_at?: string | null;
@@ -70,7 +79,7 @@ export type WorkLaneGoalProgress = { state: 'not_started' | 'in_progress' | 'don
 export type WorkLaneGoal = WorkLaneGoalProgress & {
   goal_id: string; title: string; rank: number; pos?: number; target_date?: string; parked_at?: string; icon?: LaneIconKey | null;
 };
-export type WorkLaneGoalClass = 'done' | 'working' | 'moving' | 'blocked' | 'queued';
+export type WorkLaneGoalClass = 'done' | 'working' | 'moving' | 'blocked' | 'queued' | 'waiting';
 /** One entry of real progress, newest first; titles come from the member. */
 export type WorkLaneProgressEntry =
   | { at: string; spec_id: string; kind: 'note'; text: string | null }
@@ -121,6 +130,9 @@ export type WorkLaneMember = {
   /** Whole authored label when it passes the shared readable-fields contract, else null. */
   status_line?: string | null;
   next_line?: string | null;
+  expected_wait?: WorkLaneExpectedWait;
+  /** The release item's verified per-spec shipment fact, passed through when known. */
+  shipped?: Record<string, unknown>;
   /** Detail-only (work_lanes.show), same rule for the Blockers label. */
   blocked_line?: string | null;
   /** Detail-only derived facts: last real progress, readable summary, first estimate, what it unblocks, its trail. */
@@ -196,8 +208,10 @@ export type WorkLane = {
   default_goal?: WorkLaneGoalProgress | null;
   /** One class letter per goal, then the default goal; read it only through workLaneGoalClasses. */
   goal_classes?: string | null;
-  /** Over every goal and the default goal; working goals count as moving. */
-  goal_counts?: { moving: number; blocked: number; queued: number; done: number } | null;
+  /** Over every goal and the default goal; working goals count as moving. Waiting is set from the view counts. */
+  goal_counts?: { moving: number; blocked: number; queued: number; done: number; waiting?: number } | null;
+  /** Expected waits over the full membership; activity says whether they alone would have shown Blocked. */
+  waiting?: WorkLaneWait & { activity?: string | null };
   /** Newest real progress over the lane's full membership. */
   progress_at?: string | null;
   /** When the lane entered its current state. */
@@ -348,10 +362,29 @@ const goalId = (value: unknown): string | null =>
 const count = (value: unknown): number | null =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 2147483647 ? value : null;
 
+const instant = (value: unknown): string | null =>
+  typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
+
+function normalizeWait(raw: unknown): WorkLaneWait | null {
+  if (!isRec(raw)) return null;
+  const items = count(raw.items), next = instant(raw.next_check);
+  return items && next ? { items, next_check: next } : null;
+}
+
+const WAIT_STATES = new Set(['waiting', 'due', 'ended', 'question', 'unverified']);
+
+function normalizeExpectedWait(raw: unknown): WorkLaneExpectedWait | null {
+  if (!isRec(raw) || !WAIT_STATES.has(raw.state as string) || !instant(raw.until) || typeof raw.reason !== 'string') return null;
+  return { state: raw.state as WorkLaneExpectedWait['state'], until: raw.until as string, reason: raw.reason,
+    by: str(raw.by), registered_at: str(raw.registered_at),
+    ...('ended_reason' in raw ? { ended_reason: str(raw.ended_reason) } : {}) };
+}
+
 function normalizeGoalDetail(raw: Rec): WorkLaneGoalDetail {
-  const moving = count(raw.moving), blocked = count(raw.blocked);
+  const moving = count(raw.moving), blocked = count(raw.blocked), waiting = count(raw.waiting), wait = normalizeWait(raw.wait);
   return {
     ...(moving !== null ? { moving } : {}), ...(blocked !== null ? { blocked } : {}),
+    ...(waiting !== null ? { waiting } : {}), ...(wait ? { wait } : {}),
     ...(typeof raw.working === 'boolean' ? { working: raw.working } : {}),
     ...('left_h' in raw ? { left_h: finite(raw.left_h) !== null && (raw.left_h as number) >= 0 ? raw.left_h as number : null } : {}),
     ...('progress_at' in raw ? { progress_at: str(raw.progress_at) } : {}),
@@ -381,7 +414,7 @@ function normalizeTrail(raw: unknown): WorkLaneProgressEntry[] {
 }
 
 const GOAL_CLASS_NAMES: Record<string, WorkLaneGoalClass> = {
-  d: 'done', w: 'working', m: 'moving', b: 'blocked', q: 'queued',
+  d: 'done', w: 'working', m: 'moving', b: 'blocked', q: 'queued', x: 'waiting',
 };
 
 /** The one reader of goal_classes: named classes for each sent goal and the default goal. */
@@ -461,6 +494,8 @@ function normalizeMember(raw: unknown): WorkLaneMember | null {
     status_text: str(raw.status_text),
     next_action_text: str(raw.next_action_text),
     status_line: str(raw.status_line), next_line: str(raw.next_line),
+    ...(normalizeExpectedWait(raw.expected_wait) ? { expected_wait: normalizeExpectedWait(raw.expected_wait)! } : { expected_wait: undefined }),
+    ...(isRec(raw.shipped) ? { shipped: raw.shipped } : { shipped: undefined }),
     ...('blocked_line' in raw ? { blocked_line: str(raw.blocked_line) } : {}),
     ...('progress_at' in raw ? { progress_at: str(raw.progress_at) } : {}),
     ...('summary_line' in raw ? { summary_line: str(raw.summary_line) } : {}),
@@ -528,25 +563,38 @@ function normalizeLane(raw: unknown): WorkLane | null {
   const last = raw.last_update;
   const rawGoals = Array.isArray(raw.goals) ? raw.goals : [];
   const goals = rawGoals.map(normalizeGoal);
-  const road = typeof raw.goal_road === 'string' && !/[^dwmbq]/.test(raw.goal_road)
-    && raw.goal_road.length === count(raw.goals_total)
-    && rawGoals.every((goal) => isRec(goal) && Number.isInteger(goal.pos)
-      && (goal.pos as number) >= 0 && (goal.pos as number) < (raw.goal_road as string).length)
-    && new Set(rawGoals.map((goal) => (goal as Record<string, unknown>).pos)).size === rawGoals.length
-    ? raw.goal_road : null;
+  const validRoad = (value: unknown, key: string, alphabet: RegExp) => typeof value === 'string' && !alphabet.test(value)
+    && value.length === count(raw.goals_total)
+    && rawGoals.every((goal) => isRec(goal) && Number.isInteger(goal[key])
+      && (goal[key] as number) >= 0 && (goal[key] as number) < value.length)
+    && new Set(rawGoals.map((goal) => (goal as Record<string, unknown>)[key])).size === rawGoals.length;
+  const validLetters = (value: unknown, pattern: RegExp) =>
+    typeof value === 'string' && value.length === rawGoals.length + 1 && pattern.test(value);
+  const validCounts = (value: unknown, size: number) => Array.isArray(value) && value.length === size
+    && value.map(count).every((item) => item !== null) ? value as number[] : null;
+  // While a wait is valid the daemon also sends wait-aware view fields; this model shows them, raw stays on the wire.
+  const view = validLetters(raw.goal_view_classes, /^[dwmbqx]*[dwmbqx-]$/) && validCounts(raw.goal_view_counts, 5);
+  const viewRoad = view && validRoad(raw.goal_view_road, 'view_pos', /[^dwmbqx]/);
+  const posKey = viewRoad ? 'view_pos' : 'pos';
+  const road = viewRoad ? raw.goal_view_road as string
+    : validRoad(raw.goal_road, 'pos', /[^dwmbq]/) ? raw.goal_road as string : null;
   if (road !== null) goals.forEach((goal, index) => {
-    if (goal) goal.pos = (rawGoals[index] as Record<string, unknown>).pos as number;
+    if (goal) goal.pos = (rawGoals[index] as Record<string, unknown>)[posKey] as number;
   });
   // One letter per raw goal plus the default goal; dropped goals drop their letter.
-  const letters = typeof raw.goal_classes === 'string' && raw.goal_classes.length === rawGoals.length + 1
-    && /^[dwmbq]*[dwmbq-]$/.test(raw.goal_classes) ? raw.goal_classes : null;
+  const letters = view ? raw.goal_view_classes as string
+    : validLetters(raw.goal_classes, /^[dwmbq]*[dwmbq-]$/) ? raw.goal_classes as string : null;
   const selectedGoal = normalizeSelectedGoal(raw.selected_goal);
-  const counts = Array.isArray(raw.goal_counts) && raw.goal_counts.length === 4 ? raw.goal_counts.map(count) : null;
+  const counts = view ? validCounts(raw.goal_view_counts, 5)
+    : Array.isArray(raw.goal_counts) && raw.goal_counts.length === 4 ? raw.goal_counts.map(count) : null;
+  const waiting = normalizeWait(raw.waiting);
   return {
     lane_id: laneId,
     ...(nonEmpty(raw.project_id) ? { project_id: nonEmpty(raw.project_id)! } : {}),
     ...(normalizeExternal(raw.external) ? { external: normalizeExternal(raw.external)! } : {}),
     ...('activity' in raw ? { activity: str(raw.activity) } : {}),
+    ...(waiting ? { waiting: { ...waiting, ...(isRec(raw.waiting) && 'activity' in raw.waiting
+      ? { activity: str(raw.waiting.activity) } : {}) } } : {}),
     ...(isRec(raw.visibility_counts) ? { visibility_counts: raw.visibility_counts } : {}),
     ...(selectedGoal ? { selected_goal: selectedGoal } : {}),
     goals: goals.filter((goal): goal is WorkLaneGoal => goal !== null),
@@ -555,8 +603,9 @@ function normalizeLane(raw: unknown): WorkLane | null {
     default_goal: normalizeGoalProgress(raw.default_goal),
     ...('goal_classes' in raw ? { goal_classes: letters
       ? goals.flatMap((goal, index) => (goal ? [letters[index]] : [])).join('') + letters[rawGoals.length] : null } : {}),
-    ...('goal_counts' in raw ? { goal_counts: counts && counts.every((value) => value !== null)
-      ? { moving: counts[0]!, blocked: counts[1]!, queued: counts[2]!, done: counts[3]! } : null } : {}),
+    ...('goal_counts' in raw || view ? { goal_counts: counts && counts.every((value) => value !== null)
+      ? { moving: counts[0]!, blocked: counts[1]!, queued: counts[2]!, done: counts[3]!,
+          ...(view ? { waiting: counts[4]! } : {}) } : null } : {}),
     ...('progress_at' in raw ? { progress_at: str(raw.progress_at) } : {}),
     ...('state_at' in raw ? { state_at: str(raw.state_at) } : {}),
     ...('recent' in raw ? { recent: normalizeTrail(raw.recent) } : {}),

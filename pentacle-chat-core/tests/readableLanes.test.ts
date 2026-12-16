@@ -183,3 +183,34 @@ test('item section In progress requires a projected lead, preserving active work
   assert.equal(readable.readableItemKind({ ...base, status: 'analysis', lead_seat: lead }), 'in_progress');
   assert.equal(readable.readableItemKind({ ...base, seats: [seat('working')] }), 'working');
 });
+
+test('expected waits: x letters read as waiting, keep their road place and never read as blocked', async () => {
+  const { readableDots, readableItemKind, readableItemOrder, readableLaneWord, readableQueuedLine, readableRoad, readableStopWord } = await import('../src/services/readableLanes');
+  const until = '2027-01-08T19:00:00+00:00';
+  const day = new Date(until);
+  const label = `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][day.getMonth()]} ${day.getDate()}`;
+  const queued = { ...goal, state: 'not_started' as const, goal_id: 'a', title: 'A', rank: 1, pos: 0 };
+  const waits = { ...goal, done: 0, total: 1, blocked: 1, waiting: 1, wait: { items: 1, next_check: until }, goal_id: 'b', title: 'B', rank: 0, pos: 1 };
+  const item = lane({ goals: [queued, waits], goal_classes: 'qx-', goal_road: 'qx', goal_counts: [0, 0, 1, 0] });
+  assert.equal(readableGoalClass(waits, 'x'), 'waiting');
+  assert.equal(readableGoalClass({ ...waits, moving: 0, working: false }), 'waiting');
+  const road = readableRoad(item);
+  assert.deepEqual(road.map(stop => [stop.goal.goal_id, stop.goalClass, stop.number, stop.position]),
+    [['a', 'queued', 1, 'next'], ['b', 'waiting', 2, null]]);
+  assert.deepEqual(readableDots(item, road).dots, ['next', 'waiting']);
+  assert.deepEqual(readableStopWord(road[1]!), { text: `waiting until ${label} · 0/1` });
+  const mixed = { goal: { ...waits, total: 3, blocked: 2, waiting: 1 }, goalClass: 'blocked' as const, isDefault: false, number: 1, position: null };
+  assert.deepEqual(readableStopWord(mixed), { text: '1 blocked · 1 waiting · 0/3', tone: 'yellow' });
+  assert.equal(readableLaneWord(lane({ activity: 'blocked', waiting: { items: 1, next_check: until, activity: 'waiting' } })), `waiting until ${label}`);
+  assert.equal(readableLaneWord(lane({ activity: 'blocked', waiting: { items: 1, next_check: until, activity: 'blocked' } })), 'blocked');
+  const wait = { state: 'waiting', until, reason: 'Thirty-day comparison.' };
+  const member = { spec_id: 'w', status: 'blocked', blocked_line: 'Comparison runs to January.', next_line: 'Compare wake counts.', expected_wait: wait };
+  assert.equal(readableItemKind(member), 'waiting');
+  assert.equal(readableSentence(member), `Waiting until ${label}. Thirty-day comparison. Next check: Compare wake counts.`);
+  assert.equal(readableQueuedLine(member), `Waiting until ${label}`);
+  for (const state of ['due', 'ended', 'question', 'unverified']) {
+    assert.equal(readableItemKind({ ...member, expected_wait: { ...wait, state } }), 'blocked', state);
+  }
+  assert.deepEqual(readableItemOrder([member, { spec_id: 'b', status: 'blocked' }, { spec_id: 'l', status: 'backlog' },
+    { spec_id: 'd', status: 'completed' }]).map(row => row.member.spec_id), ['b', 'l', 'w', 'd']);
+});

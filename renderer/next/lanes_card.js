@@ -28,7 +28,7 @@ function actionButton(doc, label, text, className, parent, action) {
 /** A goal's ring: its number among the goals not yet finished, an arc for progress, hatching for blocked work. */
 function numRing(doc, line, size) {
   const kind = line.goalClass === 'done' ? 'done' : line.goalClass === 'working' || line.goalClass === 'moving' ? 'now'
-    : line.goalClass === 'blocked' ? 'blocked' : line.position === 'next' ? 'next' : 'later';
+    : line.goalClass === 'blocked' ? 'blocked' : line.goalClass === 'waiting' ? 'waiting' : line.position === 'next' ? 'next' : 'later';
   const ring = el(doc, 'span', `next-lanes-nr s-${kind}${line.goalClass === 'blocked' || line.needsYou ? ' warn' : ''}${line.goalClass === 'blocked' ? ' hatch' : ''}`);
   ring.dataset.kind = line.goalClass;
   ring.dataset.size = String(size);

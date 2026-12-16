@@ -799,6 +799,9 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-lanes-pip.s-working,.next-lanes-pip.s-moving{width:10px;height:10px;border-color:var(--accent);background:var(--accent-soft)}
 .next-lanes-pip.s-working{background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 .next-lanes-pip.s-later{border-style:dotted}
+.next-lanes-pip.s-waiting{border-style:dashed;border-color:var(--dim)}
+.next-lanes-nr.s-waiting{color:var(--dim)}.next-lanes-nr.s-waiting b{color:var(--dim);font-weight:400}
+.next-lanes-stop.s-waiting .gt{font-weight:400;color:var(--dim)}
 .next-lanes-pip.s-blocked{width:10px;height:10px;border-color:var(--amber);background:linear-gradient(135deg,var(--clear) 0 38%,var(--amber) 38% 62%,var(--clear) 62%)}
 .next-lanes-plink{flex:none;width:13px;height:1.5px;background:var(--faint);opacity:.6}.next-lanes-plink.solid{background:var(--accent);opacity:.55}
 .next-lanes-pips-more{margin-left:6px;font-family:var(--mono);font-size:10px;color:var(--faint)}

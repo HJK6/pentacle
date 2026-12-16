@@ -1012,3 +1012,48 @@ test('an inventory carrying a project draws that lane inside its project group a
   assert.deepEqual(byTestId(secondDom, 'next-lanes-card-'), byTestId(firstDom, 'next-lanes-card-'), 'the same lanes are drawn either way');
   firstControl.destroy(); secondControl.destroy();
 });
+
+test('expected waits: an all-waiting goal follows actionable goals and its item sits in Waiting beside raw Blocked', () => {
+  const until = '2027-01-08T19:00:00+00:00';
+  const waitGoal = 'g_' + 'b'.repeat(24), nextGoal = 'g_' + 'c'.repeat(24);
+  const wait = { state: 'waiting', until, reason: 'Thirty-day comparison.', by: 'the operator', registered_at: '2026-12-16T19:00:00Z' };
+  const waiting = { spec_id: 'spec_demo__observe', goal_id: waitGoal, title: 'Observe', status: 'blocked',
+    blocked_line: 'Comparison runs to January.', next_line: 'Compare wake counts.', expected_wait: wait,
+    shipped: { report_id: 'release-fixture' } };
+  const queued = { spec_id: 'spec_demo__next', goal_id: nextGoal, title: 'Next', status: 'ready_for_dev' };
+  const rawLane = {
+    lane_id: 'wl-waits', title: 'Waits lane', state: 'active', activity: 'blocked', detail_revision: 'a'.repeat(64),
+    goals: [
+      { goal_id: waitGoal, title: 'Observe the pilot', rank: 1, state: 'in_progress', done: 0, total: 1, pos: 0, view_pos: 1,
+        wait: { items: 1, next_check: until } },
+      { goal_id: nextGoal, title: 'Next goal', rank: 2, state: 'not_started', done: 0, total: 1, pos: 1, view_pos: 0 },
+    ],
+    goals_total: 2, goal_road: 'bq', goal_classes: 'bq-', goal_counts: [0, 1, 1, 0],
+    goal_view_road: 'qx', goal_view_classes: 'xq-', goal_view_counts: [0, 0, 1, 0, 1],
+    waiting: { items: 1, next_check: until, activity: 'waiting' },
+    members: [waiting, queued], members_total: 2,
+  };
+  const state = applyWorkLanesFrame(emptyWorkLanesInventory(), {
+    type: 'work_lanes.inventory', lanes: [rawLane], counts: { open: 1, active: 1, paused: 0, blocked: 0 } });
+  const reads = readController({ getRead: () => ({ status: 'held', reply: heldReply('wl-waits', rawLane.goals, [waiting, queued],
+    { projection: { goal_classes: 'bq-', goal_view_classes: 'xq-', goal_road: 'bq', goal_view_road: 'qx' } }) }) });
+  const { dom, root } = makeDom();
+  const control = mountLanesCard(root, { getState: () => ({ inventory: state }), reads });
+  control.openLane('wl-waits');
+  const rings = [...root.querySelectorAll('.next-lanes-stop .next-lanes-nr')];
+  assert.deepEqual(rings.map(ring => ring.dataset.kind), ['queued', 'waiting']);
+  assert.ok(rings[1].classList.contains('s-waiting') && !rings[1].classList.contains('hatch'));
+  assert.match(root.textContent, /waiting until Jan \d+ · 0\/1/);
+  control.destroy();
+  dom.window.close();
+
+  const goalView = buildLanesViewModel({ inventory: state, reads, route: { level: 'goal', laneId: 'wl-waits', goalId: waitGoal } });
+  const section = goalView.sections.find(item => item.kind === 'waiting');
+  assert.equal(section.count, 1);
+  assert.equal(goalView.sections.some(item => item.kind === 'blocked' && item.count), false);
+  const spec = buildLanesViewModel({ inventory: state, reads,
+    route: { level: 'spec', laneId: 'wl-waits', goalId: waitGoal, specId: 'spec_demo__observe' } });
+  assert.match(spec.waiting, /^Until Jan \d+ · Thirty-day comparison\.$/);
+  assert.equal(spec.shipped, 'release-fixture');
+  assert.equal(spec.blocked, 'Comparison runs to January.');
+});
