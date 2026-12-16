@@ -19,11 +19,19 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
     const key = keyOf(report);
     let entry = rows.get(key);
     if (!entry) {
-      entry = { key, report, asset: null, comments: [], unresolved: null, error: '', failed: '', loading: null };
+      entry = { key, report, asset: null, comments: [], unresolved: null, error: '', failed: '', failures: { report: '', comments: '' }, loading: null };
       rows.set(key, entry);
       void load(entry);
     }
     return entry;
+  }
+
+  // Each read keeps its own failure until that same read succeeds: reading the comments never clears a report
+  // that could not be read, nor the reverse. `error` and `failed` are what the card shows, the report first.
+  function mark(entry, kind, message) {
+    entry.failures[kind] = message;
+    entry.error = entry.failures.report || entry.failures.comments;
+    entry.failed = entry.failures.report ? 'report' : entry.failures.comments ? 'comments' : '';
   }
 
   async function readComments(entry) {
@@ -47,18 +55,13 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
           const reply = await cc.assetGet?.(target(entry.report));
           if (!reply || reply.ok === false || !reply.asset) throw new Error(reply?.error || 'The report could not be read.');
           entry.asset = reply.asset;
+          mark(entry, 'report', '');
         }
         reading = 'comments';
         await readComments(entry);
-        // A comments-only read does not clear a report that could not be read: that needs the report again.
-        if (asset || entry.failed !== 'report') {
-          entry.error = '';
-          entry.failed = '';
-        }
+        mark(entry, 'comments', '');
       } catch (error) {
-        entry.error = error?.message || 'The report could not be read.';
-        // Which read failed, for the card's own words: 'report' or 'comments'.
-        entry.failed = reading;
+        mark(entry, reading, error?.message || (reading === 'report' ? 'The report could not be read.' : 'The comments could not be read.'));
       } finally {
         entry.loading = null;
       }
@@ -84,10 +87,9 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
     // The comment is saved; a recount that fails puts the card in the same failed-read state as any read.
     try {
       await readComments(entry);
-      if (entry.failed === 'comments') { entry.error = ''; entry.failed = ''; }
+      mark(entry, 'comments', '');
     } catch (error) {
-      entry.error = error?.message || 'The comments could not be read.';
-      entry.failed = 'comments';
+      mark(entry, 'comments', error?.message || 'The comments could not be read.');
     }
     updateComments(viewKey(entry), entry.comments);
     onChange?.();
@@ -145,7 +147,7 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
       if (!host) return;
       owner = { id: item.id, key: entry.key, host, composer, title, root: null };
       mountViewer(entry);
-      void load(entry, { asset: !entry.asset || entry.failed === 'report' });
+      void load(entry, { asset: !entry.asset || !!entry.failures.report });
     },
     showing: report => !!seat?.showing && seat.showing() === keyOf(report),
     // The report opened for a question closes with it, unless the seat has moved on to something else.
@@ -165,9 +167,9 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
       const key = owner && frame.asset_id ? `${owner}/${frame.asset_id}` : null;
       const entry = key && rows.get(key);
       if (!entry) return;
-      if (frame.type === 'asset.removed') { entry.asset = null; entry.error = 'The report was deleted.'; onChange?.(); return; }
+      if (frame.type === 'asset.removed') { entry.asset = null; mark(entry, 'report', 'The report was deleted.'); onChange?.(); return; }
       const republished = entry.asset && frame.revision !== undefined && frame.revision !== entry.asset.revision;
-      void load(entry, { asset: !entry.asset || republished || entry.failed === 'report' });
+      void load(entry, { asset: !entry.asset || republished || !!entry.failures.report });
     },
   };
 }
