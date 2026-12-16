@@ -9,6 +9,7 @@ again just before the answer is recorded.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sys
 from pathlib import Path
@@ -55,12 +56,27 @@ class SecretEntry:
     def __init__(self, notify: Any, store: Any = None) -> None:
         self._notify = notify
         self._store = store
+        # One lock per question id, held from the open check to the answer, so two saves for one card
+        # cannot both write. An entry lives only while a save for that id is running.
+        self._locks: dict[str, list] = {}
 
     @property
     def store(self) -> Any:
         if self._store is None:
             self._store = SsmSecretStore()
         return self._store
+
+    @contextlib.asynccontextmanager
+    async def _question_lock(self, qid: str):
+        entry = self._locks.setdefault(qid, [asyncio.Lock(), 0])
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if not entry[1]:
+                del self._locks[qid]
 
     def wire_handlers(self) -> dict[str, Callable[..., Awaitable[Any]]]:
         return {"secret.put": self.put}
@@ -92,7 +108,15 @@ class SecretEntry:
         if not notify.secret_cards_on():
             return self._error(request_id, "secret_disabled")
         qid = msg.get("question_id")
-        question = await notify.secret_question(qid) if isinstance(qid, str) and qid else None
+        if not isinstance(qid, str) or not qid:
+            return self._error(request_id, "secret_question_unknown")
+        async with self._question_lock(qid):
+            return await self._put_locked(msg, request_id, values, qid, admission, principal)
+
+    async def _put_locked(self, msg: dict, request_id: Any, values: Any, qid: str, admission: Any,
+                          principal: str) -> dict[str, Any]:
+        notify = self._notify
+        question = await notify.secret_question(qid)
         if question is None:
             return self._error(request_id, "secret_question_unknown")
         envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}

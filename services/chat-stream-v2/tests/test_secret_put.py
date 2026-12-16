@@ -376,3 +376,34 @@ async def test_an_unexpected_error_anywhere_in_the_call_is_a_fixed_message_never
         reply = await _put(_handler(notify, FakeStore()), Trust(), values={"token": value})
         assert reply["error_code"] == "secret_failed" and reply["message"] == secret_entry.MESSAGES["secret_failed"]
         assert value not in json.dumps(reply) and not any(value in r.getMessage() for r in caplog.records)
+
+
+class SlowStore(FakeStore):
+    """A store whose writes take a while, so two saves for one card overlap."""
+
+    def put(self, name, field_id, value):
+        import time
+        time.sleep(0.05)
+        super().put(name, field_id, value)
+
+
+@pytest.mark.asyncio
+async def test_two_saves_at_once_for_one_card_store_and_answer_exactly_one(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = SlowStore()
+        entry = _handler(notify, store)
+        first = {"user": "someone-1", "password": "example-value-1"}
+        second = {"user": "someone-2", "password": "example-value-2"}
+        replies = await asyncio.gather(_put(entry, Trust(), values=dict(first)),
+                                       _put(entry, Trust(), values=dict(second)))
+        kinds = sorted(reply["type"] for reply in replies)
+        assert kinds == ["secret.put.error", "secret.put.ok"], replies
+        winner = first if replies[0]["type"] == "secret.put.ok" else second
+        loser = next(reply for reply in replies if reply["type"] == "secret.put.error")
+        assert loser["error_code"] == "secret_question_closed"
+        assert len(store.writes) == 2
+        assert store.values == {("portal/bids", "user"): winner["user"],
+                                ("portal/bids", "password"): winner["password"]}
+        assert entry._locks == {}
