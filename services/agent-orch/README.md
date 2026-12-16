@@ -36,6 +36,29 @@ otherwise `last_top_level_heading`, then `first_1600`. The excerpt is bounded,
 redacted display data; full baseline and intent remain stored. A same-key retry
 keeps its original packet and digest. Release rechecks authoritative guards.
 
+### One lead above the work-in-progress cap
+
+After a lead spawn returns `wip_cap_exceeded`, the authenticated primary front
+desk can repeat the same immediate spawn with `--wip-override "reason"`.
+Keep the original arguments and the printed spawn key. If needed, supply
+that same key with `--idempotency-key`. Changing the key starts a different
+action. A ruled spawn needs the advisor's approval and a blocked release
+for this cap. Use `await-spawn` with the original spawn request ID to check
+the release outcome. A missing or unrelated ruling cannot grant an exception.
+
+The wire field `wip_override` takes a nonblank string of at most 1024
+characters. Only the current verified desk may send it for a keyed lead
+commission. The server checks the desk again when reserving the seat. A
+winning exception writes one `fd_override` lifecycle audit row with the
+actor and generation, reason, target, work item, action key and decision
+request ID when supplied. Replaying the result writes no second row.
+Neither the audit nor a stored request authorizes a later exception.
+
+A malformed policy, unreadable work item, invalid tracking declaration or
+corrupt ruling still blocks release. Consent, account and ownership checks
+continue to apply. A corrupt ruling returns `assistant_ruling_intent_corrupt`.
+Reconcile the original action before attempting another launch.
+
 ## Outbound credentials
 
 `agent_orch/send_boundary.py` owns credential loading and websocket serialization.

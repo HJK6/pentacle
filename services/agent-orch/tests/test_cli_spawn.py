@@ -1887,3 +1887,21 @@ def test_spawn_capacity_cli_reads_self_or_explicit_commissioner(monkeypatch, tmp
         {"type": "spawn.capacity"},
         {"type": "spawn.capacity", "commissioner_stream_id": "hosta:seat"},
     ]
+
+
+def test_wip_decision_keeps_existing_action_key(monkeypatch, tmp_path):
+    sent = []
+    async def capture(config, payload, timeout):
+        sent.append(payload)
+        return {"type": "spawn.ok", "stream_id": "hostc:child"}
+    monkeypatch.setattr(cli, "load_config", lambda: _config(tmp_path))
+    monkeypatch.setattr(cli, "spawn_once", capture)
+    args = ["spawn", "--provider", "codex", "--role", "lead", "--spec-id", "spec_example__reports",
+            "--objective", "Restore reports", "--parent", "hostc:desk"]
+    assert cli.main(args) == 0
+    assert cli.main(args + ["--wip-override", "Restore reports"]) == 0
+    assert "wip_override" not in sent[0]
+    assert sent[1]["wip_override"] == "Restore reports"
+    assert sent[0]["idempotency_key"] == sent[1]["idempotency_key"]
+    assert cli.main(args + ["--wip-override", "test", "--delay", "1h"]) == 2
+    assert len(sent) == 2
