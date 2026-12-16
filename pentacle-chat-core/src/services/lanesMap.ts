@@ -265,6 +265,29 @@ export function mapSwing(a: MapPoint, b: MapPoint, t: number): MapPoint {
   return { x: radius * Math.cos(angle), y: radius * Math.sin(angle) };
 }
 
+/**
+ * Join adjacent visible members at their current centres, behind their opaque marks.
+ * Each gap takes the short arc, including across the ±π seam. Use the mean radius
+ * while the two marks are moving between rings.
+ */
+export function projectConnector(ids: readonly string[], positions: ReadonlyMap<string, MapPoint>, cx: number, cy: number): string | null {
+  let previous: MapPoint | undefined;
+  let path = '';
+  for (const id of ids) {
+    const point = positions.get(id);
+    if (!point) continue;
+    if (previous) {
+      const r = (Math.hypot(previous.x, previous.y) + Math.hypot(point.x, point.y)) / 2;
+      // Break a half-circle tie in dot order, even with trigonometric rounding.
+      const clockwise = previous.x * point.y - previous.y * point.x >= -1e-9;
+      if (!path) path = `M ${cx + previous.x} ${cy + previous.y}`;
+      path += ` A ${r} ${r} 0 0 ${clockwise ? 1 : 0} ${cx + point.x} ${cy + point.y}`;
+    }
+    previous = point;
+  }
+  return path || null;
+}
+
 type ProjectNode = MapName & { entry: ReadableLaneEntry; group?: string; inner?: boolean };
 type ProjectPlace = MapPoint & { node: ProjectNode; ring: 'in' | 'out' };
 type ProjectPlan = {

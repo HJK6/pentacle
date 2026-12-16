@@ -776,7 +776,7 @@ function appendSpecFacts(doc, body, model, questions, addUnmount) {
   if (questions && typeof questions.mountYouSaid === 'function') {
     if (!model.youSaid && model.blocked) {
       const fact = el(doc, 'div', 'next-lanes-fact next-lanes-fact-attention', body);
-      const label = el(doc, 'span', 'next-lanes-fact-label', fact); label.textContent = 'Blocked on';
+      const label = el(doc, 'span', 'next-lanes-fact-label', fact); label.textContent = 'Reason';
       const value = el(doc, 'span', 'next-lanes-fact-value', fact); value.textContent = model.blocked;
     }
     const host = el(doc, 'div', 'next-lanes-you-said', body);
@@ -788,7 +788,7 @@ function appendSpecFacts(doc, body, model, questions, addUnmount) {
     value.textContent = typeof model.youSaid === 'string' ? model.youSaid : model.youSaid.text || '';
   } else if (model.blocked) {
     const fact = el(doc, 'div', 'next-lanes-fact next-lanes-fact-attention', body);
-    const label = el(doc, 'span', 'next-lanes-fact-label', fact); label.textContent = 'Blocked on';
+    const label = el(doc, 'span', 'next-lanes-fact-label', fact); label.textContent = 'Reason';
     const value = el(doc, 'span', 'next-lanes-fact-value', fact); value.textContent = model.blocked;
   }
   if (model.next) {
@@ -922,7 +922,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
   if (!root || typeof root.replaceChildren !== 'function') throw new TypeError('mountLanesCard needs a root element');
   const doc = root.ownerDocument || globalThis.document;
   if (!doc) throw new TypeError('mountLanesCard needs a document');
-  const ui = { route: { level: 'all' }, parkedOpen: false, finishedEarlierOpen: false, expandedSections: new Set(), held: null };
+  const ui = { route: { level: 'all' }, parkedOpen: false, finishedEarlierOpen: false, finishedGoalsOpen: false, expandedSections: new Set(), held: null };
   const view = doc.defaultView || globalThis;
   const frames = view && typeof view.requestAnimationFrame === 'function' ? fn => view.requestAnimationFrame(fn) : null;
   const stamp = () => (view && view.performance ? view.performance.now() : Date.now());
@@ -1040,6 +1040,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     else if (action === 'back') back();
     else if (action === 'close') close();
     else if (action === 'toggle-parked') { ui.parkedOpen = !ui.parkedOpen; render(); }
+    else if (action === 'toggle-finished-goals') { ui.finishedGoalsOpen = !ui.finishedGoalsOpen; render(); }
     else if (action === 'toggle-finished') { ui.finishedEarlierOpen = !ui.finishedEarlierOpen; render(); }
     else if (action === 'toggle-section') {
       const key = target.dataset.sectionKey;
@@ -1142,6 +1143,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     pressed = null;
     motion.settle();
     redrawAfter = false;
+    if (route.laneId !== ui.route.laneId) ui.finishedGoalsOpen = false;
     ui.route = { ...route };
     ui.held = null;
     render();

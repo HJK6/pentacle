@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { LaneViewLane as WorkLane, LaneViewProject as WorkProject } from '../src/types/laneViewTypes';
-import { mapLayout, innerBox, outerBox, ringedMapLayout } from '../src/services/lanesMap';
+import { projectConnector, mapLayout, innerBox, outerBox, ringedMapLayout } from '../src/services/lanesMap';
 
 test('geometry: single ring preserves mobile constants and link distances', () => {
   for (const width of [375, 390, 430, 440]) for (let count = 1; count <= 6; count++) {
@@ -208,4 +208,11 @@ test('closed project map ranks missing timestamps after even pre-epoch activity'
   const entries=readableLaneEntries({projects:[p]},inputs), selected=readableMapEntries(entries).inner.map(e=>e.id);
   const state=lanesMapStates(entries,440);const inner=Object.values(state.at['']).filter(x=>x.ring==='in').map(x=>x.node.id);
   assert.deepEqual(inner,selected);assert.ok(inner.includes('old'));assert.ok(!inner.includes('missing'));
+});
+
+test('project connector needs two visible lanes and joins each gap in order', () => {
+  const positions = new Map([['a', { x: -10, y: 0 }], ['b', { x: 0, y: -10 }], ['c', { x: 10, y: 0 }]]);
+  assert.equal(projectConnector(['hidden', 'a'], positions, 20, 20), null);
+  assert.equal(projectConnector(['a', 'b', 'c'], positions, 20, 20), 'M 10 20 A 10 10 0 0 1 20 10 A 10 10 0 0 1 30 20');
+  assert.equal(projectConnector(['c', 'b'], positions, 20, 20), 'M 30 20 A 10 10 0 0 0 20 10');
 });
