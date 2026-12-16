@@ -30,6 +30,19 @@ function mountReport(api, form, item, card, current) {
     api.reportOpened(item);
   });
 
+  // ---- a failed read: Reject and Accept stay disabled, and the card says so with a Retry that reads again
+  const readError = make(doc, 'div', 'nq-report-error', form);
+  readError.setAttribute('role', 'alert');
+  readError.hidden = true;
+  const readErrorText = make(doc, 'span', 'nq-feedback-error nq-report-error-text', readError);
+  const retry = make(doc, 'button', 'next-question-retry nq-report-retry', readError, 'Retry');
+  retry.type = 'button';
+  retry.addEventListener('click', () => { void reports.retry(report); });
+
+  // Reject and Accept (or Submit feedback) wait until the comments on this publication are counted, and
+  // stay disabled while the report or its comments could not be read.
+  const undecided = () => { const info = reports.info(report); return info.unresolved === null || !!info.error; };
+
   // ---- the reason box: draft.reject = { text, phase, error, levels, durationMs, seq } while open
   const isCurrent = rec => draft.reject === rec;
   const rejectHost = make(doc, 'div', 'nq-reject', null);
@@ -62,7 +75,7 @@ function mountReport(api, form, item, card, current) {
   rejectSend.type = 'button';
   rejectSend.addEventListener('click', () => {
     const rec = draft.reject;
-    if (!rec) return;
+    if (!rec || undecided()) return;
     if (rec.phase === 'recording') { void rejectSpoken(rec); return; }
     if (voice.live(rec)) return;
     const prepared = reportAnswer('reject', rec.text);
@@ -70,6 +83,7 @@ function mountReport(api, form, item, card, current) {
   });
 
   function openReject() {
+    if (undecided()) return;
     draft.reject = { text: '', phase: 'idle', error: '', levels: [], durationMs: 0, seq: 0 };
     api.syncForms(item.id);
     reason.focus?.();
@@ -172,13 +186,14 @@ function mountReport(api, form, item, card, current) {
     // The footer's buttons: Reject and Accept, or Submit feedback with the count while there are comments.
     footer(button) {
       const count = reports.info(report).unresolved || 0;
+      const decide = choice => { if (!undecided()) void api.send(item, false, reportAnswer(choice)); };
       if (count > 0) {
-        const send = button('', 'next-question-send nq-primary nq-report-feedback', () => void api.send(item, false, reportAnswer('feedback')));
+        const send = button('', 'next-question-send nq-primary nq-report-feedback', () => decide('feedback'));
         send.append(make(doc, 'span', '', null, 'Submit feedback'), make(doc, 'span', 'nq-count', null, String(count)));
         return send;
       }
       button('Reject', 'nq-secondary nq-report-reject', openReject);
-      const accept = button('', 'next-question-send nq-primary nq-approve nq-report-accept', () => void api.send(item, false, reportAnswer('accept')));
+      const accept = button('', 'next-question-send nq-primary nq-approve nq-report-accept', () => decide('accept'));
       accept.append(icon(doc, 'ok', 14, 2.6), make(doc, 'span', 'nq-approve-label', null, 'Accept'));
       return accept;
     },
@@ -187,8 +202,7 @@ function mountReport(api, form, item, card, current) {
       const count = info.unresolved || 0;
       return count > 0 ? `feedback:${count}` : info.unresolved === null && !info.error ? 'counting' : 'decide';
     },
-    // Reject and Accept wait until the comments on this publication are counted.
-    counting: () => { const info = reports.info(report); return info.unresolved === null && !info.error; },
+    undecided,
     rejectOpen: () => !!draft.reject,
     paint() {
       const info = reports.info(report);
@@ -200,6 +214,9 @@ function mountReport(api, form, item, card, current) {
       chip.replaceChildren(icon(doc, 'expand', 12), open ? 'Open beside' : 'Open report');
       tile.classList.toggle('is-open', open);
       tile.setAttribute('aria-label', `${report.title}, ${open ? 'open beside' : 'open report'}`);
+      readError.hidden = !info.error;
+      readErrorText.textContent = info.failed === 'comments' ? 'The comments on the report could not be read.' : 'The report could not be read.';
+      retry.dataset.paintDisabled = String(!!info.loading);
       const rec = draft.reject;
       rejectHost.hidden = !rec;
       if (rec) {
@@ -209,7 +226,7 @@ function mountReport(api, form, item, card, current) {
         rejectPanel?.paint(rec);
         rejectError.hidden = !rec.error;
         rejectError.textContent = rec.error || '';
-        rejectSend.dataset.paintDisabled = String(rec.phase === 'recording' ? false : recording || !rec.text.trim());
+        rejectSend.dataset.paintDisabled = String(undecided() || (rec.phase === 'recording' ? false : recording || !rec.text.trim()));
       }
       commentUi?.paint();
     },

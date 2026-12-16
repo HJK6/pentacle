@@ -19,7 +19,7 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
     const key = keyOf(report);
     let entry = rows.get(key);
     if (!entry) {
-      entry = { key, report, asset: null, comments: [], unresolved: null, error: '', loading: null };
+      entry = { key, report, asset: null, comments: [], unresolved: null, error: '', failed: '', loading: null };
       rows.set(key, entry);
       void load(entry);
     }
@@ -41,16 +41,21 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
       return entry.loading;
     }
     entry.loading = (async () => {
+      let reading = 'report';
       try {
         if (asset) {
           const reply = await cc.assetGet?.(target(entry.report));
           if (!reply || reply.ok === false || !reply.asset) throw new Error(reply?.error || 'The report could not be read.');
           entry.asset = reply.asset;
         }
+        reading = 'comments';
         await readComments(entry);
         entry.error = '';
+        entry.failed = '';
       } catch (error) {
         entry.error = error?.message || 'The report could not be read.';
+        // Which read failed, for the card's own words: 'report' or 'comments'.
+        entry.failed = reading;
       } finally {
         entry.loading = null;
       }
@@ -115,8 +120,15 @@ function createQuestionReports({ cc, doc, seat, onChange }) {
 
   return {
     keyOf,
-    // { asset, unresolved, error } for the card; the first read starts on first use.
+    // { asset, unresolved, error, failed, loading } for the card; the first read starts on first use.
     info: report => row(report),
+    // The card's Retry after a failed read: the report and its comments are read again.
+    retry(report) {
+      const entry = row(report);
+      const reading = load(entry, { asset: true });
+      onChange?.();
+      return reading;
+    },
     open(item, report, { title, composer } = {}) {
       const entry = row(report);
       const host = seat?.open?.(entry.key, (typeof title === 'function' ? title() : title) || '');
