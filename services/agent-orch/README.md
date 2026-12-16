@@ -681,9 +681,14 @@ The daemon stores `handoff_from_stream_id` on the session row and echoes it in `
 
 Before opening an update window or activating its web release, run the **full
 installer entrypoint** with the absolute prepared Python 3.11+ interpreter whose
-environment contains `websockets`. A stage-only helper call does not check that
-environment. Use the same immutable source, repository and host configuration
-that the window will install:
+environment contains the runtime dependencies the release vendors: `websockets`
+and boto3's runtime tree (`boto3`, `botocore`, `jmespath`, `s3transfer`,
+`python-dateutil`, `urllib3`). A missing mandatory one fails preflight with
+`runtime_dependency_missing`. `six` is vendored only when present: older
+`python-dateutil` (< 3) pulls it and newer versions drop it, so its absence on a
+current install is expected and not an error. A stage-only helper call does not
+check that environment. Use the same immutable source, repository and host
+configuration that the window will install:
 
 ```sh
 /absolute/prepared/venv/bin/python /absolute/checkout/services/agent-orch/deploy/install_fleet_spawn_tooling.py \

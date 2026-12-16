@@ -53,7 +53,7 @@ def _localhost_bundle(tmp_path: Path, commit: str) -> tuple[Path, dict[str, obje
                 "sha256": installer._archive_member_sha256(archive, installer.RUNTIME_SELECTOR_PATH),
             },
             "asset_schema": {"sha256": installer._archive_member_sha256(archive, "services/_shared/asset_schema.py")},
-            "dependencies": {"websockets": dependency},
+            "dependencies": dependency,
         },
     }
     (bundle / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
@@ -351,6 +351,28 @@ def test_archive_refuses_when_the_runtime_dependency_is_missing(tmp_path, monkey
     with pytest.raises(ValueError, match="runtime_dependency_missing"):
         installer._archive(repo, commit, destination)
     assert not (destination / "manifest.json").exists()
+
+
+def test_optional_dependency_absent_is_skipped_not_fatal(tmp_path, monkeypatch) -> None:
+    """`six` ships only with older python-dateutil; a build host on a current boto3 install has no
+    `six` distribution. The bundle must still build, skipping `six`, rather than raise
+    runtime_dependency_missing (the hosted-CI failure mode on an interpreter without `six`)."""
+    assert "six" in installer._OPTIONAL_RUNTIME_DEPENDENCIES
+    real = installer.importlib.metadata.distribution
+
+    def missing_six(name):
+        if name == "six":
+            raise installer.importlib.metadata.PackageNotFoundError(name)
+        return real(name)
+
+    monkeypatch.setattr(installer.importlib.metadata, "distribution", missing_six)
+    destination = tmp_path / "bundle"
+    destination.mkdir()
+    _dir, dependencies = installer._runtime_dependency_bundle(destination)
+    assert "six" not in dependencies
+    assert {"websockets", "boto3", "botocore", "jmespath", "s3transfer",
+            "python-dateutil", "urllib3"} <= set(dependencies)
+    assert not (destination / "runtime-deps" / "six").exists()
 
 
 def test_remote_passes_one_shell_quoted_command() -> None:
@@ -668,7 +690,7 @@ def test_runtime_prepare_builds_a_launchable_final_release(tmp_path: Path) -> No
     assert prepared.returncode == 0, prepared.stderr
     runtime_python = release / "runtime" / "bin" / "python"
     verified = subprocess.run(
-        [str(runtime_python), "-I", "-c", "import agent_orch, websockets; from _shared import spawn_profiles"],
+        [str(runtime_python), "-I", "-c", "import agent_orch, websockets, boto3; from _shared import spawn_profiles"],
         text=True,
         capture_output=True,
     )
@@ -687,7 +709,7 @@ def test_runtime_prepare_builds_a_launchable_final_release(tmp_path: Path) -> No
                 "sha256": installer._sha256(services / "agent-orch" / "deploy" / "runtime_python.py"),
             },
             "asset_schema": {"sha256": installer._sha256(services / "_shared" / "asset_schema.py")},
-            "dependencies": {"websockets": dependency},
+            "dependencies": dependency,
         },
     }
     verified_release = subprocess.run(["sh", "-lc", installer._runtime_verify_command(str(release), manifest)], text=True, capture_output=True)
@@ -1239,6 +1261,39 @@ def test_actual_local_stage_activate_and_rollback_without_ssh(tmp_path):
     assert calls
 
 
+def test_rollback_to_websockets_only_predecessor_does_not_require_boto3(tmp_path, monkeypatch):
+    """Regression: a release that predates boto3 vendoring declares only websockets in its manifest.
+    Rolling back to it must verify it against ITS OWN manifest and never import boto3 (which that
+    runtime does not carry), or the pointer is never restored and the newer release stays active."""
+    root = tmp_path / ".local/share/pentacle/releases"
+    target = installer._targets(["here"], "here", {}, {"here": ("localhost", str(root))})[0]
+
+    def local_only(argv, **kwargs):
+        assert argv[0] == "sh", argv
+        return subprocess.run(argv, **kwargs)
+
+    old, new = "a" * 40, "b" * 40
+    full = installer.RUNTIME_DEPENDENCIES
+    # Old release: websockets only — a genuine pre-boto3 predecessor.
+    monkeypatch.setattr(installer, "RUNTIME_DEPENDENCIES", (("websockets", ("websockets",)),))
+    old_bundle, old_manifest = _localhost_bundle(tmp_path, old)
+    assert set(old_manifest["runtime_package"]["dependencies"]) == {"websockets"}
+    # New release: the full boto3 tree.
+    monkeypatch.setattr(installer, "RUNTIME_DEPENDENCIES", full)
+    new_bundle, new_manifest = _localhost_bundle(tmp_path, new)
+    assert "boto3" in new_manifest["runtime_package"]["dependencies"]
+
+    assert installer.stage(target, old_bundle, old, old_manifest, dry_run=False, runner=local_only) == "staged_verified"
+    installer.activate(target, old, old_manifest, None, dry_run=False, runner=local_only)
+    assert installer.stage(target, new_bundle, new, new_manifest, dry_run=False, runner=local_only) == "staged_verified"
+    installer.activate(target, new, new_manifest, str(root / old), dry_run=False, runner=local_only)
+    assert (root / "active").resolve() == root / new
+    # Before the fix, rollback's verify imported boto3 in the websockets-only runtime, raised
+    # ModuleNotFoundError and left `new` active. The pointer must now reach `old`.
+    installer.rollback(target, str(root / old), stamp=new_manifest["stamp"], dry_run=False, runner=local_only)
+    assert (root / "active").resolve() == root / old
+
+
 @pytest.fixture
 def preflight_main(monkeypatch, tmp_path):
     lock = tmp_path / "rollout.lock"
@@ -1339,6 +1394,7 @@ def test_full_cli_preflight_with_real_archive_and_missing_dependency_refusal(tmp
     bound = json.loads(receipt.read_text())
     assert bound["binding"]["commit"] == sha
     assert bound["binding"]["runtime_package"]["dependencies"]["websockets"]["sha256"]
+    assert bound["binding"]["runtime_package"]["dependencies"]["boto3"]["sha256"]
     empty_venv = tmp_path / "no-deps"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(empty_venv)], check=True)
     args[-1] = str(tmp_path / "bad-receipt.json")
@@ -1496,6 +1552,10 @@ def test_archive_is_portable_across_installed_dependency_wheels(tmp_path, monkey
     """
     from types import SimpleNamespace
 
+    # This test fakes a single installed distribution (websockets) under one site tree, so it
+    # exercises the per-package vendoring/portability path with that package alone; the full
+    # boto3 dependency set is covered by the real-archive and launchable-release tests.
+    monkeypatch.setattr(installer, "RUNTIME_DEPENDENCIES", (("websockets", ("websockets",)),))
     distribution = installer.importlib.metadata.distribution("websockets")
     source = Path(distribution.locate_file(""))
     metadata = next(source.glob("websockets-*.dist-info"))

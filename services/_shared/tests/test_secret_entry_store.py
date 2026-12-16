@@ -6,6 +6,7 @@ import datetime
 import logging
 import random
 import string
+import sys
 import traceback
 
 import pytest
@@ -14,6 +15,7 @@ from _shared import secret_entry_store as store_mod
 from _shared.secret_entry_store import (
     DEFAULT_PREFIX,
     SecretStoreError,
+    SecretStoreUnavailable,
     SsmSecretStore,
     entered_prefix,
     is_entered_name,
@@ -160,6 +162,20 @@ def test_a_failed_delete_raises_only_the_fixed_error():
         SsmSecretStore(FakeSsm(fail_with=lambda name: RuntimeError(f"boom {name}")), prefix="/p/").delete("a", "t")
     assert "boom" not in str(raised.value)
     assert raised.value.__cause__ is None and raised.value.__context__ is None
+
+
+def test_missing_boto3_is_named_not_reported_as_unreadable(monkeypatch):
+    # With no injected client the store imports boto3 lazily; when it is absent, the error names
+    # the missing dependency (a SecretStoreUnavailable) instead of the generic "could not be read",
+    # and still carries no chained cause.
+    monkeypatch.setitem(sys.modules, "boto3", None)  # makes `import boto3` raise ImportError
+    for call in (lambda s: s.list_entries(), lambda s: s.get_fields("a"), lambda s: s.put("a", "t", "x")):
+        with pytest.raises(SecretStoreError) as raised:
+            call(SsmSecretStore(prefix="/p/"))
+        assert isinstance(raised.value, SecretStoreUnavailable)
+        assert "boto3" in str(raised.value)
+        assert "could not be read" not in str(raised.value)
+        assert raised.value.__cause__ is None and raised.value.__context__ is None
 
 
 def test_get_fields_reads_every_field_of_a_name_with_decryption():
