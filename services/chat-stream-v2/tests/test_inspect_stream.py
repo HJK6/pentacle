@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pytest
 from pathlib import Path
 
 from ledger import Ledger  # noqa: E402
@@ -187,3 +188,29 @@ def test_inspect_keeps_durable_history_after_close() -> None:
             store.stop()
 
     asyncio.run(_go())
+
+
+@pytest.mark.parametrize("surface", ["report", "await", "inspect"])
+def test_report_echoes_hide_usage_binding_but_keep_stored_record(surface):
+    async def go():
+        store, sessions, server, ledger = await _state()
+        payload = {'report_id': 'fixture-report', 'from_stream_id': STREAM_ID, 'msg_id': 17,
+                   'status': 'done', 'summary': 'Fixture work has completed', 'findings': [],
+                   'no_findings': True, 'next_action': 'continue'}
+        try:
+            await ledger.report(payload)
+            usage = {'tokens': {'output': 3}, 'account_binding': {'alias': 'fixture'}}
+            def seed(conn):
+                conn.execute('UPDATE v2_reports SET usage_snapshot=? WHERE report_id=?', (json.dumps(usage), 'fixture-report'))
+                conn.commit()
+            await store.submit(seed)
+            reply = await ledger.report(payload)
+            awaited = await ledger.await_report({'stream_id': STREAM_ID, 'msg_id': 17, 'timeout': 1})
+            inspected = await server._on_inspect_stream({'stream_id': STREAM_ID, 'event_tail': 0, 'msg_id': 17})
+            snapshot = {'report': reply['usage_snapshot'], 'await': awaited['report']['usage_snapshot'], 'inspect': inspected['existing_report']['usage_snapshot']}[surface]
+            assert 'account_binding' not in snapshot
+            assert snapshot['tokens']['output'] == 3
+            assert (await store.get_report('fixture-report'))['usage_snapshot'] == usage
+        finally:
+            store.stop()
+    asyncio.run(go())
