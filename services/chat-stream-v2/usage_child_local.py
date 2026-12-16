@@ -145,7 +145,6 @@ class LocalChildUsage:
                     if refreshed:
                         current = refreshed
                         self.sessions.apply_durable(sid, expected_generation=generation,
-                                                    observer_binding=current.get('observer_binding'),
                                                     usage=current.get('usage'))
                 self.reader.acknowledge(st.path, generation, span)
         except Exception as exc:

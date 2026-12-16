@@ -84,7 +84,8 @@ class ChildReader:
         if fd is not None:
             os.close(fd)
 
-    def poll(self, parent: str, native: str, generation: str, *, not_before: float) -> dict[str, Any]:
+    def poll(self, parent: str, native: str, generation: str, *, not_before: float,
+             max_spans: int | None = None) -> dict[str, Any]:
         """Advance a bounded directory frontier, then ACK only committed spans.
 
         Activation is immediate; pre-existing files are baselined over bounded
@@ -138,10 +139,14 @@ class ChildReader:
                 continue
             matched += 1
             try:
-                fd = os.open(name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=state['directory'])
+                before = os.stat(name, dir_fd=state['directory'], follow_symlinks=False)
+                if not stat.S_ISREG(before.st_mode):
+                    gap = True
+                    continue
+                fd = os.open(name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0), dir_fd=state['directory'])
                 try:
                     st = os.fstat(fd)
-                    if not stat.S_ISREG(st.st_mode):
+                    if not stat.S_ISREG(st.st_mode) or (before.st_dev, before.st_ino) != (st.st_dev, st.st_ino):
                         gap = True
                         continue
                     ident = (st.st_dev, st.st_ino)
@@ -170,6 +175,8 @@ class ChildReader:
                             spans.append({'name': name, 'identity': ident, 'end': cursor.offset + len(chunk),
                                           'records': [], 'digest': digest, 'agent_id': match.group(1),
                                           'discard_prefix_after': True})
+                            if max_spans is not None and len(spans) >= max_spans:
+                                break
                         continue
                     consumed = chunk[:last + 1]
                     if cursor.discard_prefix:
@@ -208,6 +215,8 @@ class ChildReader:
                     os.close(fd)
             except OSError:
                 gap = True
+            if max_spans is not None and len(spans) >= max_spans:
+                break
         # A delayed baseline may skip bytes written after activation.
         if state['baseline'] and state.get('iterator') is not None:
             gap = True

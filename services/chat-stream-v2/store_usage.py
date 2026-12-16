@@ -1,7 +1,9 @@
 """Usage persistence and provenance projections for Store."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import logging
 import re
 import sqlite3
@@ -298,7 +300,27 @@ class UsageStoreMixin:
                             'recorded': False, 'replayed': False}
 
                 updated_binding = current.get('observer_binding')
-                if source_file_identity_digest is not None:
+                if source_class == 'child' and source_origin == 'local':
+                    transcript = updated_binding.get('transcript') if isinstance(updated_binding, dict) else None
+                    bound_id = transcript.get('file_id') if isinstance(transcript, dict) else None
+                    bound_path = transcript.get('path') if isinstance(transcript, dict) else None
+                    local_proof = False
+                    if (isinstance(bound_path, str) and isinstance(bound_id, (list, tuple)) and len(bound_id) >= 2
+                            and transcript.get('session_id') == native_session_id
+                            and transcript.get('provider') == 'claude'):
+                        identity = f'{os.path.abspath(bound_path)}\0{bound_id[0]}\0{bound_id[1]}'
+                        digest = hashlib.sha256(identity.encode('utf-8', 'surrogateescape')).hexdigest()
+                        local_proof = digest == source_file_identity_digest
+                    if not local_proof:
+                        checkpoint = conn.execute('''SELECT 1 FROM v2_chat_checkpoints WHERE host=? AND session_name=?
+                            AND generation=? AND provider='claude' AND pane_pid=? AND native_session_id=?
+                            AND file_digest=? LIMIT 1''',
+                            (current.get('host'), current.get('session_name'), current.get('session_generation'),
+                             str(current.get('pane_pid') or ''), native_session_id, source_file_identity_digest)).fetchone()
+                        if checkpoint is None:
+                            return {'accepted': False, 'snapshot': None, 'reason': 'child_parent_unproven',
+                                    'recorded': False, 'replayed': False}
+                if source_file_identity_digest is not None and source_class != 'child':
                     if not isinstance(updated_binding, dict):
                         return {'accepted': False, 'snapshot': None, 'reason': 'source_identity_unavailable',
                                 'recorded': False, 'replayed': False}

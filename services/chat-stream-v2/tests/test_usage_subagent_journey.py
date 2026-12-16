@@ -45,12 +45,15 @@ def test_known_child_record_reaches_parent_generation(tmp_path, monkeypatch):
         parent = tmp_path / f'{SID}.jsonl'
         (tmp_path / 'v2-child-usage.jsonl').rename(parent)
         panes = {'v2-child-usage': _DiscoveredPane('v2-child-usage', 'claude', str(parent), pane_pid=int(PANE))}
-        await j.cycle(panes)
-        await j.cycle(panes)  # baseline established before the new child appears
-        if remote and remote.jobs:
-            import asyncio
-            await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
-            await j.cycle(panes)
+        import asyncio
+        for _ in range(20):
+            ack = await j.cycle(panes)
+            if remote and (ack.get('usage_child') or {}).get('pending'):
+                await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+            if (f'{HOST}:v2-child-usage', 'gen-a') in j.sat._child_marked:
+                break
+            await asyncio.sleep(.01)
+        assert (f'{HOST}:v2-child-usage', 'gen-a') in j.sat._child_marked
         stamp = datetime.fromtimestamp(wall[0] + .5, timezone.utc).isoformat(timespec='milliseconds')
         wall[0] += 1
         child_dir = tmp_path / SID / 'subagents'
@@ -59,11 +62,14 @@ def test_known_child_record_reaches_parent_generation(tmp_path, monkeypatch):
         bad = {**_reply('invalid-child', stamp, 7), 'isSidechain': True, 'agentId': 'child'}
         bad['message']['usage']['input_tokens'] = -1
         (child_dir / 'agent-child.jsonl').write_text(json.dumps(child) + '\n' + json.dumps(bad) + '\n')
-        for _ in range(3):
+        for _ in range(20):
             ack = await j.cycle(panes)
             if remote and (ack.get('usage_child') or {}).get('pending'):
-                import asyncio
                 await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+            if any((frame.get('usage_child') or {}).get('item', {}).get('records') for frame in j.ws.frames):
+                await j.cycle(panes)
+                break
+            await asyncio.sleep(.01)
         with sqlite3.connect(j.db) as conn:
             rows = conn.execute("SELECT record_key FROM v2_usage_records WHERE stream_id=? AND generation=?",
                                 (f'{HOST}:v2-child-usage', 'gen-a')).fetchall()
@@ -292,21 +298,30 @@ def test_local_and_satellite_share_child_identity(tmp_path, monkeypatch):
                 ack = await sat._push(ws, events, high_water)
                 sat._apply_ack(ack, high_water)
                 return ack
-            await cycle(); await cycle()
-            if remote.jobs:
-                await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
-                await cycle()
+            for _ in range(20):
+                ack = await cycle()
+                if (ack.get('usage_child') or {}).get('pending'):
+                    await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+                if ('h:v2-root', 'gen-a') in sat._child_marked:
+                    break
+                await asyncio.sleep(.01)
+            assert ('h:v2-root', 'gen-a') in sat._child_marked
             stamp = datetime.fromtimestamp(wall[0] + .5, timezone.utc).isoformat(timespec='milliseconds')
             wall[0] += 1
             child_dir = root / SID / 'subagents'; child_dir.mkdir(parents=True)
             (child_dir / 'agent-child.jsonl').write_text(json.dumps({**_reply('dual-child', stamp, 7),
                 'isSidechain': True, 'agentId': 'child'}) + '\n')
             await ing.run_pass(); await feature.run_once()
-            first_ack = await cycle()
-            if remote.jobs:
-                await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
-            second_ack = await cycle()
-            assert any((ack.get('usage_child') or {}).get('accepted') is True for ack in (first_ack, second_ack))
+            acks = []
+            for _ in range(20):
+                ack = await cycle(); acks.append(ack)
+                if (ack.get('usage_child') or {}).get('pending'):
+                    await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+                if any((frame.get('usage_child') or {}).get('item', {}).get('records') for frame in ws.frames):
+                    acks.append(await cycle())
+                    break
+                await asyncio.sleep(.01)
+            assert any((ack.get('usage_child') or {}).get('accepted') is True for ack in acks)
             assert any((frame.get('usage_child') or {}).get('item', {}).get('records') for frame in ws.frames)
             with sqlite3.connect(db) as conn:
                 rows = conn.execute("SELECT host,record_key FROM v2_usage_records WHERE record_key='dual-child'").fetchall()
@@ -453,10 +468,14 @@ def test_remote_child_interruption_after_parent_ack_marks_unknown(tmp_path, monk
         parent = tmp_path / f'{SID}.jsonl'
         parent.write_text(json.dumps(_reply('before-interruption', _now(), 10)) + '\n')
         panes = {'v2-interrupt-child': _DiscoveredPane('v2-interrupt-child', 'claude', str(parent), pane_pid=int(PANE))}
-        await j.cycle(panes)  # parent and probe
-        await j.cycle(panes)  # baseline coverage job
-        await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
-        await j.cycle(panes)  # child coverage ACK
+        for _ in range(20):
+            ack = await j.cycle(panes)
+            if (ack.get('usage_child') or {}).get('pending'):
+                await asyncio.wait_for(next(iter(remote.jobs.values()))[1], 3)
+            if (f'{HOST}:v2-interrupt-child', 'gen-a') in j.sat._child_marked:
+                break
+            await asyncio.sleep(.01)
+        assert (f'{HOST}:v2-interrupt-child', 'gen-a') in j.sat._child_marked
         started, release = asyncio.Event(), asyncio.Event()
         async def stalled(*_args):
             started.set()
@@ -470,8 +489,12 @@ def test_remote_child_interruption_after_parent_ack_marks_unknown(tmp_path, monk
             'isSidechain': True, 'agentId': 'child'}) + '\n')
         with parent.open('a') as f:
             f.write(json.dumps(_reply('parent-acked', stamp, 9)) + '\n')
-        ack = await asyncio.wait_for(j.cycle(panes), 3)
-        await asyncio.wait_for(started.wait(), 3)
+        for _ in range(20):
+            ack = await asyncio.wait_for(j.cycle(panes), 3)
+            if started.is_set():
+                break
+            await asyncio.sleep(.01)
+        assert started.is_set()
         assert ack['type'] == 'event.push.ok' and ack['usage_child']['pending'] is True
         with sqlite3.connect(j.db) as conn:
             assert conn.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='parent-acked'").fetchone()[0] == 1
@@ -485,6 +508,10 @@ def test_remote_child_interruption_after_parent_ack_marks_unknown(tmp_path, monk
         retry = await j.cycle(panes)
         assert retry['usage_child']['error'] == 'child_capability_missing'
         marker = tmp_path / '.local' / 'state' / 'pentacle-satellite' / 'child_usage.json'
+        for _ in range(100):
+            if marker.exists() and json.loads(marker.read_text())['status'] == 'unknown':
+                break
+            await asyncio.sleep(.01)
         assert json.loads(marker.read_text())['status'] == 'unknown'
         with sqlite3.connect(j.db) as conn:
             assert conn.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='interrupted-child'").fetchone()[0] == 0
