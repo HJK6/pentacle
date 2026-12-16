@@ -412,8 +412,8 @@ async def test_the_store_keeps_no_extra_keys_on_a_secret_answer(tmp_path, text):
     value = canary()
     async with fixture(tmp_path, host="fixture") as env:
         nid = await _secret(env)
-        answer = {"text": text, "selections": ["x"], "by": "operator", "at": "2026-12-16T00:00:00Z",
-                  "custom_text": value, "value": value, "choice": value, "note": value, "extra": value}
+        answer = {"text": text, "selections": [], "by": "operator", "at": "2026-12-16T00:00:00Z",
+                  "extra": value, "answer_text": value, "spawn": {"k": value}}
         await env[0]._db.call("answer_agent_question_for_notification", nid, answer)
         stored = (await env[0]._db.call("get_agent_question", "q-secret"))["answer"]
         kept = {key: item for key, item in stored.items() if not key.startswith("actor_")}  # added on read
@@ -473,3 +473,40 @@ async def test_the_open_question_list_withholds_a_stored_secret_card_that_no_lon
         cancelled = await notify.prompt({"type": "prompt.cancel", "request_id": "c", "question_id": "q-secret",
                                          "_auth_context": asker})
         assert cancelled.get("ok") is True, cancelled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["decline", "skip as custom_text"])
+async def test_the_store_keeps_only_the_canonical_decline_or_skip_and_no_extra_key(tmp_path, shape):
+    value = canary()
+    async with fixture(tmp_path, host="fixture") as env:
+        nid = await _secret(env)
+        content = {"selections": ["none"]} if shape == "decline" else {"custom_text": QUESTION_SKIP_TEXT}
+        answer = {**content, "by": "operator", "at": "2026-12-16T00:00:00Z", "extra": value, "label": "x",
+                  "source": {"message_id": "m-1"}, "answer_text": value, "spawn": {"k": value}}
+        await env[0]._db.call("answer_agent_question_for_notification", nid, answer)
+        stored = (await env[0]._db.call("get_agent_question", "q-secret"))["answer"]
+        kept = {key: item for key, item in stored.items() if not key.startswith("actor_")}  # added on read
+        assert value not in json.dumps(stored)
+        expected_content = ({"selections": ["none"], "note": None, "choice": True,
+                             "value": {"schema_version": 1, "question_id": "q-secret", "answer": "none"}}
+                            if shape == "decline" else
+                            {"selections": [], "note": None, "custom_text": QUESTION_SKIP_TEXT})
+        assert kept == {"by": "operator", "at": stored["at"], "label": "x", "source": {"message_id": "m-1"},
+                        **expected_content}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [
+    {"selections": ["none"], "note": "example-value-1"},
+    {"custom_text": QUESTION_SKIP_TEXT, "note": "example-value-1"},
+    {"selections": ["none"], "custom_text": QUESTION_SKIP_TEXT},
+    {"selections": ["none"], "value": {"answer": "none", "extra": "example-value-1"}},
+], ids=["decline with a note", "skip with a note", "decline and skip", "decline with a value carrying more"])
+async def test_the_store_refuses_a_decline_or_skip_that_carries_anything_else(tmp_path, answer):
+    from _shared.notifications_store import InvalidNotification
+    async with fixture(tmp_path, host="fixture") as env:
+        nid = await _secret(env)
+        with pytest.raises(InvalidNotification):
+            await env[0]._db.call("answer_agent_question_for_notification", nid, dict(answer))
+        assert (await env[0]._db.call("get_agent_question", "q-secret"))["state"] == "open"

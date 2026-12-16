@@ -50,7 +50,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .question_card import QUESTION_SKIP_TEXT, SAVED_AS, is_secret_answer_text, is_secret_card
+from .question_card import (QUESTION_SKIP_TEXT, SAVED_AS, SECRET_DECLINE_VALUE, is_secret_answer_text,
+                            is_secret_card)
 from .notification_errors import ErrorNotificationMixin, init_schema as init_error_schema
 
 
@@ -613,21 +614,39 @@ def _is_secret_question(question: dict | None) -> bool:
     return isinstance(envelope, dict) and is_secret_card(envelope.get("card"))
 
 
+def _normalize_secret_answer(question: dict, answer: dict[str, Any]) -> dict[str, Any]:
+    """A secret question's three answers, in their one stored form each: the decline (selection ``none``), the
+    shared skip (as ``text`` or ``custom_text``) and the daemon's own ``Saved as <name>`` for this card's name.
+    The daemon refuses every other client answer first; here, too, any other content or a note is refused, and
+    only the answer's own record keys are kept, so nothing else a caller sent is stored with it."""
+    refused = InvalidNotification("a secret question takes only the decline, the skip or Saved as <name>")
+    text, custom_text, value = answer.get("text"), answer.get("custom_text"), answer.get("value")
+    selections = answer.get("selections")
+    if answer.get("note") is not None or selections not in (None, [], [SECRET_DECLINE_VALUE]):
+        raise refused
+    kept = {key: answer[key] for key in _SECRET_ANSWER_RECORD_KEYS if key in answer}
+    if text is not None or custom_text is not None:
+        name = question["envelope"]["card"]["secret"]["name"]
+        said = text if text is not None else custom_text
+        allowed = {QUESTION_SKIP_TEXT, SAVED_AS + name} if text is not None else {QUESTION_SKIP_TEXT}
+        if ((text is not None and custom_text is not None) or selections or value is not None
+                or not is_secret_answer_text(said) or said not in allowed):
+            raise refused
+        return {**kept, "selections": [], "text" if text is not None else "custom_text": said, "note": None}
+    canonical = {"schema_version": 1, "question_id": question.get("question_id"), "answer": SECRET_DECLINE_VALUE}
+    if value not in (None, SECRET_DECLINE_VALUE, {"answer": SECRET_DECLINE_VALUE}, canonical):
+        raise refused
+    if selections != [SECRET_DECLINE_VALUE] and value is None:
+        raise InvalidNotification("answer selections are required")
+    return {**kept, "selections": [SECRET_DECLINE_VALUE], "note": None, "value": canonical, "choice": True}
+
+
 def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(answer, dict):
         raise InvalidNotification("answer must be an object")
     response_mode = _agent_question_response_mode(question)
-    secret = _is_secret_question(question)
-    if secret and answer.get("text") is not None:
-        # A secret question has no text box: its one text answer is the daemon's own "Saved as <name>"
-        # for this card's name (the daemon refuses every client text before it reaches this store).
-        # Only the answer's own record keys are kept, so nothing else a caller sent is stored with it.
-        text = answer["text"]
-        name = question["envelope"]["card"]["secret"]["name"]
-        if not is_secret_answer_text(text) or (text != QUESTION_SKIP_TEXT and text != SAVED_AS + name):
-            raise InvalidNotification("a secret question takes only the skip or Saved as <name>")
-        kept = {key: answer[key] for key in _SECRET_ANSWER_RECORD_KEYS if key in answer}
-        return {**kept, "selections": [], "text": text, "note": None}
+    if _is_secret_question(question):
+        return _normalize_secret_answer(question, answer)
     note = answer.get("note")
     if note is not None and not isinstance(note, str):
         raise InvalidNotification("note must be a string")
@@ -649,9 +668,7 @@ def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> 
         raise InvalidNotification("text is only valid for free_text questions")
     if custom_text is not None:
         envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
-        if secret and custom_text != QUESTION_SKIP_TEXT:
-            raise InvalidNotification("a secret question takes only the skip or Saved as <name>")
-        if envelope.get("allow_custom") is not True and not secret:
+        if envelope.get("allow_custom") is not True:
             raise InvalidNotification("custom_text is not allowed for this question")
         if response_mode not in {"single_choice", "multi_choice"}:
             raise InvalidNotification("custom_text is only valid for choice questions")
