@@ -41,6 +41,15 @@ async function reportQuestions(ctx) {
   const card = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')).cards[0];
   const notices = ['one', 'two', 'three'].map(suffix => notification(card, suffix));
   const wait = (expression, label) => session.waitFor(expression, { timeoutMs: ctx.timeoutMs, label });
+  const resize = async (width, height, label) => {
+    // innerWidth can change before the app's resize handler has laid out the panes.
+    await session.eval(`window.__fixtureReportWidth = null;
+      window.addEventListener('resize', () => {
+        requestAnimationFrame(() => requestAnimationFrame(() => { window.__fixtureReportWidth = innerWidth; }));
+      }, { once: true });`);
+    await session.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    await wait(`innerWidth === ${width} && window.__fixtureReportWidth === ${width}`, label);
+  };
   const shot = name => session.screenshot(path.join(report.dir, name));
   const row = suffix => `.nq-row[data-question-id="report-${suffix}"]`;
   const emit = notice => session.eval(`(() => { window.__fixtureSocket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ event: 'chat-stream:frame', args: [{ type: 'notification', notification: ${JSON.stringify(notice)} }], fixture: true }) })); return true; })()`);
@@ -168,8 +177,7 @@ async function reportQuestions(ctx) {
 
     // ---- under 600 px the report takes the card's place and closing it returns to the same card
     await emit(notices[2]);
-    await session.send('Emulation.setDeviceMetricsOverride', { width: 440, height: 956, deviceScaleFactor: 1, mobile: false });
-    await wait('window.innerWidth === 440', 'phone width');
+    await resize(440, 956, 'phone width');
     if (await session.eval("!!document.querySelector('.nq-back')")) await session.click('.nq-back');
     await wait(`!!document.querySelector(${JSON.stringify(row('three'))})`, 'the third report question at phone width');
     await session.click(row('three'));
@@ -181,10 +189,8 @@ async function reportQuestions(ctx) {
     await wait("!document.querySelector('.report-card').hidden && document.querySelector('.lanes-card').hidden && !!document.querySelector('.report-body .slot-asset-report-block')", 'the report replaces the card under 600 px');
     await shot('next-report-open-440.png');
     // A layout change while the report is shown (a rotation, a resize) keeps the way back to the card.
-    await session.send('Emulation.setDeviceMetricsOverride', { width: 430, height: 932, deviceScaleFactor: 1, mobile: false });
-    await wait('window.innerWidth === 430', 'a resize while the report is shown');
-    await session.send('Emulation.setDeviceMetricsOverride', { width: 440, height: 956, deviceScaleFactor: 1, mobile: false });
-    await wait('window.innerWidth === 440', 'back to phone width');
+    await resize(430, 932, 'a resize while the report is shown');
+    await resize(440, 956, 'back to phone width');
     await session.click('.report-card [aria-label="Close report"]');
     await wait("document.querySelector('.report-card').hidden", 'the report closes');
     await session.eval('new Promise(resolve => setTimeout(resolve, 400))');
