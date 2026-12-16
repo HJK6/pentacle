@@ -1056,4 +1056,13 @@ test('expected waits: an all-waiting goal follows actionable goals and its item 
   assert.match(spec.waiting, /^Until Jan \d+ · Thirty-day comparison\.$/);
   assert.equal(spec.shipped, 'release-fixture');
   assert.equal(spec.blocked, 'Comparison runs to January.');
+  assert.equal(spec.stage, 'Waiting');
+  assert.equal(section.rows[0].stage, 'Waiting');
+  const due = { ...waiting, expected_wait: { ...wait, state: 'due' } };
+  const dueState = applyWorkLanesFrame(emptyWorkLanesInventory(), {
+    type: 'work_lanes.inventory', lanes: [{ ...rawLane, members: [due, queued] }], counts: { open: 1, active: 1, paused: 0, blocked: 0 } });
+  const dueReads = readController({ getRead: () => ({ status: 'held', reply: heldReply('wl-waits', rawLane.goals, [due, queued]) }) });
+  const dueSpec = buildLanesViewModel({ inventory: dueState, reads: dueReads,
+    route: { level: 'spec', laneId: 'wl-waits', goalId: waitGoal, specId: 'spec_demo__observe' } });
+  assert.equal(dueSpec.stage, 'Blocked');
 });

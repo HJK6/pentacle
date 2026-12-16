@@ -185,7 +185,7 @@ test('item section In progress requires a projected lead, preserving active work
 });
 
 test('expected waits: x letters read as waiting, keep their road place and never read as blocked', async () => {
-  const { readableDots, readableItemKind, readableItemOrder, readableLaneWord, readableQueuedLine, readableRoad, readableStopWord } = await import('../src/services/readableLanes');
+  const { readableDots, readableItemKind, readableItemOrder, readableItemStage, readableLaneWord, readableQueuedLine, readableRoad, readableStopWord } = await import('../src/services/readableLanes');
   const until = '2027-01-08T19:00:00Z';
   const day = new Date(until);
   const label = `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][day.getMonth()]} ${day.getDate()}`;
@@ -206,10 +206,13 @@ test('expected waits: x letters read as waiting, keep their road place and never
   const wait = { state: 'waiting', until, reason: 'Thirty-day comparison.' };
   const member = { spec_id: 'w', status: 'blocked', blocked_line: 'Comparison runs to January.', next_line: 'Compare wake counts.', expected_wait: wait };
   assert.equal(readableItemKind(member), 'waiting');
+  assert.equal(readableItemStage(member), 'Waiting');
+  assert.equal(readableItemStage({ spec_id: 'b', status: 'blocked', blocked_line: 'Supplier outage.' }), 'Blocked');
   assert.equal(readableSentence(member), `Waiting until ${label}. Thirty-day comparison. Next check: Compare wake counts.`);
   assert.equal(readableQueuedLine(member), `Waiting until ${label}`);
   for (const state of ['due', 'ended', 'question', 'unverified']) {
     assert.equal(readableItemKind({ ...member, expected_wait: { ...wait, state } }), 'blocked', state);
+    assert.equal(readableItemStage({ ...member, expected_wait: { ...wait, state } }), 'Blocked', state);
   }
   assert.deepEqual(readableItemOrder([member, { spec_id: 'b', status: 'blocked' }, { spec_id: 'l', status: 'backlog' },
     { spec_id: 'd', status: 'completed' }]).map(row => row.member.spec_id), ['b', 'l', 'w', 'd']);

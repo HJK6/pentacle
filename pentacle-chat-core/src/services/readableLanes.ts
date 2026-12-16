@@ -162,6 +162,7 @@ const itemStageWords = new Map([
 
 export function readableItemStage(member: WorkLaneMember): string | null {
   if (member.lead_seat) return 'In progress';
+  if (readableWaiting(member)) return 'Waiting';
   return itemStageWords.get(member.status ?? '') ?? null;
 }
 
