@@ -462,15 +462,23 @@ recover the acknowledgment key from `finals_open_passes` and tell the bound
 desk the key, inputs, label and target. The desk verifies membership, opens
 one item by publication key and closes it against the delivered result.
 
-To correct an unanswered member, use `assistant classify --correct` with
-the original dispatch and classification request ID and the corrections in
-`--inputs-json`. Fetch the refreshed commands after a correction. The
-original classification receipt remains replayable.
+After acknowledgment, answer each input independently or combine a subset
+with the same exact tags. One final cannot close inputs from different tag
+sets. A later publication leaves the original input decisions intact.
+
+For corrections, read the unfinished pass's request ID and revision from
+`pending-replies`. Use `agent-orch assistant classify --correct --dispatch-id D
+--request-id K --expected-revision R --inputs-json -` with just the changed
+unanswered inputs on stdin. After a lost response, retry the same request
+with the same revision. On a revision conflict, refresh and inspect the
+latest decisions before making any new correction. Use the refreshed reply
+commands. The original classification receipt remains replayable.
 
 ### Publication tags
 
-A classified first reply derives its tags from the input decisions.
-Explicit tags must match. When `thread.tags.required` is on, other primary
+A classified first reply derives its tags from the input decisions even
+if the enabled kinds change during recovery. Fresh classifications use the
+current kinds. Explicit first-reply tags must match. When `thread.tags.required` is on, other primary
 publications, including acknowledgments and files, require explicit tags.
 Use the [thread ledger](thread-ledger.md#publish-and-correct-tags) for the
 enabled choices, reasons and correction history.

@@ -2033,8 +2033,13 @@ def assistant_classify(args: argparse.Namespace) -> int:
         "composite_stream_id": args.composite_stream_id, "dispatch_id": args.dispatch_id,
         "inputs": inputs,
     }
-    if getattr(args, "correct", False):
-        payload["correct"] = True
+    revision = getattr(args, "expected_revision", None)
+    if args.correct != (revision is not None) or revision is not None and revision < 1:
+        print("agent-orch assistant classify: use --correct with --expected-revision from pending-replies",
+              file=sys.stderr)
+        return 2
+    if args.correct:
+        payload.update(correct=True, expected_revision=revision)
     return _assistant_call(args, payload)
 
 
@@ -6741,6 +6746,8 @@ def build_parser() -> argparse.ArgumentParser:
     classify_parser.add_argument(
         "--correct", action="store_true",
         help="correct tags of named, still-unanswered members of an existing pass: bumps the pass revision, invalidates stale --reply-set digests, preserves the member list and accepted replies")
+    classify_parser.add_argument("--expected-revision", type=int,
+                                 help="Required with --correct. Use the current pass revision from pending-replies")
     classify_parser.add_argument("--timeout", type=float, default=30.0)
     classify_parser.set_defaults(func=assistant_classify)
     pending_parser = assistant_sub.add_parser(

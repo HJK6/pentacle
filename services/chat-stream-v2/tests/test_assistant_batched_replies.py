@@ -306,8 +306,9 @@ def test_reply_set_digest_expands_and_covers_under_the_lock(tmp_path):
         assert publication_count(tmp_path) == after
 
 
-def correct_args(dispatch, request_id, inputs):
-    return ["assistant", "classify", "--correct", "--composite-stream-id", COMPOSITE,
+def correct_args(dispatch, request_id, inputs, revision=1):
+    return ["assistant", "classify", "--correct", "--expected-revision", str(revision),
+            "--composite-stream-id", COMPOSITE,
             "--dispatch-id", dispatch, "--request-id", request_id, "--inputs-json", json.dumps(inputs)]
 
 
@@ -356,7 +357,7 @@ def test_correction_bumps_revision_and_invalidates_stale_selectors(tmp_path):
                    "--tag", GOAL, "--tag", "issue")
         assert ack1["event_id"]
         # I1 is now answered: correcting it is refused.
-        answered = cli(*correct_args(d1, "K1", {"I1": {"tags": [GOAL]}}), expected=1)
+        answered = cli(*correct_args(d1, "K1", {"I1": {"tags": [GOAL]}}, revision=2), expected=1)
         assert answered["error_code"] == "assistant_classify_correction_member_answered"
 
 
@@ -698,3 +699,105 @@ def test_generated_commands_distinguish_work_sets_and_recover_partial_reply(tmp_
             final = shlex.split(group["final_command"])[1:-1] + ["Result for " + group["members"][0]]
             assert cli(*final)["reply_to_message_ids"] == group["members"]
         assert publication_count(tmp_path) == 4
+
+
+@pytest.mark.parametrize("kind", ["ack", "final"])
+def test_frozen_kind_survives_ledger_recovery_without_enabling_new_decisions(tmp_path, kind):
+    with daemon(tmp_path) as (_, cli):
+        cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
+        enable_enforcement(cli)
+    with daemon(tmp_path, ledger_fail=True) as (state, cli):
+        dispatch = land(state, tmp_path, "question")
+        args = classify_args(dispatch, "snapshot", {"question": {"tags": ["general_question"]}})
+        saved = cli(*args)
+        assert saved["deferred_pending"] == 1
+        group, = saved["pass"]["reply_sets"]
+    with daemon(tmp_path) as (state, cli):
+        later = land(state, tmp_path, "later")
+        pending = cli("assistant", "pending-replies", "--dispatch-id", later)
+        assert not pending["deferred_pending"] and "general_question" not in pending["enabled_tags"]
+        assert pending["unfinished_pass"]["reply_sets"] == [group]
+        publish = [*shlex.split(group[kind + "_command"])[1:-1], "Answer"]
+        accepted = cli(*publish)
+        assert accepted["tags"] == ["general_question"]
+        assert cli(*publish)["duplicate"]
+        assert cli(*args)["receipt"] == saved["receipt"]
+        denied = cli(*classify_args(later, "next", {"later": {"tags": ["general_question"]}}), expected=1)
+        assert denied["error_code"] == "assistant_classify_tags_invalid"
+        assert cli(*classify_args(later, "next", {"later": {"tags": [GOAL]}}))["status"] == "committed"
+
+
+def test_final_after_acknowledgment_checks_all_groups_including_during_rollback(tmp_path):
+    with daemon(tmp_path) as (state, cli):
+        enable_strict_tags(cli)
+        enable_enforcement(cli)
+        work = [GOAL, "issue"]
+        inputs = {"q": {"tags": ["general_question"]}, "n": {"tags": ["none"], "none_reason": "Greeting"},
+                  "a": {"tags": work}, "b": {"tags": work}, "c": {"tags": work}, "d": {"tags": [GOAL]}}
+        routes = {m: land(state, tmp_path, m) for m in inputs}
+        groups = cli(*classify_args(routes["a"], "all", inputs))["pass"]["reply_sets"]
+        for group in groups:
+            cli(*shlex.split(group["ack_command"])[1:-1], "Noted " + group["members"][0])
+
+        def final(anchor, *others):
+            d = routes[anchor]
+            return ["assistant", "publish", "--request-id", "publish:" + d, "--dispatch-id", d,
+                    "--composite-stream-id", COMPOSITE, "--publish-kind", "prose", "--response-state", "final",
+                    "--message", "Answer " + anchor, "--owes", "none", "--tag", GOAL, "--tag", "issue",
+                    "--reply-to-message-id", anchor, "--reply-to-message-ids", anchor, *others]
+
+        for mode in ("on", "off"):
+            cli("thread-ledger", "setting", "set", "thread.first_reply_enforcement", mode, "--json")
+            for mixed in (("a", "n", "q"), ("q", "a"), ("n", "a"), ("d", "a"), ("a", "d")):
+                refused = cli(*final(*mixed), expected=1)
+                assert refused["error_code"] == "assistant_publish_reply_uncovered"
+            assert publication_count(tmp_path) == len(inputs)
+            assert not (tmp_path / "pushes").exists()
+        assert cli(*final("a", "c"))["closed_dispatch_ids"] == [routes["c"]]
+        assert cli(*final("a", "c"))["duplicate"]
+        assert not cli(*final("b"))["closed_dispatch_ids"]
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_classified_input_keeps_exact_preexisting_correction(tmp_path, deferred):
+    subject = ["--subject", "operator_message:pre", "--json"]
+    with daemon(tmp_path) as (state, cli):
+        enable_strict_tags(cli)
+        enable_enforcement(cli)
+        dispatch = land(state, tmp_path, "pre")
+        cli("thread-ledger", "tag", "add", "--tag", "management", *subject)
+        original = cli("thread-ledger", "tags", *subject)["episodes"]
+        assert len(original) == 1 and original[0]["origin"] == "correction"
+    with daemon(tmp_path, ledger_fail=deferred) as (_, cli):
+        group, = cli(*classify_args(dispatch, "pass", {"pre": {"tags": ["management"]}}))["pass"]["reply_sets"]
+        cli(*shlex.split(group["ack_command"])[1:-1], "Noted")
+        final = cli("assistant", "publish", "--request-id", "publish:" + dispatch,
+                    "--composite-stream-id", COMPOSITE, "--dispatch-id", dispatch, "--reply-to-message-id", "pre",
+                    "--publish-kind", "prose", "--response-state", "final", "--message", "Later answer",
+                    "--owes", "none", "--tag", "general_question")
+        assert final["deferred_filing"] is deferred
+    with daemon(tmp_path) as (_, cli):
+        assert cli("thread-ledger", "tags", *subject)["episodes"] == original
+        assert not cli("assistant", "pending-replies", "--dispatch-id", dispatch)["deferred_pending"]
+
+
+def test_delayed_correction_cannot_roll_back_a_later_decision(tmp_path):
+    with daemon(tmp_path) as (state, cli):
+        enable_strict_tags(cli)
+        enable_enforcement(cli)
+        d = land(state, tmp_path, "a")
+        land(state, tmp_path, "b")
+        base = {i: {"tags": [GOAL]} for i in ("a", "b")}
+        cli(*classify_args(d, "key", base))
+        first = correct_args(d, "key", {"b": {"tags": ["management"]}})
+        assert cli(*first)["pass"]["revision"] == 2
+        second = correct_args(d, "key", {"b": base["b"]}, revision=2)
+        saved = cli(*second)["pass"]
+        assert saved["revision"] == 3
+    with daemon(tmp_path) as (_, cli):
+        conflict = cli(*first, expected=1)
+        assert conflict["error_code"] == "assistant_classify_revision_conflict"
+        assert "pending-replies" in conflict["error"]
+        current = cli("assistant", "pending-replies", "--dispatch-id", d)["unfinished_pass"]
+        assert current["revision"] == 3 and current["reply_sets"] == saved["reply_sets"]
+        assert current["classification"] == base

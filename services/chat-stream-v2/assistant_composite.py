@@ -2040,13 +2040,16 @@ class AssistantComposite:
         inputs = msg.get("inputs")
         if not request_id or not isinstance(inputs, dict) or not inputs:
             raise ValueError("assistant_classify_required_fields")
+        if msg.get("correct") is not True and "expected_revision" in msg:
+            raise ValueError("assistant_classify_revision_invalid")
         ready = await self.thread_ledger.wait_ready()
         if msg.get("correct") is True:
             if not ready:
                 raise ValueError("thread_ledger_unavailable")
             result = await self.thread_ledger.correct_assistant_classification(
                 stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
-                corrections=inputs, actor_stream_id=actor, actor_generation=actor_generation)
+                corrections=inputs, expected_revision=msg.get("expected_revision"),
+                actor_stream_id=actor, actor_generation=actor_generation)
         else:
             result = await self.thread_ledger.record_assistant_classification(
                 stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,

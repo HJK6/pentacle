@@ -970,28 +970,42 @@ def validate_publication_tags(conn, tags, *, tags_present, none_reason, none_rea
     return targets, reason
 
 
+def classified_sets(conn, stream_id, inputs):
+    """Read immutable first-reply markers, including the rows of merged members."""
+    return dict(conn.execute(
+        f"""SELECT reply_to_message_id, json_extract(canonical_payload_json,'$.classified_set')
+            FROM {PUBLICATION_TABLE}
+            WHERE stream_id=? AND reply_to_message_id IN (SELECT value FROM json_each(?))
+              AND json_type(canonical_payload_json,'$.classified_set')='text'""",
+        (stream_id, json.dumps(inputs))))
+
+
 def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_present,
                         none_reason=None, none_reason_present=False, deferred_at=None, derived_none=False):
     subject = ("publication", stored["stream_id"], stored["publication_key"])
     required = setting(conn, REQUIRED) == "on"
     if not stored["duplicate"]:
+        payload = json.loads(stored["canonical_payload_json"])
         targets, reason = validate_publication_tags(
             conn, tags, tags_present=tags_present, none_reason=none_reason,
             none_reason_present=none_reason_present, required=required and not deferred_at and not derived_none,
-            accepted=bool(deferred_at))
+            accepted=bool(deferred_at or payload.get("classified_set")))
         if targets is not None:
             add_tags(conn, publication_entry(conn, stored, event=stored["event"]), targets,
                      origin="publish", actor=actor, generation=generation, none_reason=None if derived_none else reason)
-            payload = json.loads(stored["canonical_payload_json"])
             inputs = [stored["reply_to_message_id"], *(payload.get("reply_to_message_ids") or [])]
+            # A preexisting identical correction creates no new classification episode.
+            # Receipt membership protects the input even when filing is deferred.
+            classified = classified_sets(conn, stored["stream_id"], inputs)
             for identity in dict.fromkeys(filter(None, inputs)):
+                if identity in classified:
+                    continue
                 row = conn.execute(
                     f"SELECT * FROM {ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
                     (stored["stream_id"], identity)).fetchone()
                 entry = operator_entry(row)
-                if entry and any(ep["origin"] == "classify" or
-                                 (deferred_at and ep["origin"] == "correction" and ep["set_at"] > deferred_at)
-                                 for ep in episodes(conn, entry.subject)):
+                if entry and deferred_at and any(ep["origin"] == "correction" and ep["set_at"] > deferred_at
+                                                 for ep in episodes(conn, entry.subject)):
                     continue
                 if entry is not None and (targets != [NONE] or not live_tags(conn, entry.subject)):
                     add_tags(conn, entry, targets, origin="reply", actor=actor, generation=generation)

@@ -891,7 +891,7 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
 
 
 def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str,
-                                 request_id: str, corrections: dict, actor_stream_id: str,
+                                 request_id: str, corrections: dict, expected_revision: int, actor_stream_id: str,
                                  actor_generation: str, now: str) -> dict[str, Any]:
     """Revise unanswered decisions while preserving the original request digest."""
     owner_stream_id, owner_generation = _classification_owner_conn(
@@ -899,6 +899,11 @@ def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, di
     pass_row = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
     if pass_row is None:
         raise ValueError("assistant_classify_pass_unknown")
+    if type(expected_revision) is not int or expected_revision < 1:
+        raise ValueError("assistant_classify_revision_invalid")
+    if pass_row["revision"] != expected_revision:
+        raise ValueError("assistant_classify_revision_conflict: refresh with "
+                         + pending_replies_command(stream_id, dispatch_id))
     members = set(json.loads(pass_row["member_ids_json"]))
     validated = _validate_classification_inputs(conn, corrections)
     for member in corrections:
@@ -999,7 +1004,8 @@ def _defer_publication_tags_conn(conn: sqlite3.Connection, stored: dict[str, Any
     required = thread_tags.setting(conn, thread_tags.REQUIRED) == "on"
     targets, reason = thread_tags.validate_publication_tags(
         conn, tags, tags_present=tags_present, none_reason=none_reason,
-        none_reason_present=none_reason_present, required=required and not derived_none, unavailable=True)
+        none_reason_present=none_reason_present, required=required and not derived_none, unavailable=True,
+        accepted="classified_set" in json.loads(stored["canonical_payload_json"]))
     if targets is not None:
         conn.execute(
             "INSERT OR IGNORE INTO v2_assistant_deferred_tag_filing("
@@ -1097,6 +1103,29 @@ def _reply_sets_for_pass_conn(conn: sqlite3.Connection, stream_id: str,
     return out
 
 
+def _classified_set_digest(tags):
+    # Independent of member IDs, pass and per-input reasons. Never sent as authority.
+    return hashlib.sha256(json.dumps(sorted(set(tags)), separators=(",", ":")).encode()).hexdigest()
+
+
+def _check_combined_final_conn(conn, stream_id, owner, covered, groups, tags, tags_present):
+    """A later result can cover part of one acknowledged set, even across passes."""
+    if groups and (set(groups) != set(covered) or len(set(groups.values())) != 1):
+        raise ValueError("assistant_publish_reply_uncovered")
+    rows = conn.execute(f"""
+        SELECT r.input_identity,r.route_target,r.route_target_generation,r.route_json
+        FROM v2_assistant_composite_routes r WHERE r.stream_id=? AND {_ORDINARY_INPUT}
+        AND r.input_identity IN (SELECT value FROM json_each(?))""", (stream_id, json.dumps(covered)))
+    eligible = {r["input_identity"] for r in rows if _original_owner(r) == owner}
+    if eligible != set(covered) or not all(_member_answered_conn(conn, stream_id, m) for m in eligible):
+        raise ValueError("assistant_publish_reply_uncovered")
+    if groups and tags_present:
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            raise ValueError("assistant_publish_tags_invalid")
+        if _classified_set_digest(tags) != next(iter(groups.values())):
+            raise ValueError("assistant_publish_reply_tags_conflict")
+
+
 def _resolve_first_reply_conn(conn, stream_id, payload, tags, tags_present):
     """Resolve a fresh, direct publication under the writer lock. Frozen sets
     remain binding even when new intake has been switched to compatibility mode.
@@ -1119,20 +1148,18 @@ def _resolve_first_reply_conn(conn, stream_id, payload, tags, tags_present):
     answered = _member_answered_conn(conn, stream_id, anchor)
     enforcing = thread_tags.setting(conn, thread_tags.ENFORCE) == "on"
     frozen = _unfinished_pass_for_owner_conn(conn, stream_id, *owner)
-    if not enforcing and not frozen and not selector:
+    groups = thread_tags.classified_sets(conn, stream_id, covered) if len(covered) > 1 else {}
+    if not enforcing and not frozen and not selector and not groups:
         return explicit, None
     if enforcing and route["delivery_state"] != "landed":
         raise ValueError("assistant_publish_reply_uncovered")
     if ordinary and answered and payload.get("response_state") == "acknowledged":
         raise ValueError("assistant_publish_reply_uncovered")
-    if not ordinary or answered:
+    if not ordinary or answered or groups:
         if selector:
             raise ValueError("assistant_publish_reply_set_unknown")
-        # A final following an acknowledgment cannot smuggle an unanswered
-        # member past first-reply coverage. Excluded flows remain independent.
-        if len(covered) > 1 and (not ordinary or not all(
-                _member_answered_conn(conn, stream_id, mid) for mid in covered)):
-            raise ValueError("assistant_publish_reply_uncovered")
+        if len(covered) > 1:
+            _check_combined_final_conn(conn, stream_id, owner, covered, groups, tags, tags_present)
         return explicit, None
     if not frozen or anchor not in json.loads(frozen["member_ids_json"]):
         if enforcing or selector:
@@ -1372,6 +1399,8 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
             "publish_kind": member_kind, "response_state": member_state,
             "merged_into_publication_key": publication_key,
         }
+        if "classified_set" in canonical_payload:
+            member_payload["classified_set"] = canonical_payload["classified_set"]
         member_json = json.dumps(member_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         conn.execute(
             """INSERT INTO v2_assistant_composite_publications(
@@ -2665,6 +2694,10 @@ class _RoutingStoreMixin:
                                   all(isinstance(t, str) for t in tags) else tags)
                     intent = json.dumps([normalized, none_reason, owed_flags], sort_keys=True, separators=(",", ":"))
                     saved_payload = dict(saved_payload, classification_digest=hashlib.sha256(intent.encode()).hexdigest())
+                if derived_tags:
+                    saved_payload["classified_set"] = _classified_set_digest(derived_tags)
+                elif prior_payload and "classified_set" in prior_payload:
+                    saved_payload["classified_set"] = prior_payload["classified_set"]
                 publication_tags = derived_tags or tags
                 derived_none = derived_tags == ["none"]
                 strip_fields = (prior_payload is not None and not ({"note_type", "ref"} & prior_payload.keys())) if prior else not strict

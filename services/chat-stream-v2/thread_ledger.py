@@ -565,7 +565,7 @@ class ThreadLedger:
         return await self.write(_op)
 
     async def correct_assistant_classification(
-        self, *, stream_id: str, dispatch_id: str, request_id: str, corrections: dict,
+        self, *, stream_id: str, dispatch_id: str, request_id: str, corrections: dict, expected_revision: int,
         actor_stream_id: str, actor_generation: str,
     ) -> dict[str, Any]:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -573,7 +573,7 @@ class ThreadLedger:
             try:
                 result = _correct_classification_conn(
                     conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
-                    corrections=corrections, actor_stream_id=actor_stream_id,
+                    corrections=corrections, expected_revision=expected_revision, actor_stream_id=actor_stream_id,
                     actor_generation=actor_generation, now=_routing_iso_now())
                 result.update(_filing_status_conn(conn, stream_id))
                 conn.commit()
