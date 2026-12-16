@@ -379,8 +379,9 @@ async def _store_resolve(notify, nid, **fields):
     lambda v: {"selections": [], "text": QUESTION_SKIP_TEXT + v},
     lambda v: {"custom_text": v},
     lambda v: {"custom_text": "Saved as cloudflare/api-token"},
+    lambda v: {"selections": [], "text": "Saved as a/b-c/d/e0"},
 ], ids=["text", "saved-as-junk", "saved-as-tail", "saved-as-space", "saved-as-five-parts", "lower-case",
-        "skip-plus", "custom-other", "custom-saved-as"])
+        "skip-plus", "custom-other", "custom-saved-as", "saved-as-another-name"])
 async def test_the_store_itself_refuses_any_text_on_a_secret_question_but_the_skip_and_saved_as(tmp_path, fields):
     from _shared.notifications_store import InvalidNotification
     value = canary()
@@ -395,7 +396,6 @@ async def test_the_store_itself_refuses_any_text_on_a_secret_question_but_the_sk
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fields", [
     {"selections": [], "text": "Saved as cloudflare/api-token"},
-    {"selections": [], "text": "Saved as a/b-c/d/e0"},
     {"selections": [], "text": QUESTION_SKIP_TEXT},
     {"custom_text": QUESTION_SKIP_TEXT},
 ])
@@ -404,3 +404,18 @@ async def test_the_store_takes_the_skip_and_the_daemons_own_saved_as(tmp_path, f
         nid = await _secret(env)
         record = await _store_resolve(env[0], nid, **fields)
         assert record["state"] == "resolved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["Saved as cloudflare/api-token", QUESTION_SKIP_TEXT])
+async def test_the_store_keeps_no_extra_keys_on_a_secret_answer(tmp_path, text):
+    value = canary()
+    async with fixture(tmp_path, host="fixture") as env:
+        nid = await _secret(env)
+        answer = {"text": text, "selections": ["x"], "by": "operator", "at": "2026-12-16T00:00:00Z",
+                  "custom_text": value, "value": value, "choice": value, "note": value, "extra": value}
+        await env[0]._db.call("answer_agent_question_for_notification", nid, answer)
+        stored = (await env[0]._db.call("get_agent_question", "q-secret"))["answer"]
+        kept = {key: item for key, item in stored.items() if not key.startswith("actor_")}  # added on read
+        assert kept == {"text": text, "selections": [], "note": None, "by": "operator", "at": stored["at"]}
+        assert value not in json.dumps(stored)

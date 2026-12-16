@@ -50,7 +50,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .question_card import QUESTION_SKIP_TEXT, is_secret_answer_text, is_secret_card
+from .question_card import QUESTION_SKIP_TEXT, SAVED_AS, is_secret_answer_text, is_secret_card
 from .notification_errors import ErrorNotificationMixin, init_schema as init_error_schema
 
 
@@ -604,6 +604,10 @@ def _derive_agent_question_selections(answer: dict[str, Any]) -> list[str] | Non
     return None
 
 
+_SECRET_ANSWER_RECORD_KEYS = ("notification_id", "action_id", "action_kind", "label", "by", "at", "source",
+                              *_ACTOR_PROVENANCE_KEYS)
+
+
 def _is_secret_question(question: dict | None) -> bool:
     envelope = (question or {}).get("envelope")
     return isinstance(envelope, dict) and is_secret_card(envelope.get("card"))
@@ -616,10 +620,14 @@ def _normalize_agent_question_answer(question: dict, answer: dict[str, Any]) -> 
     secret = _is_secret_question(question)
     if secret and answer.get("text") is not None:
         # A secret question has no text box: its one text answer is the daemon's own "Saved as <name>"
-        # (the daemon refuses every client text before it reaches this store).
-        if not is_secret_answer_text(answer["text"]):
+        # for this card's name (the daemon refuses every client text before it reaches this store).
+        # Only the answer's own record keys are kept, so nothing else a caller sent is stored with it.
+        text = answer["text"]
+        name = question["envelope"]["card"]["secret"]["name"]
+        if not is_secret_answer_text(text) or (text != QUESTION_SKIP_TEXT and text != SAVED_AS + name):
             raise InvalidNotification("a secret question takes only the skip or Saved as <name>")
-        return {**answer, "selections": [], "note": None}
+        kept = {key: answer[key] for key in _SECRET_ANSWER_RECORD_KEYS if key in answer}
+        return {**kept, "selections": [], "text": text, "note": None}
     note = answer.get("note")
     if note is not None and not isinstance(note, str):
         raise InvalidNotification("note must be a string")
