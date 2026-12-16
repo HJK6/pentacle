@@ -23,6 +23,15 @@ class SecretStoreError(Exception):
     """A store call failed. The message is fixed; no value, path or library text is in it."""
 
 
+class SecretStoreUnavailable(SecretStoreError):
+    """The store cannot be reached because a package it needs is not installed in this runtime.
+
+    A SecretStoreError, so callers that only catch the base type keep working, but a distinct
+    type and message so `agent-orch secret list/run` can say the dependency is missing rather
+    than report the generic "could not be read".
+    """
+
+
 def pin_library_loggers() -> None:
     """Keep the AWS libraries at WARNING or above: at DEBUG they log the request body."""
     for name in _LIBRARY_LOGGERS:
@@ -69,7 +78,17 @@ class SsmSecretStore:
     @property
     def client(self) -> Any:
         if self._client is None:
-            import boto3
+            missing = False
+            try:
+                import boto3
+            except ImportError:
+                missing = True
+            if missing:
+                # Raised outside the handler so no cause or context carries the import error;
+                # a distinct message lets the CLI name the missing dependency.
+                raise SecretStoreUnavailable(
+                    "the secret store needs the boto3 package, which is not installed in this runtime"
+                )
             pin_library_loggers()
             self._client = boto3.client("ssm", region_name=os.environ.get("AWS_REGION") or DEFAULT_REGION)
         return self._client
@@ -82,7 +101,9 @@ class SsmSecretStore:
             self.client.put_parameter(Name=parameter_path(name, field_id, self.prefix), Value=value,
                                       Type="SecureString", Overwrite=True)
         except BaseException as exc:  # noqa: BLE001 - the library's text may hold the value
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            # A SecretStoreError (e.g. the dependency is missing) already carries a safe, fixed
+            # message; let it through rather than masking it as the generic write failure.
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, SecretStoreError)):
                 raise
             failed = True
         if failed:
@@ -95,7 +116,7 @@ class SsmSecretStore:
         try:
             self.client.delete_parameter(Name=parameter_path(name, field_id, self.prefix))
         except BaseException as exc:  # noqa: BLE001
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, SecretStoreError)):
                 raise
             code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
             failed = "ParameterNotFound" not in (type(exc).__name__, code)
@@ -117,7 +138,7 @@ class SsmSecretStore:
                 if not token:
                     break
         except BaseException as exc:  # noqa: BLE001
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, SecretStoreError)):
                 raise
             failed = True
         if failed:
