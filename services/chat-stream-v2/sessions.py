@@ -23,6 +23,30 @@ from v2_runtime import iso_now
 from session_summary import (MESSAGE_SUMMARY_FIELDS, TOOL_SUMMARY_FIELDS, apply_message_summary, apply_tool_summary,
                              event_timestamp_epoch as _event_timestamp_epoch)
 
+def public_usage(value: object) -> object:
+    """Remove account binding from an outward usage snapshot."""
+    if not isinstance(value, dict):
+        return value
+    return {key: item for key, item in value.items() if key != "account_binding"}
+
+
+def public_report(value: object) -> object:
+    """Project report usage without changing its stored representation."""
+    if not isinstance(value, dict):
+        return value
+    result = dict(value)
+    if "usage_snapshot" in result:
+        result["usage_snapshot"] = public_usage(result["usage_snapshot"])
+    return result
+
+
+def public_session_usage(row: dict[str, object]) -> dict[str, object]:
+    result = dict(row)
+    if "usage" in result:
+        result["usage"] = public_usage(result["usage"])
+    return result
+
+
 VISIBILITIES = ("default", "visible", "hidden", "subagent")
 LEAD_CLOSE_REFRESH_TIMEOUT_S = 30.0
 #: Close escalation ladder windows (spec 2026-08-05 `close.degraded` DELETION
