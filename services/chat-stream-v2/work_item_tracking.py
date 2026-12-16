@@ -174,7 +174,7 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, questio
         rows = conn.execute("""SELECT o.spec_id,o.record_json,d.until_at,d.deferred_by,d.reason
                             FROM v2_work_item_observations o LEFT JOIN v2_work_item_deferrals d USING (spec_id)""" + select,
                             (spec_id,) if spec_id else ())
-    for row, decoded in store_call_diag.sampled_observation_rows(rows, episode_phases, "tracking"):
+    for row, decoded in store_call_diag.sampled_observation_rows(rows, episode_phases, "tracking", json.loads):
         identity, _, until_at, deferred_by, reason = row
         record = _observed_record(decoded, state)
         member = record["member"]

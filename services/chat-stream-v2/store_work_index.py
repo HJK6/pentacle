@@ -125,13 +125,17 @@ def _decode_observations(conn, spec_ids, state: dict, episode_phases=None) -> di
         chunk = ids[start:start + _SPEC_ID_CHUNK]
         marks = ",".join("?" for _ in chunk)
         sql = f"SELECT spec_id,record_json FROM v2_work_item_observations WHERE spec_id IN ({marks})"
-        if episode_phases is not None and not episode_phases.get("_lane_query_attempted"):
+        if episode_phases is None:
+            for spec_id, record_json in conn.execute(sql, chunk):
+                records[spec_id] = _observed_record(json.loads(record_json), state)
+            continue
+        if not episode_phases.get("_lane_query_attempted"):
             episode_phases["_lane_query_attempted"] = True
             with store_call_diag.episode_phase(episode_phases, "lane_observation_query"):
                 cursor = conn.execute(sql, chunk)
         else:
             cursor = conn.execute(sql, chunk)
-        for row, record in store_call_diag.sampled_observation_rows(cursor, episode_phases, "lane"):
+        for row, record in store_call_diag.sampled_observation_rows(cursor, episode_phases, "lane", json.loads):
             records[row[0]] = _observed_record(record, state)
     return records
 

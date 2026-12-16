@@ -218,9 +218,8 @@ def test_sample_timings_separate_fetch_from_json_decode(monkeypatch):
     def decode(value):
         time.sleep(0.01)
         return json.loads(value)
-    monkeypatch.setattr(store_call_diag, 'json', SimpleNamespace(loads=decode))
     phases = {}
-    rows = list(store_call_diag.sampled_observation_rows(Cursor(), phases, 'tracking'))
+    rows = list(store_call_diag.sampled_observation_rows(Cursor(), phases, 'tracking', decode))
     assert [record['value'] for _, record in rows] == [1, 2]
     assert phases['tracking_observation_sample_fetch'] >= 20
     assert phases['tracking_observation_sample_decode'] >= 20
@@ -242,3 +241,50 @@ def test_bad_second_row_does_not_prevent_first_row_delivery():
             next(records)
     finally:
         conn.close()
+
+
+def test_lane_json_seam_counts_same_decodes_with_and_without_timing(monkeypatch):
+    import store_work_index
+    from store_work_lanes import work_lane_rows_conn
+    from test_store_latency_round3 import _CountingJson, _seed_two_lanes
+    from test_work_lanes import run
+    async def exercise(env):
+        await _seed_two_lanes(env, extra=20)
+        counting = _CountingJson()
+        monkeypatch.setattr(store_work_index, 'json', counting)
+        normal = await env.store.submit(lambda c: work_lane_rows_conn(c, include_done=True))
+        normal_count = counting.record_parses
+        counting.record_parses = 0
+        phases = {}
+        timed = await env.store.submit(lambda c: work_lane_rows_conn(c, include_done=True, episode_phases=phases))
+        assert normal_count == counting.record_parses == 3
+        assert normal == timed
+        assert phases['_lane_sample_rows'] == 3
+    run(exercise)
+
+
+def test_tracking_json_seam_counts_same_decodes_with_and_without_timing(monkeypatch):
+    from collections import defaultdict
+    import work_item_tracking
+    from store_work_lanes import work_lane_rows_conn
+    from test_store_latency_round3 import _CountingJson, _seed_two_lanes
+    from test_work_lanes import run
+    async def exercise(env):
+        await _seed_two_lanes(env, extra=20)
+        lanes = await env.store.submit(lambda c: work_lane_rows_conn(c, include_done=True))
+        counting = _CountingJson()
+        monkeypatch.setattr(work_item_tracking, 'json', counting)
+        def collect(conn, phases):
+            causes, uncertain = defaultdict(dict), defaultdict(set)
+            work_item_tracking.item_seat_conditions(conn, lanes, '2030-01-01T00:00:00Z',
+                                                    causes, uncertain, None, None, phases)
+            return dict(causes), dict(uncertain)
+        normal = await env.store.submit(lambda c: collect(c, None))
+        normal_count = counting.record_parses
+        counting.record_parses = 0
+        phases = {}
+        timed = await env.store.submit(lambda c: collect(c, phases))
+        assert normal_count == counting.record_parses == 23
+        assert normal == timed
+        assert phases['_tracking_sample_rows'] == 23
+    run(exercise)

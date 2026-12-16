@@ -64,12 +64,13 @@ def episode_phase(phases, name):
                 pass
 
 
-def sampled_observation_rows(cursor, phases, prefix):
+def sampled_observation_rows(cursor, phases, prefix, decoder=None):
     """Time at most the first 64 rows without fetching or decoding ahead.
 
     The sample is a prefix, not a population estimate. After it, the cursor
     continues one row at a time without diagnostic clocks.
     """
+    decoder = json.loads if decoder is None else decoder
     count_key = "_" + prefix + "_sample_rows"
     iterator = iter(cursor)
     if phases is not None:
@@ -80,11 +81,11 @@ def sampled_observation_rows(cursor, phases, prefix):
             except StopIteration:
                 return
             with episode_phase(phases, prefix + "_observation_sample_decode"):
-                record = json.loads(row[1])
+                record = decoder(row[1])
             phases[count_key] = phases.get(count_key, 0) + 1
             yield row, record
     for row in iterator:
-        yield row, json.loads(row[1])
+        yield row, decoder(row[1])
 
 
 def _safe_episode_samples(name, phases):
