@@ -6,6 +6,7 @@ import json
 import logging
 import sqlite3
 import sys
+import store_call_diag
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -107,7 +108,7 @@ def effective_membership_ids_conn(conn) -> dict:
 _SPEC_ID_CHUNK = 500
 
 
-def _decode_observations(conn, spec_ids, state: dict) -> dict:
+def _decode_observations(conn, spec_ids, state: dict, episode_phases=None) -> dict:
     """Decode the named observation rows (every row for `None`), each a fresh tree.
 
     A fresh `json.loads` per identity is the independent per-identity copy: the
@@ -123,13 +124,23 @@ def _decode_observations(conn, spec_ids, state: dict) -> dict:
     for start in range(0, len(ids), _SPEC_ID_CHUNK):
         chunk = ids[start:start + _SPEC_ID_CHUNK]
         marks = ",".join("?" for _ in chunk)
-        for spec_id, record_json in conn.execute(
-                f"SELECT spec_id,record_json FROM v2_work_item_observations WHERE spec_id IN ({marks})", chunk):
-            records[spec_id] = _observed_record(json.loads(record_json), state)
+        sql = f"SELECT spec_id,record_json FROM v2_work_item_observations WHERE spec_id IN ({marks})"
+        if episode_phases is None:
+            for spec_id, record_json in conn.execute(sql, chunk):
+                records[spec_id] = _observed_record(json.loads(record_json), state)
+            continue
+        if not episode_phases.get("_lane_query_attempted"):
+            episode_phases["_lane_query_attempted"] = True
+            with store_call_diag.episode_phase(episode_phases, "lane_observation_query"):
+                cursor = conn.execute(sql, chunk)
+        else:
+            cursor = conn.execute(sql, chunk)
+        for row, record in store_call_diag.sampled_observation_rows(cursor, episode_phases, "lane", json.loads):
+            records[row[0]] = _observed_record(record, state)
     return records
 
 
-def effective_membership_conn(conn, *, spec_ids=None, snapshot: dict | None = None) -> dict:
+def effective_membership_conn(conn, *, spec_ids=None, snapshot: dict | None = None, episode_phases=None) -> dict:
     """Enrich the canonical identity resolver for member/goal projection; no I/O.
 
     `spec_ids` names the identities whose observations are decoded (the union of
@@ -140,7 +151,11 @@ def effective_membership_conn(conn, *, spec_ids=None, snapshot: dict | None = No
     """
     snapshot = snapshot if snapshot is not None else effective_membership_ids_conn(conn)
     state, scoped = snapshot["state"], snapshot["goals"]
-    records = _decode_observations(conn, spec_ids, state)
+    if episode_phases is None:
+        records = _decode_observations(conn, spec_ids, state)
+    else:
+        with store_call_diag.episode_phase(episode_phases, "observation_fetch_decode"):
+            records = _decode_observations(conn, spec_ids, state, episode_phases)
     members = {}
     for identity, record in records.items():
         member = dict(record["member"])
