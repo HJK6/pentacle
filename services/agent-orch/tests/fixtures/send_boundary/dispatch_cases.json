@@ -672,6 +672,34 @@
     "not_applicable": null
   },
   {
+    "command": "assistant classify",
+    "argv": [
+      "assistant",
+      "classify",
+      "--dispatch-id",
+      "fixture-dispatch",
+      "--request-id",
+      "fixture-key",
+      "--inputs-json",
+      "{\"input\":{\"tags\":[\"issue\"]}}"
+    ],
+    "handler": "agent_orch.cli.assistant_classify",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant pending-replies",
+    "argv": [
+      "assistant",
+      "pending-replies",
+      "--dispatch-id",
+      "fixture-dispatch"
+    ],
+    "handler": "agent_orch.cli.assistant_pending_replies",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "assistant brief",
     "argv": [
       "assistant",
