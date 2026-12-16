@@ -130,13 +130,26 @@ class SecretEntry:
         if not _valid_values(values, field_ids):
             return self._error(request_id, "secret_values_invalid")
         pin_library_loggers()
-        for field_id in field_ids:
+        # All fields or none: what a card of several fields replaces is read first, so a failed later
+        # write can put the earlier fields of this save back (or remove them if they were new).
+        before: dict[str, str] = {}
+        if len(field_ids) > 1:
             try:
-                await asyncio.to_thread(self.store.put, name, field_id, values[field_id])
-            except Exception as exc:  # noqa: BLE001 - its text may hold the value; only the class is named
-                log.warning("secret.put write failed question=%s field=%s error=%s", qid, field_id,
-                            type(exc).__name__)
+                before = await asyncio.to_thread(self.store.get_fields, name)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("secret.put read failed question=%s error=%s", qid, type(exc).__name__)
                 return self._error(request_id, "secret_write_failed")
+        try:
+            for index, field_id in enumerate(field_ids):
+                try:
+                    await asyncio.to_thread(self.store.put, name, field_id, values[field_id])
+                except Exception as exc:  # noqa: BLE001 - its text may hold the value; only the class is named
+                    log.warning("secret.put write failed question=%s field=%s error=%s", qid, field_id,
+                                type(exc).__name__)
+                    await self._put_back(qid, name, field_ids[:index], before)
+                    return self._error(request_id, "secret_write_failed")
+        finally:
+            before = {}
         try:
             status = await notify.record_secret_saved(
                 msg, qid, name, lambda: admission() == principal)
@@ -150,6 +163,18 @@ class SecretEntry:
         log.info("secret.put saved question=%s fields=%d", qid, len(field_ids))
         return {"type": "secret.put.ok", "request_id": request_id, "ok": True,
                 "question_id": qid, "name": name}
+
+
+    async def _put_back(self, qid: str, name: str, written: list[str], before: dict[str, str]) -> None:
+        for field_id in written:
+            try:
+                if field_id in before:
+                    await asyncio.to_thread(self.store.put, name, field_id, before[field_id])
+                else:
+                    await asyncio.to_thread(self.store.delete, name, field_id)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("secret.put put-back failed question=%s field=%s error=%s", qid, field_id,
+                            type(exc).__name__)
 
 
 # The server passes `admit_operator` to a handler that sets this, as it does for `send`.

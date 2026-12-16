@@ -1,7 +1,7 @@
 """Where a secret entered on a card is kept: AWS SSM Parameter Store, as SecureString.
 
 One prefix holds every entered secret, `<prefix><name>/<field id>`. The daemon writes
-with `SsmSecretStore.put`; `agent-orch secret run` and `secret list` read with the same
+with `SsmSecretStore.put` (and, to undo a part-written save, `get_fields` and `delete`); `agent-orch secret run` and `secret list` read with the same
 class. An error from here is always `SecretStoreError` with a fixed message and no chained
 cause: the AWS library's own errors can quote the value being written.
 """
@@ -88,6 +88,19 @@ class SsmSecretStore:
         if failed:
             # Raised outside the handler so no traceback carries the original error.
             raise SecretStoreError("the secret store refused the write")
+
+    def delete(self, name: str, field_id: str) -> None:
+        """Remove one field. A field that is not there is not an error."""
+        failed = False
+        try:
+            self.client.delete_parameter(Name=parameter_path(name, field_id, self.prefix))
+        except BaseException as exc:  # noqa: BLE001
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
+            failed = "ParameterNotFound" not in (type(exc).__name__, code)
+        if failed:
+            raise SecretStoreError("the secret store refused the delete")
 
     def _by_path(self, path: str, *, decrypt: bool) -> list[dict]:
         found: list[dict] = []

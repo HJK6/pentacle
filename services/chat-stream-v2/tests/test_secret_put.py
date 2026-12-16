@@ -33,18 +33,32 @@ def _secret_cards_on(monkeypatch):
 class FakeStore:
     """In-memory stand-in for the entered-secrets store."""
 
-    def __init__(self, fail_on=None, fail_with=None, after_write=None):
+    def __init__(self, fail_on=None, fail_with=None, after_write=None, fail_field=None, fail_read=False):
         self.values: dict[tuple[str, str], str] = {}
         self.writes: list[tuple[str, str]] = []
+        self.deletes: list[tuple[str, str]] = []
         self.fail_on, self.fail_with, self.after_write = fail_on, fail_with, after_write
+        self.fail_field, self.fail_read = fail_field, fail_read
 
     def put(self, name, field_id, value):
         if self.fail_on is not None and len(self.writes) + 1 == self.fail_on:
             raise self.fail_with(value)
+        if field_id == self.fail_field:
+            self.fail_field = None
+            raise SecretStoreError("the secret store refused the write")
         self.values[(name, field_id)] = value
         self.writes.append((name, field_id))
         if self.after_write:
             self.after_write()
+
+    def get_fields(self, name):
+        if self.fail_read:
+            raise SecretStoreError("the secret store could not be read")
+        return {field_id: value for (held, field_id), value in self.values.items() if held == name}
+
+    def delete(self, name, field_id):
+        self.values.pop((name, field_id), None)
+        self.deletes.append((name, field_id))
 
 
 class Trust:
@@ -407,3 +421,63 @@ async def test_two_saves_at_once_for_one_card_store_and_answer_exactly_one(tmp_p
         assert store.values == {("portal/bids", "user"): winner["user"],
                                 ("portal/bids", "password"): winner["password"]}
         assert entry._locks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failure_on_the_second_field_puts_the_earlier_pair_back(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = FakeStore()
+        store.values = {("portal/bids", "user"): "someone-old", ("portal/bids", "password"): "example-value-old"}
+        store.fail_field = "password"
+        reply = await _put(_handler(notify, store), Trust(),
+                           values={"user": "someone-new", "password": "example-value-new"})
+        assert reply["error_code"] == "secret_write_failed"
+        assert store.values == {("portal/bids", "user"): "someone-old",
+                                ("portal/bids", "password"): "example-value-old"}
+        assert (await notify._db.call("get_agent_question", "q-secret"))["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_a_failure_on_the_second_field_with_nothing_saved_before_leaves_nothing(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = FakeStore(fail_field="password")
+        reply = await _put(_handler(notify, store), Trust(),
+                           values={"user": "someone-new", "password": "example-value-new"})
+        assert reply["error_code"] == "secret_write_failed"
+        assert store.values == {}
+        assert store.deletes == [("portal/bids", "user")]
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_cannot_be_read_first_writes_nothing(tmp_path):
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = FakeStore(fail_read=True)
+        reply = await _put(_handler(notify, store), Trust(),
+                           values={"user": "someone-new", "password": "example-value-new"})
+        assert reply["error_code"] == "secret_write_failed"
+        assert not store.writes and store.values == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_put_back_is_logged_by_class_only_and_still_answers_nothing(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _secret(env, "secret-login")
+        store = FakeStore(fail_field="password")
+
+        def broken_delete(name, field_id):
+            raise RuntimeError("store said example-value-new")
+        store.delete = broken_delete
+        reply = await _put(_handler(notify, store), Trust(),
+                           values={"user": "someone-new", "password": "example-value-new"})
+        assert reply["error_code"] == "secret_write_failed"
+        assert (await notify._db.call("get_agent_question", "q-secret"))["state"] == "open"
+        logged = " ".join(r.getMessage() for r in caplog.records)
+        assert "RuntimeError" in logged and "example-value-new" not in logged
