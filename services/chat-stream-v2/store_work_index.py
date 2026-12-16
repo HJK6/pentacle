@@ -215,11 +215,15 @@ def enrich_goals_conn(conn, lane: dict, snapshot: dict | None = None) -> None:
         record = snapshot["records"].get(identity) or {}
         member = snapshot["members"].get(identity) or unresolved_member(identity)
         observation = member.get("observation") or {}
+        enriched = next((m for m in lane.get("_members", []) if m["spec_id"] == identity), {})
+        wait = enriched.get("_wait")
         members.append((identity, (record.get("last_good") or {}).get("_epic"), member.get("goal_id"),
                         record.get("source_hash"), observation.get("quality"), observation.get("error"),
                         member.get("checkpoint_revision"), member.get("checkpoint_policy_revision"),
-                        next(((m.get("_latest_event") or {}).get("kind"), (m.get("_latest_event") or {}).get("at"), m.get("_latest_report_id"))
-                             for m in lane.get("_members", []) if m["spec_id"] == identity)))
+                        ((enriched.get("_latest_event") or {}).get("kind"), (enriched.get("_latest_event") or {}).get("at"),
+                         enriched.get("_latest_report_id")))
+                       # A registered, renewed or ended wait is a detail input; rows without one hash as before.
+                       + (((wait["until_at"], wait["reason"], wait["ended_at"]),) if wait else ()))
     goal_inputs = [(identity, record.get("source_hash"), record["quality"], record.get("error"))
                    for identity, record in goals.items()]
     lane["_goals"] = goals

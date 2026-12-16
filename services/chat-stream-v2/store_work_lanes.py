@@ -366,7 +366,10 @@ def enrich_latest_reports_conn(conn, members: list[dict]) -> None:
             json_extract(r.status_freshness,'$.source_revisions'), r.created_at
             FROM v2_work_item_latest_report l LEFT JOIN v2_reports r USING(report_id)
             WHERE l.spec_id IN ({marks})""", chunk))
+    from work_expected_waits import rows_conn
+    waits = rows_conn(conn, ids)
     for member in members:
+        member["_wait"] = waits.get(member["spec_id"])
         row = reports.get(member["spec_id"])
         member["_latest_event"] = {"kind": row[0], "at": row[1]} if row else None
         member["_latest_report_id"] = row[2] if row else None

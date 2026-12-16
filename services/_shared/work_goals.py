@@ -153,7 +153,8 @@ def wire_title(title: str) -> str:
 
 MOVING = ('analysis', 'in_progress', 'needs_qa')
 # Selection group per class: working and moving first, then blocked, then the rest.
-CLASS_GROUP = {'w': 0, 'm': 0, 'b': 1, 'q': 2, 'd': 2}
+# An all-waiting goal ('x', view fields only) is not actionable.
+CLASS_GROUP = {'w': 0, 'm': 0, 'b': 1, 'q': 2, 'd': 2, 'x': 3}
 
 
 def _status(member: dict):
@@ -217,7 +218,31 @@ def goal_class(members: list[dict], working_ids: set[str], moving_ids=None) -> s
     return 'b' if any(_status(member) == 'blocked' for member in counted) else 'q'
 
 
-def goal_detail(members: list[dict], working: bool, moving_ids=None) -> dict:
+def goal_view_class(members: list[dict], working_ids: set[str], moving_ids=None, waits=None) -> str:
+    """goal_class for updated readers: a valid wait is never a blocker, and an all-waiting goal is 'x'."""
+    waits = waits or {}
+    letter = goal_class(members, working_ids, moving_ids)
+    if letter not in 'bq':
+        return letter
+    unfinished = [member for member in members if _status(member) not in ('completed', 'deprecated')]
+    if unfinished and all(member['spec_id'] in waits for member in unfinished):
+        return 'x'
+    return 'b' if any(_status(member) == 'blocked' and member['spec_id'] not in waits for member in unfinished) else 'q'
+
+
+def goal_wait(members: list[dict], waits) -> dict | None:
+    """Waiting members of a goal and their earliest review, counted over full membership."""
+    due = [waits[member['spec_id']] for member in members
+           if member['spec_id'] in waits and _status(member) != 'deprecated']
+    return {'items': len(due), 'next_check': min(due, key=_instant)} if due else None
+
+
+def _instant(stamp):
+    from datetime import datetime
+    return datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+
+
+def goal_detail(members: list[dict], working: bool, moving_ids=None, waits=None) -> dict:
     """Detail-only goal facts over the goal's full membership."""
     counted = [member for member in members if _status(member) != 'deprecated']
     # The same open, non-exempt population aggregate_members uses for the lane.
@@ -228,16 +253,18 @@ def goal_detail(members: list[dict], working: bool, moving_ids=None) -> dict:
     stamps = [member['_progress_at'] for member in members if member.get('_progress_at')]
     return {'moving': sum(_moving(member, moving_ids) for member in counted),
             'blocked': sum(_status(member) == 'blocked' for member in counted), 'working': working,
+            **({'waiting': sum(member['spec_id'] in waits for member in counted)} if waits else {}),
             'left_h': min(round(sum(member['estimate']['median'] for member in population), 1), 99999.9) if known else None,
             'progress_at': max(stamps) if stamps else None}
 
 
 def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
-    goals, seen, classes = [], set(), {}
+    goals, seen, classes, views, waits_by_goal = [], set(), {}, {}, {}
     parked_goals = set()
     members = lane.get('_members') or []
     working_ids = lane.get('_working_specs') or set()
     moving_ids = lane.get('_moving_specs')
+    waits = lane.get('_waits') or {}
     for identity, record in sorted((lane.get('_goals') or {}).items()):
         facts = record['facts']
         wire_id = goal_id(identity)
@@ -246,6 +273,8 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
         seen.add(wire_id)
         owned = [member for member in members if member.get('goal_id') == wire_id]
         classes[wire_id] = goal_class(owned, working_ids, moving_ids)
+        views[wire_id] = goal_view_class(owned, working_ids, moving_ids, waits)
+        waits_by_goal[wire_id] = goal_wait(owned, waits)
         if 'parked_at' in facts:
             parked_goals.add(wire_id)
         goals.append({'goal_id': wire_id, 'title': wire_title(facts['title']),
@@ -254,14 +283,23 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
                       **({'icon': facts['icon']} if 'icon' in facts else {}),
                       **({'target_date': facts['target_date']} if 'target_date' in facts else {}),
                       **({'parked_at': facts['parked_at']} if all_goals and wire_id in parked_goals else {}),
-                      **(goal_detail(owned, classes[wire_id] == 'w', moving_ids) if all_goals else {})})
+                      **({'wait': waits_by_goal[wire_id]} if waits_by_goal[wire_id] else {}),
+                      **(goal_detail(owned, classes[wire_id] == 'w', moving_ids, waits) if all_goals else {})})
 
     def order(goal):
         return (goal['goal_id'] in parked_goals, goal['rank'], goal['goal_id'])
 
     def preview_order(goal):
         parked, rank, identity = order(goal)
-        return (parked, CLASS_GROUP[classes[identity]], rank, identity)
+        return (parked, CLASS_GROUP[views[identity]], rank, identity)
+
+    def view_order(goal):
+        # Active goals keep operator order; all-waiting goals follow by earliest review, then finished, then parked.
+        parked, rank, identity = order(goal)
+        letter = views[identity]
+        group = 2 if letter == 'd' else 1 if letter == 'x' else 0
+        review = _instant(waits_by_goal[identity]['next_check']) if letter == 'x' else 0
+        return (parked, group, review, rank, identity)
 
     goals.sort(key=order)
     if len(goals) > MAX_COUNT:
@@ -269,23 +307,42 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
     if len(goals) <= 64:
         for pos, goal in enumerate(goals):
             goal['pos'] = pos
+        if waits:
+            for pos, goal in enumerate(sorted(goals, key=view_order)):
+                goal['view_pos'] = pos
     selected = goals if all_goals else sorted(
         sorted(goals, key=preview_order)[:8], key=order)
     result = {'goals': selected, 'goals_total': len(goals)}
     if len(goals) <= 64:
         result['goal_road'] = ''.join(classes[goal['goal_id']] for goal in goals)
+        if waits:
+            result['goal_view_road'] = ''.join(views[goal['goal_id']] for goal in sorted(goals, key=view_order))
     legacy = [member for member in members if not member.get('goal_id') and _status(member) != 'deprecated']
     default = goal_class(legacy, working_ids, moving_ids) if legacy else None
+    default_view = goal_view_class(legacy, working_ids, moving_ids, waits) if legacy else None
     if legacy:
         # Detail facts read every unplaced member; goal_detail leaves deprecated ones out of its counts.
         unplaced = [member for member in members if not member.get('goal_id')]
+        default_wait = goal_wait(legacy, waits)
         result['default_goal'] = {**goal_progress(legacy, certain=lane.get('_work_index_available', False)),
-                                  **(goal_detail(unplaced, default == 'w', moving_ids) if all_goals else {})}
+                                  **({'wait': default_wait} if default_wait else {}),
+                                  **(goal_detail(unplaced, default == 'w', moving_ids, waits) if all_goals else {})}
     letters = [classes[goal['goal_id']] for goal in goals] + ([default] if default else [])
     # Working goals count as moving.
     result['goal_classes'] = ''.join(classes[goal['goal_id']] for goal in selected) + (default or '-')
     result['goal_counts'] = [sum(letter in 'wm' for letter in letters), letters.count('b'),
                              letters.count('q'), letters.count('d')]
+    if not waits:
+        return _with_revision(result, lane)
+    # Parallel fields, sent only while a wait is valid; older readers keep the raw blocked letters and four counts.
+    seen_views = [views[goal['goal_id']] for goal in goals] + ([default_view] if default_view else [])
+    result['goal_view_classes'] = ''.join(views[goal['goal_id']] for goal in selected) + (default_view or '-')
+    result['goal_view_counts'] = [sum(letter in 'wm' for letter in seen_views), seen_views.count('b'),
+                                  seen_views.count('q'), seen_views.count('d'), seen_views.count('x')]
+    return _with_revision(result, lane)
+
+
+def _with_revision(result: dict, lane: dict) -> dict:
     if lane.get('_detail_revision'):
         result['detail_revision'] = lane['_detail_revision']
     return result

@@ -208,11 +208,18 @@ def due_review_delivered_conn(conn, spec_id, row) -> bool:
     return False
 
 
-def summary_conn(conn, now_iso, limit=5) -> dict:
-    """Brief facts: registered expected waits by next check, plus those already due or ended."""
-    rows = [dict(zip(ROW_FIELDS.split(","), row)) for row in conn.execute(
-        f"SELECT {ROW_FIELDS} FROM v2_work_item_deferrals WHERE wait_kind=? ORDER BY until_at,spec_id", (WAIT_KIND,))]
+# Bounded for the brief; expected waits are few, and the count says when it is capped.
+SUMMARY_LIMIT = 200
+SUMMARY_SQL = (f"SELECT {ROW_FIELDS} FROM v2_work_item_deferrals WHERE wait_kind='{WAIT_KIND}' "
+               f"ORDER BY julianday(until_at),spec_id LIMIT {SUMMARY_LIMIT + 1}")
+
+
+def summary(rows, now_iso, limit=5) -> dict:
+    """Brief facts: registered expected waits by next check, and those already due or ended."""
+    capped = len(rows) > SUMMARY_LIMIT
+    rows = sorted(rows[:SUMMARY_LIMIT], key=lambda row: (epoch(row["until_at"]), row["spec_id"]))
     now = epoch(now_iso)
     pending = [row for row in rows if not row["ended_at"] and epoch(row["until_at"]) > now]
-    returned = [row for row in rows if row not in pending]
-    return {"waiting": len(pending), "returned": len(returned), "rows": (returned + pending)[:limit]}
+    returned = [row for row in rows if row["ended_at"] or epoch(row["until_at"]) <= now]
+    return {"waiting": len(pending), "returned": len(returned), "returned_rows": returned[:limit],
+            "next_check": pending[0]["until_at"] if pending else None, "capped": capped}

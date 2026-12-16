@@ -27,6 +27,7 @@ from _shared.lane_hues import resolve_hue
 from _shared.summary_prose import field_line
 from work_lane_worked import WorkedCache
 from _shared.work_goals import project_goals
+import work_expected_waits as expected_waits
 from _shared.checkpoint_policy import detail_field_keys, policy_revision
 
 
@@ -219,6 +220,11 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
     # Presence supplies activity only; it never grants ownership or activation.
     lane["_working_specs"] = working_spec_ids(lane, list((sessions_by_stream or {}).values()))
     lane["_members_working"] = bool(lane["_working_specs"])
+    # One wait verdict per member over the full membership, before any preview cap.
+    wait_views = {m["spec_id"]: view for m in lane.get("_members") or []
+                  if (view := expected_waits.view(m, now_iso, index_available=bool(lane.get("_work_index_available")),
+                                                  questions=questions_by_spec))}
+    lane["_waits"] = {spec: view["until"] for spec, view in wait_views.items() if view["state"] == "waiting"}
     state, reason = lane_state(lane)
     external_summary, external_details = _external_projection(lane)
     activity = None
@@ -236,6 +242,14 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
             activity = "blocked"
         else:
             activity = "idle"
+    waiting = None
+    if lane["_waits"]:
+        waiting = {"items": len(lane["_waits"]), "next_check": min(lane["_waits"].values(), key=expected_waits.epoch)}
+        if activity is not None:
+            # A valid wait is never the lane's blocker; a stored or other member blocker still is.
+            real = lane.get("work_state") == "blocked" or (not lane.get("_has_work_seat") and any(
+                m.get("status") == "blocked" and m["spec_id"] not in lane["_waits"] for m in members))
+            waiting["activity"] = "waiting" if activity == "blocked" and not real else activity
     progress = lane_progress(lane, now_iso=now_iso, index_available=index_available, all_members=all_members)
     detail_keys = detail_member_keys()
     if sessions_by_stream is not None and lane.get("_attendance_desk", None) is not False:
@@ -261,6 +275,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
                              "lead_seat": member.get("lead_seat"),
                              "status_line": _line(member, "status", "status_text"),
                              "next_line": _line(member, "next_action", "next_action_text"),
+                             **({"expected_wait": wait_views[member["spec_id"]]} if member["spec_id"] in wait_views else {}),
                              **({"blocked_line": _line(member, "blockers", "blockers_text"),
                                  "progress_at": member.get("_progress_at"),
                                  "latest_event": member.get("_latest_event"),
@@ -279,6 +294,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
             member["checkpoint_policy_revision"] = member.get("checkpoint_policy_revision") or policy_revision()
     return {
         **({"activity": activity} if state != "done" and not lane.get("parked_at") else {}),
+        **({"waiting": waiting} if waiting and state != "done" and not lane.get("parked_at") else {}),
         **({"external": external_summary} if external_summary else {}),
         "lane_id": lane["lane_id"], "title": lane.get("title"), "summary": lane.get("summary") or "",
         **({"project_id": lane["project_id"]} if lane.get("project_id") else {}),
@@ -301,13 +317,17 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
         **progress, **project_goals(lane, all_goals=all_members),
         **({"visibility_counts": visibility_counts(lane.get("_members") or [], sessions_by_stream, questions_by_spec,
                                                   source_available=lane.get("_work_index_available", False),
-                                                  packets=(lane.get("_external_packets") or {}).get("packets", []))}
+                                                  packets=(lane.get("_external_packets") or {}).get("packets", []),
+                                                  waiting=lane["_waits"])}
            if all_members else {}),
     }
 
 
-def visibility_counts(members, sessions, questions, *, source_available, packets=()):
-    """Distinct item counts over the complete snapshot; unknowns are explicit."""
+def visibility_counts(members, sessions, questions, *, source_available, packets=(), waiting=()):
+    """Distinct item counts over the complete snapshot; unknowns are explicit.
+
+    ``blocked`` stays the raw stored count for older readers; ``waiting`` counts the
+    blocked items whose expected wait is valid, so updated readers show both apart."""
     from store_specs import effective_assignment
     ids = {member["spec_id"] for member in members}
     complete = bool(source_available and all(member.get("observation", {}).get("quality") == "fresh"
@@ -317,6 +337,7 @@ def visibility_counts(members, sessions, questions, *, source_available, packets
     return {"unfinished": sum(m.get("terminal") not in {"completed", "deprecated"} for m in members) if complete else None,
             "working": len(working) if sessions is not None else None,
             "blocked": sum(m.get("status") == "blocked" for m in members) if complete else None,
+            **({"waiting": sum(m["spec_id"] in waiting for m in members) if complete else None} if waiting else {}),
             "needs_answer": sum(bool((questions or {}).get(identity, {}).get("count")) for identity in ids) if questions is not None else None,
             "checkpoint_deficient": sum(m.get("checkpoint_state", "unverifiable") != "valid" for m in members) if complete else None,
             "complete": {"source": complete, "presence": sessions is not None, "questions": questions is not None}}
@@ -366,7 +387,9 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
         # Full activity is captured before seat caps in project_lane.
         goal_counts = visibility_counts(members, sessions_by_stream, questions_by_spec,
                                        source_available=shown.get("_work_index", {}).get("available", False),
-                                       packets=(shown.get("_projection_row", {}).get("_external_packets") or {}).get("packets", []))
+                                       packets=(shown.get("_projection_row", {}).get("_external_packets") or {}).get("packets", []),
+                                       waiting={m["spec_id"] for m in members
+                                                if (m.get("expected_wait") or {}).get("state") == "waiting"})
         selected = next(goal for goal in projected["goals"] if goal["goal_id"] == goal_filter).copy()
         parked_at = selected.pop("parked_at", None)
         from _shared.work_goals import goal_id
