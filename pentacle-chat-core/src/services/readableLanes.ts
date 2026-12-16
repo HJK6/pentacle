@@ -228,7 +228,7 @@ export function readableQueuedLine(member: WorkLaneMember): string | null {
   return entry?.state === 'queued' ? `Waiting for ${entry.label}` : null;
 }
 export function readableSentence(member: WorkLaneMember): string | null {
-  if (member.status === 'blocked') return member.blocked_line ? `Blocked on ${member.blocked_line}` : null;
+  if (member.status === 'blocked') return member.blocked_line || null;
   if ((member.open_questions?.count ?? 0) > 0) return 'Waiting on your answer.';
   return readableQueuedLine(member) ?? (member.status_line || null);
 }

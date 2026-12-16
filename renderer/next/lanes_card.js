@@ -224,14 +224,15 @@ function itemRow(doc, parent, member, row, stop, laneId) {
 function drawLanePage(doc, body, model, ui, deps) {
   const road = el(doc, 'div', 'next-lanes-road next-lanes-stops', body);
   road.dataset.testid = 'next-lanes-road';
-  const last = model.stops.length - 1;
-  model.stops.forEach((stop, index) => {
+  const current = model.stops.filter(stop => stop.goalClass !== 'done');
+  const finished = model.stops.filter(stop => stop.goalClass === 'done');
+  function drawStop(stop, index, group) {
     const lead = model.leadIds.has(stop.goal.goal_id);
     const key = stop.isDefault ? 'default' : stop.goalId;
     const rail = stop.goalClass === 'done' ? 'solid' : stop.goalClass === 'working' ? 'live' : stop.goalClass === 'moving' ? 'open' : 'faint';
     const wrap = el(doc, 'div', `next-lanes-stop s-${stop.goalClass}${lead ? ' big' : ''}${stop.isDefault ? ' default' : ''}`, road);
     wrap.dataset.testid = `next-lanes-stop-${key}`;
-    if (index !== last || stop.goalClass === 'working') {
+    if (index !== group.length - 1 || stop.goalClass === 'working') {
       const trail = el(doc, 'span', `next-lanes-trail ${rail}`, wrap);
       trail.dataset.testid = `next-lanes-rail-${key}`;
       trail.dataset.kind = rail;
@@ -276,7 +277,14 @@ function drawLanePage(doc, body, model, ui, deps) {
       line.dataset.testid = `next-lanes-tail-${key}`;
       line.textContent = tail;
     }
-  });
+  }
+  current.forEach(drawStop);
+  if (finished.length) {
+    const label = `Finished goals · ${finished.length}`;
+    const fold = actionButton(doc, label, `${label} ${ui.finishedGoalsOpen ? '⌄' : '›'}`, 'next-lanes-finished-toggle', road, 'toggle-finished-goals');
+    fold.setAttribute('aria-expanded', String(ui.finishedGoalsOpen));
+    if (ui.finishedGoalsOpen) finished.forEach(drawStop);
+  }
   return road;
 }
 

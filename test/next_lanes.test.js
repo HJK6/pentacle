@@ -499,9 +499,15 @@ test('U3 L65: a moved working seat keeps the last root read until the no-road la
   control.openLane(item.lane_id);
   const stops = root.querySelectorAll('.next-lanes-stop');
   assert.equal(memberRequests, 1);
-  assert.equal(stops.length, 65);
-  assert.ok(stops[8].classList.contains('s-moving'));
-  assert.ok(stops[9].classList.contains('s-working'));
+  assert.equal(stops.length, 2);
+  assert.ok(stops[0].classList.contains('s-moving'));
+  assert.ok(stops[1].classList.contains('s-working'));
+  const toggle = '[data-lanes-action="toggle-finished-goals"]';
+  assert.match(root.querySelector(toggle).textContent, /Finished goals · 63/);
+  root.querySelector(toggle).click();
+  assert.equal(root.querySelectorAll('.next-lanes-stop.s-done').length, 63);
+  root.querySelector(toggle).click();
+  assert.equal(root.querySelectorAll('.next-lanes-stop').length, 2);
   assert.equal(frame.lanes[0], item, 'the new marks came from the lane read, without an inventory update');
   control.destroy();
   dom.window.close();
@@ -648,6 +654,11 @@ test('road stop marks preserve working, moving, blocked, done, next and later sh
   const control = mountLanesCard(root, { getState: () => ({ inventory: inventory([item]) }), reads });
   control.openLane(item.lane_id);
 
+  assert.equal(root.querySelectorAll('.next-lanes-stop').length, 5);
+  const fold = root.querySelector('[data-lanes-action="toggle-finished-goals"]');
+  assert.match(fold.textContent, /Finished goals · 1/);
+  assert.equal(fold.getAttribute('aria-expanded'), 'false');
+  fold.click();
   const stops = [...root.querySelectorAll('.next-lanes-stop')];
   assert.equal(stops.length, 6);
   const rings = stops.map(stop => stop.querySelector('.next-lanes-nr'));
@@ -786,7 +797,7 @@ test('every redraw and destroy unmounts lane question and You said hosts before 
   const control = mountLanesCard(root, { getState: () => ({ inventory: inventory([item]) }), reads, questions });
   control.openSpec({ laneId: item.lane_id, goalId: 'goal-a', specId: 'spec-a', specTitle: 'Synthetic spec spec-a' });
   assert.deepEqual(hosts.slice(0, 2).map(row => row.kind), ['cards', 'said']);
-  assert.equal(root.querySelector('.next-lanes-fact-attention .next-lanes-fact-label')?.textContent, 'Blocked on');
+  assert.equal(root.querySelector('.next-lanes-fact-attention .next-lanes-fact-label')?.textContent, 'Reason');
 
   control.render();
   assert.equal(cleaned.length, 2);
@@ -800,7 +811,7 @@ test('every redraw and destroy unmounts lane question and You said hosts before 
   dom.window.close();
 });
 
-test('fresh spec mount hydrates stored answers and keeps Blocked on until reload data arrives', async () => {
+test('fresh spec mount hydrates stored answers and keeps the blocked reason until reload data arrives', async () => {
   const { dom, root } = makeDom();
   const item = lane({ members: [member('spec-a', 'goal-a', { blocked_line: 'a stored choice', ac_checked: 2, ac_total: 4 })], members_total: 1 });
   const held = heldReply(item.lane_id, item.goals, item.members);
@@ -824,7 +835,7 @@ test('fresh spec mount hydrates stored answers and keeps Blocked on until reload
   control = mountLanesCard(root, { getState: () => ({ inventory: inventory([item]) }), reads, questions });
   control.openSpec({ laneId: item.lane_id, goalId: 'goal-a', specId: 'spec-a' });
   assert.deepEqual(promptCalls, []);
-  assert.equal(root.querySelector('.next-lanes-fact-attention .next-lanes-fact-label')?.textContent, 'Blocked on');
+  assert.equal(root.querySelector('.next-lanes-fact-attention .next-lanes-fact-label')?.textContent, 'Reason');
 
   for (let turn = 0; turn < 8; turn += 1) await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(promptCalls, [{ spec_id: 'spec-a', open: false }]);

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { LaneViewLane as WorkLane, LaneViewProject as WorkProject } from '../src/types/laneViewTypes';
-import { mapLayout, innerBox, outerBox, ringedMapLayout } from '../src/services/lanesMap';
+import { projectConnector, mapLayout, innerBox, outerBox, ringedMapLayout } from '../src/services/lanesMap';
 
 test('geometry: single ring preserves mobile constants and link distances', () => {
   for (const width of [375, 390, 430, 440]) for (let count = 1; count <= 6; count++) {
@@ -160,6 +160,7 @@ test('title: occupies a free gap between lanes, or is absent when no gap exists'
   const entries=readableLaneEntries({projects:[p]},[lane('a','working',null,false,'p'),lane('b','working',null,false,'p')]);
   const s=lanesMapStates(entries,390), title=s.names.p;
   assert.ok(title); assert.equal(title.title,'X');
+  assert.ok(title.y < 0, 'the title sits on the upper arc when the two lanes are opposite');
   const a=s.at.p.a,b=s.at.p.b;
   assert.ok(Math.abs(Math.hypot(title.x,title.y)-(Math.hypot(a.x,a.y)+Math.hypot(b.x,b.y))/2)<1e-6);
   const one=lanesMapStates(readableLaneEntries({projects:[{...p,lanes:['a']}]},[lane('a','working',null,false,'p')]),390);
@@ -208,4 +209,11 @@ test('closed project map ranks missing timestamps after even pre-epoch activity'
   const entries=readableLaneEntries({projects:[p]},inputs), selected=readableMapEntries(entries).inner.map(e=>e.id);
   const state=lanesMapStates(entries,440);const inner=Object.values(state.at['']).filter(x=>x.ring==='in').map(x=>x.node.id);
   assert.deepEqual(inner,selected);assert.ok(inner.includes('old'));assert.ok(!inner.includes('missing'));
+});
+
+test('project connector needs two visible lanes and joins each gap in order', () => {
+  const positions = new Map([['a', { x: -10, y: 0 }], ['b', { x: 0, y: -10 }], ['c', { x: 10, y: 0 }]]);
+  assert.equal(projectConnector(['hidden', 'a'], positions, 20, 20), null);
+  assert.equal(projectConnector(['a', 'b', 'c'], positions, 20, 20), 'M 10 20 A 10 10 0 0 1 20 10 A 10 10 0 0 1 30 20');
+  assert.equal(projectConnector(['c', 'b'], positions, 20, 20), 'M 30 20 A 10 10 0 0 0 20 10');
 });

@@ -190,3 +190,17 @@ test('root: a busy lane or project that needs you shows the needs-you mark on th
   map.update(quiet);
   assert.equal(other.querySelector('[data-testid="next-lanes-map-needs-you-wl-badroad"]'), null);
 });
+
+test('project connector follows both moving lanes on the short arc across the left edge', () => {
+  const states = lanesMapStates(entriesOf(), MAP_WIDTH);
+  const [a, b] = states.dots.p1;
+  Object.assign(states.at.p1[a], { x: -100, y: 25 });
+  Object.assign(states.at.p1[b], { x: -100, y: -25 });
+  for (const [from, to, t] of [['', 'p1', 1], ['', 'p1', 0.5], ['p1', '', 0.5]]) {
+    const { nodes, arcs } = mapFrame(states, from, to, t);
+    const [first, last] = [a, b].map(id => nodes.find(n => n.id === id));
+    const d = arcs[0].d.split(' ').map(Number);
+    assert.deepEqual([d[1], d[2], d[7], ...d.slice(-2)], [first.x, first.y, 0, last.x, last.y]);
+    if (t === 1) assert.equal(d[8], 1);
+  }
+});
