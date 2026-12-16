@@ -102,7 +102,7 @@ from _shared.spawn_profiles import (  # noqa: E402
     validate_v2,
 )
 from store_specs import EXPLICIT_GRANTS  # noqa: E402
-from work_attendance import grant_class, grantor_conn, release_grant  # noqa: E402
+from work_attendance import grant_class, grantor_conn  # noqa: E402
 from store import STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.spawnctl")
@@ -699,16 +699,15 @@ class SpawnCtl:
 
         def carried(source_binding, spec_id):
             """True succession keeps a held grant's kind, original grantor and the class proved
-            against the predecessor, so a self-attachment stays one."""
+            against the predecessor, so a self-attachment stays one. The release right moves only
+            as far as the predecessor generation's own eligibility, judged on its role history."""
             return {
-                **{key: source_binding[key] for key in
-                   ("provenance", "granting_principal", "granted_at", "grantor_generation", "grantee_role")
-                   if key in source_binding},
+                **successor_grant({key: source_binding[key] for key in
+                                   ("provenance", "granting_principal", "granted_at", "grantor_generation",
+                                    "grantee_role") if key in source_binding},
+                                  source_row.get("role"), release_causes.get(source_binding["spec_id"])),
                 "spec_id": spec_id,
                 "grantor_class": grant_class(source_row, source_binding),
-                # A legacy grant records the role it was proved under, so the carried copy stays exact.
-                **({} if "grantee_role" in source_binding else {"grantee_role": str(
-                    source_row.get("role") or "") if release_grant(source_row, source_binding) else ""}),
                 "carried_from": source_id,
                 "carried_generation": str(source_row.get("session_generation") or ""),
             }
@@ -716,6 +715,10 @@ class SpawnCtl:
         held = normalize_spec_binding_provenance(
             source_row.get("spec_binding_provenance"), spec_ids=source_row.get("spec_ids"),
         ) if msg.get("handoff_from_stream_id") and source_row else ()
+        from release_accountability import release_cause_conn, successor_grant
+        release_causes = await self.store.submit(lambda conn: {
+            grant["spec_id"]: release_cause_conn(conn, source_id, source_row.get("session_generation"), grant["spec_id"])
+            for grant in held}) if held else {}
         if inherited:
             provenance: list[dict[str, str]] = []
             for spec_id in explicit:
@@ -2780,6 +2783,17 @@ class SpawnCtl:
             for field in RESUME_PRESERVED_FIELDS:
                 if field in resume_prior_row:
                     open_flds[field] = resume_prior_row[field]
+            # The new generation holds each grant with only the release right the prior one had;
+            # the prior role history and transfers are judged before the reopen retires them.
+            from release_accountability import successor_grants_conn
+            prior_generation = resume_prior_row.get("session_generation")
+            if resume_prior_row.get("spec_binding_provenance"):
+                open_flds["spec_binding_provenance"] = await self.store.submit(
+                    lambda conn: successor_grants_conn(
+                        conn, f"{host}:{name}", prior_generation,
+                        normalize_spec_binding_provenance(resume_prior_row.get("spec_binding_provenance"),
+                                                          spec_ids=resume_prior_row.get("spec_ids")),
+                        resume_prior_row.get("role")))
         open_flds["visibility"] = effective_visibility
         # Fence this spawn's lifecycle to a generation IT owns. Both boot-failure
         # cleanup closes below pass it as `expected_generation`, so a cleanup can

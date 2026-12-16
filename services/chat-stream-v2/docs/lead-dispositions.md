@@ -25,6 +25,16 @@ transfer for that exact predecessor generation in `v2_release_transfers`, so
 the predecessor never certifies the carried item again, even after the successor
 closes or hands off.
 
+One rule decides whether a seat generation's grant confers release: it reads
+the seat's recorded role history and the durable transfers, and it is applied
+the same way at certification, handoff, native resume and regrant. A handoff or
+resume carries every held grant, so follow-up and owed debt move, but a grant
+its source generation could not release arrives with `release_withheld` naming
+why. A resume judges the prior generation before the reopen retires its role
+history, so resuming never restores a denied or handed-off right. An authorized
+attach to a lead whose existing grant confers no release replaces it with a
+fresh commission under the same in-write recheck.
+
 ## Release results and close requests
 
 A done report may add `details.release`, one entry per item: `spec_id`,

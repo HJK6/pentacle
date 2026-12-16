@@ -360,3 +360,110 @@ async def test_pending_shipment_reaches_active_item_tracking(tmp_path, monkeypat
         assert await f.store.submit(conditions) == ("r1", "fixture:next")
     finally:
         f.store.stop()
+
+
+# ---- QA 69760839 cycle 2: eligibility follows the seat's role history at transfer, certification and regrant ----
+
+async def _promoted_or_kept(store, name, promote):
+    """A legacy spawn-grant seat: a worker later promoted by `role set`, or an unchanged legacy lead."""
+    legacy = [_grant(IDS[0], "spawn_explicit"), _grant(IDS[1], "spawn_explicit")]
+    await store.open_session("alpha", name, role="worker" if promote else "lead", assigned_spec_id=IDS[0],
+                             spec_ids=IDS[:2], spec_binding_provenance=legacy)
+    if promote:
+        # role.set writes the role and its post-hoc provenance in one transaction.
+        await store.update_session("alpha", name, role="lead", role_provenance=("role_set", "operator", GRANTED))
+    return await store.fetch_session("alpha", name)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["implicit", "explicit"])
+@pytest.mark.parametrize("promote", [True, False], ids=["role_changed", "legacy_lead_control"])
+def test_handoff_withholds_release_from_a_role_changed_legacy_source(tmp_path, monkeypatch, explicit, promote):
+    from work_attendance import release_ids
+    from work_owed import _owners
+
+    async def run():
+        store = Store(":memory:"); store.start()
+        try:
+            ctl = SpawnCtl(store, assemble_sessions(store, local_host="alpha"), specs=_catalog(tmp_path, monkeypatch))
+            source = await _promoted_or_kept(store, "old", promote)
+            auth = {"token_verified": True, "stream_id": "alpha:old", "session_generation": source["session_generation"]}
+            msg = {"handoff": True, "handoff_from_stream_id": "alpha:old", "_auth_context": auth,
+                   **({"spec_ids": IDS[:2]} if explicit else {})}
+            await store.open_session("alpha", "new", role="lead", **await ctl._resolve_spec_binding(msg, "alpha", "new"))
+            await store.update_session("alpha", "old", status="closed")
+            successor = await store.fetch_session("alpha", "new")
+            # The follow-up always moves; release authority moves only from an eligible source.
+            assert attendance_ids(successor) == set(IDS[:2])
+            owned = await store.submit(lambda conn: {spec for spec, stream, _ in _owners(conn).values()
+                                                     if stream == "alpha:new"})
+            assert owned == set(IDS[:2])
+            assert release_ids(successor) == (set() if promote else set(IDS[:2]))
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["role_changed_legacy", "handed_off", "fresh_commission", "legacy_lead"])
+def test_resume_never_restores_a_denied_or_transferred_release_right(tmp_path, monkeypatch, case):
+    """A native resume opens a new generation from the closed row; it must not launder authority."""
+    import time
+    from release_accountability import holder_cause, record_transfers_conn
+    from test_account_runtime import AUTH, setup as runtime_setup
+    from test_codex_seat_resume import HOST, NAME, fixture_paths, retained
+    from test_spawn_resume import RESUME_ID, ResumeTmux, _install_successful_spawn
+    from uiverbs import UIVerbs
+    import launch
+
+    async def run():
+        store, runtime = await runtime_setup()
+        try:
+            account, path = fixture_paths(tmp_path)
+            await runtime.run(lambda registry: registry.register(account))
+            prior = await retained(store, account, path, closed=False)
+            stream, generation, spec = prior["stream_id"], prior["session_generation"], IDS[0]
+            grant = _grant(spec, "spawn_explicit")
+            if case in {"handed_off", "fresh_commission"}:
+                grant = {**grant, "grantor_class": "operator", "grantee_role": "lead"}
+            await store.update_session(HOST, NAME, role="worker" if case == "role_changed_legacy" else "lead",
+                                       spec_ids=[spec], assigned_spec_id=spec, spec_binding_provenance=[grant])
+            if case == "role_changed_legacy":
+                await store.update_session(HOST, NAME, role="lead", role_provenance=("role_set", "operator", GRANTED))
+            if case == "handed_off":
+                await store.open_session(HOST, "successor", role="lead", spec_ids=[spec], assigned_spec_id=spec,
+                                         spec_binding_provenance=[{**grant, "carried_from": stream,
+                                                                   "carried_generation": generation}])
+                successor = await store.fetch_session(HOST, "successor")
+
+                def transfer(conn):
+                    record_transfers_conn(conn, [successor], time.time())
+                    conn.commit()
+                await store.submit(transfer)
+                await store.update_session(HOST, "successor", status="closed")
+            await store.mark_closed(HOST, NAME, closed_at="2026-01-12T00:00:00Z", pane_status="pane_dead",
+                                    expected_generation=generation)
+            tmux = ResumeTmux()
+            ctl = SpawnCtl(store, runtime.sessions, tmux=tmux, specs=_catalog(tmp_path, monkeypatch),
+                           machine=launch.local_machine(HOST, cwd=str(tmp_path), codex_bin=account.executable))
+            ctl.account_runtime = runtime
+            _install_successful_spawn(ctl, runtime.sessions, tmux)
+            await ctl.spawn({"provider": "codex", "resume_session_id": RESUME_ID, "model": "gpt-6-luna",
+                             "effort": "low", "_auth_context": AUTH, "request_id": "resume-release"}, HOST)
+            resumed = await store.fetch_session(HOST, NAME)
+            assert resumed["session_generation"] != generation
+            assert attendance_ids(resumed) == {spec}  # the follow-up survives the resume
+            await store.update_session(HOST, NAME, pane_status="pane_alive")
+            holder = lambda: store.submit(lambda conn: holder_cause(conn, stream, resumed["session_generation"], spec))
+            if case in {"fresh_commission", "legacy_lead"}:
+                assert await holder() is None  # an eligible commission resumes intact
+                return
+            assert await holder() == "not_granted"
+            # An independent operator regrant then restores it for the new generation.
+            reply = await UIVerbs(store, runtime.sessions, ctl, specs=ctl.specs).session_spec_update({
+                "type": "session.spec_update", "request_id": "r", "host": HOST, "session_name": NAME,
+                "action": "attach", "spec_id": spec,
+                "_auth_context": {"operator_authenticated": True, "operator_principal": "operator:fixture"}})
+            assert reply["type"] == "session.spec_update.ok"
+            assert await holder() is None
+        finally:
+            store.stop()
+    asyncio.run(run())

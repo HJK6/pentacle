@@ -1091,3 +1091,26 @@ async def test_attach_rechecks_the_grantor_inside_the_durable_write(env, monkeyp
     assert getattr(caught.value, "code", None) == "work_grant_changed"
     row = await env.store.fetch_session(HOST, "lead")
     assert spec not in release_ids(row)
+
+
+@pytest.mark.asyncio
+async def test_operator_regrant_replaces_an_ineligible_legacy_grant_after_a_role_change(env):
+    from release_accountability import holder_cause
+    spec = item(env.root, "demo__promoted")
+    ctl, sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    # A legacy spawn-grant worker later promoted by `role set` holds no release authority.
+    await seat(env.store, "promoted", spec, assigned=spec, role="worker")
+    await env.store.update_session(HOST, "promoted", role="lead", pane_status="pane_alive",
+                                   role_provenance=("role_set", "operator", "2026-10-09T00:00:00Z"))
+    stream = f"{HOST}:promoted"
+    holder = lambda: env.store.submit(lambda conn: holder_cause(
+        conn, stream, conn.execute("SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?",
+                                   (HOST, "promoted")).fetchone()[0], spec))
+    assert await holder() == "not_granted"
+    result = await spec_update(env, ctl, sessions, "attach", stream, spec,
+                               {"operator_authenticated": True, "operator_principal": "operator:fixture"})
+    assert result["type"] == "session.spec_update.ok"
+    # The resulting holder, not just the acknowledgement, now carries the operator's fresh commission.
+    assert await holder() is None
+    grant = next(g for g in result["session"]["spec_binding_provenance"] if g["spec_id"] == spec)
+    assert (grant["grantor_class"], grant["grantee_role"]) == ("operator", "lead")

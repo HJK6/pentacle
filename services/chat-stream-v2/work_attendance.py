@@ -83,7 +83,7 @@ def grantor_conn(conn, auth, grantee, spec, *, spawn_parent=None):
 
 def release_grant(row, grant):
     """An independent grant issued to a lead or nexus role; a later role change confers nothing."""
-    if grant_class(row, grant) not in RELEASE_GRANTORS:
+    if grant.get("release_withheld") or grant_class(row, grant) not in RELEASE_GRANTORS:
         return False
     if "grantee_role" in grant:
         return grant["grantee_role"] in LEAD_ROLES

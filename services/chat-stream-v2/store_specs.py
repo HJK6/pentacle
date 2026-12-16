@@ -18,8 +18,10 @@ SPEC_BINDING_PROVENANCE_KINDS = frozenset(
 )
 # Independent grants: the only provenance that confers release attendance.
 EXPLICIT_GRANTS = frozenset({"operator_v2", "spawn_explicit"})
-# Optional issue-time grantor facts, and the hop a true handoff records on a held grant.
-GRANT_FIELDS = ("grantor_class", "grantor_generation", "grantee_role", "carried_from", "carried_generation")
+# Optional issue-time grantor facts, the hop a true handoff records on a held grant, and why a
+# successor generation (handoff or resume) holds the grant without its release right.
+GRANT_FIELDS = ("grantor_class", "grantor_generation", "grantee_role", "carried_from", "carried_generation",
+                "release_withheld")
 
 def _enc(column: str, value: Any) -> Any:
     if column in JSON_COLUMNS or column in SPEC_JSON_COLUMNS:

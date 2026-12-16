@@ -484,23 +484,36 @@ class UIVerbs:
             if not any(same(existing, spec_id) for existing in spec_ids):
                 spec_ids.append(spec_id)
             # Classify the authenticated caller now; a self-attachment never later reads as a grant.
-            from work_attendance import RELEASE_GRANTORS, grant_class, grantor_conn
-            principal, grantor, generation = await self.store.submit(
-                lambda conn: grantor_conn(conn, msg.get("_auth_context"), stream_id, spec_id))
-            issued = (principal, grantor, generation, source.get("role"), source.get("session_generation"))
+            from release_accountability import release_cause_conn
+            from work_attendance import LEAD_ROLES, RELEASE_GRANTORS, grant_class, grantor_conn
 
-            def write_check(conn):
-                # The grantor and the grantee's role and generation must still hold at the write.
+            def classify(conn):
+                # The grantor, the grantee's role and generation, and whether its existing grant
+                # already confers release under the shared, role-history-aware rule.
                 from store_watch_wake import _session as current_session
                 from work_attendance import grantor_conn as recheck
                 target = current_session(conn, stream_id) or {}
-                if (*recheck(conn, msg.get("_auth_context"), stream_id, spec_id),
-                        target.get("role"), target.get("session_generation")) != issued:
+                return (*recheck(conn, msg.get("_auth_context"), stream_id, spec_id), target.get("role"),
+                        target.get("session_generation"),
+                        release_cause_conn(conn, stream_id, target.get("session_generation"), spec_id))
+            issued = await self.store.submit(classify)
+            principal, grantor, generation, _role, _generation, held_cause = issued
+            if (_role, _generation) != (source.get("role"), source.get("session_generation")):
+                raise VerbError("work_grant_changed", "the seat changed during the attach; read the seat and retry",
+                                spec_id=spec_id)
+
+            def write_check(conn):
+                # Everything classified must still hold at the write.
+                if classify(conn) != issued:
                     raise VerbError("work_grant_changed", "the grantor or the seat changed during the attach; "
                                     "read the seat and retry", spec_id=spec_id)
             held = next((binding for binding in bindings if same(binding["spec_id"], spec_id)), None)
-            if held is not None and grantor in RELEASE_GRANTORS and grant_class(source, held) not in RELEASE_GRANTORS:
-                # An authorized grant confirms an item the seat only attended.
+            if held is not None and grantor in RELEASE_GRANTORS and (
+                    grant_class(source, held) not in RELEASE_GRANTORS
+                    or (source.get("role") in LEAD_ROLES and held_cause == "not_granted")):
+                # An authorized grant confirms an item the seat only attended, or replaces a grant
+                # that confers no release here (a legacy grant after a role change, or one a handoff
+                # or resume withheld) with a fresh commission.
                 bindings.remove(held)
                 held = None
             if held is None:
