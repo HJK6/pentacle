@@ -492,3 +492,35 @@ def test_stale_record_only_reply_cannot_settle_replacement_claim(tmp_path, monke
         assert fresh and pending["lease_owner"] == fresh["lease_owner"]
         assert not pending["terminal_at"] and not h.tmux.inputs
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("refusal", ["pool_at_cap", "answer_proof_unavailable"])
+def test_repeated_pre_input_refusal_releases_transfer_and_keeps_backoff(tmp_path, monkeypatch, refusal):
+    from sessions import VerbError
+    from store_host_transfer import _pending_effects
+
+    async def journey(h):
+        queue = await enqueue(h)
+
+        async def refuse(msg):
+            if refusal == "pool_at_cap":
+                return {"error_code": refusal}
+            raise VerbError(refusal, "no watermark")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.comms, "deliver_outbound_notice", refuse)
+            for i in range(max(queue.config.max_attempts + 1, 8)):
+                before = time.time()
+                await queue.deliver_now(NOTICE)
+                [row] = await rows(h)
+                delay = min(60, 2 * 2 ** i)
+                assert before + delay <= row["next_attempt_at"] <= time.time() + delay
+            assert not row["terminal_at"] and not row["delivered_at"]
+            assert not await h.store.get_tell_delivery(NOTICE) and not h.tmux.inputs
+            await h.store.submit(lambda c: _pending_effects(c, [SENDER]))
+            assert row["attempts"] == 0 and not row["lease_owner"]
+        await queue.deliver_now(NOTICE)
+        assert h.inputs_at(SENDER) == 1
+        [attempted] = await rows(h)
+        assert attempted["attempts"] == 1 and json.loads(attempted["metadata"])["outcome_attempted"]
+    _run(tmp_path, journey, front_desk=True)

@@ -1751,6 +1751,10 @@ def _activity_summary_conn(conn, stream_id, *, strict):
 
 class _RoutingStoreMixin:
     @staticmethod
+    def _prepare_outcome(conn, tell_id, delivery, token):
+        outcome_custody.prepare(conn, tell_id, delivery, token)
+
+    @staticmethod
     def _checked_subscription_birth(conn, tell_id, delivery):
         """Fence the subscription's first intent in the transaction that records it."""
         import store_lifecycle_authority as authority
@@ -3899,10 +3903,15 @@ class _RoutingStoreMixin:
 
         return await self.submit(_op)
 
-    async def complete_outbound_notice(self, notice_id: str, *, owner: str) -> bool:
+    async def complete_outbound_notice(
+        self, notice_id: str, *, owner: str, outcome: outcome_custody.Settlement | None = None,
+    ) -> bool | str:
+        """Ordinary completion returns a bool. Guarded outcomes return the proof decision."""
         stamp = _routing_iso_now()
 
-        def _op(conn: sqlite3.Connection) -> bool:
+        def _op(conn: sqlite3.Connection) -> bool | str:
+            if outcome is not None:
+                return outcome_custody.finish(conn, notice_id, owner, outcome)
             row = conn.execute(
                 """UPDATE v2_outbound_notices
                    SET delivered_at=?, last_error=NULL, next_action=NULL,

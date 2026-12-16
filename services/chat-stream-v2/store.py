@@ -7000,8 +7000,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if outcome_token is not None:
-                    from outcome_custody import prepare
-                    prepare(conn, tell_id, envelope["delivery"], outcome_token)
+                    self._prepare_outcome(conn, tell_id, envelope["delivery"], outcome_token)
                 elif subscription:
                     delivery = envelope["delivery"]
                     delivery["proof_session_created_at"] = self._checked_subscription_birth(conn, tell_id, delivery)

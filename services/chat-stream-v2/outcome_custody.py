@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from typing import NamedTuple
 
 from message_envelopes import build_notice_body
 
@@ -162,15 +163,23 @@ def _proven(row, meta, receipt):
             and receipt["reply"].get("delivery_status") == "delivered")
 
 
-def finish(conn, claimed, error, retry_at, budget, settle_s):
+class Settlement(NamedTuple):
+    error: str
+    retry_at: float
+    budget: int
+    settle_s: float
+
+
+def finish(conn, notice_id, owner, settlement: Settlement):
     """Re-read under the writer lock. Claim loss is a no-op, never a release."""
     from store_routing import _insert_outbound_notice_conn, _routing_iso_now
 
+    error, retry_at, budget, settle_s = settlement
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id=? AND lease_owner=? "
                            "AND delivered_at IS NULL AND terminal_at IS NULL",
-                           (claimed["notice_id"], claimed["lease_owner"])).fetchone()
+                           (notice_id, owner)).fetchone()
         if not row:
             return "retry"
         meta = json.loads(row["metadata"])
@@ -188,7 +197,7 @@ def finish(conn, claimed, error, retry_at, budget, settle_s):
             return "delivered"
 
         action = "recheck the current outcome destination before input"
-        if meta.get("outcome_attempted") or receipt:
+        if meta.get("outcome_attempted") or receipt is not None:
             pair = meta.get("legacy_target", row["recipient_stream_id"]), meta["outcome_generation"]
             lost = destination(conn, meta) != pair
             # Only the pre-input write starts this clock. Neither time waiting
@@ -227,6 +236,12 @@ def finish(conn, claimed, error, retry_at, budget, settle_s):
                 retry_at = now + PROOF_RECHECK_S
             if deadline is not None:
                 retry_at = min(retry_at, deadline)
+        else:
+            # No intent or receipt under the current token. Earlier tokens
+            # cannot admit input either. Keep backoff separate from attempts
+            # so a refused claim cannot hold transfer between retries.
+            meta["pre_input_refusals"] = min(6, meta.get("pre_input_refusals", 0) + 1)
+            conn.execute("UPDATE v2_outbound_notices SET attempts=0 WHERE notice_id=?", (notice_id,))
         conn.execute("UPDATE v2_outbound_notices SET metadata=?,last_error=?,next_action=?,next_attempt_at=?,"
                      "lease_owner=NULL,lease_until=NULL WHERE notice_id=?",
                      (json.dumps(meta), error, action, retry_at, row["notice_id"]))

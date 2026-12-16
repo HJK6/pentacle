@@ -474,9 +474,11 @@ class OutboundNoticeQueue:
                         return "terminal" if committed else "retry"
         except Exception as exc:  # Durable retry, including pre-input route changes.
             error = str(getattr(exc, "code", "") or type(exc).__name__)
-        retry_at = self._retry_at(min(row["attempts"], 6))
-        return await self.store.submit(lambda conn: outcome_custody.finish(
-            conn, row, error, retry_at, self.config.max_attempts, PROOF_SETTLE_S))
+        refusals = 0 if metadata.get("outcome_attempted") else metadata.get("pre_input_refusals", 0)
+        retry_at = self._retry_at(min(row["attempts"] + refusals, 6))
+        return await self.store.complete_outbound_notice(
+            row["notice_id"], owner=row["lease_owner"],
+            outcome=outcome_custody.Settlement(error, retry_at, self.config.max_attempts, PROOF_SETTLE_S))
 
     async def _deliver_claimed(self, row: dict[str, Any], *, lock_held: bool = False) -> str:
         kind = str(row.get("kind") or "")
