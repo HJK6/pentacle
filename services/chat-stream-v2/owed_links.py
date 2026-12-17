@@ -430,7 +430,7 @@ async def question_counts(store, composite, notify):
 
     async def strict(sql, args=()):
         # Restart tolerates absent optional tables; the queue must expose failures as unavailable.
-        return await store.submit(lambda c: [dict(r) for r in c.execute(sql, args)])
+        return await store.read_feature(lambda c: [dict(r) for r in c.execute(sql, args)])
     reader._rows = strict
     try:
         questions = await reader._questions()
