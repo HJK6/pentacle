@@ -134,3 +134,28 @@ def test_deployment_and_future_wait_on_the_same_item(tmp_path, links_on):
         progress, group, why, shipped, detail = await state()
         assert (group, why, shipped, detail['state'], detail['reason']) == ('attention', 'wait due for review', True, 'due', reason)
     run(tmp_path, body)
+
+
+def test_release_record_fault_leaves_closure_unclaimed_and_the_display_available(tmp_path, monkeypatch):
+    """The closure marker reads the release record through the same guard as shipment(): a store fault there
+    claims no shipment and keeps the queue and the brief Work section available, with the flag off."""
+    import sqlite3
+    import owed_links
+    import release_accountability
+    from test_assistant_owed_links_repair import brief_line
+    monkeypatch.delenv(owed_links.ENV, raising=False)
+
+    async def body(h):
+        await index(h)
+        await observe(h, SHIPPED, 'in_progress')
+        await release(h, SHIPPED)
+        row = {r['spec_id']: r for r in (await owed(h, 'queue'))['rows']}[SHIPPED]
+        assert (row['group'], row['reason'], row['shipped']) == ('attention', 'shipped, closure pending', True)
+
+        def fault(conn, spec):
+            raise sqlite3.OperationalError('release record unavailable')
+        monkeypatch.setattr(release_accountability, 'release_state_conn', fault)
+        row = {r['spec_id']: r for r in (await owed(h, 'queue'))['rows']}[SHIPPED]
+        assert (row['group'], row['shipped']) == ('active', False)
+        assert (await brief_line(h, SHIPPED)).startswith('  active ')
+    run(tmp_path, body)

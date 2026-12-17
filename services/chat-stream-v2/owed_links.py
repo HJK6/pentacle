@@ -462,15 +462,15 @@ def _owners(conn):
 def _pending_closure(conn, specs):
     """Deployed and not yet closed, from the handoff change's release record; an empty set when it is absent.
 
-    A shipped item under a valid expected wait stays Waiting with this marker until its review."""
+    A shipped item under a valid expected wait stays Waiting with this marker until its review. Each spec reads
+    through shipment(), so unavailable proof claims no shipment instead of failing the whole view."""
     if not specs or not _table(conn, 'v2_release_outcomes'):
         return set()
     try:
-        from release_accountability import release_state_conn
-    except ImportError:
+        shipped = {r[0] for r in conn.execute("SELECT DISTINCT spec_id FROM v2_release_outcomes WHERE outcome='deployed'")}
+    except sqlite3.Error:
         return set()
-    shipped = {r[0] for r in conn.execute("SELECT DISTINCT spec_id FROM v2_release_outcomes WHERE outcome='deployed'")}
-    return {spec for spec in specs & shipped if release_state_conn(conn, spec)['shipped']}
+    return {spec for spec in specs & shipped if shipment(conn, spec)}
 
 
 NONTERMINAL = ("SELECT spec_id FROM v2_work_item_observations WHERE json_extract(record_json,'$.member.status') IS NULL "
