@@ -45,7 +45,6 @@ LINK_PENDING="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND sour
  AND delivered_at IS NULL AND terminal_at IS NULL
  AND ((recipient_stream_id=? AND json_extract(metadata,'$.generation')=?)
   OR attempts>0 OR lease_owner IS NOT NULL OR COALESCE(last_error,'')='submission_proof_pending' OR proof_binding IS NOT NULL) LIMIT 1"""
-LINK_RETIRED="SELECT count(*) FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=? AND terminal_at IS NOT NULL AND delivered_at IS NULL"
 PENDING_OCCURRENCE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
  AND json_extract(metadata,'$.followup')=1 AND json_extract(metadata,'$.revision')=? AND json_extract(metadata,'$.occurrence')=?
  AND delivered_at IS NULL AND terminal_at IS NULL
@@ -390,9 +389,10 @@ class OwedItems:
         due,cursor=owed_links.prompt_page(conn,stream,self.link_cursor)
         for prompt in due:
             if conn.execute(LINK_PENDING,(stream,prompt['episode'],target,generation)).fetchone():continue
-            # A notice retired as stale at dispatch leaves the condition free to recur under a new identity.
-            retired=conn.execute(LINK_RETIRED,(stream,prompt['episode'])).fetchone()[0]
-            nid=f"owed_{prompt['kind']}:{prompt['owed_id']}:{prompt['signature']}:{target}:{generation}"+(f':r{retired}' if retired else '')
+            # A notice retired as stale at dispatch leaves the condition free to recur under the next identity.
+            base=nid=f"owed_{prompt['kind']}:{prompt['owed_id']}:{prompt['signature']}:{target}:{generation}";retry=0
+            while (prior:=conn.execute('SELECT terminal_at,delivered_at FROM v2_outbound_notices WHERE notice_id=?',(nid,)).fetchone()) and prior['terminal_at'] and not prior['delivered_at']:
+                retry+=1;nid=f'{base}:r{retry}'
             _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,recipient_stream_id=target,tell_id=nid,
                 body=ensure_notice_marker(nid,owed_links.prompt_body(prompt)),source_stream_id=stream,episode_id=prompt['episode'],
                 metadata={'owed_id':prompt['owed_id'],'generation':generation,'link_notice':prompt['kind'],'signature':prompt['signature']})
