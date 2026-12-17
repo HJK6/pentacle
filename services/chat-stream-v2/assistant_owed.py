@@ -29,19 +29,20 @@ DDL = '''CREATE TABLE IF NOT EXISTS v2_assistant_owed (
 UNMARKED=""" (
     SELECT source_stream_id, episode_id, min(delivered_at) AS first_delivery
     FROM v2_outbound_notices
-    WHERE source_stream_id=? AND kind='owed_due' AND delivered_at IS NOT NULL AND json_extract(metadata,'$.link_notice') IS NULL
+    WHERE source_stream_id=? AND kind='owed_due' AND delivered_at IS NOT NULL
     GROUP BY source_stream_id, episode_id
 ) AS d
 WHERE o.owed_id=d.episode_id AND o.stream_id=d.source_stream_id AND o.due_notice_at IS NULL"""
 # A private task reminder never goes to the desk as a due notice; its text is private.
 DUE="SELECT * FROM v2_assistant_owed WHERE stream_id=? AND state='open' AND due_at<=? AND due_notice_at IS NULL AND owed_id NOT IN (SELECT owed_id FROM v2_assistant_owed_followup WHERE kind='task') ORDER BY due_at LIMIT 100"
-# Delivered result or relink prompts whose marker a lost callback never wrote.
-LINK_UNMARKED="""SELECT notice_id,metadata,delivered_at FROM v2_outbound_notices n WHERE kind='owed_due' AND source_stream_id=?
- AND delivered_at IS NOT NULL AND json_extract(metadata,'$.link_notice') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM v2_assistant_owed_link_notices m
- WHERE m.owed_id=json_extract(n.metadata,'$.owed_id') AND m.kind=json_extract(n.metadata,'$.link_notice') AND m.signature=json_extract(n.metadata,'$.signature')) LIMIT 1"""
+# A result or relink prompt has its own episode, link:<owed>:<kind>:<signature>, so the owed-item statements above never
+# match it. Delivered prompts whose marker a lost callback never wrote: an index range over prompt episodes only.
+LINK_UNMARKED="""SELECT n.notice_id,n.episode_id,n.metadata,n.delivered_at FROM v2_outbound_notices n
+ WHERE n.kind='owed_due' AND n.delivered_at IS NOT NULL AND n.source_stream_id=? AND n.episode_id>='link:' AND n.episode_id<'link;'
+ AND NOT EXISTS (SELECT 1 FROM v2_assistant_owed_link_notices m WHERE m.episode_id=n.episode_id) LIMIT 1"""
 # One prompt has one live notice: a handoff carries a pending one under its original id, and an attempted one stays.
 LINK_PENDING="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
- AND json_extract(metadata,'$.link_notice')=? AND json_extract(metadata,'$.signature')=? AND delivered_at IS NULL AND terminal_at IS NULL
+ AND delivered_at IS NULL AND terminal_at IS NULL
  AND ((recipient_stream_id=? AND json_extract(metadata,'$.generation')=?)
   OR attempts>0 OR lease_owner IS NOT NULL OR COALESCE(last_error,'')='submission_proof_pending' OR proof_binding IS NOT NULL) LIMIT 1"""
 PENDING_OCCURRENCE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
@@ -50,8 +51,7 @@ PENDING_OCCURRENCE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AN
  AND ((recipient_stream_id=? AND json_extract(metadata,'$.generation')=?)
   OR attempts>0 OR lease_owner IS NOT NULL OR COALESCE(last_error,'')='submission_proof_pending' OR proof_binding IS NOT NULL) LIMIT 1"""
 PENDING_DUE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
- AND recipient_stream_id=? AND json_extract(metadata,'$.generation')=? AND json_extract(metadata,'$.link_notice') IS NULL
- AND delivered_at IS NULL AND terminal_at IS NULL LIMIT 1"""
+ AND recipient_stream_id=? AND json_extract(metadata,'$.generation')=? AND delivered_at IS NULL AND terminal_at IS NULL LIMIT 1"""
 
 
 def initialize(conn):
@@ -374,13 +374,13 @@ class OwedItems:
         from outbound_notices import ensure_notice_marker
         # Outbox completion is durable before its callback; recover that crash gap first.
         for n in conn.execute(LINK_UNMARKED.replace(' LIMIT 1',''),(stream,)).fetchall():
-            owed_links.mark_delivered(conn,json.loads(n['metadata']),n['notice_id'],n['delivered_at'])
+            owed_links.mark_delivered(conn,n['episode_id'],json.loads(n['metadata']),n['notice_id'],n['delivered_at'])
         if not (owed_links.enabled() and target and generation):return
         for prompt in owed_links.prompts_conn(conn,stream):
-            if conn.execute(LINK_PENDING,(stream,prompt['owed_id'],prompt['kind'],prompt['signature'],target,generation)).fetchone():continue
+            if conn.execute(LINK_PENDING,(stream,prompt['episode'],target,generation)).fetchone():continue
             nid=f"owed_{prompt['kind']}:{prompt['owed_id']}:{prompt['signature']}:{target}:{generation}"
             _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,recipient_stream_id=target,tell_id=nid,
-                body=ensure_notice_marker(nid,owed_links.prompt_body(prompt)),source_stream_id=stream,episode_id=prompt['owed_id'],
+                body=ensure_notice_marker(nid,owed_links.prompt_body(prompt)),source_stream_id=stream,episode_id=prompt['episode'],
                 metadata={'owed_id':prompt['owed_id'],'generation':generation,'link_notice':prompt['kind'],'signature':prompt['signature']})
     def settle(self,conn,notice,delivered_at):
         """Record one delivered follow-up. Only the current schedule revision advances; any other lands as a stale receipt."""
@@ -525,15 +525,14 @@ class OwedItems:
         def check(conn):
             import owed_followup as fup
             binding=self.binding(conn)
-            try:item=get(conn,self.composite.config.stream_id,row['episode_id'])
-            except ValueError:return False
             meta=row['metadata'];meta=json.loads(meta) if isinstance(meta,str) else meta
+            try:item=get(conn,self.composite.config.stream_id,meta['owed_id'] if meta.get('link_notice') else row['episode_id'])
+            except ValueError:return False
             from store_routing import _assistant_actor_conn
             try:_assistant_actor_conn(conn,row['recipient_stream_id'],meta['generation'])
             except ValueError:return False
             if meta.get('link_notice'):
-                if conn.execute('SELECT 1 FROM v2_assistant_owed_link_notices WHERE owed_id=? AND kind=? AND signature=?',
-                                (item['owed_id'],meta['link_notice'],meta['signature'])).fetchone():return False
+                if conn.execute('SELECT 1 FROM v2_assistant_owed_link_notices WHERE episode_id=?',(row['episode_id'],)).fetchone():return False
             elif meta.get('followup'):
                 f=fup.row(conn,item['owed_id'])
                 if not (f and f['state']=='active' and f['revision']==meta['revision'] and f['sent']+1==int(meta['occurrence']) and item['due_notice_at'] is not None):return False
@@ -549,7 +548,7 @@ class OwedItems:
             try:
                 if meta.get('link_notice'):
                     import owed_links
-                    owed_links.mark_delivered(conn,meta,row['notice_id'],self.stamp())
+                    owed_links.mark_delivered(conn,row['episode_id'],meta,row['notice_id'],self.stamp())
                 elif meta.get('followup'):self.settle(conn,row,self.stamp())
                 else:conn.execute('UPDATE v2_assistant_owed SET due_notice_at=COALESCE(due_notice_at,?) WHERE owed_id=? AND stream_id=?',(self.stamp(),row['episode_id'],self.composite.config.stream_id))
                 conn.commit()

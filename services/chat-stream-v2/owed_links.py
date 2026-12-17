@@ -34,8 +34,8 @@ DDL = (
      actor TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT, created_at TEXT NOT NULL)''',
     'CREATE INDEX IF NOT EXISTS idx_assistant_owed_link_events_item ON v2_assistant_owed_link_events(owed_id, created_at)',
     # One delivered result or attention prompt per promise and condition, whichever desk received it.
-    '''CREATE TABLE IF NOT EXISTS v2_assistant_owed_link_notices (owed_id TEXT NOT NULL, kind TEXT NOT NULL,
-     signature TEXT NOT NULL, delivered_at TEXT NOT NULL, notice_id TEXT NOT NULL, PRIMARY KEY (owed_id, kind, signature))''',
+    '''CREATE TABLE IF NOT EXISTS v2_assistant_owed_link_notices (episode_id TEXT PRIMARY KEY, owed_id TEXT NOT NULL,
+     kind TEXT NOT NULL, signature TEXT NOT NULL, delivered_at TEXT NOT NULL, notice_id TEXT NOT NULL)''',
 )
 DISABLED = ('assistant_owed_links_disabled: multiple specs, shipment requirements and message-only declarations need '
             f'{ENV}; use one --owes-spec or none')
@@ -320,9 +320,11 @@ def prompts_conn(conn, stream):
         else:
             continue
         sig = signature(rows)
-        if conn.execute('SELECT 1 FROM v2_assistant_owed_link_notices WHERE owed_id=? AND kind=? AND signature=?', (oid, kind, sig)).fetchone():
+        episode = f'link:{oid}:{kind}:{sig}'
+        if conn.execute('SELECT 1 FROM v2_assistant_owed_link_notices WHERE episode_id=?', (episode,)).fetchone():
             continue
-        due.append({'owed_id': oid, 'kind': kind, 'signature': sig, 'rows': rows, 'label': found['label'], 'source_id': found['source_id']})
+        due.append({'owed_id': oid, 'kind': kind, 'signature': sig, 'episode': episode, 'rows': rows,
+                    'label': found['label'], 'source_id': found['source_id']})
     return due
 
 
@@ -336,9 +338,9 @@ def prompt_body(prompt):
             f"Source: {prompt['source_id']}\nRelink with agent-orch assistant owed relink {prompt['owed_id']}, or ask the operator")
 
 
-def mark_delivered(conn, meta, notice_id, delivered_at):
-    conn.execute('INSERT OR IGNORE INTO v2_assistant_owed_link_notices VALUES(?,?,?,?,?)',
-                 (meta['owed_id'], meta['link_notice'], meta['signature'], delivered_at, notice_id))
+def mark_delivered(conn, episode, meta, notice_id, delivered_at):
+    conn.execute('INSERT OR IGNORE INTO v2_assistant_owed_link_notices VALUES(?,?,?,?,?,?)',
+                 (episode, meta['owed_id'], meta['link_notice'], meta['signature'], delivered_at, notice_id))
 
 
 # ---------------------------------------------------------------- the generated queue

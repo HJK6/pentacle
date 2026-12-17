@@ -572,3 +572,42 @@ def test_denied_writers_cannot_relink_but_advisor_reads_queue(tmp_path, links_on
         assert (await h.composite.owed.request('relink', dict(owed_id=work['owed_id'], add_spec_id=[GUIDE],
                 reason='Operator supplied the spec for this promise'), OPERATOR))['item']['links'][0]['spec_id'] == GUIDE
     run(tmp_path, body)
+
+
+def test_historical_replay_of_the_four_incidents(tmp_path, links_on):
+    """Sanitized replay: Kerri's two deliverables, Gemini and Flippa parked, automatic proposals replaced."""
+    async def body(h):
+        setup(h)
+        await index(h)
+        for spec in (GUIDE, TEXTING, OLD_PROPOSALS):
+            await observe(h, spec, 'in_progress')
+        await observe(h, GEMINI, 'in_progress'); await observe(h, FLIPPA, 'in_progress')
+        kerri, _ = await final(h, 'kerri', owes_spec=[GUIDE, TEXTING], owes_due='+1h')
+        gemini, _ = await final(h, 'gemini', owes_spec=[GEMINI])
+        flippa, _ = await final(h, 'flippa', owes_spec=[FLIPPA])
+        proposals, _ = await final(h, 'proposals', owes_spec=[OLD_PROPOSALS])
+        # Gemini parked December 3, Flippa December 6, both by the conventional item-level signals.
+        await observe(h, GEMINI, 'blocked', parked_declaration='2026-12-03 operator — parked by the operator')
+        await observe(h, FLIPPA, 'backlog', status_text='Set aside by the operator on December 6.')
+        # Kerri's guide and texting finish a day apart; the proposals spec is replaced.
+        await observe(h, GUIDE, 'completed'); await tick(h)
+        await observe(h, TEXTING, 'completed')
+        await observe(h, OLD_PROPOSALS, 'deprecated'); await observe(h, NEW_PROPOSALS, 'in_progress')
+        await mature_promise(h, kerri['owed_id'])
+        for _ in range(3):
+            await tick(h)
+        sent = sorted((json.loads(n['metadata']).get('link_notice') or 'due', json.loads(n['metadata'])['owed_id']) for n in await notices(h))
+        assert sent == sorted([('due', kerri['owed_id']), ('result', kerri['owed_id']), ('attention', proposals['owed_id'])])
+        await deliver_notices(h)
+        for _ in range(3):
+            await tick(h)
+        assert len(await notices(h)) == 3
+        queue = await owed(h, 'queue')
+        groups = {r['spec_id']: r['group'] for r in queue['rows']}
+        assert groups == {GEMINI: 'parked', FLIPPA: 'parked', NEW_PROPOSALS: 'active'}
+        progress = {p['owed_id']: p['progress'] for p in queue['promises']}
+        assert progress == {kerri['owed_id']: 'met', gemini['owed_id']: 'parked', flippa['owed_id']: 'parked',
+                            proposals['owed_id']: 'attention'}
+        # Nothing was cancelled: every promise is still open until a delivery or an operator change.
+        assert {i['owed_id'] for i in (await owed(h, 'list'))['items']} == set(progress)
+    run(tmp_path, body)
