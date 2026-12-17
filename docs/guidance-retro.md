@@ -1,5 +1,9 @@
 # Guidance review batches and retro proposals
 
+See [private learning loops](learning-loops.md) for the optional successor, switch
+approval, migration fences and rollback. These procedures apply while the legacy
+producer owns the schedule.
+
 Two mechanisms, both deterministic. Guidance batches run only from the heartbeat's
 `guidance` check, which ships `off`; retro proposals run only when the desk calls them. Neither calls a model, writes to the memory repository, or changes
 an instruction.

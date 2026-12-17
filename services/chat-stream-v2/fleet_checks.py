@@ -24,6 +24,7 @@ from fleet_guidance import GuidanceHandler
 from outbound_notices import NoticeDecision, build_notice_body
 import thread_delivery_resolver as resolver
 import thread_tags as tags
+from learning_migration import producer
 import work_expected_waits as expected_waits
 from store_routing import _insert_outbound_notice_conn
 from store_work_lanes import _session_conn
@@ -499,7 +500,7 @@ class FleetChecks:
     @staticmethod
     def guidance_enabled(conn):
         """For the guidance notice guard: whether the guidance check still sends."""
-        return tags.check_settings(conn, "guidance")["mode"] == "on"
+        return not producer(conn) and tags.check_settings(conn, "guidance")["mode"] == "on"
 
     def current_desk(self, conn):
         """For the guidance notice guard: the desk's stream and session generation now, or None when unbound."""
@@ -635,6 +636,8 @@ class FleetChecks:
     def plan(self, conn, now):
         due, schedule, anchors = [], [], self.anchors.load()
         for key in tags.CHECK_KEYS:
+            if key == "guidance" and producer(conn):
+                continue
             config = tags.check_settings(conn, key)
             if config["mode"] == "off":
                 continue
@@ -687,7 +690,7 @@ class FleetChecks:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             config = tags.check_settings(conn, key)
-            if config["mode"] == "off":
+            if config["mode"] == "off" or key == "guidance" and producer(conn):
                 return False
             result = handler.apply(conn, now, config["mode"], collected, ctx)
             digest = _digest(result["evidence"])
@@ -716,7 +719,7 @@ class FleetChecks:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             config = tags.check_settings(conn, key)
-            if config["mode"] == "off":
+            if config["mode"] == "off" or key == "guidance" and producer(conn):
                 return False
             row = conn.execute("SELECT fail_count,last_error,fault_notice_id FROM v2_fleet_check_state WHERE key=?",
                                (key,)).fetchone()

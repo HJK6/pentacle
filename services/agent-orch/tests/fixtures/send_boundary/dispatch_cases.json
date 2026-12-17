@@ -1076,6 +1076,17 @@
     "not_applicable": null
   },
   {
+    "command": "assistant learning",
+    "argv": [
+      "assistant",
+      "learning",
+      "list"
+    ],
+    "handler": "agent_orch.cli.assistant_learning",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "assistant guidance read",
     "argv": [
       "assistant",

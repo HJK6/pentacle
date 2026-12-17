@@ -162,7 +162,7 @@ GUARD_FENCES = {NOTICE_KIND_TREE_IDLE: "root_generation", NOTICE_KIND_LANE_DIGES
                 "account_pool_meter_problem": "recipient_generation",
                 "account_pool_meter_recovered": "recipient_generation",
                 NOTICE_KIND_EXTERNAL_WORK_DUE: "recipient_generation",
-                NOTICE_KIND_GUIDANCE_BATCH: "recipient_generation"}
+                NOTICE_KIND_GUIDANCE_BATCH: "recipient_generation", "learning_due": "recipient_generation"}
 
 
 class NoticeIdentity(NamedTuple):
@@ -588,9 +588,9 @@ class OutboundNoticeQueue:
             if kind in {"dispatch_no_reply", "assistant_filing_deferred"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
-            if kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS or kind == NOTICE_KIND_GUIDANCE_BATCH:
+            if kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS or kind in (NOTICE_KIND_GUIDANCE_BATCH, "learning_due"):
                 message["_notification_answer_generation"] = metadata["recipient_generation"]
-            if kind in FLEET_CHECK_KINDS or kind == NOTICE_KIND_GUIDANCE_BATCH:
+            if kind in FLEET_CHECK_KINDS or kind in (NOTICE_KIND_GUIDANCE_BATCH, "learning_due"):
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == "spawn_delivery_failed" and metadata.get("parent_generation"):

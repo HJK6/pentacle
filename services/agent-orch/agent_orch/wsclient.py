@@ -1776,7 +1776,7 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
                                                                   "heartbeat.check.remove"}
     if not ledger_or_heartbeat and verb not in {"work.resolve_owed", "work.release.certify",
                     "assistant.priorities.list", "assistant.priorities.add", "assistant.priorities.move", "assistant.priorities.remove", "assistant.priorities.owner", "assistant.brief", "assistant.owed.open", "assistant.owed.close", "assistant.owed.list", "assistant.owed.show", "assistant.owed.remind", "assistant.owed.edit", "assistant.owed.done", "assistant.owed.cancel", "assistant.owed.snooze", "assistant.owed.pause", "assistant.owed.resume", "assistant.owed.relink", "assistant.owed.queue",
-                    "assistant.guidance.read", "assistant.guidance.review", "assistant.retro.open", "assistant.retro.show", "assistant.retro.decide",
+                    "assistant.learning.manage", "assistant.guidance.read", "assistant.guidance.review", "assistant.retro.open", "assistant.retro.show", "assistant.retro.decide",
                     "assistant.retro.revise", "assistant.retro.withdraw", "assistant.retro.dispatch", "assistant.retro.settle",
                     "assistant.retro.note", "assistant.retro.feedback", "assistant.retro.context", "assistant.publish", "assistant.classify", "assistant.pending-replies", "assistant.operation", "assistant.binding", "assistant.rebind",
                     "assistant.authority", "assistant.ruling", "assistant.transfer", "assistant.advise", "assistant.answer",

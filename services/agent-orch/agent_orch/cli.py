@@ -2100,6 +2100,18 @@ def _json_flag(args, name, kind):
     return value
 
 
+def assistant_learning(args):
+    try:
+        fields = _json_flag(args, "data", dict) or {}
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    payload = {"type": "assistant.learning.manage", "action": args.learning_action, "args": fields}
+    if args.composite_stream_id:
+        payload["composite_stream_id"] = args.composite_stream_id
+    return _assistant_call(args, payload)
+
+
 def assistant_guidance(args):
     payload = {"type": "assistant.guidance." + args.guidance_action}
     if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
@@ -2109,6 +2121,7 @@ def assistant_guidance(args):
         if args.packet: payload["packet"] = True
     else:
         payload["status"] = args.status
+        if args.epoch: payload["epoch"] = args.epoch
         if args.covered_parts is not None:
             try:
                 payload["covered_parts"] = [int(x) for x in args.covered_parts.split(",") if x.strip()]
@@ -6776,6 +6789,17 @@ def build_parser() -> argparse.ArgumentParser:
             source.add_argument("--source"); source.add_argument("--done", action="store_true")
         if action == "owner": p.add_argument("--owner", required=True)
         if action == "list": p.add_argument("--revision", type=int); p.add_argument("--json", action="store_true")
+    learning = assistant_sub.add_parser("learning", help="manage private learning loops")
+    learning.add_argument("learning_action", choices=(
+        "examples", "validate", "inventory", "list", "status", "history", "receipt", "stage", "apply", "incident",
+        "packet", "reserve", "confirm", "finish", "defer", "preview", "show", "revise", "decide", "claim",
+        "settle", "verify", "usage", "recover"))
+    learning.add_argument("--composite-stream-id")
+    learning.add_argument("--timeout", type=float, default=30)
+    data = learning.add_mutually_exclusive_group()
+    data.add_argument("--data", help="JSON argument object")
+    data.add_argument("--data-file", help="read JSON arguments from a private file")
+    learning.set_defaults(func=assistant_learning)
     guidance_parser = assistant_sub.add_parser("guidance", help="read guidance review batches and record their review")
     guidance_sub = guidance_parser.add_subparsers(dest="guidance_action", required=True)
     for action in ("read", "review"):
@@ -6789,6 +6813,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--packet", action="store_true", help="Also return the stored packet")
         else:
             p.add_argument("--status", choices=("reviewed", "failed"), required=True)
+            p.add_argument("--epoch", help="current rollback ticket from guidance read")
             p.add_argument("--covered-parts", help="Comma-separated part numbers the reviewer covered")
             p.add_argument("--cost", type=int); p.add_argument("--findings", type=int); p.add_argument("--context-gaps", type=int)
     retro_parser = assistant_sub.add_parser("retro", help="record and decide retro proposals")
