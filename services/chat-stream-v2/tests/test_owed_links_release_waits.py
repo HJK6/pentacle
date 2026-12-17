@@ -7,6 +7,7 @@ import pytest
 from test_assistant_owed import run, owed
 from test_assistant_owed_links import final, index, observe, link_notices, links_on  # noqa: F401
 from test_owed_followup import setup, tick
+from test_assistant_owed_links_repair import play
 
 SHIPPED = 'spec_phone__secret_entry_card'
 MOBILE = 'spec_phone__secret_entry_mobile'
@@ -83,4 +84,37 @@ def test_waiting_and_parked_links_stay_open_until_the_work_finishes(tmp_path, li
         await tick(h)
         assert await link_notices(h) == []
         assert {p['owed_id']: p['progress'] for p in (await owed(h, 'queue'))['promises']}[work['owed_id']] == 'open'
+    run(tmp_path, body)
+
+
+def test_deployment_and_future_wait_on_the_same_item(tmp_path, links_on):
+    """One item carries both facts: Waiting with the shipped marker until review, never closure attention early."""
+    async def body(h):
+        setup(h)
+        await index(h)
+        await observe(h, WAITING, 'blocked'); await observe(h, MOBILE, 'completed')
+        until = (datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=20)).isoformat().replace('+00:00', 'Z')
+        await wait(h, WAITING, until)
+        work, _ = await final(h, 'ship', owes_shipped=[WAITING], owes_spec=[MOBILE])
+        oid = work['owed_id']
+
+        async def state():
+            row = {r['spec_id']: r for r in (await owed(h, 'queue'))['rows']}[WAITING]
+            item = (await owed(h, 'show', owed_id=oid))['item']
+            return item['progress'], row['group'], row['reason'], bool(row.get('shipped')), row['wait']
+        assert await state() == ('open', 'waiting', None, False, {'state': 'waiting', 'until': until})
+        await release(h, WAITING, report='report-1')
+        assert await state() == ('met', 'waiting', None, True, {'state': 'waiting', 'until': until})
+        await tick(h)
+        assert len(await link_notices(h)) == 1
+        # Withdrawn before dispatch: the queued result is retired and nothing is delivered.
+        await release(h, WAITING, outcome='withdrawn', report='report-2', withdraws='report-1')
+        assert await state() == ('open', 'waiting', None, False, {'state': 'waiting', 'until': until})
+        assert await play(h) == []
+        # Redeployed, the result recurs and is delivered once; at review time closure asks for attention.
+        await release(h, WAITING, report='report-3')
+        await tick(h)
+        assert len(await play(h)) == 1
+        await wait(h, WAITING, stamp(-1))
+        assert (await state())[1:4] == ('attention', 'wait due for review', True)
     run(tmp_path, body)

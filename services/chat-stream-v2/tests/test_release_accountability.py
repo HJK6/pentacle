@@ -51,7 +51,7 @@ def test_handoff_keeps_independently_granted_release_attendance(tmp_path, monkey
                        _grant(IDS[4], "parent_inherited", "alpha:parent")]
             await store.open_session("alpha", "old", role="lead", assigned_spec_id=IDS[0],
                                      spec_ids=IDS, spec_binding_provenance=granted)
-            binding = await _bind(ctl, 
+            binding = await _bind(ctl,
                 {"handoff": True, "handoff_from_stream_id": "alpha:old",
                  "_auth_context": {"token_verified": True, "stream_id": "alpha:old"}}, "alpha", "new")
             await store.open_session("alpha", "new", role="lead", **binding)
@@ -71,7 +71,7 @@ def _incident(principal_self):
 
 
 async def _handoff(ctl, store, source, target):
-    binding = await _bind(ctl, 
+    binding = await _bind(ctl,
         {"handoff": True, "handoff_from_stream_id": f"alpha:{source}",
          "_auth_context": {"token_verified": True, "stream_id": f"alpha:{source}"}}, "alpha", target)
     await store.open_session("alpha", target, role="lead", **binding)
@@ -114,13 +114,13 @@ def test_context_child_and_forged_caller_gain_no_release(tmp_path, monkeypatch):
             await store.open_session("alpha", "lead", role="lead", assigned_spec_id=IDS[0],
                                      spec_ids=IDS[:2], spec_binding_provenance=_incident("alpha:lead")[:2])
             # A child spawned without its own ids inherits context only.
-            context = await _bind(ctl, 
+            context = await _bind(ctl,
                 {"parent_stream_id": "alpha:lead",
                  "_auth_context": {"token_verified": True, "stream_id": "alpha:lead"}}, "alpha", "child")
             assert {g["provenance"] for g in context["spec_binding_provenance"]} == {"parent_inherited"}
             assert release_ids({**context, "role": "lead", "host": "alpha", "session_name": "child"}) == set()
             # An explicit split commission names the authenticated parent; a forged caller field is ignored.
-            split = await _bind(ctl, 
+            split = await _bind(ctl,
                 {"spec_ids": [IDS[1]], "role": "lead", "parent_stream_id": "alpha:lead", "caller_stream_id": "alpha:forged",
                  "from_stream_id": "alpha:forged",
                  "_auth_context": {"token_verified": True, "stream_id": "alpha:lead"}}, "alpha", "split")
@@ -128,7 +128,7 @@ def test_context_child_and_forged_caller_gain_no_release(tmp_path, monkeypatch):
             assert (grant["granting_principal"], grant["grantor_class"]) == ("alpha:lead", "parent")
             assert release_ids({**split, "role": "lead", "host": "alpha", "session_name": "split"}) == {IDS[1]}
             # Unauthenticated requests cannot commission release.
-            bare = await _bind(ctl, 
+            bare = await _bind(ctl,
                 {"spec_ids": [IDS[2]], "caller_stream_id": "operator"}, "alpha", "bare")
             assert bare["spec_binding_provenance"][0]["grantor_class"] == "unauthenticated"
             assert release_ids({**bare, "role": "lead", "host": "alpha", "session_name": "bare"}) == set()
