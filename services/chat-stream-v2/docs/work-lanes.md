@@ -1019,7 +1019,9 @@ reminder. An early end keeps the row, sets `ended_at`, `ended_reason` and moves
 | A `blocked_by` item open at registration is now completed or deprecated | Item tracking pass |
 | The Next action is empty | Item tracking pass |
 
-An unavailable index or stale observation never ends or validates a wait.
+An unavailable index or stale observation never ends or validates a wait, and a
+wait on an item that is not blocked holds nothing: tracking, fleet checks and the
+brief defer or count it only while the shared verdict reads `waiting`.
 
 The lane projection derives each member's `expected_wait` (`state` is
 `waiting`, `due`, `ended`, `question` or `unverified`; `until` and
@@ -1029,16 +1031,22 @@ existing field raw: a goal `wait` (`items`, `next_check`) and detail `waiting`
 count, `view_pos`, `goal_view_classes` and `goal_view_road` with the letter `x`
 for a goal whose unfinished members all wait, five `goal_view_counts` (moving,
 blocked, queued, done, waiting), a lane `waiting` object (`items`, `next_check`,
-and `activity` that reads `waiting` when the waits alone made the lane
-blocked) and `visibility_counts.waiting`. A valid wait is never a blocker in
+and `activity`: `waiting` when every unfinished member waits and nothing else
+blocks the lane, the ordinary activity for mixed work, otherwise the raw one)
+and `visibility_counts.waiting`. Clients read a blocked lane whose `waiting`
+activity is not `blocked` as waiting until its next check. A valid wait is never a blocker in
 the view class; a mixed goal keeps its place and shows its breakdown. View
 order keeps active goals in operator order, then all-waiting goals by earliest
-review, rank and ID, then finished and parked goals. Preview selection ranks
-all-waiting goals after queued goals and counts full membership before the cap.
+review, rank and ID, then finished and parked goals; `view_pos` and
+`goal_view_road` cover every goal, past the 64-goal cap of the raw road. Preview
+selection keeps actionable goals, then all-waiting goals by earliest review,
+then finished goals, and counts full membership before the cap. The wait states
+are detail-revision inputs, so inventory and detail read at one instant share a
+revision and an expiry changes it.
 Older readers keep `goal_classes`, `goal_road`, four `goal_counts`, `activity`
 and the raw blocked counts. A member's `shipped` fact passes through unchanged
 when the release item supplies it. The brief adds the expected-wait count, the
-next check and the waits returned for review.
+next check, the waits returned for review and those it cannot verify.
 
 Rollback: an older daemon reads expected rows as ordinary deferrals, so a due
 date stays actionable at its time. Restore older clients first, keep the rows,
