@@ -33,6 +33,102 @@ Delivered evidence must be a publication of the same composite newer than the so
 
 An `owed:<id>` proactive reference is allowed on result, problem, reminder and other notes. A reference alone does not close anything.
 
+## Work links
+
+`PENTACLE_ASSISTANT_WORK_LINKS_ENABLED` (default off) is the single rollout
+setting for work links. It is independent of `PENTACLE_ASSISTANT_OWES_REQUIRED`.
+The readers below run either way; only the writes, refusals and prompts
+described here need it.
+
+**Declaring at opening.** With the setting on, every new promise is classified
+once and the choice is kept beside it in `v2_assistant_owed_work`. It is work
+unless the desk declares otherwise:
+
+- `--owes-spec <spec-id>` (repeatable) links a spec that must be accepted.
+- `--owes-shipped <spec-id>` (repeatable) links a spec that needs only its
+  verified shipment.
+- `--owes-message-only` declares a promise that needs no work. It cannot carry
+  links.
+
+The same choices apply to a single final, a reply-set final of any size, a
+proactive result note, `send-file`, and a recovered opening with
+`agent-orch assistant owed open --spec-id … --shipped-spec-id … | --message-only`,
+including on an acknowledgment key. Links are canonical spec IDs, each named
+once, up to 20. A malformed or repeated ID refuses the whole publication. A
+well-formed ID that the work index does not know is kept and shown as missing
+so the reply is never delayed. A work promise without links, including one
+given only `--owes-lane`, opens as an **unlinked exception** that the brief
+shows as needing links. The lane is kept on the row for audit; it is never a
+link. Acknowledgments, `--owes none` and private task reminders never create
+work.
+
+The opening declaration is immutable. An identical retry of a publication
+replays. A retry with a changed link set or declaration conflicts and rolls
+back. A publication made before the setting existed replays with its original
+single `--owes-spec` and no conflict. With the setting off, one spec behaves as
+before, and multiple specs, `--owes-shipped` or `--owes-message-only` refuse
+with `assistant_owed_links_disabled`. The command line sends one spec as a
+string so an older daemon reads it unchanged.
+
+**Progress is derived on read.** Each active link reads the work index on
+every request: `met` (completed, or for a shipped link a verified deployment in
+the handoff change's release outcomes), `open`, `parked`, `dropped`
+(deprecated), `missing` (unknown, missing or ambiguous) or `unknown` (stale
+observation, unavailable index or unavailable release record). Uncertain data
+is never met. The promise is `met` when every active link is met, `attention`
+when any link is dropped or missing, `unknown`, `parked` when every unmet link
+is parked, otherwise `open`; message-only promises read `message` and links-less
+work `unlinked`. `show` and `list` add `commitment`, `links`, `progress` and
+`met` to classified items; unclassified legacy items are unchanged.
+
+**Parking.** An item is parked by the blocked item's `parked:` Tracking
+declaration, a `backlog` Status beginning “Set aside” (work/README.md), or a
+park of its goal or of every lane it belongs to. Ordinary backlog and free text
+never park. An item with another active lane stays visible there. A parked link
+leaves the active list without cancelling the promise; an unpark is just a new
+observation.
+
+**Settlement.** The rules hold for classified work whatever the setting, so a
+rollback keeps its protection. A work promise, linked or not, refuses `--void`
+(`assistant_owed_void_refused`). A delivered close, by `--closes` on a final or
+result note or by `owed close --delivered-by`, needs every active link met
+(`assistant_owed_work_unmet` lists each link). A prior verified publication may
+be cited without sending again. An operator withdrawal or supersession settles
+it as before. Message-only and legacy items keep the earlier rules.
+
+**Corrections.** `agent-orch assistant owed relink <id> --reason "<20-300
+characters>" [--by-message <id>]` records a correction in
+`v2_assistant_owed_link_events` with the before and after link sets, actor and
+reason. `--add-spec-id`/`--add-shipped-spec-id` add links and `--drop-spec-id`
+ends one; dropping and adding together marks the old link `replaced`. An exact
+replay is a no-op. An unclassified legacy item is reconciled explicitly with
+`--work` (and links) or `--message-only`; nothing is reclassified
+automatically. A classified commitment cannot change; withdraw or supersede it
+with operator evidence instead. Relinking needs the setting.
+
+**Prompts.** With the setting on, the existing outbox pass sends the bound desk
+one **result** prompt through the `owed_due` kind when the last link requirement
+is met, and one **relink** prompt when a link becomes dropped or missing, even
+while sibling links are unfinished. Each prompt has its own episode
+(`link:<owed-id>:<kind>:<signature>`), so a delivered deadline notice never
+swallows it and it never marks the deadline delivered. The signature is the
+link set, so a delivered prompt is not repeated after a reopen, a restart, a
+rebind or a handoff; a handoff carries a pending prompt under its original id.
+A lost delivery callback is reconciled from the outbox. The desk delivers the
+result itself and closes the promise with `--closes`.
+
+**The generated queue.** `agent-orch assistant owed queue [--group G]` returns
+every nonterminal spec in the work index once, in the groups attention,
+active, ready, backlog, waiting and parked, with its lanes, live assigned
+leads, priority rank, open questions, expected wait and linked promises. The
+counts cover every row before any preview, `unmapped` counts specs in no lane,
+and `promises` lists every open item with its progress. Attention holds
+unknown or missing observations, shipped items still awaiting closure, open
+operator questions, and expected waits that are due, ended or unverified.
+Waiting holds valid expected waits. An unavailable question reader is reported
+as `questions_available: false`, never as zero questions. The read runs on the
+feature reader and does not take the writer.
+
 ## Due delivery and switch
 
 Each outbox pass queues an overdue open item for the currently bound desk. The durable notice identity includes item, recipient and generation. Its guard retires stale recipients and closed items. Successful delivery records `due_notice_at`; tick also reconciles durable outbox completions if a process stopped before the delivery callback. With no binding, nothing is queued. These notices bypass the digest but retain normal outbox delivery safety.
@@ -90,5 +186,13 @@ The reminder is resolved from the message's reply target: a reply to a nudge map
 ## Validation and release boundary
 
 Unit tests cover transactional open/close, replay, authorization, evidence, archived messages, refs, due state and a prior-release reader. `tests/test_owed_followup.py` runs the follow-up cases on a virtual clock over 30 days: all three choices, restart collapse, handoff, edits, pause, snooze, cancellation at dispatch, both daylight-saving transitions, stale receipts, callback loss, wrong-recipient and private-text checks, and a reply of done to the actual nudge that stops the next day's send. Socket smoke tests run an isolated daemon child with the actual server/store/outbox/CLI and a synthetic provider, covering publish and send-file. They require the repository's isolated tmux test namespace even though no model is invoked.
+
+`tests/test_assistant_owed_links.py` covers declarations, the rollout setting
+and rollback, settlement, prompts across handoff, rebind and a lost callback,
+each parking signal, the queue and a sanitized replay of the four incidents
+that motivated it. `tests/test_assistant_owed_links_socket.py` runs an isolated
+daemon for a group above 16 inputs across restart, an acknowledgment recovered
+once with links, partial finals, a concurrent arrival, a ledger outage and one
+synthetic result delivered to the bound desk.
 
 This source change does not enable the switch, create or change a live reminder or setting, publish guidelines, migrate live records or authorize deployment. The new tables are created empty on start. Rollback leaves the additive table unread and preserves all existing row shapes; disabling the switch removes its sole new mandatory-field refusal.

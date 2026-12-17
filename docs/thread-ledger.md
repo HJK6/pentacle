@@ -101,7 +101,9 @@ same alert episode as recovered. A clean boot sends nothing.
 
 A lane timeline includes entries with a live lane tag and those with live
 goal tags for that lane. The brief shows member counts, open owed items,
-open question cards and recent entries from storage. Its thread section
+open question cards and recent entries from storage. An owed item counts once
+when its legacy spec or lane is in scope or when any of its active work links
+names a member. Its thread section
 includes up to five recent cards and answers and up to five ruling verdicts.
 
 The audit counts entries with no tag episodes under `never_tagged`, with

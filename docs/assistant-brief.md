@@ -6,7 +6,7 @@ No model, provider CLI, checkpoint file, or UI is involved. This is advisory
 state, not a durable delivery receipt or a substitute for owed-item evidence.
 
 The fixed section order is header, owed items, operator questions, advisor
-rulings, wakes, usage, windows, lanes, own children and commands. Each section
+rulings, work, wakes, usage, windows, lanes, own children and commands. Each section
 fails independently with `unavailable (<code>)`. Gatherers have a five-second
 budget; database lists use SQL caps/counts except the existing question and
 children APIs explicitly shared with their current callers. Lane summaries read
@@ -18,16 +18,32 @@ reported unavailable rather than silently miscounted. Provider usage uses the
 existing account readback API; no new provider or rollup calculation is added.
 
 The pure composer takes a supplied UTC timestamp and reason. It does not read
-a clock, database or file. It caps owed at 15, questions/rulings at 8 each,
+a clock, database or file. It caps owed at 15, questions/rulings at 8 each, work at 15,
 wakes at five armed plus five ended, usage at one line per pool, windows at eight per
 kind, lanes at 12 active/blocked and children at 10. Counts remain uncapped.
 The footer uses existing CLI readers, plus an explicit read-only SQLite command
 with a `<daemon-db>` placeholder for pending rulings, historical wakes and admission
 freezes, which have no complete existing CLI list. It never selects kv data.
 To fit 6000 UTF-8 bytes it removes individual item lines, from the end, in this
-order: seats, lanes, windows, usage, wakes, rulings, questions, owed. Headers,
+order: seats, lanes, windows, usage, wakes, work, rulings, questions, owed. Headers,
 section counts and commands remain. Long item fields are whitespace-normalized
 and clipped; omitted items can be read using the command footer.
+
+## Owed and work
+
+The owed header adds counts by kind: result ready, needs links, needs relink,
+work unknown, work parked, work, message only, unclassified and private
+reminder. Its lines list a result ready to deliver first, then items needing
+links, then the rest by due time, each with `met/total` and every link's
+outcome. Unclassified items are the legacy reconciliation group; they create no
+prompt.
+
+The work section is the generated queue described in
+[work links](assistant-owed-items.md#work-links): one row per nonterminal spec
+in the work index, attention first, then active, ready, backlog, waiting and
+parked. Its header counts every row before the preview and the specs in no
+lane; `agent-orch assistant owed queue` reads them all. An unavailable work
+index makes the section unavailable, never empty.
 
 ## Delivery and predecessors
 
