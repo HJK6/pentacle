@@ -151,8 +151,13 @@ def report(args):
         stem = f"pentacle__nightly_{job_name(args.job)}_{signature(args.job, args.row, args.primary_error)}"
         topic = stem.removeprefix("pentacle__")
         try:
-            response = command_json(args.publisher_cmd, "pentacle", topic, "--kind", "defect", "--title", f"{args.job}: {args.primary_error[:100]}",
-                                    "--summary", f"Scheduled {args.job} failed on {day}; row={args.row}; primary={args.primary_error}; receipt={path}", timeout=260)
+            job = job_name(args.job)
+            response = command_json(
+                args.publisher_cmd, "pentacle", topic, "--kind", "defect",
+                "--title", f"The nightly {job} finishes reliably",
+                "--summary", f"The scheduled {job} failed on {day}. The nightly receipt has the error and failing step.",
+                "--done-when", f"The scheduled {job} finishes without this failure.",
+                "--remaining-h", "1", "2", "4", timeout=260)
             record["publisher"] = response
             record["item"] = stem
         except Exception as exc:
