@@ -553,3 +553,49 @@ async def test_withdrawn_deployment_never_certifies_a_terminal_move(tmp_path, mo
         assert await current(await ticket(OTHER, "release", "deprecated", "5")) == (True, None)
     finally:
         f.store.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("assignment", [OTHER, ""])
+async def test_multi_item_done_is_not_a_completion_for_an_incidental_item(tmp_path, monkeypatch, assignment):
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    f = Fixture(tmp_path)
+    try:
+        await f.scan()
+        await _lead(f, "lead", [SPEC, OTHER], _commission(SPEC, OTHER))
+        await f.store.update_session("fixture", "lead", assigned_spec_id=assignment)
+        await f.seat("qa", role="qa")
+        await f.report("qa", "prior", qa_verdict="accept", target_sha="a" * 40)
+        f.clock += 1
+        subject = SPEC if assignment else OTHER
+        fields = dict(summary=f"Owner closeout for {subject}. The change is installed.")
+        await f.report("lead", "ordinary", **fields)
+        saved = await f.store.get_report("ordinary")
+        assert set(saved["provenance_qualified_spec_ids"]) == {SPEC, OTHER}
+        assert saved["usage_snapshot"]["attribution"]["spec_id"] == SPEC
+        assert (saved.get("status_freshness") or {}).get("spec_id") == (assignment or None)
+        await f.report("lead", "ordinary", **fields)
+        rows = await f.store.submit(lambda c: list(c.execute(
+            "SELECT spec_id,report_id FROM v2_work_item_latest_report")))
+        assert [tuple(row) for row in rows] == [(SPEC, "prior")]
+    finally:
+        f.store.stop()
+
+
+@pytest.mark.asyncio
+async def test_release_coverage_controls_latest_item_even_when_assigned_elsewhere(tmp_path, monkeypatch):
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    f = Fixture(tmp_path)
+    try:
+        await f.scan()
+        await _lead(f, "lead", [OTHER, SPEC], _commission(OTHER, SPEC))
+        await f.report("lead", "single", **_release(SHIP))
+        f.clock += 1
+        await f.report("lead", "both", **_release(SHIP, dict(SHIP, spec_id=OTHER)))
+        await f.report("lead", "review", **_release(
+            {"spec_id": OTHER, "outcome": "reviewed", "candidate": "abc1234"}))
+        rows = await f.store.submit(lambda c: list(c.execute(
+            "SELECT spec_id,report_id FROM v2_work_item_latest_report")))
+        assert [tuple(row) for row in rows] == [(SPEC, "single")]
+    finally:
+        f.store.stop()
