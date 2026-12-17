@@ -85,3 +85,40 @@ def test_edit_and_open_followup_flags(monkeypatch):
 def test_legacy_verbs_are_unchanged(monkeypatch):
     p = call(monkeypatch, 'open', '--label', 'result', '--message-id', 'input-a', '--due', '+2h')
     assert p == {'type': 'assistant.owed.open', 'composite_stream_id': 'local:assistant', 'label': 'result', 'message_id': 'input-a', 'due': '+2h'}
+
+
+def test_work_link_flags_keep_one_spec_a_string(monkeypatch):
+    seen=[];monkeypatch.setattr(cli,'_assistant_call',lambda a,p:seen.append(p) or 0)
+    base=['assistant','publish','--request-id','publish:d','--composite-stream-id','local:assistant','--dispatch-id','d',
+          '--reply-to-message-id','input-a','--publish-kind','prose','--response-state','final','--message','Result','--owes','result']
+    for tail in (['--owes-spec','spec_a__one'],['--owes-spec','spec_a__one','--owes-spec','spec_a__two','--owes-shipped','spec_a__three'],
+                 ['--owes-message-only']):
+        a=cli.build_parser().parse_args(base+tail);a.func(a)
+    assert seen[0]['owes_spec']=='spec_a__one' and 'owes_shipped' not in seen[0] and 'owes_kind' not in seen[0]
+    assert seen[1]['owes_spec']==['spec_a__one','spec_a__two'] and seen[1]['owes_shipped']==['spec_a__three']
+    assert seen[2]['owes_kind']=='message' and 'owes_spec' not in seen[2]
+
+
+def test_send_file_work_links(wire):
+    a=cli.build_parser().parse_args(['send-file','--upload-id','synthetic-upload','--to','local:assistant','--dispatch-id','dispatch-a',
+        '--reply-to-message-id','input-a','--publish-kind','prose','--owes','next','--owes-spec','spec_a__one','--owes-shipped','spec_a__two'])
+    assert cli.send_file(a)==0
+    assert wire[0][1]['owes_spec']=='spec_a__one' and wire[0][1]['owes_shipped']==['spec_a__two']
+
+
+def test_open_relink_and_queue(monkeypatch):
+    p=call(monkeypatch,'open','--label','result','--message-id','input-a','--spec-id','spec_a__one','--spec-id','spec_a__two',
+           '--shipped-spec-id','spec_a__three')
+    assert p['spec_id']==['spec_a__one','spec_a__two'] and p['shipped_spec_id']==['spec_a__three'] and 'commitment' not in p
+    p=call(monkeypatch,'open','--label','note','--message-id','input-a','--message-only')
+    assert p['commitment']=='message' and 'spec_id' not in p
+    p=call(monkeypatch,'open','--label','result','--message-id','input-a','--spec-id','spec_a__one')
+    assert p['spec_id']=='spec_a__one'
+    p=call(monkeypatch,'relink','owed-012345abcdef','--add-spec-id','spec_a__four','--drop-spec-id','spec_a__one',
+           '--reason','The automatic proposals spec was replaced by its successor')
+    assert (p['type'],p['owed_id'],p['add_spec_id'],p['drop_spec_id'])==('assistant.owed.relink','owed-012345abcdef',['spec_a__four'],['spec_a__one'])
+    p=call(monkeypatch,'relink','owed-012345abcdef','--work','--add-spec-id','spec_a__one','--reason','Reconciled from the source receipt message')
+    assert p['commitment']=='work'
+    with pytest.raises(SystemExit):cli.build_parser().parse_args(['assistant','owed','relink','owed-012345abcdef','--work','--message-only','--reason','x'*20])
+    p=call(monkeypatch,'queue','--group','attention')
+    assert p=={'type':'assistant.owed.queue','composite_stream_id':'local:assistant','group':'attention'}

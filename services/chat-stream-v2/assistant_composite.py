@@ -1784,7 +1784,7 @@ class AssistantComposite:
             "reply_to_message_id", "reply_to_question_id", "publish_kind", "message",
             "attachment_ids", "dashboard_link", "evidence_refs", "response_state", "reply_to_message_ids",
             "reply_set", "reply_subset", "note_type", "ref", "note_reason",
-            "owes", "owes_due", "owes_spec", "owes_lane", "closes",
+            "owes", "owes_due", "owes_spec", "owes_shipped", "owes_kind", "owes_lane", "closes",
         }
         if configured_primary:
             publish_fields.update(("tags", "none_reason"))
@@ -1981,7 +1981,8 @@ class AssistantComposite:
             reply_to_message_ids=reply_to_message_ids,
             reply_set=reply_set,
             defer_tag_filing=configured_primary and not ledger_ready, desk_binding=self.owed.binding,
-            owed_flags={k: msg[k] for k in ("owes", "owes_due", "owes_spec", "owes_lane", "closes") if k in msg},
+            owed_flags={k: msg[k] for k in ("owes", "owes_due", "owes_spec", "owes_shipped", "owes_kind", "owes_lane", "closes")
+                        if k in msg},
             owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
             thread_tags_enabled=primary, tags=msg.get("tags"), tags_present="tags" in msg,
             none_reason=msg.get("none_reason"), none_reason_present="none_reason" in msg,

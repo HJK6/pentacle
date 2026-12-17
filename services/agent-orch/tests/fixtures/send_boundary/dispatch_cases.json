@@ -1049,6 +1049,33 @@
     "not_applicable": null
   },
   {
+    "command": "assistant owed relink",
+    "argv": [
+      "assistant",
+      "owed",
+      "relink",
+      "fixture",
+      "--add-spec-id",
+      "spec_fixture__triage",
+      "--reason",
+      "fixture correction"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed queue",
+    "argv": [
+      "assistant",
+      "owed",
+      "queue"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "assistant guidance read",
     "argv": [
       "assistant",

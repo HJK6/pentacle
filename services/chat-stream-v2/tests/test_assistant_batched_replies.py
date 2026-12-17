@@ -22,7 +22,7 @@ GOAL = "goal:epic_example"
 
 
 @contextmanager
-def daemon(root, *, owes_required=True, ledger_fail=False):
+def daemon(root, *, owes_required=True, ledger_fail=False, extra_env=None):
     """Isolated strict primary daemon with the thread ledger and, by
     default, owed disclosure required. With
     ``ledger_fail`` the thread ledger boots unavailable (healthy routing), so
@@ -36,6 +36,7 @@ def daemon(root, *, owes_required=True, ledger_fail=False):
                PYTHONPATH=os.pathsep.join(map(str, (SERVICE, SERVICE.parent, CLI))))
     if owes_required:
         env["PENTACLE_ASSISTANT_OWES_REQUIRED"] = "1"
+    env.update(extra_env or {})
     argv = [sys.executable, str(SERVICE / "tests/helpers/owed_process.py"), str(root), "--ledger"]
     if ledger_fail:
         argv.append("--ledger-fail")
