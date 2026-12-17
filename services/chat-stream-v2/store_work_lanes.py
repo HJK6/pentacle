@@ -356,6 +356,17 @@ def _record_latest_report_conn(conn, report: dict) -> bool:
             or attribution.get("mode") != "exclusive_primary" or not spec_id):
         return False
     kind = {"accept": "review_passed", "reject": "review_failed"}.get(report.get("qa_verdict"), "reported_done")
+    if kind == "reported_done" and len(report.get("provenance_qualified_spec_ids") or ()) > 1:
+        # Assignment and usage describe the seat. Neither scopes an ordinary
+        # multi-item report. Release entries were validated at report ingest.
+        details = report.get("details")
+        release = details.get("release") if isinstance(details, dict) else None
+        if release:
+            if len(release) != 1 or release[0]["outcome"] not in ("deployed", "accepted"):
+                return False
+            spec_id = release[0]["spec_id"]
+        elif report.get("completion_kind") != "implementation_ready":
+            return False
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(report["created_at"]))
     return bool(conn.execute("INSERT INTO v2_work_item_latest_report (spec_id,kind,at,report_id) VALUES (?,?,?,?) "
         "ON CONFLICT(spec_id) DO UPDATE SET kind=excluded.kind,at=excluded.at,report_id=excluded.report_id "
