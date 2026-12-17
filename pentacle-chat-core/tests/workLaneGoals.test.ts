@@ -176,3 +176,38 @@ test('ten-goal shared fixture preserves complete road with eight selected record
     assert.equal(workLaneGoalRoad(value)!.length, 10);
   }
 });
+
+test('expected-wait view fields replace the shown letters, road, positions and counts; raw frames stay legacy', () => {
+  const until = '2027-01-08T19:00:00Z';
+  const second = { ...goal, goal_id: 'g_' + 'c'.repeat(24), rank: 18, state: 'not_started', done: 0, total: 1,
+    pos: 1, view_pos: 0, blocked: 1, waiting: 1, wait: { items: 1, next_check: until } };
+  const first = { ...goal, pos: 0, view_pos: 1 };
+  const wait = { state: 'waiting', until, reason: 'Comparison.', by: 'the operator', registered_at: '2026-12-16T19:00:00Z' };
+  const base = { ...raw, goals: [first, second], goals_total: 2, default_goal: undefined,
+    goal_classes: 'qb-', goal_road: 'qb', goal_counts: [0, 1, 1, 0],
+    members: [{ spec_id: 'spec_demo__fixture', goal_id: second.goal_id, status: 'blocked', expected_wait: wait,
+      shipped: { report_id: 'release-fixture' } }] };
+  const legacy = lane(base);
+  assert.equal(legacy.goal_classes, 'qb-');
+  assert.deepEqual(legacy.goal_counts, { moving: 0, blocked: 1, queued: 1, done: 0 });
+  assert.equal(legacy.waiting, undefined);
+  const shown = lane({ ...base, goal_view_classes: 'qx-', goal_view_road: 'xq', goal_view_counts: [0, 0, 1, 0, 1],
+    waiting: { items: 1, next_check: until, activity: 'waiting' } });
+  assert.equal(shown.goal_classes, 'qx-');
+  assert.equal(shown.goal_road, 'xq');
+  assert.deepEqual(shown.goals!.map(item => item.pos), [1, 0]);
+  assert.deepEqual(shown.goal_counts, { moving: 0, blocked: 0, queued: 1, done: 0, waiting: 1 });
+  assert.deepEqual(shown.waiting, { items: 1, next_check: until, activity: 'waiting' });
+  assert.deepEqual(shown.goals![1].wait, { items: 1, next_check: until });
+  assert.equal(shown.goals![1].waiting, 1);
+  assert.deepEqual(workLaneGoalClasses(shown)!.goals[second.goal_id], 'waiting');
+  const member = shown.progress!.members[0];
+  assert.deepEqual(member.expected_wait, wait);
+  assert.deepEqual(member.shipped, { report_id: 'release-fixture' });
+  // An invalid view set never half-applies.
+  const invalid = lane({ ...base, goal_view_classes: 'qz-', goal_view_road: 'xq', goal_view_counts: [0, 0, 1, 0, 1] });
+  assert.equal(invalid.goal_classes, 'qb-');
+  assert.equal(invalid.goal_road, 'qb');
+  const badWait = lane({ ...base, members: [{ ...base.members[0], expected_wait: { state: 'snoozed', until } }] });
+  assert.equal(badWait.progress!.members[0].expected_wait, undefined);
+});

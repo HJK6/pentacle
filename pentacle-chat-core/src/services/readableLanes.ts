@@ -1,15 +1,15 @@
 import type { LaneViewDefaultGoal as WorkLaneDefaultGoal, LaneViewLane as WorkLane, LaneViewMember as WorkLaneMember } from '../types/laneViewTypes';
 
-export type GoalClass = 'working' | 'moving' | 'blocked' | 'queued' | 'done';
+export type GoalClass = 'working' | 'moving' | 'blocked' | 'queued' | 'done' | 'waiting';
 export type LaneClass = 'parked' | 'paused' | 'working' | 'moving' | 'idle';
 export type GoalPosition = 'next' | 'later';
-export type GoalDot = 'done' | 'working' | 'moving' | 'blocked' | GoalPosition;
-export type ItemKind = 'done' | 'needs' | 'working' | 'in_progress' | 'blocked' | 'next' | 'later';
+export type GoalDot = 'done' | 'working' | 'moving' | 'blocked' | 'waiting' | GoalPosition;
+export type ItemKind = 'done' | 'needs' | 'working' | 'in_progress' | 'blocked' | 'next' | 'later' | 'waiting';
 export type RoadGoal = WorkLaneDefaultGoal & { goal_id: string | null; title: string; rank: number; pos?: number; parked_at?: string };
 /** One stop of a lane's road. `number` counts unfinished goals; `position` is set only for goals nobody has started. */
 export type RoadStop = { goal: RoadGoal; goalClass: GoalClass; isDefault: boolean; number: number | null; position: GoalPosition | null };
 export type StopWord = { text: string; tone?: 'yellow' | 'green' };
-const classes: Record<string, GoalClass> = { w: 'working', m: 'moving', b: 'blocked', q: 'queued', d: 'done' };
+const classes: Record<string, GoalClass> = { w: 'working', m: 'moving', b: 'blocked', q: 'queued', d: 'done', x: 'waiting' };
 const DEFAULT_RANK = Number.MAX_SAFE_INTEGER;
 
 export function readableGoalClass(goal: WorkLaneDefaultGoal, letter?: string, legacyInventory = false): GoalClass {
@@ -20,7 +20,9 @@ export function readableGoalClass(goal: WorkLaneDefaultGoal, letter?: string, le
   if (goal.moving !== undefined && goal.blocked !== undefined && goal.working !== undefined) {
     if (goal.working) return 'working';
     if (goal.moving > 0) return 'moving';
-    if (goal.blocked > 0) return 'blocked';
+    // A valid expected wait is never a blocker; a goal whose open work all waits is Waiting.
+    if (goal.waiting && goal.total - goal.done === goal.waiting) return 'waiting';
+    if (goal.blocked - (goal.waiting ?? 0) > 0) return 'blocked';
     return 'queued';
   }
   return goal.state === 'in_progress' ? 'moving' : goal.state === 'done' && goal.total > 0 ? 'done' : 'queued';
@@ -52,7 +54,7 @@ export function readableRoad(lane: WorkLane, { legacy = false, defaultGoal = lan
   const before = (at: number, waiting: boolean) => [...road!.slice(0, at)].filter(l => l !== 'd' && (!waiting || l === 'b' || l === 'q')).length;
   let open = 0, waiting = 0;
   return goals.map(g => {
-    const done = g.goalClass === 'done', started = g.goalClass === 'working' || g.goalClass === 'moving';
+    const done = g.goalClass === 'done', started = g.goalClass === 'working' || g.goalClass === 'moving' || g.goalClass === 'waiting';
     const at = road !== undefined ? (g.isDefault ? road.length : g.goal.pos) : undefined;
     const number = done ? null : at !== undefined ? before(at, false) + 1 : ++open;
     const ahead = done || started ? null : at !== undefined ? before(at, true) : waiting++;
@@ -71,7 +73,7 @@ export function readableDots(lane: WorkLane, road = readableRoad(lane, { legacy:
     return { dots: road.map(readableDot), more: Math.max(0, (lane.goals_total ?? sent) - sent) };
   }
   let waiting = 0;
-  const dots: GoalDot[] = [...lane.goal_road].map(l => l === 'd' || l === 'w' || l === 'm' ? classes[l] as GoalDot
+  const dots: GoalDot[] = [...lane.goal_road].map(l => l === 'd' || l === 'w' || l === 'm' || l === 'x' ? classes[l] as GoalDot
     : l === 'b' ? (waiting++, 'blocked') : waiting++ === 0 ? 'next' : 'later');
   const def = road.find(stop => stop.isDefault);
   return { dots: def ? [...dots, readableDot(def)] : dots, more: 0 };
@@ -92,6 +94,8 @@ export function readableLaneClass(lane: WorkLane, working = false): LaneClass {
 export function readableLaneWord(lane: WorkLane): string | null {
   if (lane.parked) return null;
   if (lane.activity === 'waiting_on_dot') return `waiting on ${lane.external?.label ?? 'Dot'}`;
+  // A valid wait is the only blocker unless the daemon says one remains; mixed work keeps its own activity there.
+  if (lane.activity === 'blocked' && lane.waiting?.activity && lane.waiting.activity !== 'blocked') return `waiting until ${readableDay(lane.waiting.next_check)}`;
   return lane.activity === 'blocked' ? 'blocked' : null;
 }
 
@@ -159,6 +163,7 @@ const itemStageWords = new Map([
 
 export function readableItemStage(member: WorkLaneMember): string | null {
   if (member.lead_seat) return 'In progress';
+  if (readableWaiting(member)) return 'Waiting';
   return itemStageWords.get(member.status ?? '') ?? null;
 }
 
@@ -172,11 +177,16 @@ export function readableItemKind(member: WorkLaneMember): ItemKind {
   if (member.status === 'completed') return 'done';
   if (member.external?.some(entry => entry.state === 'working')) return 'working';
   if (member.seats?.some(s => s.activity === 'working')) return 'working';
+  if (readableWaiting(member)) return 'waiting';
   if (member.status === 'blocked') return 'blocked';
   if (['ready_for_dev', 'analysis', 'in_progress', 'needs_qa'].includes(member.status ?? '')) return 'next';
   return 'later';
 }
-export const ITEM_KIND_ORDER: readonly ItemKind[] = ['needs', 'working', 'in_progress', 'blocked', 'next', 'later', 'done'];
+/** A blocked item whose expected wait the daemon still holds valid; any other wait state stays Blocked. */
+export function readableWaiting(member: WorkLaneMember) {
+  return member.status === 'blocked' && member.expected_wait?.state === 'waiting';
+}
+export const ITEM_KIND_ORDER: readonly ItemKind[] = ['needs', 'working', 'in_progress', 'blocked', 'next', 'later', 'waiting', 'done'];
 export function readableItemOrder<M extends WorkLaneMember>(members: M[]) {
   return members.filter(m => !readableDeprecated(m)).map((member, i) => ({ member, kind: readableItemKind(member), i }))
     .sort((a, b) => ITEM_KIND_ORDER.indexOf(a.kind) - ITEM_KIND_ORDER.indexOf(b.kind) || a.i - b.i);
@@ -200,8 +210,10 @@ export function readableStopWord(stop: RoadStop, { expanded = false, needsYou = 
   }
   if (goal.total === 0) return { text: 'no items yet' };
   if (stop.goalClass === 'working' || stop.goalClass === 'moving') return { text: `in progress · ${dt}` };
-  if (stop.goalClass === 'blocked') return { text: goal.blocked !== undefined ? `${goal.blocked} blocked · ${dt}` : `blocked · ${dt}`, tone: 'yellow' };
-  return { text: `${stop.position ?? 'later'} · ${dt}` };
+  if (stop.goalClass === 'waiting') return { text: `waiting until ${readableDay(goal.wait?.next_check) ?? 'review'} · ${dt}` };
+  const waits = goal.waiting ? ` · ${goal.waiting} waiting` : '';
+  if (stop.goalClass === 'blocked') return { text: goal.blocked !== undefined ? `${goal.blocked - (goal.waiting ?? 0)} blocked${waits} · ${dt}` : `blocked · ${dt}`, tone: 'yellow' };
+  return { text: `${stop.position ?? 'later'}${waits} · ${dt}` };
 }
 
 export function readableAge(at: string | null | undefined, now = Date.now()): string | null {
@@ -223,11 +235,16 @@ function readableExternalEntry(member: WorkLaneMember) {
 }
 /** The only sentence shown on a small (Later or Done) row. */
 export function readableQueuedLine(member: WorkLaneMember): string | null {
+  if (readableWaiting(member) && !(member.open_questions?.count ?? 0)) return `Waiting until ${readableDay(member.expected_wait!.until)}`;
   if (member.status === 'blocked' || (member.open_questions?.count ?? 0) > 0) return null;
   const entry = readableExternalEntry(member);
   return entry?.state === 'queued' ? `Waiting for ${entry.label}` : null;
 }
 export function readableSentence(member: WorkLaneMember): string | null {
+  if (readableWaiting(member)) {
+    return [`Waiting until ${readableDay(member.expected_wait!.until)}.`, member.expected_wait!.reason,
+      member.next_line ? `Next check: ${member.next_line}` : null].filter(Boolean).join(' ');
+  }
   if (member.status === 'blocked') return member.blocked_line || null;
   if ((member.open_questions?.count ?? 0) > 0) return 'Waiting on your answer.';
   return readableQueuedLine(member) ?? (member.status_line || null);

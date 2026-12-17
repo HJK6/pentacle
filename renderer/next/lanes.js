@@ -20,6 +20,7 @@ const {
   readableSeatCount,
   readableSentence,
   readableStopWord,
+  readableWaiting,
 } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
 const { readableLaneSections } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
 const { countsTuple, laneEntries, laneInputs } = require('./lanes_input');
@@ -36,6 +37,7 @@ const SECTION_ORDER = [
   { kind: 'blocked', label: 'Blocked', limit: 6 },
   { kind: 'next', label: 'Next up', limit: 6 },
   { kind: 'later', label: 'Later', limit: 6 },
+  { kind: 'waiting', label: 'Waiting', limit: 6 },
   { kind: 'done', label: 'Done', limit: 8 },
 ];
 
@@ -44,6 +46,7 @@ const MEMBER_KIND_LABELS = {
   working: 'Working',
   next: 'Queued next',
   later: 'Queued later',
+  waiting: 'Waiting',
 };
 
 const ICONS = {
@@ -98,7 +101,14 @@ function readReply(read) {
 }
 
 function detailGoals(reply) {
-  return asArray(reply && (reply.projection && reply.projection.goals || reply.goals || reply.lane && reply.lane.goals));
+  const goals = asArray(reply && (reply.projection && reply.projection.goals || reply.goals || reply.lane && reply.lane.goals));
+  // With a valid wait the reply carries view positions; show them as the inventory parser does.
+  return detailViewClasses(reply) ? goals.map(goal => Number.isSafeInteger(goal.view_pos) ? { ...goal, pos: goal.view_pos } : goal) : goals;
+}
+
+function detailViewClasses(reply) {
+  const value = reply && reply.projection && reply.projection.goal_view_classes;
+  return typeof value === 'string' && /^[dwmbqx]*[dwmbqx-]$/.test(value) ? value : null;
 }
 
 function detailMembers(reply) {
@@ -110,7 +120,7 @@ function detailDefaultGoal(reply) {
 }
 
 function detailGoalClasses(reply) {
-  const value = reply && (reply.projection && reply.projection.goal_classes || reply.goal_classes);
+  const value = detailViewClasses(reply) || reply && (reply.projection && reply.projection.goal_classes || reply.goal_classes);
   return typeof value === 'string' ? value : null;
 }
 
@@ -124,7 +134,7 @@ function goalLetter(lane, index) {
 }
 
 function classLetter(goalClass) {
-  return ({ done: 'd', working: 'w', moving: 'm', blocked: 'b', queued: 'q' })[goalClass] || 'q';
+  return ({ done: 'd', working: 'w', moving: 'm', blocked: 'b', queued: 'q', waiting: 'x' })[goalClass] || 'q';
 }
 
 function completeGoalClasses(lane, goals, defaultGoal, reply) {
@@ -245,11 +255,18 @@ function orderStops(lane, goals, defaultGoal, reply) {
   return stops;
 }
 
+/** Blocked items shown for a goal: the raw wire count less its valid waits, which the daemon counts in both. */
+function shownBlocked(goal) {
+  const blocked = Number.isFinite(Number(goal.blocked)) ? Math.max(0, Number(goal.blocked)) : 0;
+  const waiting = Number.isFinite(Number(goal.waiting)) ? Math.max(0, Number(goal.waiting)) : 0;
+  return Math.max(0, blocked - waiting);
+}
+
 function progressFor(goal, detailHeld) {
   if (!detailHeld || !goal || !Number.isFinite(Number(goal.done)) || !Number.isFinite(Number(goal.total))) return null;
   const total = Math.max(0, Number(goal.total));
   const done = Math.min(total, Math.max(0, Number(goal.done)));
-  const blocked = Number.isFinite(Number(goal.blocked)) ? Math.min(Math.max(0, Number(goal.blocked)), total - done) : 0;
+  const blocked = Math.min(shownBlocked(goal), total - done);
   return {
     done,
     total,
@@ -339,7 +356,7 @@ function laneDetailView(lane, reads, questions, now, expanded, inventory) {
         : previewMembers(lane).some(member => member.goal_id === goalId && Number(member.open_questions && member.open_questions.count || 0) > 0)),
       parkedAt: detailHeld ? stop.goal.parked_at : null,
       progress: progressFor(stop.goal, detailHeld),
-      blockedCount: detailHeld && Number(stop.goal.blocked) > 0 ? Math.min(Number(stop.goal.blocked), Math.max(0, Number(stop.goal.total || 0) - Number(stop.goal.done || 0))) : 0,
+      blockedCount: detailHeld && shownBlocked(stop.goal) > 0 ? Math.min(shownBlocked(stop.goal), Math.max(0, Number(stop.goal.total || 0) - Number(stop.goal.done || 0))) : 0,
       members: goalMembers,
       sections: isDefault && membersComplete
         ? memberSections(goalMembers, expanded, `goal:${lane.lane_id}:default`, questions, now)
@@ -465,6 +482,11 @@ function specDetailView(lane, route, reads, questions, now) {
     now: member && member.status_line || null,
     youSaid,
     blocked: !youSaid && member && member.blocked_line || null,
+    waiting: member && readableWaiting(member)
+      ? `Until ${readableDay(member.expected_wait.until)} · ${member.expected_wait.reason}` : null,
+    waitReturned: member && member.expected_wait && !readableWaiting(member)
+      ? `Wait ${member.expected_wait.state} · was until ${readableDay(member.expected_wait.until)} · ${member.expected_wait.reason}` : null,
+    shipped: member && member.shipped ? String(member.shipped.report_id || 'Verified') : null,
     next: member && member.next_line || null,
     shortLines: !detailHeld && member ? [member.status_line, member.next_line].filter(Boolean) : [],
     criteriaLeft: criteria.filter(item => item.disposition === 'open'),
@@ -772,6 +794,14 @@ function appendSpecFacts(doc, body, model, questions, addUnmount) {
     const fact = el(doc, 'div', 'next-lanes-fact', body);
     const label = el(doc, 'span', 'next-lanes-fact-label', fact); label.textContent = 'Now';
     const value = el(doc, 'span', 'next-lanes-fact-value', fact); value.textContent = model.now;
+  }
+  // An expected wait shows beside the raw Blocked reason; a returned wait reads as attention.
+  for (const [key, name, attention] of [['waiting', 'Waiting', false], ['waitReturned', 'Review', true], ['shipped', 'Shipped', false]]) {
+    if (!model[key]) continue;
+    const fact = el(doc, 'div', `next-lanes-fact${attention ? ' next-lanes-fact-attention' : ''}`, body);
+    fact.dataset.testid = `next-lanes-fact-${key}`;
+    const label = el(doc, 'span', 'next-lanes-fact-label', fact); label.textContent = name;
+    const value = el(doc, 'span', 'next-lanes-fact-value', fact); value.textContent = model[key];
   }
   if (questions && typeof questions.mountYouSaid === 'function') {
     if (!model.youSaid && model.blocked) {

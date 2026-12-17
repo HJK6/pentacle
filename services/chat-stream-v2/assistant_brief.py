@@ -138,12 +138,19 @@ class Brief:
         rows = await self.rows("SELECT * FROM v2_assistant_composite_lanes WHERE work_state IN ('active','blocked') AND parked_at IS NULL ORDER BY CASE work_state WHEN 'blocked' THEN 0 ELSE 1 END,updated_at DESC,lane_id LIMIT 12")
         from work_lanes_projection import project_lanes, session_presence, server_order
         projected = server_order(project_lanes(rows, session_presence(self.server.sessions), utc(now)))[:12]
-        lines = []
+        from work_expected_waits import SUMMARY_SQL, summary
+        waits = summary(await self.rows(SUMMARY_SQL), utc(now))
+        # Returned waits are actionable, so they lead; pending ones only show in the count.
+        lines = [f"  wait {'ended' if w['ended_at'] else 'due'} {clip(w['spec_id'])} at {clip(w['until_at'])} {clip(w['ended_reason'] or w['reason'])}"
+                 for w in waits['returned_rows'][:3]]
         for r in projected:
             lead = r.get('lead') or {}
             presence = lead.get('presence') or {}
             lines.append(f"  {clip(r['title'])} {r['state']} lead={clip(lead.get('stream_id'))} presence={clip(presence.get('capture_liveness'))} online={bool(presence.get('online'))} blocker={clip(r['blocker'])}")
-        return Section(f"Lanes: {totals.get('active',0)+totals.get('blocked',0)} active/blocked; {totals.get('paused',0)} paused; {parked} parked", lines)
+        return Section(f"Lanes: {totals.get('active',0)+totals.get('blocked',0)} active/blocked; {totals.get('paused',0)} paused; {parked} parked"
+                       + (f"; waits: {waits['waiting']}{'+' if waits['capped'] else ''} expected" + (f" (next check {waits['next_check']})" if waits['next_check'] else "")
+                          + f", {waits['returned']} returned for review" + (f", {waits['unverified']} unverified" if waits['unverified'] else "")
+                          if waits['waiting'] or waits['returned'] or waits['unverified'] else ""), lines)
 
     async def seats(self,binding,now):
         rows=await self.store.children_of(binding.get('stream_id')) if binding.get('stream_id') else []

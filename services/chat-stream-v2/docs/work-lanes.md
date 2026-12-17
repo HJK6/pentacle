@@ -982,6 +982,76 @@ unverified blocked cause from any notice it rebuilds for another verified cause.
 Missed intervals coalesce. Retries retain the original tell ID, and possible
 input stays bound to its original generation for delivery proof.
 
+### Expected waits
+
+An expected wait is a scheduled observation on a blocked item, such as a
+30-day comparison. It reuses the item's `v2_work_item_deferrals` row with the
+nullable columns `wait_kind='expected'`, `registered_at`, `blocked_by_open`,
+`ended_at` and `ended_reason`. Rows without `wait_kind` stay ordinary reminder
+deferrals with their 14-day cap; nothing infers a wait from prose or migrates
+old rows. `work_expected_waits.py` holds the one validity verdict that item
+tracking, the lane projection, fleet checks, the brief and the CLI read.
+
+Register with `agent-orch work defer <spec> --until <time> --reason <text>
+--expected-wait`. The operator, the bound desk or the item's bound lane lead may
+register. The item must be a fresh blocked observation with a nonempty Next
+action (the next check) and a recipient: its lane lead, or the desk. The time
+must carry an offset and fall within 60 days. Plain `defer` refuses to replace
+an expected wait (`work_deferral_expected_wait`). `--renew` replaces it after
+the registrant reviews the evidence and records the new reason and date in
+Tracking. Once the time has passed, renewal is refused
+(`work_deferral_review_pending`) until the due review for that exact occurrence
+has a delivered notice, and the original row stays unchanged. `--clear` and a
+move out of blocked delete the row as before, so a reopened item never
+resurrects an old wait. A failed registration leaves the item Blocked and the
+CLI prints the retry command.
+
+While valid, the wait holds `blocked_idle` like a reminder and needs no seat.
+At the due time the existing cause returns the item to its lane lead, or the
+desk, with the reason and the renew command, then repeats as any unresolved
+reminder. An early end keeps the row, sets `ended_at`, `ended_reason` and moves
+`until_at` to the end time, so the same path returns the item at once:
+
+| Early end | Written by |
+| --- | --- |
+| An accepted `error` or `aborted` report scoped to the item (exclusive attribution or one qualified spec), created after registration | Report ingest |
+| An open operator question for the item | Item tracking pass |
+| A `blocked_by` item open at registration is now completed or deprecated | Item tracking pass |
+| The Next action is empty | Item tracking pass |
+
+An unavailable index or stale observation never ends or validates a wait, and a
+wait on an item that is not blocked holds nothing: tracking, fleet checks and the
+brief defer or count it only while the shared verdict reads `waiting`.
+
+The lane projection derives each member's `expected_wait` (`state` is
+`waiting`, `due`, `ended`, `question` or `unverified`; `until` and
+`registered_at` are whole-second UTC with `Z`). Only `waiting` counts. While a
+lane has a valid wait the projection adds parallel fields and leaves every
+existing field raw: a goal `wait` (`items`, `next_check`) and detail `waiting`
+count, `view_pos`, `goal_view_classes` and `goal_view_road` with the letter `x`
+for a goal whose unfinished members all wait, five `goal_view_counts` (moving,
+blocked, queued, done, waiting), a lane `waiting` object (`items`, `next_check`,
+and `activity`: `waiting` when every unfinished member waits and nothing else
+blocks the lane, the ordinary activity for mixed work, otherwise the raw one)
+and `visibility_counts.waiting`. Clients read a blocked lane whose `waiting`
+activity is not `blocked` as waiting until its next check. A valid wait is never a blocker in
+the view class; a mixed goal keeps its place and shows its breakdown. View
+order keeps active goals in operator order, then all-waiting goals by earliest
+review, rank and ID, then finished and parked goals; `view_pos` and
+`goal_view_road` cover every goal, past the 64-goal cap of the raw road. Preview
+selection keeps actionable goals, then all-waiting goals by earliest review,
+then finished goals, and counts full membership before the cap. The wait states
+are detail-revision inputs, so inventory and detail read at one instant share a
+revision and an expiry changes it.
+Older readers keep `goal_classes`, `goal_road`, four `goal_counts`, `activity`
+and the raw blocked counts. A member's `shipped` fact passes through unchanged
+when the release item supplies it. The brief adds the expected-wait count, the
+next check, the waits returned for review and those it cannot verify.
+
+Rollback: an older daemon reads expected rows as ordinary deferrals, so a due
+date stays actionable at its time. Restore older clients first, keep the rows,
+and keep the legacy blocked fields until every accepted review has a reader.
+
 For diagnosis, read `tools/work_tracking_counts.sql` on a read-only connection
 to the daemon store. Each alert row counts distinct delivered notice IDs in
 one condition, event, role, gate outcome and delivery-type group. Use

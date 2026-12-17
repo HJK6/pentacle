@@ -1,4 +1,5 @@
 """Pure brief contract and isolated gather failures."""
+import json
 import pytest
 from assistant_brief import compose, Section, Brief
 
@@ -149,11 +150,22 @@ async def test_lanes_bounded_counts_and_generation_fenced_presence(monkeypatch):
     async def rows(sql,args=()):
         if 'GROUP BY' in sql:return [dict(work_state='active',n=20,parked=0),dict(work_state='paused',n=4,parked=2)]
         if 'LIMIT 13' in sql:return []
+        if 'v2_work_item_deferrals' in sql:
+            assert 'LIMIT 201' in sql
+            def wait(spec,until,quality='fresh'):
+                record=json.dumps({'member':{'spec_id':spec,'status':'blocked','observation':{'quality':quality},'next_action_text':'Compare.'}})
+                return dict(spec_id=spec,until_at=until,deferred_by='the operator',reason='Comparison.',wait_kind='expected',
+                            registered_at=None,blocked_by_open='[]',ended_at=None,ended_reason=None,
+                            record_json=record,index_state_json=json.dumps({'available':True}))
+            # A future wait on a stale observation is not counted as expected.
+            return [wait('spec_demo__due','1970-01-01T00:10:00+00:00'),wait('spec_demo__later','1970-01-02T00:00:00+00:00'),
+                    wait('spec_demo__stale','1970-01-03T00:00:00+00:00',quality='stale')]
         assert 'LIMIT 12' in sql
         return [dict(lane_id='a',version=1,title='current',work_state='active',bound_stream_id='h:a',bound_generation='new',blocker=None),dict(lane_id='b',version=1,title='stale',work_state='blocked',bound_stream_id='h:a',bound_generation='old',blocker='waiting')]
     brief.rows=rows
     text='\n'.join((await brief.lanes({},1000)).render())
-    assert '20 active/blocked; 4 paused; 2 parked' in text
+    assert '20 active/blocked; 4 paused; 2 parked; waits: 1 expected (next check 1970-01-02T00:00:00+00:00), 1 returned for review, 1 unverified' in text
+    assert 'wait due spec_demo__due at 1970-01-01T00:10:00+00:00 Comparison.' in text
     assert 'current active lead=h:a presence=idle online=True' in text
     assert 'stale blocked lead=h:a presence=transport_unknown online=False blocker=waiting' in text
 

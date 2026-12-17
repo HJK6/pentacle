@@ -1012,3 +1012,94 @@ test('an inventory carrying a project draws that lane inside its project group a
   assert.deepEqual(byTestId(secondDom, 'next-lanes-card-'), byTestId(firstDom, 'next-lanes-card-'), 'the same lanes are drawn either way');
   firstControl.destroy(); secondControl.destroy();
 });
+
+test('expected waits: an all-waiting goal follows actionable goals and its item sits in Waiting beside raw Blocked', () => {
+  const until = '2027-01-08T19:00:00Z';
+  const waitGoal = 'g_' + 'b'.repeat(24), nextGoal = 'g_' + 'c'.repeat(24);
+  const wait = { state: 'waiting', until, reason: 'Thirty-day comparison.', by: 'the operator', registered_at: '2026-12-16T19:00:00Z' };
+  const waiting = { spec_id: 'spec_demo__observe', goal_id: waitGoal, title: 'Observe', status: 'blocked',
+    blocked_line: 'Comparison runs to January.', next_line: 'Compare wake counts.', expected_wait: wait,
+    shipped: { report_id: 'release-fixture' } };
+  const queued = { spec_id: 'spec_demo__next', goal_id: nextGoal, title: 'Next', status: 'ready_for_dev' };
+  const rawLane = {
+    lane_id: 'wl-waits', title: 'Waits lane', state: 'active', activity: 'blocked', detail_revision: 'a'.repeat(64),
+    goals: [
+      { goal_id: waitGoal, title: 'Observe the pilot', rank: 1, state: 'in_progress', done: 0, total: 1, pos: 0, view_pos: 1,
+        wait: { items: 1, next_check: until } },
+      { goal_id: nextGoal, title: 'Next goal', rank: 2, state: 'not_started', done: 0, total: 1, pos: 1, view_pos: 0 },
+    ],
+    goals_total: 2, goal_road: 'bq', goal_classes: 'bq-', goal_counts: [0, 1, 1, 0],
+    goal_view_road: 'qx', goal_view_classes: 'xq-', goal_view_counts: [0, 0, 1, 0, 1],
+    waiting: { items: 1, next_check: until, activity: 'waiting' },
+    members: [waiting, queued], members_total: 2,
+  };
+  const state = applyWorkLanesFrame(emptyWorkLanesInventory(), {
+    type: 'work_lanes.inventory', lanes: [rawLane], counts: { open: 1, active: 1, paused: 0, blocked: 0 } });
+  const reads = readController({ getRead: () => ({ status: 'held', reply: heldReply('wl-waits', rawLane.goals, [waiting, queued],
+    { projection: { goal_classes: 'bq-', goal_view_classes: 'xq-', goal_road: 'bq', goal_view_road: 'qx' } }) }) });
+  const { dom, root } = makeDom();
+  const control = mountLanesCard(root, { getState: () => ({ inventory: state }), reads });
+  control.openLane('wl-waits');
+  const rings = [...root.querySelectorAll('.next-lanes-stop .next-lanes-nr')];
+  assert.deepEqual(rings.map(ring => ring.dataset.kind), ['queued', 'waiting']);
+  assert.ok(rings[1].classList.contains('s-waiting') && !rings[1].classList.contains('hatch'));
+  assert.match(root.textContent, /waiting until Jan \d+ · 0\/1/);
+  control.destroy();
+  dom.window.close();
+
+  const goalView = buildLanesViewModel({ inventory: state, reads, route: { level: 'goal', laneId: 'wl-waits', goalId: waitGoal } });
+  const section = goalView.sections.find(item => item.kind === 'waiting');
+  assert.equal(section.count, 1);
+  assert.equal(goalView.sections.some(item => item.kind === 'blocked' && item.count), false);
+  const spec = buildLanesViewModel({ inventory: state, reads,
+    route: { level: 'spec', laneId: 'wl-waits', goalId: waitGoal, specId: 'spec_demo__observe' } });
+  assert.match(spec.waiting, /^Until Jan \d+ · Thirty-day comparison\.$/);
+  assert.equal(spec.shipped, 'release-fixture');
+  assert.equal(spec.blocked, 'Comparison runs to January.');
+  assert.equal(spec.stage, 'Waiting');
+  assert.equal(section.rows[0].stage, 'Waiting');
+  const due = { ...waiting, expected_wait: { ...wait, state: 'due' } };
+  const dueState = applyWorkLanesFrame(emptyWorkLanesInventory(), {
+    type: 'work_lanes.inventory', lanes: [{ ...rawLane, members: [due, queued] }], counts: { open: 1, active: 1, paused: 0, blocked: 0 } });
+  const dueReads = readController({ getRead: () => ({ status: 'held', reply: heldReply('wl-waits', rawLane.goals, [due, queued]) }) });
+  const dueSpec = buildLanesViewModel({ inventory: dueState, reads: dueReads,
+    route: { level: 'spec', laneId: 'wl-waits', goalId: waitGoal, specId: 'spec_demo__observe' } });
+  assert.equal(dueSpec.stage, 'Blocked');
+});
+
+test('expected waits: goal bars and counts subtract valid waits once and keep real blockers', () => {
+  const until = '2027-01-08T19:00:00Z';
+  const goalId = 'g_' + 'd'.repeat(24);
+  const wait = { state: 'waiting', until, reason: 'Thirty-day comparison.', by: 'the operator', registered_at: '2026-12-16T19:00:00Z' };
+  // The goal as project_lane(all_members=True) sends it: raw blocked keeps the wait; waiting counts it once.
+  const view = (members, goal, extra) => {
+    const rawLane = {
+      lane_id: 'wl-bars', title: 'Bars lane', state: 'active', activity: 'blocked', detail_revision: 'b'.repeat(64),
+      goals: [{ goal_id: goalId, title: 'Observe', rank: 1, state: 'in_progress', done: 0, pos: 0, ...goal }],
+      goals_total: 1, goal_road: 'b', goal_classes: 'b-', goal_counts: [0, 1, 0, 0], members, members_total: members.length, ...extra,
+    };
+    const inventory = applyWorkLanesFrame(emptyWorkLanesInventory(), {
+      type: 'work_lanes.inventory', lanes: [rawLane], counts: { open: 1, active: 1, paused: 0, blocked: 0 } });
+    const reads = readController({ getRead: () => ({ status: 'held', reply: heldReply('wl-bars', rawLane.goals, members) }) });
+    const goalView = buildLanesViewModel({ inventory, reads, route: { level: 'goal', laneId: 'wl-bars', goalId } });
+    const laneView = buildLanesViewModel({ inventory, reads, route: { level: 'lane', laneId: 'wl-bars' } });
+    const stop = laneView.stops.find(item => item.goalId === goalId);
+    return { progress: goalView.progress, blockedCount: stop.blockedCount, stopProgress: stop.progress };
+  };
+  const observe = { spec_id: 'spec_demo__observe', goal_id: goalId, status: 'blocked', next_line: 'Compare wake counts.', expected_wait: wait };
+  const outage = { spec_id: 'spec_demo__outage', goal_id: goalId, status: 'blocked', blocked_line: 'Supplier outage.' };
+  const viewFields = (classes, counts) => ({ goal_view_classes: classes, goal_view_road: classes[0], goal_view_counts: counts,
+    waiting: { items: 1, next_check: until, activity: 'waiting' } });
+
+  const one = view([observe], { total: 1, blocked: 1, waiting: 1, wait: { items: 1, next_check: until }, view_pos: 0 },
+    viewFields('x-', [0, 0, 0, 0, 1]));
+  assert.deepEqual([one.progress.blocked, one.progress.total, one.progress.blockedPercent, one.blockedCount], [0, 1, 0, 0]);
+  assert.deepEqual([one.stopProgress.blocked, one.stopProgress.total], [0, 1]);
+
+  const mixed = view([observe, outage], { total: 2, blocked: 2, waiting: 1, wait: { items: 1, next_check: until }, view_pos: 0 },
+    viewFields('b-', [0, 1, 0, 0, 0]));
+  assert.deepEqual([mixed.progress.blocked, mixed.progress.total, mixed.blockedCount], [1, 2, 1]);
+
+  const due = view([{ ...observe, expected_wait: { ...wait, state: 'due' } }], { total: 1, blocked: 1 }, {});
+  assert.deepEqual([due.progress.blocked, due.progress.total, due.blockedCount], [1, 1, 1]);
+});

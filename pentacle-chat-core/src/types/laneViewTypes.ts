@@ -12,6 +12,9 @@ export type LaneViewDefaultGoal = {
   working?: boolean;
   left_h?: number | null;
   progress_at?: string | null;
+  /** Blocked members with a valid expected wait; `blocked` stays the raw count. */
+  waiting?: number;
+  wait?: { items: number; next_check: string };
 };
 export type LaneViewGoal = LaneViewDefaultGoal & { goal_id: string; title: string; rank: number; pos?: number; parked_at?: string };
 export type LaneViewSeat = { activity: 'working' | 'idle' | 'offline' | 'unknown' };
@@ -28,6 +31,9 @@ export type LaneViewMember = {
   open_questions?: { count: number; first_question_id?: string | null };
   status_line?: string | null;
   blocked_line?: string | null;
+  next_line?: string | null;
+  /** Only `waiting` reads as Waiting; any other state leaves the item Blocked. */
+  expected_wait?: { state: string; until: string; reason: string } | null;
   estimate_first?: { p25: number; median: number; p75: number } | null;
   worked?: { elapsed_h: number | null; censored: boolean; active_h: number | null; seats: number; qa_rounds: number; as_of: string } | null;
   transitions?: Array<{ status: string; at: string }>;
@@ -51,6 +57,8 @@ export type LaneViewLane = {
   goal_counts?: readonly [number, number, number, number];
   /** One class letter per named goal, in goal order, excluding the default goal. */
   goal_road?: string;
+  /** Expected waits over the full membership; activity says whether they alone would have shown Blocked. */
+  waiting?: { items: number; next_check: string; activity?: string | null };
   progress_at?: string | null;
   state_at?: string | null;
 };

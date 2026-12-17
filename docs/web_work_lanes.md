@@ -177,6 +177,19 @@ and its date from `parked_at`, and the goal detail shows the date and reason fro
 `selected_goal.parked`. When positions are absent, the renderer uses sent order
 and keeps the default goal last. The goal detail still lists its work items.
 
+## Expected waits
+
+When the daemon sends `goal_view_classes` and five `goal_view_counts`, the
+shared-core parser shows them in place of the raw letters, road, positions and
+counts; the raw wire is unchanged. The letter `x` reads as the `waiting` class:
+a dashed dot, a stop word of `waiting until <day>`, no hatch. A member with a
+valid `expected_wait` sits in the **Waiting** section after Later, and its detail
+shows **Waiting** beside the raw Blocked reason. A wait that is due, ended or
+held by a question reads as **Review** and the item stays Blocked. A `shipped`
+fact shows as **Shipped**. The lane word reads `waiting until <day>` only when
+`waiting.activity` says the waits alone made the lane blocked. See
+[expected waits](../services/chat-stream-v2/docs/work-lanes.md#expected-waits).
+
 ## Later questions
 
 A durable question carries `snoozed_until` when the daemon supports **Later**.

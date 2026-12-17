@@ -62,6 +62,10 @@ _ITEM_STAGE_WORDS = {
 }
 
 
+_WAIT_WORDS = {"waiting": "Waiting until", "due": "Wait due for review since", "ended": "Wait ended early; was until",
+               "question": "Wait held by an open question; until", "unverified": "Wait unverified; until"}
+
+
 def _lane_word(state: str | None, parked: bool = False) -> str:
     if state == "paused" and parked:
         return "Parked"
@@ -83,6 +87,8 @@ def _lane_line(lane: dict[str, Any]) -> str:
         word = f"{word} since {parked.get('at')}: {parked.get('reason')}"
     elif state == "blocked" and lane.get("blocker"):
         word = f"{word}: {lane['blocker']}"
+    if not parked and (lane.get("waiting") or {}).get("activity") == "waiting":
+        word = f"{word} · Waiting until {lane['waiting']['next_check']}"
     lead = (lane.get("lead") or {}).get("stream_id") or "-"
     chat = lane.get("visible_chat") or {}
     return (f"{lane.get('lane_id')}  v{lane.get('version')}  [{word}]  {lane.get('owner_kind')}  "
@@ -96,6 +102,16 @@ def _print_members(members):
         hours = f"{estimate['p25']}–{estimate['p75']}h (median {estimate['median']})" if estimate else "unknown"
         print(f"    {member['spec_id']}  {_item_stage(member)}  AC {ac}  estimate {hours}  "
               f"[{(member.get('observation') or {}).get('quality', 'unknown')}]")
+        wait = member.get("expected_wait")
+        if wait:
+            # Raw Blocked stays on the line above; this says whether the observation still holds.
+            word = _WAIT_WORDS.get(wait.get("state"), wait.get("state"))
+            ended = f" ({wait['ended_reason']})" if wait.get("ended_reason") else ""
+            print(f"      {word} {wait.get('until')} (registered by {wait.get('by')}){ended}: {wait.get('reason')}")
+            if member.get("next_line"):
+                print(f"      Next check: {member['next_line']}")
+        if member.get("shipped"):
+            print(f"      Shipped: {member['shipped'].get('report_id') or json.dumps(member['shipped'], default=str)}")
         from _shared.checkpoint_policy import FIELDS
         for field in FIELDS:
             if member.get(field.wire_key):
@@ -143,12 +159,19 @@ def add_work_parser(subparsers) -> None:
     owed.add_argument("--json", action="store_true")
     owed.add_argument("--timeout", type=float, default=30.0)
     owed.set_defaults(func=cmd_owed)
-    defer = sub.add_parser("defer", help="defer or clear a blocked item's idle reminder")
+    defer = sub.add_parser("defer", help="defer a blocked item's idle reminder, register an expected wait, or clear either")
     defer.add_argument("spec_id")
     action = defer.add_mutually_exclusive_group(required=True)
-    action.add_argument("--until", help="follow-up timestamp with a timezone, within the next 14 days")
+    action.add_argument("--until", help="follow-up timestamp with a timezone, within the next 14 days "
+                                        "(60 days with --expected-wait)")
     action.add_argument("--clear", action="store_true")
     defer.add_argument("--reason", help="why the item is waiting, including the outside party")
+    defer.add_argument("--expected-wait", action="store_true",
+                       help="a scheduled observation, shown as Waiting: needs the next check in the item's Next "
+                            "action and returns the item for review when due or when evidence ends it early")
+    defer.add_argument("--renew", action="store_true",
+                       help="replace an expected wait after reviewing the current evidence; record the new reason "
+                            "and date in Tracking. Refused until a due review has been delivered")
     defer.add_argument("--timeout", type=float, default=30.0)
     defer.set_defaults(func=cmd_defer)
 
@@ -173,9 +196,12 @@ def cmd_owed(args: argparse.Namespace) -> int:
 
 def cmd_defer(args: argparse.Namespace) -> int:
     payload = {"type": "work.defer", "spec_id": args.spec_id}
+    if args.renew and not args.expected_wait:
+        print("agent-orch work defer: --renew applies only to --expected-wait", file=sys.stderr)
+        return 2
     if args.clear:
-        if args.reason is not None:
-            print("agent-orch work defer: --clear cannot be combined with --reason", file=sys.stderr)
+        if args.reason is not None or args.expected_wait:
+            print("agent-orch work defer: --clear cannot be combined with --reason or --expected-wait", file=sys.stderr)
             return 2
         payload["clear"] = True
     else:
@@ -183,8 +209,20 @@ def cmd_defer(args: argparse.Namespace) -> int:
             print("agent-orch work defer: --until requires --reason", file=sys.stderr)
             return 2
         payload.update(until=args.until, reason=args.reason)
+        if args.expected_wait:
+            payload["expected_wait"] = True
+        if args.renew:
+            payload["renew"] = True
     try:
-        return _finish(_call(args, payload))
+        response = _call(args, payload)
+        if args.expected_wait and not str(response.get("type") or "").endswith(".ok"):
+            # Registration failed: say so, the item keeps its raw Blocked state, and give the retry.
+            retry = " ".join(["agent-orch work defer", args.spec_id, "--until", args.until, "--reason",
+                              json.dumps(args.reason), "--expected-wait"] + (["--renew"] if args.renew else []))
+            print(f"agent-orch work defer: expected wait not registered ({response.get('error_code')}): "
+                  f"{response.get('error')}. The item is still Blocked. Fix the cause, then retry: {retry}",
+                  file=sys.stderr)
+        return _finish(response)
     except ServiceCredentialUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 - one readable CLI error line
@@ -290,8 +328,8 @@ def cmd_show(args: argparse.Namespace) -> int:
         stored_word = f"{stored_word} ({reason})"
     print(f"    stored {stored_word}  owner_kind={stored.get('owner_kind')}  version={stored.get('version')}")
     print(f"    icon: {lane.get('icon') or '-'}")
-    for key in ("visibility_counts", "selected_goal", "goal_classes", "goal_counts", "progress_at", "state_at",
-                "goals", "default_goal", "recent"):
+    for key in ("visibility_counts", "selected_goal", "goal_classes", "goal_counts", "waiting", "goal_view_classes",
+                "goal_view_counts", "progress_at", "state_at", "goals", "default_goal", "recent"):
         if key in lane:
             print(f"    {key}: {json.dumps(lane[key], ensure_ascii=False, default=str)}")
     _print_members(response.get("members", lane.get("members", [])))

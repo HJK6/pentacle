@@ -154,3 +154,42 @@ def test_v8_preview_to_apply_round_trips_both_shapes(monkeypatch, capsys):
     assert new_payload["goals"] == ["epic_newlane"] and "lane_id" not in new_payload and "new_lane_id" not in new_payload
     row_payload = seen[1]["payload"]
     assert row_payload["lane_id"] == "wl-rrow" and row_payload["goals"] == ["epic_rrow"]
+
+
+WAIT = {'state': 'waiting', 'until': '2027-01-08T19:00:00+00:00', 'reason': 'Thirty-day comparison.',
+        'by': 'the operator', 'registered_at': '2026-12-16T19:00:00Z'}
+
+
+def test_expected_wait_flags_reach_the_daemon_and_failed_registration_stays_blocked(monkeypatch, capsys):
+    replies = iter([{'type': 'work.defer.ok', 'spec_id': 'spec_demo__x', 'expected_wait': True},
+                    {'type': 'work.defer.error', 'error_code': 'work_deferral_review_pending',
+                     'error': 'the due review for this wait has not been delivered yet'}])
+    sent = _wire(monkeypatch, lambda request: next(replies))
+    args = ['work', 'defer', 'spec_demo__x', '--until', '2027-01-08T19:00:00+00:00', '--reason', 'Comparison.',
+            '--expected-wait']
+    assert _run(args) == 0
+    assert sent[0]['expected_wait'] is True and 'renew' not in sent[0]
+    capsys.readouterr()
+    assert _run(args + ['--renew']) == 1
+    assert sent[1]['expected_wait'] is True and sent[1]['renew'] is True
+    err = capsys.readouterr().err
+    assert 'still Blocked' in err and 'agent-orch work defer spec_demo__x' in err and '--renew' in err
+    assert _run(['work', 'defer', 'spec_demo__x', '--until', '2027-01-08T19:00:00+00:00', '--reason', 'x', '--renew']) == 2
+
+
+def test_show_prints_waiting_beside_raw_blocked(monkeypatch, capsys):
+    member = {'spec_id': 'spec_demo__x', 'status': 'blocked', 'observation': {'quality': 'fresh'},
+              'next_line': 'Compare wake counts.', 'expected_wait': WAIT,
+              'shipped': {'report_id': 'release-fixture'}}
+    lane = {'lane_id': 'wl-test', 'state': 'active', 'version': 1, 'title': 'Fixture', 'activity': 'blocked',
+            'waiting': {'items': 1, 'next_check': WAIT['until'], 'activity': 'waiting'},
+            'goal_view_counts': [0, 0, 0, 0, 1], 'members': [member]}
+    _wire(monkeypatch, lambda request: {'type': 'work_lanes.show.ok', 'lane': {'lane_id': 'wl-test'},
+                                        'projection': lane, 'members': [member]})
+    assert _run(['work-lane', 'show', 'wl-test', '--composite-stream-id', 'home:assistant']) == 0
+    out = capsys.readouterr().out
+    assert '[In progress · Waiting until 2027-01-08T19:00:00+00:00]' in out
+    assert 'spec_demo__x  Blocked' in out
+    assert 'Waiting until 2027-01-08T19:00:00+00:00 (registered by the operator): Thirty-day comparison.' in out
+    assert 'Next check: Compare wake counts.' in out and 'Shipped: release-fixture' in out
+    assert 'goal_view_counts: [0, 0, 0, 0, 1]' in out
