@@ -159,3 +159,87 @@ def test_release_record_fault_leaves_closure_unclaimed_and_the_display_available
         assert (row['group'], row['shipped']) == ('active', False)
         assert (await brief_line(h, SHIPPED)).startswith('  active ')
     run(tmp_path, body)
+
+
+@pytest.mark.parametrize('links', ['0', '1'])
+def test_shipped_item_under_a_valid_wait_reminds_only_after_its_due_review(tmp_path, monkeypatch, links):
+    """The same shipped, waiting item: no closure attention and no fleet wake during a valid wait, one due review
+    first, then closure resumes; an early end resumes the same way; the fleet fallback is never stranded; the
+    shipment marker and the queue stay as they are throughout. Independent of the work-links flag."""
+    import time
+    import owed_links
+    import work_expected_waits as ew
+    import work_item_tracking as ti
+    from test_assistant_owed import ROOT
+    from store_watch_wake import _evaluate_fleet_conn
+    from work_owed import owed_dispositions_conn
+    monkeypatch.setenv(owed_links.ENV, links)
+    monkeypatch.setenv('PENTACLE_ITEM_TRACKING_RELEASE', '1')
+
+    async def body(h):
+        h.store.lifecycle_front_desk = {'name': h.composite.config.name, 'env_binding': h.composite._env_binding()}
+        await index(h)
+        await observe(h, WAITING, 'blocked')
+        await wait(h, WAITING, stamp(5))
+        await release(h, WAITING)
+
+        async def truth():
+            row = {r['spec_id']: r for r in (await owed(h, 'queue'))['rows']}[WAITING]
+            return row['shipped'], row['group']
+        assert await truth() == (True, 'waiting')
+
+        def check(c):
+            now = time.time()
+            root = (ROOT, h.generation)
+            fleet = {ROOT: dict(session_generation=h.generation, online=True, pane_status='pane_alive')}
+            c.execute("UPDATE sessions SET pane_status='pane_alive'")
+
+            def pending(at):
+                return {p['spec_id']: p for p in owed_dispositions_conn(c, now=at, root_binding=root)['shipped_pending_closure']}
+
+            def digests(at):
+                count = _evaluate_fleet_conn(c, fleet, root, at)
+                bodies = [b for b, in c.execute("SELECT body FROM v2_outbound_notices WHERE kind='lane_digest' AND delivered_at IS NULL")]
+                c.execute("UPDATE v2_outbound_notices SET delivered_at=? WHERE kind='lane_digest' AND delivered_at IS NULL", (ew.iso(at),))
+                return count, [WAITING in b for b in bodies]
+
+            def causes(at):
+                return sorted(ti.collect(c, [], ew.iso(at), question_specs=set())[0].get(WAITING, {}))
+
+            def deliver_review(at):
+                ti.reconcile(c, [], ew.iso(at), question_specs=set())
+                c.execute("UPDATE v2_outbound_notices SET delivered_at=? WHERE kind='thread_delivery' AND delivered_at IS NULL", (ew.iso(at),))
+
+            # Fleet fallback (tracking inactive): the raw shipment stays listed with an actionable hold, and no digest
+            # carries the item or recurs during the valid wait.
+            assert [digests(now + step) for step in (0, 1900, 3800)] == [(0, []), (1, [False]), (0, [])]
+            held = pending(now)[WAITING]
+            assert held['report_id'] == 'report-1' and 'expected wait until' in (held.get('closure_held') or '')
+            # The wait falls due with no review producer: the fallback resumes the reminder rather than strand it.
+            c.execute('UPDATE v2_work_item_deferrals SET until_at=? WHERE spec_id=?', (ew.iso(now - 1), WAITING))
+            assert pending(now + 5700)[WAITING].get('closure_held') is None
+            assert digests(now + 5700) == (1, [True])
+
+            # Active tracking: during the valid wait neither cause; at the due time only the review, then closure.
+            c.execute('UPDATE v2_work_item_deferrals SET until_at=? WHERE spec_id=?', (ew.iso(now + 86400), WAITING))
+            assert ti.activate(c, ew.iso(now))
+            assert causes(now) == []
+            c.execute('UPDATE v2_work_item_deferrals SET until_at=? WHERE spec_id=?', (ew.iso(now - 1), WAITING))
+            assert causes(now) == ['blocked_idle']
+            assert 'review due' in (pending(now)[WAITING].get('closure_held') or '')
+            deliver_review(now)
+            assert causes(now) == ['blocked_idle', 'shipped_pending_closure']
+
+            # A renewed wait holds again; an early end returns the review first, then closure.
+            c.execute("UPDATE v2_work_item_deferrals SET until_at=?,registered_at=? WHERE spec_id=?",
+                      (ew.iso(now + 86400), ew.iso(now), WAITING))
+            assert causes(now) == []
+            assert ew.end_conn(c, WAITING, 'report error fixture', ew.iso(now + 10))
+            assert causes(now + 20) == ['blocked_idle']
+            deliver_review(now + 20)
+            assert causes(now + 20) == ['blocked_idle', 'shipped_pending_closure']
+            c.commit()
+        await h.store.submit(check)
+        # The marker stays on the ended wait, which now reads as returned for review.
+        assert await truth() == (True, 'attention')
+    run(tmp_path, body)

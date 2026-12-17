@@ -508,3 +508,48 @@ def test_resume_never_restores_a_denied_or_transferred_release_right(tmp_path, m
         finally:
             store.stop()
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_withdrawn_deployment_never_certifies_a_terminal_move(tmp_path, monkeypatch):
+    """A completed or deprecated close request citing a withdrawn deployment is refused when issued and when the
+    publisher rechecks an earlier ticket; a withdrawal report and an unshipped reasoned drop still certify."""
+    from release_accountability import certification_conn, certify_conn, release_state_conn
+
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    f = Fixture(tmp_path)
+    try:
+        await f.scan()
+        generation = await _lead(f, "lead", [SPEC, OTHER], _commission(SPEC, OTHER))
+        auth = {"token_verified": True, "stream_id": "fixture:lead", "session_generation": generation}
+        await f.report("lead", "release", **_release(SHIP, {"spec_id": OTHER, "outcome": "reviewed", "candidate": "abc1234"}))
+
+        def msg(spec, report, operation, sha="1"):
+            return {"spec_id": spec, "report_id": report, "operation": operation,
+                    "expected": {"spec.md": sha * 64, "summary.md": "2" * 64}}
+
+        async def ticket(*args):
+            return (await f.store._external_work_txn(lambda conn: certify_conn(conn, msg(*args), auth)))["certification_id"]
+
+        async def current(certification):
+            result = await f.store.submit(lambda conn: certification_conn(conn, certification))
+            return result["certified"], result["cause"]
+
+        before = [await ticket(SPEC, "release", op) for op in ("completed", "deprecated")]
+        assert [await current(t) for t in before] == [(True, None), (True, None)]
+        f.clock += 2
+        withdrawal = {"spec_id": SPEC, "outcome": "withdrawn", "candidate": "abc1234", "withdraws": "release"}
+        await f.report("lead", "withdraw", **_release(withdrawal))
+        assert await f.store.submit(lambda conn: release_state_conn(conn, SPEC)["shipped"]) is False
+        # Earlier tickets: the commit-time recheck refuses both terminal moves.
+        assert [await current(t) for t in before] == [(False, "withdrawn"), (False, "withdrawn")]
+        # Fresh tickets citing the withdrawn deployment are refused at issuance.
+        for operation in ("completed", "deprecated"):
+            with pytest.raises(VerbError) as caught:
+                await ticket(SPEC, "release", operation, "3")
+            assert caught.value.code == "work_release_withdrawn"
+        # Still allowed: the withdrawal report itself as a drop's evidence, and an unshipped reasoned drop.
+        assert await current(await ticket(SPEC, "withdraw", "deprecated", "4")) == (True, None)
+        assert await current(await ticket(OTHER, "release", "deprecated", "5")) == (True, None)
+    finally:
+        f.store.stop()

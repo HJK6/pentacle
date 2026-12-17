@@ -58,6 +58,10 @@ untouched. A QA verdict or generic done report records no release.
 The accountable lead then runs `agent-orch work certify <spec> --report <id>
 --operation completed|deprecated|tracked|handed_off --expected-spec <rev>
 --expected-summary <rev>`. Completion needs a deployed or accepted outcome.
+A `completed` or `deprecated` request citing a deployment or acceptance that a
+later report withdrew is refused when issued (`work_release_withdrawn`) and when
+the publisher rechecks it (cause `withdrawn`). A drop can cite the withdrawal
+report itself, or an unshipped item's own reviewed result.
 The daemon stores the generation-bound request and returns its ID for the
 publisher's `closure.certification`. The publisher reader re-reads it with
 `work certification`, which recomputes current authority on every call.
@@ -69,7 +73,12 @@ hide it. A shipped item that is not yet `completed` or `deprecated` appears in
 shipment's report, until a terminal observation or an accountable lead's
 withdrawal. The entry names the
 current accountable lead as recipient, else the item's lane lead, else the
-front desk. An unknown observation keeps the entry. `work seats` adds the
+front desk. An unknown observation keeps the entry. Each entry's `closure_held`
+says why its reminder waits, or is null. A valid expected wait holds the
+reminder. When the wait is due or ends early, the review for that occurrence is
+delivered first, and then the closure reminder resumes. Tracking and the lane
+digest skip a held entry. When item tracking is not active, nothing sends that
+review, so the lane digest resumes the reminder as soon as the wait stops holding. `work seats` adds the
 item's latest verified `release` state for the publisher's reasoned-drop check.
 
 An ordinary close, including an approved manager close, checks the target

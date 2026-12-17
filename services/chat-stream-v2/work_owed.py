@@ -306,7 +306,7 @@ def owed_dispositions_conn(conn, *, now=None, root_binding=None, spec_id=None):
     unknown = sum(item["quality"] == "unknown" for item in items)
     from store_watch_wake import _fleet_interval
     from release_accountability import pending_closure_conn
-    pending = [item for item in pending_closure_conn(conn, lambda spec: _observation(conn, state, spec))
+    pending = [item for item in pending_closure_conn(conn, lambda spec: _observation(conn, state, spec), now)
                if spec_id is None or item["spec_id"] == spec_id]
     return {"total": len(items), "counts_by_repo": dict(sorted(Counter(i["repo"] for i in items).items())),
             "shipped_pending_closure": pending,

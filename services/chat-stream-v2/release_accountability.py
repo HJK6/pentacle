@@ -22,6 +22,8 @@ OUTCOMES = {"ready", "reviewed", "deployed", "accepted", "withdrawn"}
 CERTIFYING = {"deployed", "accepted"}
 # A projection hands work off or tracks it; completion alone needs a certifying outcome.
 OPERATIONS = {"completed", "deprecated", "tracked", "handed_off"}
+# Moves that end the item; one resting on a withdrawn deployment or acceptance never certifies.
+TERMINAL = {"completed", "deprecated"}
 REVISION = re.compile(r"[a-f0-9]{64}")
 REF = 300
 
@@ -149,6 +151,12 @@ def _withdrawn(conn, report_id, spec):
                         "AND json_extract(entry_json,'$.withdraws')=?", (spec, report_id)).fetchone() is not None
 
 
+def _invalidated(conn, operation, outcome):
+    """A terminal move citing a deployment or acceptance that a later report withdrew."""
+    return bool(operation in TERMINAL and outcome and outcome["outcome"] in CERTIFYING
+                and _withdrawn(conn, outcome["report_id"], outcome["spec_id"]))
+
+
 def certify_conn(conn, msg, auth):
     """The accountable lead's own request to close one item at exact revisions, citing its release result."""
     from sessions import VerbError
@@ -170,6 +178,9 @@ def certify_conn(conn, msg, auth):
         raise VerbError("work_release_unauthorized", "cite your own current-generation release result for this item")
     if operation == "completed" and outcome["outcome"] not in CERTIFYING:
         raise VerbError("work_release_uncertified", "only a deployed or accepted outcome closes an item")
+    if _invalidated(conn, operation, outcome):
+        raise VerbError("work_release_withdrawn", "that release result was withdrawn; cite a current result, "
+                        "or the withdrawal report for a drop")
     if (cause := holder_cause(conn, actor, generation, spec)):
         raise VerbError("work_release_unauthorized", f"only the item's accountable lead may close it ({cause})")
     request = {"spec_id": spec, "report_id": report_id, "operation": operation,
@@ -194,7 +205,7 @@ def certification_conn(conn, certification_id):
     cause = holder_cause(conn, request["stream_id"], request["generation"], spec)
     if not cause and outcome is None:
         cause = "release_missing"
-    if not cause and request["operation"] == "completed" and _withdrawn(conn, report_id, spec):
+    if not cause and _invalidated(conn, request["operation"], outcome):
         cause = "withdrawn"
     entry = outcome["entry"] if outcome else {}
     return {"known": True, "certified": cause is None, "cause": cause, "certification_id": certification_id,
@@ -214,10 +225,41 @@ def release_state_conn(conn, spec):
             "report_id": cited["report_id"] if cited else None, "certified_by": cited["stream_id"] if cited else None}
 
 
-def pending_closure_conn(conn, observe):
-    """Shipped items still awaiting their terminal move; an unknown observation keeps the exception."""
-    from work_item_tracking import item_lead_conn
+def closure_hold_conn(conn, spec, now, *, reviewing):
+    """Why closure reminders for a shipped item wait at epoch ``now``, or None when they may resume.
+
+    A valid expected wait holds them. Once the wait is due or ended early, its review for that exact
+    occurrence goes first where item tracking sends it (``reviewing``); without that producer, as in
+    the fleet fallback, the reminder resumes when the wait stops holding instead of waiting for a
+    review that cannot be sent. Only reminders wait: the shipment itself still reads as shipped."""
+    import work_expected_waits as waits
+    from store_work_index import _decode_observations, _state_conn
+
+    row = waits.row_conn(conn, spec)
+    if not row or row.get("wait_kind") != waits.WAIT_KIND:
+        return None
+    state = _state_conn(conn)
+    member = (_decode_observations(conn, [spec], state).get(spec) or {}).get("member") or {}
+    available = bool(state.get("available"))
+    if waits.deferring(row, member, now, available=available):
+        return (f"expected wait until {row['until_at']} ({row['reason']}); closure resumes after its due review")
+    if (reviewing and available and member.get("status") == "blocked"
+            and (member.get("observation") or {}).get("quality") == "fresh"
+            and not waits.due_review_delivered_conn(conn, spec, row)):
+        return (f"expected wait review due {row['until_at']} is not delivered yet; closure resumes once it "
+                "reaches the lead")
+    return None
+
+
+def pending_closure_conn(conn, observe, now=None):
+    """Shipped items still awaiting their terminal move; an unknown observation keeps the exception.
+
+    Each item carries ``closure_held``: why its reminder waits now, or None when it may be sent."""
+    from work_item_tracking import active, item_lead_conn
     from store_work_index import effective_membership_conn
+
+    now = time.time() if now is None else now
+    reviewing = active(conn)
 
     try:
         desk = attendance_desk_conn(conn)
@@ -240,7 +282,8 @@ def pending_closure_conn(conn, observe):
         recipient = holders[0] if holders else lead[0] if lead else desk[0] if desk else None
         items.append({"spec_id": spec, "report_id": state["report_id"], "certified_by": state["certified_by"],
                       "status": observation["status"], "quality": "fresh" if observation["known"] else "unknown",
-                      "recipient_stream_id": recipient})
+                      "recipient_stream_id": recipient,
+                      "closure_held": closure_hold_conn(conn, spec, now, reviewing=reviewing)})
     return sorted(items, key=lambda item: item["spec_id"])
 
 

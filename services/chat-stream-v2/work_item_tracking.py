@@ -303,10 +303,13 @@ def collect(conn, lanes, stamp, *, spec_id=None, question_specs=None, episode_ph
             action="Put a lead on the item or move it out of in progress.")
     item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, question_specs, episode_phases)
     debts = defaultdict(list)
-    owed = owed_dispositions_conn(conn, spec_id=spec_id)
+    owed = owed_dispositions_conn(conn, now=epoch(stamp), spec_id=spec_id)
     for debt in owed["items"]:
         debts[debt["spec_id"]].append(debt)
     for item in owed.get("shipped_pending_closure", ()):
+        if item.get("closure_held"):
+            # A valid expected wait, or its undelivered due review, goes first; work owed shows why.
+            continue
         # One occurrence per shipment; reassignment changes only who is named.
         causes[item["spec_id"]]["shipped_pending_closure"] = cause(
             "shipped_pending_closure", "release_report", item["report_id"],
