@@ -7,6 +7,7 @@ import logging
 import sqlite3
 import sys
 import store_call_diag
+import work_lane_updates
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -523,6 +524,9 @@ class WorkIndexStoreMixin:
                                       source_id=event_id, actor="daemon:index", generation=None,
                                       prior=lane["work_state"], nxt=lane["work_state"], expected=None,
                                       payload=transition, stamp=timestamp(now))
+                        if snapshot["assigned"].get(spec_id) == lane_id:
+                            facts = json.loads(delta[spec_id][0])["last_good"]
+                            work_lane_updates.item_change(conn, event_id, lane_id, transition, facts, timestamp(now))
                 reconcile_dispositions_conn(conn, now)
                 conn.commit()
                 return {"changed": changes, "stale_scan": False}

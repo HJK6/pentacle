@@ -121,7 +121,7 @@ def episode_phases_for(name, fn):
 
 GROUPS = (
     ("lane_reads", ("_WorkLanesStoreMixin.get_work_lane", "_WorkLanesStoreMixin.work_lane_snapshot",
-                    "_WorkLanesStoreMixin.work_item_seats")),
+                    "_WorkLanesStoreMixin.work_item_seats", "WorkLanesInventory.feed")),
     ("rulings_loop", ("AssistantLaneRulings.",)),
     ("advisor_checks", ("AdvisorSessions.",)),
     ("alert_notice_reads", ("ErrorAlerts.notice_rows",)),
