@@ -30,11 +30,6 @@ WATCH_WAKE_DDL = (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, owner_generation TEXT NOT NULL,
         child TEXT, child_generation TEXT, kind TEXT NOT NULL, source TEXT NOT NULL,
         notice_id TEXT NOT NULL, trigger_at REAL NOT NULL)""",
-    # Start retirement from pending notices and look up all facts for each one.
-    "CREATE INDEX IF NOT EXISTS v2_watch_facts_notice ON v2_watch_facts(notice_id)",
-    # Coalescing needs the earliest fact for this owner and child generation.
-    "CREATE INDEX IF NOT EXISTS v2_watch_facts_by_trigger ON v2_watch_facts "
-    "(owner, owner_generation, child, child_generation, kind, trigger_at)",
     "CREATE INDEX IF NOT EXISTS v2_watch_active ON v2_watch_wake(state, owner, child)",
     """CREATE TABLE IF NOT EXISTS v2_watch_pairs (
         child TEXT PRIMARY KEY, child_generation TEXT NOT NULL,
@@ -57,6 +52,13 @@ WATCH_WAKE_DDL = (
         PRIMARY KEY(root, root_generation))""",
     """CREATE TABLE IF NOT EXISTS v2_fleet_switch_state (
         kind TEXT PRIMARY KEY, enabled INTEGER NOT NULL, epoch INTEGER NOT NULL)""",
+)
+WATCH_LOOKUP_INDEX_DDL = (
+    # Start retirement from pending notices and look up all facts for each one.
+    "CREATE INDEX IF NOT EXISTS v2_watch_facts_notice ON v2_watch_facts(notice_id)",
+    # Coalescing needs the earliest fact for this owner and child generation.
+    "CREATE INDEX IF NOT EXISTS v2_watch_facts_by_trigger ON v2_watch_facts "
+    "(owner, owner_generation, child, child_generation, kind, trigger_at)",
 )
 D2_KINDS = ("watch", "wake", "wake_urgent")
 log = logging.getLogger("chat_streamd_v2.watch_wake")

@@ -3157,7 +3157,22 @@ class QAAttestationUnverified(RuntimeError):
         self.validation = validation
 
 
-from store_watch_wake import _WatchWakeStoreMixin, WATCH_WAKE_DDL, install_default_conn, lifecycle_watch_conn, report_watch_conn
+from store_watch_wake import (
+    _WatchWakeStoreMixin, WATCH_WAKE_DDL, WATCH_LOOKUP_INDEX_DDL,
+    install_default_conn, lifecycle_watch_conn, report_watch_conn,
+)
+
+
+# Add new optional lookup indexes here. Only tables and constraints required
+# for correctness belong on the Store.start critical path.
+_AFTER_READY_INDEX_DDL = (
+    *WATCH_LOOKUP_INDEX_DDL,
+    # Close and reopen retire routing notices for a single source.
+    "CREATE INDEX IF NOT EXISTS idx_v2_outbound_active_routing "
+    "ON v2_outbound_notices(source_stream_id) "
+    "WHERE kind='routing_integrity' AND terminal_at IS NULL",
+    *store_usage.LOOKUP_INDEX_DDL,
+)
 
 
 #: A re-ingested turn is a replay only when it arrives this long after its
@@ -3348,6 +3363,30 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if self._closing:
                 raise RuntimeError("store is stopping: its worker is no longer the ready owner")
 
+    async def build_lookup_indexes(self) -> None:
+        """Run once after readiness. Each index gets its own writer turn."""
+        cancelled = threading.Event()
+        for ddl in _AFTER_READY_INDEX_DDL:
+            def build(conn, sql=ddl):
+                if cancelled.is_set():
+                    return
+                conn.set_progress_handler(cancelled.is_set, 10_000)
+                try:
+                    conn.execute(sql)
+                finally:
+                    conn.set_progress_handler(None, 0)
+
+            try:
+                await self.submit(build)
+            except asyncio.CancelledError:
+                # A submitted callback can outlive its task during shutdown.
+                cancelled.set()
+                raise
+            except (sqlite3.Error, RuntimeError) as exc:
+                # Queries remain valid without the index. Retry on next boot.
+                log.warning("lookup index deferred error=%s sql=%s",
+                            type(exc).__name__, " ".join(ddl.split()))
+
     def stop(self, timeout: float = 5.0) -> bool:
         """Stop the worker, waiting at most `timeout` s in total (one deadline
         for the transition lock, the stop signal and the join; 0 = signal
@@ -3464,7 +3503,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute(ddl)
             conn.execute(chat_recovery.DDL)
             conn.execute(chat_recovery.RANGE_DDL)
-            for ddl in store_usage.DDL:
+            for ddl in store_usage.STARTUP_DDL:
                 conn.execute(ddl)
             if "death_evidence" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_session_generation_history)")}:
                 conn.execute("ALTER TABLE v2_session_generation_history ADD COLUMN death_evidence TEXT")
@@ -3518,10 +3557,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "ON v2_outbound_notices(source_stream_id, episode_id, delivered_at) "
                 "WHERE kind='owed_due' AND delivered_at IS NOT NULL"
             )
-            # Close and reopen retire routing notices for a single source.
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_outbound_active_routing "
-                         "ON v2_outbound_notices(source_stream_id) "
-                         "WHERE kind='routing_integrity' AND terminal_at IS NULL")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_outbound_notices_recipient "
                          "ON v2_outbound_notices(recipient_stream_id)")
             # Measured error-alert dependency lookups. Partial indexes exclude

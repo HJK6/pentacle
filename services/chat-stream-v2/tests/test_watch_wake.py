@@ -161,6 +161,7 @@ def test_subpass_working_observation_resets_idle_only():
 
 def test_close_and_watch_retirement_use_keyed_notice_lookups():
     async def check(store, sessions, parent, child):
+        await store.build_lookup_indexes()
         await store.register_watch_wake("watch", "hosta:p", parent["session_generation"],
             {"request_id": "close", "child_stream_id": "hosta:c", "triggers": ["end"]}, now=100)
         statements = []

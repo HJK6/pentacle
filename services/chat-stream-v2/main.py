@@ -1655,6 +1655,8 @@ async def run(args: argparse.Namespace) -> int:
     if not args.disable_usage_state_publisher:
         tasks.append(asyncio.create_task(limits_publisher.run_forever(), name="usage-state-publisher"))
 
+    # One-shot schema work starts after bootstrap and drains with the other tasks.
+    tasks.append(asyncio.create_task(store.build_lookup_indexes(), name="lookup-indexes"))
     task_watch = FeatureTaskWatch(alerts, boot_id=lifecycle.instance_id, ledger=server.thread_ledger)
     task_watch.watch(tasks)
     await stop
