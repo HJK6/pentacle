@@ -532,6 +532,12 @@ test('selectSessionDetail rebuilds when session summary fallback fields change',
   assert.ok(renderedRows() > afterFirst);
 });
 
+test('a plain assistant summary preserves line breaks and indentation in a code preview', () => {
+  const text = 'Sample\n```py\nif ready:\n    run()\n```';
+  const snapshot = state({ sessions: [session(STREAM_A, { last_kind: 'ASSIST', last_text: text })], events: [] });
+  assert.equal(selectSafeSessionSummaryPreview(snapshot, STREAM_A)?.text, text);
+});
+
 test('safe session summary preview is parser-safe and suppresses provisional summaries', () => {
   const previewState = state({
     sessions: [session(STREAM_A, {

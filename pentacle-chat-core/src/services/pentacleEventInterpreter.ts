@@ -1,3 +1,4 @@
+import { splitFencedText } from './markdown.ts';
 import type { PentacleEvent, PentacleMessageEnvelope } from '../types/pentacle';
 import { parseDashboardLinkEvent } from './dashboardLinks.ts';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -149,15 +150,27 @@ type DividerCoalesceItem = {
   text: string;
 };
 
+// Trim once around the message. Blank lines beside a fence belong to the source.
+function cleanOutsideCode(text: string, clean: (prose: string) => string) {
+  const input = String(text || '');
+  if (!input.includes('```')) return clean(input).trim();
+  return splitFencedText(input)
+    .map(part => part.code === null ? clean(part.source) : part.source)
+    .join('\n').trim();
+}
+
 export function stripClaudeExpandHint(text: string) {
-  return String(text || '')
+  return cleanOutsideCode(text, stripClaudeExpandHintProse);
+}
+
+function stripClaudeExpandHintProse(text: string) {
+  return text
     .split('\n')
     .map((line) => line
       .replace(/\s*\(ctrl\+o to expand\)\.?\s*$/i, '')
       .replace(/\s*\(↓ to manage\)\.?\s*$/i, '')
       .trimEnd())
-    .join('\n')
-    .trim();
+    .join('\n');
 }
 
 export function isClaudeStatusText(text: string) {
@@ -182,14 +195,18 @@ function isClaudeToolOutputText(text: string) {
 }
 
 export function cleanClaudePaneText(text: string) {
+  return cleanOutsideCode(text, cleanClaudePaneTextProse);
+}
+
+function cleanClaudePaneTextProse(text: string) {
   const lines: string[] = [];
-  for (const rawLine of String(text || '')
+  for (const rawLine of text
     .replace(/\u00a0/g, ' ')
     .split('\n')
     .map((line) => line.trim())
-    .map((line) => stripClaudeExpandHint(line.replace(/^⏺\s*/, '').replace(/^⎿\s*/, '').trim()))) {
+    .map((line) => stripClaudeExpandHintProse(line.replace(/^⏺\s*/, '').replace(/^⎿\s*/, '').trim()))) {
     if (!rawLine) {
-      if (lines.length && lines[lines.length - 1] !== '') lines.push('');
+      if (lines[lines.length - 1] !== '') lines.push('');
       continue;
     }
     if (isClaudeStatusText(rawLine)) continue;
@@ -199,8 +216,7 @@ export function cleanClaudePaneText(text: string) {
     if (/^Shell cwd was reset to\b/i.test(rawLine)) continue;
     lines.push(rawLine);
   }
-  while (lines[lines.length - 1] === '') lines.pop();
-  return lines.join('\n').trim();
+  return lines.join('\n');
 }
 
 export function displayTextForEvent(text: string) {
@@ -231,10 +247,6 @@ export function normalizeWorkingLabel(text: string) {
     return `${completedMatch[1].trim()} ${completedMatch[2].trim()}`;
   }
   return withoutSpinner;
-}
-
-export function collapseCodeBlocks(text: string) {
-  return text.replace(/```[\s\S]*?```/g, '[code hidden]');
 }
 
 const CODEX_HELPER_EXACT = new Set([
@@ -710,12 +722,15 @@ export function isTransientTranscriptNoise(text: string) {
 }
 
 export function stripWorkingStatus(text: string) {
-  return String(text || '')
+  return cleanOutsideCode(text, stripWorkingStatusProse);
+}
+
+function stripWorkingStatusProse(text: string) {
+  return text
     .split('\n')
     .filter((line) => !isWorkingStatusText(line) && !isClaudeStatusText(line))
     .join('\n')
-    .replace(/\s*◦\s*Working\s*\([^)]*\).*$/gm, '')
-    .trim();
+    .replace(/\s*◦\s*Working\s*\([^)]*\).*$/gm, '');
 }
 
 type TrustedNotificationAnswerProjection = {
@@ -1065,7 +1080,7 @@ export function interpretPentacleEvent(
     return interpretStructuredEvent(event, assistantLabel, kind, text);
   }
   const displayText = displayTextForEvent(userText);
-  const collapsedText = collapseCodeBlocks(stripWorkingStatus(displayText) || displayText).trim();
+  const transcriptText = stripWorkingStatus(displayText) || displayText;
   const normalized = normalizedEventText(displayText);
 
   if (kind === 'DRAFT') {
@@ -1080,7 +1095,7 @@ export function interpretPentacleEvent(
   if ((kind === 'ASSIST' || kind === 'ASSIST_TEXT') && event.attachments?.length) {
     const provider = String(event.provider || '').toLowerCase();
     const assistCase = classifyAssistantText(normalized, { provider });
-    return interpreted(event, assistCase, 'bubble:assistant', 'assistant', assistantLabel, collapsedText, false, 'Agent-authored attachment.');
+    return interpreted(event, assistCase, 'bubble:assistant', 'assistant', assistantLabel, transcriptText, false, 'Agent-authored attachment.');
   }
 
   if (isTerminalFurnitureText(text, kind) && !(kind === 'USER' && event.attachments?.length)) {
@@ -1100,7 +1115,7 @@ export function interpretPentacleEvent(
   }
 
   if (isContextCompactedText(text)) {
-    return interpreted(event, 'context-compacted', 'system:compacted', 'system', 'Context', collapsedText, false, 'Context compaction is a distinct system milestone.');
+    return interpreted(event, 'context-compacted', 'system:compacted', 'system', 'Context', transcriptText, false, 'Context compaction is a distinct system milestone.');
   }
 
   if ((kind === 'ASSIST' || kind === 'TOOL' || kind === 'TOOL-OUT') && isTransientTranscriptNoise(text)) {
@@ -1108,36 +1123,36 @@ export function interpretPentacleEvent(
   }
 
   if (kind === 'ASSIST' && isClaudeToolOutputText(text)) {
-    return interpreted(event, 'tool-output', 'activity:tool-output', 'assistant', assistantLabel, collapsedText, false, 'Claude terminal output.', text);
+    return interpreted(event, 'tool-output', 'activity:tool-output', 'assistant', assistantLabel, transcriptText, false, 'Claude terminal output.', text);
   }
 
   if (kind === 'USER') {
-    return interpreted(event, 'user-message', 'bubble:user', 'user', '', collapsedText, false, 'Durable user message.');
+    return interpreted(event, 'user-message', 'bubble:user', 'user', '', transcriptText, false, 'Durable user message.');
   }
 
   if (kind === 'THINK' || kind === 'THINKING') {
-    return interpreted(event, 'thinking', 'activity:thinking', 'thinking', 'Thinking', collapsedText, false, 'Model thinking/tool-planning activity.');
+    return interpreted(event, 'thinking', 'activity:thinking', 'thinking', 'Thinking', transcriptText, false, 'Model thinking/tool-planning activity.');
   }
 
   if (kind === 'SYSTEM') {
-    return interpreted(event, 'system', 'activity:system', 'system', 'System', collapsedText, false, 'System or runtime message.');
+    return interpreted(event, 'system', 'activity:system', 'system', 'System', transcriptText, false, 'System or runtime message.');
   }
 
   if (kind === 'TOOL') {
-    return interpreted(event, classifyToolText(normalized), displayRuleForToolText(normalized), 'tool', 'Tool', collapsedText, false, 'Tool invocation or file action.');
+    return interpreted(event, classifyToolText(normalized), displayRuleForToolText(normalized), 'tool', 'Tool', transcriptText, false, 'Tool invocation or file action.');
   }
 
   if (kind === 'TOOL-OUT') {
-    return interpreted(event, 'tool-output', 'activity:tool-output', 'tool', 'Tool', collapsedText, false, 'Tool output/result.', text);
+    return interpreted(event, 'tool-output', 'activity:tool-output', 'tool', 'Tool', transcriptText, false, 'Tool output/result.', text);
   }
 
   if (kind === 'ASSIST') {
     const provider = String(event.provider || '').toLowerCase();
     const assistCase = classifyAssistantText(normalized, { provider });
-    return interpreted(event, assistCase, displayRuleForAssistantCase(assistCase), 'assistant', assistantLabel, collapsedText, false, 'Assistant transcript content.');
+    return interpreted(event, assistCase, displayRuleForAssistantCase(assistCase), 'assistant', assistantLabel, transcriptText, false, 'Assistant transcript content.');
   }
 
-  return interpreted(event, 'unknown', 'bubble:assistant', 'assistant', kind || assistantLabel, collapsedText, false, 'Unknown event kind falls back to assistant rendering.');
+  return interpreted(event, 'unknown', 'bubble:assistant', 'assistant', kind || assistantLabel, transcriptText, false, 'Unknown event kind falls back to assistant rendering.');
 }
 
 function peerAgentLabel(fromStreamId: string) {

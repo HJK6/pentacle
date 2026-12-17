@@ -77,8 +77,8 @@ Pentacle Web uses `renderer/src/shared_transcript_view.ts`. Tool output and suba
 messages honor the core disclosure preview and expose the full escaped body
 through keyboard-accessible expansion. Expansion follows the stream and row
 identity across refreshes. File actions retain their body, and code activity and
-box diagrams preserve whitespace. The shared outer parser's blank-paragraph
-split inside fenced code remains a known limitation in both clients.
+box diagrams preserve whitespace. Fenced code in user and assistant messages renders as escaped, copyable
+source. Blank lines and status-like text inside the fence stay in the block.
 
 Images precede captions; image-only messages have no empty bubble or text-copy
 button. History fetches and snapshots retain user attachments even when their

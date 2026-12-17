@@ -188,19 +188,15 @@ test('[question_multiselect] renders checkbox-style options + a Submit button', 
 });
 
 // ── markdown[code] ────────────────────────────────────────────────────────────────
-test('[markdown_code] themes inline code in mono on the cosmic code-panel; block code stays collapsed', () => {
+test('[markdown_code] themes inline code and renders the fenced function', () => {
   const { win, surface } = mountState('markdown_code');
-  // The desktop renders inline code (`.slot-chat-md-icode`) — the live code
-  // affordance — which cosmic themes in mono on the code-panel token. Fenced
-  // blocks are collapsed to "[code hidden]" by the shared core for all transcript
-  // display, so we assert the real affordance, not a panel the app never paints.
   const icode = surface.querySelector('.slot-chat-md-icode');
   assert.ok(icode, 'inline code renders to .slot-chat-md-icode');
   assert.equal(win.getComputedStyle(icode!).fontFamily, 'var(--cosmic-font-mono)', 'inline code -> mono token');
   assert.match(cssVar(win, surface, '--cosmic-font-mono'), /JetBrainsMono/);
   assert.equal(cssVar(win, surface, '--cosmic-codepanel'), '#04100a', 'code-panel token resolves for the inline-code bg');
-  // The fenced block is collapsed by core (product rule), not leaked verbatim.
-  assert.ok(/\[code hidden\]/.test(surface.textContent || ''), 'block code is collapsed to [code hidden]');
+  const block = surface.querySelector('pre[data-lang="js"] code');
+  assert.match(block?.textContent ?? '', /^function bevelPath\(w, h, b\) \{\n  return /);
 });
 
 // ── markdown[table] ───────────────────────────────────────────────────────────────

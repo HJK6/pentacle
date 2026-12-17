@@ -39,7 +39,7 @@ import type {
   WebTranscriptTextPart,
   ChatAttachment,
 } from 'pentacle-chat-core';
-import { buildDesignPath, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
+import { splitFencedText, buildDesignPath, buildWebTranscriptDisplayBody, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
 import { validVoiceMetadata } from './voice_metadata';
 
 // Chrome colors are a DESKTOP concern (legacy `chat_ui_state.js#hostChrome`),
@@ -452,7 +452,9 @@ function renderCodeBody(text: string): string {
 
 function renderAnswerBody(text: string, context?: string): string {
   const answer = parsePentacleQuestionAnswerText(text);
-  if (!answer) return escapeHtml(localizeUtcInText(text, context));
+  if (!answer) return splitFencedText(text).map(({ source, code }) =>
+    code === null ? escapeHtml(localizeUtcInText(source, context)) : renderCodeBody(code)
+  ).join('\n');
   return answer.items.map(item => `<section class="slot-chat-answer-item"><b>${escapeHtml(item.header)}</b><div>${escapeHtml(item.selectedLabels?.join(', ') || item.text || '')}</div>${item.note ? `<p class="slot-chat-answer-note">${escapeHtml(item.note)}</p>` : ''}</section>`).join('');
 }
 

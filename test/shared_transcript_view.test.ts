@@ -162,6 +162,20 @@ async function withBrowserWindow<T>(dom: JSDOM, run: () => Promise<T> | T): Prom
   }
 }
 
+for (const kind of ['ASSIST', 'USER']) {
+  test(kind + ' fenced code arrives as literal, copyable text through the live transcript', () => {
+    const code = '  <script>sample()</script>\n\n  Working (3s)\n  <b>text & text</b>';
+    const text = ['Example', '```html', code, '```', 'Another', '```', 'x = 2', '```'].join('\n');
+    const controller = controllerWithEvents([makeEvent({ kind, text })]);
+    const { container } = newDom();
+    renderStreamTranscript(STREAM, container, { store: controller as never, chrome: CHROME });
+    const blocks = container.querySelectorAll('pre.slot-chat-md-code code');
+    assert.deepEqual(Array.from(blocks, block => block.textContent), [code, 'x = 2']);
+    assert.equal(container.querySelector('.slot-chat-code-copy')?.getAttribute('data-copy-text'), code);
+    assert.equal(container.querySelector('script, pre b'), null);
+  });
+}
+
 test('bubble:user renders an escaped user bubble (XSS payload neutralized)', () => {
   const xss = '<script>alert("pwn")</script> & <img src=x onerror=alert(1)>';
   const controller = controllerWithEvents([
