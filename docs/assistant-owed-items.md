@@ -90,7 +90,10 @@ lane's membership; a lane park covers that lane. An item with another active
 lane membership stays visible there unless it is set aside at item level. A
 `done` lane is neither active nor a park, so an unfinished member shows by its
 own status. Ordinary backlog and free text never park. One derivation serves
-the queue row, the promise progress and the brief, so they always agree. A
+the queue row, the promise progress and the brief, so they always agree.
+Settlement, prompt eligibility and the dispatch guard skip it: parked and open
+are equally unmet there, so they read only the named specs and never the whole
+membership. A
 parked link leaves the active list without cancelling the promise; an unpark is
 just a new observation.
 
@@ -101,7 +104,8 @@ result note or by `owed close --delivered-by`, needs every active link met
 (`assistant_owed_work_unmet` lists each link). A prior verified publication may
 be cited without sending again, under the same evidence rule as `--closes`: a
 later final reply or a proactive result note. The publication that opened the
-promise and an acknowledgment never prove delivery
+promise, any other key of that same event (a batched final stores one per
+answered input), and an acknowledgment never prove delivery
 (`assistant_owed_evidence_invalid`). An operator withdrawal or supersession settles
 it as before. Message-only and legacy items keep the earlier rules.
 
@@ -145,7 +149,8 @@ and `promises` lists every open item with its progress. Attention holds
 unknown or missing observations, open operator questions, expected waits that
 are due, ended or unverified, and shipped items awaiting closure without a valid
 wait. Waiting holds valid expected waits; a shipped item under one stays Waiting
-with `shipped: true` and its reason and review date until the review. Open
+with `shipped: true` until the review. Each row's `wait` carries the wait's own
+`state`, `until` and `reason`, separate from the row's attention `reason`. Open
 questions come from the same reader as the brief: current producers only, plus
 held questions. An unavailable question reader is reported as
 `questions_available: false` (and in the brief's Work line), never as zero

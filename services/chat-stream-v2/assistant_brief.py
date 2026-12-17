@@ -92,7 +92,8 @@ class Brief:
         if not data['available']:raise RuntimeError('work_index_unavailable')
         lines=[f"  {r['group']} {clip(r['spec_id'])} {r['status']}{' ('+r['reason']+')' if r['reason'] else ''}"
                f"{' priority '+str(r['priority']) if r['priority'] else ''}{' promises '+','.join(r['promises']) if r['promises'] else ''}"
-               f"{' wait '+r['wait']['until'] if r['wait'] and r['group']=='waiting' else ''} {clip(r['title'],60)}" for r in data['rows'][:15]]
+               f"{' wait '+r['wait']['until']+' ('+clip(r['wait']['reason'],60)+')' if r['wait'] and r['group']=='waiting' else ''}"
+               f"{' shipped' if r.get('shipped') else ''} {clip(r['title'],60)}" for r in data['rows'][:15]]
         counts=', '.join(f'{g} {n}' for g,n in data['counts'].items())
         return Section(f"Work: {data['total']} open specs ({counts}); {data['unmapped']} without a lane"
                        +('' if data['questions_available'] else '; questions unavailable'),lines)

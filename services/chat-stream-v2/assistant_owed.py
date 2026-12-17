@@ -188,7 +188,7 @@ def close_item(conn,stream,oid,kind,ref,reason,now):
     elif kind=='delivered':
         evidence=publication(conn,stream,ref)
         if instant(evidence['created_at'])<=instant(item['source_at']):raise ValueError('assistant_owed_evidence_invalid')
-        if owed_links.work_row(conn,oid) and not delivering(item,evidence):
+        if owed_links.work_row(conn,oid) and not delivering(conn,stream,item,evidence):
             raise ValueError('assistant_owed_evidence_invalid: cite a later delivering final or result note, not the opening or an acknowledgment')
         owed_links.require_met(conn,oid)
     elif kind in {'withdrawn','superseded','done','cancelled'}:
@@ -199,9 +199,14 @@ def close_item(conn,stream,oid,kind,ref,reason,now):
     return get(conn,stream,oid)
 
 
-def delivering(item,evidence):
-    """The inline --closes rule for a cited prior publication: a final or a proactive result note, never the opening."""
-    if evidence['publication_key'] in {item['opened_by'],item['source_id'] if item['source_kind']=='publication' else None}:return False
+def delivering(conn,stream,item,evidence):
+    """The inline --closes rule for a cited prior publication: a final or a proactive result note, never the opening.
+
+    The opening is its whole event: a batched final stores one key per answered input, and none of them proves delivery."""
+    opening=[k for k in (item['opened_by'],item['source_id'] if item['source_kind']=='publication' else None) if k]
+    if evidence['publication_key'] in opening:return False
+    if opening and conn.execute('SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND event_id=? AND publication_key IN ('
+                                +','.join('?'*len(opening))+') LIMIT 1',(stream,evidence['event_id'],*opening)).fetchone():return False
     payload=json.loads(evidence['canonical_payload_json'] or '{}')
     return (payload.get('publish_kind')=='prose' and payload.get('response_state')=='final'
             or not payload.get('dispatch_id') and payload.get('note_type')=='result')

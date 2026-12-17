@@ -43,7 +43,9 @@ The work section is the generated queue described in
 in the work index, attention first, then active, ready, backlog, waiting and
 parked. Its header counts every row before the preview and the specs in no
 lane; `agent-orch assistant owed queue` reads them all. An unavailable work
-index makes the section unavailable, never empty. Open questions come from the
+index makes the section unavailable, never empty. A waiting line shows the
+review date and the wait's reason, and `shipped` when a verified deployment is
+awaiting closure. Open questions come from the
 same reader as the Operator questions section; when it is unavailable the
 header says `questions unavailable`.
 
