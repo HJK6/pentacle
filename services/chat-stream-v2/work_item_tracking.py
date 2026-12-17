@@ -183,7 +183,7 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, questio
         conditions = uncertain[identity]
         deferral = dict(until_at=until_at, deferred_by=deferred_by, reason=reason, wait_kind=wait_kind,
                         ended_at=ended_at, ended_reason=ended_reason) if until_at else None
-        deferred = expected_waits.deferring(deferral, member, now)
+        deferred = expected_waits.deferring(deferral, member, now, available=bool(state["available"]))
         if not state["available"] or member.get("observation", {}).get("quality") != "fresh":
             conditions.update(ROW_CONDITIONS - {"blocked_idle"} if deferred else ROW_CONDITIONS)
             continue

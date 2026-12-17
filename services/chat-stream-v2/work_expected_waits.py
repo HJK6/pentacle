@@ -86,13 +86,18 @@ def view(member: dict, now_iso: str, *, index_available: bool, questions=None):
     return {"state": state, **result}
 
 
-def deferring(row, member, now) -> bool:
-    """Whether a deferral row still holds the blocked reminder at epoch ``now``."""
+def deferring(row, member, now, *, available=True) -> bool:
+    """Whether a deferral row still holds the blocked reminder at epoch ``now``.
+
+    An ordinary reminder holds until its time. An expected wait holds only while the shared
+    verdict would read it as waiting: a fresh observation of a blocked item with a next check.
+    """
     if not row or not row.get("until_at") or now >= epoch(row["until_at"]):
         return False
     if row.get("wait_kind") != WAIT_KIND:
         return True
-    return not row.get("ended_at") and has_next_action(member)
+    return (available and (member.get("observation") or {}).get("quality") == "fresh"
+            and member.get("status") == "blocked" and not row.get("ended_at") and has_next_action(member))
 
 
 def due_context(row):
@@ -215,16 +220,23 @@ def due_review_delivered_conn(conn, spec_id, row) -> bool:
 
 # Bounded for the brief; expected waits are few, and the count says when it is capped.
 SUMMARY_LIMIT = 200
-SUMMARY_SQL = (f"SELECT {ROW_FIELDS} FROM v2_work_item_deferrals WHERE wait_kind='{WAIT_KIND}' "
-               f"ORDER BY julianday(until_at),spec_id LIMIT {SUMMARY_LIMIT + 1}")
+SUMMARY_SQL = (f"SELECT {','.join('d.' + field for field in ROW_FIELDS.split(','))},o.record_json,"
+               "(SELECT state_json FROM v2_work_index_state WHERE singleton=1) AS index_state_json "
+               "FROM v2_work_item_deferrals d LEFT JOIN v2_work_item_observations o USING (spec_id) "
+               f"WHERE d.wait_kind='{WAIT_KIND}' ORDER BY julianday(d.until_at),d.spec_id LIMIT {SUMMARY_LIMIT + 1}")
 
 
 def summary(rows, now_iso, limit=5) -> dict:
-    """Brief facts: registered expected waits by next check, and those already due or ended."""
+    """Brief facts by the shared verdict: valid waits by next check, returned ones, and those it cannot verify."""
     capped = len(rows) > SUMMARY_LIMIT
     rows = sorted(rows[:SUMMARY_LIMIT], key=lambda row: (epoch(row["until_at"]), row["spec_id"]))
-    now = epoch(now_iso)
-    pending = [row for row in rows if not row["ended_at"] and epoch(row["until_at"]) > now]
-    returned = [row for row in rows if row["ended_at"] or epoch(row["until_at"]) <= now]
-    return {"waiting": len(pending), "returned": len(returned), "returned_rows": returned[:limit],
-            "next_check": pending[0]["until_at"] if pending else None, "capped": capped}
+    groups = {"waiting": [], "returned": [], "unverified": []}
+    for row in rows:
+        member = dict((_decoded(row.get("record_json")) or {}).get("member") or {}, _wait=row)
+        available = bool((_decoded(row.get("index_state_json")) or {}).get("available"))
+        state = view(member, now_iso, index_available=available)["state"]
+        groups["waiting" if state == "waiting" else "returned" if state in ("due", "ended") else "unverified"].append(row)
+    pending, returned = groups["waiting"], groups["returned"]
+    return {"waiting": len(pending), "returned": len(returned), "unverified": len(groups["unverified"]),
+            "returned_rows": returned[:limit], "next_check": pending[0]["until_at"] if pending else None,
+            "capped": capped}

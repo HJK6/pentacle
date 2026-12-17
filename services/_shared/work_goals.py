@@ -291,7 +291,12 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
 
     def preview_order(goal):
         parked, rank, identity = order(goal)
-        return (parked, CLASS_GROUP[views[identity]], rank, identity)
+        letter = views[identity]
+        if not waits:
+            return (parked, CLASS_GROUP[letter], rank, identity)
+        # With waits: actionable goals first, then waits by earliest review, then finished goals.
+        review = _instant(waits_by_goal[identity]['next_check']) if letter == 'x' else 0
+        return (parked, 4 if letter == 'd' else CLASS_GROUP[letter], review, rank, identity)
 
     def view_order(goal):
         # Active goals keep operator order; all-waiting goals follow by earliest review, then finished, then parked.
@@ -307,16 +312,17 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
     if len(goals) <= 64:
         for pos, goal in enumerate(goals):
             goal['pos'] = pos
-        if waits:
-            for pos, goal in enumerate(sorted(goals, key=view_order)):
-                goal['view_pos'] = pos
+    if waits:
+        # The parallel view order covers every goal; the legacy road keeps its 64-goal cap.
+        for pos, goal in enumerate(sorted(goals, key=view_order)):
+            goal['view_pos'] = pos
     selected = goals if all_goals else sorted(
         sorted(goals, key=preview_order)[:8], key=order)
     result = {'goals': selected, 'goals_total': len(goals)}
     if len(goals) <= 64:
         result['goal_road'] = ''.join(classes[goal['goal_id']] for goal in goals)
-        if waits:
-            result['goal_view_road'] = ''.join(views[goal['goal_id']] for goal in sorted(goals, key=view_order))
+    if waits:
+        result['goal_view_road'] = ''.join(views[goal['goal_id']] for goal in sorted(goals, key=view_order))
     legacy = [member for member in members if not member.get('goal_id') and _status(member) != 'deprecated']
     default = goal_class(legacy, working_ids, moving_ids) if legacy else None
     default_view = goal_view_class(legacy, working_ids, moving_ids, waits) if legacy else None

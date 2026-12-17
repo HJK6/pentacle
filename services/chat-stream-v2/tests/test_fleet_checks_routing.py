@@ -317,9 +317,9 @@ def test_a_desk_handoff_after_the_notice_moves_it_to_the_successor_once(tmp_path
     run(tmp_path, body)
 
 
-@pytest.mark.parametrize("case", ["valid", "ended", "next_action_missing"])
-def test_an_expected_wait_holds_coverage_only_while_its_verdict_holds(tmp_path, case):
-    """A 60-day expected wait holds like a reminder; an ended one or one without a next check counts again."""
+@pytest.mark.parametrize("case", ["in_progress", "ended", "next_action_missing"])
+def test_an_expected_wait_never_holds_coverage_of_working_items(tmp_path, case):
+    """An expected wait is valid only on a blocked item; on in-progress work, ended or without a next check it holds nothing."""
     async def body(h):
         feature, clock = await start(h)
         await closed_lane_lead(h)
@@ -339,5 +339,5 @@ def test_an_expected_wait_holds_coverage_only_while_its_verdict_holds(tmp_path, 
                                  (json.dumps(record), SPEC))
         await h.store.submit(defer)
         await settle(feature, clock)
-        assert len(await notices(h)) == (0 if case == "valid" else 1)
+        assert len(await notices(h)) == 1
     run(tmp_path, body)

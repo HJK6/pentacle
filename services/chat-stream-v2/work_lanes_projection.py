@@ -9,6 +9,7 @@ emitter beside ``InventoryEmitter``.  Wire contract:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from contextvars import copy_context; from store_host_transfer import actor_context
 import math
 import json
@@ -225,6 +226,12 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
                   if (view := expected_waits.view(m, now_iso, index_available=bool(lane.get("_work_index_available")),
                                                   questions=questions_by_spec))}
     lane["_waits"] = {spec: view["until"] for spec, view in wait_views.items() if view["state"] == "waiting"}
+    if wait_views and lane.get("_detail_revision"):
+        # Wait states change with the clock alone, so they are revision inputs: inventory and detail
+        # projected at one instant share a revision, and an expiry changes it. Lanes without waits keep theirs.
+        lane["_detail_revision"] = hashlib.sha256(json.dumps(
+            [lane["_detail_revision"], sorted((spec, view["state"]) for spec, view in wait_views.items())],
+            separators=(",", ":")).encode("utf-8")).hexdigest()
     state, reason = lane_state(lane)
     external_summary, external_details = _external_projection(lane)
     activity = None
@@ -249,7 +256,12 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
             # A valid wait is never the lane's blocker; a stored or other member blocker still is.
             real = lane.get("work_state") == "blocked" or (not lane.get("_has_work_seat") and any(
                 m.get("status") == "blocked" and m["spec_id"] not in lane["_waits"] for m in members))
-            waiting["activity"] = "waiting" if activity == "blocked" and not real else activity
+            if activity == "blocked" and not real:
+                # Waiting only when every unfinished member waits; mixed work keeps its ordinary activity.
+                unfinished = [m for m in members if m.get("status") not in expected_waits.TERMINAL]
+                waiting["activity"] = "waiting" if all(m["spec_id"] in lane["_waits"] for m in unfinished) else "idle"
+            else:
+                waiting["activity"] = activity
     progress = lane_progress(lane, now_iso=now_iso, index_available=index_available, all_members=all_members)
     detail_keys = detail_member_keys()
     if sessions_by_stream is not None and lane.get("_attendance_desk", None) is not False:
