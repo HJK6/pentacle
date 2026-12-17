@@ -22,6 +22,7 @@ from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
+from store_specs import EXPLICIT_GRANTS
 from work_lane_members import validate_members, validate_title
 import work_lane_updates
 from _shared.lane_icons import validate_icon
@@ -342,23 +343,29 @@ def ensure_latest_report_schema(conn) -> None:
                  "spec_id TEXT PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, report_id TEXT NOT NULL)")
 
 
-def record_latest_report_conn(conn, report: dict) -> bool:
+def record_latest_report_conn(conn, report: dict, *, bindings=()) -> bool:
     """Report ingest for the lane read model: the item's latest event, and an early end to its wait."""
     from work_expected_waits import end_for_report_conn
-    changed = _record_latest_report_conn(conn, report)
+    changed = _record_latest_report_conn(conn, report, bindings)
     end_for_report_conn(conn, report)
     return changed
 
 
-def _record_latest_report_conn(conn, report: dict) -> bool:
+def _record_latest_report_conn(conn, report: dict, bindings) -> bool:
     attribution = (report.get("usage_snapshot") or {}).get("attribution") or {}
-    spec_id = (report.get("status_freshness") or {}).get("spec_id") or attribution.get("spec_id")
+    assigned = (report.get("status_freshness") or {}).get("spec_id")
+    spec_id = assigned or attribution.get("spec_id")
     if (report.get("status") != "done" or report.get("completion_kind") == "seat_only"
             or attribution.get("mode") != "exclusive_primary" or not spec_id):
         return False
     kind = {"accept": "review_passed", "reject": "review_failed"}.get(report.get("qa_verdict"), "reported_done")
-    if (kind == "reported_done" and report.get("completion_kind") != "implementation_ready"
-            and len(report.get("provenance_qualified_spec_ids") or ()) > 1):
+    multiple = len(report.get("provenance_qualified_spec_ids") or ()) > 1
+    if multiple and kind in ("review_passed", "review_failed"):
+        # An inherited assignment or the first usage item can describe unrelated work.
+        if not assigned or not any(b["spec_id"] == assigned and b["provenance"] in EXPLICIT_GRANTS
+                                   for b in bindings):
+            return False
+    if multiple and kind == "reported_done" and report.get("completion_kind") != "implementation_ready":
         # Assignment and usage describe the seat. Neither scopes an ordinary
         # multi-item report. Release entries were validated at report ingest.
         details = report.get("details")
