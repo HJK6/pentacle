@@ -45,6 +45,12 @@ USAGE_COLUMNS = {
     'v2_assistant_composite_lanes': 'bound_stream_id bound_generation work_state',
     'v2_work_lane_events': 'payload_json operation',
 }
+# Optional until a store has been upgraded; when present these tables must be
+# readable so the rollup cannot silently misclassify child usage.
+USAGE_OPTIONAL_COLUMNS = {
+    'v2_usage_source_class': 'host provider native_session_id record_key source_class child_digest',
+    'v2_usage_child_coverage': 'host stream_id generation producer activated_at updated_at status',
+}
 
 
 class CoverageError(ValueError):
@@ -478,6 +484,10 @@ def usage_schema(live, data_dir, archive_path, archive_reason):
     for table, columns in USAGE_COLUMNS.items():
         actual = {row[1] for row in live.execute(f'PRAGMA table_info({table})')}
         if not set(columns.split()) <= actual:
+            raise CoverageError(f'usage_schema_missing_{table}')
+    for table, columns in USAGE_OPTIONAL_COLUMNS.items():
+        actual = {row[1] for row in live.execute(f'PRAGMA table_info({table})')}
+        if actual and not set(columns.split()) <= actual:
             raise CoverageError(f'usage_schema_missing_{table}')
 
     # Rollup uses the conventional archive filename. Never send it to a file

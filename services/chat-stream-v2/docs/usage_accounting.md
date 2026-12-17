@@ -30,8 +30,8 @@ The first admitted digest is atomically stored in the existing
 
 ## Native and derived fields
 
-The existing `v2_usage_state` and `v2_usage_records` tables remain the only
-accounting storage. Codex keeps native `input_total`, `cached_input`, `output`
+The existing `v2_usage_state` and `v2_usage_records` tables hold accounting
+totals. Codex keeps native `input_total`, `cached_input`, `output`
 and `reasoning` unchanged. When the first two are valid numbers, snapshots add
 the explicitly labelled projection:
 
@@ -44,6 +44,36 @@ the explicitly labelled projection:
 
 Cached input is not added a second time. Claude's native `uncached_input`,
 `cache_read`, `cache_write` and `output` fields remain native values.
+
+## Forward Claude child usage
+
+An independent local observer and authenticated satellites observe child files
+only beneath an identity-bound Claude parent. Local ingest wakes the observer
+after parent usage is recorded; observation never waits on the chat path. The
+collector starts from a per-process forward
+boundary and does not recover pre-activation or interrupted spans. The daemon
+checks parent generation, source identity and record time before crediting a
+child. Live duplicate delivery shares the parent ledger's record key; a
+parent/child or ownership conflict is unplaced instead of max-merged.
+Cross-native checks are indexed: a child checks existing Claude records, and a
+new parent checks already-classified child records. Parent-to-parent forks keep
+their existing behavior; either arrival order leaves one credit and a conflict
+marker when a parent and child share a message identity.
+
+`v2_usage_source_class` records proven parent or child class and the child
+file digest. Older ledger rows remain unclassified. `v2_usage_child_coverage`
+records activation observations and gaps; missing or interrupted coverage is
+unknown. Rollups show source-class subtotals and observed child tokens as a
+lower bound with unknown coverage, including when that lower bound is zero.
+These are transcript observations, not a billing export. Neither table is
+archived with terminal session rows. A satellite negotiates child support in a
+separate `usage_child` block; a missing acknowledgement never grants support
+and child errors do not block the parent push. After rollback, an older rollup
+may include child records in its overall Claude total but cannot label the
+source classes; restore the newer reader to see the split.
+
+Session and generation usage totals now include observed subagent tokens, a
+display change; clients outside this repository were not traced.
 
 ## Codex ledger row versus response rows
 

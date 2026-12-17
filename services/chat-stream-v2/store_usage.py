@@ -1,7 +1,9 @@
 """Usage persistence and provenance projections for Store."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import logging
 import re
 import sqlite3
@@ -9,7 +11,7 @@ import time
 from typing import Any
 
 from store_host_transfer import actor_context
-from usage_accounting import FIELDS, native_usage
+from usage_accounting import FIELDS, iso_utc, native_usage
 from usage_admission import (
     TERMINAL_REASONS, classify, epoch, generation_from_row, iso_ms, parse_clock,
 )
@@ -29,6 +31,20 @@ DDL = (
         record_key TEXT NOT NULL, stream_id TEXT NOT NULL, generation TEXT NOT NULL,
         tokens TEXT NOT NULL,
         PRIMARY KEY(host,provider,native_session_id,record_key))''',
+    '''CREATE TABLE IF NOT EXISTS v2_usage_source_class (
+        host TEXT NOT NULL, provider TEXT NOT NULL, native_session_id TEXT NOT NULL,
+        record_key TEXT NOT NULL, source_class TEXT NOT NULL CHECK(source_class IN ('parent','child')),
+        child_digest TEXT,
+        PRIMARY KEY(host,provider,native_session_id,record_key))''',
+    '''CREATE INDEX IF NOT EXISTS v2_usage_record_message_lookup
+        ON v2_usage_records(provider,record_key,host,native_session_id)''',
+    '''CREATE INDEX IF NOT EXISTS v2_usage_class_message_lookup
+        ON v2_usage_source_class(provider,record_key,source_class,host,native_session_id)''',
+    '''CREATE TABLE IF NOT EXISTS v2_usage_child_coverage (
+        host TEXT NOT NULL, stream_id TEXT NOT NULL, generation TEXT NOT NULL,
+        producer TEXT NOT NULL CHECK(producer IN ('local','satellite')),
+        activated_at TEXT NOT NULL, updated_at TEXT NOT NULL, status TEXT NOT NULL,
+        PRIMARY KEY(host,stream_id,generation,producer,activated_at))''',
     # Provenance (docs/usage_accounting.md § Provenance): metadata only, joined
     # to v2_usage_records by the identical key and never read by admission.
     '''CREATE TABLE IF NOT EXISTS v2_usage_provenance (
@@ -141,6 +157,20 @@ def snapshot_conn(conn, row: dict[str, Any]) -> dict[str, Any]:
 
 
 class UsageStoreMixin:
+    async def note_child_coverage(self, *, host: str, stream_id: str, generation: str,
+                                  producer: str, activated_at: str | None, status: str) -> None:
+        """active_unknown records activity; it is never proof of coverage."""
+        if producer not in ('local', 'satellite') or status not in ('active_unknown', 'unknown'):
+            raise ValueError('invalid child coverage')
+        coverage = (host, stream_id, generation, producer, activated_at or '', status)
+        def unchanged(conn):
+            row = conn.execute('''SELECT status FROM v2_usage_child_coverage WHERE host=? AND stream_id=?
+                AND generation=? AND producer=? AND activated_at=?''', coverage[:5]).fetchone()
+            return row is not None and (row[0] == status or row[0] == 'unknown')
+        if await self.read_feature(unchanged):
+            return
+        await self.record_usage_checked({}, [], native_session_id='', collection_host=host, coverage_only=coverage)
+
     async def record_provenance(self, host: str, items: list[dict[str, Any]], *,
                                 dry_run: bool = False, version: int = 1) -> dict[str, Any]:
         """Persist validated provenance items for ``host`` on the Store worker."""
@@ -176,6 +206,9 @@ class UsageStoreMixin:
         malformed: bool = False,
         source_file_identity_digest: str | None = None,
         timing: dict[str, Any] | None = None,
+        source_class: str = 'parent', child_digest: str | None = None,
+        source_origin: str | None = None,
+        coverage_only: tuple[str, str, str, str, str, str] | None = None,
     ) -> dict[str, Any]:
         """One native span: fence, identities, deltas and diagnostics commit together.
 
@@ -187,14 +220,43 @@ class UsageStoreMixin:
         """
         from store_specs import _session_row
 
+        if coverage_only is not None:
+            host, stream_id, generation, producer, activated_at, status = coverage_only
+            if (host != collection_host or not stream_id.startswith(host + ':') or not generation
+                    or producer not in ('local', 'satellite') or status not in ('active_unknown', 'unknown')):
+                raise ValueError('invalid child coverage')
+            def write_coverage(conn):
+                with conn:
+                    conn.execute('''INSERT INTO v2_usage_child_coverage VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(host,stream_id,generation,producer,activated_at) DO UPDATE SET
+                        updated_at=excluded.updated_at,status=CASE
+                            WHEN v2_usage_child_coverage.status='unknown' OR excluded.status='unknown'
+                            THEN 'unknown' ELSE excluded.status END
+                        WHERE v2_usage_child_coverage.status != 'unknown'
+                          AND v2_usage_child_coverage.status != excluded.status''',
+                        (host, stream_id, generation, producer, activated_at, iso_now(), status))
+                return {'accepted': True}
+            return await self.submit(write_coverage)
         provider = expected.get('provider')
         if provider not in FIELDS or collection_host != expected.get('host'):
             return {'accepted': False, 'snapshot': None, 'reason': 'unauthorized_source_host',
+                    'recorded': False, 'replayed': False}
+        if source_class not in ('parent', 'child') or (source_class == 'child' and (
+            provider != 'claude' or not isinstance(child_digest, str) or _HEX64.fullmatch(child_digest) is None
+            or source_file_identity_digest is None or timing is None or source_origin not in ('local', 'satellite')
+        )):
+            return {'accepted': False, 'snapshot': None, 'reason': 'invalid_child_source',
                     'recorded': False, 'replayed': False}
         observations = []
         observed_records: list[tuple[int, Any]] = []
         reasons = {'malformed_record'} if malformed else set()
         for index, record in enumerate(records):
+            if source_class == 'child':
+                if (not isinstance(record, dict) or record.get('isSidechain') is not True
+                        or record.get('sessionId') != native_session_id):
+                    reasons.add('invalid_child_source')
+                    continue
+                record = {**record, 'isSidechain': False}
             observation, reason = native_usage(provider, record, native_session_id)
             if observation is not None:
                 observations.append(observation)
@@ -224,12 +286,41 @@ class UsageStoreMixin:
                 if any(current.get(field) != expected.get(field) for field in SOURCE_FIELDS):
                     return {'accepted': False, 'snapshot': None, 'reason': 'source_identity_mismatch',
                             'recorded': False, 'replayed': False}
+                if source_class == 'child' and source_origin == 'satellite':
+                    proven = conn.execute('''SELECT 1 FROM v2_chat_checkpoints WHERE host=? AND session_name=?
+                        AND generation=? AND provider='claude' AND pane_pid=? AND native_session_id=?
+                        AND file_digest=? LIMIT 1''',
+                        (current.get('host'), current.get('session_name'), current.get('session_generation'),
+                         str(current.get('pane_pid') or ''), native_session_id, source_file_identity_digest)).fetchone()
+                    if proven is None:
+                        return {'accepted': False, 'snapshot': None, 'reason': 'child_parent_unproven',
+                                'recorded': False, 'replayed': False}
                 if source_file_identity_digest is not None and not observations:
                     return {'accepted': False, 'snapshot': None, 'reason': 'invalid_usage',
                             'recorded': False, 'replayed': False}
 
                 updated_binding = current.get('observer_binding')
-                if source_file_identity_digest is not None:
+                if source_class == 'child' and source_origin == 'local':
+                    transcript = updated_binding.get('transcript') if isinstance(updated_binding, dict) else None
+                    bound_id = transcript.get('file_id') if isinstance(transcript, dict) else None
+                    bound_path = transcript.get('path') if isinstance(transcript, dict) else None
+                    local_proof = False
+                    if (isinstance(bound_path, str) and isinstance(bound_id, (list, tuple)) and len(bound_id) >= 2
+                            and transcript.get('session_id') == native_session_id
+                            and transcript.get('provider') == 'claude'):
+                        identity = f'{os.path.abspath(bound_path)}\0{bound_id[0]}\0{bound_id[1]}'
+                        digest = hashlib.sha256(identity.encode('utf-8', 'surrogateescape')).hexdigest()
+                        local_proof = digest == source_file_identity_digest
+                    if not local_proof:
+                        checkpoint = conn.execute('''SELECT 1 FROM v2_chat_checkpoints WHERE host=? AND session_name=?
+                            AND generation=? AND provider='claude' AND pane_pid=? AND native_session_id=?
+                            AND file_digest=? LIMIT 1''',
+                            (current.get('host'), current.get('session_name'), current.get('session_generation'),
+                             str(current.get('pane_pid') or ''), native_session_id, source_file_identity_digest)).fetchone()
+                        if checkpoint is None:
+                            return {'accepted': False, 'snapshot': None, 'reason': 'child_parent_unproven',
+                                    'recorded': False, 'replayed': False}
+                if source_file_identity_digest is not None and source_class != 'child':
                     if not isinstance(updated_binding, dict):
                         return {'accepted': False, 'snapshot': None, 'reason': 'source_identity_unavailable',
                                 'recorded': False, 'replayed': False}
@@ -297,7 +388,32 @@ class UsageStoreMixin:
                 merged = merge_observations_conn(
                     conn, before=before, collection_host=collection_host, provider=provider,
                     observations=admitted, reasons=reasons | all_reasons_extra,
+                    source_class=source_class, child_digest=child_digest,
                 )
+                if timing is not None:
+                    for observation, fate in zip(admitted, merged['outcomes']):
+                        if fate == 'source_class_conflict':
+                            index = next(i for i, candidate in observed_records if candidate is observation)
+                            refused.append({'index': index, 'record_key': observation.record_key,
+                                            'reason': fate, 'transient': False})
+                if source_class == 'child':
+                    by_key = {record.get('message', {}).get('id'): record for record in records
+                              if isinstance(record, dict) and isinstance(record.get('message'), dict)
+                              and isinstance(record['message'].get('id'), str)}
+                    for observation, fate in zip(admitted, merged['outcomes']):
+                        if fate not in ('recorded', 'replayed'):
+                            continue
+                        record = by_key.get(observation.record_key, {})
+                        message = record.get('message') or {}
+                        model = message.get('model')
+                        if not isinstance(model, str) or not model.strip() or len(model) > 128:
+                            model = None
+                        conn.execute('''INSERT INTO v2_usage_provenance VALUES (?,?,?,?,?,?)
+                            ON CONFLICT(host,provider,native_session_id,record_key) DO UPDATE SET
+                            observed_at=COALESCE(v2_usage_provenance.observed_at,excluded.observed_at),
+                            model=COALESCE(v2_usage_provenance.model,excluded.model)''',
+                            (collection_host, provider, observation.native_session_id, observation.record_key,
+                             iso_utc(record.get('transcript_ts')), model))
                 result = snapshot_conn(conn, current)
             if merged['changed']:
                 log.info('usage recorded stream=%s revision=%s', before['stream_id'], result['revision'],
@@ -307,10 +423,12 @@ class UsageStoreMixin:
                 'snapshot': result,
                 'reason': None,
                 'recorded': merged['recorded'],
-                'replayed': bool(admitted) and not merged['recorded'],
+                'replayed': bool(admitted) and all(fate == 'replayed' for fate in merged['outcomes']),
             }
             if timing is not None:
                 outcome['refused'] = refused
+            if source_class == 'child':
+                outcome['merge_outcomes'] = merged['outcomes']
             return outcome
 
         return await self.submit(operation)
@@ -350,7 +468,8 @@ def _state_before(conn, stream_id: str, generation: str, provider: str) -> dict[
 
 
 def merge_observations_conn(conn, *, before: dict[str, Any], collection_host: str, provider: str,
-                            observations: list[Any], reasons: set[str]) -> dict[str, Any]:
+                            observations: list[Any], reasons: set[str], source_class: str = 'parent',
+                            child_digest: str | None = None) -> dict[str, Any]:
     """Per-field max-merge into the ledger and the generation's state row.
 
     The one ledger writer for both the live-row and the historical writer:
@@ -369,6 +488,40 @@ def merge_observations_conn(conn, *, before: dict[str, Any], collection_host: st
             all_reasons.add('ownership_conflict')
             outcomes.append('ownership_conflict')
             continue
+        if provider == 'claude':
+            classified = conn.execute(
+                'SELECT source_class,child_digest FROM v2_usage_source_class '
+                'WHERE host=? AND provider=? AND native_session_id=? AND record_key=?', key,
+            ).fetchone()
+            # An orphaned class has no trustworthy ledger ownership history.
+            # Leave it unplaced and let other observations continue.
+            conflict = (classified is not None and previous is None)
+            conflict = conflict or (classified is not None and classified['source_class'] != source_class)
+            conflict = conflict or (source_class == 'child' and previous is not None and classified is None)
+            conflict = conflict or (source_class == 'child' and classified is not None
+                                    and classified['child_digest'] != child_digest)
+            if source_class == 'child' and not previous:
+                conflict = conflict or conn.execute(
+                    'SELECT 1 FROM v2_usage_records WHERE provider=? AND record_key=? '
+                    'AND NOT (host=? AND native_session_id=?) LIMIT 1',
+                    (provider, observation.record_key, collection_host, observation.native_session_id),
+                ).fetchone() is not None
+            if source_class == 'parent' and not previous:
+                # A child credited first must not be credited again as a parent
+                # in a different native session. Parent-to-parent forks retain
+                # their existing admission behavior.
+                conflict = conflict or conn.execute(
+                    "SELECT 1 FROM v2_usage_source_class WHERE provider=? AND record_key=? "
+                    "AND source_class='child' AND NOT (host=? AND native_session_id=?) LIMIT 1",
+                    (provider, observation.record_key, collection_host, observation.native_session_id),
+                ).fetchone() is not None
+            if conflict:
+                all_reasons.add('source_class_conflict')
+                _unplaced_conn(conn, collection_host, provider=provider, native=observation.native_session_id,
+                               record_key=observation.record_key, stream_id=sid, pane_pid=None,
+                               transcript_ts=None, reason='source_class_conflict', detail=None)
+                outcomes.append('source_class_conflict')
+                continue
         old = json.loads(previous['tokens']) if previous else {}
         merged = {field: max(old.get(field, 0), value) for field, value in observation.tokens.items()}
         if previous and merged == old:
@@ -383,6 +536,9 @@ def merge_observations_conn(conn, *, before: dict[str, Any], collection_host: st
         conn.execute('''INSERT INTO v2_usage_records VALUES (?,?,?,?,?,?,?)
                         ON CONFLICT(host,provider,native_session_id,record_key)
                         DO UPDATE SET tokens=excluded.tokens''', (*key, sid, generation, json.dumps(merged)))
+        if provider == 'claude' and previous is None:
+            conn.execute('INSERT INTO v2_usage_source_class VALUES (?,?,?,?,?,?)',
+                         (*key, source_class, child_digest if source_class == 'child' else None))
     changed = (before['collection_host'] is None or tokens != before['tokens']
                or sorted(all_reasons) != before['incomplete_reasons'])
     if changed:

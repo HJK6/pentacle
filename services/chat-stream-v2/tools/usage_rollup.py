@@ -181,12 +181,14 @@ def _identity(account_source: Any, conflict: Any, account_id: Any) -> tuple[str 
 
 class Rec:
     __slots__ = ('host', 'provider', 'native', 'key', 'stream_id', 'tokens', 'total', 'has_row',
-                 'observed', 'model', 'account', 'account_state', 'cls', 'dollars', 'reasoning', 'generation')
+                 'observed', 'model', 'account', 'account_state', 'cls', 'dollars', 'reasoning', 'generation',
+                 'source_class')
 
     def __init__(self, row: sqlite3.Row, pricing: Pricing):
         self.host, self.provider, self.native = row['host'], row['provider'], row['native_session_id']
         self.key, self.stream_id = row['record_key'], row['stream_id']
         self.generation = row['generation'] if 'generation' in row.keys() else None
+        self.source_class = row['source_class'] if 'source_class' in row.keys() and row['source_class'] in ('parent', 'child') else 'unclassified'
         try:
             raw = _ints(json.loads(row['tokens']))
         except (TypeError, ValueError):
@@ -550,12 +552,13 @@ def _tables(conn: sqlite3.Connection) -> set[str]:
 RECORDS_SQL = """
 SELECT r.host, r.provider, r.native_session_id, r.record_key, r.stream_id, r.generation, r.tokens,
        p.record_key IS NOT NULL AS has_row, p.observed_at, p.model,
-       i.account_id, i.account_source, i.conflict
+       i.account_id, i.account_source, i.conflict, {source_class}
 FROM v2_usage_records r
 LEFT JOIN v2_usage_provenance p ON p.host=r.host AND p.provider=r.provider
      AND p.native_session_id=r.native_session_id AND p.record_key=r.record_key
 LEFT JOIN v2_usage_identity i ON i.host=r.host AND i.provider=r.provider
      AND i.native_session_id=r.native_session_id
+{source_join}
 """
 
 
@@ -582,6 +585,7 @@ class Sources:
         self._codex_flags: dict[tuple[str, str], dict[str, int]] = {}
         self.codex_alias_report: list[dict[str, Any]] = []
         self.usage_state: list[tuple[str, str, float | None]] = []  # (collection_host, stream_id, updated_at)
+        self.child_coverage: list[dict[str, Any]] = []
         live = data_dir / 'sessions.db'
         if not live.exists():
             raise RollupError(f'no ledger at {live}')
@@ -636,7 +640,13 @@ class Sources:
         if self.reporting is not None:
             self.reporting.load(conn, tables, parse_ts)
         if {'v2_usage_records', 'v2_usage_provenance', 'v2_usage_identity'} <= tables:
-            for row in conn.execute(RECORDS_SQL):
+            has_source = 'v2_usage_source_class' in tables
+            query = RECORDS_SQL.format(
+                source_class='s.source_class AS source_class' if has_source else 'NULL AS source_class',
+                source_join=('LEFT JOIN v2_usage_source_class s ON s.host=r.host AND s.provider=r.provider '
+                             'AND s.native_session_id=r.native_session_id AND s.record_key=r.record_key') if has_source else '',
+            )
+            for row in conn.execute(query):
                 rec = Rec(row, self.pricing)
                 self.records.append(rec)
                 if rec.provider == 'codex':  # one cumulative row per native session; live wins over archive
@@ -646,6 +656,8 @@ class Sources:
                 self._codex_identity[(row['host'], row['native_session_id'])] = _identity(
                     row['account_source'], row['conflict'], row['account_id'])
                 self._codex_conflict[(row['host'], row['native_session_id'])] = row['conflict']
+        if 'v2_usage_child_coverage' in tables:
+            self.child_coverage.extend(dict(row) for row in conn.execute('SELECT * FROM v2_usage_child_coverage'))
         if 'v2_usage_codex_responses' in tables:
             for row in conn.execute('SELECT * FROM v2_usage_codex_responses'):
                 key = (row['host'], row['native_session_id'], row['response_id'])
@@ -837,6 +849,8 @@ def summarize_claude(recs: list[Rec], ctx: Context) -> dict[str, Any]:
     accounts: dict[str, dict[str, Any]] = {}
     dollars = 0.0
     with_row = 0
+    classes = dict.fromkeys(('parent', 'child', 'unclassified'), 0)
+    hosts: dict[str, dict[str, int]] = {}
     for rec in recs:
         model = rec.model or 'unknown'
         group = groups.setdefault((model, rec.account_label), {
@@ -847,10 +861,14 @@ def summarize_claude(recs: list[Rec], ctx: Context) -> dict[str, Any]:
             group['tokens'][bucket] += rec.tokens.get(bucket, 0)
             tokens[bucket] += rec.tokens.get(bucket, 0)
         partition[rec.cls] += rec.total
+        classes[rec.source_class] += rec.total
+        hosts.setdefault(rec.host, dict.fromkeys(('parent', 'child', 'unclassified'), 0))[rec.source_class] += rec.total
         with_row += rec.has_row
         acct = accounts.setdefault(rec.account_label, {'account_id': rec.account_label, 'tokens': 0,
-                                                       'dollars': 0.0, 'unpriced_tokens': 0})
+                                                       'dollars': 0.0, 'unpriced_tokens': 0,
+                                                       'source_class_tokens': dict.fromkeys(('parent', 'child', 'unclassified'), 0)})
         acct['tokens'] += rec.total
+        acct['source_class_tokens'][rec.source_class] += rec.total
         if rec.dollars is None:
             acct['unpriced_tokens'] += rec.total
         else:
@@ -863,16 +881,27 @@ def summarize_claude(recs: list[Rec], ctx: Context) -> dict[str, Any]:
             group['bucket'] = 'unpriced'
     for acct in accounts.values():
         acct['dollars'] = round(acct['dollars'], 4)
+        acct['child_capture'] = {'coverage': 'unknown',
+                                 'observed_lower_bound_tokens': acct['source_class_tokens']['child']}
         if acct['account_id'] in ('unknown', 'conflict'):
             acct['weekly_pct'] = {'value': None, 'quota': QUOTA, 'reason': f"account {acct['account_id']}"}
         else:
             acct['weekly_pct'] = ctx.cal.weekly_pct(acct['account_id'], acct['dollars'])
     total = sum(partition.values())
+    owners = {(rec.host, rec.stream_id, rec.generation) for rec in recs}
+    markers = [marker for marker in getattr(ctx.src, 'child_coverage', ())
+               if (marker['host'], marker['stream_id'], marker['generation']) in owners]
     return {
         'provider': 'claude',
         'records': len(recs),
         'tokens': tokens,
         'total_tokens': total,
+        'source_class_tokens': classes,
+        'child_capture': {'coverage': 'unknown', 'observed_lower_bound_tokens': classes['child'],
+                          'acknowledged_intervals': markers},
+        'by_host': [{'host': host, 'source_class_tokens': values,
+                     'child_coverage': 'unknown', 'observed_child_lower_bound_tokens': values['child']}
+                    for host, values in sorted(hosts.items())],
         'dollars': round(dollars, 4),
         'dollars_label': DOLLARS_LABEL,
         'unpriced_tokens': sum(r.total for r in recs if r.dollars is None),

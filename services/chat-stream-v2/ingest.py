@@ -111,6 +111,7 @@ class IngestHooks:
     #: (episode, reason) -> a truthy ref once the incident is recorded, else None.
     on_identity_blocked: Callable[[str, str], Awaitable[Any]] = _ignore_async
     on_claude_turn: Callable[..., None] = _ignore  # admitted row, native position, committed USER or terminal None
+    on_child_usage_ready: Callable[[str], None] = _ignore
 
 
 @dataclass
@@ -1404,6 +1405,11 @@ class Ingest:
             if usage is None:
                 return 0
             self.sessions.apply_durable(sid, usage=usage)
+            if provider == 'claude':
+                try:
+                    self.hooks.on_child_usage_ready(sid)
+                except Exception as exc:  # observation never affects parent ingestion
+                    log.warning('child usage wake failed sid=%s: %s', sid, type(exc).__name__)
             await self.hooks.on_provenance(sid, str(row.get("provider")), records, st)
 
         if not records:

@@ -155,6 +155,7 @@ FEATURE_GROUPS = (
     ("nudge_history_tail", ("NudgeJob.event_tail",)),
     ("nudge_states", ("Store.nudge_states",)),
     ("usage_provenance", ("UsageStoreMixin.usage_provenance_summary",)),
+    ("usage_accounting", ("UsageStoreMixin.record_usage_checked",)),
     ("session_lineage", ("Store.list_session_lineage",)),
     ("composite_activity", ("_RoutingStoreMixin.assistant_composite_activity_summary",)),
     ("desk_child_transfer", ("Store._children_for_desk_transfer.",)),

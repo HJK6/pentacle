@@ -476,8 +476,8 @@ def _strip_v2(items: list[dict]) -> list[dict]:
     return out
 
 
-def test_f_compatibility_control_v1_byte_identical(lab: Lab) -> None:
-    """Passing control, not a RED: the same output at ba1c61eb (where the golden was written) and here."""
+def test_f_compatibility_control_v1_legacy_fields(lab: Lab) -> None:
+    """A v1 producer retains its original rollup fields alongside additive Claude coverage."""
     sessions = [zero_last_rollout('n-f1'), Rollout('n-f2').respond('n-f2-r1', vec(100, 50, 5)),
                 Rollout('n-f3').respond('n-f3-r1', vec(100, 50, 5), applied=False)]
     sessions[2].respond('n-f3-r2', vec(30, 0, 3))
@@ -496,6 +496,12 @@ def test_f_compatibility_control_v1_byte_identical(lab: Lab) -> None:
     result['fleet_totals'].pop('usage')
     result['fleet_totals'].pop('coordination')
     result['specs'][0].pop('usage')
+    claude = result['specs'][0]['claude']
+    for field in ('source_class_tokens', 'child_capture', 'by_host'):
+        claude.pop(field)
+    for account in claude['by_account']:
+        account.pop('source_class_tokens')
+        account.pop('child_capture')
     rendered = json.dumps(result, indent=2, sort_keys=True) + '\n'
     if os.environ.get('PENTACLE_WRITE_CODEX_V1_GOLDEN') == '1':  # run once at ba1c61eb only
         GOLDEN.write_text(rendered)

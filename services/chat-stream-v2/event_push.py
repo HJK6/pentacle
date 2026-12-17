@@ -106,6 +106,7 @@ class EventPushHooks:
     on_event_appended: Callable[[dict[str, Any]], Awaitable[None]] = _ignore_async
     on_batch_broadcast: Callable[[list[str]], Awaitable[None]] = _ignore_async  # lifecycle-proven stream ids
     on_pin_verdict: Callable[[str | None, str | None, bool], Awaitable[None]] = _ignore_async
+    on_child_usage: Callable[[dict, str], Any] = _ignore
 
 
 class EventPush:
@@ -536,6 +537,7 @@ class EventPush:
             "chat_sources" in msg or "chat_recovery" in msg
             or "chat_recovery_pending" in msg or "chat_recovery_gaps" in msg
             or "usage" in msg or "usage_provenance" in msg
+            or "usage_child" in msg
             or "usage_unfenced" in msg or "usage_unfenced_losses" in msg
             or msg.get("source_host_proof") is not None
         )
@@ -926,6 +928,16 @@ class EventPush:
             reply["losses_conflict"] = unfenced_ack["losses_conflict"]
             reply["usage_recorded"] += unfenced_ack["counts"]["recorded"]
             reply["usage_replayed"] += unfenced_ack["counts"]["replayed"]
+        # Offer only after all parent awaits. The feature hook is synchronous
+        # and schedules independent work; it can never hold the parent ACK.
+        if 'usage_child' in msg:
+            try:
+                child_ack = self.hooks.on_child_usage(msg, authenticated_source_host)
+                if child_ack is not None:
+                    reply['usage_child'] = child_ack
+            except Exception as exc:
+                log.warning('child usage offer failed host=%s: %s', host, type(exc).__name__)
+                reply['usage_child'] = {'version': 1, 'error': 'child_failed'}
         return reply
 
     async def _stream_lifecycle_state(self, stream_id: str) -> tuple[str, str]:
