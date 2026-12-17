@@ -1862,6 +1862,17 @@
     "not_applicable": null
   },
   {
+    "command": "work-lane updates",
+    "argv": [
+      "work-lane",
+      "updates",
+      "--json"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_updates",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "work-lane list",
     "argv": [
       "work-lane",
