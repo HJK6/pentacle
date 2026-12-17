@@ -88,7 +88,11 @@ def test_waiting_and_parked_links_stay_open_until_the_work_finishes(tmp_path, li
 
 
 def test_deployment_and_future_wait_on_the_same_item(tmp_path, links_on):
-    """One item carries both facts: Waiting with the shipped marker until review, never closure attention early."""
+    """One item carries both facts: Waiting with its reason, review date and shipped marker until review, in the queue
+    and the brief, never closure attention early."""
+    from test_assistant_owed_links_repair import brief_line
+    reason = 'Thirty-day comparison window'
+
     async def body(h):
         setup(h)
         await index(h)
@@ -101,20 +105,32 @@ def test_deployment_and_future_wait_on_the_same_item(tmp_path, links_on):
         async def state():
             row = {r['spec_id']: r for r in (await owed(h, 'queue'))['rows']}[WAITING]
             item = (await owed(h, 'show', owed_id=oid))['item']
-            return item['progress'], row['group'], row['reason'], bool(row.get('shipped')), row['wait']
-        assert await state() == ('open', 'waiting', None, False, {'state': 'waiting', 'until': until})
+            return item['progress'], row['group'], row['reason'], row['shipped'], row['wait']
+
+        async def shown(shipped):
+            line = await brief_line(h, WAITING)
+            assert line.startswith('  waiting ') and until in line and reason in line and (' shipped' in line) == shipped, line
+        waiting = {'state': 'waiting', 'until': until, 'reason': reason}
+        assert await state() == ('open', 'waiting', None, False, waiting)
+        await shown(False)
         await release(h, WAITING, report='report-1')
-        assert await state() == ('met', 'waiting', None, True, {'state': 'waiting', 'until': until})
+        assert await state() == ('met', 'waiting', None, True, waiting)
+        await shown(True)
         await tick(h)
         assert len(await link_notices(h)) == 1
-        # Withdrawn before dispatch: the queued result is retired and nothing is delivered.
+        # Withdrawn before dispatch: the marker goes, the wait stays, and the queued result is retired undelivered.
         await release(h, WAITING, outcome='withdrawn', report='report-2', withdraws='report-1')
-        assert await state() == ('open', 'waiting', None, False, {'state': 'waiting', 'until': until})
+        assert await state() == ('open', 'waiting', None, False, waiting)
+        await shown(False)
         assert await play(h) == []
-        # Redeployed, the result recurs and is delivered once; at review time closure asks for attention.
+        # Redeployed, the marker returns and the result is delivered once.
         await release(h, WAITING, report='report-3')
+        assert await state() == ('met', 'waiting', None, True, waiting)
+        await shown(True)
         await tick(h)
         assert len(await play(h)) == 1
+        # At review time closure asks for attention; the wait's reason stays in the detail.
         await wait(h, WAITING, stamp(-1))
-        assert (await state())[1:4] == ('attention', 'wait due for review', True)
+        progress, group, why, shipped, detail = await state()
+        assert (group, why, shipped, detail['state'], detail['reason']) == ('attention', 'wait due for review', True, 'due', reason)
     run(tmp_path, body)
