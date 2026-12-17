@@ -19,9 +19,11 @@ See [CLI admission and exact close retries](../agent-orch/README.md#supporting-s
 For a seat bound to several specs, a plain done report is stored without
 advancing any item's latest event. A single validated deployed or accepted
 release identifies the item. A release list covering several items stays
-in the release records. QA verdicts and assignment-bound implementation
-readiness retain their existing paths. The tracker never infers coverage
-from the report text.
+in the release records. For a reviewer bound to several specs, a verdict
+updates the assigned item only when the reviewer has an explicit binding
+to it. Inherited assignments and usage alone leave the latest event unchanged.
+Implementation readiness still follows the assignment. The tracker never
+infers coverage from the report text.
 
 `work.report.get` reads an immutable ingested report by `report_id`. Existing
 authenticated metadata callers receive `report_id`, `status`, `from_stream_id`,

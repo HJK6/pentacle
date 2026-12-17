@@ -574,6 +574,8 @@ def _killed_child_admission_server(db_path, signal):
 def test_process_kill_after_parent_ack_leaves_child_gap_unknown(tmp_path, monkeypatch):
     """Kill the actual admission process after parent ACK and before child commit."""
     import multiprocessing
+    import threading
+    import time
     from satellite import Satellite, SatelliteConfig
     from usage_child_reader import ChildCoverageFile
     from usage_child_remote import RemoteChildUsage
@@ -590,6 +592,8 @@ def test_process_kill_after_parent_ack_leaves_child_gap_unknown(tmp_path, monkey
         assert receive.poll(15), 'server did not acknowledge the parent in time'
         proof = receive.recv()
         assert proof['parent_ok'] and proof['parent_recorded'] == 1 and proof['pending'] is True
+        # Share the existing shutdown budget with the asynchronous marker write.
+        deadline = time.monotonic() + 5
         process.kill(); process.join(5)
         assert not process.is_alive() and process.exitcode != 0
         with sqlite3.connect(db) as conn:
@@ -604,7 +608,16 @@ def test_process_kill_after_parent_ack_leaves_child_gap_unknown(tmp_path, monkey
         reply = restarted.offer({'satellite_pid': 12345, 'satellite_incarnation': 'fixture',
                                   'usage_child': {'version': 1, 'token': proof['token'], 'item': {}}}, 'lab')
         assert reply['error'] == 'child_capability_missing'
+        written = threading.Event()
+        write = ChildCoverageFile.write
+
+        def record_write(self, **fields):
+            write(self, **fields)
+            written.set()
+
+        monkeypatch.setattr(ChildCoverageFile, 'write', record_write)
         sat._apply_ack({'type': 'event.push.ok', 'usage_child': reply}, {})
+        assert written.wait(deadline - time.monotonic()), 'child coverage write did not finish'
         assert json.loads(Path(marker.path).read_text())['status'] == 'unknown'
     finally:
         if process.is_alive(): process.kill(); process.join(5)

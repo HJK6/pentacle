@@ -68,7 +68,8 @@ def test_multi_item_assignment_bound_reports_keep_their_target():
     for kind, fields in [('review_passed', dict(qa_verdict='accept')),
                          ('review_failed', dict(qa_verdict='reject')),
                          ('reported_done', dict(completion_kind='implementation_ready'))]:
-        assert record_latest_report_conn(conn, dict(report, report_id=kind, **fields))
+        assert record_latest_report_conn(conn, dict(report, report_id=kind, **fields),
+                                         bindings=[dict(spec_id=assigned, provenance="spawn_explicit")])
         assert conn.execute('SELECT spec_id, kind FROM v2_work_item_latest_report').fetchall() == [(assigned, kind)]
     # Release evidence may accompany readiness without retargeting that claim.
     accepted = dict(spec_id=usage, outcome="accepted")
