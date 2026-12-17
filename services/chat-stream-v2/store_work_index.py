@@ -525,7 +525,8 @@ class WorkIndexStoreMixin:
                                       prior=lane["work_state"], nxt=lane["work_state"], expected=None,
                                       payload=transition, stamp=timestamp(now))
                         if snapshot["assigned"].get(spec_id) == lane_id:
-                            facts = json.loads(delta[spec_id][0])["last_good"]
+                            # Only a fresh candidate produces a transition. Reuse its facts off the JSON path.
+                            facts = _candidate(scan, spec_id, None)["facts"]
                             work_lane_updates.item_change(conn, event_id, lane_id, transition, facts, timestamp(now))
                 reconcile_dispositions_conn(conn, now)
                 conn.commit()
