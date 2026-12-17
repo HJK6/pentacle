@@ -57,6 +57,31 @@ def test_latest_report_insert_order_and_filter():
     assert put('done', 1001, None)
     assert conn.execute('SELECT kind FROM v2_work_item_latest_report').fetchone()[0] == 'reported_done'
 
+def test_multi_item_assignment_bound_reports_keep_their_target():
+    from store_work_lanes import ensure_latest_report_schema, record_latest_report_conn
+    conn = sqlite3.connect(':memory:')
+    ensure_latest_report_schema(conn)
+    usage, assigned = 'spec_demo__a', 'spec_demo__b'
+    report = dict(status='done', created_at=1000, provenance_qualified_spec_ids=[usage, assigned],
+                  status_freshness={'spec_id': assigned},
+                  usage_snapshot={'attribution': {'mode': 'exclusive_primary', 'spec_id': usage}})
+    for kind, fields in [('review_passed', dict(qa_verdict='accept')),
+                         ('review_failed', dict(qa_verdict='reject')),
+                         ('reported_done', dict(completion_kind='implementation_ready'))]:
+        assert record_latest_report_conn(conn, dict(report, report_id=kind, **fields))
+        assert conn.execute('SELECT spec_id, kind FROM v2_work_item_latest_report').fetchall() == [(assigned, kind)]
+    # Release evidence may accompany readiness without retargeting that claim.
+    accepted = dict(spec_id=usage, outcome="accepted")
+    reviewed = dict(spec_id=usage, outcome="reviewed")
+    for i, coverage in enumerate(([accepted], [reviewed], [accepted, dict(reviewed, spec_id=assigned)])):
+        ready = dict(report, report_id=f"ready-{i}", completion_kind="implementation_ready",
+                     details={"release": coverage})
+        assert record_latest_report_conn(conn, ready)
+        rows = conn.execute('SELECT spec_id, report_id FROM v2_work_item_latest_report').fetchall()
+        assert rows == [(assigned, ready["report_id"])]
+    conn.close()
+
+
 def test_report_insert_updates_latest_in_same_transaction(tmp_path):
     import asyncio
     from ledger import Ledger
