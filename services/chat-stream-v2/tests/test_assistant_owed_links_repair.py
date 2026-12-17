@@ -12,6 +12,7 @@ from test_assistant_owed_links import index, observe, lane, final, rows, link_no
 
 A, B, C = 'spec_fixture__a', 'spec_fixture__b', 'spec_fixture__c'
 FIX = 'Correct the original linked work item'
+REASON = 'Thirty-day comparison window'
 
 
 async def play(h):
@@ -61,6 +62,32 @@ def test_opening_and_acknowledgment_never_prove_delivery(tmp_path, links_on, mon
             await owed(h, 'close', owed_id=oid, delivered_by='publish:' + opening['dispatch_id'])
         _, proof = await final(h, 'proof', owes='none')
         closed = (await owed(h, 'close', owed_id=oid, delivered_by='publish:' + proof['dispatch_id']))['item']
+        assert (closed['state'], closed['closed_kind']) == ('closed', 'delivered')
+    run(tmp_path, body)
+
+
+def test_any_key_of_the_batched_opening_event_never_proves_delivery(tmp_path, links_on, monkeypatch):
+    async def body(h):
+        setup(h)
+        await index(h)
+        await observe(h, A, 'completed')
+        a, b = await h.route('a'), await h.route('b')
+        opened = await h.composite.publish(reply(h, a, owes='batch', owes_spec=A, reply_to_message_ids=[a['input_identity'], b['input_identity']]),
+                                           actor_stream_id=ROOT)
+        oid = opened['owed_id']
+        keys = [r['publication_key'] for r in await rows(h, """SELECT publication_key FROM v2_assistant_composite_publications
+            WHERE event_id=(SELECT event_id FROM v2_assistant_composite_publications WHERE publication_key=?) ORDER BY publication_key""",
+            ('publish:' + a['dispatch_id'],))]
+        assert len(keys) == 2 and 'publish:' + a['dispatch_id'] in keys
+        for flag in ('1', '0'):
+            monkeypatch.setenv(owed_links.ENV, flag)
+            for key in keys:
+                with pytest.raises(ValueError, match='assistant_owed_evidence_invalid'):
+                    await owed(h, 'close', owed_id=oid, delivered_by=key)
+        assert (await owed(h, 'show', owed_id=oid))['item']['state'] == 'open'
+        # A distinct later delivering event settles it.
+        _, later = await final(h, 'later', owes='none')
+        closed = (await owed(h, 'close', owed_id=oid, delivered_by='publish:' + later['dispatch_id']))['item']
         assert (closed['state'], closed['closed_kind']) == ('closed', 'delivered')
     run(tmp_path, body)
 
@@ -171,25 +198,43 @@ async def wait(h, spec, days):
     def op(c):
         with c:
             c.execute("""INSERT OR REPLACE INTO v2_work_item_deferrals(spec_id,until_at,deferred_by,reason,wait_kind,registered_at)
-                VALUES (?,?,?,?,'expected',?)""", (spec, until, 'host:lead', 'Thirty-day comparison window', '2026-12-09T00:00:00Z'))
+                VALUES (?,?,?,?,'expected',?)""", (spec, until, 'host:lead', REASON, '2026-12-09T00:00:00Z'))
     await h.store.submit(op)
     return until
 
 
+async def brief_line(h, spec):
+    from assistant_brief import Brief
+    line, = [l for l in (await Brief(h.store, h.composite).gather('requested'))['sections']['work'].lines if f' {spec} ' in l]
+    return line
+
+
 def test_valid_wait_keeps_a_shipped_item_waiting_with_its_marker(tmp_path, links_on, monkeypatch):
-    monkeypatch.setattr(owed_links, '_pending_closure', lambda conn, specs: {A, B, C} & set(specs))
+    shipped = {A, B, C}
+    monkeypatch.setattr(owed_links, '_pending_closure', lambda conn, specs: shipped & set(specs))
 
     async def body(h):
         await index(h)
         for spec in (A, B, C):
             await observe(h, spec, 'blocked')
         until = await wait(h, A, 20)
-        await wait(h, B, -1)
+        due = await wait(h, B, -1)
         found = await queue_rows(h)
+        # Waiting keeps the wait's own reason and review date beside the shipment marker.
         assert (found[A]['group'], found[A]['reason'], found[A]['shipped']) == ('waiting', None, True)
-        assert found[A]['wait'] == {'state': 'waiting', 'until': until}
+        assert found[A]['wait'] == {'state': 'waiting', 'until': until, 'reason': REASON}
+        line = await brief_line(h, A)
+        assert line.startswith('  waiting ') and until in line and REASON in line and ' shipped' in line
+        # The attention reason for a due review stays separate from the wait's reason.
         assert (found[B]['group'], found[B]['reason'], found[B]['shipped']) == ('attention', 'wait due for review', True)
+        assert found[B]['wait'] == {'state': 'due', 'until': due, 'reason': REASON}
         assert (found[C]['group'], found[C]['reason'], found[C]['shipped']) == ('attention', 'shipped, closure pending', True)
+        # Withdrawn: the marker goes, the wait and its reason stay.
+        shipped.discard(A)
+        found = await queue_rows(h)
+        assert (found[A]['group'], found[A]['shipped'], found[A]['wait']['reason']) == ('waiting', False, REASON)
+        line = await brief_line(h, A)
+        assert until in line and REASON in line and ' shipped' not in line
     run(tmp_path, body)
 
 
@@ -322,4 +367,41 @@ def test_relink_caps_active_links_after_drops_and_adds(tmp_path, links_on):
             await owed(h, 'relink', owed_id=work['owed_id'], add_spec_id=many[15:] + [A], reason=FIX)
         done = await owed(h, 'relink', owed_id=work['owed_id'], add_spec_id=many[15:] + [A], drop_spec_id=[many[0]], reason=FIX)
         assert len(done['item']['links']) == 20
+    run(tmp_path, body)
+
+
+GLOBAL = ("json_type(record_json,'$.last_good._epic')='text'", 'SELECT lane_id,members_json FROM v2_assistant_composite_lanes')
+
+
+def test_settlement_prompts_and_guard_read_no_global_membership(tmp_path, links_on):
+    async def body(h):
+        setup(h)
+        await index(h, goals={'epic_fixture': {'quality': 'fresh', 'facts': {'lane_id': 'wl-main', 'title': 'fixture'}}})
+        await lane(h, 'wl-main', [])
+        await observe(h, A, 'completed')
+
+        def seed(c):
+            record = json.dumps({'member': {'status': 'in_progress', 'observation': {'quality': 'fresh'}}, 'last_good': {'_epic': 'epic_fixture'}})
+            with c:
+                c.executemany('INSERT INTO v2_work_item_observations VALUES (?,?)', (('spec_fixture__item_%04d' % k, record) for k in range(3000)))
+        await h.store.submit(seed)
+        work, _ = await final(h, 'a', owes_spec=A)
+        sql = []
+        await h.store.submit(lambda c: c.set_trace_callback(sql.append))
+        await h.store.read_feature(lambda c: c.set_trace_callback(sql.append))
+        try:
+            await tick(h)
+            notice, = await link_notices(h)
+            assert await h.composite.owed.guard(notice) is None
+            closed = await final(h, 'deliver', owes='none', closes=[work['owed_id']])
+        finally:
+            await h.store.submit(lambda c: c.set_trace_callback(None))
+            await h.store.read_feature(lambda c: c.set_trace_callback(None))
+        assert closed[0]['closed_owed_ids'] == [work['owed_id']]
+        assert any('v2_assistant_owed_links' in q for q in sql), 'the trace saw the prompt and settlement reads'
+        assert [q for q in sql if any(g in q for g in GLOBAL)] == []
+        # Display keeps scoped parking: the same read through the queue does consult membership.
+        await lane(h, 'wl-main', [], parked=True)
+        await observe(h, B, 'in_progress', epic='epic_fixture')
+        assert (await queue_rows(h))[B]['group'] == 'parked'
     run(tmp_path, body)

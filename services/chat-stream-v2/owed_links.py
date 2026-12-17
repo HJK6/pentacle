@@ -267,8 +267,10 @@ def attach(conn, item):
 
 
 def require_met(conn, oid):
-    """The proof rule for every delivered settlement of a work promise."""
-    found = evaluate(conn, oid)
+    """The proof rule for every delivered settlement of a work promise.
+
+    Parked and open are equally unmet here, so no scoped-park membership read runs on settlement."""
+    found = evaluate(conn, oid, parks={})
     if found is None or found['commitment'] != 'work':
         return
     if found['progress'] != 'met':
@@ -383,12 +385,12 @@ def prompt_page(conn, stream, after='', limit=PROMISE_PAGE):
     grouped = {r['owed_id']: [] for r in page}
     for row in conn.execute(PAGE_LINKS.format(','.join('?' * len(grouped))), list(grouped)):
         grouped[row['owed_id']].append(dict(row))
-    specs = sorted({l['spec_id'] for found in grouped.values() for l in found})
-    observed, parks = observations(conn, specs), parks_conn(conn, specs)
+    observed = observations(conn, sorted({l['spec_id'] for found in grouped.values() for l in found}))
     due = []
     for row in page:
+        # Parked and open both leave a promise unmet: eligibility needs no scoped-park membership read.
         prompt = _prompt(row['owed_id'], row['label'], row['source_id'],
-                         judged(conn, grouped[row['owed_id']], parks=parks, observed=observed))
+                         judged(conn, grouped[row['owed_id']], parks={}, observed=observed))
         if prompt and not conn.execute('SELECT 1 FROM v2_assistant_owed_link_notices WHERE episode_id=?', (prompt['episode'],)).fetchone():
             due.append(prompt)
     return due, page[-1]['owed_id'] if len(page) == limit else ''
@@ -399,7 +401,7 @@ def current_prompt(conn, item):
     work = work_row(conn, item['owed_id'])
     if item['state'] != 'open' or not work or work['commitment'] != 'work':
         return None
-    return _prompt(item['owed_id'], item['label'], item['source_id'], judged(conn, links(conn, item['owed_id'])))
+    return _prompt(item['owed_id'], item['label'], item['source_id'], judged(conn, links(conn, item['owed_id']), parks={}))
 
 
 def prompt_body(prompt):
@@ -537,7 +539,7 @@ def queue_conn(conn, stream, now_iso, *, questions=None):
                      'quality': (member.get('observation') or {}).get('quality') if available else 'unknown',
                      'lanes': member_lanes, 'owners': owners.get(spec, []), 'priority': ranks.get(spec),
                      'promises': promised.get(spec, []), 'questions': asked, 'shipped': spec in closure,
-                     'wait': {'state': wait['state'], 'until': wait['until']} if wait else None,
+                     'wait': {'state': wait['state'], 'until': wait['until'], 'reason': wait['reason']} if wait else None,
                      'next_action': member.get('next_action_text')})
     order = {g: i for i, g in enumerate(GROUPS)}
     rows.sort(key=lambda r: (order[r['group']], r['priority'] is None, r['priority'] or 0, not r['promises'],
