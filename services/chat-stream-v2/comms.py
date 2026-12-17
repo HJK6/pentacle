@@ -1799,7 +1799,9 @@ class Comms:
             delivery["front_desk_delivery"] = fact
         from outbound_notices import TRACKING_INPUT_TOKEN
         envelope = {"payload_digest": payload_digest(target, body), "reply": reply, "delivery": delivery}
-        if msg.get("_tracking_input_token") is TRACKING_INPUT_TOKEN:
+        if "_outcome_claim" in msg:
+            await self.store.put_tell_delivery(tell_id, envelope, outcome_token=msg["_outcome_claim"])
+        elif msg.get("_tracking_input_token") is TRACKING_INPUT_TOKEN:
             tracking_target = (target, msg["_notification_answer_generation"])
             if msg.get("_tracking_goal_notice") and self.goal_tracking_input is not None:
                 async with self.goal_tracking_input() as questions:

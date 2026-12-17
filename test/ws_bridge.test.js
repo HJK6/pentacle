@@ -221,3 +221,22 @@ test('a handler returning undefined answers with an explicit null', async () => 
 
   assert.deepEqual(a.frames, [{ id: 9, ok: true, result: null }]);
 });
+
+for (const surface of ['state', 'inventory']) test(`browser ${surface} omits nested usage account binding while preserving spawn replies`, async () => {
+  const row = { stream_id: 'fixture:seat', usage: { tokens: { output: 3 }, account_binding: { alias: 'fixture' } } };
+  const state = { sessions: [row] };
+  const { bridge } = makeBridge({ table: {
+    'chat-stream:get-state': { mode: 'invoke', handler: async () => state },
+    'pty:new-session': { mode: 'invoke', handler: async () => ({ accountBinding: { alias: 'fixture' } }) },
+  }});
+  const socket = fakeSocket('browser');
+  bridge.addSocket(socket);
+  await bridge.handleMessage(socket, JSON.stringify({ id: 1, method: 'chat-stream:get-state' }));
+  bridge.broadcast('chat-stream:frame', { type: 'session.inventory', sessions: [row] });
+  await bridge.handleMessage(socket, JSON.stringify({ id: 2, method: 'pty:new-session' }));
+  const projected = surface === 'state' ? socket.frames[0].result.sessions[0] : socket.frames[1].args[0].sessions[0];
+  assert.equal(projected.usage.account_binding, undefined);
+  assert.equal(socket.frames[0].result.sessions[0].usage.tokens.output, 3);
+  assert.equal(socket.frames[2].result.accountBinding.alias, 'fixture');
+  assert.equal(row.usage.account_binding.alias, 'fixture');
+});

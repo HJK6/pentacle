@@ -10,6 +10,7 @@ attestations are unsupported and fail closed, including on recovered rows.
 from __future__ import annotations
 
 from _shared.spawn_objective import resolve_objective
+from _shared.session_projection import public_session_reply
 
 import asyncio
 import base64
@@ -76,6 +77,15 @@ def _decode(value: Any, fallback: Any) -> Any:
     except (TypeError, ValueError):
         return fallback
     return decoded
+
+
+def _public_schedule_run_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Project the embedded spawn reply while preserving schedule semantics."""
+    public = dict(result)
+    spawn = public.get("spawn")
+    if isinstance(spawn, dict):
+        public["spawn"] = public_session_reply(spawn)
+    return public
 
 
 def _row(value: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -492,7 +502,8 @@ class WindowSchedule:
             stored, surface=surface, verb=verb or str(msg.get("type") or ""),
             actor_kind=actor_kind, actor_id=actor_id, payload_sha=_payload_sha(msg),
         )
-        return _decode(stored.get("result_json"), {})
+        result = _decode(stored.get("result_json"), {})
+        return _public_schedule_run_result(result) if stored.get("verb") == "schedule.run" else result
 
     @staticmethod
     def _check_receipt(
@@ -573,12 +584,16 @@ class WindowSchedule:
             visible = self._schedule_visible(target, kind, actor)
         if not visible:
             raise VerbError("not_found", "receipt not found")
+        phase_result = _decode(stored.get("result_json"), {})
+        if stored.get("verb") == "schedule.run":
+            phase_result = _public_schedule_run_result(phase_result)
+            stored["result_json"] = _compact(phase_result)
         return {
             "type": "schedule.receipt.ok",
             "receipt": {
                 **stored,
                 "measured_state": _decode(stored.get("measured_state_json"), {}),
-                "phase_result": _decode(stored.get("result_json"), {}),
+                "phase_result": phase_result,
             },
         }
 
@@ -1440,7 +1455,7 @@ class WindowSchedule:
                 current = _row(conn.execute("SELECT * FROM v2_schedules WHERE schedule_id=?", (schedule_id,)).fetchone()) or {}
                 result = {
                     "type": "schedule.run.ok" if delivered else f"schedule.run.{final_state}",
-                    "schedule": _project_schedule(current), "spawn": response,
+                    "schedule": _project_schedule(current), "spawn": public_session_reply(response),
                     "receipt_command": self._receipt_command(
                         "schedule", op_id, "spawn_delivered" if delivered else "terminal",
                     ),
@@ -1461,7 +1476,7 @@ class WindowSchedule:
         result = await self.store.submit(finish)
         await self._broadcast_schedule_lifecycle(final_state, schedule_id)
         if not delivered:
-            raise VerbError(final_state, f"schedule dispatch {final_state}", schedule=result["schedule"], spawn=response,
+            raise VerbError(final_state, f"schedule dispatch {final_state}", schedule=result["schedule"], spawn=result["spawn"],
                             receipt_command=self._receipt_command("schedule", op_id, "terminal"))
         return result
 
@@ -1585,7 +1600,7 @@ class WindowSchedule:
                     result = {
                         "type": "schedule.run.ok" if terminal == "fired" else f"schedule.run.{terminal}",
                         "schedule": _project_schedule(current),
-                        "spawn": measured.get("spawn_outcome"),
+                        "spawn": public_session_reply(measured["spawn_outcome"]) if isinstance(measured.get("spawn_outcome"), dict) else measured.get("spawn_outcome"),
                         "recovered": True,
                         "receipt_command": self._receipt_command(
                             "schedule", str(claim_receipt["request_id"]), final_phase,

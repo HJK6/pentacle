@@ -9,6 +9,7 @@ import json
 import time
 
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES
+import outcome_custody
 import store_lifecycle_authority
 from store_work_lanes import OPEN_WORK_STATES, _session_conn, other_open_lane_conn, work_lane_lead_qualifies
 import thread_direct_tell_archive as tell_archive
@@ -1025,7 +1026,7 @@ class DeliveryFiling:
                     _forget_wait(conn, TELL_WAIT, row["waiting_id"])
             for row in (*notices, *waiting_notices):
                 # An outcome notice reports on a filed delivery; it is not filed itself.
-                if row["kind"] != "delivery_outcome" and _outbox_rollout_eligible(row):
+                if row["kind"] not in outcome_custody.KINDS and _outbox_rollout_eligible(row):
                     if decision := notice_decision(conn, row, start, joins):
                         _write_decision(conn, decision)
                     if not _settled_notice(conn, row):

@@ -22,6 +22,7 @@ import time
 from typing import Any, Awaitable, Callable, Iterable, NamedTuple
 import uuid
 
+import outcome_custody
 from account_notices import NOTICE_KINDS as ACCOUNT_NOTICE_KINDS, PRIMARY_KINDS as ACCOUNT_PRIMARY_NOTICE_KINDS
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES, PROOF_TERMINAL_BOUND_S
 from message_envelopes import build_message_envelope, build_notice_body
@@ -437,12 +438,56 @@ class OutboundNoticeQueue:
         last = self._error_alerts_reconciled_at
         return force or last is None or self.monotonic() - last >= ERROR_ALERT_RECONCILE_INTERVAL_S
 
+    async def _deliver_outcome(self, row, metadata):
+        """Only proof can finish a possible input. Never enter ordinary retry settlement."""
+        target = row["recipient_stream_id"]
+        generation = metadata["outcome_generation"]
+        error = "outcome_unconfirmed"
+        try:
+            async with self._lease_renewed(row):
+                if metadata.get("legacy_target"):
+                    prior = await self.store.get_tell_delivery(row["tell_id"])
+                    if prior:
+                        await self.store.promote_tell_delivery(row["tell_id"], prior["payload_digest"], reconcile=True)
+                elif metadata.get("outcome_attempted"):
+                    await self.comms.reconcile_notification_answer(row["tell_id"], target, generation)
+                else:
+                    message = {
+                        "_outbound_notice_kind": row["kind"], "_outbound_notice_id": row["notice_id"],
+                        "_outcome_claim": row["lease_owner"], "_notification_answer_generation": generation,
+                        "tell_id": row["tell_id"], "stream_id": target, "to_stream_id": target,
+                        "message": row["body"], "urgent": False,
+                    }
+                    if row["kind"] == outcome_custody.ADVISORY or metadata.get("outcome_recovery"):
+                        from front_desk_digest import WAKE_TOKEN
+                        message["_front_desk_wake_token"] = WAKE_TOKEN
+                    reply = await self.comms.deliver_outbound_notice(message)
+                    if reply.get("assistant_backend_ingress") == "persisted_suppressed":
+                        disposition = reply.get("front_desk_disposition")
+                        if disposition == "hold":
+                            # The hold transaction already took custody.
+                            return "terminal"
+                        committed = await self.store.terminal_outbound_notice(
+                            row["notice_id"], owner=row["lease_owner"], reason="persisted_suppressed",
+                            next_action="routine ingress persisted without provider delivery",
+                            delivery_disposition="dropped" if disposition == "drop" else "record_only")
+                        return "terminal" if committed else "retry"
+        except Exception as exc:  # Durable retry, including pre-input route changes.
+            error = str(getattr(exc, "code", "") or type(exc).__name__)
+        refusals = 0 if metadata.get("outcome_attempted") else metadata.get("pre_input_refusals", 0)
+        retry_at = self._retry_at(min(row["attempts"] + refusals, 6))
+        return await self.store.complete_outbound_notice(
+            row["notice_id"], owner=row["lease_owner"],
+            outcome=outcome_custody.Settlement(error, retry_at, self.config.max_attempts, PROOF_SETTLE_S))
+
     async def _deliver_claimed(self, row: dict[str, Any], *, lock_held: bool = False) -> str:
         kind = str(row.get("kind") or "")
         metadata = row.get("metadata") or {}
         metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
         from work_item_tracking import resolved_notice
 
+        if kind in outcome_custody.KINDS:
+            return await self._deliver_outcome(row, metadata)
         tracking = kind == "work_item_tracking" or resolved_notice(row, metadata)
         watch_report = kind == "thread_delivery" and bool(metadata.get("report_id"))
         desk_copy = (kind == "spec_completion_subscription"
@@ -712,13 +757,14 @@ class OutboundNoticeQueue:
     async def _lease_renewed(self, row: dict[str, Any]):
         """Keep this owner's claim while a pane step outlives the lease."""
         lease_s = max(0.1, float(self.config.lease_s))
+        owner = row["lease_owner"] if row.get("kind") in outcome_custody.KINDS else self.owner
 
         async def renew() -> None:
             try:
                 while True:
                     await asyncio.sleep(lease_s / 3)
                     if await self.store.claim_outbound_notice(
-                            str(row["notice_id"]), owner=self.owner, lease_s=lease_s, renew=True) is None:
+                            str(row["notice_id"]), owner=owner, lease_s=lease_s, renew=True) is None:
                         return
             except (sqlite3.Error, TimeoutError):
                 # The pane step continues; a lost renewal only reopens the reclaim race.
@@ -910,9 +956,6 @@ class OutboundNoticeQueue:
             delivery_disposition={"hold": "next_wake", "drop": "dropped"}.get(disposition, disposition),
             terminal_transport_code=failure_code,
         )
-        if committed and row.get("kind") == "delivery_outcome":
-            log.warning("delivery outcome dropped notice=%s recipient=%s reason=%s",
-                        row.get("notice_id"), row.get("recipient_stream_id"), reason[:200])
         if (committed and undeliverable and row.get('kind') == NOTICE_KIND_LANE_DIGEST
                 and self.front_desk_digest is not None):
             self.front_desk_digest.record_notice(row, "failure", failure_detail="delivery")

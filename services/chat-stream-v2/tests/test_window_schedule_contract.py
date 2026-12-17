@@ -1670,3 +1670,84 @@ def test_lost_admission_race_releases_dispatch_without_attempt(tmp_path, pending
         assert run(surface._fire_schedule(sid))["schedule"]["state"] == "fired"
     finally:
         store.stop()
+
+
+@pytest.mark.parametrize("surface_name", ["reply", "receipt", "replay"])
+def test_schedule_run_hides_spawn_session_metadata_on_reply_and_receipt(tmp_path, surface_name):
+    spawn_response = {
+        'type': 'spawn.ok', 'stream_id': 'hosta:scheduled-child',
+        'initial_prompt_delivery': {'state': 'not_requested'},
+        'session': {'stream_id': 'hosta:scheduled-child', 'token_hash': 'fixture',
+                    'account_binding': {'pool_id': 'fixture'},
+                    'usage': {'tokens': {'output': 1}, 'account_binding': {'pool_id': 'fixture'}}},
+    }
+    store, _, _, spawn, surface = harness(tmp_path, spawn_response=spawn_response)
+    try:
+        row = schedule_insert(surface)['schedule']
+        request = message('schedule.run', 'hosta:requester', schedule_id=row['schedule_id'])
+        result = run(surface.schedule_run(request))
+        receipt = run(surface.schedule_receipt(message(
+            'schedule.receipt', 'hosta:requester', operation_request_id=request['request_id'],
+            phase='spawn_delivered')))
+        replay = run(surface.schedule_run(dict(request)))
+        output = {"reply": result, "receipt": receipt, "replay": replay}[surface_name]
+        encoded = json.dumps(output)
+        assert 'token_hash' not in encoded
+        assert 'account_binding' not in encoded
+        assert 'hosta:scheduled-child' in encoded
+        stored = run(store.submit(lambda conn: conn.execute(
+            'SELECT result_json FROM v2_operation_receipts WHERE request_id=? AND phase=?',
+            (request['request_id'], 'spawn_delivered')).fetchone()[0]))
+        assert 'token_hash' not in stored and 'account_binding' not in stored
+        assert len(spawn.calls) == 1
+    finally:
+        store.stop()
+
+
+def test_legacy_schedule_run_receipt_is_projected_without_rewriting_storage(tmp_path):
+    store, _, _, _, surface = harness(tmp_path)
+    try:
+        row = schedule_insert(surface)['schedule']
+        request = message('schedule.run', 'hosta:requester', schedule_id=row['schedule_id'])
+        result = run(surface.schedule_run(request))
+        result['spawn']['session'] = {'stream_id': 'hosta:scheduled-child', 'token_hash': 'fixture',
+                                      'account_binding': {'pool_id': 'fixture'}}
+        original = json.dumps(result)
+        def seed(conn):
+            conn.execute('UPDATE v2_operation_receipts SET result_json=? WHERE request_id=? AND phase=?',
+                         (original, request['request_id'], 'spawn_delivered'))
+            conn.commit()
+        run(store.submit(seed))
+        receipt = run(surface.schedule_receipt(message(
+            'schedule.receipt', 'hosta:requester', operation_request_id=request['request_id'],
+            phase='spawn_delivered')))
+        replay = run(surface.schedule_run(dict(request)))
+        for output in (receipt, replay):
+            assert 'token_hash' not in json.dumps(output)
+            assert 'account_binding' not in json.dumps(output)
+        stored = run(store.submit(lambda conn: conn.execute(
+            'SELECT result_json FROM v2_operation_receipts WHERE request_id=? AND phase=?',
+            (request['request_id'], 'spawn_delivered')).fetchone()[0]))
+        assert stored == original
+    finally:
+        store.stop()
+
+
+def test_schedule_run_refusal_preserves_reason_without_pool_identifier(tmp_path):
+    response = {'type': 'spawn.error', 'error_code': 'account_pool_cap_reached',
+                'pool_id': 'fixture', 'control_revision': 2}
+    store, _, _, _, surface = harness(tmp_path, spawn_response=response)
+    try:
+        row = schedule_insert(surface)['schedule']
+        request = message('schedule.run', 'hosta:requester', schedule_id=row['schedule_id'])
+        with pytest.raises(VerbError) as refused:
+            run(surface.schedule_run(request))
+        receipt = run(surface.schedule_receipt(message(
+            'schedule.receipt', 'hosta:requester', operation_request_id=request['request_id'],
+            phase='terminal')))
+        for output in (refused.value.extra, receipt, run(surface.schedule_run(dict(request)))):
+            assert 'pool_id' not in json.dumps(output)
+            assert 'account_pool_cap_reached' in json.dumps(output)
+            assert 'control_revision' in json.dumps(output)
+    finally:
+        store.stop()

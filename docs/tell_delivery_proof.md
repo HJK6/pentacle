@@ -46,3 +46,73 @@ proof cannot be recovered require their own authorization.
 
 The focused regressions are `test_tell_late_proof_ack_diagnostic.py` and
 `test_tell_late_proof_controls.py` under `services/chat-stream-v2/tests`.
+
+## Outbox delivery outcomes after a handoff
+
+The [outbox](../services/chat-stream-v2/README.md) creates one delivery outcome
+per adverse notice. Its original target and generation stay in metadata. Before
+input, a closed target can pass that outcome through a unique chain of direct
+handoff proofs matching both generations and the successor pointers. A pointer
+created after a crash without a handoff proof, an ambiguous chain, a cycle or
+an unavailable generation falls back to the bound primary desk. Desk aliases
+continue to follow the current binding. Without a destination, the queue
+returns the attempt and checks again after 30 seconds.
+
+Only `delivery_outcome` and `delivery_uncertain` use a fresh lease owner per
+claim. The transaction admitting input checks the lease, route and generation,
+then saves the attempt mark and pre-input tell together. A stale worker cannot
+paste, renew a replacement lease or settle another claim. An ordinary live
+desk outcome can instead transfer custody to a digest hold in one transaction.
+Closed-sender recovery and uncertainty advisories wake the desk directly so an
+unresolved delivery reaches a live owner even without another desk wake.
+
+A backend that persists routine ingress without provider input settles the
+current claim as record-only. A pre-input refusal, including a changed
+session or unavailable watermark, retries with backoff capped at one minute.
+Neither the ordinary attempt budget nor the age of the notice discards it.
+
+The pre-input transaction pins a new attempt and starts a 30-minute proof
+deadline. Receipt loss, loss of the target or exhaustion of the retry budget
+moves the next proof check to the deadline. No subsequent claim can paste
+the outcome again. Losing the target queues one informational advisory
+identifying the tell and seat. Positive proof committed before settlement
+completes the original and cancels any unattempted advisory.
+
+At the first drain on or after the deadline, an unproved attempt leaves the
+queue with terminal reason `outcome_uncertain`, disposition `uncertain` and
+no delivery timestamp. That transaction queues the advisory if none exists,
+directly to the bound desk even if the original target is still live. With no
+desk the advisory waits for a binding. The advisory follows the same proof
+bound and cannot issue another advisory, release work or create an outcome.
+See [assistant transfer](assistant_transfer.md) for reconciliation and resume.
+
+### Rollback to an older drainer
+
+Stop and quiesce the daemon. Keep a consistent store backup. Before starting
+a version without this fence, reserve every pending outcome and advisory in
+the stopped store. Check the row count against the pending inventory and
+verify that no matching row remains claimable. Keep the enforcing reader if
+these checks fail. The old drainer cannot reconcile the reserved rows.
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE v2_outbound_notices
+   SET lease_owner='rollback:delivery-custody', lease_until=253402300799
+ WHERE kind IN ('delivery_outcome','delivery_uncertain')
+   AND delivered_at IS NULL AND terminal_at IS NULL;
+COMMIT;
+```
+
+Once a guarded build is restored, with the daemon still stopped, release only
+those reservations. Verify proof-only recovery and the outstanding inventory
+after startup. Never clear attempt marks or replay the original actions.
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE v2_outbound_notices
+   SET lease_owner=NULL, lease_until=NULL, next_attempt_at=0
+ WHERE kind IN ('delivery_outcome','delivery_uncertain')
+   AND lease_owner='rollback:delivery-custody' AND lease_until=253402300799
+   AND delivered_at IS NULL AND terminal_at IS NULL;
+COMMIT;
+```

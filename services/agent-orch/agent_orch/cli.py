@@ -95,6 +95,7 @@ from .wsclient import (
 )
 
 import _shared
+from _shared.session_projection import public_session_reply as _public_session_reply
 from _shared.report_payload_v1 import EXAMPLE_SUMMARY, SchemaError, validate as validate_report_payload
 from _shared.asset_schema import (
     AssetBodyTooLarge,
@@ -406,23 +407,6 @@ def _print_response(response: dict[str, object]) -> None:
     if response.get("error") == "daemon_died":
         print(str(response.get("recovery")), file=sys.stderr)
 
-
-def _public_session_reply(response: dict[str, object]) -> dict[str, object]:
-    """Drop credential metadata from CLI write acknowledgements."""
-    public = dict(response)
-    public.pop("pool_id", None)
-    session = response.get("session")
-    if isinstance(session, dict):
-        private_fields = {"token_hash", "token_hash_version", "jsonl_path", "observer_binding", "account_binding"}
-        public_session = {key: value for key, value in session.items() if key not in private_fields}
-        usage = public_session.get("usage")
-        if isinstance(usage, dict):
-            public_session["usage"] = {key: value for key, value in usage.items() if key != "account_binding"}
-        override = public_session.get("pool_override")
-        if isinstance(override, dict):
-            public_session["pool_override"] = {key: value for key, value in override.items() if key != "pool_id"}
-        public["session"] = public_session
-    return public
 
 
 def _spawn_ack_schemas() -> dict[str, object]:

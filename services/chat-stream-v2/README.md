@@ -340,7 +340,9 @@ the transport terminal codes other than account pool refusals. The notice
 goes to the sender: the row's source stream, or for a ledger request or tell
 carrier the stream named in its thread subject. A report notice's outcome
 goes to its parent, and a notice with no recorded sender reports to its own
-recipient, which follows the current front desk at claim. Pool refusals,
+recipient. A closed sender's outcome follows the verified handoff or falls
+back to the current front desk. See [delivery outcome custody](../../docs/tell_delivery_proof.md#outbox-delivery-outcomes-after-a-handoff)
+for uncertainty, retry and rollback rules. Pool refusals,
 suppression, hold and drop dispositions and feature supersessions enqueue
 nothing, and an outcome notice never produces another. The supersessions are
 `assistant_ruling_overdue_stale`, `pool_notice_stale` and a lane ruling

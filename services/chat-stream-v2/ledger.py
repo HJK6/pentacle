@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from commit_wake import CommitWake
-from sessions import TITLE_SOURCE_PLACEHOLDER, VerbError, _finish_despite_cancel
+from sessions import TITLE_SOURCE_PLACEHOLDER, VerbError, _finish_despite_cancel, public_report, public_usage
 from store import (
     QAAttestationUnverified,
     ReportReplayConflict,
@@ -515,7 +515,7 @@ class Ledger:
         notice_delivery = row.pop("_notice_delivery", None)
         reply: dict[str, Any] = {
             "type": "report.ok",
-            "usage_snapshot": row.get("usage_snapshot"),
+            "usage_snapshot": public_usage(row.get("usage_snapshot")),
             "report_id": row["report_id"],
             "ledger_row_id": row["ledger_row_id"],
             "durability_ack": True,
@@ -1265,7 +1265,7 @@ class Ledger:
             "source": source,
             "result_kind": "report",
             "consumption_semantics": "idempotent_durable_row",
-            "report": row,
+            "report": public_report(row),
             "report_id": row["report_id"],
             "ledger_row_id": row["ledger_row_id"],
             "status": row["status"],
