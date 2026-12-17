@@ -768,14 +768,15 @@ def _fleet_age(timestamp, now):
 
 
 def _fleet_reports(conn, members):
-    counts = {sid: 0 for sid in members}
-    for report in conn.execute(
-        "SELECT report_id,from_stream_id,session_generation FROM v2_reports WHERE status IN ('done','error','aborted')"
-    ):
-        member = members.get(report["from_stream_id"])
-        if member and report["session_generation"] == member["session_generation"]:
-            counts[report["from_stream_id"]] += 1
-    return counts
+    # Count by open seat and generation so closed seats never enter the result.
+    return {
+        sid: conn.execute(
+            """SELECT count(*) FROM v2_reports
+               WHERE from_stream_id=? AND session_generation=? AND status IN ('done','error','aborted')""",
+            (sid, member["session_generation"]),
+        ).fetchone()[0]
+        for sid, member in members.items()
+    }
 
 
 def _fleet_members(children, lane_sid):

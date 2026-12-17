@@ -118,6 +118,40 @@ def test_working_interval_and_short_turn_reset_tree_episode():
     asyncio.run(run())
 
 
+def test_terminal_reports_only_probe_current_members():
+    def check(conn):
+        conn.executemany(
+            """INSERT INTO v2_reports
+               (report_id,from_stream_id,session_generation,status,ingested_at,created_at)
+               VALUES (?,?,?,?,'2026-09-27T05:00:00Z',100)""",
+            [("1", "a", "old", "done"), ("2", "a", "current", "progress"),
+             ("3", "a", "current", "done"), ("4", "a", "current", "error"),
+             ("5", "a", "current", "aborted"), ("6", "closed", "other", "done")],
+        )
+        members = {sid: {"session_generation": "current"} for sid in ("a", "b")}
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            assert _fleet_reports(conn, members) == {"a": 3, "b": 0}
+        finally:
+            conn.set_trace_callback(None)
+        assert statements
+        for sql in statements:
+            plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+            assert any(line.startswith("SEARCH v2_reports ") and "from_stream_id=?" in line
+                       for line in plan), plan
+
+    async def run():
+        store = Store()
+        store.start()
+        try:
+            await store.submit(check)
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
 def test_report_proxy_and_disable_switch(monkeypatch):
     async def run():
         store = Store()
