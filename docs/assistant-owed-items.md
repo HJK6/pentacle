@@ -86,7 +86,8 @@ work `unlinked`. `show` and `list` add `commitment`, `links`, `progress` and
 **Parking.** An item is parked by the blocked item's `parked:` Tracking
 declaration, a `backlog` Status beginning “Set aside” (work/README.md), or an
 explicit park of its goal or lanes within that scope. A goal park covers its own
-lane's membership; a lane park covers that lane. An item with another active
+registered lane's membership, so a member with no lane, or only done lanes, is not
+goal-parked; a lane park covers that lane. An item with another active
 lane membership stays visible there unless it is set aside at item level. A
 `done` lane is neither active nor a park, so an unfinished member shows by its
 own status. Ordinary backlog and free text never park. One derivation serves
