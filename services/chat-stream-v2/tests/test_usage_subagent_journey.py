@@ -578,6 +578,9 @@ def test_process_kill_after_parent_ack_leaves_child_gap_unknown(tmp_path, monkey
     from usage_child_reader import ChildCoverageFile
     from usage_child_remote import RemoteChildUsage
     monkeypatch.setenv('HOME', str(tmp_path))
+    # Spawn imports this module by its package name, even when pytest was
+    # started from a different working directory by the isolated gate.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent.parent))
     db = tmp_path / 'kill.db'
     ctx = multiprocessing.get_context('spawn')
     receive, send = ctx.Pipe(duplex=False)
