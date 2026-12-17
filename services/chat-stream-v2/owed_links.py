@@ -143,6 +143,57 @@ def parked_item(member):
                 or status == 'backlog' and str(member.get('status_text') or '').startswith('Set aside'))
 
 
+def _lanes(conn):
+    return {r['lane_id']: dict(r) for r in conn.execute(
+        'SELECT lane_id,title,work_state,parked_at,bound_stream_id FROM v2_assistant_composite_lanes WHERE work_state IS NOT NULL')}
+
+
+def _of_lane(snapshot, specs=None):
+    found = {}
+    for lane_id, ids in snapshot['membership'].items():
+        for spec in ids:
+            if specs is None or spec in specs:
+                found.setdefault(spec, []).append(lane_id)
+    return found
+
+
+def scoped_park(member_lanes, lanes, goal):
+    """'goal parked' or 'lane parked' when an explicit park covers every active membership, else None.
+
+    A goal park covers its own lane's membership only; another active lane keeps the item visible. A done
+    lane is neither active nor a park."""
+    facts = (goal or {}).get('facts') or {}
+    goal_parked = bool(facts.get('parked_at'))
+    known = [l for l in member_lanes if l in lanes]
+    if any(not lanes[l]['parked_at'] and lanes[l]['work_state'] != 'done' and not (goal_parked and l == facts.get('lane_id'))
+           for l in known):
+        return None
+    if goal_parked:
+        return 'goal parked'
+    return 'lane parked' if any(lanes[l]['parked_at'] for l in known) else None
+
+
+def parks_conn(conn, specs):
+    """Explicit goal and lane parks for the named specs from the canonical membership: {spec: reason}."""
+    specs = sorted(set(specs))
+    if not specs:
+        return {}
+    from store_work_index import effective_membership_ids_conn
+    snapshot = effective_membership_ids_conn(conn)
+    goals = snapshot['state'].get('goal_observations', {})
+    lanes, of_lane = _lanes(conn), _of_lane(snapshot, set(specs))
+    epics = dict(conn.execute(
+        "SELECT spec_id,COALESCE(json_extract(record_json,'$.last_good._epic'),json_extract(record_json,'$.member._epic')) "
+        f"FROM v2_work_item_observations WHERE spec_id IN ({','.join('?' * len(specs))})", specs).fetchall())
+    found = {}
+    for spec in specs:
+        epic = epics.get(spec)
+        reason = scoped_park(of_lane.get(spec, []), lanes, goals.get(epic) if isinstance(epic, str) else None)
+        if reason:
+            found[spec] = reason
+    return found
+
+
 def outcome(link, member, available, shipped, parked=False):
     """met, open, parked, dropped, missing or unknown for one link; uncertainty never reads as met."""
     observation = (member or {}).get('observation') or {}
@@ -183,19 +234,26 @@ def progress(outcomes, commitment):
     return 'open'
 
 
+def judged(conn, active, *, parks=None, observed=None):
+    """Each link with its outcome; parks and observations default to a read of exactly these specs."""
+    specs = [l['spec_id'] for l in active]
+    available, members = observed if observed is not None else observations(conn, specs)
+    parks = parks_conn(conn, specs) if parks is None else parks
+    shown = []
+    for link in active:
+        member = members.get(link['spec_id'])
+        result = outcome(link, member, available, shipment(conn, link['spec_id']) if link['requirement'] == 'shipped' else None,
+                         parked=link['spec_id'] in parks)
+        shown.append(dict(link, outcome=result, status=(member or {}).get('status'), title=(member or {}).get('title')))
+    return shown
+
+
 def evaluate(conn, oid, *, parks=None):
     """Classification, active links with their outcomes, and the promise state; None for a legacy row."""
     work = work_row(conn, oid)
     if work is None:
         return None
-    active = links(conn, oid)
-    available, members = observations(conn, [l['spec_id'] for l in active])
-    shown = []
-    for link in active:
-        member = members.get(link['spec_id'])
-        result = outcome(link, member, available, shipment(conn, link['spec_id']) if link['requirement'] == 'shipped' else None,
-                         parked=bool(parks and link['spec_id'] in parks))
-        shown.append(dict(link, outcome=result, status=(member or {}).get('status'), title=(member or {}).get('title')))
+    shown = judged(conn, links(conn, oid), parks=parks)
     state = progress({l['spec_id']: l['outcome'] for l in shown}, work['commitment'])
     return {'commitment': work['commitment'], 'origin': work['origin'], 'links': shown, 'progress': state,
             'met': sum(l['outcome'] == 'met' for l in shown)}
@@ -263,6 +321,8 @@ def relink(conn, stream, item, args, actor, now):
         raise ValueError('assistant_owed_link_conflict: drop only active links and add only specs not already linked')
     if not created and not (adds or drops):
         raise ValueError('assistant_owed_link_invalid: a correction adds or drops at least one link')
+    if len(current) - len(drops) + len(adds) > MAX_LINKS:
+        raise ValueError(f'assistant_owed_link_invalid: at most {MAX_LINKS} active links')
     event = 'link-' + uuid.uuid4().hex[:12]
     ended = 'replaced' if adds and drops else 'dropped'
     for spec in drops:
@@ -287,46 +347,59 @@ def history(conn, oid):
 
 # ---------------------------------------------------------------- result and attention prompts
 
-PROMPTS = """SELECT o.owed_id,o.label,o.source_id,l.spec_id,l.requirement FROM v2_assistant_owed o
+PROMISE_PAGE = 100
+PROMISES = """SELECT o.owed_id,o.label,o.source_id FROM v2_assistant_owed o
  JOIN v2_assistant_owed_work w ON w.owed_id=o.owed_id AND w.commitment='work'
- JOIN v2_assistant_owed_links l ON l.owed_id=o.owed_id AND l.state='active'
- WHERE o.stream_id=? AND o.state='open' ORDER BY o.owed_id,l.spec_id LIMIT 2000"""
+ WHERE o.stream_id=? AND o.state='open' AND o.owed_id>? ORDER BY o.owed_id LIMIT ?"""
+PAGE_LINKS = "SELECT owed_id,spec_id,requirement FROM v2_assistant_owed_links WHERE state='active' AND owed_id IN ({}) ORDER BY owed_id,spec_id"
 
 
 def signature(rows):
     return hashlib.sha256(canonical(rows).encode()).hexdigest()[:16]
 
 
-def prompts_conn(conn, stream):
-    """Prompts owed now: one result when every active link is met, one attention when a link is dropped or missing.
+def _prompt(oid, label, source_id, shown):
+    """The result or attention prompt a promise's full current link set calls for, or None."""
+    state = progress({l['spec_id']: l['outcome'] for l in shown}, 'work')
+    if state == 'met':
+        kind, rows = 'result', [[l['spec_id'], l['requirement']] for l in shown]
+    elif state == 'attention':
+        kind, rows = 'attention', [[l['spec_id'], l['outcome']] for l in shown if l['outcome'] in ('dropped', 'missing')]
+    else:
+        return None
+    sig = signature(rows)
+    return {'owed_id': oid, 'kind': kind, 'signature': sig, 'episode': f'link:{oid}:{kind}:{sig}', 'rows': rows,
+            'label': label, 'source_id': source_id}
 
-    Bounded by open linked promises; each spec is a primary-key read. Delivered prompts never repeat."""
-    grouped = {}
-    for row in conn.execute(PROMPTS, (stream,)):
-        grouped.setdefault(row['owed_id'], {'label': row['label'], 'source_id': row['source_id'], 'links': []})['links'].append(
-            {'spec_id': row['spec_id'], 'requirement': row['requirement']})
-    if not grouped:
-        return []
-    available, members = observations(conn, sorted({l['spec_id'] for g in grouped.values() for l in g['links']}))
+
+def prompt_page(conn, stream, after='', limit=PROMISE_PAGE):
+    """Prompts owed now among one page of whole open work promises after the cursor, and the next cursor ('' wraps).
+
+    Every promise is evaluated with all of its active links; delivered prompts never repeat. Each tick reads one
+    page, so every promise is reached in turn however many come first."""
+    page = conn.execute(PROMISES, (stream, after, limit)).fetchall()
+    if not page:
+        return [], ''
+    grouped = {r['owed_id']: [] for r in page}
+    for row in conn.execute(PAGE_LINKS.format(','.join('?' * len(grouped))), list(grouped)):
+        grouped[row['owed_id']].append(dict(row))
+    specs = sorted({l['spec_id'] for found in grouped.values() for l in found})
+    observed, parks = observations(conn, specs), parks_conn(conn, specs)
     due = []
-    for oid, found in grouped.items():
-        for link in found['links']:
-            link['outcome'] = outcome(link, members.get(link['spec_id']), available,
-                                      shipment(conn, link['spec_id']) if link['requirement'] == 'shipped' else None)
-        state = progress({l['spec_id']: l['outcome'] for l in found['links']}, 'work')
-        if state == 'met':
-            kind, rows = 'result', [[l['spec_id'], l['requirement']] for l in found['links']]
-        elif state == 'attention':
-            kind, rows = 'attention', [[l['spec_id'], l['outcome']] for l in found['links'] if l['outcome'] in ('dropped', 'missing')]
-        else:
-            continue
-        sig = signature(rows)
-        episode = f'link:{oid}:{kind}:{sig}'
-        if conn.execute('SELECT 1 FROM v2_assistant_owed_link_notices WHERE episode_id=?', (episode,)).fetchone():
-            continue
-        due.append({'owed_id': oid, 'kind': kind, 'signature': sig, 'episode': episode, 'rows': rows,
-                    'label': found['label'], 'source_id': found['source_id']})
-    return due
+    for row in page:
+        prompt = _prompt(row['owed_id'], row['label'], row['source_id'],
+                         judged(conn, grouped[row['owed_id']], parks=parks, observed=observed))
+        if prompt and not conn.execute('SELECT 1 FROM v2_assistant_owed_link_notices WHERE episode_id=?', (prompt['episode'],)).fetchone():
+            due.append(prompt)
+    return due, page[-1]['owed_id'] if len(page) == limit else ''
+
+
+def current_prompt(conn, item):
+    """The prompt one open work promise calls for now, from its full current link set; None otherwise."""
+    work = work_row(conn, item['owed_id'])
+    if item['state'] != 'open' or not work or work['commitment'] != 'work':
+        return None
+    return _prompt(item['owed_id'], item['label'], item['source_id'], judged(conn, links(conn, item['owed_id'])))
 
 
 def prompt_body(prompt):
@@ -346,6 +419,30 @@ def mark_delivered(conn, episode, meta, notice_id, delivered_at):
 
 # ---------------------------------------------------------------- the generated queue
 
+async def question_counts(store, composite, notify):
+    """Open operator questions per spec from the shared current-and-held reader, or None when it is unavailable.
+
+    The queue and the brief both read this: producers no longer current are excluded and held questions count."""
+    if notify is None:
+        return None
+    from restart_notice import RestartNotice
+    reader = RestartNotice(store=store, composite=composite, deliver=None, probe=None, notify=notify, instance_id='owed-queue')
+
+    async def strict(sql, args=()):
+        # Restart tolerates absent optional tables; the queue must expose failures as unavailable.
+        return await store.submit(lambda c: [dict(r) for r in c.execute(sql, args)])
+    reader._rows = strict
+    try:
+        questions = await reader._questions()
+    except Exception:
+        return None
+    counts = {}
+    for q in questions:
+        if q.get('spec_id'):
+            counts[q['spec_id']] = counts.get(q['spec_id'], 0) + 1
+    return counts
+
+
 def _owners(conn):
     from store_specs import _hydrate_spec_row, _row, effective_assignment
     owners = {}
@@ -358,7 +455,9 @@ def _owners(conn):
 
 
 def _pending_closure(conn, specs):
-    """Deployed and not yet closed, from the handoff change's release record; an empty set when it is absent."""
+    """Deployed and not yet closed, from the handoff change's release record; an empty set when it is absent.
+
+    A shipped item under a valid expected wait stays Waiting with this marker until its review."""
     if not specs or not _table(conn, 'v2_release_outcomes'):
         return set()
     try:
@@ -386,12 +485,7 @@ def queue_conn(conn, stream, now_iso, *, questions=None):
     records = _decode_observations(conn, specs, state)
     members = {k: v.get('member') or {} for k, v in records.items()}
     waits = rows_conn(conn, specs)
-    lanes = {r['lane_id']: dict(r) for r in conn.execute(
-        'SELECT lane_id,title,work_state,parked_at,bound_stream_id FROM v2_assistant_composite_lanes WHERE work_state IS NOT NULL')}
-    of_lane = {}
-    for lane_id, ids in snapshot['membership'].items():
-        for spec in ids:
-            of_lane.setdefault(spec, []).append(lane_id)
+    lanes, of_lane = _lanes(conn), _of_lane(snapshot)
     goals = state.get('goal_observations', {})
     owners = _owners(conn)
     closure = _pending_closure(conn, set(specs))
@@ -410,27 +504,25 @@ def queue_conn(conn, stream, now_iso, *, questions=None):
         fresh = available and (member.get('observation') or {}).get('quality') == 'fresh'
         status = member.get('status')
         member_lanes = sorted(of_lane.get(spec, []))
-        active_lanes = [l for l in member_lanes if l in lanes and not lanes[l]['parked_at'] and lanes[l]['work_state'] != 'done']
         epic = ((records.get(spec) or {}).get('last_good') or {}).get('_epic') or member.get('_epic')
-        goal = goals.get(epic) if isinstance(epic, str) else None
-        goal_parked = bool(goal and (goal.get('facts') or {}).get('parked_at'))
+        park = scoped_park(member_lanes, lanes, goals.get(epic) if isinstance(epic, str) else None)
         wait = view(dict(member, spec_id=spec, _wait=waits[spec]), now_iso, index_available=available,
                     questions=None if questions is None else {k: {'count': v} for k, v in questions.items()}) if spec in waits else None
         asked = None if questions is None else questions.get(spec, 0)
         reason = None
         if not fresh or status in ('missing', 'ambiguous'):
             group, reason = 'attention', 'unknown observation' if status not in ('missing', 'ambiguous') else status
-        elif spec in closure:
-            group, reason = 'attention', 'shipped, closure pending'
         elif asked:
             group, reason = 'attention', f'{asked} open question' + ('s' if asked > 1 else '')
         elif wait and wait['state'] in ('due', 'ended', 'unverified'):
             group, reason = 'attention', {'due': 'wait due for review', 'ended': 'wait ended early',
                                           'unverified': 'wait unverified'}[wait['state']]
+        elif spec in closure and not (wait and wait['state'] in ('waiting', 'question')):
+            group, reason = 'attention', 'shipped, closure pending'
         elif parked_item(member):
             group, reason = 'parked', 'set aside' if status == 'backlog' else 'parked'
-        elif goal_parked or (member_lanes and not active_lanes):
-            group, reason = 'parked', 'goal parked' if goal_parked else 'lane parked'
+        elif park:
+            group, reason = 'parked', park
         elif wait and wait['state'] in ('waiting', 'question'):
             group = 'waiting'
         elif status in ACTIVE:
@@ -444,7 +536,7 @@ def queue_conn(conn, stream, now_iso, *, questions=None):
         rows.append({'spec_id': spec, 'title': member.get('title'), 'status': status, 'group': group, 'reason': reason,
                      'quality': (member.get('observation') or {}).get('quality') if available else 'unknown',
                      'lanes': member_lanes, 'owners': owners.get(spec, []), 'priority': ranks.get(spec),
-                     'promises': promised.get(spec, []), 'questions': asked,
+                     'promises': promised.get(spec, []), 'questions': asked, 'shipped': spec in closure,
                      'wait': {'state': wait['state'], 'until': wait['until']} if wait else None,
                      'next_action': member.get('next_action_text')})
     order = {g: i for i, g in enumerate(GROUPS)}
@@ -460,12 +552,15 @@ def queue_conn(conn, stream, now_iso, *, questions=None):
 def promise_groups(conn, stream):
     """Open items by kind for the Owed section: work (with progress), message-only, unclassified and private reminders."""
     result = []
+    parks = parks_conn(conn, [r[0] for r in conn.execute(
+        "SELECT l.spec_id FROM v2_assistant_owed_links l JOIN v2_assistant_owed o ON o.owed_id=l.owed_id "
+        "WHERE o.stream_id=? AND o.state='open' AND l.state='active'", (stream,))])
     for row in conn.execute("SELECT o.owed_id,o.label,o.due_at,o.source_id,o.spec_id,o.lane_id,o.created_at,w.commitment,f.kind "
                             "FROM v2_assistant_owed o LEFT JOIN v2_assistant_owed_work w ON w.owed_id=o.owed_id "
                             "LEFT JOIN v2_assistant_owed_followup f ON f.owed_id=o.owed_id "
                             "WHERE o.stream_id=? AND o.state='open'", (stream,)):
         item = dict(row)
-        found = evaluate(conn, item['owed_id']) if item['commitment'] else None
+        found = evaluate(conn, item['owed_id'], parks=parks) if item['commitment'] else None
         item['progress'] = 'task' if item.pop('kind') == 'task' else found['progress'] if found else 'unclassified'
         item['links'] = [[l['spec_id'], l['outcome']] for l in found['links']] if found else []
         item['met'] = found['met'] if found else 0

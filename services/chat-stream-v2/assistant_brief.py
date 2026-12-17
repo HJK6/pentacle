@@ -84,20 +84,18 @@ class Brief:
         return Section(f"Owed: {count['n']} open, {count['overdue'] or 0} overdue"+(f"; {detail}" if detail else ''),
                        [f"  {r['owed_id']} {label[r['progress']]} due {r['due_at'] or 'no due'} {clip(r['label'])} source {str(r['source_id'])[:8]} {target(r)}" for r in items[:15]])
     async def work(self,binding,now):
-        from owed_links import queue_conn
+        from owed_links import queue_conn,question_counts
         stream=self.composite.config.stream_id
-        try:
-            counts={}
-            for q in await self.restart_reader()._questions():
-                if q.get('spec_id'):counts[q['spec_id']]=counts.get(q['spec_id'],0)+1
-        except Exception:counts=None  # unknown, never zero: the queue says the question reader was unavailable
+        # The same current-and-held reader as the full queue; None (unknown, never zero) when it is unavailable.
+        counts=await question_counts(self.store,self.composite,self.notify or getattr(self.server,'notify',None))
         data=await self.store.read_feature(lambda c:queue_conn(c,stream,utc(now),questions=counts))
         if not data['available']:raise RuntimeError('work_index_unavailable')
         lines=[f"  {r['group']} {clip(r['spec_id'])} {r['status']}{' ('+r['reason']+')' if r['reason'] else ''}"
                f"{' priority '+str(r['priority']) if r['priority'] else ''}{' promises '+','.join(r['promises']) if r['promises'] else ''}"
                f"{' wait '+r['wait']['until'] if r['wait'] and r['group']=='waiting' else ''} {clip(r['title'],60)}" for r in data['rows'][:15]]
         counts=', '.join(f'{g} {n}' for g,n in data['counts'].items())
-        return Section(f"Work: {data['total']} open specs ({counts}); {data['unmapped']} without a lane",lines)
+        return Section(f"Work: {data['total']} open specs ({counts}); {data['unmapped']} without a lane"
+                       +('' if data['questions_available'] else '; questions unavailable'),lines)
     async def questions(self,binding,now):
         from restart_notice import RestartNotice
         reader=self.restart_reader()

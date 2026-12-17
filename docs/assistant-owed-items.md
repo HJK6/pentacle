@@ -63,7 +63,9 @@ link. Acknowledgments, `--owes none` and private task reminders never create
 work.
 
 The opening declaration is immutable. An identical retry of a publication
-replays. A retry with a changed link set or declaration conflicts and rolls
+replays. A recovered `owed open` on the same source and label is compared with
+the classified opening even with the setting off, and a changed target
+conflicts. A retry with a changed link set or declaration conflicts and rolls
 back. A publication made before the setting existed replays with its original
 single `--owes-spec` and no conflict. With the setting off, one spec behaves as
 before, and multiple specs, `--owes-shipped` or `--owes-message-only` refuse
@@ -82,25 +84,33 @@ work `unlinked`. `show` and `list` add `commitment`, `links`, `progress` and
 `met` to classified items; unclassified legacy items are unchanged.
 
 **Parking.** An item is parked by the blocked item's `parked:` Tracking
-declaration, a `backlog` Status beginning “Set aside” (work/README.md), or a
-park of its goal or of every lane it belongs to. Ordinary backlog and free text
-never park. An item with another active lane stays visible there. A parked link
-leaves the active list without cancelling the promise; an unpark is just a new
-observation.
+declaration, a `backlog` Status beginning “Set aside” (work/README.md), or an
+explicit park of its goal or lanes within that scope. A goal park covers its own
+lane's membership; a lane park covers that lane. An item with another active
+lane membership stays visible there unless it is set aside at item level. A
+`done` lane is neither active nor a park, so an unfinished member shows by its
+own status. Ordinary backlog and free text never park. One derivation serves
+the queue row, the promise progress and the brief, so they always agree. A
+parked link leaves the active list without cancelling the promise; an unpark is
+just a new observation.
 
 **Settlement.** The rules hold for classified work whatever the setting, so a
 rollback keeps its protection. A work promise, linked or not, refuses `--void`
 (`assistant_owed_void_refused`). A delivered close, by `--closes` on a final or
 result note or by `owed close --delivered-by`, needs every active link met
 (`assistant_owed_work_unmet` lists each link). A prior verified publication may
-be cited without sending again. An operator withdrawal or supersession settles
+be cited without sending again, under the same evidence rule as `--closes`: a
+later final reply or a proactive result note. The publication that opened the
+promise and an acknowledgment never prove delivery
+(`assistant_owed_evidence_invalid`). An operator withdrawal or supersession settles
 it as before. Message-only and legacy items keep the earlier rules.
 
 **Corrections.** `agent-orch assistant owed relink <id> --reason "<20-300
 characters>" [--by-message <id>]` records a correction in
 `v2_assistant_owed_link_events` with the before and after link sets, actor and
 reason. `--add-spec-id`/`--add-shipped-spec-id` add links and `--drop-spec-id`
-ends one; dropping and adding together marks the old link `replaced`. An exact
+ends one; dropping and adding together marks the old link `replaced`. The
+result may hold at most 20 active links. An exact
 replay is a no-op. An unclassified legacy item is reconciled explicitly with
 `--work` (and links) or `--message-only`; nothing is reclassified
 automatically. A classified commitment cannot change; withdraw or supersede it
@@ -117,16 +127,29 @@ rebind or a handoff; a handoff carries a pending prompt under its original id.
 A lost delivery callback is reconciled from the outbox. The desk delivers the
 result itself and closes the promise with `--closes`.
 
+Each pass reads one page of whole open work promises (100 by default) after a
+cursor and evaluates every active link of each together, so a promise is never
+split and every promise is reached in turn. At dispatch the guard checks again:
+the setting must be on and the promise's full current link set must still call
+for the same prompt and signature. A replacement, a withdrawn shipment or a
+rollback before dispatch retires the queued prompt without recording a
+delivery; if the same condition returns, a fresh notice is queued and delivered
+once.
+
 **The generated queue.** `agent-orch assistant owed queue [--group G]` returns
 every nonterminal spec in the work index once, in the groups attention,
 active, ready, backlog, waiting and parked, with its lanes, live assigned
 leads, priority rank, open questions, expected wait and linked promises. The
 counts cover every row before any preview, `unmapped` counts specs in no lane,
 and `promises` lists every open item with its progress. Attention holds
-unknown or missing observations, shipped items still awaiting closure, open
-operator questions, and expected waits that are due, ended or unverified.
-Waiting holds valid expected waits. An unavailable question reader is reported
-as `questions_available: false`, never as zero questions. The read runs on the
+unknown or missing observations, open operator questions, expected waits that
+are due, ended or unverified, and shipped items awaiting closure without a valid
+wait. Waiting holds valid expected waits; a shipped item under one stays Waiting
+with `shipped: true` and its reason and review date until the review. Open
+questions come from the same reader as the brief: current producers only, plus
+held questions. An unavailable question reader is reported as
+`questions_available: false` (and in the brief's Work line), never as zero
+questions. The read runs on the
 feature reader and does not take the writer.
 
 ## Due delivery and switch

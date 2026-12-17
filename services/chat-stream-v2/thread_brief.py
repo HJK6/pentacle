@@ -105,9 +105,11 @@ def _header(conn, target, facts):
 
 
 def _owed(conn, target, facts, stream):
-    rows = conn.execute("""SELECT owed_id,spec_id,lane_id,label,due_at,created_at FROM v2_assistant_owed
-        WHERE stream_id=? AND state='open' ORDER BY created_at DESC,owed_id""", (stream,)).fetchall()
+    rows = conn.execute("""SELECT o.owed_id,o.spec_id,o.lane_id,o.label,o.due_at,o.created_at,w.owed_id IS NOT NULL AS classified
+        FROM v2_assistant_owed o LEFT JOIN v2_assistant_owed_work w ON w.owed_id=o.owed_id
+        WHERE o.stream_id=? AND o.state='open' ORDER BY o.created_at DESC,o.owed_id""", (stream,)).fetchall()
     # A promise can need several specs and a spec can serve several promises: any active link to a member counts once.
+    # Classified promises match by active links only; their original target and any lane input are audit history.
     linked = set()
     for row in conn.execute("""SELECT DISTINCT l.owed_id FROM v2_assistant_owed_links l JOIN v2_assistant_owed o ON o.owed_id=l.owed_id
             WHERE o.stream_id=? AND o.state='open' AND l.state='active'""", (stream,)):
@@ -116,8 +118,8 @@ def _owed(conn, target, facts, stream):
             linked.add(row[0])
     lines = [(epoch(row["created_at"]),
               f"  {row['owed_id']} {clip(row['label'])} due {row['due_at'] or 'none'}")
-             for row in rows if row["owed_id"] in linked or row["spec_id"] in facts.members
-             or target == ("lane", row["lane_id"])]
+             for row in rows if row["owed_id"] in linked or not row["classified"] and (
+                 row["spec_id"] in facts.members or target == ("lane", row["lane_id"]))]
     return Section(f"Owed ({len(lines)})", lines)
 
 

@@ -426,9 +426,8 @@ def test_each_parking_signal_leaves_active_work_without_cancelling(tmp_path, lin
         assert rows_[FLIPPA]['group'] == 'parked' and rows_[FLIPPA]['promises'] == [work['owed_id']]
         assert rows_[GEMINI]['group'] == 'backlog'
         promised = {p['owed_id']: p['progress'] for p in queue['promises']}
-        assert promised[plain['owed_id']] == 'open'
-        if signal in ('blocked_declaration', 'set_aside'):
-            assert promised[work['owed_id']] == 'parked'
+        # Every explicit park reads the same in the queue row and the promise.
+        assert promised[plain['owed_id']] == 'open' and promised[work['owed_id']] == 'parked'
         item = (await owed(h, 'show', owed_id=work['owed_id']))['item']
         assert item['state'] == 'open'
     run(tmp_path, body)

@@ -45,6 +45,7 @@ LINK_PENDING="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND sour
  AND delivered_at IS NULL AND terminal_at IS NULL
  AND ((recipient_stream_id=? AND json_extract(metadata,'$.generation')=?)
   OR attempts>0 OR lease_owner IS NOT NULL OR COALESCE(last_error,'')='submission_proof_pending' OR proof_binding IS NOT NULL) LIMIT 1"""
+LINK_RETIRED="SELECT count(*) FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=? AND terminal_at IS NOT NULL AND delivered_at IS NULL"
 PENDING_OCCURRENCE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
  AND json_extract(metadata,'$.followup')=1 AND json_extract(metadata,'$.revision')=? AND json_extract(metadata,'$.occurrence')=?
  AND delivered_at IS NULL AND terminal_at IS NULL
@@ -157,8 +158,12 @@ def open_item(conn,stream,args,actor,generation,now,*,opened_by='',source_ids=No
         prior=conn.execute('SELECT * FROM v2_assistant_owed WHERE stream_id=? AND source_kind=? AND source_id=? AND label=? ORDER BY created_at LIMIT 1',(stream,kind,key,label)).fetchone()
         if prior:
             work=owed_links.work_row(conn,prior['owed_id'])
-            if declared and work and work['origin']=='opening' and owed_links.canonical(declared)!=work['declared_json']:
-                raise ValueError('assistant_owed_conflict: this promise was opened with other links; use owed relink for a recorded correction')
+            # Compared with the immutable classified opening even after a rollback; legacy rows keep their old recovery.
+            if work and work['origin']=='opening':
+                try:asked=declared or owed_links.declaration(args.get('spec_id'),args.get('shipped_spec_id'),args.get('commitment'),lane)
+                except ValueError:asked=None
+                if asked is None or owed_links.canonical(asked)!=work['declared_json']:
+                    raise ValueError('assistant_owed_conflict: this promise was opened with other links; use owed relink for a recorded correction')
             return rowdict(prior)
     deadline=due(args.get('due'),now)
     oid='owed-'+uuid.uuid4().hex[:12]
@@ -184,6 +189,8 @@ def close_item(conn,stream,oid,kind,ref,reason,now):
     elif kind=='delivered':
         evidence=publication(conn,stream,ref)
         if instant(evidence['created_at'])<=instant(item['source_at']):raise ValueError('assistant_owed_evidence_invalid')
+        if owed_links.work_row(conn,oid) and not delivering(item,evidence):
+            raise ValueError('assistant_owed_evidence_invalid: cite a later delivering final or result note, not the opening or an acknowledgment')
         owed_links.require_met(conn,oid)
     elif kind in {'withdrawn','superseded','done','cancelled'}:
         evidence=source(conn,stream,'message',ref)
@@ -191,6 +198,14 @@ def close_item(conn,stream,oid,kind,ref,reason,now):
     else:raise ValueError('assistant_owed_evidence_invalid')
     conn.execute("UPDATE v2_assistant_owed SET state='closed',closed_at=?,closed_kind=?,closed_ref=?,closed_reason=? WHERE owed_id=?",(now,kind,ref,reason,oid))
     return get(conn,stream,oid)
+
+
+def delivering(item,evidence):
+    """The inline --closes rule for a cited prior publication: a final or a proactive result note, never the opening."""
+    if evidence['publication_key'] in {item['opened_by'],item['source_id'] if item['source_kind']=='publication' else None}:return False
+    payload=json.loads(evidence['canonical_payload_json'] or '{}')
+    return (payload.get('publish_kind')=='prose' and payload.get('response_state')=='final'
+            or not payload.get('dispatch_id') and payload.get('note_type')=='result')
 
 
 def publication_effects(conn,stream,key,payload,flags,actor,generation,*,duplicate=False):
@@ -255,7 +270,7 @@ def same_targets(conn,expected,flags):
 
 
 class OwedItems:
-    def __init__(self,composite):self.composite=composite;self.store=composite.store;self.server=None;self.outbound=None;self.clock=time.time;self.faults={}
+    def __init__(self,composite):self.composite=composite;self.store=composite.store;self.server=None;self.outbound=None;self.clock=time.time;self.faults={};self.link_cursor=''
     def binding(self,conn):
         from store_assistant_binding import _binding_conn
         return _binding_conn(conn,self.composite._env_binding(),name=self.composite.config.name,include_target=False)
@@ -273,14 +288,9 @@ class OwedItems:
             if advisor.get('state') in {'ready','same_primary'} and advisor.get('stream_id')==actor and advisor.get('generation')==generation:return
         raise ValueError('assistant_owed_unauthorized')
     async def questions(self):
-        """Open operator question counts per spec, or None when that reader is unavailable."""
-        try:
-            rows=await self.server.notify._db.call('list_agent_questions',open_only=True)
-        except Exception:return None
-        counts={}
-        for r in rows:
-            if r.get('spec_id'):counts[r['spec_id']]=counts.get(r['spec_id'],0)+1
-        return counts
+        """Open operator question counts per spec from the reader the brief uses, or None when it is unavailable."""
+        import owed_links
+        return await owed_links.question_counts(self.store,self.composite,getattr(self.server,'notify',None))
     async def request(self,action,args,auth):
         stream=self.composite.config.stream_id
         if action=='queue':
@@ -368,20 +378,25 @@ class OwedItems:
             body=ensure_notice_marker(nid,body),source_stream_id=stream,episode_id=row['owed_id'],
             metadata={'owed_id':row['owed_id'],'generation':generation,'followup':1,'revision':revision,'occurrence':str(occurrence)})
     def link_prompts(self,conn,stream,target,generation):
-        """Queue each due result or relink prompt for the current desk through the owed_due kind; enforcement only."""
+        """Queue each due result or relink prompt in this tick's page for the current desk through the owed_due kind;
+        enforcement only. Returns the cursor for the next page."""
         import owed_links
         from store_routing import _insert_outbound_notice_conn
         from outbound_notices import ensure_notice_marker
         # Outbox completion is durable before its callback; recover that crash gap first.
         for n in conn.execute(LINK_UNMARKED.replace(' LIMIT 1',''),(stream,)).fetchall():
             owed_links.mark_delivered(conn,n['episode_id'],json.loads(n['metadata']),n['notice_id'],n['delivered_at'])
-        if not (owed_links.enabled() and target and generation):return
-        for prompt in owed_links.prompts_conn(conn,stream):
+        if not (owed_links.enabled() and target and generation):return self.link_cursor
+        due,cursor=owed_links.prompt_page(conn,stream,self.link_cursor)
+        for prompt in due:
             if conn.execute(LINK_PENDING,(stream,prompt['episode'],target,generation)).fetchone():continue
-            nid=f"owed_{prompt['kind']}:{prompt['owed_id']}:{prompt['signature']}:{target}:{generation}"
+            # A notice retired as stale at dispatch leaves the condition free to recur under a new identity.
+            retired=conn.execute(LINK_RETIRED,(stream,prompt['episode'])).fetchone()[0]
+            nid=f"owed_{prompt['kind']}:{prompt['owed_id']}:{prompt['signature']}:{target}:{generation}"+(f':r{retired}' if retired else '')
             _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,recipient_stream_id=target,tell_id=nid,
                 body=ensure_notice_marker(nid,owed_links.prompt_body(prompt)),source_stream_id=stream,episode_id=prompt['episode'],
                 metadata={'owed_id':prompt['owed_id'],'generation':generation,'link_notice':prompt['kind'],'signature':prompt['signature']})
+        return cursor
     def settle(self,conn,notice,delivered_at):
         """Record one delivered follow-up. Only the current schedule revision advances; any other lands as a stale receipt."""
         import owed_followup as fup
@@ -488,17 +503,23 @@ class OwedItems:
                         _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,
                             recipient_stream_id=target,tell_id=nid,body=ensure_notice_marker(nid,body),source_stream_id=stream,
                             episode_id=row['owed_id'],metadata={'owed_id':row['owed_id'],'generation':generation})
-                self.link_prompts(conn,stream,target,generation)
+                cursor=self.link_prompts(conn,stream,target,generation)
                 events=self.followups(conn,stream,now,nowdt,target,generation)
-                conn.commit();return events
+                conn.commit();return events,cursor
             except BaseException:conn.rollback();raise
         # The writer runs unless the reader finds neither a marker to repair nor a due row.
+        def page(conn):
+            # One page of whole promises per tick; a page with nothing due moves the cursor on without the writer.
+            import owed_links
+            due,cursor=owed_links.prompt_page(conn,stream,self.link_cursor)
+            if not due:self.link_cursor=cursor
+            return due
         def probe(conn):
             import owed_links
             binding=self.binding(conn)
             return bool(conn.execute('SELECT 1 FROM v2_assistant_owed AS o,'+UNMARKED+' LIMIT 1',(stream,)).fetchone()
                 or conn.execute(LINK_UNMARKED,(stream,)).fetchone()
-                or owed_links.enabled() and binding.get('stream_id') and binding.get('generation') and owed_links.prompts_conn(conn,stream)
+                or owed_links.enabled() and binding.get('stream_id') and binding.get('generation') and page(conn)
                 or binding.get('stream_id') and binding.get('generation') and conn.execute(DUE,(stream,stamped)).fetchone()
                 # Only what followups() would act on: an open item, and a promise to arm only once its due notice is delivered.
                 or conn.execute("SELECT 1 FROM v2_assistant_owed_followup f JOIN v2_assistant_owed o ON o.owed_id=f.owed_id WHERE f.stream_id=? AND f.state='active' AND o.state='open' "
@@ -508,7 +529,7 @@ class OwedItems:
         try:
             if not await self.store.read_feature(probe):return
         except Exception:pass  # unknown: the writer decides
-        events=await self.store.submit(op)
+        events,self.link_cursor=await self.store.submit(op)
         await self.fanout(events)
     async def fanout(self,events):
         """Best-effort live delivery after commit; the durable event already holds the nudge for any reader."""
@@ -532,7 +553,12 @@ class OwedItems:
             try:_assistant_actor_conn(conn,row['recipient_stream_id'],meta['generation'])
             except ValueError:return False
             if meta.get('link_notice'):
+                import owed_links
                 if conn.execute('SELECT 1 FROM v2_assistant_owed_link_notices WHERE episode_id=?',(row['episode_id'],)).fetchone():return False
+                # Recheck at dispatch: enablement and the condition and signature of the full current link set.
+                if not owed_links.enabled():return False
+                current=owed_links.current_prompt(conn,item)
+                if not current or current['episode']!=row['episode_id']:return False
             elif meta.get('followup'):
                 f=fup.row(conn,item['owed_id'])
                 if not (f and f['state']=='active' and f['revision']==meta['revision'] and f['sent']+1==int(meta['occurrence']) and item['due_notice_at'] is not None):return False
