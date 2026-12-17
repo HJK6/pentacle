@@ -8157,7 +8157,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 raise ReportReplayConflict(str(fields["report_id"]))
             if inserted and stored is not None:
                 from store_work_lanes import record_latest_report_conn
-                stored["_latest_report_changed"] = record_latest_report_conn(conn, stored)
+                stored["_latest_report_changed"] = record_latest_report_conn(
+                    conn, stored, bindings=usage_row["spec_binding_provenance"])
                 if self.report_accepted_projection is not None:
                     self.report_accepted_projection(conn, stored)
                 binding = store_exchange.direct_pair(conn, stream_id, stored.get("to_stream_id"))
