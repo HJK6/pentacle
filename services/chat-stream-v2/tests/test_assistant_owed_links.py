@@ -385,11 +385,14 @@ def test_shipped_link_uses_release_proof_and_unknown_without_it(tmp_path, links_
         work, _ = await final(h, 'mixed', owes_spec=[GUIDE], owes_shipped=[TEXTING])
         oid = work['owed_id']
         links = lambda item: {l['spec_id']: l['outcome'] for l in item['links']}
+        import owed_links
+        shipped = {}
+        monkeypatch.setattr(owed_links, 'shipment', lambda conn, spec: shipped.get(spec))
         # Without the release record the shipment result is unknown, never met.
         assert links((await owed(h, 'show', owed_id=oid))['item']) == {GUIDE: 'open', TEXTING: 'unknown'}
-        import owed_links
-        shipped = {TEXTING: True, GUIDE: True}
-        monkeypatch.setattr(owed_links, 'shipment', lambda conn, spec: shipped.get(spec))
+        shipped.update({TEXTING: False})
+        assert links((await owed(h, 'show', owed_id=oid))['item']) == {GUIDE: 'open', TEXTING: 'open'}
+        shipped.update({TEXTING: True, GUIDE: True})
         # Shipment proof satisfies only the shipped link; acceptance still needs completion.
         item = (await owed(h, 'show', owed_id=oid))['item']
         assert links(item) == {GUIDE: 'open', TEXTING: 'met'} and item['progress'] == 'open'
@@ -611,3 +614,10 @@ def test_historical_replay_of_the_four_incidents(tmp_path, links_on):
         # Nothing was cancelled: every promise is still open until a delivery or an operator change.
         assert {i['owed_id'] for i in (await owed(h, 'list'))['items']} == set(progress)
     run(tmp_path, body)
+
+
+def test_shipment_proof_is_unknown_without_the_release_record():
+    import sqlite3
+    import owed_links
+    conn = sqlite3.connect(':memory:')
+    assert owed_links.shipment(conn, GUIDE) is None
