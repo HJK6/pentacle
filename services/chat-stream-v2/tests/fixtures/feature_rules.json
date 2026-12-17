@@ -124,6 +124,7 @@
   "store:Store.begin_satellite_push": "core",
   "store:Store.bind_chat_checkpoints": "core",
   "store:Store.bind_observer_transcript": "core",
+  "store:Store.build_lookup_indexes": "core",
   "store:Store.cancel_reservation_fenced": "core",
   "store:Store.cancelled_creation_snapshot": "core",
   "store:Store.chat_history_readable": "core",

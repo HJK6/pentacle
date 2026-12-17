@@ -91,6 +91,9 @@ from the repository root and review the diff. It keeps each label and the token 
 that adds an entry, raises a residual or changes `CORE_MODULES` is a request to change these
 rules, not a routine edit.
 
+After readiness, `store:Store.build_lookup_indexes` submits one `CREATE INDEX IF NOT EXISTS`
+per FIFO writer turn. It is pinned as `core` because it manages core schema and writes no feature data.
+
 As an approved exception, a feature that stores records of its own and has no existing writer to
 extend adds one writer caller, labelled `feature_write`, through which it submits every write
 outside an existing writer transaction, and the same reviewed change names the caller here and
