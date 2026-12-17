@@ -70,6 +70,15 @@ def test_multi_item_assignment_bound_reports_keep_their_target():
                          ('reported_done', dict(completion_kind='implementation_ready'))]:
         assert record_latest_report_conn(conn, dict(report, report_id=kind, **fields))
         assert conn.execute('SELECT spec_id, kind FROM v2_work_item_latest_report').fetchall() == [(assigned, kind)]
+    # Release evidence may accompany readiness without retargeting that claim.
+    accepted = dict(spec_id=usage, outcome="accepted")
+    reviewed = dict(spec_id=usage, outcome="reviewed")
+    for i, coverage in enumerate(([accepted], [reviewed], [accepted, dict(reviewed, spec_id=assigned)])):
+        ready = dict(report, report_id=f"ready-{i}", completion_kind="implementation_ready",
+                     details={"release": coverage})
+        assert record_latest_report_conn(conn, ready)
+        rows = conn.execute('SELECT spec_id, report_id FROM v2_work_item_latest_report').fetchall()
+        assert rows == [(assigned, ready["report_id"])]
     conn.close()
 
 
