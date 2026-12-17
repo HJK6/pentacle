@@ -493,7 +493,10 @@ def merge_observations_conn(conn, *, before: dict[str, Any], collection_host: st
                 'SELECT source_class,child_digest FROM v2_usage_source_class '
                 'WHERE host=? AND provider=? AND native_session_id=? AND record_key=?', key,
             ).fetchone()
-            conflict = (classified is not None and classified['source_class'] != source_class)
+            # An orphaned class has no trustworthy ledger ownership history.
+            # Leave it unplaced and let other observations continue.
+            conflict = (classified is not None and previous is None)
+            conflict = conflict or (classified is not None and classified['source_class'] != source_class)
             conflict = conflict or (source_class == 'child' and previous is not None and classified is None)
             conflict = conflict or (source_class == 'child' and classified is not None
                                     and classified['child_digest'] != child_digest)

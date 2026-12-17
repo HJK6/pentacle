@@ -1333,7 +1333,7 @@ class Satellite:
             self._collect_child_usage()
         except Exception as exc:  # child observation cannot interrupt parent delivery
             log.warning('child usage pass failed: %s', type(exc).__name__)
-            self._write_child_coverage(None, 'unknown')
+            self._child_failed()
         return events, high_water, capped
 
     def _reset_child_reader(self) -> None:
@@ -1435,7 +1435,11 @@ class Satellite:
                                    'marker': marker})
             except Exception as exc:
                 future.set_exception(exc)
-        threading.Thread(target=scan, name='satellite-child-scan', daemon=True).start()
+        try:
+            threading.Thread(target=scan, name='satellite-child-scan', daemon=True).start()
+        except Exception:
+            self._child_job = None
+            raise
 
     def _write_child_coverage(self, activated_at: str | None, status: str) -> None:
         """Coalesce marker writes off the parent delivery path."""
@@ -1466,7 +1470,20 @@ class Satellite:
                 except Exception as exc:
                     # A missing marker is unknown too.
                     log.warning('child usage coverage unavailable: %s', type(exc).__name__)
-        threading.Thread(target=write_markers, name='satellite-child-marker', daemon=True).start()
+        try:
+            threading.Thread(target=write_markers, name='satellite-child-marker', daemon=True).start()
+        except Exception:
+            with lock:
+                self._child_coverage_running = False
+            raise
+
+    def _child_failed(self) -> None:
+        """Mark a child gap without allowing marker failures to block parents."""
+        self._child_gap_seen = True
+        try:
+            self._write_child_coverage(None, 'unknown')
+        except Exception as exc:
+            log.warning('child usage coverage unavailable: %s', type(exc).__name__)
 
     def _skip_oversized_line(self, st: _StreamTail, size: int) -> int:
         """A record longer than max_read_bytes can never fit one read (nor the
@@ -1969,10 +1986,7 @@ class Satellite:
                 continue
             return msg
 
-    def _apply_ack(self, ack: dict, high_water: dict[str, int]) -> str | None:
-        """Advance acked offsets and read the version verdict. Returns a target
-        SHA to update to, or None."""
-        kind = str(ack.get("type") or "")
+    def _apply_child_ack(self, ack: dict, kind: str) -> None:
         child_ack = ack.get('usage_child')
         if kind == 'event.push.ok' and isinstance(child_ack, dict) and child_ack.get('version') == 1:
             token = child_ack.get('token')
@@ -2002,6 +2016,15 @@ class Satellite:
             self._child_pending = None
             self._reset_child_reader()
             self._child_marked = set()
+    def _apply_ack(self, ack: dict, high_water: dict[str, int]) -> str | None:
+        """Advance acked offsets and read the version verdict. Returns a target
+        SHA to update to, or None."""
+        kind = str(ack.get("type") or "")
+        try:
+            self._apply_child_ack(ack, kind)
+        except Exception as exc:
+            log.warning('child usage ack failed: %s', type(exc).__name__)
+            self._child_failed()
         self._apply_unfenced_ack(ack)
         if kind == "event.push.error":
             log.warning("push rejected: %s", ack.get("error"))
@@ -2265,12 +2288,18 @@ class Satellite:
         cfg = self.config
         delay = cfg.interval_s if cfg.first_delay_s is None else cfg.first_delay_s
         self._provenance_supported = None  # re-probe the (possibly redeployed) daemon
-        if getattr(self, '_child_token', None) or os.path.exists(ChildCoverageFile().path):
-            self._write_child_coverage(None, 'unknown')
-        self._child_token = None
-        self._child_pending = None
-        self._reset_child_reader()
-        self._child_marked = set()
+        try:
+            if getattr(self, '_child_token', None) or os.path.exists(ChildCoverageFile().path):
+                self._write_child_coverage(None, 'unknown')
+            self._child_token = None
+            self._child_pending = None
+            self._reset_child_reader()
+            self._child_marked = set()
+        except Exception as exc:
+            log.warning('child usage reset failed: %s', type(exc).__name__)
+            self._child_token = None
+            self._child_pending = None
+            self._child_failed()
         self._unfenced_enabled = False  # re-learned from this connection's first ack
         try:
             self._held_spans()

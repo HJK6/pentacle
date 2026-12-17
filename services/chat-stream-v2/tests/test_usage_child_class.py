@@ -100,3 +100,16 @@ def test_coverage_gap_is_sticky_for_one_activation(tmp_path):
         finally:
             store.stop()
     asyncio.run(run())
+
+
+def test_orphan_class_does_not_abort_other_observations():
+    db = _db()
+    db.execute('INSERT INTO v2_usage_source_class VALUES (?,?,?,?,?,?)',
+               ('host', 'claude', 'native', 'orphan', 'parent', None))
+    result = merge_observations_conn(db, before=_state_before(db, 'host:seat', 'g', 'claude'),
+                                     collection_host='host', provider='claude',
+                                     observations=[_obs('orphan'), _obs('valid')], reasons=set())
+    assert result['outcomes'] == ['source_class_conflict', 'recorded']
+    assert db.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='orphan'").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM v2_usage_records WHERE record_key='valid'").fetchone()[0] == 1
+    assert db.execute('SELECT reason FROM v2_usage_unplaced').fetchone()[0] == 'source_class_conflict'
