@@ -159,6 +159,27 @@ def test_subpass_working_observation_resets_idle_only():
     exercise(check)
 
 
+def test_close_and_watch_retirement_use_keyed_notice_lookups():
+    async def check(store, sessions, parent, child):
+        statements = []
+        await store.submit(lambda conn: conn.set_trace_callback(statements.append))
+        try:
+            await sessions.mark_closed("hosta", "c", reason="D2 lifecycle contract")
+        finally:
+            await store.submit(lambda conn: conn.set_trace_callback(None))
+
+        routing = next(sql for sql in statements if "UPDATE v2_outbound_notices" in sql
+                       and "routing_integrity" in sql)
+        retirement = next(sql for sql in statements if "FROM v2_watch_facts" in sql
+                          and "n.delivered_at IS NULL" in sql)
+        for sql, indexes in ((routing, ("idx_v2_outbound_active_routing",)),
+                             (retirement, ("idx_v2_outbound_notices_due", "v2_watch_facts_notice"))):
+            plan = await store.submit(lambda conn: [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)])
+            for index in indexes:
+                assert any(line.startswith("SEARCH ") and index in line.split() for line in plan), plan
+    exercise(check)
+
+
 def test_pending_inactivity_cancelled_but_end_delivers_after_close():
     async def check(store, sessions, parent, child):
         await store.register_watch_wake("watch", "hosta:p", parent["session_generation"],

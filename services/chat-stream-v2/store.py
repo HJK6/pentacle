@@ -3518,6 +3518,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "ON v2_outbound_notices(source_stream_id, episode_id, delivered_at) "
                 "WHERE kind='owed_due' AND delivered_at IS NOT NULL"
             )
+            # Close and reopen retire routing notices for a single source.
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_outbound_active_routing "
+                         "ON v2_outbound_notices(source_stream_id) "
+                         "WHERE kind='routing_integrity' AND terminal_at IS NULL")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_outbound_notices_recipient "
                          "ON v2_outbound_notices(recipient_stream_id)")
             # Measured error-alert dependency lookups. Partial indexes exclude
