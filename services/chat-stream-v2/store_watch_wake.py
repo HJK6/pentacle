@@ -30,8 +30,6 @@ WATCH_WAKE_DDL = (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, owner_generation TEXT NOT NULL,
         child TEXT, child_generation TEXT, kind TEXT NOT NULL, source TEXT NOT NULL,
         notice_id TEXT NOT NULL, trigger_at REAL NOT NULL)""",
-    # Start retirement from pending notices and look up all facts for each one.
-    "CREATE INDEX IF NOT EXISTS v2_watch_facts_notice ON v2_watch_facts(notice_id)",
     "CREATE INDEX IF NOT EXISTS v2_watch_active ON v2_watch_wake(state, owner, child)",
     """CREATE TABLE IF NOT EXISTS v2_watch_pairs (
         child TEXT PRIMARY KEY, child_generation TEXT NOT NULL,
@@ -54,6 +52,13 @@ WATCH_WAKE_DDL = (
         PRIMARY KEY(root, root_generation))""",
     """CREATE TABLE IF NOT EXISTS v2_fleet_switch_state (
         kind TEXT PRIMARY KEY, enabled INTEGER NOT NULL, epoch INTEGER NOT NULL)""",
+)
+WATCH_LOOKUP_INDEX_DDL = (
+    # Start retirement from pending notices and look up all facts for each one.
+    "CREATE INDEX IF NOT EXISTS v2_watch_facts_notice ON v2_watch_facts(notice_id)",
+    # Coalescing needs the earliest fact for this owner and child generation.
+    "CREATE INDEX IF NOT EXISTS v2_watch_facts_by_trigger ON v2_watch_facts "
+    "(owner, owner_generation, child, child_generation, kind, trigger_at)",
 )
 D2_KINDS = ("watch", "wake", "wake_urgent")
 log = logging.getLogger("chat_streamd_v2.watch_wake")
@@ -765,14 +770,15 @@ def _fleet_age(timestamp, now):
 
 
 def _fleet_reports(conn, members):
-    counts = {sid: 0 for sid in members}
-    for report in conn.execute(
-        "SELECT report_id,from_stream_id,session_generation FROM v2_reports WHERE status IN ('done','error','aborted')"
-    ):
-        member = members.get(report["from_stream_id"])
-        if member and report["session_generation"] == member["session_generation"]:
-            counts[report["from_stream_id"]] += 1
-    return counts
+    # Count by open seat and generation so closed seats never enter the result.
+    return {
+        sid: conn.execute(
+            """SELECT count(*) FROM v2_reports
+               WHERE from_stream_id=? AND session_generation=? AND status IN ('done','error','aborted')""",
+            (sid, member["session_generation"]),
+        ).fetchone()[0]
+        for sid, member in members.items()
+    }
 
 
 def _fleet_members(children, lane_sid):

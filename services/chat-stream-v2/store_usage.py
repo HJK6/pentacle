@@ -19,7 +19,7 @@ from v2_runtime import iso_now
 
 log = logging.getLogger('chat_streamd_v2.store_usage')
 
-DDL = (
+STARTUP_DDL = (
     '''CREATE TABLE IF NOT EXISTS v2_usage_state (
         stream_id TEXT NOT NULL, generation TEXT NOT NULL,
         collection_host TEXT NOT NULL, collected_since TEXT NOT NULL,
@@ -36,10 +36,6 @@ DDL = (
         record_key TEXT NOT NULL, source_class TEXT NOT NULL CHECK(source_class IN ('parent','child')),
         child_digest TEXT,
         PRIMARY KEY(host,provider,native_session_id,record_key))''',
-    '''CREATE INDEX IF NOT EXISTS v2_usage_record_message_lookup
-        ON v2_usage_records(provider,record_key,host,native_session_id)''',
-    '''CREATE INDEX IF NOT EXISTS v2_usage_class_message_lookup
-        ON v2_usage_source_class(provider,record_key,source_class,host,native_session_id)''',
     '''CREATE TABLE IF NOT EXISTS v2_usage_child_coverage (
         host TEXT NOT NULL, stream_id TEXT NOT NULL, generation TEXT NOT NULL,
         producer TEXT NOT NULL CHECK(producer IN ('local','satellite')),
@@ -98,6 +94,14 @@ DDL = (
         reason TEXT NOT NULL, first_seen_at TEXT NOT NULL, detail TEXT,
         PRIMARY KEY(host,provider,native_session_id,record_key))''',
 )
+LOOKUP_INDEX_DDL = (
+    '''CREATE INDEX IF NOT EXISTS v2_usage_record_message_lookup
+        ON v2_usage_records(provider,record_key,host,native_session_id)''',
+    '''CREATE INDEX IF NOT EXISTS v2_usage_class_message_lookup
+        ON v2_usage_source_class(provider,record_key,source_class,host,native_session_id)''',
+)
+DDL = STARTUP_DDL + LOOKUP_INDEX_DDL
+
 THREAD_COLUMNS = ('thread_input', 'thread_cached_input', 'thread_cache_write_input', 'thread_output',
                   'thread_reasoning_output')
 THREAD_FIELDS = ('input', 'cached_input', 'cache_write_input', 'output', 'reasoning_output')

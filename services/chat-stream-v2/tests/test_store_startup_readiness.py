@@ -1,5 +1,6 @@
 """Start timeout, initialization failure and stopping retain one worker owner."""
 import asyncio
+import sqlite3
 import threading
 
 import pytest
@@ -141,3 +142,42 @@ def test_new_owner_cannot_satisfy_an_old_start_wait(monkeypatch):
         release_old.set()
         starter.join(2)
         assert store.stop()
+
+
+def test_lookup_indexes_build_after_ready_and_retry_on_restart(tmp_path, caplog):
+    store = Store(str(tmp_path / "store.db"), daemon_start=True)
+    optional = {"v2_watch_facts_notice", "v2_watch_facts_by_trigger", "idx_v2_outbound_active_routing",
+                "v2_usage_record_message_lookup", "v2_usage_class_message_lookup"}
+    denied = "v2_watch_facts_by_trigger"
+
+    def indexes(conn):
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
+        assert "v2_usage_codex_thread_proof_seq" in names  # Integrity stays in startup.
+        return names & optional
+
+    def authorize(action, name, *_):
+        if action == sqlite3.SQLITE_CREATE_INDEX and name == denied:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    async def first():
+        assert await store.submit(indexes) == set()
+        await store.put("usable", "yes")
+        await store.submit(lambda c: c.set_authorizer(authorize))
+        await store.build_lookup_indexes()
+        assert denied in caplog.text
+        assert await store.submit(indexes) == optional - {denied}
+        assert await store.get("usable") == "yes"
+
+    async def retry():
+        assert await store.submit(indexes) == optional - {denied}
+        await store.build_lookup_indexes()
+        assert await store.submit(indexes) == optional
+        assert await store.get("usable") == "yes"
+
+    for step in (first, retry):
+        store.start()
+        try:
+            asyncio.run(step())
+        finally:
+            assert store.stop()

@@ -161,6 +161,9 @@ def test_subpass_working_observation_resets_idle_only():
 
 def test_close_and_watch_retirement_use_keyed_notice_lookups():
     async def check(store, sessions, parent, child):
+        await store.build_lookup_indexes()
+        await store.register_watch_wake("watch", "hosta:p", parent["session_generation"],
+            {"request_id": "close", "child_stream_id": "hosta:c", "triggers": ["end"]}, now=100)
         statements = []
         await store.submit(lambda conn: conn.set_trace_callback(statements.append))
         try:
@@ -172,9 +175,13 @@ def test_close_and_watch_retirement_use_keyed_notice_lookups():
                        and "routing_integrity" in sql)
         retirement = next(sql for sql in statements if "FROM v2_watch_facts" in sql
                           and "n.delivered_at IS NULL" in sql)
-        for sql, indexes in ((routing, ("idx_v2_outbound_active_routing",)),
+        earliest = next(sql for sql in statements if "ORDER BY f.trigger_at" in sql)
+        for sql, indexes in ((earliest, ("v2_watch_facts_by_trigger",)),
+                             (routing, ("idx_v2_outbound_active_routing",)),
                              (retirement, ("idx_v2_outbound_notices_due", "v2_watch_facts_notice"))):
             plan = await store.submit(lambda conn: [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)])
+            if sql == earliest:
+                assert not any("TEMP B-TREE" in line for line in plan), plan
             for index in indexes:
                 assert any(line.startswith("SEARCH ") and index in line.split() for line in plan), plan
     exercise(check)
