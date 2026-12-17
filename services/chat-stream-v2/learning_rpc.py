@@ -22,6 +22,7 @@ def status(c, host, ident, now):
     row["groups"] = many(c, "SELECT * FROM learning_group WHERE id=? ORDER BY active DESC,name", (ident,))
     for g in row["groups"]:
         g["position"] = json.loads(g["position"])
+        g["position"].pop("candidates", None)
         g.update(one(c, """SELECT count(DISTINCT e.evidence) AS backlog,min(r.at) AS oldest,min(i.deadline) AS deadline
             FROM learning_run r JOIN learning_input i USING(run)
             JOIN learning_evidence e ON e.id=r.id AND e.evidence=i.evidence

@@ -263,18 +263,25 @@ def activity(c, host, group, position, now):
         reasons = dict(correction=bool(match), reply=bool(r["reply_to_message_id"]), feedback=bool(r.get("prior")),
                        incomplete=r["routing_state"] != "resolved" or r["delivery_state"] in ("uncertain", "failed"),
                        repeated=bool(r.get("repeated")), late=bool(r.get("late")),
-                       failed=any(x["status"] not in ("ok", "success", "completed") for x in r.get("reports", [])))
+                       failed=any(x["status"] not in ("done", "ok", "success", "completed") for x in r.get("reports", [])))
         r["reasons"] = [k for k, v in reasons.items() if v]
         r["revision"] = fingerprint([host["stream"], r])
         r["supporting"] = {"linked:" + fingerprint([r["revision"], item]): item
                            for kind in ("prior", "reports", "owed", "operations") for item in r.get(kind, [])[:8]}
         (packets if r["reasons"] else ordinary).append(r)
-    ordinary.sort(key=lambda r: digest(r["route_id"]))
+    # Retain only the best k projected rows. No ordinary case is released before the window closes.
+    population = position.get("population", 0) + len(ordinary)
+    ordinary.extend(position.get("candidates", ()))
+    ordinary.sort(key=lambda r: (digest(r["route_id"]), r["route_id"]))
     sample = ordinary[:group["sample"]]
-    new = (dict(high=high, after=[rows[-1]["created_at"], rows[-1]["route_id"]], through=low)
-           if more else dict(through=high))
-    stats = dict(start=start, low=low, high=high, after=after, remaining=more, ordinary=len(ordinary),
-                 selected=len(sample), exceptions=len(packets), method="lowest route SHA256 per frozen page")
+    if more:
+        new = dict(high=high, after=[rows[-1]["created_at"], rows[-1]["route_id"]], through=low,
+                   population=population, candidates=sample)
+        sample = []
+    else:
+        new = dict(through=high)
+    stats = dict(start=start, low=low, high=high, after=after, remaining=more, ordinary=population,
+                 selected=len(sample), exceptions=len(packets), method="lowest route SHA256 per frozen window")
     return packets + sample, new, stats, gaps
 
 

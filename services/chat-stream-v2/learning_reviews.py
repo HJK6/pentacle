@@ -7,7 +7,7 @@ from uuid import uuid4
 from guidance_cursor import many, one
 from guidance_selector import canonical
 from learning_config import bounded, exact, fingerprint, prose, reference, require
-from learning_loops import history, incident, issue, latest_reply, loop, publication, revision
+from learning_loops import history, incident, issue, loop, publication, replies, revision
 from learning_scheduler import active, outstanding, verification
 from retro_proposals import message_key
 from store_assistant_binding import _seat_conn
@@ -203,28 +203,44 @@ def related(c, fid):
     return many(c, "SELECT DISTINCT id FROM learning_support JOIN learning_run USING(run) WHERE finding=?", (fid,))
 
 
+def choices(body, items):
+    """Skip a later reply only when it unambiguously refers to other items."""
+    result = {}
+    for line in body.strip().splitlines():
+        match = re.fullmatch(r"(approve|reject|discuss|withdraw) ([1-9][0-9]?)", line)
+        require(match and int(match[2]) <= len(items), "choice")
+        choice = items[int(match[2]) - 1]
+        fid = choice["finding"]
+        require(fid not in result, "choice")
+        result[fid] = (match[1], choice)
+    require(result, "choice")
+    return result
+
+
 def decisions(c, host, args, now):
     exact(args, "input", "message")
     message = message_key(args["message"])
-    reply = latest_reply(c, host, [message])
-    require(reply["input_identity"] == args["input"], "stale_decision")
     shown = one(c, "SELECT detail FROM learning_history WHERE subject=? AND event='shown'", (message,))
     require(shown, "not_shown")
     presentation = json.loads(shown["detail"])
     pub = publication(c, host, message, presentation["message"])
-    require(pub["event_id"] < reply["event_id"], "stale_decision")
+    superseded = set()
+    for reply in replies(c, host, [message]):
+        selected = choices(reply["body"], presentation["items"])
+        if reply["input_identity"] == args["input"]:
+            require(pub["event_id"] < reply["event_id"] and superseded.isdisjoint(selected), "stale_decision")
+            break
+        superseded.update(selected)
+    else:
+        raise ValueError("learning_stale_decision")
     done = {}
-    for line in reply["body"].strip().splitlines():
-        match = re.fullmatch(r"(approve|reject|discuss|withdraw) ([1-9][0-9]?)", line)
-        require(match and int(match[2]) <= len(presentation["items"]), "choice")
-        choice = presentation["items"][int(match[2]) - 1]
-        fid = choice["finding"]
+    for fid, (verb, choice) in selected.items():
         row = finding(c, fid)
-        require(fid not in done and row["shown"] == message and row["version"] == choice["version"]
+        require(row["shown"] == message and row["version"] == choice["version"]
                 and json.loads(row["fields"]) == choice["fields"], "stale_version")
-        state = {"approve": "approved", "reject": "rejected", "withdraw": "withdrawn", "discuss": "discussion"}[match[1]]
-        if row["state"] in ("claimed", "deployed", "conflict"):
-            require(state == "withdrawn", "already_claimed")
+        state = {"approve": "approved", "reject": "rejected", "withdraw": "withdrawn", "discuss": "discussion"}[verb]
+        if row["receipt"] is not None:
+            require(state == "withdrawn" and row["state"] != "verified", "already_claimed")
             state = "conflict"
         else:
             require(row["state"] not in ("withdrawn", "rejected"), "closed")
@@ -303,9 +319,12 @@ def operate(c, host, action, args, now):
                     shown=NULL,decision=NULL WHERE finding=?""", (symptom, canonical(args["fields"]), fid))
     elif action == "claim":
         exact(args, "finding", "version", "owner")
-        require(row["state"] == "approved", "not_approved")
-        reply = latest_reply(c, host, [row["shown"]])
-        require(reply["input_identity"] == row["decision"], "withdrawn_or_superseded")
+        require(row["state"] == "approved" and row["receipt"] is None, "not_approved")
+        shown = one(c, "SELECT detail FROM learning_history WHERE subject=? AND event='shown'", (row["shown"],))
+        require(shown, "not_shown")
+        items = json.loads(shown["detail"])["items"]
+        reply = next((r for r in replies(c, host, [row["shown"]]) if fid in choices(r["body"], items)), None)
+        require(reply and reply["input_identity"] == row["decision"], "withdrawn_or_superseded")
         for r in related(c, fid):
             require(active(c, host, r["id"], loop(c, r["id"])["generation"]), "held")
         c.execute("UPDATE learning_finding SET state='claimed',owner=?,receipt=? WHERE finding=?",

@@ -111,7 +111,9 @@ their review again. Unfinished packet pages stay pending.
   clipping, every reply or linked feedback, incomplete or failed delivery, repeated
   operations, late obligations and failed outcomes. A task can carry several
   reasons. From the remaining ordinary successes it takes the lowest stable route
-  hashes per frozen page of 200 and reports the denominator and selected count.
+  hashes across the frozen window. Each page of 200 retains only the current
+  best candidates privately. The final page reports the full denominator and
+  releases the sample once.
   Revisited outcomes have a new evidence identity only when their projection changes.
   A linked seat checkpoint is context, separate from the review's token accounting.
 
@@ -150,7 +152,9 @@ and `reason` when unavailable.
   publish the exact priority-ordered message privately and call `show` with
   the same IDs and `message`. Use `decide` with `message` and operator `input`.
   Each line of the reply names a verb and item number, for example `approve 1`,
-  `reject 2`, `discuss 3` or `withdraw 4`.
+  `reject 2`, `discuss 3` or `withdraw 4`. The latest explicit choice applies per
+  item. An ambiguous later reply blocks a claim until clarified. An existing
+  claim receipt prevents reapproval, including after successful verification.
 * `revise` takes `finding`, `version` and replacement `fields`. Publish the new
   version before seeking approval. `claim` takes `finding`, `version` and `owner`
   and returns the approved change and one claim receipt for the normal owner

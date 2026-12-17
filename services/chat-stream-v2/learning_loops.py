@@ -131,20 +131,25 @@ def publication(c, host, message, expected):
     return row
 
 
-def latest_reply(c, host, messages):
+def replies(c, host, messages):
     """A later correction, withdrawal or ambiguous reply invalidates earlier consent."""
     from retention import history_query
     targets = [message_key(m) for m in messages]
     cur = history_query(c, f"""SELECT r.input_identity,r.event_id,r.body,r.created_at,r.reply_to_message_id,
         r.route_json,e.identity FROM v2_assistant_composite_routes r LEFT JOIN session_event_tail e
         ON e.stream_id=r.stream_id AND e.event_id=r.event_id WHERE r.stream_id=? AND r.actor_stream_id=?
-        AND r.reply_to_message_id IN ({','.join('?' for _ in targets)}) ORDER BY r.created_at DESC,r.event_id DESC LIMIT 1""",
+        AND r.reply_to_message_id IN ({','.join('?' for _ in targets)}) ORDER BY r.created_at DESC,r.event_id DESC LIMIT 100""",
                         (host["stream"], host["operator"], *targets))
-    row = cur.fetchone()
-    require(row, "approval_missing")
-    reply = dict(zip((d[0] for d in cur.description), row))
-    require(reply["identity"] == "assistant-input:" + reply["input_identity"]
-            and not json.loads(reply["route_json"] or "{}").get("desk_dispatch"), "approval_origin")
+    for row in cur:
+        reply = dict(zip((d[0] for d in cur.description), row))
+        require(reply["identity"] == "assistant-input:" + reply["input_identity"]
+                and not json.loads(reply["route_json"] or "{}").get("desk_dispatch"), "approval_origin")
+        yield reply
+
+
+def latest_reply(c, host, messages):
+    reply = next(replies(c, host, messages), None)
+    require(reply, "approval_missing")
     return reply
 
 

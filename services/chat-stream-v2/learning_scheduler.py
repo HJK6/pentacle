@@ -22,6 +22,8 @@ def store_run(c, ident, rev, gen, now, groups, *, covered=False):
     meta = {}
     for name, (group, packets, stats, gaps, deadline) in groups.items():
         meta[name] = dict(stats, gaps=gaps, deadline=deadline, count=len(packets))
+        if "position" in stats:
+            meta[name]["position"] = {k: v for k, v in stats["position"].items() if k != "candidates"}
         for gap in gaps:
             issue(c, ident, run, now, "unavailable " + fingerprint(gap), "Recover this range and review it")
         for packet in packets:
