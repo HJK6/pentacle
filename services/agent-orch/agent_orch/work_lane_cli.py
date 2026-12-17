@@ -48,6 +48,19 @@ def cmd_resolve_owed(args: argparse.Namespace) -> int:
         return 1
 
 
+def cmd_certify(args: argparse.Namespace) -> int:
+    payload = {"type": "work.release.certify", "spec_id": args.spec_id, "report_id": args.report,
+               "operation": args.operation,
+               "expected": {"spec.md": args.expected_spec, "summary.md": args.expected_summary}}
+    try:
+        return _finish(_call(args, payload))
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - one readable CLI error line
+        print(f"agent-orch work certify: {exc}", file=sys.stderr)
+        return 1
+
+
 _LANE_WORDS = {"active": "In progress", "paused": "Paused", "blocked": "Blocked", "done": "Done"}
 
 _ITEM_STAGE_WORDS = {
@@ -155,6 +168,14 @@ def add_work_parser(subparsers) -> None:
     resolve.add_argument("--under", required=True, help="stream ID of the continuing seat")
     resolve.add_argument("--timeout", type=float, default=30.0)
     resolve.set_defaults(func=cmd_resolve_owed)
+    certify = sub.add_parser("certify", help="as the accountable lead, request one item's close from your release report")
+    certify.add_argument("spec_id")
+    certify.add_argument("--report", required=True, help="your done report whose release section covers the item")
+    certify.add_argument("--operation", choices=("completed", "deprecated", "tracked", "handed_off"), default="completed")
+    certify.add_argument("--expected-spec", required=True, help="current spec.md revision")
+    certify.add_argument("--expected-summary", required=True, help="current summary.md revision")
+    certify.add_argument("--timeout", type=float, default=30.0)
+    certify.set_defaults(func=cmd_certify)
     owed = sub.add_parser("owed", help="unresolved dispositions from ended lead assignments")
     owed.add_argument("--json", action="store_true")
     owed.add_argument("--timeout", type=float, default=30.0)

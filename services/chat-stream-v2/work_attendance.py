@@ -3,15 +3,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import NamedTuple
+import json
 import time
 
-from store_specs import effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids
+from store_specs import EXPLICIT_GRANTS, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids
 from store_watch_wake import _session
 from store_work_index import _state_conn
 from work_owed import _observation, disposition_commands
 
-
-EXPLICIT_GRANTS = {"operator_v2", "spawn_explicit"}
 
 
 class Attendance(NamedTuple):
@@ -36,6 +35,191 @@ def attendance_ids(row):
         assigned = None
     return {grant["spec_id"] for grant in grants if grant["provenance"] in EXPLICIT_GRANTS} | (
         {assigned} if assigned else set())
+
+
+# Grantor classes that independently commission release responsibility. Self-attachment,
+# inherited context and an unverifiable legacy attach confer working attendance at most.
+RELEASE_GRANTORS = frozenset({"operator", "desk", "lane_lead", "parent", "scheduler", "legacy_spawn"})
+
+
+def grant_class(row, grant):
+    """The grantor class recorded at issue, or the class a legacy grant can still prove."""
+    if grant["provenance"] not in EXPLICIT_GRANTS:
+        return "context"
+    if grant.get("grantor_class"):
+        return grant["grantor_class"]
+    stream = row.get("stream_id") or f"{row.get('host')}:{row.get('session_name')}"
+    if grant["granting_principal"] == stream:
+        return "self"
+    if grant["provenance"] == "spawn_explicit":
+        return "legacy_spawn"
+    return "operator" if grant["granting_principal"] == "operator" else "legacy_attach"
+
+
+def grantor_conn(conn, auth, grantee, spec, *, spawn_parent=None):
+    """(principal, class, generation) from the authenticated caller, validated when the grant is issued."""
+    from store_lifecycle_authority import _actor
+    from store_work_index import effective_membership_conn
+    from work_item_tracking import item_lead_conn
+
+    kind, actor, generation = _actor(auth or {})
+    if kind == "operator":
+        return "operator", "operator", None
+    if kind != "seat":
+        service = (auth or {}).get("service_actor") if (auth or {}).get("service_authenticated") else None
+        return (str(service), "scheduler" if service == "daemon:scheduler" else "service", None) if service else (
+            "unauthenticated", "unauthenticated", None)
+    if actor == grantee:
+        return actor, "self", generation
+    try:
+        desk = attendance_desk_conn(conn)
+    except ValueError:
+        desk = None
+    if desk and (actor, generation) == desk:
+        return actor, "desk", generation
+    if item_lead_conn(conn, spec, effective_membership_conn(conn, spec_ids=[spec])) == (actor, generation):
+        return actor, "lane_lead", generation
+    return actor, "parent" if actor == spawn_parent else "peer", generation
+
+
+def release_grant(row, grant):
+    """An independent grant issued to a lead or nexus role; a later role change confers nothing."""
+    if grant.get("release_withheld") or grant_class(row, grant) not in RELEASE_GRANTORS:
+        return False
+    if "grantee_role" in grant:
+        return grant["grantee_role"] in LEAD_ROLES
+    # A classed grant without the grantee's role is ambiguous. A legacy spawn grant counts only
+    # while no post-hoc role change is recorded for the seat.
+    return not grant.get("grantor_class") and not row.get("_role_set")
+
+
+def release_ids(row):
+    """Items this lead or nexus was independently commissioned to release; planners certify none."""
+    if row.get("role") not in LEAD_ROLES:
+        return set()
+    ids = normalize_spec_ids(row.get("spec_ids"), row.get("spec_id"))
+    return {grant["spec_id"] for grant in normalize_spec_binding_provenance(row.get("spec_binding_provenance"), spec_ids=ids)
+            if release_grant(row, grant)}
+
+
+def release_cause_conn(conn, stream, generation, spec):
+    """None while this exact seat generation's grant for the item confers release, else why not.
+
+    The one eligibility rule for certification, handoff, resume and regrant. It reads the seat's
+    recorded role history, so a legacy grant on a seat whose role was changed after spawn confers
+    nothing, and the durable transfers, so a handed-off generation never regains the item.
+    """
+    row = _session(conn, stream)
+    if not row or row.get("session_generation") != generation:
+        return "generation_changed"
+    row["_role_set"] = conn.execute("SELECT 1 FROM v2_session_role WHERE host=? AND session_name=?",
+                                    (row["host"], row["session_name"])).fetchone() is not None
+    if spec not in release_ids(row):
+        return "not_granted"
+    # A true handoff moves the grant for good; closing or detaching the successor cannot return it.
+    if conn.execute("SELECT 1 FROM v2_release_transfers WHERE spec_id=? AND from_stream_id=? AND from_generation=?",
+                    (spec, stream, generation)).fetchone():
+        return "handed_off"
+    for other in attendance_rows_conn(conn, [spec]):
+        if other["stream_id"] != stream and any(
+                grant.get("spec_id") == spec and grant.get("carried_from") == stream
+                and grant.get("carried_generation") == generation for grant in held_grants(other)):
+            return "handed_off"
+    return None
+
+
+def successor_grant(grant, role, cause):
+    """A held grant as a successor generation holds it after a handoff or resume. A legacy grant
+    records the role it was proved under; a grant its source could not release keeps attendance
+    but carries `release_withheld` until a fresh eligible commission replaces it."""
+    successor = dict(grant)
+    if "grantee_role" not in successor:
+        successor["grantee_role"] = "" if cause else str(role or "")
+    successor.pop("release_withheld", None)
+    return {**successor, **({"release_withheld": cause} if cause else {})}
+
+
+def successor_grants_conn(conn, stream, generation, grants, role):
+    """Each explicit grant of this source generation as its successor generation may hold it."""
+    return [successor_grant(grant, role, release_cause_conn(conn, stream, generation, grant["spec_id"]))
+            if isinstance(grant, dict) and grant.get("provenance") in EXPLICIT_GRANTS and grant.get("spec_id")
+            else grant for grant in grants or []]
+
+
+# A carried grant keeps these keys from its source, then names its own item and hop.
+CARRIED_KEYS = ("provenance", "granting_principal", "granted_at", "grantor_generation", "grantee_role")
+CARRY_HOP_KEYS = ("spec_id", "grantor_class", "carried_from", "carried_generation")
+
+
+def settle_spawn_grants_conn(conn, provenance, reads):
+    """Complete the grants a spawn binding leaves pending: the grantor class of each fresh
+    commission, from the authenticated caller, and the release right of each carried grant,
+    judged on its source generation. A spawn settles on the writer; schedule admission, which
+    only records the result, may settle on the feature reader."""
+    settled = [dict(entry) for entry in provenance]
+    for index, kind, spec in reads["items"]:
+        entry = settled[index]
+        if kind == "carry":
+            cause = release_cause_conn(conn, reads["source"], reads["source_generation"], spec)
+            settled[index] = {**successor_grant({key: entry[key] for key in CARRIED_KEYS if key in entry},
+                                                reads["source_role"], cause),
+                              **{key: entry[key] for key in CARRY_HOP_KEYS}}
+        else:
+            principal, grantor, generation = grantor_conn(conn, reads["auth"], reads["grantee"], spec,
+                                                          spawn_parent=reads["spawn_parent"])
+            settled[index] = {"spec_id": entry["spec_id"], "provenance": entry["provenance"],
+                              "granting_principal": principal, "granted_at": entry["granted_at"],
+                              "grantor_class": grantor, "grantee_role": entry["grantee_role"],
+                              **({"grantor_generation": generation} if generation else {})}
+    return settled
+
+
+def stale_spawn_grant_conn(conn, provenance, reads, resume=None):
+    """True when a decision this spawn made before its intent write no longer holds inside it.
+
+    Only decisions the spawn is making are rechecked, never historical hops: each fresh
+    commission's grantor, each grant a handoff is carrying now, against its actual source, and
+    on a native resume each grant's release right for the resumed seat's immediately prior
+    generation. A grant recorded as withheld claimed no release and needs no recheck."""
+    entries = provenance or []
+    for index, kind, spec in (reads or {}).get("items", ()):
+        entry = entries[index] if index < len(entries) and isinstance(entries[index], dict) else {}
+        if kind == "carry":
+            if (entry.get("carried_from") == reads["source"] and not entry.get("release_withheld")
+                    and release_cause_conn(conn, reads["source"], reads["source_generation"], spec) is not None):
+                return True
+        elif entry.get("spec_id") == spec and not entry.get("carried_from"):
+            principal, grantor, generation = grantor_conn(conn, reads["auth"], reads["grantee"], spec,
+                                                          spawn_parent=reads["spawn_parent"])
+            if (principal, grantor, generation or None) != (
+                    entry.get("granting_principal"), entry.get("grantor_class"), entry.get("grantor_generation") or None):
+                return True
+    if resume:
+        # Recompute the resume's rights against that exact prior holder, before the reopen retires
+        # its role history, and compare eligibility with the rights the spawn prepared.
+        stream, generation = resume
+        prior = _session(conn, stream)
+        if not prior or prior.get("session_generation") != generation:
+            return True
+        rights = successor_grants_conn(conn, stream, generation, normalize_spec_binding_provenance(
+            prior.get("spec_binding_provenance"), spec_ids=prior.get("spec_ids")), prior.get("role"))
+
+        def eligible(grants):
+            return {grant["spec_id"]: not grant.get("release_withheld") for grant in grants
+                    if isinstance(grant, dict) and grant.get("provenance") in EXPLICIT_GRANTS}
+        if eligible(rights) != eligible(entries):
+            return True
+    return False
+
+
+def held_grants(row):
+    raw = row.get("spec_binding_provenance")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return []
+    return [grant for grant in raw or [] if isinstance(grant, dict)]
 
 
 def item_seat(row, stream, desk=None):

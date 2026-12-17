@@ -334,7 +334,9 @@ from store_lane_hues import (ensure_lane_hues_schema, enter_open_conn, prepare_h
 
 def ensure_latest_report_schema(conn) -> None:
     from work_report_freshness import ensure_schema
+    from release_accountability import ensure_schema as ensure_release_schema
     ensure_schema(conn)
+    ensure_release_schema(conn)
     conn.execute("CREATE TABLE IF NOT EXISTS v2_work_item_latest_report ("
                  "spec_id TEXT PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, report_id TEXT NOT NULL)")
 

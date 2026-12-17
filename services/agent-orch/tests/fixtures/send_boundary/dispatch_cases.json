@@ -2052,6 +2052,23 @@
     "not_applicable": null
   },
   {
+    "command": "work certify",
+    "argv": [
+      "work",
+      "certify",
+      "spec_fixture__item",
+      "--report",
+      "fixture-report",
+      "--expected-spec",
+      "1111111111111111111111111111111111111111111111111111111111111111",
+      "--expected-summary",
+      "2222222222222222222222222222222222222222222222222222222222222222"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_certify",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "work unattended",
     "argv": [
       "work",

@@ -483,14 +483,53 @@ class UIVerbs:
         if action in {"attach", "assign"}:
             if not any(same(existing, spec_id) for existing in spec_ids):
                 spec_ids.append(spec_id)
-            if not any(same(binding["spec_id"], spec_id) for binding in bindings):
+            # Classify the authenticated caller now; a self-attachment never later reads as a grant.
+            from work_attendance import LEAD_ROLES, RELEASE_GRANTORS, grant_class, release_cause_conn
+
+            def classify(conn):
+                # The grantor, the grantee's role and generation, and whether its existing grant
+                # already confers release under the shared, role-history-aware rule.
+                from store_watch_wake import _session as current_session
+                from work_attendance import grantor_conn as recheck
+                target = current_session(conn, stream_id) or {}
+                return (*recheck(conn, msg.get("_auth_context"), stream_id, spec_id), target.get("role"),
+                        target.get("session_generation"),
+                        release_cause_conn(conn, stream_id, target.get("session_generation"), spec_id))
+            # Classified on the feature reader; the write rechecks every fact in its own transaction.
+            issued = await self.store.read_feature(classify)
+            principal, grantor, generation, seat_role, seat_generation, held_cause = issued
+            if (seat_role, seat_generation) != (source.get("role"), source.get("session_generation")):
+                raise VerbError("work_grant_changed", "the seat changed during the attach; read the seat and retry",
+                                spec_id=spec_id)
+
+            def write_check(conn):
+                # Everything classified must still hold at the write.
+                if classify(conn) != issued:
+                    raise VerbError("work_grant_changed", "the grantor or the seat changed during the attach; "
+                                    "read the seat and retry", spec_id=spec_id)
+            held = next((binding for binding in bindings if same(binding["spec_id"], spec_id)), None)
+            if held is not None and grantor in RELEASE_GRANTORS and (
+                    grant_class(source, held) not in RELEASE_GRANTORS
+                    or (source.get("role") in LEAD_ROLES and held_cause == "not_granted")):
+                # An authorized grant confirms an item the seat only attended, or replaces a grant
+                # that confers no release here (a legacy grant after a role change, or one a handoff
+                # or resume withheld) with a fresh commission.
+                bindings.remove(held)
+                held = None
+            if held is None:
                 bindings.append({
                     "spec_id": spec_id,
                     "provenance": "operator_v2",
-                    "granting_principal": str(msg.get("from_stream_id") or "operator").strip() or "operator",
+                    "granting_principal": principal,
                     "granted_at": iso_now(),
+                    "grantor_class": grantor,
+                    "grantee_role": str(source.get("role") or ""),
+                    **({"grantor_generation": generation} if generation else {}),
                 })
+            else:
+                write_check = None  # nothing new is granted
         else:
+            write_check = None
             legacy_unassigned = assigned is None and len(spec_ids) > 1
             spec_ids = [existing for existing in spec_ids if not same(existing, spec_id)]
             bindings = [binding for binding in bindings if not same(binding["spec_id"], spec_id)]
@@ -504,6 +543,7 @@ class UIVerbs:
                 host,
                 name,
                 expected_spec_source=source_check, attendance_gate=action, attendance_available=available,
+                write_check=write_check,
                 attendance_admission=admission,
                 spec_id=first_spec_id,
                 spec_ids=spec_ids,

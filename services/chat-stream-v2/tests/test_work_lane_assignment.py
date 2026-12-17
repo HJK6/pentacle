@@ -805,6 +805,12 @@ async def test_handoff_preserves_only_explicitly_continued_item_grants(env, expl
     second = item(env.root, "demo__grant")
     ctl, _sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
     predecessor = await seat(env.store, "lead", first, second, assigned=first)
+    if not explicit:
+        # A held grant now carries through any true handoff; only a context-only tag stays behind.
+        row = await env.store.fetch_session(HOST, "lead")
+        await env.store.update_session(HOST, "lead", spec_ids=row["spec_ids"], spec_binding_provenance=[
+            {**grant, "provenance": "parent_inherited", "granting_principal": "host-a:parent"}
+            if grant["spec_id"] == second else grant for grant in row["spec_binding_provenance"]])
     await env.store.update_session(HOST, "lead", pane_status="pane_alive")
     desk = await env.store.open_session(*FD.split(":", 1), provider="codex", visibility="visible", pane_pid="4242")
     composite = AssistantComposite(env.store, config=_config(desk["session_generation"]))
@@ -813,7 +819,8 @@ async def test_handoff_preserves_only_explicitly_continued_item_grants(env, expl
         lanes = Env(env.store, composite, desk["session_generation"])
         adopted = (await lanes.adopt(state="paused", owner="operator", lead=predecessor, members=[first, second]))["lane"]
         await seed_routed_lane_input(env.store, adopted, predecessor)
-        assert await env.store.submit(assigned_owners_conn) == {first: [predecessor[0]], second: [predecessor[0]]}
+        assert await env.store.submit(assigned_owners_conn) == (
+            {first: [predecessor[0]], second: [predecessor[0]]} if explicit else {first: [predecessor[0]]})
         named = {"spec_ids": [first, second]} if explicit else {}
         msg = agent(predecessor, parent=False, name="successor", role="lead", handoff=True,
                     handoff_from_stream_id=predecessor[0], **named)
@@ -822,7 +829,7 @@ async def test_handoff_preserves_only_explicitly_continued_item_grants(env, expl
         successor = await env.store.update_session(HOST, "successor", pane_status="pane_alive")
         assert successor["assigned_spec_id"] == first and successor["spec_ids"] == [first, second]
         assert {grant["provenance"] for grant in successor["spec_binding_provenance"]} == (
-            {"spawn_explicit"} if explicit else {"handoff_inherited"})
+            {"spawn_explicit"} if explicit else {"spawn_explicit", "handoff_inherited"})
         assert await env.store.submit(assigned_owners_conn) == (
             {first: [successor["stream_id"]], second: [successor["stream_id"]]} if explicit
             else {first: [successor["stream_id"]]})
@@ -1035,3 +1042,157 @@ async def test_seat_cannot_start_a_guarded_schedule_through_its_dispatch_key(gua
     # An unguarded key of the same form stays an ordinary request.
     other = await ctl.spawn(agent(caller, name="plain", key="schedule:sched-0fedcba9:1"), HOST)
     assert other["type"] == "spawn.ok" and tmux.created == 1
+
+
+# ---- release grants on attach (spec_pentacle__handoff_release_accountability_2026_12) ----
+
+@pytest.mark.asyncio
+async def test_only_an_authorized_attach_confirms_a_self_attached_item(env):
+    from work_attendance import attendance_ids, grant_class, release_ids
+    spec = item(env.root, "demo__mobile")
+    ctl, sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    lead = await seat(env.store, "lead", role="lead")
+    peer = await seat(env.store, "peer", role="lead")
+    seat_auth = lambda caller: {"token_verified": True, "stream_id": caller[0], "session_generation": caller[1]}
+
+    async def grant(auth, forged=None):
+        msg_auth = dict(auth)
+        result = await spec_update(env, ctl, sessions, "attach", lead[0], spec, msg_auth)
+        row = result["session"]
+        binding = next(g for g in row["spec_binding_provenance"] if g["spec_id"] == spec)
+        return row, binding
+
+    row, binding = await grant(seat_auth(lead))
+    assert (binding["granting_principal"], grant_class(row, binding)) == (lead[0], "self")
+    assert spec in attendance_ids(row) and spec not in release_ids({**row, "role": "lead"})
+    # Another seat, even one claiming to be the operator in a request field, confers nothing.
+    row, binding = await grant({**seat_auth(peer), "operator_authenticated": True})
+    assert grant_class(row, binding) == "self"
+    # The authenticated operator confirms it.
+    row, binding = await grant({"operator_authenticated": True, "operator_principal": "operator:fixture"})
+    assert (binding["granting_principal"], grant_class(row, binding)) == ("operator", "operator")
+    assert spec in release_ids({**row, "role": "lead"})
+
+
+@pytest.mark.asyncio
+async def test_attach_rechecks_the_grantor_inside_the_durable_write(env, monkeypatch):
+    import work_attendance
+    from work_attendance import release_ids
+    spec = item(env.root, "demo__race")
+    ctl, sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    lead = await seat(env.store, "lead", role="lead")
+    grantor = await seat(env.store, "lanelead", role="lead")
+    answers = iter([("host-a:lanelead", "lane_lead", grantor[1]), ("host-a:lanelead", "peer", grantor[1])])
+    monkeypatch.setattr(work_attendance, "grantor_conn", lambda *args, **kwargs: next(answers))
+    auth = {"token_verified": True, "stream_id": grantor[0], "session_generation": grantor[1]}
+    # The lane lead is replaced between classification and the write: no grant is recorded.
+    with pytest.raises(Exception) as caught:
+        await spec_update(env, ctl, sessions, "attach", lead[0], spec, auth)
+    assert getattr(caught.value, "code", None) == "work_grant_changed"
+    row = await env.store.fetch_session(HOST, "lead")
+    assert spec not in release_ids(row)
+
+
+@pytest.mark.asyncio
+async def test_operator_regrant_replaces_an_ineligible_legacy_grant_after_a_role_change(env):
+    from release_accountability import holder_cause
+    spec = item(env.root, "demo__promoted")
+    ctl, sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    # A legacy spawn-grant worker later promoted by `role set` holds no release authority.
+    await seat(env.store, "promoted", spec, assigned=spec, role="worker")
+    await env.store.update_session(HOST, "promoted", role="lead", pane_status="pane_alive",
+                                   role_provenance=("role_set", "operator", "2026-10-09T00:00:00Z"))
+    stream = f"{HOST}:promoted"
+    holder = lambda: env.store.submit(lambda conn: holder_cause(
+        conn, stream, conn.execute("SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?",
+                                   (HOST, "promoted")).fetchone()[0], spec))
+    assert await holder() == "not_granted"
+    result = await spec_update(env, ctl, sessions, "attach", stream, spec,
+                               {"operator_authenticated": True, "operator_principal": "operator:fixture"})
+    assert result["type"] == "session.spec_update.ok"
+    # The resulting holder, not just the acknowledgement, now carries the operator's fresh commission.
+    assert await holder() is None
+    grant = next(g for g in result["session"]["spec_binding_provenance"] if g["spec_id"] == spec)
+    assert (grant["grantor_class"], grant["grantee_role"]) == ("operator", "lead")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flip", [None, "role_change", "transfer"])
+async def test_handoff_refuses_a_release_right_that_lapsed_before_it_was_recorded(env, flip):
+    """Eligibility is read at selection; a role change or transfer landing before the handoff's
+    serialized intent write must not carry a stale release right."""
+    import time
+    from work_attendance import release_ids
+    target = item(env.root, "demo__window")
+    ctl, _sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    pred = await seat(env.store, "lead", target, assigned=target)  # a legacy spawn grant, eligible
+    original = env.store.record_spawn_intent
+
+    async def flipped(*args, **kwargs):
+        if flip == "role_change":
+            await env.store.update_session(HOST, "lead", role="lead",
+                                           role_provenance=("role_set", "operator", "2026-10-09T00:00:00Z"))
+        elif flip == "transfer":
+            def transfer(conn):
+                conn.execute("INSERT INTO v2_release_transfers VALUES (?,?,?,?,?)",
+                             (target, pred[0], pred[1], f"{HOST}:elsewhere", time.time()))
+                conn.commit()
+            await env.store.submit(transfer)
+        return await original(*args, **kwargs)
+    env.monkeypatch.setattr(env.store, "record_spawn_intent", flipped)
+    msg = agent(pred, parent=False, name="successor", role="lead", handoff=True, handoff_from_stream_id=pred[0])
+    if flip is None:
+        await ctl.spawn(msg, HOST)
+        assert release_ids(await env.store.fetch_session(HOST, "successor")) == {target}
+        return
+    assert (await refused(ctl, msg)).code == "spec_source_changed"
+    successor = await env.store.fetch_session(HOST, "successor")
+    assert successor is None or successor.get("status") != "open" or target not in release_ids(successor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,flip", [("ordinary", None), ("ordinary", "in_window"), ("scheduled", None),
+                                       ("scheduled", "before_execution"), ("scheduled", "in_window")])
+async def test_a_new_grant_is_decided_on_authority_at_its_serialized_write(env, path, flip):
+    """A fresh commission's grantor class comes from the caller's authority when the spawn is
+    recorded: a schedule re-decides it at execution, and a change after the read refuses it."""
+    from work_attendance import release_ids
+    target = item(env.root, "demo__grantwin")
+    ctl, _sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    await lane(env.store, "wl-grant", target)
+    lead = await seat(env.store, "lanelead", target, assigned=target)
+    await env.store.update_session(HOST, "lanelead", pane_status="pane_alive")
+
+    async def bind(stream, generation):
+        await env.store.submit(lambda conn: (conn.execute(
+            "UPDATE v2_assistant_composite_lanes SET bound_stream_id=?,bound_generation=? WHERE lane_id='wl-grant'",
+            (stream, generation)), conn.commit()))
+    await bind(*lead)
+    owner = {"token_verified": True, "stream_id": lead[0], "session_generation": lead[1]}
+    msg = agent(lead, parent=False, name="commissioned", role="lead", spec=target)
+    if path == "scheduled":
+        admitted = await ctl.admit_schedule({**msg, "provider": "claude", "_auth_context": owner}, HOST,
+                                            admission_name="schedule-grantwin")
+        assert {g["grantor_class"] for g in admitted["spec_binding"]["spec_binding_provenance"]} == {"lane_lead"}
+        # The fired spawn runs as the scheduler on the owner's behalf, as window_schedule builds it.
+        msg = {**msg, "_auth_context": {"service_authenticated": True, "service_actor": "daemon:scheduler", **owner}}
+    if flip == "before_execution":
+        await bind("host-a:elsewhere", "other")
+    original = env.store.record_spawn_intent
+
+    async def flipped(*args, **kwargs):
+        if flip == "in_window":
+            await bind("host-a:elsewhere", "other")
+        return await original(*args, **kwargs)
+    env.monkeypatch.setattr(env.store, "record_spawn_intent", flipped)
+    if flip == "in_window":
+        assert (await refused(ctl, msg)).code == "spec_source_changed"
+        row = await env.store.fetch_session(HOST, "commissioned")
+        assert row is None or row.get("status") != "open"
+        return
+    await ctl.spawn(msg, HOST)
+    row = await env.store.fetch_session(HOST, "commissioned")
+    grant = next(g for g in row["spec_binding_provenance"] if g["spec_id"] == target)
+    expected = "peer" if flip == "before_execution" else "lane_lead"
+    assert grant["grantor_class"] == expected
+    assert release_ids(row) == (set() if expected == "peer" else {target})
