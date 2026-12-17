@@ -255,11 +255,18 @@ function orderStops(lane, goals, defaultGoal, reply) {
   return stops;
 }
 
+/** Blocked items shown for a goal: the raw wire count less its valid waits, which the daemon counts in both. */
+function shownBlocked(goal) {
+  const blocked = Number.isFinite(Number(goal.blocked)) ? Math.max(0, Number(goal.blocked)) : 0;
+  const waiting = Number.isFinite(Number(goal.waiting)) ? Math.max(0, Number(goal.waiting)) : 0;
+  return Math.max(0, blocked - waiting);
+}
+
 function progressFor(goal, detailHeld) {
   if (!detailHeld || !goal || !Number.isFinite(Number(goal.done)) || !Number.isFinite(Number(goal.total))) return null;
   const total = Math.max(0, Number(goal.total));
   const done = Math.min(total, Math.max(0, Number(goal.done)));
-  const blocked = Number.isFinite(Number(goal.blocked)) ? Math.min(Math.max(0, Number(goal.blocked)), total - done) : 0;
+  const blocked = Math.min(shownBlocked(goal), total - done);
   return {
     done,
     total,
@@ -349,7 +356,7 @@ function laneDetailView(lane, reads, questions, now, expanded, inventory) {
         : previewMembers(lane).some(member => member.goal_id === goalId && Number(member.open_questions && member.open_questions.count || 0) > 0)),
       parkedAt: detailHeld ? stop.goal.parked_at : null,
       progress: progressFor(stop.goal, detailHeld),
-      blockedCount: detailHeld && Number(stop.goal.blocked) > 0 ? Math.min(Number(stop.goal.blocked), Math.max(0, Number(stop.goal.total || 0) - Number(stop.goal.done || 0))) : 0,
+      blockedCount: detailHeld && shownBlocked(stop.goal) > 0 ? Math.min(shownBlocked(stop.goal), Math.max(0, Number(stop.goal.total || 0) - Number(stop.goal.done || 0))) : 0,
       members: goalMembers,
       sections: isDefault && membersComplete
         ? memberSections(goalMembers, expanded, `goal:${lane.lane_id}:default`, questions, now)

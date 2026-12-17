@@ -1349,7 +1349,8 @@ function waitingLane(state) {
   if (state !== 'waiting') return lane;
   for (const row of [lane.inventory, lane.projection]) {
     Object.assign(row, { goal_view_classes: 'xq-', goal_view_road: 'qx', goal_view_counts: [0, 0, 1, 0, 1],
-      waiting: { items: 1, next_check: WAIT.until, activity: 'waiting' } });
+      // Mixed work: the actionable goal keeps the lane's ordinary activity, as project_lane sends it.
+      waiting: { items: 1, next_check: WAIT.until, activity: 'idle' } });
     for (const goal of row.goals) Object.assign(goal, goal.goal_id === waitingGoal.goal_id
       ? { view_pos: 1, waiting: 1, wait: { items: 1, next_check: WAIT.until } } : { view_pos: 0 });
   }
@@ -1389,7 +1390,8 @@ async function nextLanesWaitingRun(ctx, _ownedIds, hooks) {
   await install(ctx, hooks, 1440, [lane], F.inventoryFrame([lane]));
   await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.ORDINARY_A_ID))})`, 'waiting lane row');
   const row = await rowState(ctx, F.ORDINARY_A_ID);
-  check(ctx, 'the lane row reads as waiting until the review day', /waiting until Jan 8/.test(row?.text || ''), row);
+  check(ctx, 'the mixed lane keeps its ordinary activity and its row still reads waiting until the review day',
+    lane.inventory.waiting.activity === 'idle' && /waiting until Jan 8/.test(row?.text || '') && !/blocked/.test(row?.text || ''), row);
   const shown = await openWaitingItem(ctx, lane);
   check(ctx, 'the all-waiting goal moves after the actionable goal and draws as waiting',
     json(shown.lanePage.stops) === json([{ goalId: lane.goals[1].goal_id, cls: 's-queued' }, { goalId: shown.goalId, cls: 's-waiting' }]), shown.lanePage);

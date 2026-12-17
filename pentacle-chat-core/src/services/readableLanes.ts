@@ -94,7 +94,8 @@ export function readableLaneClass(lane: WorkLane, working = false): LaneClass {
 export function readableLaneWord(lane: WorkLane): string | null {
   if (lane.parked) return null;
   if (lane.activity === 'waiting_on_dot') return `waiting on ${lane.external?.label ?? 'Dot'}`;
-  if (lane.activity === 'blocked' && lane.waiting?.activity === 'waiting') return `waiting until ${readableDay(lane.waiting.next_check)}`;
+  // A valid wait is the only blocker unless the daemon says one remains; mixed work keeps its own activity there.
+  if (lane.activity === 'blocked' && lane.waiting?.activity && lane.waiting.activity !== 'blocked') return `waiting until ${readableDay(lane.waiting.next_check)}`;
   return lane.activity === 'blocked' ? 'blocked' : null;
 }
 

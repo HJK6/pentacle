@@ -203,6 +203,8 @@ test('expected waits: x letters read as waiting, keep their road place and never
   assert.deepEqual(readableStopWord(mixed), { text: '1 blocked · 1 waiting · 0/3', tone: 'yellow' });
   assert.equal(readableLaneWord(lane({ activity: 'blocked', waiting: { items: 1, next_check: until, activity: 'waiting' } })), `waiting until ${label}`);
   assert.equal(readableLaneWord(lane({ activity: 'blocked', waiting: { items: 1, next_check: until, activity: 'blocked' } })), 'blocked');
+  // Mixed work keeps its ordinary activity; its only blocker is still a wait, so the word stays Waiting.
+  assert.equal(readableLaneWord(lane({ activity: 'blocked', waiting: { items: 1, next_check: until, activity: 'idle' } })), `waiting until ${label}`);
   const wait = { state: 'waiting', until, reason: 'Thirty-day comparison.' };
   const member = { spec_id: 'w', status: 'blocked', blocked_line: 'Comparison runs to January.', next_line: 'Compare wake counts.', expected_wait: wait };
   assert.equal(readableItemKind(member), 'waiting');
