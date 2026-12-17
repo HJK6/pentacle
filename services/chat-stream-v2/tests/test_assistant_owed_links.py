@@ -621,3 +621,16 @@ def test_shipment_proof_is_unknown_without_the_release_record():
     import owed_links
     conn = sqlite3.connect(':memory:')
     assert owed_links.shipment(conn, GUIDE) is None
+
+
+def test_queue_names_assigned_leads_and_priorities(tmp_path, links_on):
+    async def body(h):
+        await index(h)
+        await observe(h, GUIDE, 'in_progress')
+        await h.store.open_session('fixture-root', 'lead-a', provider='claude', role='lead', spec_id=GUIDE, pane_pid='4250')
+        await h.route('rank')
+        await h.composite.priorities.request('add', dict(rank=1, label='Kerri guide', words='Operator question rank',
+                                                         source='message:rank', spec_id=GUIDE), auth(h))
+        row, = (await owed(h, 'queue'))['rows']
+        assert row['owners'] == ['fixture-root:lead-a'] and row['priority'] == 1
+    run(tmp_path, body)

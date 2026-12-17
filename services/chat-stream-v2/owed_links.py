@@ -244,7 +244,8 @@ def relink(conn, stream, item, args, actor, now):
     import owed_followup
     if owed_followup.kind_of(conn, item['owed_id']) == 'task':
         raise ValueError('assistant_owed_task_close_invalid: a private task reminder carries no work')
-    if work is None:
+    created = work is None
+    if created:
         if kind not in ('work', 'message'):
             raise ValueError('assistant_owed_reconcile_required: name --work or --message-only for this unclassified promise')
         if kind == 'message' and (adds or drops):
@@ -260,7 +261,7 @@ def relink(conn, stream, item, args, actor, now):
     current = {l['spec_id'] for l in before}
     if any(s not in current for s in drops) or any(s in current and s not in drops for s, _ in adds):
         raise ValueError('assistant_owed_link_conflict: drop only active links and add only specs not already linked')
-    if work['origin'] == 'opening' and not (adds or drops):
+    if not created and not (adds or drops):
         raise ValueError('assistant_owed_link_invalid: a correction adds or drops at least one link')
     event = 'link-' + uuid.uuid4().hex[:12]
     ended = 'replaced' if adds and drops else 'dropped'
@@ -274,7 +275,7 @@ def relink(conn, stream, item, args, actor, now):
     after = links(conn, item['owed_id'])
     shape = lambda rows: [[l['spec_id'], l['requirement']] for l in rows]
     conn.execute('INSERT INTO v2_assistant_owed_link_events VALUES(?,?,?,?,?,?,?,?,?,?)',
-                 (event, item['owed_id'], key, 'reconcile' if not before and work['origin'] == 'reconcile' else 'relink',
+                 (event, item['owed_id'], key, 'reconcile' if created else 'relink',
                   canonical(shape(before)), canonical(shape(after)), actor or 'operator', reason, args.get('by_message'), now))
 
 
