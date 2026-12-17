@@ -7,7 +7,6 @@ import logging
 import sqlite3
 import sys
 import store_call_diag
-import work_lane_updates
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -18,6 +17,7 @@ if SERVICES_ROOT not in sys.path:
 
 from _shared.work_observations import advance_observation, timestamp, unresolved_member
 from _shared.work_goals import advance_goals, detail_revision, goal_id
+import work_lane_updates
 
 DDL = (
     "CREATE TABLE IF NOT EXISTS v2_item_tracking_activation (singleton INTEGER PRIMARY KEY CHECK(singleton=1),"

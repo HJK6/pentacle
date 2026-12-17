@@ -22,8 +22,8 @@ from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
-import work_lane_updates
 from work_lane_members import validate_members, validate_title
+import work_lane_updates
 from _shared.lane_icons import validate_icon
 from _shared.work_goals import EPIC_ID, derive_lane_id, goal_id, goal_progress, lane_work_status
 from work_lane_progress import lane_state, seat_live, seat_working
