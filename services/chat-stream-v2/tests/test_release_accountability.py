@@ -599,3 +599,38 @@ async def test_release_coverage_controls_latest_item_even_when_assigned_elsewher
         assert [tuple(row) for row in rows] == [(SPEC, "single")]
     finally:
         f.store.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,assignment,verdict,expected", [
+    ("parent_inherited", OTHER, "reject", None),
+    ("parent_inherited", "", "accept", None),
+    ("spawn_explicit", "", "accept", None),
+    ("spawn_explicit", OTHER, "accept", "review_passed"),
+    ("operator_v2", OTHER, "reject", "review_failed"),
+])
+async def test_multi_item_qa_needs_explicit_scope(tmp_path, monkeypatch, kind, assignment, verdict, expected):
+    monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
+    f = Fixture(tmp_path)
+    try:
+        await f.scan()
+        await f.seat("prior", role="qa")
+        await f.report("prior", "prior", qa_verdict="accept", target_sha="a" * 40)
+        f.clock += 1
+        await _lead(f, "reviewer", [SPEC, OTHER], _commission(SPEC, OTHER, kind=kind), role="qa")
+        await f.store.update_session("fixture", "reviewer", assigned_spec_id=assignment)
+        fields = dict(qa_verdict=verdict, target_sha="b" * 40)
+        report = await f.report("reviewer", "review", **fields)
+        saved = await f.store.get_report("review")
+        assert saved["usage_snapshot"]["attribution"]["spec_id"] == SPEC
+        assert (saved.get("status_freshness") or {}).get("spec_id") == (assignment or None)
+        replay = await f.report("reviewer", "review", **fields)
+        assert replay["ledger_row_id"] == report["ledger_row_id"]
+        rows = await f.store.submit(lambda c: list(c.execute(
+            "SELECT spec_id,kind,report_id FROM v2_work_item_latest_report")))
+        wanted = {(SPEC, "review_passed", "prior")}
+        if expected:
+            wanted.add((OTHER, expected, "review"))
+        assert set(map(tuple, rows)) == wanted
+    finally:
+        f.store.stop()
