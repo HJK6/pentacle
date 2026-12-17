@@ -332,3 +332,10 @@ class DeskHeartbeat:
             except Exception:
                 # A check fault never stops the ping and silence loop.
                 LOG.exception("fleet check pass failed")
+            feature = getattr(self.server, "retro_guidance", None)
+            if feature and getattr(feature, "learning", None):
+                try:
+                    from learning_scheduler import tick
+                    await tick(feature, self.fleet, self.clock())
+                except Exception:
+                    LOG.exception("learning pass failed")

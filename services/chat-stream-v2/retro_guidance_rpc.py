@@ -7,19 +7,25 @@ never schedules or registers anything here; the desk calls these.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 
+import learning_config
+import learning_loops
+import learning_scheduler
+import learning_rpc
 import guidance_cursor
 import guidance_selector
 import retro_proposals
 
 GUIDANCE = ('read', 'review')
 RETRO = ('open', 'show', 'decide', 'revise', 'withdraw', 'dispatch', 'settle', 'note', 'feedback', 'context')
-VERBS = tuple(f'assistant.guidance.{a}' for a in GUIDANCE) + tuple(f'assistant.retro.{a}' for a in RETRO)
+VERBS = ('assistant.learning.manage',) + tuple(f'assistant.guidance.{a}' for a in GUIDANCE) + tuple(f'assistant.retro.{a}' for a in RETRO)
 WRITES = frozenset({'review', 'open', 'decide', 'revise', 'withdraw', 'dispatch', 'settle', 'note', 'feedback'})
 ALLOWED = {
     'guidance.read': {'batch_id', 'part', 'packet'},
-    'guidance.review': {'batch_id', 'status', 'covered_parts', 'cost', 'findings', 'context_gaps'},
+    'learning.manage': {'action', 'args'},
+    'guidance.review': {'epoch', 'batch_id', 'status', 'covered_parts', 'cost', 'findings', 'context_gaps'},
     'retro.open': {'report_message_id', 'proposals'},
     'retro.show': {'report_id'},
     'retro.decide': {'input_identity', 'decisions'},
@@ -81,6 +87,11 @@ def run(conn, stream, family, action, args, now):
         if part is not None and (not isinstance(part, int) or not 1 <= part <= len(packet['parts'])):
             raise ValueError('assistant_guidance_part_invalid')
         out = {'batch_id': packet['batch_id'], 'parts': len(packet['parts']), 'commission': guidance_selector.render_commission(packet, part)}
+        from learning_migration import last
+        if transition := last(conn):
+            out['migration'] = transition
+            if transition['phase'] == 'cutover':
+                out['commission'] = 'Historical only. Use assistant learning status.'
         if args.get('packet'):
             out['packet'] = packet
         return out
@@ -88,7 +99,7 @@ def run(conn, stream, family, action, args, now):
         need(args, 'batch_id', 'status')
         return guidance_cursor.record_review(conn, args['batch_id'], status=args['status'], covered_parts=args.get('covered_parts') or (),
                                              cost=args.get('cost'), findings=int(args.get('findings') or 0),
-                                             context_gaps=int(args.get('context_gaps') or 0), now=now)
+                                             context_gaps=int(args.get('context_gaps') or 0), now=now, epoch=args.get('epoch'))
     if key == 'retro.open':
         need(args, 'report_message_id')
         proposals = args.get('proposals') or []
@@ -164,6 +175,9 @@ class RetroGuidance:
         self.server = server
         self.store = server.store
         self.ready = False
+        self.learning = learning_config.policy()
+        self.learning_lock = asyncio.Lock()
+        self.inventory_lock = asyncio.Lock()
 
     async def write(self, fn):
         return await self.store.submit(fn)
@@ -178,11 +192,13 @@ class RetroGuidance:
                 conn.execute('BEGIN IMMEDIATE')
                 guidance_cursor.initialize(conn)
                 retro_proposals.initialize(conn)
+                learning_loops.initialize(conn, self.learning)
         await self.write(create)
         self.ready = True
 
     def attach(self, outbound, fleet=None):
         guidance_cursor.attach(outbound, self, fleet)
+        learning_scheduler.attach(outbound, self, fleet)
 
     def wire_handlers(self):
         return {verb: self.handle for verb in VERBS}
@@ -211,6 +227,8 @@ class RetroGuidance:
             raise ValueError('assistant_retro_argument_unknown:' + ','.join(sorted(extra)))
         if not self.ready:
             raise ValueError('assistant_retro_unavailable')
+        if key == 'learning.manage':
+            return await learning_rpc.request(self, composite, args, auth)
         stream = composite.config.stream_id
         write = action in WRITES
 
