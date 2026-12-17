@@ -135,3 +135,17 @@ def test_ledger_outage_still_records_links_with_the_publication(tmp_path):
                      "--message", "Working on it", "--owes", "result", "--owes-spec", GUIDE, "--owes-shipped", TEXTING)
         assert [(r["spec_id"], r["requirement"]) for r in query(tmp_path, "SELECT spec_id,requirement FROM v2_assistant_owed_links "
                 "WHERE owed_id=? ORDER BY spec_id", (result["owed_id"],))] == [(GUIDE, "accepted"), (TEXTING, "shipped")]
+
+
+def test_relink_and_queue_through_the_command_line(tmp_path):
+    with daemon(tmp_path, extra_env=LINKS, owes_required=False) as (state, cli):
+        enable_strict_tags(cli)
+        d1 = land(state, tmp_path, "Q1")
+        observe(tmp_path, GUIDE, TEXTING)
+        oid = cli(*final_args(d1, "Q1", "--owes", "Kerri guide", "--owes-spec", GUIDE))["owed_id"]
+        relinked = cli("assistant", "owed", "relink", oid, "--composite-stream-id", COMPOSITE, "--add-spec-id", TEXTING,
+                       "--reason", "texting is part of the same promise")["item"]
+        assert sorted(link["spec_id"] for link in relinked["links"]) == [GUIDE, TEXTING]
+        queue = cli("assistant", "owed", "queue", "--composite-stream-id", COMPOSITE)
+        assert {row["spec_id"] for row in queue["rows"]} >= {GUIDE, TEXTING}
+        assert [p["owed_id"] for p in queue["promises"]] == [oid]

@@ -110,7 +110,7 @@ def test_message_only_lane_and_unlinked_declarations(tmp_path, links_on):
     async def body(h):
         message, _ = await final(h, 'note', owes_kind='message')
         lane_only, _ = await final(h, 'lane', owes_lane=LANE)
-        stray, _ = await final(h, 'stray', owes_lane='thoth:v2-2cbbe1b40563')
+        stray, _ = await final(h, 'stray', owes_lane='host:v2-2cbbe1b40563')
         bare, _ = await final(h, 'bare')
         shown = {k: (await owed(h, 'show', owed_id=v['owed_id']))['item'] for k, v in
                  dict(message=message, lane=lane_only, stray=stray, bare=bare).items()}
@@ -118,7 +118,7 @@ def test_message_only_lane_and_unlinked_declarations(tmp_path, links_on):
         for key in ('lane', 'stray', 'bare'):
             assert shown[key]['commitment'] == 'work' and shown[key]['progress'] == 'unlinked' and shown[key]['links'] == []
         # The lane input is kept for audit but is never a work link.
-        assert shown['lane']['lane_id'] == LANE and shown['stray']['lane_id'] == 'thoth:v2-2cbbe1b40563'
+        assert shown['lane']['lane_id'] == LANE and shown['stray']['lane_id'] == 'host:v2-2cbbe1b40563'
         assert await rows(h, 'SELECT * FROM v2_assistant_owed_links') == []
         # Acknowledgments and a decision of no promise create nothing.
         r = await h.route('ack')
