@@ -6915,7 +6915,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             raise VerbError("attachment_intent_rejected", "the optional attachment is no longer current",
                             phase="not_started")
 
-    async def put_tell_delivery(self, tell_id: str, envelope: dict[str, Any], *, tracking_target=None, goal_questions=None) -> int:
+    async def put_tell_delivery(self, tell_id: str, envelope: dict[str, Any], *, tracking_target=None,
+                                goal_questions=None, outcome_token: str | None = None) -> int:
         """Remember a tell delivery envelope so a retry replays it instead of
         injecting again, and return its ledger row id — the row's `rowid`, which
         `tell.ok` surfaces as v1's `ledger_row_id` (QA #10). The id is stamped
@@ -6998,7 +6999,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         def prepare_guarded(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if subscription:
+                if outcome_token is not None:
+                    self._prepare_outcome(conn, tell_id, envelope["delivery"], outcome_token)
+                elif subscription:
                     delivery = envelope["delivery"]
                     delivery["proof_session_created_at"] = self._checked_subscription_birth(conn, tell_id, delivery)
                 else:
@@ -7008,8 +7011,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                 question_specs=self._tracking_question_specs, goal_questions=goal_questions)
                 return _op(conn)
 
-        row_id = await self.submit(prepare_guarded if tracking_target is not None or subscription else _op)
-        return row_id
+        guarded = tracking_target is not None or subscription or outcome_token is not None
+        return await self.submit(prepare_guarded if guarded else _op)
 
     async def promote_tell_delivery(
         self, tell_id: str, payload_digest: str, *, proof: dict[str, Any] | None = None,
