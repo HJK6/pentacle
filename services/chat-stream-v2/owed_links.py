@@ -160,17 +160,14 @@ def _of_lane(snapshot, specs=None):
 def scoped_park(member_lanes, lanes, goal):
     """'goal parked' or 'lane parked' when an explicit park covers every active membership, else None.
 
-    A goal park covers its own lane's membership only; another active lane keeps the item visible. A done
-    lane is neither active nor a park."""
+    A goal park covers its own registered lane's membership only; another active lane keeps the item visible,
+    and an item with no membership, or only done lanes, is not covered. A done lane is neither active nor a park."""
     facts = (goal or {}).get('facts') or {}
-    goal_parked = bool(facts.get('parked_at'))
-    known = [l for l in member_lanes if l in lanes]
-    if any(not lanes[l]['parked_at'] and lanes[l]['work_state'] != 'done' and not (goal_parked and l == facts.get('lane_id'))
-           for l in known):
+    goal_lane = facts.get('lane_id') if facts.get('parked_at') else None
+    live = [l for l in member_lanes if l in lanes and lanes[l]['work_state'] != 'done']
+    if not live or any(not lanes[l]['parked_at'] and l != goal_lane for l in live):
         return None
-    if goal_parked:
-        return 'goal parked'
-    return 'lane parked' if any(lanes[l]['parked_at'] for l in known) else None
+    return 'goal parked' if goal_lane in live else 'lane parked'
 
 
 def parks_conn(conn, specs):
@@ -297,8 +294,15 @@ def relink(conn, stream, item, args, actor, now):
     adds = declaration(args.get('add_spec_id'), args.get('add_shipped_spec_id'))['links']
     drops = sorted(set(_ids(args.get('drop_spec_id'), 'drop')))
     kind = args.get('commitment')
-    key = hashlib.sha256(canonical([item['owed_id'], adds, drops, kind, reason]).encode()).hexdigest()
-    if conn.execute('SELECT 1 FROM v2_assistant_owed_link_events WHERE request_key=?', (key,)).fetchone():
+    request = canonical([item['owed_id'], adds, drops, kind, reason])
+    seq = conn.execute('SELECT COUNT(*) FROM v2_assistant_owed_link_events WHERE owed_id=?', (item['owed_id'],)).fetchone()[0]
+    keyed = lambda before_json, n: hashlib.sha256(canonical([request, before_json, n]).encode()).hexdigest()
+    shape = lambda rows: [[l['spec_id'], l['requirement']] for l in rows]
+    # A retry replays only while its own correction is still the item's latest and its result still stands;
+    # anything else, such as a re-add after a later drop, takes the full state checks below.
+    last = conn.execute('SELECT request_key,before_json,after_json FROM v2_assistant_owed_link_events WHERE owed_id=? '
+                        'ORDER BY rowid DESC LIMIT 1', (item['owed_id'],)).fetchone()
+    if last and last['request_key'] == keyed(last['before_json'], seq - 1) and last['after_json'] == canonical(shape(links(conn, item['owed_id']))):
         return
     work = work_row(conn, item['owed_id'])
     import owed_followup
@@ -335,9 +339,8 @@ def relink(conn, stream, item, args, actor, now):
             ON CONFLICT(owed_id,spec_id) DO UPDATE SET requirement=excluded.requirement,state='active',origin_ref=excluded.origin_ref,
             created_at=excluded.created_at,ended_at=NULL,ended_ref=NULL''', (item['owed_id'], spec, requirement, event, now))
     after = links(conn, item['owed_id'])
-    shape = lambda rows: [[l['spec_id'], l['requirement']] for l in rows]
     conn.execute('INSERT INTO v2_assistant_owed_link_events VALUES(?,?,?,?,?,?,?,?,?,?)',
-                 (event, item['owed_id'], key, 'reconcile' if created else 'relink',
+                 (event, item['owed_id'], keyed(canonical(shape(before)), seq), 'reconcile' if created else 'relink',
                   canonical(shape(before)), canonical(shape(after)), actor or 'operator', reason, args.get('by_message'), now))
 
 

@@ -297,6 +297,7 @@ def test_scoped_parks_agree_and_done_lane_is_not_a_park(tmp_path, links_on):
         await observe(h, C, 'in_progress', epic='epic_fixture_g')
         await lane(h, 'wl-parked', [A], parked=True)
         await lane(h, 'wl-done', [B], state='done')
+        await lane(h, 'wl-goal', [])
         parked, _ = await final(h, 'a', owes_spec=A)
         done, _ = await final(h, 'b', owes_spec=B)
         goal, _ = await final(h, 'c', owes_spec=C)
@@ -306,12 +307,12 @@ def test_scoped_parks_agree_and_done_lane_is_not_a_park(tmp_path, links_on):
         assert (found[C]['group'], await progress(h, goal['owed_id'])) == ('parked', 'parked')
         promised = {p['owed_id']: p['progress'] for p in (await owed(h, 'queue'))['promises']}
         assert promised[parked['owed_id']] == 'parked' and promised[done['owed_id']] == 'open'
-        # Another active membership outranks a lane park, and a goal park outside that lane; unpark recomputes open work.
-        # (A goal scoped to a known lane owns its members' membership, so it has no other lane to compete with.)
+        # Another active membership outranks a lane park; unpark recomputes open work. A goal scoped to its registered
+        # lane owns its members' membership, so that goal park still covers C.
         await lane(h, 'wl-other', [A, C])
         found = await queue_rows(h)
-        assert (found[A]['group'], found[C]['group']) == ('active', 'active')
-        assert (await progress(h, parked['owed_id']), await progress(h, goal['owed_id'])) == ('open', 'open')
+        assert (found[A]['group'], found[C]['group'], found[C]['lanes']) == ('active', 'parked', ['wl-goal'])
+        assert (await progress(h, parked['owed_id']), await progress(h, goal['owed_id'])) == ('open', 'parked')
         await lane(h, 'wl-other', [])
         await lane(h, 'wl-parked', [A])
         assert (await queue_rows(h))[A]['group'] == 'active' and await progress(h, parked['owed_id']) == 'open'
@@ -404,4 +405,53 @@ def test_settlement_prompts_and_guard_read_no_global_membership(tmp_path, links_
         await lane(h, 'wl-main', [], parked=True)
         await observe(h, B, 'in_progress', epic='epic_fixture')
         assert (await queue_rows(h))[B]['group'] == 'parked'
+    run(tmp_path, body)
+
+
+# ---- External review: a goal park needs the goal's registered lane; a re-add after a drop applies ----
+
+@pytest.fixture
+def links_off(monkeypatch):
+    monkeypatch.delenv(owed_links.ENV, raising=False)
+
+
+def test_goal_park_covers_only_its_registered_lane_in_the_flag_off_display(tmp_path, links_off):
+    async def body(h):
+        goals = {'epic_fixture_loose': {'quality': 'fresh', 'facts': {'title': 'L', 'lane_id': 'wl-unregistered', 'parked_at': '2026-12-06'}},
+                 'epic_fixture_g': {'quality': 'fresh', 'facts': {'title': 'G', 'lane_id': 'wl-goal', 'parked_at': '2026-12-06'}}}
+        await index(h, goals=goals)
+        await observe(h, A, 'in_progress', epic='epic_fixture_loose')  # the goal's lane is not registered: no membership
+        await observe(h, B, 'in_progress', epic='epic_fixture_loose')  # its only lane is done
+        await observe(h, C, 'in_progress', epic='epic_fixture_g')      # the goal's registered lane covers it
+        await lane(h, 'wl-done', [B], state='done')
+        await lane(h, 'wl-goal', [])
+        assert not owed_links.enabled()
+        found = await queue_rows(h)
+        assert [(found[s]['group'], found[s]['reason'], found[s]['lanes']) for s in (A, B, C)] == [
+            ('active', None, []), ('active', None, ['wl-done']), ('parked', 'goal parked', ['wl-goal'])]
+        assert [(await brief_line(h, s)).split()[0] for s in (A, B, C)] == ['active', 'active', 'parked']
+        assert 'goal parked' in await brief_line(h, C) and 'parked' not in await brief_line(h, A) + await brief_line(h, B)
+    run(tmp_path, body)
+
+
+def test_relink_readd_after_a_drop_applies_and_only_an_unchanged_retry_replays(tmp_path, links_on):
+    async def body(h):
+        await index(h)
+        await observe(h, A, 'in_progress')
+        await observe(h, B, 'in_progress')
+        work, _ = await final(h, 'a', owes_spec=A)
+        oid = work['owed_id']
+
+        def active(result):
+            return sorted(l['spec_id'] for l in result['item']['links'])
+        assert active(await owed(h, 'relink', owed_id=oid, add_spec_id=B, reason=FIX)) == [A, B]
+        assert active(await owed(h, 'relink', owed_id=oid, drop_spec_id=B, reason=FIX)) == [A]
+        again = await owed(h, 'relink', owed_id=oid, add_spec_id=B, reason=FIX)
+        assert active(again) == [A, B] and [e['after'] for e in again['history']][-1] == [[A, 'accepted'], [B, 'accepted']]
+        retry = await owed(h, 'relink', owed_id=oid, add_spec_id=B, reason=FIX)
+        assert active(retry) == [A, B] and len(retry['history']) == len(again['history']) == 3
+        # A request whose effect was undone by a later change is not a replay: its state checks run.
+        await owed(h, 'relink', owed_id=oid, drop_spec_id=B, reason='Drop the second linked item again')
+        with pytest.raises(ValueError, match='assistant_owed_link_conflict'):
+            await owed(h, 'relink', owed_id=oid, drop_spec_id=B, reason=FIX)
     run(tmp_path, body)
