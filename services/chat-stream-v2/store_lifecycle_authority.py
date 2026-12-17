@@ -238,6 +238,16 @@ def audit(conn: sqlite3.Connection, **fields: Any) -> None:
                  f"VALUES ({','.join('?' * len(cols))}, ?)", (*values, time.time()))
 
 
+def record_wip_claim(conn, decision, target, spec, key):
+    actor, generation, reason, rpc = decision
+    if not configured(conn) or not holder_is(conn, actor, generation):
+        return False
+    audit(conn, action="fd_override", actor_kind="seat", actor_identity=actor, actor_generation=generation,
+          target_stream_id=target, reason=reason, request_id=rpc, refusal_code="wip_cap_exceeded",
+          result="applied", caller_claims=json.dumps({"spec_id": spec, "admission": key}))
+    return True
+
+
 async def append_audit(store: Any, *, require_managed: bool = False, **fields: Any) -> str | None:
     """Commit an audit and return its refusal code, checking managed close admission on the writer."""
     def _op(conn: sqlite3.Connection) -> str | None:

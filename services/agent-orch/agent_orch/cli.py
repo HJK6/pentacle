@@ -1162,6 +1162,10 @@ def spawn(args: argparse.Namespace) -> int:
     handoff = bool(getattr(args, "handoff", False))
     top_level = bool(getattr(args, "top_level", False))
     scheduled = bool(getattr(args, "at", None) or getattr(args, "delay", None))
+    decision = getattr(args, "wip_override", None)
+    if decision is not None and (scheduled or handoff or not decision.strip()):
+        print("--wip-override requires an immediate lead spawn and a reason", file=sys.stderr)
+        return 2
     if scheduled and (getattr(args,"pool_override_reason",None) or getattr(args,"pool_authority_ref",None)):
         print("agent-orch spawn: one-spawn pool overrides require an immediate spawn",file=sys.stderr)
         return 2
@@ -1518,6 +1522,8 @@ def spawn(args: argparse.Namespace) -> int:
         payload["idempotency_key"] = _derive_default_idempotency_key(
             payload, initial_prompt_payload
         )
+    if decision is not None:
+        payload["wip_override"] = decision
     # Print the key BEFORE the RPC: a caller interrupted before the reply still
     # sees it on stderr and can retry (same key), `spawn status <key>`, or
     # `spawn cancel <key>`.
@@ -6321,6 +6327,7 @@ def build_parser() -> argparse.ArgumentParser:
     initial_prompt_group.add_argument("--initial-prompt-file")
     spawn_parser.add_argument("--timeout", type=float)
     spawn_parser.add_argument("--request-id")
+    spawn_parser.add_argument("--wip-override", metavar="REASON", help="Retry this lead spawn under its original key with a one-use desk decision.")
     spawn_parser.add_argument(
         "--idempotency-key",
         help=(

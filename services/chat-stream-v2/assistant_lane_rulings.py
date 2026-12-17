@@ -208,6 +208,20 @@ def _commission_digest(intent: dict[str, Any]) -> str:
     return _digest({key: value for key, value in intent.items() if key not in excluded})
 
 
+def _spawn_intent(row, expected=None):
+    identity = ("request_key", "intent_digest", "requester_stream_id", "requester_generation", "target_stream_id")
+    if not row or row["action"] != "spawn" or not row["covered"] or expected and any(row[k] != expected[k] for k in identity):
+        return None
+    try:
+        intent = json.loads(row["intent_json"])
+        key = row["request_key"].removeprefix("spawn:")
+        if (isinstance(intent, dict) and _commission_digest(intent) == row["intent_digest"]
+                and intent.get("request_id") == key and (intent.get("idempotency_key") or key) == key):
+            return intent
+    except (TypeError, ValueError):
+        return None
+
+
 def _question_digest(intent: dict[str, Any]) -> str:
     from notify import Notify
     material = Notify._prompt_notice_material(intent["envelope"], intent["actions"])
@@ -844,10 +858,12 @@ class AssistantLaneRulings:
         if known:
             # Frozen daemon decisions survive mutable parent bindings and forged
             # caller keys. Legacy requests without the key remain byte-identical.
-            prior = await self.store.submit(lambda conn: conn.execute(
-                "SELECT intent_json FROM v2_assistant_lane_rulings WHERE request_key=?", ("spawn:" + key,)
-            ).fetchone())
-            frozen = json.loads(prior[0])
+            prior = await self.store.submit(lambda conn: effective_ruling(conn, conn.execute(
+                "SELECT * FROM v2_assistant_lane_rulings WHERE request_key=?", ("spawn:" + key,)
+            ).fetchone()))
+            frozen = _spawn_intent(prior)
+            if frozen is None:
+                return {"type": "spawn.ruling_refused", "error_code": "assistant_ruling_intent_corrupt"}
             if "assignment_exempt" in frozen:
                 message["assignment_exempt"] = frozen["assignment_exempt"]
             if not str(message.get("objective") or "").strip() and frozen.get("objective_source") == "derived":
@@ -881,6 +897,9 @@ class AssistantLaneRulings:
         # R4: item (1)'s task link is checked when a new ruling request is admitted, not at release.
         if binding["state"] == "disabled" and not known:
             return None
+        decision = auth.get("wip_decision")
+        if decision and (not known or prior["state"] not in ("release_blocked", "approved", "done")):
+            raise VerbError("wip_override_not_blocked", "Retry the approved WIP refusal with the original key.")
         spawnctl = self.server.spawnctl
         spec_id = str(message.get("spec_id") or "")
         item = None
@@ -948,10 +967,12 @@ class AssistantLaneRulings:
             binding=binding, target=target, target_generation="", covered=True,
             work_item=item, brief_text=brief,
         )
-        if (known and request["state"] == "release_blocked"
+        if (known and (request["state"] == "release_blocked" or decision and request["state"] == "approved")
                 and request.get("ruling") == "approve"):
-            await self._release(request, retry_approved=True)
+            await self._release({**request, "_decision": decision}, retry_approved=True)
             request = await self._fetch(request["ruling_request_id"])
+            if _spawn_intent(request, prior) is None:
+                return {"type": "spawn.ruling_refused", "error_code": "assistant_ruling_intent_corrupt"}
         if request["state"] == "bypassed":
             return None
         if request["state"] == "done" and request.get("outcome_json"):
@@ -1496,9 +1517,9 @@ class AssistantLaneRulings:
                     (new_state, ruling, reason, conditions, key, digest, rid),
                 )
                 self._audit_conn(conn, rid, "ruling", actor_stream_id, actor_generation, ruling)
-                return dict(conn.execute(
-                    "SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?", (rid,)
-                ).fetchone())
+                saved = conn.execute("SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?",
+                                     (rid,)).fetchone()
+                return effective_ruling(conn, saved) if request["action"] == "spawn" else dict(saved)
         try:
             async with self._authority_lock:
                 row = await self._fetch(rid)
@@ -1826,20 +1847,32 @@ class AssistantLaneRulings:
             blocked_spawn = (current and current["action"] == "spawn" and current["state"] == "release_blocked")
             if (retry_approved and current and current.get("ruling") == "approve"
                     and (blocked_spawn or self._attendance_blocked(current))):
+                if blocked_spawn:
+                    if _spawn_intent(current, request) is None:
+                        return
+                    if request.get("_decision") and json.loads(current["outcome_json"] or "{}").get("error_code") != "wip_cap_exceeded":
+                        raise ValueError("wip_override_not_blocked")
                 # Caller matched the original identity, target generation and intent.
                 # Serialize re-arm with release so a replay cannot overwrite success.
                 def rearm(conn):
                     with conn:
-                        conn.execute("UPDATE v2_assistant_lane_rulings SET state='approved' "
-                                     "WHERE ruling_request_id=? AND action=? AND state=? AND ruling='approve' "
-                                     "AND outcome_json IS ?", (rid, current["action"], current["state"], current["outcome_json"]))
-                await self.store.submit(rearm)
+                        return conn.execute("UPDATE v2_assistant_lane_rulings SET state='approved' "
+                                            "WHERE ruling_request_id=? AND action=? AND state=? AND ruling='approve' "
+                                            "AND outcome_json IS ? AND intent_json IS ? AND intent_digest IS ?",
+                                            (rid, current["action"], current["state"], current["outcome_json"],
+                                             current["intent_json"], current["intent_digest"])).rowcount
+                if not await self.store.submit(rearm):
+                    return
                 current = await self._fetch(rid)
             if current is None or current["state"] not in {"approved", "unruled", "unruled_disabled", "bypassed"}:
                 return
             if current.get("covered") and current["state"] == "unruled":
                 return
-            intent = json.loads(current["intent_json"])
+            intent = (_spawn_intent(current, request) if request["action"] == "spawn" and request["covered"]
+                      else json.loads(current["intent_json"]))
+            if intent is None:
+                await self._mark(rid, "release_blocked", {"error_code": "assistant_ruling_intent_corrupt"})
+                return
             intent.pop("_ruling_packet", None)
             original = current.get('_original_custody', {})
             for key in ('parent_stream_id','handoff_from_stream_id','from_stream_id'):
@@ -1852,6 +1885,8 @@ class AssistantLaneRulings:
                 # The assignment was checked when this request was admitted.
                 "ruled_release": True,
             }
+            if blocked_spawn and request.get("_decision") and current["state"] == "approved" and current["ruling"] == "approve":
+                intent["_auth_context"]["wip_decision"] = request["_decision"]
             # Under fd_fence no binding change commits between this check and
             # the effect.
             if fd_fence and await self._fd_requester_superseded(rid, current):

@@ -7539,6 +7539,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         request_payload_hash: str, ttl_s: float, request_id: str = "",
         nonce: str = "", owner_instance_id: str = "", refuse_if_held: bool = False,
         qualification_message: dict[str, Any] | None = None,
+        on_claim: Callable[[sqlite3.Connection], None] | None = None,
         commissioner_check: SpawnCommissionerCheck | None = None,
         admission_provider: str | None = None,
         upgrade_canary: dict[str, Any] | None = None,
@@ -7645,9 +7646,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             except BaseException:
                 conn.rollback()
                 raise
-            if qualification is not None:
-                qualification_admission.claim(conn, qualification, qualification_message)
-            conn.commit()
+            with conn:
+                if on_claim is not None:
+                    on_claim(conn)
+                if qualification is not None:
+                    qualification_admission.claim(conn, qualification, qualification_message)
             return {"status": "claimed"}
 
         return await self.submit(_claim_transaction(_op))

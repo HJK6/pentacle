@@ -50,7 +50,7 @@ def _live_count(conn, commissioner, now):
 def refusal_readback(row):
     if row.get("state") == "release_blocked" and row.get("outcome_json"):
         outcome = json.loads(row["outcome_json"])
-        if outcome.get("error_code") == LIMIT_CODE:
+        if outcome.get("error_code") in (LIMIT_CODE, "wip_cap_exceeded", "wip_override_denied", "assistant_ruling_intent_corrupt"):
             return outcome
     return {}
 

@@ -2488,6 +2488,7 @@ class SpawnCtl:
         request_id = str(msg.get("request_id") or f"spawn-{uuid.uuid4().hex}")
         # Atomic claim below collapses concurrent same-key fires to one admission.
         idempotency_key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        override = (msg.get("_auth_context") or {}).pop("wip_decision", None)
         payload_hash = self._spawn_payload_hash(msg) if idempotency_key else ""
         # Daemon-side admission freeze (deploy window): refuse only a NEW claim
         # with `spawn_frozen` while a TTL'd hold is set (BEFORE any reservation/
@@ -2645,6 +2646,7 @@ class SpawnCtl:
 
         if replay := await recorded_reply():
             return replay
+        commissioner_options = {}
         if (open_overrides.get("role", msg.get("role")) == "lead" and spec_binding.get("spec_id")
                 and not authority_restore_request(msg)):
             decision = await asyncio.to_thread(
@@ -2656,7 +2658,14 @@ class SpawnCtl:
                 # when none exists, this final read is the refusal boundary.
                 if replay := await recorded_reply():
                     return replay
-                raise VerbError(decision["error_code"], decision["message"], wip=decision)
+                if decision["error_code"] == "wip_cap_exceeded" and override and idempotency_key:
+                    def record(conn):
+                        if not lifecycle_authority.record_wip_claim(conn, override, f"{host}:{name}",
+                                                                    spec_binding["spec_id"], idempotency_key):
+                            raise VerbError("wip_override_denied", "Front desk authority changed.")
+                    commissioner_options["on_claim"] = record
+                else:
+                    raise VerbError(decision["error_code"], decision["message"], wip=decision)
         work_role = open_overrides.get("role", msg.get("role"))
         if new_work_commission(msg, resume=resume_session_id is not None):
             refusal = await self._work_link_refusal({**msg, "role": work_role}, spec_binding)
@@ -2672,7 +2681,6 @@ class SpawnCtl:
         # The existing atomic claim still decides concurrent NEW same-key fires.
         nonce = uuid.uuid4().hex
         restore_generation = assistant_restore.service_session_generation(msg)
-        commissioner_options = {}
         if not provision and (assigned := effective_assignment(execution_binding)):
             commissioner_options["execution_spec"] = assigned
         if self.commissioner_claim is not None:

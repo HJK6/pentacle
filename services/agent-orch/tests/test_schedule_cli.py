@@ -380,7 +380,7 @@ def test_spawn_parser_fresh_schedule_matrix_is_total_over_live_actions():
         "timing": {"--at", "--delay"},
         "client_only": {"--timeout", "--allow-past-time", "--allow-far-future"},
         "request_identity": {"--request-id"},
-        "rejected": {"--resume", "--confirm-model-change", "--idempotency-key", "--cwd",
+        "rejected": {"--resume", "--confirm-model-change", "--idempotency-key", "--cwd", "--wip-override",
                      "--handoff-from", "--pool-override-reason", "--pool-authority-ref", "--provision-only", "--lane-id"},
     }
     classified = [flag for values in groups.values() for flag in values]

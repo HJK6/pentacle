@@ -4501,6 +4501,23 @@ class Server:
                 await runtime.authorize_choice(msg)
         except AccountError as exc: raise VerbError(str(exc), str(exc), **exc.context) from None
         await self._authorize_spawn_parent(msg)
+        if "wip_override" in msg:
+            from spawnctl import new_work_commission
+            msg = msg.copy()
+            reason, auth = msg.pop("wip_override"), msg.get("_auth_context") or {}
+            key = msg.get("idempotency_key")
+            if (not isinstance(reason, str) or not lifecycle_authority.scrub(reason, lifecycle_authority.MAX_REASON)
+                    or len(reason) > lifecycle_authority.MAX_REASON
+                    or not isinstance(key, str) or not key.strip() or key != key.strip()
+                    or msg.get("role") != "lead" or msg.get("provision_only")):
+                raise VerbError("wip_override_invalid", "Supply one keyed lead spawn and a nonblank reason up to 1024 characters.")
+            desk = await self.store.lifecycle_authority_effective()
+            actor = (auth.get("stream_id"), auth.get("session_generation"))
+            if not (new_work_commission(msg, resume=msg.get("resume_session_id") is not None)
+                    and all(actor) and desk["source"] == "binding"
+                    and actor == (desk["holder_stream_id"], desk["holder_generation"])):
+                raise VerbError("wip_override_denied", "Only the current front desk can override the cap.")
+            msg["_auth_context"] = {**auth, "wip_decision": (*actor, reason, msg.get("request_id"))}
         # Hold a spawn until boot reconciliation has settled the reservation
         # table (QA #18). Only spawn waits; the gate is open outside the boot
         # window, so this is a no-op for every steady-state spawn.
