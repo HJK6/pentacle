@@ -303,8 +303,18 @@ def collect(conn, lanes, stamp, *, spec_id=None, question_specs=None, episode_ph
             action="Put a lead on the item or move it out of in progress.")
     item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, question_specs, episode_phases)
     debts = defaultdict(list)
-    for debt in owed_dispositions_conn(conn, spec_id=spec_id)["items"]:
+    owed = owed_dispositions_conn(conn, now=epoch(stamp), spec_id=spec_id)
+    for debt in owed["items"]:
         debts[debt["spec_id"]].append(debt)
+    for item in owed.get("shipped_pending_closure", ()):
+        if item.get("closure_held"):
+            # A valid expected wait, or its undelivered due review, goes first; work owed shows why.
+            continue
+        # One occurrence per shipment; reassignment changes only who is named.
+        causes[item["spec_id"]]["shipped_pending_closure"] = cause(
+            "shipped_pending_closure", "release_report", item["report_id"],
+            actor=item["recipient_stream_id"], action="The accountable lead closes it with agent-orch work certify "
+            "and the publisher move, or withdraws the release.")
     for spec, items in debts.items():
         debt = items[-1]
         identity = hashlib.sha256(json.dumps([(i["closing_stream_id"], i["session_generation"], i["closed_at"])
@@ -662,7 +672,7 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None, *, question_specs=None, e
         nid = "tracking:" + hashlib.sha256(json.dumps([spec, occurrence, seq]).encode()).hexdigest()
         # Keep the uncertain cause in the occurrence, but do not send it with a verified cause.
         events = [current[k] for k in sorted(current) if k != "blocked_idle" or k in fresh]
-        responsible = owners.get(spec) or [c["actor"] for c in events if c["condition"] in {"owed","unattended"}
+        responsible = owners.get(spec) or [c["actor"] for c in events if c["condition"] in {"owed","unattended","shipped_pending_closure"}
                                            and c["actor"] != "unknown" and c["gate"] != "commission"]
         owner = ", ".join(dict.fromkeys(responsible[:3])) if responsible else "unknown; verify the assignment"
         lines = [f"{e['condition']} ({e['event_kind']}, {e['event_id']} at {e['event_at'] or 'unknown time'}, actor {e['actor']}, {e['gate_outcome']}). {e['action']}"

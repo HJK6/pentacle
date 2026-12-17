@@ -81,8 +81,8 @@ activation. Refresh it as the paired step of each subsequent CLI release.
 It verifies the copied manifest/archive before importing, installs root-owned
 read-only modules and bundled dependencies, probes them as the publisher, and
 atomically selects `releases/<SHA>` through `active`; `previous` retains the
-rollback target. The wrapper accepts only `report get`, `work seats` and
-`work lane-state`. It requires its dedicated credential and URL and strips
+rollback target. The wrapper accepts only `report get`, `work seats`,
+`work lane-state` and `work certification`. It requires its dedicated credential and URL and strips
 seat and operator variables before dispatch.
 
 The fixed publisher launcher reads `reader.json` in that prefix before clearing

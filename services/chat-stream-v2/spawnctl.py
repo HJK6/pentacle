@@ -101,6 +101,8 @@ from _shared.spawn_profiles import (  # noqa: E402
     resolve_spawn,
     validate_v2,
 )
+from store_specs import EXPLICIT_GRANTS  # noqa: E402
+from work_attendance import CARRIED_KEYS, grant_class, settle_spawn_grants_conn, successor_grants_conn  # noqa: E402
 from store import STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.spawnctl")
@@ -382,6 +384,7 @@ class _SpecBinding(dict):
     source_checks = ()
     spec_view = None
     small_read = None
+    grant_reads = None
 
 
 def _ignore(*_args: Any, **_kwargs: Any) -> None:
@@ -684,17 +687,39 @@ class SpawnCtl:
         explicit = canonical_explicit
 
         granted_at = iso_now()
-        if inherited:
-            def source_identity(value: str | None) -> str | None:
-                if not callable(canonicalizer):
-                    return None
-                try:
-                    identity = canonicalizer(value)
-                except Exception:
-                    return None
-                normalized = str(identity or "").strip()
-                return normalized or None
 
+        def source_identity(value: str | None) -> str | None:
+            if not callable(canonicalizer):
+                return None
+            try:
+                identity = canonicalizer(value)
+            except Exception:
+                return None
+            normalized = str(identity or "").strip()
+            return normalized or None
+
+        # Grant reads stay pending here and settle in the caller: on the writer for a spawn, under
+        # whatever locks its path holds, and in record_spawn_intent's transaction again.
+        pending: list[tuple[int, str, str]] = []
+
+        def carried(source_binding, spec_id, index):
+            """True succession keeps a held grant's kind, original grantor and the class proved
+            against the predecessor, so a self-attachment stays one. The release right moves only
+            as far as the predecessor generation's own eligibility, judged on its role history."""
+            pending.append((index, "carry", source_binding["spec_id"]))
+            return {
+                **{key: source_binding[key] for key in CARRIED_KEYS if key in source_binding},
+                "spec_id": spec_id,
+                "grantor_class": grant_class(source_row, source_binding),
+                "carried_from": source_id,
+                "carried_generation": str(source_row.get("session_generation") or ""),
+                "release_withheld": "unsettled",  # fails closed until settled
+            }
+
+        held = normalize_spec_binding_provenance(
+            source_row.get("spec_binding_provenance"), spec_ids=source_row.get("spec_ids"),
+        ) if msg.get("handoff_from_stream_id") and source_row else ()
+        if inherited:
             provenance: list[dict[str, str]] = []
             for spec_id in explicit:
                 source_binding = next(
@@ -705,6 +730,9 @@ class SpawnCtl:
                     None,
                 )
                 if source_binding is None:
+                    continue
+                if msg.get("handoff_from_stream_id") and source_binding["provenance"] in EXPLICIT_GRANTS:
+                    provenance.append(carried(source_binding, spec_id, len(provenance)))
                     continue
                 provenance.append({
                     "spec_id": spec_id,
@@ -727,20 +755,24 @@ class SpawnCtl:
                     spec_id=missing, spec_resolution="source_binding_missing",
                 )
         else:
-            principal = str(
-                msg.get("caller_stream_id")
-                or msg.get("from_stream_id")
-                or "operator"
-            ).strip() or "operator"
-            provenance = [
-                {
+            # The grantor is the authenticated caller, never a request field. A handoff naming a
+            # subset of its predecessor's items carries each held grant rather than minting one.
+            provenance = []
+            for spec_id in explicit:
+                source_binding = next((binding for binding in held if binding["provenance"] in EXPLICIT_GRANTS
+                                       and source_identity(binding["spec_id"]) == spec_id), None)
+                if source_binding is not None:
+                    provenance.append(carried(source_binding, spec_id, len(provenance)))
+                    continue
+                pending.append((len(provenance), "grant", spec_id))
+                provenance.append({
                     "spec_id": spec_id,
                     "provenance": "spawn_explicit",
-                    "granting_principal": principal,
+                    "granting_principal": "unauthenticated",  # fails closed until settled
                     "granted_at": granted_at,
-                }
-                for spec_id in explicit
-            ]
+                    "grantor_class": "unauthenticated",
+                    "grantee_role": str(msg.get("role") or ""),
+                })
 
         auth = msg.get("_auth_context") or {}
         if auth.get("service_authenticated") and auth.get("service_actor") == "daemon:scheduler":
@@ -778,6 +810,12 @@ class SpawnCtl:
         })
         if source_row:
             binding.source_checks = ((source_id, spec_binding_source(source_row)),)
+        if pending:
+            binding.grant_reads = {
+                "items": pending, "auth": msg.get("_auth_context") or {}, "grantee": f"{host}:{name}",
+                "spawn_parent": str(msg.get("parent_stream_id") or "") or None,
+                "source": source_id, "source_generation": source_row.get("session_generation"),
+                "source_role": source_row.get("role")}
         binding.spec_view = view
         return binding
 
@@ -2201,6 +2239,10 @@ class SpawnCtl:
             tmux_transport.assert_injectable(brief, "brief")
         self._check_fresh_model(msg, host)
         binding = await self._resolve_spec_binding(msg, host, admission_name)
+        if getattr(binding, "grant_reads", None):
+            # Admission only records the grants; the fired spawn settles them again on the writer.
+            binding["spec_binding_provenance"] = await self.store.read_feature(
+                lambda conn: settle_spawn_grants_conn(conn, binding["spec_binding_provenance"], binding.grant_reads))
         await self._lane_admission(msg, binding, msg.get("role"), scheduling=True)
         provider = str(msg.get("provider") or "").strip()
         requested_model = msg.get("model")
@@ -2541,6 +2583,10 @@ class SpawnCtl:
         # launch resolution and reservation so an explicit but unknown item can
         # never produce a pane, intent, or misleading spawn.ok.
         spec_binding = await self._resolve_spec_binding(msg, host, name)
+        if getattr(spec_binding, "grant_reads", None):
+            spec_binding["spec_binding_provenance"] = await self.store.submit(
+                lambda conn: settle_spawn_grants_conn(
+                    conn, spec_binding["spec_binding_provenance"], spec_binding.grant_reads))
         # Native resume preserves its retained assignment below. Guard that
         # same source, rather than the fresh request's often-empty spec tags.
         execution_binding = resume_prior_row if resume_prior_row is not None else spec_binding
@@ -2755,6 +2801,16 @@ class SpawnCtl:
             for field in RESUME_PRESERVED_FIELDS:
                 if field in resume_prior_row:
                     open_flds[field] = resume_prior_row[field]
+            # The new generation holds each grant with only the release right the prior one had;
+            # the prior role history and transfers are judged before the reopen retires them.
+            prior_generation = resume_prior_row.get("session_generation")
+            if resume_prior_row.get("spec_binding_provenance"):
+                open_flds["spec_binding_provenance"] = await self.store.submit(
+                    lambda conn: successor_grants_conn(
+                        conn, f"{host}:{name}", prior_generation,
+                        normalize_spec_binding_provenance(resume_prior_row.get("spec_binding_provenance"),
+                                                          spec_ids=resume_prior_row.get("spec_ids")),
+                        resume_prior_row.get("role")))
         open_flds["visibility"] = effective_visibility
         # Fence this spawn's lifecycle to a generation IT owns. Both boot-failure
         # cleanup closes below pass it as `expected_generation`, so a cleanup can
@@ -2865,6 +2921,9 @@ class SpawnCtl:
                         *((((f"{host}:{name}", spec_binding_source(resume_prior_row)),)) if resume_prior_row is not None else ()),
                     ),
                     prepared_qa=prepared_qa,
+                    grant_reads=getattr(spec_binding, "grant_reads", None),
+                    resumed_from=((f"{host}:{name}", resume_prior_row.get("session_generation"))
+                                  if resume_prior_row is not None else None),
                     small_item_spec_id=small_claim,
                     lane_admission={"provisioning": bool(lane_provisioning),
                                     "provisioning_auth": msg.get("_auth_context") or {}},

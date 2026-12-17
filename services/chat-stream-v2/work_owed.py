@@ -37,6 +37,8 @@ def _save(conn, state, registry):
 
 
 def _owners(conn):
+    """Each item a live lead attends, or a planner's assignment, keyed by item and generation."""
+    from work_attendance import LEAD_ROLES, attendance_ids
     owners = {}
     for raw in conn.execute("SELECT s.*,g.generation AS session_generation FROM sessions s "
                             "JOIN v2_session_generations g USING(host,session_name) "
@@ -45,9 +47,11 @@ def _owners(conn):
         row["stream_id"] = f"{row['host']}:{row['session_name']}"
         from store_work_lanes import fd_backend_conn
         row["_fd_backend"] = fd_backend_conn(conn, row["stream_id"])
-        spec = effective_assignment(row)
-        if task_owner(row):
-            stream = f"{row['host']}:{row['session_name']}"
+        if not task_owner(row):
+            continue
+        stream = row["stream_id"]
+        specs = attendance_ids(row) if row.get("role") in LEAD_ROLES else {effective_assignment(row)} - {None}
+        for spec in sorted(specs):
             key = json.dumps([spec, stream, row["session_generation"]], separators=(",", ":"))
             owners[key] = (spec, stream, row)
     return owners
@@ -88,6 +92,8 @@ def reconcile_dispositions_conn(conn, now):
     state = _state_conn(conn)
     registry = _registry(state)
     owners = _owners(conn)
+    from release_accountability import record_transfers_conn
+    record_transfers_conn(conn, {id(row): row for _, _, row in owners.values()}.values(), now)
     specs = {value[0] for value in owners.values()}
     observations = {}
     from store_watch_wake import _session
@@ -299,7 +305,11 @@ def owed_dispositions_conn(conn, *, now=None, root_binding=None, spec_id=None):
     items.sort(key=lambda item: (item["closed_at"], item["spec_id"], item["closing_stream_id"]))
     unknown = sum(item["quality"] == "unknown" for item in items)
     from store_watch_wake import _fleet_interval
+    from release_accountability import pending_closure_conn
+    pending = [item for item in pending_closure_conn(conn, lambda spec: _observation(conn, state, spec), now)
+               if spec_id is None or item["spec_id"] == spec_id]
     return {"total": len(items), "counts_by_repo": dict(sorted(Counter(i["repo"] for i in items).items())),
+            "shipped_pending_closure": pending,
             "unknown_count": unknown, "quality": "degraded" if unknown or not state.get("available") else "fresh",
             "digest_delivery": "enabled" if _fleet_interval("PENTACLE_LANE_DIGEST_S", 1800) else "disabled",
             "query": "agent-orch work owed --json", "items": items}

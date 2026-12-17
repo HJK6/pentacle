@@ -946,11 +946,14 @@ def _evaluate_fleet_conn(conn, observations, root_binding, now):
                 sections[field] = facts[field] = unattended[field]
     else:
         owed = owed_dispositions_conn(conn, now=now, root_binding=(root_sid, root_gen))
+        # A shipped item under a valid expected wait wakes nobody; agent-orch work owed still lists it.
+        owed = {**owed, "shipped_pending_closure": [item for item in owed["shipped_pending_closure"]
+                                                    if not item.get("closure_held")]}
         facts.update(unattended_work=unattended_signature(unattended), owed_dispositions=owed)
         sections["unattended_work"] = {**{k: v for k, v in unattended.items() if k != "omitted"},
                                        "items": unattended["items"][:8]}
         sections["owed_dispositions"] = {**owed, "items": owed["items"][:8]}
-        owes = bool(owed["total"])
+        owes = bool(owed["total"] or owed["shipped_pending_closure"])
     facts = _json(facts)
     digest = hashlib.sha256(facts.encode()).hexdigest()
     sequence = state["sequence"]

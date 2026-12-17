@@ -2695,7 +2695,7 @@ class Server:
                     else:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif service_auth["service_actor"] == WORK_REPORT_READER:
-                    if verb not in {"work.report.get", "work.item.seats", "work.lane.state"}:
+                    if verb not in {"work.report.get", "work.item.seats", "work.lane.state", "work.release.certification"}:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif wmi_brief_producer.is_actor(service_auth["service_actor"]):
                     if verb != "tell":
@@ -5731,14 +5731,24 @@ class Server:
         ids = normalize_spec_ids(spec_id=raw) if isinstance(raw, str) else []
         if not ids:
             raise VerbError("invalid_spec_id", "spec_id must be a nonempty string")
-        seats = None
+        seats = release = None
         if self.store is not None:
             try:
                 seats = await self.store.work_item_seats(ids[0])
             except Exception:
                 # The consumer must distinguish an unreadable inventory from known absence.
                 log.warning("work item seat inventory unavailable")
-        return {"type": "work.item.seats.ok", "known": seats is not None, "seats": seats or []}
+            # The release feature's reader is wired at assembly; core never imports it.
+            reader = getattr(self, "work_item_release", None)
+            try:
+                release = await reader(ids[0]) if reader is not None else None
+            except Exception:
+                log.warning("work item release state unavailable", exc_info=True)
+        response = {"type": "work.item.seats.ok", "known": seats is not None, "seats": seats or []}
+        if release is not None:
+            # A reasoned drop must not erase a verified shipment; absence means the reader cannot exclude one.
+            response["release"] = release
+        return response
 
     async def _on_work_report_get(self, msg: dict[str, Any]) -> dict[str, Any]:
         if self.store is None:

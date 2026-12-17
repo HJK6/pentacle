@@ -139,6 +139,10 @@ def test_current_reference_restores_missing_omission_without_recreating_record(r
             with conn:
                 if reference == "owner":
                     conn.execute("UPDATE sessions SET status='closed' WHERE session_name='explicit'")
+                    # An attended item now also opens its follow-up episode; drop that reference too.
+                    state = json.loads(conn.execute("SELECT state_json FROM v2_work_index_state").fetchone()[0])
+                    state[STATE_KEY]["episodes"].clear()
+                    conn.execute("UPDATE v2_work_index_state SET state_json=?", (json.dumps(state),))
                 elif reference == "lane":
                     conn.execute("UPDATE v2_assistant_composite_lanes SET work_state='done' WHERE lane_id=?", (lane_id,))
                 else:
