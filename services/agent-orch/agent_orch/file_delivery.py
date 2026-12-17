@@ -32,6 +32,18 @@ _SECRET_DIRS = ('.ssh', '.aws', '.gnupg', '.azure', '.kube', '.agent-orch',
     'Library/Keychains')
 
 
+def owed_targets(args):
+    """Work links for a publication: one spec stays a string so an older daemon reads it; more become a list."""
+    payload = {}
+    for field in ('owes_spec', 'owes_shipped'):
+        values = getattr(args, field, None)
+        if values:
+            payload[field] = values[0] if field == 'owes_spec' and len(values) == 1 else list(values)
+    if getattr(args, 'owes_message_only', False):
+        payload['owes_kind'] = 'message'
+    return payload
+
+
 def _nonempty(value, limit=512):
     return isinstance(value, str) and 0 < len(value) <= limit and value == value.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in value)
 
@@ -225,9 +237,10 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
                 payload[field] = getattr(args, field)
         if getattr(args, 'why', None) is not None:
             payload['note_reason'] = args.why
-        for field in ('owes', 'owes_due', 'owes_spec', 'owes_lane', 'closes'):
+        for field in ('owes', 'owes_due', 'owes_lane', 'closes'):
             if getattr(args, field, None) is not None:
                 payload[field] = getattr(args, field)
+        payload.update(owed_targets(args))
         for field in ('reply_to_question_id', 'response_state'):
             if getattr(args, field, None):
                 payload[field] = getattr(args, field)

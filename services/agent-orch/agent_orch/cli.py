@@ -1998,7 +1998,9 @@ def assistant_publish(args: argparse.Namespace) -> int:
             payload[field] = getattr(args, field)
     if getattr(args, "why", None) is not None:
         payload["note_reason"] = args.why
-    payload.update({k: getattr(args,k) for k in ("owes", "owes_due", "owes_spec", "owes_lane", "closes") if getattr(args,k,None) is not None})
+    payload.update({k: getattr(args,k) for k in ("owes", "owes_due", "owes_lane", "closes") if getattr(args,k,None) is not None})
+    from .file_delivery import owed_targets
+    payload.update(owed_targets(args))
     if getattr(args, "tags", None):
         payload["tags"] = args.tags
     if getattr(args, "none_reason", None) is not None:
@@ -2071,10 +2073,15 @@ def assistant_priorities(args):
 def assistant_owed(args):
     payload = {"type": "assistant.owed." + args.owed_action}
     if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
-    for key in ("owed_id", "label", "message_id", "publication_key", "due", "spec_id", "lane_id", "delivered_by", "withdrawn_by", "superseded_by", "void", "reason", "closed", "since",
-                "text", "at", "interval", "local_time", "tz", "extra", "by_message", "until", "followup_interval", "followup_extra"):
+    for key in ("owed_id", "label", "message_id", "publication_key", "due", "lane_id", "delivered_by", "withdrawn_by", "superseded_by", "void", "reason", "closed", "since",
+                "text", "at", "interval", "local_time", "tz", "extra", "by_message", "until", "followup_interval", "followup_extra",
+                "shipped_spec_id", "add_spec_id", "add_shipped_spec_id", "drop_spec_id", "commitment", "group"):
         value = getattr(args,key,None)
         if value is not None: payload[key] = value
+    spec = getattr(args, "spec_id", None)
+    if spec:
+        # One spec stays a string so an older daemon reads it unchanged.
+        payload["spec_id"] = spec[0] if len(spec) == 1 else spec
     return _assistant_call(args,payload)
 
 
@@ -6722,8 +6729,13 @@ def build_parser() -> argparse.ArgumentParser:
         owed_flags_parser.add_argument("--owes")
         owed_flags_parser.add_argument("--owes-due")
         target = owed_flags_parser.add_mutually_exclusive_group()
-        target.add_argument("--owes-spec")
+        target.add_argument("--owes-spec", action="append",
+                            help="A spec this promise needs accepted (repeatable with work links enabled)")
         target.add_argument("--owes-lane")
+        owed_flags_parser.add_argument("--owes-shipped", action="append",
+                                       help="A spec this promise needs only shipped, by its verified release (work links enabled)")
+        owed_flags_parser.add_argument("--owes-message-only", action="store_true",
+                                       help="Declare at opening that this promise needs no work (work links enabled)")
         owed_flags_parser.add_argument("--closes", action="append")
     classify_parser = assistant_sub.add_parser(
         "classify", help="classify each pending input by its exact tags before replying")
@@ -6813,12 +6825,12 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "decide": p.add_argument("--input-identity", required=True)
     owed_parser = assistant_sub.add_parser("owed", help="read and manage follow-up items")
     owed_sub = owed_parser.add_subparsers(dest="owed_action", required=True)
-    for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume"):
+    for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume", "relink", "queue"):
         owed_flags_parser = owed_sub.add_parser(action)
         owed_flags_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
         owed_flags_parser.add_argument("--timeout", type=float, default=30)
         owed_flags_parser.set_defaults(func=assistant_owed)
-        if action in {"show", "close"}: owed_flags_parser.add_argument("owed_id")
+        if action in {"show", "close", "relink"}: owed_flags_parser.add_argument("owed_id")
         if action in {"edit", "done", "cancel", "snooze", "pause", "resume"}:
             # The reminder is named by the user's reply target; an id is only for naming one when no reply target exists.
             owed_flags_parser.add_argument("owed_id", nargs="?")
@@ -6841,7 +6853,24 @@ def build_parser() -> argparse.ArgumentParser:
             source.add_argument("--message-id"); source.add_argument("--publication-key")
             owed_flags_parser.add_argument("--due")
             target = owed_flags_parser.add_mutually_exclusive_group()
-            target.add_argument("--spec-id"); target.add_argument("--lane-id")
+            target.add_argument("--spec-id", action="append", help="A spec this promise needs accepted (repeatable with work links enabled)")
+            target.add_argument("--lane-id")
+            owed_flags_parser.add_argument("--shipped-spec-id", action="append", help="A spec this promise needs only shipped")
+            owed_flags_parser.add_argument("--message-only", dest="commitment", action="store_const", const="message",
+                                           help="Declare at opening that this promise needs no work")
+        if action == "relink":
+            owed_flags_parser.add_argument("--add-spec-id", action="append", help="Link a spec that needs acceptance")
+            owed_flags_parser.add_argument("--add-shipped-spec-id", action="append", help="Link a spec that needs only shipment")
+            owed_flags_parser.add_argument("--drop-spec-id", action="append", help="End an active link (replaced when adding in the same correction)")
+            kind = owed_flags_parser.add_mutually_exclusive_group()
+            kind.add_argument("--work", dest="commitment", action="store_const", const="work",
+                              help="Reconcile an unclassified promise as work")
+            kind.add_argument("--message-only", dest="commitment", action="store_const", const="message",
+                              help="Reconcile an unclassified promise as message-only")
+            owed_flags_parser.add_argument("--reason", required=True, help="Why, 20-300 characters, citing the source receipt")
+            owed_flags_parser.add_argument("--by-message", help="The operator message supporting the correction, when there is one")
+        if action == "queue":
+            owed_flags_parser.add_argument("--group", choices=("attention", "active", "ready", "backlog", "waiting", "parked"))
         if action == "close":
             evidence = owed_flags_parser.add_mutually_exclusive_group(required=True)
             for option in ("delivered-by", "withdrawn-by", "superseded-by"): evidence.add_argument("--"+option)

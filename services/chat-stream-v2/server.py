@@ -1111,7 +1111,8 @@ class Server:
             "assistant.classify": self._on_assistant_classify,
             "assistant.pending-replies": self._on_assistant_pending_replies,
             **{"assistant.owed." + action: self._on_assistant_owed
-               for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume")},
+               for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume",
+                              "relink", "queue")},
             **{"assistant.priorities." + action: self._on_assistant_priorities for action in ("list", "add", "move", "remove", "owner")},
             "assistant.operation": self._on_assistant_operation,
             "work.unattended": self._on_work_unattended,

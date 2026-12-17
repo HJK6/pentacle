@@ -6,7 +6,7 @@ from assistant_brief import compose, Section, Brief
 @pytest.mark.parametrize('reason', ['bind','rebind','restore','compaction','daemon_start','requested'])
 def test_compose_contract(reason):
     sections = {name: Section(name + ': 30', [name + ':' + '界'*180 for _ in range(30)])
-                for name in ('priorities','owed','questions','rulings','wakes','usage','windows','lanes','seats')}
+                for name in ('priorities','owed','questions','rulings','work','wakes','usage','windows','lanes','seats')}
     text = compose({'at':'2026-11-18T00:00:00Z','reason':reason,'sections':sections})
     assert text.startswith('[front desk brief] 2026-11-18T00:00:00Z reason=' + reason)
     assert len(text.encode()) <= 6000

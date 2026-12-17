@@ -6,10 +6,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 CAP_BYTES = 6000
-ORDER = ('priorities','owed','questions','rulings','wakes','usage','windows','lanes','seats')
-CAPS = dict(priorities=12,owed=15,questions=8,rulings=8,wakes=10,usage=None,windows=24,lanes=12,seats=10)
-LABELS = dict(zip(ORDER,('Priorities','Owed','Operator questions','Advisor rulings','Wakes','Usage','Windows','Lanes','Seats')))
-COMMANDS = ('Commands: agent-orch assistant priorities list; agent-orch assistant owed list; agent-orch prompt list --open; '
+ORDER = ('priorities','owed','questions','rulings','work','wakes','usage','windows','lanes','seats')
+CAPS = dict(priorities=12,owed=15,questions=8,rulings=8,work=15,wakes=10,usage=None,windows=24,lanes=12,seats=10)
+LABELS = dict(zip(ORDER,('Priorities','Owed','Operator questions','Advisor rulings','Work','Wakes','Usage','Windows','Lanes','Seats')))
+COMMANDS = ('Commands: agent-orch assistant priorities list; agent-orch assistant owed list; agent-orch assistant owed queue; '
+            'agent-orch prompt list --open; '
             'agent-orch wake list; agent-orch account status; '
             'agent-orch hold list; agent-orch screen status; agent-orch spawn freeze --help; '
             'agent-orch work-lane list; agent-orch list; agent-orch assistant brief; '
@@ -67,8 +68,36 @@ class Brief:
     async def owed(self,binding,now):
         stream=self.composite.config.stream_id
         count=(await self.rows("SELECT COUNT(*) n,SUM(due_at IS NOT NULL AND julianday(due_at)<julianday(?)) overdue FROM v2_assistant_owed WHERE stream_id=? AND state='open'",(utc(now),stream)))[0]
-        rows=await self.rows("SELECT owed_id,due_at,label,source_id,spec_id,lane_id FROM v2_assistant_owed WHERE stream_id=? AND state='open' ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END,due_at,created_at,owed_id LIMIT 15",(stream,))
-        return Section(f"Owed: {count['n']} open, {count['overdue'] or 0} overdue",[f"  {r['owed_id']} due {r['due_at'] or 'no due'} {clip(r['label'])} source {str(r['source_id'])[:8]} {clip(r['spec_id'] or r['lane_id'])}" for r in rows])
+        from owed_links import promise_groups
+        items=await self.store.read_feature(lambda c:promise_groups(c,stream))
+        kinds={}
+        for r in items:kinds[r['progress']]=kinds.get(r['progress'],0)+1
+        # What needs the desk first: a result ready to deliver, a promise needing links, then the rest by due time.
+        rank={'met':0,'unlinked':1,'attention':1,'unknown':2}
+        items.sort(key=lambda r:(rank.get(r['progress'],3),r['due_at'] is None,r['due_at'] or '',r['created_at'],r['owed_id']))
+        def target(r):
+            if r['links']:return f"{r['met']}/{len(r['links'])} met "+' '.join(f'{s} {o}' for s,o in r['links'])
+            return clip(r['spec_id'] or r['lane_id'])
+        label=dict(met='result ready',unlinked='needs links',attention='needs relink',unknown='work unknown',parked='work parked',
+                   open='work',message='message only',unclassified='unclassified',task='private reminder')
+        detail=', '.join(f"{label[k]} {n}" for k,n in sorted(kinds.items(),key=lambda x:list(label).index(x[0])))
+        return Section(f"Owed: {count['n']} open, {count['overdue'] or 0} overdue"+(f"; {detail}" if detail else ''),
+                       [f"  {r['owed_id']} {label[r['progress']]} due {r['due_at'] or 'no due'} {clip(r['label'])} source {str(r['source_id'])[:8]} {target(r)}" for r in items[:15]])
+    async def work(self,binding,now):
+        from owed_links import queue_conn
+        stream=self.composite.config.stream_id
+        try:
+            counts={}
+            for q in await self.restart_reader()._questions():
+                if q.get('spec_id'):counts[q['spec_id']]=counts.get(q['spec_id'],0)+1
+        except Exception:counts=None  # unknown, never zero: the queue says the question reader was unavailable
+        data=await self.store.read_feature(lambda c:queue_conn(c,stream,utc(now),questions=counts))
+        if not data['available']:raise RuntimeError('work_index_unavailable')
+        lines=[f"  {r['group']} {clip(r['spec_id'])} {r['status']}{' ('+r['reason']+')' if r['reason'] else ''}"
+               f"{' priority '+str(r['priority']) if r['priority'] else ''}{' promises '+','.join(r['promises']) if r['promises'] else ''}"
+               f"{' wait '+r['wait']['until'] if r['wait'] and r['group']=='waiting' else ''} {clip(r['title'],60)}" for r in data['rows'][:15]]
+        counts=', '.join(f'{g} {n}' for g,n in data['counts'].items())
+        return Section(f"Work: {data['total']} open specs ({counts}); {data['unmapped']} without a lane",lines)
     async def questions(self,binding,now):
         from restart_notice import RestartNotice
         reader=self.restart_reader()
