@@ -70,7 +70,8 @@ async function run(runtimeDir) {
   await wait(()=>execFileSync(tmuxBin,['capture-pane','-p','-t','=send-refusal-fixture:'],{encoding:'utf8'}),v=>v.includes('READY'),'provider ready');
   execFileSync(python,[path.join(ROOT,'test/e2e/lib/send_refusal_fixture.py'),'seed',out],{cwd:ROOT,env});
   port=await getFreePort();await startDaemon();
-  let lose=false, lostId=null, lostOpt=null, acceptedAt=null, manual=false;
+  const firstDaemon=daemon;
+  let lose=false, lostId=null, lostOpt=null, acceptedAt=null, recovered=false;
   const seen=new Set(), wire=[];
   const upstreams=new Set();
   proxy=new WebSocket.Server({host:'127.0.0.1',port:0});await once(proxy,'listening');
@@ -95,7 +96,13 @@ async function run(runtimeDir) {
     send(raw);
    });
    const strip=frame=>{
-    if(!lostId||manual)return false;
+    if(!lostId||recovered)return false;
+    // Keep the lost send uncertain until the restarted daemon answers a read.
+    // Never synthesize a receipt or allow a history echo to settle this row.
+    if(frame.type==='send.receipt.get.ok'&&frame.receipts?.some(r=>r.request_id===lostId)){
+     trace.push({event:'receipt_read',frame,pid:daemon.pid,at:Date.now()});
+     return daemon===firstDaemon;
+    }
     if(frame.type==='send.result'&&frame.request_id===lostId){
      acceptedAt ??= Date.now();trace.push({event:'ack_lost',frame,at:acceptedAt});
      // Drop both the reply and broadcast path at the transport boundary.
@@ -162,15 +169,19 @@ async function run(runtimeDir) {
   write('s7-checkpoint.json',{acceptedAt,lostId,lostOpt,submissions:submissions(),dom:await dom()});
   console.log('S7_DELAY_STARTED '+JSON.stringify({acceptedAt,pid:daemon.pid}));
   await sleep(Math.max(0,acceptedAt+61000-Date.now()));
+  assert.ok(Object.values((await dom()).optimistic).some(s=>s.request_id===lostId&&s.status==='indeterminate'),
+    'still uncertain before restart');
   trace.push({event:'daemon_stop',pid:daemon.pid,at:Date.now()});await stop(daemon);await startDaemon();
   await wait(()=>require(path.join(ROOT,'main/chat_stream_client')).connected,Boolean,'main transport reauthenticated',30000);
-  await page.waitFor("document.querySelector('#cell-0 .slot-chat-send-retry') && !document.querySelector('#cell-0')?.innerText.includes('Reconnecting')",{timeoutMs:30000});
-  // Only receipt reconciliation from the explicit Retry can settle this row;
-  // the transport has withheld the lost message's echo/backfill throughout.
-  manual=true;
-  await page.eval(`(() => { const row=[...document.querySelectorAll('#cell-0 .slot-chat-row')].find(e=>e.textContent.includes('lost ACK acceptance'));const button=[...row.querySelectorAll('button')].find(e=>e.textContent==='Retry');if(!button)throw Error('no real Retry');button.click();return true;})()`);
-  await wait(dom,v=>v.body?.includes('Sent')&&!Object.values(v.optimistic||{}).some(s=>s.request_id===lostId&&s.status==='indeterminate'),'same-ID receipt replay');
+  await wait(()=>trace.some(t=>t.event==='receipt_read'&&t.pid===daemon.pid&&t.frame.found===true
+   &&t.frame.receipts.some(r=>r.request_id===lostId&&r.to_stream_id===stream&&r.state==='landed')),
+   Boolean,'restarted daemon returns the original landed receipt',30000);
+  await wait(dom,v=>v.rows.some(r=>r.user&&r.text.includes('lost ACK acceptance')&&r.text.includes('Sent'))
+   &&!Object.values(v.optimistic||{}).some(s=>s.request_id===lostId&&s.status==='indeterminate'),
+   'automatic same-ID receipt recovery');
+  recovered=true;
   const lostWire=wire.filter(f=>f.optimistic_id===lostOpt);
+  assert.equal(lostWire.length,2,'only the initial refusal and its one pre-admission retry');
   assert.equal(new Set(lostWire.map(f=>f.request_id)).size,1);
   assert.equal(new Set(lostWire.map(f=>f.hash)).size,1);
   assert.ok(Date.now()-acceptedAt>60000);
