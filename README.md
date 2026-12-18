@@ -18,7 +18,7 @@ cover placement, resizing and full screen.
 | See what is running or blocked | Open [Lanes](docs/web_work_lanes.md) and select a lane to inspect its goals and work items. Projects group related lanes. |
 | Give a decision or review a design | Open [Questions](docs/typed_question_cards.md#web). Use [Dashboards](docs/dashboards_view.md) for the Design library and other views available on the host. |
 | Review an agent’s report | [Reports](docs/report_assets.md) can include sections and tables. [Version 2 reviews](docs/typed_question_cards.md#version-2-review) support comments, section decisions and partial submissions when enabled. |
-| Follow a topic across messages | Use the [thread ledger](docs/thread-ledger.md) to read a timeline by goal, lane or chat. With named threads enabled, use `agent-orch thread-ledger timeline --thread <thread-id>`. |
+| Follow a topic across messages | Use the [thread ledger](docs/thread-ledger.md) to read a timeline by goal, lane or chat. With named threads enabled, use `agent-orch thread-ledger timeline --thread <thread-id>`. The assistant can [start an idea thread with a planner](docs/thread-ledger.md#start-a-new-idea-with-a-planner). |
 | Record a message or answer | Use the [chat microphone](docs/chat_protocol.md#web-composer-recording) or [question controls](docs/web_voice_answers.md). |
 
 ## How it fits together

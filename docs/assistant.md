@@ -467,7 +467,17 @@ remain available; Daff defaults to that behavior.
 
 Every input keeps its dispatch ID, delivery and deadline. On an ordinary direct
 dispatch with first-reply enforcement enabled, classify the pending messages
-before publishing. Acknowledge or answer within 60 seconds of each landing.
+before publishing. For [a new idea](thread-ledger.md#start-a-new-idea-with-a-planner),
+the assistant replies first and then assigns a planner. Acknowledge or answer
+each input the assistant owns within 60 seconds of landing.
+
+Skip every input listed under `delegated`, including on a mixed pass.
+The [thread lead](thread-ledger.md#answer-a-delegated-message) posts and
+replies in the same chat and should acknowledge or answer within 60 seconds
+of receiving the copy. After 300 seconds of silence from the original
+landing, the next eligible check returns the duty to the assistant. Follow
+the [return notice](thread-ledger.md#return-a-message-to-the-assistant)
+before answering. An acknowledgment removes the silence deadline.
 
 1. Run `agent-orch assistant pending-replies --dispatch-id D`. Recover an
    unfinished pass first. Otherwise use the returned `classify_command` with a
@@ -502,7 +512,7 @@ After acknowledgment, answer each input independently or combine a subset
 with the same exact tags. One final cannot close inputs from different tag
 sets. A later publication leaves the original input decisions intact.
 
-For corrections, read the unfinished pass's request ID and revision from
+For corrections to inputs still owned by the assistant, read the unfinished pass's request ID and revision from
 `pending-replies`. Use `agent-orch assistant classify --correct --dispatch-id D
 --request-id K --expected-revision R --inputs-json -` with just the changed
 unanswered inputs on stdin. After a lost response, retry the same request
