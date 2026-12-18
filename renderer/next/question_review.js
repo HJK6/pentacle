@@ -42,7 +42,10 @@ function mountReview(api, form, item, card, current) {
   previous.addEventListener('click', () => go(draft.screen - 1));
   next.addEventListener('click', () => go(draft.screen + 1));
 
-  const isStale = () => (current.designCurrent !== undefined ? current.designCurrent : design.current) === false;
+  // The flag and label from the question as the page has it now: a later delivery, or the click's re-read once
+  // the page's store has it, can change them after this card drew.
+  const latestDesign = () => api.latest(item).card?.design ?? design;
+  const isStale = () => latestDesign().current === false;
   const at = () => Math.max(0, Math.min(screens.length - 1, draft.screen | 0));
 
   function go(index) {
@@ -52,10 +55,15 @@ function mountReview(api, form, item, card, current) {
   }
 
   shot.addEventListener('click', async () => {
-    // The flag on the card can be missing or old: read it again from the daemon at the click.
-    await api.refreshDesignCurrent(item);
+    // The flag on the card can be missing or old: read it again from the daemon at the click. The question
+    // can be answered, closed, sent to Later or left meanwhile, or clicked again: then this click opens nothing.
+    const pick = api.pickDesign(item);
+    const read = await api.rereadDesign(item);
+    if (!api.pickStands(pick)) return;
     api.syncForms(item.id);
-    api.designOpen(item, board, isStale() ? undefined : screens[at()].view_id);
+    // A current review opens as its own screens, with the chosen one current; a stale one opens its board.
+    if (read === undefined ? isStale() : read === false) api.designOpen(item, board);
+    else api.designOpen(item, { ...board, view_ids: screens.map(screen => screen.view_id) }, screens[at()].view_id);
   });
 
   let shownScreen = -1;
@@ -67,7 +75,7 @@ function mountReview(api, form, item, card, current) {
     }
     const old = isStale();
     stale.hidden = !old;
-    stale.textContent = old ? `A newer version has been published. These pictures are ${design.label}.` : '';
+    stale.textContent = old ? `A newer version has been published. These pictures are ${latestDesign().label}.` : '';
     chip.replaceChildren(icon(doc, 'expand', 12), old ? 'Open the newer version' : 'Open in Design');
     shot.setAttribute('aria-label', old ? 'Open the newer version' : 'Open in Design');
     where.replaceChildren();
