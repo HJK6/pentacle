@@ -501,26 +501,33 @@ def record_heartbeat_failure(conn, failure, written_at):
                   pointer_json=excluded.pointer_json,written_at=excluded.written_at""", entry.values(written_at))
 
 
-def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, none_reason=None):
+def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, none_reason=None,
+              before_change=None):
     """Apply one action inside the caller's write transaction."""
     if action not in {"add", "remove"} or (action == "remove" and target == NONE):
         raise ValueError("thread_tag_invalid")
     live = {(row["target_kind"], row["target_id"]): row for row in conn.execute(
         f"SELECT * FROM v2_thread_tags WHERE {SUBJECT_MATCH} AND retired_at IS NULL", entry.subject)}
     selected = live.get(target)
-    if action == "add" and selected is not None and (
-            none_reason is None or selected["none_reason"] == none_reason):
-        return dict(selected)
     if action == "remove" and selected is None:
         return None
-    now = timestamp()
+    unchanged = action == "add" and selected is not None and (
+        none_reason is None or selected["none_reason"] == none_reason)
     # Adding an exclusive tag (none or general_question) retires the rest; adding
     # any other tag retires a live exclusive tag. A set is never left mixed.
-    retire = [selected] if action == "remove" else [
-        row for key, row in live.items() if is_exclusive(key) or is_exclusive(target)]
+    retire = [target] if action == "remove" else [
+        key for key in live if is_exclusive(key) or is_exclusive(target)]
+    if before_change is not None:
+        proposed = live.keys() - retire
+        if action == "add":
+            proposed.add(target)
+        before_change(conn, entry.subject, proposed or {NONE}, selected["none_reason"] if unchanged else none_reason)
+    if unchanged:
+        return dict(selected)
+    now = timestamp()
     conn.executemany("UPDATE v2_thread_tags SET retired_by=?,retired_generation=?,retired_at=? "
                      "WHERE id=? AND retired_at IS NULL",
-                     ((actor, generation, now, row["id"]) for row in retire))
+                     ((actor, generation, now, live[key]["id"]) for key in retire))
     if action == "remove":
         if len(live) > 1:
             return dict(selected) | {"retired_by": actor, "retired_generation": generation, "retired_at": now}

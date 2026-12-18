@@ -14,7 +14,7 @@ from store import FeatureReadTimeout
 import store_host_transfer
 from store_routing import (
     _assistant_actor_conn, _classify_conn, _correct_classification_conn, _filing_status_conn,
-    _reconcile_deferred_tag_filing_conn, _routing_iso_now,
+    _reconcile_deferred_tag_filing_conn, _routing_iso_now, sync_pending_correction_conn,
 )
 from store_work_index import effective_membership_ids_conn
 from thread_filing import (
@@ -767,7 +767,13 @@ class ThreadLedger:
             if action in {"tag.add", "tag.remove"}:
                 entry = _find_subject(conn, args, role, actor, correcting=True,
                                       questions_path=self.questions_path)
-                target = tags.parse_tag(args.get("tag"), tags.setting(conn, tags.KINDS).split(","))
+                kinds = tags.routing_kinds(conn)
+                if action == "tag.remove":
+                    live = tags.live_tags(conn, entry.subject)
+                    if "thread" not in kinds and any(
+                            t[0] == "thread" and tags.tag_text(t) == args.get("tag") for t in live):
+                        kinds.append("thread")
+                target = tags.parse_tag(args.get("tag"), kinds)
                 if action == "tag.add" and target == tags.GENERAL_QUESTION and any(
                         not tags.is_exclusive(live) for live in tags.live_tags(conn, entry.subject)):
                     # general_question may not join a work set; reclassify by removing the work tags first.
@@ -789,7 +795,6 @@ class ThreadLedger:
                     # under required tagging it carries a none decision and needs a
                     # nonblank reason (atomic refusal without one). A reason on a
                     # non-collapsing removal has nowhere to land, so reject it.
-                    live = tags.live_tags(conn, entry.subject)
                     collapses = target in live and len(live) == 1
                     if "none_reason" in args:
                         if not collapses:
@@ -797,12 +802,11 @@ class ThreadLedger:
                         none_reason = tags.normalize_none_reason(args["none_reason"])
                     if collapses and require_reason and none_reason is None:
                         raise ValueError("thread_tag_none_reason_required")
+                sync = primary_subject and entry.subject[0] == "operator_message"
                 row = tags.apply_tag(conn, entry, target, action.split(".")[1],
                                      origin="correction", actor=actor, generation=generation,
-                                     none_reason=none_reason)
-                if primary_subject and entry.subject[0] == "operator_message" and row:
-                    from store_routing import sync_pending_correction_conn
-                    sync_pending_correction_conn(conn, entry.subject)
+                                     none_reason=none_reason,
+                                     before_change=sync_pending_correction_conn if sync else None)
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
