@@ -5,8 +5,8 @@
       "path": "tests/fixtures/h2_capabilities/changed_tests.json",
       "synthetic": true,
       "contains_real_traffic": false,
-      "bytes": 8912,
-      "sha256": "280e26d32abaf0041d76b21708dd57380b01f66fef9626de2bcb9e2b2c9895ab",
+      "bytes": 8984,
+      "sha256": "b785c0d1e6c7405034838e046e46c44443f560144bca639ff19aa99a3b63c4ab",
       "purpose": "Authored synthetic portability fixture or pinned source-contract metadata for TH-H2"
     },
     {
