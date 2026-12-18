@@ -303,7 +303,7 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             'assistant_owed_publication_invalid', 'assistant_publish_owes_required') else 'publish_failed'
         result = {'type': 'assistant.publish.error', 'error_code': safe, 'upload_id': upload_id}
         if safe == 'assistant_publish_tags_required':
-            result['error'] = ('Use an enabled --tag goal:<id>, lane:<id>, management, idea, issue, '
+            result['error'] = ('Use an enabled --tag goal:<id>, lane:<id>, thread:<id>, management, idea, issue, '
                                'general_question or --tag none --none-reason <reason>.')
         if safe in ('assistant_publish_reply_incomplete', 'assistant_publish_reply_uncovered',
                     'assistant_publish_reply_tags_conflict', 'assistant_publish_reply_set_unknown',

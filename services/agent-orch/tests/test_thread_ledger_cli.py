@@ -19,6 +19,16 @@ def test_publish_parser_supports_repeated_tag(tail):
 
 
 @pytest.mark.parametrize("tail,verb,fields", [
+    (["thread", "open", "--title", "An idea", "--request-id", "retry"], "thread.open",
+     {"title": "An idea", "request_id": "retry"}),
+    (["thread", "open", "--title", "Another"], "thread.open", {"title": "Another"}),
+    (["thread", "rename", "key", "--title", "New"], "thread.rename", {"thread_id": "key", "title": "New"}),
+    (["thread", "park", "key"], "thread.park", {"thread_id": "key"}),
+    (["thread", "reopen", "key"], "thread.reopen", {"thread_id": "key"}),
+    (["thread", "finish", "key"], "thread.finish", {"thread_id": "key"}),
+    (["thread", "show", "key"], "thread.show", {"thread_id": "key"}),
+    (["thread", "list", "--state", "parked"], "thread.list", {"state": "parked"}),
+    (["timeline", "--thread", "key", "--kind", "thread_event"], "timeline", {"thread": "key", "kind": "thread_event"}),
     (["tag", "add", "--subject", "direct_message:input", "--stream", "fixture:seat",
       "--tag", "none"], "tag.add", {"subject": "direct_message:input", "stream": "fixture:seat", "tag": "none"}),
     (["tags", "--subject", "publication:key"], "tags", {"subject": "publication:key"}),

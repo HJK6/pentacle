@@ -1,9 +1,64 @@
 # Thread ledger
 
-The thread ledger follows work by goal, lane or chat stream. Entries point to
+The thread ledger follows work by thread, goal, lane or chat stream. Entries point to
 the original records and show their opening words, with whitespace collapsed
 and a limit of 160 characters. Tags and their correction history are durable.
-The timeline is a derived readout of subjects that have been tagged.
+Each timeline is derived from the ledger and its source records.
+
+## Follow an idea
+
+To enable named threads, read `thread.tags.kinds` and append `thread` to the
+current list. Keep the other enabled kinds. For example, if the current list
+is `goal,lane,management,idea,issue,general_question`, use these commands.
+
+```sh
+agent-orch thread-ledger setting get thread.tags.kinds
+agent-orch thread-ledger setting set thread.tags.kinds goal,lane,management,idea,issue,general_question,thread
+agent-orch thread-ledger thread open --title "Review reminders" --request-id reminders-1 --json
+```
+
+The daemon returns a stable `thread_id` for the configured assistant chat.
+The optional request ID lets you retry an open after losing its response.
+Use the returned ID in `thread:<thread-id>` when classifying an input,
+publishing a reply or correcting a subject. Keep `idea` on a new idea.
+One message can carry several thread tags alongside goals, lanes,
+`management`, `idea` and `issue`. Thread tags leave placement, delivery
+and goal and lane briefs unchanged.
+
+```sh
+agent-orch thread-ledger tag add --subject operator_message:<input-id> --tag thread:<thread-id>
+agent-orch thread-ledger timeline --thread <thread-id>
+agent-orch thread-ledger timeline --thread <thread-id> --kind thread_event
+agent-orch thread-ledger thread show <thread-id>
+agent-orch thread-ledger thread list [--state open|parked|finished]
+agent-orch thread-ledger thread rename <thread-id> --title "Weekly review reminders"
+agent-orch thread-ledger thread park <thread-id>
+agent-orch thread-ledger thread reopen <thread-id>
+agent-orch thread-ledger thread finish <thread-id>
+```
+
+The operator and the currently bound front desk can read and change threads.
+The advisor can read them. Other seats can tag their own direct messages
+without gaining access to the thread. A thread timeline includes each
+currently tagged subject once and the thread's own events. The earliest
+tagged message starts the conversation, even if you opened the thread later.
+The `thread_event` entries have fixed membership. The tag commands refuse
+them and the audit excludes them from `never_tagged`.
+
+Park an open thread, finish an open or parked thread, or reopen a parked or
+finished thread. Parking a finished thread returns `thread_transition_invalid`.
+Titles take one nonblank line. You can rename a thread in any state. Repeating
+the current state or title adds no event. The registry uses `v2_threads` for
+identity and `v2_thread_events` for history. The latest state change and the
+latest title are read independently by event sequence. `thread-ledger rebuild`
+restores event entries from that history.
+
+Removing only `thread` from the enabled kinds disables the thread commands
+and `timeline --thread` with `thread_disabled`. New thread tags are refused.
+On unanswered messages, both tag corrections and `assistant classify --correct`
+can keep or remove existing thread tags. A removed tag cannot be added back
+while disabled. Already classified replies, retries and deferred filing can
+finish. Add `thread` back to read the retained history.
 
 ## Publish and correct tags
 
@@ -27,7 +82,9 @@ a publication. Omit private details and links. A derived reply reuses the
 original reasons without duplicating the flags.
 
 The daemon stores well-formed targets and reports
-unresolved goals and lanes. An unavailable work index makes
+unresolved goals, lanes and threads. Thread IDs use `thr-` followed by
+32 lowercase hexadecimal digits. The audit counts unregistered thread IDs
+under `unknown_target`. An unavailable work index makes
 `tags_unresolved` null. A retry returns the current live tags for that
 publication, including any corrections, and keeps the original publish key
 and payload rules.

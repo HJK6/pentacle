@@ -56,6 +56,7 @@ TAG_ARGUMENT = " --tag <goal:id, lane:id or none> (none requires --none-reason)"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")
 GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+THREAD_ID = re.compile(r"thr-[0-9a-f]{32}")
 REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 QUESTION_KINDS = {"question", "answer"}
 SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "tell", "spec_completion",
@@ -328,7 +329,7 @@ def parse_tag(value, kinds):
         if value in BARE_KINDS and value in kinds:
             return value, ""
         kind, separator, identity = value.partition(":")
-        pattern = {"goal": EPIC_ID, "lane": LANE_ID}.get(kind, GENERIC_ID)
+        pattern = {"goal": EPIC_ID, "lane": LANE_ID, "thread": THREAD_ID}.get(kind, GENERIC_ID)
         if separator and kind in kinds and kind not in BARE_ONLY and pattern.fullmatch(identity):
             return kind, identity
     raise ValueError("thread_tag_invalid")
@@ -589,7 +590,9 @@ def unresolved(conn, targets):
         return [tag_text((kind, identity)) for kind, identity in targets if
                 (kind == "goal" and identity not in state.get("goal_observations", {}))
                 or (kind == "lane" and conn.execute(
-                    "SELECT 1 FROM v2_assistant_composite_lanes WHERE lane_id=?", (identity,)).fetchone() is None)]
+                    "SELECT 1 FROM v2_assistant_composite_lanes WHERE lane_id=?", (identity,)).fetchone() is None)
+                or (kind == "thread" and conn.execute(
+                    "SELECT 1 FROM v2_threads WHERE thread_id=?", (identity,)).fetchone() is None)]
     except (sqlite3.Error, ValueError):
         return None
 
@@ -847,6 +850,9 @@ def spec_change_entry(root, commit):
 
 def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=None):
     """Resolve via source identity. Return None only when the source is absent."""
+    if kind == "thread_event" and stream in (None, ""):
+        from thread_registry import resolve as resolve_event
+        return resolve_event(conn, identity)
     if kind == "delivery" and stream in (None, ""):
         from thread_delivery_events import resolve
         return resolve(conn, identity)

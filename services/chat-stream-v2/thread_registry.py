@@ -1,0 +1,121 @@
+"""Named timelines. Only the event log supplies a thread's title and state."""
+
+import uuid
+
+import thread_tags as tags
+
+WRITES = frozenset({"thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish"})
+READS = frozenset({"thread.show", "thread.list"})
+ACTIONS = WRITES | READS
+# Desired state, event and permitted starting states. Repeats are no-ops.
+TRANSITIONS = {
+    "thread.park": ("parked", "parked", {"open"}),
+    "thread.reopen": ("open", "reopened", {"parked", "finished"}),
+    "thread.finish": ("finished", "finished", {"open", "parked"}),
+}
+
+
+def initialize(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_threads (
+        thread_id TEXT PRIMARY KEY NOT NULL, stream_id TEXT NOT NULL,
+        request_id TEXT, UNIQUE(stream_id, request_id))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_events (
+        sequence INTEGER PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
+        operation TEXT NOT NULL CHECK(operation IN ('opened','renamed','parked','reopened','finished')),
+        title TEXT, actor TEXT NOT NULL, actor_generation TEXT, created_at TEXT NOT NULL,
+        CHECK((title IS NOT NULL) = (operation IN ('opened','renamed'))))""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_events_thread
+        ON v2_thread_events(thread_id,sequence)""")
+
+
+def require_enabled(conn):
+    if "thread" not in tags.routing_kinds(conn):
+        raise ValueError("thread_disabled")
+
+
+def resolve(conn, identity):
+    row = conn.execute("SELECT * FROM v2_thread_events WHERE sequence=?", (identity,)).fetchone()
+    if row is None:
+        return None
+    pointer = {key: row[key] for key in ("thread_id", "sequence", "actor_generation")}
+    return tags.Entry(("thread_event", "", str(row["sequence"])), "thread_event", row["created_at"],
+                      row["actor"], row["title"] or "", pointer, detail=row["operation"])
+
+
+CURRENT = """SELECT t.thread_id, t.stream_id,
+    (SELECT title FROM v2_thread_events WHERE thread_id=t.thread_id AND title IS NOT NULL
+        ORDER BY sequence DESC LIMIT 1) AS title,
+    (SELECT CASE WHEN operation IN ('opened','reopened') THEN 'open' ELSE operation END
+        FROM v2_thread_events WHERE thread_id=t.thread_id AND operation!='renamed'
+        ORDER BY sequence DESC LIMIT 1) AS state
+    FROM v2_threads t WHERE t.stream_id=?"""
+
+
+def _show(conn, stream, identity):
+    if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
+        raise ValueError("thread_id_invalid")
+    row = conn.execute(CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
+    if row is None:
+        raise ValueError("thread_not_found")
+    return dict(row) | {"text": _line(row)}
+
+
+def _line(row):
+    return f"{row['thread_id']} {row['state']} {row['title']}"
+
+
+def _title(value):
+    if not isinstance(value, str) or not value.strip() or tags.REASON_CONTROL.search(value):
+        raise ValueError("thread_title_invalid")
+    return value.strip()
+
+
+def request(conn, stream, action, args, actor, generation):
+    require_enabled(conn)
+    if not stream:
+        raise ValueError("thread_composite_unavailable")
+    if action == "thread.list":
+        state = args.get("state")
+        if state is not None and state not in ("open", "parked", "finished"):
+            raise ValueError("thread_state_invalid")
+        rows = [dict(row) for row in conn.execute(CURRENT + " ORDER BY t.rowid DESC", (stream,))
+                if state is None or row["state"] == state]
+        return {"threads": rows, "text": "\n".join(map(_line, rows)) or "No threads."}
+
+    title = None
+    if action == "thread.open":
+        title = _title(args.get("title"))
+        request_id = args.get("request_id")
+        if request_id is not None:
+            if not isinstance(request_id, str) or not request_id.strip():
+                raise ValueError("thread_request_id_invalid")
+            previous = conn.execute("SELECT thread_id FROM v2_threads WHERE stream_id=? AND request_id=?",
+                                    (stream, request_id)).fetchone()
+            if previous:
+                return _show(conn, stream, previous[0])
+        identity = "thr-" + uuid.uuid4().hex
+        conn.execute("INSERT INTO v2_threads(thread_id,stream_id,request_id) VALUES (?,?,?)",
+                     (identity, stream, request_id))
+        operation = "opened"
+    else:
+        identity = args.get("thread_id")
+        current = _show(conn, stream, identity)
+        if action == "thread.show":
+            return current
+        if action == "thread.rename":
+            title = _title(args.get("title"))
+            if title == current["title"]:
+                return current
+            operation = "renamed"
+        else:
+            desired, operation, allowed = TRANSITIONS[action]
+            if current["state"] == desired:
+                return current
+            if current["state"] not in allowed:
+                raise ValueError("thread_transition_invalid")
+
+    event = conn.execute("""INSERT INTO v2_thread_events
+        (thread_id,operation,title,actor,actor_generation,created_at) VALUES (?,?,?,?,?,?)""",
+        (identity, operation, title, actor, generation, tags.timestamp()))
+    tags.ensure_entry(conn, resolve(conn, event.lastrowid))
+    return _show(conn, stream, identity)
