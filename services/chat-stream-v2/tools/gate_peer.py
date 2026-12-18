@@ -253,7 +253,7 @@ try:
                         cmd.append("--" + key.replace("_", "-"))
                 # gate_env checks the imported HEAD and current quarantine before preparation
                 # and immediately before launching its subject.
-                home = scratch / "w" / "runs" / "00000000" / "home"
+                home = scratch.resolve() / "w" / "runs" / "00000000" / "home"
                 cmd.extend(["--queued-commit", commit, "--queued-home-bytes", str(len(os.fsencode(home)))])
             if pin_path:
                 cmd.extend(("--base-pin", str(pin_path)))

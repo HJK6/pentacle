@@ -49,6 +49,9 @@ def fake_exe(folder: Path, name: str, version_line: str, rc: int = 0) -> Path:
 
 class Tmp(unittest.TestCase):
     def setUp(self):
+        routing_file = os.environ.pop("PENTACLE_GATE_ROUTING", None)
+        if routing_file is not None:
+            self.addCleanup(os.environ.__setitem__, "PENTACLE_GATE_ROUTING", routing_file)
         self._t = tempfile.TemporaryDirectory(prefix="ge-t-")
         self.tmp = Path(os.path.realpath(self._t.name))
         self.addCleanup(self._t.cleanup)
@@ -229,6 +232,17 @@ class CLIInstructionInput(Tmp):
                 path.chmod(0o755 if path.is_dir() else 0o644)
         self.addCleanup(writable)
         return root
+
+    def test_peer_rejects_a_different_valid_snapshot_before_preparing(self):
+        root = self.snapshot()
+        with mock.patch.dict(os.environ, {ge.ENV_NAME: str(root)}), mock.patch.object(ge, "ensure_python_env") as prepare:
+            rc = ge.main(["run", "--workspace", str(self.tmp / "w"), "--profile", "pentacle",
+                          "--target", "cli-pytest", "--select", "tests", "--pass-env", ge.ENV_NAME,
+                          "--instruction-digest", "0"*64, "--evidence-dir", str(self.tmp / "out")])
+            self.assertEqual(rc, 3)
+            prepare.assert_not_called()
+            [terminal] = (self.tmp / "out/attempts").glob("*/*terminal.json")
+            self.assertEqual(json.loads(terminal.read_text())["first_failure"]["code"], "dependencies")
 
     def test_only_cli_declares_input_and_values_are_not_ambient(self):
         profile = REAL_CONFIG["profiles"]["pentacle"]
@@ -1797,13 +1811,25 @@ class FleetPlacement(Tmp):
             env = {"PENTACLE_GATE_ROUTING": str(path), "PENTACLE_GATE_WINDOW": "", "PENTACLE_GATE_HOST": "",
                    "AGENT_ORCH_STREAM_ID": "" if case == "seat" else "x:y"}
             with self.subTest(case=case), mock.patch.dict(os.environ, env), \
-                    mock.patch.object(ge, "source_identity", return_value={"sha": "a"*40, "dirty": True}), \
+                    mock.patch.object(ge, "source_identity", return_value={"sha": "a"*40, "dirty": case == "dirty"}), \
                     mock.patch.object(ge, "ensure_python_env") as prepare, mock.patch.object(os, "execvp") as launch:
                 rc = ge.main(["run", "--target", "shared-pytest", "--select", "tests", "--profile", "pentacle",
                               "--workspace", str(self.tmp / "ws")])
                 self.assertEqual(rc, 3)
                 launch.assert_not_called()
                 prepare.assert_not_called()
+
+    def test_no_nested_or_forged_handoffs(self):
+        for host, hold, extra in (("worker", "", []), ("", "hold-" + "f"*32, []),
+                                  ("", "", ["--queued-commit", "a"*40, "--queued-home-bytes", "40"])):
+            with self.subTest(host=host, hold=hold), mock.patch.dict(os.environ, {
+                    "PENTACLE_GATE_ROUTING": "fixture", "PENTACLE_GATE_HOST": host,
+                    "PENTACLE_GATE_WINDOW": hold}), mock.patch.object(os, "execvp") as book:
+                with self.assertRaises(SystemExit) as error:
+                    ge.main(["run", "--profile", "pentacle", "--workspace", str(self.tmp),
+                             "--target", "v2-unit", *extra])
+                self.assertEqual(error.exception.code, 2)
+                book.assert_not_called()
 
     def test_configured_pre_push_runs_all_suites_sequentially_and_stops_on_failure(self):
         def git(*args):
@@ -1823,17 +1849,23 @@ class FleetPlacement(Tmp):
         python.write_text('#!/bin/sh\necho "$@" >> .git/calls\ncase "$*" in *cli-pytest*) exit "$CLI_EXIT";; esac\n')
         python.chmod(0o755)
         hook = HERE.parent / "tools/git-hooks/pre-push"
+        long_tmp = self.tmp / ".git" / ("x" * 60)
+        long_tmp.mkdir()
         for rc in (0, 3):
             calls = self.tmp / ".git/calls"
             calls.write_text("")
             result = subprocess.run(["bash", str(hook), "origin"], cwd=self.tmp, capture_output=True,
                 input=f"refs/heads/local {head} refs/heads/main {base}\n", text=True,
-                env=dict(PATH=os.environ["PATH"], TMPDIR=str(self.tmp / ".git"), CLI_EXIT=str(rc), PENTACLE_GATE_ROUTING="fixture",
+                env=dict(PATH=os.environ["PATH"], TMPDIR=str(long_tmp), CLI_EXIT=str(rc), PENTACLE_GATE_ROUTING="fixture",
                          PENTACLE_SKIP_PREPUSH=""))
             self.assertEqual(result.returncode, rc, result.stderr)
             commands = [line.split() for line in calls.read_text().splitlines()]
             self.assertEqual([line[line.index("--target")+1] for line in commands],
                              ["v2-merge", "cli-pytest"] + ([] if rc else ["shared-pytest"]))
+            workspace = Path(commands[0][commands[0].index("--workspace")+1]).resolve()
+            self.addCleanup(workspace.parent.rmdir)  # fake interpreter writes no evidence
+            socket_path = workspace / "runs/12345678/home/.ssh/cm/cm-0123456789abcdef.sock"
+            self.assertLessEqual(len(os.fsencode(socket_path)), 100)
             for line in commands[1:]:
                 self.assertEqual(line[-3:], ["--select", "tests", "--hook-suite"])
 

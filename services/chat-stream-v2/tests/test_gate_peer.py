@@ -396,6 +396,10 @@ print("[gate-env]''')
     candidate.extend(["--gate-request", json.dumps({"target": name, "select": selection, "series": HOLD,
                                                       "settings_digest": gate_env.ga.digest_of({"peer": "x"})}),
                       "--spec", "fixture", "--attempt-manifest", str(tmp_path / "run.json")])
+    with monkeypatch.context() as drift:
+        drift.setattr(gate_env.routing, "settings", lambda: {"peer": "x", "changed": True})
+        drift.setattr(peer.machines, "ssh_command", lambda *a, **kw: pytest.fail("SSH after drift"))
+        assert peer.main(candidate) != 0
     assert peer.main(candidate) == 0
     manifest = manifest_matches(tmp_path / "state" / HOLD)
     assert manifest["verified_attempt"] and manifest["target"] == name

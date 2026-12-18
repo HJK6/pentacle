@@ -107,7 +107,8 @@ PY="$VENV/bin/python"
 # On a configured issuer, keep the same sequential, all-blocking checks.
 # The queue validates the seat, clean HEAD and booking budget for each one.
 if [ "${PENTACLE_GATE_ROUTING+x}" = x ]; then
-  gate_root="$(mktemp -d "${TMPDIR:-/tmp}/pre-push.XXXXXXXX")"
+  # Gate HOME must leave room for the SSH control socket even with a long TMPDIR.
+  gate_root="$(mktemp -d /tmp/pre-push.XXXXXXXX)"
   echo "pre-push: gate evidence in $gate_root" >&2
   run_push_gate() {
     local target="$1"
