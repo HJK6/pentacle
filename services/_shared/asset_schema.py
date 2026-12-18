@@ -369,6 +369,8 @@ def _validate_report_v2(doc):
     blocks(intro, "$.intro", "intro")
     for index, section in enumerate(_array(doc.get("sections"), "$.sections", 0 if intro else 1)):
         path = f"$.sections[{index}]"
+        if isinstance(section, Mapping) and "status" in section:
+            _raise_path(path + ".status", "unknown key for $.schema_version 2, remove the version 1 status")
         _object(section, path, {"id", "title", "summary", "group", "tag", "tone", "detail",
                                 "needs_decision", "blocks"})
         sid = _require_stable_id(section, path, seen)
