@@ -35,7 +35,7 @@ all of them for consistent branding.
 
 Use square PNGs. Ordinary icons may have transparency; maskable icons should
 have a full background with the important artwork inside the central safe
-area, so a platform's crop preserves it. `renderer/index.html` references the
+area, so a platform's crop preserves it. `renderer/next/index.html` references the
 favicon and touch icon; `renderer/manifest.webmanifest` references the PWA
 icons. When changing PWA artwork, put the first 12 characters of the new PNG's
 SHA256 in its filename and update the manifest URL. Chrome can skip downloading
@@ -43,30 +43,12 @@ icons when manifest metadata is unchanged, even if the bytes at the old URL
 changed. Keep the app identity and start URL unchanged. The manifest's `name`,
 `short_name`, `background_color` and `theme_color`, and the HTML `theme-color`
 meta tag, control installation labels and browser chrome separately from UI
-colors. These assets do not replace host sigils or provider badges. The in-app
-header remains the visible text wordmark **Pentacle**, separate from the logo.
-
+colors. These assets do not replace host sigils or provider badges.
 ### Bring your own colors
 
-| Source | What to edit |
-| --- | --- |
-| `renderer/app.js` → `DESIGN_THEME_VARS.dark` / `.light` | Runtime app palette: `accent`, `accentDim`, `blue` (primary buttons), surfaces and text |
-| `renderer/styles.css` → dark/light root variables | Matching CSS defaults (`--pc-accent`, `--pc-accent-dim`, etc.) |
-| `renderer/cosmic_theme.css` → `.cosmic` | Scoped chat colors such as `--cosmic-green` |
-| `renderer/src/cosmic_tokens.ts` → `palette` | Matching component tokens such as `green` |
-
-For example, replace dark `accent: '#7ef0ba'` in `DESIGN_THEME_VARS` and
-`--pc-accent: #7ef0ba` in `styles.css` with `#ffb53d`. For primary buttons
-such as New Chat, also replace dark `blue: '#3fb950'` in `DESIGN_THEME_VARS`
-and `--blue: #3fb950` in `styles.css` with the same color: `blue` is a legacy
-token name, and its shipped dark value is green. The runtime palette is
-applied as inline CSS variables on startup and when appearance changes; editing
-only `styles.css` loses to those runtime values. Edit the light palette too if
-you want a custom accent in both appearance modes. To change the chat accent,
-change `--cosmic-green` and `palette.green` together; status/severity and host
-accents are separate tokens, so keep their semantic colors readable. Host
-labels/colors remain configured as described in [desktop configuration](desktop_config.md),
-not by replacing global palette tokens. See the [cosmic theme guide](desktop_cosmic_theme.md).
+Edit the theme tokens at the start of `renderer/next/style.css`. Check
+the controls and text contrast in each theme. Host labels and colors come
+from the [web configuration](desktop_config.md#hosts-and-identity).
 
 After replacing artwork or editing tokens, run `npm run build:web`, then restart
 your web host as usual (`node server --profile <name>` for a named profile).
@@ -100,8 +82,8 @@ python3 scripts/generate_web_icons.py
 npm run build:web
 ```
 
-Include the other icons, `renderer/index.html`, `renderer/manifest.webmanifest`,
-`renderer/cosmic_theme.css` and `renderer/src/cosmic_tokens.ts` in that restore
+Include the other icons, `renderer/next/index.html`,
+`renderer/manifest.webmanifest` and `renderer/next/style.css` in that restore
 only if you changed them. This discards edits in the named files, so save any
 other changes there first. Restart the web host, reload, verify the original logo and colors, and
 reinstall an installed PWA if its icon is still cached. Leaving the source
@@ -195,38 +177,20 @@ deployments present different picker lists from the same public code.
 
 ## Web client controls
 
-Machine sigils identify the host for each session. Each terminal slot has a
-Copy Chat ID control in its header. Provider usage appears in the sidebar when
-`features.usage` is enabled and the daemon limits collector supplies data. Once
-the host serves a build with update checking, each open browser window
-independently shows a refresh control beside Settings when that window's loaded
-build is older; refreshing updates that window.
-
-The top and bottom terminal rows have independent column dividers, and each row
-keeps its preferred split on this browser origin; the [shared configuration
-reference](desktop_config.md) covers divider controls and persistence. In Chat
-view, durable question cards support typed
-free-text answers, including prompts without choices.
-
-The web client also supports microphone input and voice actions through a
-configured host-managed service. See [local voice action delivery](local_voice_actions.md)
-for the current behavior and setup.
+Use the [workspace guide](WEB_NEXT.md) for chat and terminal controls,
+pane placement, updates and microphone selection. The [web host](../server/README.md)
+handles the browser connection. The daemon supplies the session inventory.
 
 ## Verification
 
 | Symptom | First check |
 |---|---|
-| Sidebar is empty | Check the WebSocket URL and `agent-orch list`. |
+| Chats is empty | Check the WebSocket URL and `agent-orch list`. |
 | The assistant shows as separate backend sessions | Set `features.chatUi: true` in the web host config; it requests the assistant composite from the daemon. |
 | Terminal attach fails | Check the selected host ID and its configured tmux transport. |
 | Local daemon exits | Run the daemon command directly and inspect its startup error. |
 
 ### Single-machine appearance
 
-Machine badges hide automatically when the fleet has exactly one host. The
-sidebar, machine filter, spawn picker and machine stats show no machine icon
-or initial-letter fallback in that case. With two or more configured or
-discovered hosts, all machine badges return, including for offline hosts. No
-setting is required. The machine filter control remains usable: All and visible
-host-name labels stay when icons hide. Host labels, accents and assistant
-identity artwork remain.
+A chat header shows the host mark when more than one machine is known.
+Use [host identities](desktop_config.md#hosts-and-identity) to check labels and routing.

@@ -77,8 +77,7 @@ calls with registered handlers and the explicit classifications in
   The host refuses these channels rather than using its own clipboard.
 - `WEB_UNSUPPORTED`: the host refuses context-menu and meeting-window channels;
   the browser supplies an HTML menu or an unavailable-feature notice.
-- `UNIMPLEMENTED`: retained channel names have no host handler. The browser
-  popout manager handles chat popouts locally; optional dashboard RPCs without
+- `UNIMPLEMENTED`: retained channel names have no host handler. Optional dashboard RPCs without
   a public provider remain unavailable.
 
 A loopback bind is single-user and open to clients that can reach it. A routable

@@ -11,7 +11,7 @@ Keep one lane per product area. A product area is a durable user-facing capabili
 
 For work in an existing area, add the spec as a member of that area's lane, or track the seat under the area lane when there is no spec to add. Apply this rule at lane creation and adoption.
 
-A lane cannot be created without a goal. Every `work_lane.adopt` names 1–16 observed goal charters (`goals`) whose `lane_id` is the lane being created or promoted; read the new lane's id with `agent-orch work-lane lane-id --adoption-key <key>` (or a new-lane preview candidate's `new_lane_id`), publish the goal charter naming that id, then adopt. A fresh absent result permits this bootstrap. Closed lanes refuse new work until the front desk deliberately reopens them. Parked lanes accept incoming work and stay Parked even when empty. Adding work never activates a lane. An eligible unparked lane completes automatically once its work is certainly finished and drained. See [work-lanes.md](../services/chat-stream-v2/docs/work-lanes.md#nonempty-lanes-goal-required-creation-automatic-completion-and-reopening). On the web, the lane's row and the open-lane count leave the sidebar lanes section when it completes; an already-open lane chat or read-only history slot stays readable.
+A lane cannot be created without a goal. Every `work_lane.adopt` names 1–16 observed goal charters (`goals`) whose `lane_id` is the lane being created or promoted; read the new lane's id with `agent-orch work-lane lane-id --adoption-key <key>` (or a new-lane preview candidate's `new_lane_id`), publish the goal charter naming that id, then adopt. A fresh absent result permits this bootstrap. Closed lanes refuse new work until the front desk deliberately reopens them. Parked lanes accept incoming work and stay Parked even when empty. Adding work never activates a lane. An eligible unparked lane completes automatically once its work is certainly finished and drained. See [work-lanes.md](../services/chat-stream-v2/docs/work-lanes.md#nonempty-lanes-goal-required-creation-automatic-completion-and-reopening). The Lanes card shows the current inventory.
 
 ## The lanes card in the new web
 
@@ -36,24 +36,16 @@ The Lanes card at `/` draws the same view as the phone's lanes screen, from the 
 
 **Tests.** `test/next_lanes_input.test.js`, `next_lanes_map.test.js`, `next_lanes_projects.test.js`, `next_lanes_motion.test.js` and `next_lanes_icons.test.js` in the unit run; the registered browser scenarios `next-lanes-root`, `next-lanes-drill`, `next-lanes-phone`, `next-lanes-fixed-width`, `next-lanes-stop-layout`, `next-lanes-questions` and `next-lanes-projects` (two projects, in dark, light and cosmic).
 
-## Status: the sidebar view is off
+## Opening a lane
 
-The sidebar lanes view (the header lane count and the **Lanes (N)** section) is switched off by default, pending a rebuild. The renderer still ingests lane frames and the daemon, wire contract and lane-update cards are unchanged; nothing in the sidebar shows lanes, so the tap routes below are unreachable. `workLanesSidebarEnabled()` in `renderer/app.js` turns the view on only when `window.__PENTACLE_WORK_LANES_SIDEBAR__ === true`, which the tests set. The rest of this page describes the view when it is on.
+Open **Lanes**, choose a project if needed, then choose a lane. Select
+a goal to inspect its work items. The daemon can also group goals in
+[slices](../services/chat-stream-v2/docs/work-lanes.md#lane-slices).
+Use **Questions** for pending decisions.
 
-## What the operator sees
-
-The classic sidebar uses these activity labels. A row can show **Working now** or **Waiting on you**. The Lanes card in the new web at `/` is the phone's view and says what the phone says (see [the lanes card](#the-lanes-card-in-the-new-web)). Parked or paused rows keep their lifecycle label and show known active work or waits below it. A blocked row keeps its blocker. The classic row offers **Open lane questions** separately from its ordinary chat action.
-
-After a connection drops, both views show **Connection lost** and label the retained lifecycle state **Last known**. Current activity and question routes return after the client receives a fresh connected inventory.
-
-- **Header.** `#stats` leads with the open-lane count: `4 lanes | 6 sessions | 1 need answer | 2 working`. The lane number is the daemon's `counts.open` (active + paused + blocked), never a session count. Until a lane-aware daemon sends its first inventory, the line is the previous session-only line. `done` lanes are never counted or listed.
-- **Lanes (N) section.** Above the session tiers, in the daemon's order (blocked, active, paused; the renderer never reorders). Each row shows the lane title, state badge and aggregate activity. An active row reads **In progress**, a paused row reads **Paused** or **Parked**, and a blocked row reads **Blocked**. The row also shows the blocker for a blocked lane, the lead's status card, and the ETA. A stale ETA reads `ETA stale`.
-- **Tap.** The row opens the lane's `visible_chat` according to `available`:
-  - `open`: the chat opens in a slot through the same path as a sidebar row (a session, or the composite). A chat that is not in this window's roster shows a toast; nothing else opens.
-  - `history`: a read-only slot for the closed chat. The transcript is read with `request_stream_events {stream_id, generation}` using the lane's generation, shown under a "Read-only history" banner, with no composer, no send and no terminal. The slot is named `lane-history:<lane_id>`, so an open session of the same name (a newer generation) is never mistaken for it. A failed or empty read says so ("Messages could not be loaded." / "No retained messages.").
-  - `unavailable`: a slot with an explicit "Chat unavailable" card. No chat is read or opened, and the lane stays in the panel.
-- **Ordering.** Lane pushes and the `work_lanes` field of a snapshot go through the same connection state-version gate as the rest of the daemon state, so a stale frame never rolls the panel back. The lane generation is passed only by the lane-history slot's own reads (initial, paging, retry, reconnect refetch); another slot reading the same stream id never sends it.
-- **Lane update cards.** The assistant's chat renders a typed card for every `publish_kind: "lane_update"` publication (`lane_started`, `lane_completed`, `lane_blocked`, `lane_unblocked`, `major_decision`, `milestone`) from `raw.lane_update`. A client that does not branch on the kind shows the summary as ordinary assistant text.
+`renderer/next/entry.js` receives inventory updates. The card uses
+`renderer/next/lane_reads.js` to collect paginated detail from one
+revision and offers Retry on failure. See [the workspace guide](WEB_NEXT.md).
 
 ## Structured spec facts
 
@@ -112,22 +104,6 @@ synthetic bounds, not a promise for arbitrary legacy strings or Unicode text.
 The transport's hard limit is 4 MiB; inventory is a transient broadcast, not a
 persisted exchange event. Detail arrays remain exclusive to `show` regardless
 of size; no size-dependent field dropping occurs.
-
-## Where it lives
-
-| Concern | File |
-|---|---|
-| Wire validation, selectors, tap target, ETA label, `lane_update` parsing (named slice "work_lanes projection v1") | `pentacle-chat-core/src/services/workLanes.ts` |
-| Transcript row carries `laneUpdate` | `pentacle-chat-core/src/services/pentacleChatModel.ts` |
-| Stats line and panel markup | `renderer/work_lanes_panel.js` |
-| Frame ingestion, tap routing, history slot | `renderer/app.js` (`applyWorkLanesPayload`, `openWorkLane`, `openLaneHistorySlot`, `loadLaneHistory`) |
-| `lane_update` card | `renderer/src/shared_transcript_view.ts` |
-| `work_lanes_v1` capability, snapshot cache, `generation` on history reads | `main/chat_stream_client.js` |
-| Generation on paged history | `renderer/chat_events_lazy.js` |
-
-## Validation
-
-`pentacle-chat-core/tests/workLanes.test.ts` (fixture parity), `test/work_lanes_panel.test.ts`, `test/work_lanes_transcript.test.ts`, `test/work_lanes_client.test.js`, `test/work_lanes_web.test.js` (real `renderer/app.js` in jsdom), and the `web-work-lanes` scenario of `node test/e2e/web_gate.js` (real Chrome and stylesheet; the lane frames are the frozen fixture injected through the renderer's frame listener, because the seeded gate daemon owns no lanes or closed chats).
 
 ## Parked lanes
 
@@ -193,7 +169,7 @@ fact shows as **Shipped**. The lane word reads `waiting until <day>` only when
 ## Later questions
 
 A durable question carries `snoozed_until` when the daemon supports **Later**.
-The Questions popover groups future returns under **Later · N** and keeps them
+The Questions card groups future returns under **Later · N** and keeps them
 out of its pending count and inline lane cards. **Bring back now** and the
 presets send `prompt.snooze`. **Something else** sends an ordinary message to
 the assistant chat. The complete open-question read refreshes the field, and

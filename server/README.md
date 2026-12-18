@@ -21,7 +21,7 @@ node server --profile <name>      # serve an already-built bundle
 
 The process prints the URL and stays in the foreground; it does **not** open a
 browser. Open the printed `http://127.0.0.1:7795` yourself. Without a daemon to
-talk to, the page loads and the terminals work, but the sidebar is empty — start
+talk to, the page loads and the terminals work, but the session list is empty — start
 one first if you want sessions:
 
 ```bash
@@ -142,71 +142,17 @@ cannot leak attachments; the tmux session itself is untouched. Daemon frames
 
 ### Reconnect after a host restart
 
-A daemon frame is broadcast only to sockets that are connected *at that instant*,
-and a new socket gets **no snapshot on connect** — the browser pulls
-`chat-stream:get-state` once at startup instead. That is fine while the host
-process lives, but a host restart (`pentacle-web-start stop && pentacle-web-start`)
-drops every `/cc` socket and the page reconnects to a *fresh* process. That
-process may already have finished its daemon handshake before the page
-reconnects, so its `connected:true` frame reached nobody; and because
-`chat-stream` `state_version` is per-process, a fresh (lower) version would be
-gated as stale by the renderer's versioned-connection-state guard even if it did
-arrive. Without a reconnect signal the page would sit at `connected:false` and
-the chat input would stay frozen until a manual reload.
+[The browser bridge](../renderer/web_cc.js) signals disconnect and reconnect
+to [the workspace](../renderer/next/entry.js). The workspace marks the lane
+inventory stale and pauses history reads on disconnect. When `/cc` reopens,
+it requests a fresh snapshot and refreshes notifications. A snapshot from an
+older connection is ignored. The store checks unresolved sends against the
+current connection before marking recovery complete.
 
-So `renderer/web_cc.js` fires an `onReconnect` callback on every socket **re-open**
-(not the first connect), and `renderer/app.js` uses it to reset its
-connection-state version baseline and re-pull `chat-stream:get-state` — the same
-snapshot path startup uses — which re-enables the input and re-syncs the daemon
-inventory with no reload. Regression coverage:
-`test/e2e/lib/web_scenarios.js` (`host-restart-restores-input`, driven by
-`web_gate.js`'s host/daemon restart primitives) and the
-`test/chat_stream_connection_state.test.js` version-reset cases.
-
-#### Restoring the whole slot on a reconnect (not just the input)
-
-The same `/cc` re-open also drops WITHOUT restarting the host — a backgrounded
-tab's suspended socket resuming, or a transient loopback blip. The host stays up,
-so `connected` never flips and the sibling's `!wasConnected` recovery edge never
-fires — yet two things still break for the open slot until a manual close/reopen:
-
-- **Terminal.** Closing a socket destroys that connection's per-tab `event.sender`
-  (`ws_bridge.js removeSocket` → `sender.destroy`), which tears down its PTY
-  attachments in `terminal_adapter.js`. The reconnected socket is a fresh sender
-  with no attachments, so the xterm feed freezes and `pty:write` goes nowhere.
-- **Chat.** The `onReconnect` re-pull applies `get-state` as a `{type:'snapshot'}`.
-  Under `events_mode:'summary'` that snapshot carries no events, and the reducer's
-  empty-snapshot guard preserves events only for streams present in the snapshot's
-  `sessions`; a stream momentarily absent from the resync inventory (a filtered /
-  nested / remote session, or a post-daemon-reconnect inventory gap) has its
-  transcript **and its composer session detail** dropped — the blank "Loading
-  chat…" + disabled send, unrecoverable until close/reopen.
-
-So `renderer/app.js`'s `onReconnect` does two things via `renderer/slot_reconnect.js`:
-
-1. **Preserve open chat transcripts** — before pushing the re-pulled snapshot to
-   the store, `preserveOpenSlotSessionsInSnapshot` carries forward the session
-   summary (from the pre-reconnect store) for every open chat slot whose bound
-   stream the snapshot dropped. That keeps the stream a *surviving* stream, so the
-   reducer never evicts its transcript and the composer keeps its session detail.
-   Scoped to open slots, so a genuinely-closed session is never resurrected.
-2. **Re-attach terminals** — `reattachTerminalSlotsAfterReconnect` re-issues
-   `createPty` for every attached slot's terminal; the persistent `onPtyData`/
-   `onData` transport wiring means the pane just re-binds to the new socket (no
-   xterm rebuild, no view-mode change). It also clears the per-stream lazy-load
-   trackers and re-runs the chat backfill so any new events land.
-
-This is the recovery the operator otherwise got by closing/reopening the slot,
-done automatically.
-Regression coverage: `test/e2e/lib/web_scenarios.js` (`slot-survives-cc-reconnect`,
-covering the terminal re-attach AND the chat transcript through a summary snapshot
-that omits the open stream), `test/slot_reconnect.test.js`, and the
-clear-then-refetch case in `test/chat_events_lazy.test.js`.
-
-Each connection is capped at 8 concurrent ptys (the renderer uses four slots;
-the headroom covers reconnect churn), so one connection cannot exhaust a shared
-host by opening unbounded terminals. The (N+1)th `pty:create` on a connection is
-refused; re-creating an already-owned slot is a replacement, not a new one.
+See [chat history](../docs/WEB_NEXT.md#chat-history-and-message-formatting)
+for retry behavior. Terminal attachments belong to a connection. The host
+limits each connection to eight concurrent PTYs. Recreating an owned slot
+replaces the previous attachment.
 
 Host resolution covers `local`, `remote` (`config.remote`), an explicit
 `config.hosts` map, **and `config.peers`** — each peer becomes an SSH target
@@ -236,8 +182,8 @@ Browser-local controls are implemented by `renderer/web_cc.js`; they must act
 on the viewer's browser rather than on the host machine. The host still refuses
 `WEB_UNSUPPORTED` channels as a safety net:
 
-- **`context-menu`** → an HTML menu (Open in slot 1–4 / Rename / Delete) that
-  fires the same `assign-slot` / `action` events `app.js` already listens for.
+- **`context-menu`** is a browser action. Use the chat header or the
+  Chats list for Rename and Delete.
 - **`meeting:open` / `meeting:close`** → a "not available in web mode" toast
   when the mic feature is on; neither opens a native meeting window.
 - **`mic:start-server`** → explicit local-service recovery when the host profile
@@ -355,33 +301,25 @@ host to activate a change. Classic entry points and bundles are no longer served
 
 ## Composer drafts
 
-While a web page remains open, switching chats keeps each chat's unsent text and
-supported image attachments with that chat. A successful send clears the submitted
-draft; other chats' drafts remain. A pending upload cannot be submitted twice
-after navigating away and back. This cache is local to the page and is not
-synchronized to other tabs or devices. The existing active-pane text reload
-restore remains; switched-away drafts and attachments do not survive a reload.
-
-Pasting exposed PNG/JPEG clipboard images uses the same attachment flow as the
-picker and drop target, with the existing five-image and 25 MiB limits. Mixed
-plain text replaces the current selection; text-only paste keeps native behavior.
-Long message prose, links and inline code wrap within the chat width; fenced
-code scrolls horizontally inside its block.
+Each chat keeps its own draft on the page. Finish a recording before
+switching panes. See [chat tools](../docs/WEB_NEXT.md#chat-tools-in-next)
+for session closure and [workspace layout](../docs/WEB_NEXT.md#arrange-the-desktop-workspace)
+for pane behavior.
 
 ## Closed chat slots
 
-When a previously known managed chat disappears from a connected daemon inventory
-for 1.5 seconds, its slot returns to the empty state. Its local question portal,
-unsent draft and attachment previews are cleared, and its local terminal attachment
-is released. This does not send a remote close, interrupt or question response.
-Other open slots and their drafts remain intact.
-
-Reconnects and temporary inventory gaps cancel cleanup. Offline or hidden sessions
-that remain in inventory stay attached. Session and slot generations prevent an old
-timer from clearing a replacement chat; legacy rows without generation identity are
-retained conservatively.
+Closing a card leaves its session running. The card closes when the daemon
+reports a closed session or the chat disappears between consecutive
+inventories on the same connection. A snapshot or reconnect resets the
+inventory baseline.
 
 ## Tests
+
+`npm run build:web` builds the workspace at `/`. Use the
+[workspace scenarios](../docs/WEB_NEXT.md) for the served UI. The
+[E2E fixture](../test/e2e/lib/fixture_web.js) also builds separate renderer
+entries for regression checks. Slot and portal scenarios below exercise
+those fixtures.
 
 | File | Covers |
 |---|---|

@@ -52,9 +52,8 @@ Keep the defaults if the owner has no preference.
 4. **Set up Pentacle Web.** Issue its daemon credential, build it with
    `npm run build:web` and serve it with `node server` as in the README (behind `tailscale serve` with identity auth for
    remote use — see [server/README.md](server/README.md)); open the URL in a
-   browser or install it as a PWA. Sessions open in Chat by
-   default (`features.defaultChatView: false` for Terminal-first); the chat-first look
-   (`features.chatFirstStyle`) is optional and off by default. See [workspace](docs/chat_first_workspace.md).
+   browser or install it as a PWA. Open `/` and confirm you can use
+   [Chats and the workspace controls](docs/WEB_NEXT.md#arrange-the-desktop-workspace).
    Read [config reference](docs/desktop_config.md). For multiple hosts,
    populate hostNames/hostColors and exact chatStream.hostMap aliases; verify
    the local badge. The public [microphone service](mic-server/README.md) includes the runnable
@@ -74,7 +73,8 @@ Keep the defaults if the owner has no preference.
    provider reply in the actual terminal or mobile transcript. Passing unit
    tests or launching a window alone does not establish a connected setup.
    Do not repeat the repository's full test suites just to install the app.
-   Finish with `bin/pentacle doctor --live`; use `--config`, `--daemon-url` and
+   The final `bin/pentacle doctor --live` check creates and closes a short
+   provider conversation. Use `--config`, `--daemon-url` and
    `--web-url` for non-default endpoints. Follow [UPGRADE.md](UPGRADE.md) for later upgrades.
 7. **Finish with a short handover.** Report the installed source revision,
    config paths, daemon endpoint, start/stop commands and the observed reply.

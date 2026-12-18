@@ -15,14 +15,13 @@ downloads and external HTTP(S) links. The host retains daemon credentials and
 strips them from browser configuration. Follow [web host security](../server/README.md#security--auth-and---bind)
 for authentication and routable binds.
 
-The public dashboard demo is standalone. A private dashboard hub, microphone backend, machine-specific deployment, and organization-specific automation are not included. Their presence in older architecture notes does not supply an integration. Keep their feature flags disabled until you implement/configure their adapters. The public window scheduler supports inline prompts; blob-backed scheduled prompts and installation attestations are explicitly rejected before persistence. Recovered unsupported rows fail closed. Authenticated operator schedule inventory includes bounded inline-prompt previews.
+The public dashboard demo is standalone. The [optional microphone service](../mic-server/README.md) requires separate setup. A private dashboard hub, machine-specific deployment and organization-specific automation are outside this distribution. Their presence in older architecture notes does not supply an integration. Keep their feature flags disabled until you implement/configure their adapters. The public window scheduler supports inline prompts; blob-backed scheduled prompts and installation attestations are explicitly rejected before persistence. Recovered unsupported rows fail closed. Authenticated operator schedule inventory includes bounded inline-prompt previews.
 
 Provider protocol identifiers (`claude`, `fable`, `codex`), model IDs, RPC names, and credential client kinds are wire contracts. Synthetic tests use these real identifiers with invented content, paths and session IDs. Privacy cleanup must not rename one side of a protocol. Usage collectors consume user-supplied collector scripts; the repository does not include account-specific scraping or authentication helpers.
 
 ## Validation
 
-Sessions open in Chat by default in the shipped example. Set
-`features.defaultChatView: false` for Terminal-first. Optional integrations
+Open the [workspace](WEB_NEXT.md) at `/`. Choose **Terminal** in a chat to inspect its session. Optional integrations
 remain subject to their configured feature flags and service availability.
 
 `npm test` exercises shared host handlers, the renderer bundle/store/view,
