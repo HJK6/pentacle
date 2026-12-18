@@ -133,6 +133,92 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread open",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "open",
+      "--title",
+      "Example thread"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread rename",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "rename",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--title",
+      "Updated thread"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread park",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "park",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread reopen",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "reopen",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread finish",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "finish",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread show",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "show",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread list",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "list"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger audit",
     "argv": [
       "thread-ledger",

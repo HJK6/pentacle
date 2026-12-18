@@ -56,6 +56,7 @@ TAG_ARGUMENT = " --tag <goal:id, lane:id or none> (none requires --none-reason)"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")
 GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+THREAD_ID = re.compile(r"thr-[0-9a-f]{32}")
 REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 QUESTION_KINDS = {"question", "answer"}
 SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "tell", "spec_completion",
@@ -328,7 +329,7 @@ def parse_tag(value, kinds):
         if value in BARE_KINDS and value in kinds:
             return value, ""
         kind, separator, identity = value.partition(":")
-        pattern = {"goal": EPIC_ID, "lane": LANE_ID}.get(kind, GENERIC_ID)
+        pattern = {"goal": EPIC_ID, "lane": LANE_ID, "thread": THREAD_ID}.get(kind, GENERIC_ID)
         if separator and kind in kinds and kind not in BARE_ONLY and pattern.fullmatch(identity):
             return kind, identity
     raise ValueError("thread_tag_invalid")
@@ -500,26 +501,33 @@ def record_heartbeat_failure(conn, failure, written_at):
                   pointer_json=excluded.pointer_json,written_at=excluded.written_at""", entry.values(written_at))
 
 
-def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, none_reason=None):
+def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, none_reason=None,
+              before_change=None):
     """Apply one action inside the caller's write transaction."""
     if action not in {"add", "remove"} or (action == "remove" and target == NONE):
         raise ValueError("thread_tag_invalid")
     live = {(row["target_kind"], row["target_id"]): row for row in conn.execute(
         f"SELECT * FROM v2_thread_tags WHERE {SUBJECT_MATCH} AND retired_at IS NULL", entry.subject)}
     selected = live.get(target)
-    if action == "add" and selected is not None and (
-            none_reason is None or selected["none_reason"] == none_reason):
-        return dict(selected)
     if action == "remove" and selected is None:
         return None
-    now = timestamp()
+    unchanged = action == "add" and selected is not None and (
+        none_reason is None or selected["none_reason"] == none_reason)
     # Adding an exclusive tag (none or general_question) retires the rest; adding
     # any other tag retires a live exclusive tag. A set is never left mixed.
-    retire = [selected] if action == "remove" else [
-        row for key, row in live.items() if is_exclusive(key) or is_exclusive(target)]
+    retire = [target] if action == "remove" else [
+        key for key in live if is_exclusive(key) or is_exclusive(target)]
+    if before_change is not None:
+        proposed = live.keys() - retire
+        if action == "add":
+            proposed.add(target)
+        before_change(conn, entry.subject, proposed or {NONE}, selected["none_reason"] if unchanged else none_reason)
+    if unchanged:
+        return dict(selected)
+    now = timestamp()
     conn.executemany("UPDATE v2_thread_tags SET retired_by=?,retired_generation=?,retired_at=? "
                      "WHERE id=? AND retired_at IS NULL",
-                     ((actor, generation, now, row["id"]) for row in retire))
+                     ((actor, generation, now, live[key]["id"]) for key in retire))
     if action == "remove":
         if len(live) > 1:
             return dict(selected) | {"retired_by": actor, "retired_generation": generation, "retired_at": now}
@@ -589,7 +597,9 @@ def unresolved(conn, targets):
         return [tag_text((kind, identity)) for kind, identity in targets if
                 (kind == "goal" and identity not in state.get("goal_observations", {}))
                 or (kind == "lane" and conn.execute(
-                    "SELECT 1 FROM v2_assistant_composite_lanes WHERE lane_id=?", (identity,)).fetchone() is None)]
+                    "SELECT 1 FROM v2_assistant_composite_lanes WHERE lane_id=?", (identity,)).fetchone() is None)
+                or (kind == "thread" and conn.execute(
+                    "SELECT 1 FROM v2_threads WHERE thread_id=?", (identity,)).fetchone() is None)]
     except (sqlite3.Error, ValueError):
         return None
 
@@ -847,6 +857,9 @@ def spec_change_entry(root, commit):
 
 def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=None):
     """Resolve via source identity. Return None only when the source is absent."""
+    if kind == "thread_event" and stream in (None, ""):
+        from thread_registry import resolve as resolve_event
+        return resolve_event(conn, identity)
     if kind == "delivery" and stream in (None, ""):
         from thread_delivery_events import resolve
         return resolve(conn, identity)
