@@ -57,10 +57,52 @@ that history.
 
 Removing only `thread` from the enabled kinds disables the thread commands
 and `timeline --thread` with `thread_disabled`. New thread tags are refused.
-On unanswered messages, both tag corrections and `assistant classify --correct`
-can keep or remove existing thread tags. A removed tag cannot be added back
+On unanswered inputs in the assistant's pass, tag corrections and
+`assistant classify --correct` can keep or remove existing thread tags. A removed tag cannot be added back
 while disabled. Already classified replies, retries and deferred filing can
 finish. Add `thread` back to read the retained history.
+
+### Start a new idea with a planner
+
+The assistant handles intake. The ledger stores a choice for the assistant
+to read when starting a planner. The operator and the bound front desk can
+read and write it. The advisor can read it. The setting also works while
+the `thread` kind is disabled.
+
+```sh
+agent-orch thread-ledger setting get thread.new_idea.planner
+agent-orch thread-ledger setting set thread.new_idea.planner claude/claude-fable-5-2/high
+```
+
+The default is `claude/claude-fable-5-2/high`. Use
+`provider/model/effort` or `provider/model/effort/account` with no blank
+fields. A write checks the host's fresh spawn catalog. A malformed or
+retired choice returns `thread_setting_invalid` and leaves the value intact.
+Reads preserve the supplied spelling, even after a model retires. Spawn
+checks the account and current model availability. If a launch fails,
+resolve the failure before continuing. Changing the setting leaves existing
+leads and independent spawn commands alone.
+
+1. Verify filing, strict publication, required tags and first-reply
+   enforcement. Keep `idea` enabled, append `thread` to the enabled kinds,
+   set `thread.delivery.lead.mode` to `on`, then set
+   `thread.lead.publish.mode` to `reply`.
+2. Open the thread. Before binding a lead, classify the first message with
+   `idea` and `thread:<thread-id>`. The assistant gives the only first
+   reply within 60 seconds of landing. The initial `no_lead` decision stands.
+3. Read the setting and pass its fields explicitly to
+   `agent-orch spawn --role planner --no-self-close-on-completion` with
+   `--provider`, `--model`, `--effort` and optional `--account`. Keep the
+   seat parented. Include the full idea, title and thread ID in the brief.
+   Ask the planner to signal readiness and wait for confirmation before
+   reading or posting. Reconcile a held spawn using its original key.
+4. Verify the active seat, assign it as lead and confirm success to the
+   planner. The first planner opens with one post. A replacement or revived
+   lead reads the full timeline and checks `thread show` for inherited
+   replies. Send only a final on an acknowledged message.
+5. Classify later inputs by subject. Leave delegated inputs to their lead
+   and answer every other reply set. For a message about two threads, use
+   both tags, answer it and inform both leads.
 
 ### Assign a lead and read the conversation
 
@@ -335,6 +377,12 @@ A host transfer carries held routes without delivering the input again.
 Closing the assistant's seat without transferring custody fails the route and ends
 any undelivered return. The lead can still use `thread post` if enabled.
 
+To reclaim an unfinished delegation, clear the lead, park the thread or
+change the live thread tags with `tag add` or `tag remove` so they no longer
+select only the original thread. Keep the change through the check and
+wait for the return notice before answering. Delegated inputs are outside
+the pass and cannot be reclaimed with `assistant classify --correct`.
+
 ## Publish and correct tags
 
 Use repeatable `--tag` with `assistant publish`, `send-file`, `send-image` and
@@ -394,7 +442,7 @@ Direct corrections accept the same enabled tag kinds. A corrective
 reason retires the old episode and keeps its history. Adding a real tag
 resolves the flag. When removing the last required primary assistant tag,
 include `--none-reason TEXT` with `tag remove`. A correction to an unanswered
-input invalidates its pending reply commands. Refresh them with
+input in the assistant's pass invalidates its pending reply commands. Refresh them with
 [`pending-replies`](assistant.md#dispatch-batching).
 
 ## Read the ledger
