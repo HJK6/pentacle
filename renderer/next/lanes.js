@@ -21,6 +21,7 @@ const {
   readableSentence,
   readableStopWord,
   readableWaiting,
+  shownBlocked,
 } = require('../../pentacle-chat-core/src/services/readableLanes.ts');
 const { readableLaneSections } = require('../../pentacle-chat-core/src/services/lanesMap.ts');
 const { countsTuple, laneEntries, laneInputs } = require('./lanes_input');
@@ -255,13 +256,6 @@ function orderStops(lane, goals, defaultGoal, reply) {
   return stops;
 }
 
-/** Blocked items shown for a goal: the raw wire count less its valid waits, which the daemon counts in both. */
-function shownBlocked(goal) {
-  const blocked = Number.isFinite(Number(goal.blocked)) ? Math.max(0, Number(goal.blocked)) : 0;
-  const waiting = Number.isFinite(Number(goal.waiting)) ? Math.max(0, Number(goal.waiting)) : 0;
-  return Math.max(0, blocked - waiting);
-}
-
 function progressFor(goal, detailHeld) {
   if (!detailHeld || !goal || !Number.isFinite(Number(goal.done)) || !Number.isFinite(Number(goal.total))) return null;
   const total = Math.max(0, Number(goal.total));
@@ -483,9 +477,9 @@ function specDetailView(lane, route, reads, questions, now) {
     youSaid,
     blocked: !youSaid && member && member.blocked_line || null,
     waiting: member && readableWaiting(member)
-      ? `Until ${readableDay(member.expected_wait.until)} · ${member.expected_wait.reason}` : null,
+      ? `Until ${member.status === 'waiting' ? member.expected_wait.until : readableDay(member.expected_wait.until)} · ${member.expected_wait.reason}` : null,
     waitReturned: member && member.expected_wait && !readableWaiting(member)
-      ? `Wait ${member.expected_wait.state} · was until ${readableDay(member.expected_wait.until)} · ${member.expected_wait.reason}` : null,
+      ? `${member.status === 'waiting' ? member.expected_wait.state === 'unverified' ? 'Unverified' : 'Review due' : 'Wait ' + member.expected_wait.state} · was until ${member.status === 'waiting' ? member.expected_wait.until : readableDay(member.expected_wait.until)} · ${member.expected_wait.reason}` : null,
     shipped: member && member.shipped ? String(member.shipped.report_id || 'Verified') : null,
     next: member && member.next_line || null,
     shortLines: !detailHeld && member ? [member.status_line, member.next_line].filter(Boolean) : [],

@@ -133,12 +133,14 @@ def _decoded(value):
 
 
 def report_specs(report) -> set:
-    """Specs a report is explicitly scoped to: its exclusive attribution, else a single qualified spec."""
-    attribution = ((_decoded(report.get("usage_snapshot")) or {}).get("attribution") or {})
-    if attribution.get("mode") == "exclusive_primary" and attribution.get("spec_id"):
-        return {attribution["spec_id"]}
-    qualified = _decoded(report.get("provenance_qualified_spec_ids")) or []
-    return set(qualified) if isinstance(qualified, list) and len(qualified) == 1 else set()
+    """Usage identifies the first association even when a report has several possible subjects."""
+    from _shared.specs_parser import WORK_SPEC_ID_RE
+
+    qualified = _decoded(report.get("provenance_qualified_spec_ids"))
+    if not isinstance(qualified, list) or len(qualified) != 1:
+        return set()
+    spec = qualified[0]
+    return {spec} if isinstance(spec, str) and WORK_SPEC_ID_RE.fullmatch(spec) else set()
 
 
 def end_for_report_conn(conn, report) -> list:

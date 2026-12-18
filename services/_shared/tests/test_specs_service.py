@@ -86,11 +86,10 @@ def test_load_statuses_fallback_when_missing(tmp_path):
     (tmp_path / "work").mkdir()
     s = _make_subsystem(tmp_path)
     statuses, order = s._load_statuses()
-    assert len(statuses) >= 6
-    # DEFAULT_STATUSES includes the transitional `active` entry.
+    assert len(statuses) == 9
     names = {x["name"] for x in statuses}
     assert {"backlog", "in_progress", "completed"}.issubset(names)
-    assert order["completed"] in (6, 7)
+    assert (order["waiting"], order["blocked"], order["completed"]) == (6, 7, 8)
 
 
 def test_load_statuses_reads_file(tmp_path):

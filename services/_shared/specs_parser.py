@@ -62,8 +62,17 @@ DEFAULT_STATUSES = [
         ),
     },
     {
-        "name": "blocked",
+        "name": "waiting",
         "order": 6,
+        "display_label": "Waiting",
+        "color": "#66c2cf",
+        "is_terminal": False,
+        "default_visible": True,
+        "description": "Scheduled observation with a dated review.",
+    },
+    {
+        "name": "blocked",
+        "order": 7,
         "display_label": "Blocked",
         "color": "#d4a300",
         "is_terminal": False,
@@ -72,7 +81,7 @@ DEFAULT_STATUSES = [
     },
     {
         "name": "completed",
-        "order": 7,
+        "order": 8,
         "display_label": "Completed",
         "color": "#2dd4bf",
         "is_terminal": True,
@@ -81,7 +90,7 @@ DEFAULT_STATUSES = [
     },
     {
         "name": "deprecated",
-        "order": 8,
+        "order": 9,
         "display_label": "Deprecated",
         "color": "#7a7a7a",
         "is_terminal": True,
@@ -286,6 +295,8 @@ def parse_work_facts(spec_text: str, summary_text: str, status: str) -> dict:
             "next_line": field_line("next_action", checkpoint.get("next_action_text")),
             "blocked_line": field_line("blockers", checkpoint.get("blockers_text")),
             "summary_line": field_line("spec_summary", fm.get("summary") if isinstance(fm.get("summary"), str) else None),
+            **{key: summary_fm[key] if isinstance(summary_fm[key], str) else None
+               for key in ("wait_set_at", "wait_until", "wait_reason") if key in summary_fm},
             "_blocked_by": _blocked_by(summary_fm.get("blocked_by")),
             **({"parked_declaration": parked} if parked else {}),
             "terminal": status if status in ("completed", "deprecated") else None,

@@ -592,12 +592,17 @@ def assemble_server(**kwargs) -> Server:
     from thread_ledger import LOCK_FREE_READS, ThreadLedger
     from thread_source_events import report_accepted
     from watch_wake import WatchWake
+    from functools import partial
     from work_item_tracking import deferral_handlers
+    from work_wait_retirement import retire
+    from work_waits import check_reader
     server = Server(**kwargs)
     server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
     if server.store is not None:
         server.lane_rulings = AssistantLaneRulings(server)
         server.handlers.update(deferral_handlers(server.store, inventory=lambda: server.work_lanes))
+        server.handlers["work.wait.check"] = partial(check_reader, server)
+        server.handlers["work.wait.retire"] = partial(retire, server)
         server.handlers.update(restart_notice.wire_handlers(server.store, lambda: server.error_alerts))
     server.host_transfer = HostTransfer(server)
     if server.sessions is not None:

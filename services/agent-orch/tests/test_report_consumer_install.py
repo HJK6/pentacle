@@ -585,3 +585,15 @@ def test_lane_state_reader_dispatch(monkeypatch, capsys):
     monkeypatch.setattr(consumer, "_load_reader", lambda *, lane: lambda args: (lane, args))
     assert consumer.main(["work", "lane-state", "wl-a"]) == (True, ["wl-a"])
     assert consumer.main(["work", "lane-list"]) == 2
+
+
+def test_wait_reader_dispatch(monkeypatch, capsys):
+    consumer = load("report_consumer_cli")
+    monkeypatch.delenv(consumer.TOKEN, raising=False)
+    assert consumer.main(["work", "wait-check", "{}"]) == 1
+    assert json.loads(capsys.readouterr().out)["type"] == "work.wait.check.error"
+    monkeypatch.setenv(consumer.TOKEN, "synthetic-reader")
+    monkeypatch.setenv(consumer.URL, "ws://127.0.0.1:1")
+    monkeypatch.setattr(consumer, "_load_reader", lambda *, wait: lambda args: (wait, args))
+    assert consumer.main(["work", "wait-check", "{}"]) == (True, ["{}"])
+    assert consumer.main(["work", "defer"]) == 2

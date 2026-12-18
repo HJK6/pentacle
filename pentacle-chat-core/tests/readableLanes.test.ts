@@ -219,3 +219,23 @@ test('expected waits: x letters read as waiting, keep their road place and never
   assert.deepEqual(readableItemOrder([member, { spec_id: 'b', status: 'blocked' }, { spec_id: 'l', status: 'backlog' },
     { spec_id: 'd', status: 'completed' }]).map(row => row.member.spec_id), ['b', 'l', 'w', 'd']);
 });
+
+test('stored waits keep their review and never absorb another blocker', async () => {
+  const { readableItemKind, readableItemStage, readableSentence, shownBlocked } = await import('../src/services/readableLanes');
+  const wait = { state: 'waiting', until: '2027-01-08T13:30:00Z', reason: 'Compare samples.' };
+  const member = { spec_id: 'sample', status: 'waiting', expected_wait: wait, next_line: 'Count rows.' };
+  assert.equal(readableItemKind(member), 'waiting');
+  assert.equal(readableItemStage(member), 'Waiting');
+  assert.equal(readableSentence(member), 'Waiting · 2027-01-08T13:30:00Z · Compare samples. · Count rows.');
+  assert.equal(readableItemStage({ ...member, expected_wait: undefined }), 'Unverified');
+  for (const state of ['due', 'ended', 'unverified']) {
+    const review = { ...member, expected_wait: { ...wait, state } };
+    assert.equal(readableItemKind(review), 'needs');
+    assert.equal(readableItemStage(review), state === 'unverified' ? 'Unverified' : 'Review due');
+  }
+  for (const version of [2, 3]) {
+    const mixed = { ...goal, total: 2, done: 0, moving: 0, working: false, blocked: 1, waiting: 1, wait_projection_version: version };
+    assert.equal(shownBlocked(mixed), 1);
+    assert.equal(readableGoalClass(mixed), 'blocked');
+  }
+});

@@ -72,7 +72,7 @@ def _observation(conn, state, spec):
             "document_revisions": record.get("document_revisions") or {}}
 
 
-DISPOSITION_STATUSES = {"analysis", "backlog", "ready_for_dev", "blocked", "needs_qa", "completed", "deprecated"}
+DISPOSITION_STATUSES = {"analysis", "backlog", "ready_for_dev", "blocked", "needs_qa", "waiting", "completed", "deprecated"}
 
 
 def _advance(episode, observation):

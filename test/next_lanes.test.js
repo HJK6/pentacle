@@ -1100,6 +1100,13 @@ test('expected waits: goal bars and counts subtract valid waits once and keep re
     viewFields('b-', [0, 1, 0, 0, 0]));
   assert.deepEqual([mixed.progress.blocked, mixed.progress.total, mixed.blockedCount], [1, 2, 1]);
 
+  for (const version of [2, 99]) {
+    const stored = view([{ ...observe, status: 'waiting' }, outage],
+      { total: 2, blocked: 1, waiting: 1, wait_projection_version: version, view_pos: 0 },
+      viewFields('b-', [0, 1, 0, 0, 0]));
+    assert.deepEqual([stored.progress.blocked, stored.progress.total, stored.blockedCount], [1, 2, 1]);
+  }
+
   const due = view([{ ...observe, expected_wait: { ...wait, state: 'due' } }], { total: 1, blocked: 1 }, {});
   assert.deepEqual([due.progress.blocked, due.progress.total, due.blockedCount], [1, 1, 1]);
 });

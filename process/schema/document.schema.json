@@ -5,6 +5,9 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "wait_until": { "type": "string", "format": "date-time", "pattern": "Z$" },
+    "wait_set_at": { "type": "string", "format": "date-time", "pattern": "Z$" },
+    "wait_reason": { "type": "string", "minLength": 1, "maxLength": 280 },
     "id": {
       "type": "string",
       "pattern": "^[a-z0-9_]+$"
@@ -47,6 +50,7 @@
         "ready_for_dev",
         "in_progress",
         "needs_qa",
+        "waiting",
         "blocked",
         "completed"
       ]
@@ -394,6 +398,17 @@
     }
   ],
   "allOf": [
+    {
+      "if": { "required": ["status"], "properties": { "status": { "const": "waiting" } } },
+      "then": { "properties": { "type": { "enum": ["spec", "work"] } } }
+    },
+    {
+      "if": { "required": ["type", "status"], "properties": { "type": { "const": "work" }, "status": { "const": "waiting" } } },
+      "then": { "required": ["wait_until", "wait_reason", "wait_set_at"], "not": { "required": ["blocked_by"] } },
+      "else": { "not": { "anyOf": [
+        { "required": ["wait_until"] }, { "required": ["wait_reason"] }, { "required": ["wait_set_at"] }
+      ] } }
+    },
     {
       "if": { "required": ["role"] },
       "then": { "required": ["type"], "properties": { "type": { "const": "agent-rules" } } }

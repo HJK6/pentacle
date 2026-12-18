@@ -1402,6 +1402,17 @@ class NotificationStore(ErrorNotificationMixin):
                 question["dedup_key"] = None
             return question
 
+    def wait_question_history(self, spec_id=None):
+        """Minimal history including prompts answered between two tracking passes."""
+        with self._lock:
+            self._require_open()
+            sql = "SELECT spec_id,created_at,state FROM agent_questions WHERE spec_id IS NOT NULL"
+            rows = self._conn.execute(sql + " AND spec_id=?", (spec_id,)) if spec_id else self._conn.execute(sql)
+            result = {}
+            for item, created, state in rows:
+                result.setdefault(item, []).append((created, state == QUESTION_STATE_OPEN))
+            return result
+
     def get_agent_question(self, question_id: str) -> dict | None:
         with self._lock:
             self._require_open()
