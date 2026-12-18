@@ -36,6 +36,7 @@ import asyncio
 import contextlib
 import copy
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -51,6 +52,7 @@ SERVICES_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
+from _shared.report_review import ReviewError
 from _shared.question_card import (
     CardFormatError, DESIGN_ID, QUESTION_SKIP_TEXT, SECRET_DECLINE_VALUE, check_report_at_ask, collect_blobs,
     option_extras, validate_question_card,
@@ -165,6 +167,14 @@ def _secret_answer_allowed(*, selections: object, text: object, custom_text: obj
         return selections == [SECRET_DECLINE_VALUE] and text is None and custom_text is None
     given = [value for value in (text, custom_text) if value is not None]
     return len(given) == 1 and given[0] == QUESTION_SKIP_TEXT
+
+
+class _ReportChecked(Exception):
+    """A Submit preflight reached the last check before the question write."""
+
+
+def _stop_before_answer(answer):
+    raise _ReportChecked()
 
 
 def _card_report(envelope: dict[str, Any] | None) -> dict | None:
@@ -1330,6 +1340,72 @@ class Notify:
             await self._queue_superseded_notice(question, asset_id, revision)
         return cleared
 
+    def _report_guard(self, question):
+        report = _card_report((question or {}).get("envelope"))
+        guard = getattr(self.report_assets, "answer_guard", None)
+        if not report or guard is None:
+            return None
+
+        def check(answer):
+            if answer.get("selections") or answer.get("custom_text") != QUESTION_SKIP_TEXT:
+                guard(report)
+        return check
+
+    async def _resume_pending(self, exc):
+        pending = exc.fields.get("pending")
+        if pending:
+            await self.report_assets._deliver_submit(pending)
+
+    async def check_report_submit(self, msg, question):
+        # Reuse the actual answer route all the way through validation, including
+        # its generation and source checks. No wire value can request a dry run.
+        probe = dict(type="prompt.answer", question_id=question["question_id"],
+                     selections=["accept"], _auth_context=msg["_auth_context"])
+        if "source_message_id" in msg:
+            probe["source_message_id"] = msg["source_message_id"]
+        async with self._host_transfer_lock:
+            await self.project_host_transfer()
+            try:
+                result = await self._prompt_answer(probe, msg.get("request_id", ""), preflight=True)
+            except _ReportChecked:
+                return None
+            except (InvalidNotification, NotificationResolutionConflict, NotificationNotFound) as exc:
+                return self._prompt_error("", "prompt_invalid", message=str(exc))
+            return result if result.get("error_code") else self._prompt_error("", "report_card_missing")
+
+    async def deliver_report_submit(self, receipt):
+        result = receipt["result"]
+        submit_id = result["submit_id"]
+        if result["left"]:
+            notice = "report-submitted-" + hashlib.sha256(submit_id.encode()).hexdigest()
+            nid, aid = receipt["notification_id"], receipt["asset_id"]
+            body = (f"[report.submitted] notification_id={nid} asset_id={aid} revision={result['revision']} "
+                    f"accepted={result['accepted']} comments={result['comments']} left={result['left']}")
+            await self._outbound.enqueue(
+                kind=NOTICE_KIND_NOTIFICATION_SUPERSEDED, dedupe_key=notice, tell_id=notice,
+                recipient_stream_id=receipt["producer_stream_id"], body=body,
+                metadata={**{k: receipt[k] for k in ("notification_id", "question_id", "producer_stream_id",
+                                                      "producer_session_generation", "asset_id")},
+                          "revision": result["revision"]})
+            return "delivered"
+
+        question = await self._db.call("get_agent_question", receipt["question_id"])
+        if not question or question["notification_id"] != receipt["notification_id"]:
+            return "superseded"
+        if question["state"] == "open" and not await self._report_stale(question):
+            count = receipt["unresolved"]
+            text = ("1 comment" if count == 1 else f"{count} comments") if count else None
+            try:
+                await self._answer_choice(
+                    question, value=None, selections=[result["outcome"]], custom_text=text, note=None,
+                    actor_provenance=_actor_provenance({"_auth_context": {"operator_authenticated": True}}),
+                    submit_id=submit_id)
+            except (NotificationResolutionConflict, NotificationTerminalState):
+                pass  # Another answer won. Check the durable owner below.
+        stored = await self._db.call("get_notification", receipt["notification_id"])
+        owner = ((stored or {}).get("resolution") or {}).get("v2_answer_delivery") or {}
+        return "delivered" if owner.get("report_submit_id") == submit_id else "superseded"
+
     async def _queue_superseded_notice(self, question: dict, asset_id: str, revision: int) -> None:
         producer = _nullable_text(question.get("producer_stream_id"))
         generation = _nullable_text(question.get("producer_session_generation"))
@@ -1485,7 +1561,7 @@ class Notify:
         await self._await_ready()
         return await self._db.call(read, key)
 
-    async def _prompt_answer(self, msg: dict, request_id: str) -> dict:
+    async def _prompt_answer(self, msg: dict, request_id: str, *, preflight=False) -> dict:
         qid = str(msg.get("question_id") or "")
         if msg.get("custom_text") == QUESTION_SKIP_TEXT and msg.get("text") is None and not any(
                 msg.get(key) is not None for key in ("note", "value", "selections")):
@@ -1511,7 +1587,7 @@ class Notify:
         proxy_source = (msg.get("_answer_source") if auth.get("assistant_composite_question_answer_proxy") is True
                         and isinstance(msg.get("_answer_source"), dict) else None)
         failed, question, client, already = await self._apply_answer(
-            question, msg, request_id, _actor_provenance(msg), self._prompt_error, proxy_source=proxy_source)
+            question, msg, request_id, _actor_provenance(msg), self._prompt_error, proxy_source=proxy_source, preflight=preflight)
         if failed is not None:
             return failed
         response = {"type": "prompt.answer.ok", "request_id": request_id, "ok": True, "question": question}
@@ -1544,7 +1620,7 @@ class Notify:
 
     async def _apply_answer(
         self, question: dict, msg: dict, request_id: str, provenance: dict, error: Callable[..., dict],
-        *, proxy_source: dict | None = None,
+        *, proxy_source: dict | None = None, preflight=False,
     ) -> tuple[dict | None, dict | None, dict | None, bool]:
         """The one answer implementation beneath prompt.answer and voice_answer.answer.
 
@@ -1582,12 +1658,15 @@ class Notify:
         selections = list(msg["selections"]) if isinstance(msg.get("selections"), list) else None
         try:
             return await self._apply_answer_payload(question, envelope, text, selections, provenance,
-                                                    request_id, error, source)
+                                                    request_id, error, source, preflight)
+        except ReviewError as exc:
+            await self._resume_pending(exc)
+            return error(request_id, str(exc), question_id=qid), None, None, False
         except AnswerSourceReused:
             return error(request_id, "answer_source_reused", question_id=qid,
                          message="that chat message already answered another question"), None, None, False
 
-    async def _apply_answer_payload(self, question, envelope, text, selections, provenance, request_id, error, source):
+    async def _apply_answer_payload(self, question, envelope, text, selections, provenance, request_id, error, source, preflight):
         qid = str(question.get("question_id") or "")
         if str(envelope.get("response_mode") or "") != "free_text":
             # A choice accepts selected values, nonblank text alone, or both.
@@ -1596,7 +1675,7 @@ class Notify:
             question, client, already = await self._answer_choice(
                 question, value=None, selections=selections,
                 custom_text=choice_text, note=None, actor_provenance=provenance, request_id=request_id,
-                answer_source=source)
+                answer_source=source, preflight=preflight)
         else:
             if selections:
                 return error(request_id, "prompt_invalid", question_id=qid,
@@ -2003,7 +2082,7 @@ class Notify:
         return await self._db.call("get_agent_question", qid), client, replayed
 
     async def _answer_choice(self, question, *, value, selections, custom_text, note, actor_provenance, request_id="",
-                             answer_source=None):
+                             answer_source=None, preflight=False, submit_id=None):
         if value is not None and selections is not None:
             raise InvalidNotification("value cannot be combined with selections")
         if value is not None:
@@ -2040,13 +2119,17 @@ class Notify:
         action_kind = str(action.get("kind") or "") if action is not None else "resolved"
         choice = (bool(action["choice"]) if action is not None and action_kind == "yes_no"
                   and isinstance(action.get("choice"), bool) else None)
+        guard = _stop_before_answer if preflight else self._report_guard(question)
+        if submit_id is not None:
+            guard = None
+            owner["report_submit_id"] = submit_id
         try:
             record = await self._db.call(
                 "resolve_notification", nid, action_kind=action_kind, by=actor_provenance["by"],
                 actor_provenance=actor_provenance, choice=choice,
                 expected_question_owner=(question["producer_stream_id"], question.get("producer_session_generation")),
                 v2_answer_delivery=owner, selections=selections, custom_text=custom_text, note=note,
-                answer_source=answer_source,
+                answer_source=answer_source, before_report_answer=guard,
                 action_id=str(action.get("action_id") or "") if action and action.get("action_id") else None,
                 label=str(action.get("label") or "") if action and action.get("label") else None,
                 value=action.get("value") if action is not None and "value" in action else None)
@@ -2134,6 +2217,9 @@ class Notify:
             if verb == "notification.resolve":
                 return await self._notif_resolve(msg, request_id)
             return self._notif_error(request_id, "notification_unknown_command", command=verb)
+        except ReviewError as exc:
+            await self._resume_pending(exc)
+            return self._notif_error(request_id, str(exc), notification_id=msg.get("notification_id"))
         except NotificationResolutionConflict:
             return self._notif_error(request_id, "notification_resolution_conflict",
                                      notification_id=str(msg.get("notification_id") or ""))
@@ -2389,6 +2475,7 @@ class Notify:
         record = await self._db.call(
             "resolve_notification", nid, action_kind=action_kind or "resolved",
             by=provenance["by"], actor_provenance=provenance,
+            before_report_answer=self._report_guard(question),
             v2_answer_delivery=owner, choice=choice, selections=selections,
             note=note, text=text, custom_text=custom_text, action_id=action_id)
         replayed = bool(record.get("_resolution_replayed"))
