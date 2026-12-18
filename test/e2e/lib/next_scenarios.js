@@ -1316,6 +1316,9 @@ module.exports.assistantCarry = isolated(async ctx => {
   cancelled=await fluidRead(s); fluidCheck(ctx,'pointer cancellation removes carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
   await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200);
   await s.eval("document.querySelector('.rail .brand').releasePointerCapture(1)");
+  // Chrome can defer lostpointercapture until the next pointer event.
+  // Keep the button down so pointerup cannot satisfy the cancellation check.
+  await mouse(s,'mouseMoved',box.left+151,box.top+200);
   await s.waitFor("!document.querySelector('.fluid-zone:not([hidden])')",{timeoutMs:ctx.timeoutMs});
   await mouse(s,'mouseReleased',box.left+150,box.top+200);
   cancelled=await fluidRead(s); fluidCheck(ctx,'lost capture cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
