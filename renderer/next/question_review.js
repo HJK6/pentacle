@@ -55,8 +55,11 @@ function mountReview(api, form, item, card, current) {
   }
 
   shot.addEventListener('click', async () => {
-    // The flag on the card can be missing or old: read it again from the daemon at the click.
+    // The flag on the card can be missing or old: read it again from the daemon at the click. The question
+    // can be answered, closed, sent to Later or left meanwhile, or clicked again: then this click opens nothing.
+    const pick = api.pickDesign(item);
     const read = await api.rereadDesign(item);
+    if (!api.pickStands(pick)) return;
     api.syncForms(item.id);
     // A current review opens as its own screens, with the chosen one current; a stale one opens its board.
     if (read === undefined ? isStale() : read === false) api.designOpen(item, board);

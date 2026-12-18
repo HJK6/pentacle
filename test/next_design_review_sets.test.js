@@ -73,6 +73,8 @@ function viewer(t, { width = 1440, embedded = false, reviews = null, window = do
   return {
     window, root, view, handled, $, $$,
     respond: (body, etag = '1') => queue.push(Response.json(body, { headers: { ETag: '"' + etag + '"' } })),
+    // A response as the server sends it, such as a failure.
+    raw: response => queue.push(response),
     async open(target, context) { await view.open(target, context); await flush(); },
     shown: () => $$('.design-screen').map(node => node.dataset.view),
     key(value) { return view.handleKey(new window.KeyboardEvent('keydown', { key: value })); },
@@ -1207,7 +1209,7 @@ async function bench(t, origin, { first = [], prompted = null, board: boardAt = 
     w, stream,
     deliver: (...notices) => { stream.ingest(notices); return flush(); },
     listing: async (changed_at, { fail = false } = {}) => {
-      if (fail) w.ui.respond(new Response(null, { status: 500 }));
+      if (fail) w.ui.raw(new Response(null, { status: 500 }));
       else {
         const next = board({ changed_at });
         if (changed_at === null) delete next.changed_at;
@@ -1333,3 +1335,54 @@ for (const row of MATRIX) {
     });
   }
 }
+
+// ---------------------------------------------------------------- Leaving the question: Later elsewhere, and a picture click's read
+function withLater(notice) {
+  return { ...notice, question: { ...notice.question, snoozed_until: new Date(Date.now() + 3_600_000).toISOString() } };
+}
+
+test('sent to Later elsewhere: a Design the card opened closes; a tile\'s or an address\'s set stays', async t => {
+  for (const origin of ORIGINS) {
+    const a = asked('a', { current: true });
+    const b = await bench(t, origin, { first: [a] });
+    await b.open();
+    assert.equal(b.w.bar('.design-answer-bar').dataset.questionId, 'a', origin);
+    await b.deliver(withLater(a));
+    assert.equal(b.w.control.getSnapshot().snoozed[0].id, 'a', origin);
+    assert.equal(b.w.ui.$('.design-answer').hidden, true, origin);
+    assert.equal(b.w.closed.length, origin === 'card' ? 1 : 0, origin);
+    if (origin !== 'card') assert.deepEqual(b.w.ui.shown(), ['s1', 's2'], origin);
+  }
+});
+
+test('a picture click opens nothing when its question is answered, dismissed, sent to Later or left during the read, or clicked again', async t => {
+  for (const event of ['answered', 'dismissed', 'later', 'left', 'clicked again']) {
+    let w = null;
+    const finishes = [];
+    const a = asked('a', { current: true });
+    const stream = createQuestionNotifications(() => w?.control.update({ notifications: stream.values() }));
+    stream.ingest([a, asked('b', { current: true })]);
+    w = workspace(t, stream.values(), {
+      notificationStore: stream,
+      cc: { notificationList: () => new Promise(resolve => finishes.push(() => resolve({ ok: true, notifications: [a] }))) },
+    });
+    w.control.showQuestion('a');
+    w.card('.nq-shot').click();
+    if (event === 'left') w.control.showQuestion('b');
+    else if (event === 'later') stream.ingest([withLater(a)]);
+    else if (event === 'clicked again') w.card('.nq-shot').click();
+    else stream.ingest([{ ...a, state: event }]);
+    await flush();
+    w.respond();
+    finishes[0]();
+    await flush(16);
+    assert.equal(w.ui.view.owner(), null, event + ': the first click opened nothing');
+    if (event === 'clicked again') {
+      w.respond();
+      finishes[1]();
+      await flush(16);
+      assert.equal(w.ui.view.owner().id, 'a', 'the second click opens Design');
+      assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'a');
+    }
+  }
+});

@@ -924,6 +924,19 @@ function createQuestions(options = {}) {
       { review: item.id, origin: owner.origin, view_ids: owner.ids });
   }
 
+  // A picture click re-reads before it opens Design. Each click holds a token; leaving its question and any
+  // newer click take it back, and after the read the click opens Design only with its token still held, its
+  // question still waiting (not answered, closed or in Later) and still the one the card shows.
+  let designPick = null;
+  function pickDesign(item) {
+    designPick = { id: item.id };
+    return designPick;
+  }
+  function pickStands(pick) {
+    return pick === designPick && view.mode === 'one' && view.id === pick.id &&
+      getSnapshot().list.some(candidate => candidate.id === pick.id && isWaiting(candidate));
+  }
+
   // Design this question's card opened closes with it while Design still shows that board.
   function releaseDesign(onlyId) {
     const owner = options.design?.showing?.()?.owner;
@@ -938,6 +951,7 @@ function createQuestions(options = {}) {
   // Leaving a question (answered, sent to Later, another question, the list, the seat closed) closes
   // the Design opened for it and stops a recording made for it.
   function leaveQuestion(onlyId, keepDesign = false) {
+    if (designPick && (!onlyId || designPick.id === onlyId)) designPick = null;
     forgetSecret(onlyId);
     if (!keepDesign) releaseDesign(onlyId);
     reports.release(onlyId);
@@ -1099,6 +1113,8 @@ function createQuestions(options = {}) {
     designOpen,
     designStep,
     rereadDesign,
+    pickDesign,
+    pickStands,
     latest: latestItem,
     dictation: getDictation,
     claimDictation,
@@ -1630,6 +1646,9 @@ function createQuestions(options = {}) {
     if (Object.prototype.hasOwnProperty.call(next, 'notifications')) { data.notifications = next.notifications; dataOverrides.add('notifications'); }
     if (Object.prototype.hasOwnProperty.call(next, 'sessions')) { data.sessions = next.sessions; dataOverrides.add('sessions'); }
     refresh();
+    // Sent to Later elsewhere: a Design its card opened closes, as a Later from the card closes it.
+    const owner = options.design?.showing?.()?.owner;
+    if (owner?.origin === 'card' && getSnapshot().snoozed.some(item => item.id === owner.id)) leaveQuestion(owner.id);
     return getSnapshot();
   }
 
