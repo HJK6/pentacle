@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
+const { renderAsset } = require('../renderer/asset_render');
 const { createQuestions } = require('../renderer/next/questions');
 const { isVoiceEligible } = require('../renderer/voice_answers_binding');
 
@@ -46,11 +47,15 @@ function notice(extra = {}) {
 
 const flush = async (n = 10) => { for (let i = 0; i < n; i += 1) await new Promise(resolve => setImmediate(resolve)); };
 const until = async (check, ms = 2000) => { const end = Date.now() + ms; while (Date.now() < end) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 5)); } assert.ok(check(), 'timed out waiting'); };
+// Observe the receipt as soon as it appears. Keep it mounted throughout the
+// wait even if the event loop stalls. Teardown clears the dismissal timer.
+const receiptTimeout = 10_000;
+const waitForReceipt = s => until(() => s.$('.next-question-sent-label'), receiptTimeout);
 
 const comment = (id, blockId, body, resolved = false) => ({ comment_id: id, section_id: 'moves', block_id: blockId, body, created_at: '2026-12-15T03:00:00Z', resolved });
 
 // The daemon's asset and comment calls for the one report row, recorded.
-function daemon({ comments = [], assetFails = false, commentsFail = false, holdComments = false } = {}) {
+function daemon({ comments = [], assetFails = false, commentsFail = false, holdComments = false, body = REPORT, projected = false } = {}) {
   const log = [];
   const state = { comments: comments.slice(), seq: 0, assetFails, commentsFail };
   let hold = holdComments ? new Promise(resolve => { state.release = resolve; }) : null;
@@ -60,7 +65,7 @@ function daemon({ comments = [], assetFails = false, commentsFail = false, holdC
     state,
     releaseComments: () => state.release?.(),
     cc: {
-      assetGet: async args => { log.push(['assetGet', args]); row(args); return state.assetFails ? { ok: false, error: 'asset_not_found' } : { ok: true, asset: { asset_id: ASSET, title: REPORT.title, body: REPORT, revision: 1, updated_at: new Date(Date.now() - 12 * 60000).toISOString() } }; },
+      assetGet: async args => { log.push(['assetGet', args]); row(args); return state.assetFails ? { ok: false, error: 'asset_not_found' } : { ok: true, body_projected: projected, asset: { asset_id: ASSET, title: REPORT.title, body, revision: 1, updated_at: new Date(Date.now() - 12 * 60000).toISOString() } }; },
       assetCommentsList: async args => { log.push(['assetCommentsList', args]); row(args); if (state.commentsFail) return { ok: false, error: 'asset_comments_unavailable' }; const snapshot = state.comments.slice(); if (hold) { const wait = hold; hold = null; await wait; } return { ok: true, comments: snapshot }; },
       assetCommentAdd: async args => { log.push(['assetCommentAdd', args]); row(args); state.comments.push(comment(`c${++state.seq}`, args.block_id, args.body)); return { ok: true }; },
       assetCommentEdit: async args => { log.push(['assetCommentEdit', args]); row(args); return { ok: true }; },
@@ -101,14 +106,14 @@ function dictation({ text = 'the dates are wrong', fail = false } = {}) {
   };
 }
 
-function setup(t, { comments, voice = { supported: () => false }, assetFails, commentsFail, holdComments, item = notice(), inventory } = {}) {
+function setup(t, { comments, voice = { supported: () => false }, assetFails, commentsFail, holdComments, item = notice(), inventory, body, projected } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="card"></div><div id="lane"></div></body></html>', { url: 'https://example.test/' });
   const { document, window } = dom.window;
-  const backend = daemon({ comments, assetFails, commentsFail, holdComments });
+  const backend = daemon({ comments, assetFails, commentsFail, holdComments, body, projected });
   const resolves = [];
   const report = seat(document);
   const control = createQuestions({
-    document, notifications: [item], receiptMs: 30, storage: null, dictation: voice, report, inventory,
+    document, notifications: [item], receiptMs: 2 * receiptTimeout, storage: null, dictation: voice, report, inventory,
     cc: { notificationResolve: async (...args) => { resolves.push(args); return { ok: true }; }, ...backend.cc },
   });
   control.mountCard(document.getElementById('card'), { onClose: () => {} });
@@ -191,12 +196,13 @@ test('a report that cannot be read says so in the seat', async t => {
 
 for (const [what, fails, words] of [['the report', 'assetFails', 'The report could not be read.'],
   ['its comments', 'commentsFail', 'The comments on the report could not be read.']]) {
-  test(`when ${what} cannot be read, Reject and Accept stay disabled and the card shows the error with a Retry that re-reads`, async t => {
+  test(`when ${what} cannot be read, the decision stays disabled and the card shows the error with a Retry that re-reads`, async t => {
     const s = setup(t, { [fails]: true });
     await until(() => s.$('#card .nq-report-error') && !s.$('#card .nq-report-error').hidden);
     assert.equal(s.$('#card .nq-report-error-text').textContent, words);
-    assert.deepEqual(footerLabels(s), ['Reject', 'Accept']);
-    for (const name of ['.nq-report-reject', '.nq-report-accept']) {
+    const unknown = fails === 'assetFails';
+    assert.deepEqual(footerLabels(s), unknown ? ['Submit'] : ['Reject', 'Accept']);
+    for (const name of unknown ? ['.nq-report-submit'] : ['.nq-report-reject', '.nq-report-accept']) {
       const control = s.$(`#card ${name}`);
       assert.equal(control.disabled, true, `${name} is disabled`);
       control.click();
@@ -223,10 +229,9 @@ test('Accept answers at once with accept and no text, and the receipt reads Acce
   const s = setup(t);
   await flush();
   s.$('#card .nq-report-accept').click();
-  await flush();
+  await waitForReceipt(s);
   assert.equal(s.resolves.length, 1);
   assert.deepEqual(s.resolves[0][2], { selections: ['accept'], submit: true });
-  await until(() => s.$('.next-question-sent-label'));
   assert.equal(s.$('.next-question-sent-label').textContent, 'Accepted');
   assert.deepEqual(otherAssetCalls(s), []);
 });
@@ -248,9 +253,8 @@ test('Reject opens the reason box; its Reject waits for text, Cancel closes it, 
   s.type(s.$('#card .nq-reject-text'), 'Wrong host in section 2');
   assert.equal(s.$('#card .nq-reject-send').disabled, false);
   s.$('#card .nq-reject-send').click();
-  await flush();
+  await waitForReceipt(s);
   assert.deepEqual(s.resolves[0][2], { selections: ['reject'], custom_text: 'Wrong host in section 2', submit: true });
-  await until(() => s.$('.next-question-sent-label'));
   assert.equal(s.$('.next-question-sent-label').textContent, 'Rejected');
   assert.equal(s.$('.next-question-sent-answer').textContent, 'Wrong host in section 2');
   assert.deepEqual(otherAssetCalls(s), []);
@@ -331,9 +335,8 @@ test('Submit feedback sends the count as text and the receipt reads Feedback sen
     await until(() => s.$('#card .nq-report-feedback'));
     assert.equal(s.$('#card .nq-report-feedback .nq-count').textContent, String(count), 'only unresolved comments count');
     s.$('#card .nq-report-feedback').click();
-    await flush();
+    await waitForReceipt(s);
     assert.deepEqual(s.resolves[0][2], { selections: ['feedback'], custom_text: words, submit: true });
-    await until(() => s.$('.next-question-sent-label'));
     assert.equal(s.$('.next-question-sent-label').textContent, 'Feedback sent');
     assert.equal(s.$('.next-question-sent-answer').textContent, `${words} on the report`);
     assert.deepEqual(otherAssetCalls(s), []);
@@ -499,9 +502,8 @@ test('Reject and Accept wait until the comments are counted, and a comment frame
   assert.equal(s.$('#card .nq-report-accept').disabled, false, 'counted: Accept is ready');
   // A fresh card whose first comment read is held: a comment is made elsewhere while it is held.
   const held = setup(t, { holdComments: true });
-  assert.deepEqual(footerLabels(held), ['Reject', 'Accept']);
-  assert.equal(held.$('#card .nq-report-accept').disabled, true, 'Accept waits while the comments are read');
-  assert.equal(held.$('#card .nq-report-reject').disabled, true, 'Reject waits too');
+  assert.deepEqual(footerLabels(held), ['Submit']);
+  assert.equal(held.$('#card .nq-report-submit').disabled, true, 'no decision before the first report read');
   held.backend.state.comments.push(comment('c-elsewhere', 'b1', 'made on another device'));
   held.control.assetFrame({ type: 'asset.update', session_key: { host: 'fixture', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision: 1 });
   held.backend.releaseComments();
@@ -600,3 +602,71 @@ test('a report that could not be read stays failed through a comment recount tha
   await until(() => s.$('#card .nq-report-error').hidden);
   assert.equal(s.$('#card .nq-report-feedback').disabled, false);
 });
+
+test('Validation C: each projected version 1 document draws alone in each viewer', async t => {
+  const directory = path.join(path.dirname(FIXTURE), 'reports');
+  const files = fs.readdirSync(directory).filter(name => name.endsWith('.v1.json'));
+  assert.equal(files.length, 17);
+  for (const file of files) {
+    const body = fs.readFileSync(path.join(directory, file), 'utf8');
+    const report = JSON.parse(body);
+    assert.equal(report.schema_version, 1);
+    for (const viewer of ['card', 'desktop']) {
+      await t.test(viewer + ' ' + file, async t => {
+        let view;
+        if (viewer === 'card') {
+          const s = setup(t, { body, projected: true });
+          s.$('.nq-report-tile').click();
+          await flush();
+          view = s.report.host.querySelector('.slot-asset-report.is-card');
+          assert.deepEqual(footerLabels(s), ['Reject', 'Accept']);
+        } else {
+          const { window } = new JSDOM();
+          t.after(() => window.close());
+          view = renderAsset(window.document, 'report', body, {
+            classPrefix: 'slot-asset', asset: { asset_key: file, asset_id: file },
+          });
+          window.document.body.append(view);
+        }
+        assert.ok(view);
+        assert.equal(view.querySelector('.slot-asset-report-banner, .slot-asset-report-placeholder, .slot-asset-raw-json-fallback'), null);
+        const sections = [...view.querySelectorAll('.slot-asset-report-section')];
+        assert.deepEqual(sections.map(s => s.id), report.sections.map(s => s.id));
+        for (const [i, section] of report.sections.entries()) {
+          const blocks = [...sections[i].querySelectorAll('.slot-asset-report-block')];
+          assert.deepEqual(blocks.map(b => b.dataset.blockId), section.blocks.map(b => b.id));
+          for (const [j, block] of section.blocks.entries()) {
+            if (block.type === 'table') assert.equal(blocks[j].querySelectorAll('tbody tr').length, block.rows.length);
+          }
+        }
+      });
+    }
+  }
+});
+
+test('21, 33: removing a version 1 report leaves the open viewer and disables both decisions', async t => {
+  const s = setup(t);
+  await openReport(s);
+  await flush();
+  const original = block(s, 'b1');
+  s.control.assetFrame({ type: 'asset.removed', session_key: { stream_id: STREAM }, asset_id: ASSET });
+  await flush();
+  assert.equal(block(s, 'b1'), original);
+  assert.deepEqual(footerLabels(s), ['Reject', 'Accept']);
+  assert.ok(s.$('.nq-report-reject').disabled && s.$('.nq-report-accept').disabled);
+});
+
+for (const [name, body] of [['malformed JSON', '{broken'], ['unknown schema', JSON.stringify({ ...REPORT, schema_version: 9 })]]) {
+  test('21, 33: ' + name + ' keeps the legacy viewer fallback and answer controls', async t => {
+    const s = setup(t, { body });
+    s.$('.nq-report-tile').click();
+    await flush();
+    if (name === 'malformed JSON') assert.equal(s.$('.slot-asset-raw-json-fallback pre').textContent, body);
+    else assert.match(s.$('.slot-asset-report-banner').textContent, /schema 9/);
+    assert.deepEqual(footerLabels(s), ['Reject', 'Accept']);
+    assert.equal(s.$('.nq-report-reject').disabled, false);
+    s.$('.nq-report-accept').click();
+    await flush();
+    assert.deepEqual(s.resolves[0][2], { selections: ['accept'], submit: true });
+  });
+}

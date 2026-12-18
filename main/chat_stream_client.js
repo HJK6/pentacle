@@ -110,6 +110,7 @@ function assetMessage(type, args) {
   if (a.session_name !== undefined) payload.session_name = a.session_name;
   if (a.sessionName !== undefined) payload.session_name = a.sessionName;
   if (a.asset_id !== undefined) payload.asset_id = a.asset_id;
+  if (a.expected_revision !== undefined) payload.expected_revision = a.expected_revision;
   if (a.assetId !== undefined) payload.asset_id = a.assetId;
   if (a.spec_id !== undefined) payload.spec_id = a.spec_id;
   if (a.specId !== undefined) payload.spec_id = a.specId;
@@ -1233,6 +1234,9 @@ try {
 
   assetGet(args) {
     const payload = assetMessage('asset.get', args);
+    if (args?.report_schema === 2) {
+      Object.assign(payload, { report_schema: 2, client_name: args.client_name, client_build: args.client_build });
+    }
     return this.sendCommand(payload, 'asset', { timeoutMs: this._assetRpcTimeoutMs });
   }
 
@@ -1242,10 +1246,20 @@ try {
     return this.sendCommand(payload, 'asset', { timeoutMs: this._assetRpcTimeoutMs });
   }
 
+  assetSectionAccept(args) {
+    const payload = assetMessage('asset.section.accept', args);
+    return this.sendCommand({ ...payload, section_id: args.section_id, accepted: args.accepted }, 'asset');
+  }
+
+  assetReviewSubmit(args) {
+    const payload = assetMessage('asset.review.submit', args);
+    return this.sendCommand({ ...payload, question_id: args.question_id, submit_id: args.submit_id }, 'asset');
+  }
+
   assetCommentAdd(args) {
     const a = args && typeof args === 'object' ? args : {};
     const payload = assetMessage('asset.comment.add', a);
-    for (const key of ['section_id', 'block_id', 'run_index', 'excerpt', 'body', 'author', 'parent_comment_id', 'comment_id']) {
+    for (const key of ['section_id', 'block_id', 'part', 'run_index', 'excerpt', 'body', 'author', 'parent_comment_id', 'comment_id']) {
       if (a[key] !== undefined) payload[key] = a[key];
     }
     return this.sendCommand(payload, 'asset');

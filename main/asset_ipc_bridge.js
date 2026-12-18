@@ -35,6 +35,8 @@ function registerAssetIpcHandlers(ipcMain, chatStreamClient, normalizeError = de
   });
   for (const [channel, method] of [
     ['chat-stream:asset-comments-list', 'assetCommentsList'],
+    ['chat-stream:asset-section-accept', 'assetSectionAccept'],
+    ['chat-stream:asset-review-submit', 'assetReviewSubmit'],
     ['chat-stream:asset-comment-add', 'assetCommentAdd'],
     ['chat-stream:asset-comment-edit', 'assetCommentEdit'],
     ['chat-stream:asset-comment-delete', 'assetCommentDelete'],

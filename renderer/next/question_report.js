@@ -4,16 +4,14 @@ const { icon, make } = require('./question_blocks');
 const voice = require('./question_voice');
 const { relativeTime } = require('./design_viewer');
 
-// A report to review on its card (review, subkind report): the report as one tile that opens it beside
-// the card, then Reject and Accept, or, once the publication has comments, one Submit feedback with
-// their number. Reject asks why in a box on the card; the reason and every comment can be spoken, with
-// the chat composer's recording panel, and are sent as said.
+// The tile and recording controls are shared. A version 2 card submits the
+// daemon's staged review. All other stored bodies keep the legacy answer path.
 function mountReport(api, form, item, card, current) {
   const { doc } = api;
   const draft = current.draft;
   const report = card.report;
   const reports = api.reports;
-  api.trackReport(item.id);
+  api.trackReport(item.id, report);
 
   // ---- the tile
   const tile = make(doc, 'button', 'nq-report-tile', form);
@@ -30,7 +28,12 @@ function mountReport(api, form, item, card, current) {
     api.reportOpened(item);
   });
 
-  // ---- a failed read: Reject and Accept stay disabled, and the card says so with a Retry that reads again
+  const counts = make(doc, 'div', 'nq-report-counts', form);
+  const receipt = make(doc, 'div', 'nq-report-sent', form);
+  const writeError = make(doc, 'div', 'nq-feedback-error', form);
+  writeError.setAttribute('role', 'alert');
+
+  // Neither answer path is available until the report format is known.
   const readError = make(doc, 'div', 'nq-report-error', form);
   readError.setAttribute('role', 'alert');
   readError.hidden = true;
@@ -41,7 +44,22 @@ function mountReport(api, form, item, card, current) {
 
   // Reject and Accept (or Submit feedback) wait until the comments on this publication are counted, and
   // stay disabled while the report or its comments could not be read.
-  const undecided = () => { const info = reports.info(report); return info.unresolved === null || !!info.error; };
+  function done(review) {
+    return review && !review.left && !review.unsent.accepts && !review.unsent.entries;
+  }
+  function undecided() {
+    const info = reports.info(report);
+    if (!info.asset || info.error) return true;
+    if (!info.v2) return info.unresolved === null;
+    const review = info.review;
+    return !!info.writing || !review || review.revision !== report.revision ||
+      (review.left > 0 && !review.unsent.accepts && !review.unsent.entries);
+  }
+  async function submit() {
+    if (undecided() || !reports.info(report).v2 || api.isBlocked(item)) return;
+    const result = await reports.submit(report, item.notification.question.question_id);
+    if (result && result.outcome !== 'partial') api.reportSent(item, result.outcome, report.title);
+  }
 
   // ---- the reason box: draft.reject = { text, phase, error, levels, durationMs, seq } while open
   const isCurrent = rec => draft.reject === rec;
@@ -83,7 +101,7 @@ function mountReport(api, form, item, card, current) {
   });
 
   function openReject() {
-    if (undecided()) return;
+    if (undecided() || reports.info(report).v2) return;
     draft.reject = { text: '', phase: 'idle', error: '', levels: [], durationMs: 0, seq: 0 };
     api.syncForms(item.id);
     reason.focus?.();
@@ -185,10 +203,14 @@ function mountReport(api, form, item, card, current) {
 
   return {
     mountReject(parent) { parent.appendChild(rejectHost); },
-    // The footer's buttons: Reject and Accept, or Submit feedback with the count while there are comments.
+    // The card itself does not name the format. Start with a disabled Submit.
     footer(button) {
-      const count = reports.info(report).unresolved || 0;
-      const decide = choice => { if (!undecided()) void api.send(item, false, reportAnswer(choice)); };
+      const info = reports.info(report);
+      if (info.v2 !== false) {
+        return button(done(info.review) ? 'Done' : 'Submit', 'next-question-send nq-primary nq-report-submit', submit);
+      }
+      const count = info.unresolved || 0;
+      const decide = choice => { if (!undecided() && !reports.info(report).v2) void api.send(item, false, reportAnswer(choice)); };
       if (count > 0) {
         const send = button('', 'next-question-send nq-primary nq-report-feedback', () => decide('feedback'));
         send.append(make(doc, 'span', '', null, 'Submit feedback'), make(doc, 'span', 'nq-count', null, String(count)));
@@ -201,6 +223,7 @@ function mountReport(api, form, item, card, current) {
     },
     footerKey: () => {
       const info = reports.info(report);
+      if (info.v2 !== false) return done(info.review) ? 'done' : 'submit';
       const count = info.unresolved || 0;
       return count > 0 ? `feedback:${count}` : info.unresolved === null && !info.error ? 'counting' : 'decide';
     },
@@ -209,17 +232,34 @@ function mountReport(api, form, item, card, current) {
     paint() {
       const info = reports.info(report);
       // A comment made while the reason box is open turns the answer into Submit feedback: the box closes.
-      if ((info.unresolved || 0) > 0 && draft.reject) { void cancelReject(); return; }
+      if ((info.v2 || (info.unresolved || 0) > 0) && draft.reject) { void cancelReject(); return; }
       const age = info.asset?.updated_at ? relativeTime(info.asset.updated_at, Date.now()) : '';
-      meta.textContent = age ? `Report · ${age}` : 'Report';
+      meta.textContent = info.v2 ? `Report · revision ${report.revision}` : age ? `Report · ${age}` : 'Report';
+      chip.hidden = !!info.v2;
+      const review = info.review;
+      counts.hidden = !review;
+      const comments = n => `${n} comment${n === 1 ? '' : 's'}`;
+      if (review) counts.replaceChildren(
+        make(doc, 'span', '', null, `${review.unsent.accepts} accepted`),
+        make(doc, 'span', '', null, comments(review.unsent.entries)),
+        make(doc, 'span', '', null, `${review.left} left`),
+      );
+      const sent = info.receipt;
+      receipt.hidden = !sent;
+      if (sent) receipt.textContent = `Sent to ${reports.authorName(report.stream_id)} · ${sent.accepted} accepted · ${comments(sent.comments)} · ${sent.left} left`;
+      writeError.textContent = info.v2 && info.asset?.revision !== report.revision
+        ? 'This publication is read-only. Open its new card to review it.' : info.writeError || '';
+      writeError.hidden = !writeError.textContent;
       const open = reports.showing(report);
       chip.replaceChildren(icon(doc, 'expand', 12), open ? 'Open beside' : 'Open report');
       tile.classList.toggle('is-open', open);
       tile.setAttribute('aria-label', `${report.title}, ${open ? 'open beside' : 'open report'}`);
       readError.hidden = !info.error;
       readErrorText.textContent = info.failed === 'comments' ? 'The comments on the report could not be read.' : 'The report could not be read.';
+      if (info.failed === 'review') readErrorText.textContent = 'The review could not be read.';
       retry.dataset.paintDisabled = String(!!info.loading);
       const rec = draft.reject;
+      if (info.v2) rejectHost.remove();
       rejectHost.hidden = !rec;
       if (rec) {
         const recording = voice.live(rec);

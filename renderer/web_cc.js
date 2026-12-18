@@ -422,6 +422,8 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     }),
     notificationCreate: (args) => call('chat-stream:notification-create', args || {}),
     assetList: (args) => call('chat-stream:asset-list', args || null),
+    assetSectionAccept: (args) => call('chat-stream:asset-section-accept', args || {}),
+    assetReviewSubmit: (args) => call('chat-stream:asset-review-submit', args || {}),
     assetGet: (args) => call('chat-stream:asset-get', args || {}),
     assetCommentsList: (args) => call('chat-stream:asset-comments-list', args || {}),
     assetCommentAdd: (args) => call('chat-stream:asset-comment-add', args || {}),
