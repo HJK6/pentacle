@@ -66,7 +66,8 @@ async function journey(root) {
     const row = prompt('list', '--limit', '2000').questions.find(q => q.question_id === id);
     assert.equal(row.state, 'open');
     assert.equal(row.envelope.card.design.revision_id, ids[name]);
-    assert.equal(row.envelope.card.design.current, true);
+    // Only the delivered notification gets the daemon's selection check.
+    assert.equal(result.notification.question.card.design.current, true, 'daemon sees fixture selection');
     check('ask ' + name, expected);
     return id;
   };
@@ -89,5 +90,5 @@ async function journey(root) {
   console.log(JSON.stringify(steps));
 }
 
-if (require.main === module) journey(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
+if (require.main === module) journey(process.argv[2]).catch(error => { console.error(error.stack); process.exitCode = 1; });
 module.exports = { scenario };
