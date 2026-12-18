@@ -70,18 +70,27 @@ test('22–25, 29, 31, 36: outline, checks, partial Submit and the same card ins
   assert.equal(all('.rv-row').length, 18);
   assert.equal(all('.rv-group').length, 3);
   assert.equal(all('.rv-dot').length, 7);
+  assert.equal($('.rv-progress b').textContent, '0 of 7');
   assert.match($('.rv-row').textContent, /Plan.*This week.*Raise the limit/);
   assert.match($('.rv-title').textContent, /Build fleet.*fixture.*Revision 1.*4m ago/);
   assert.equal($('.rv-body'), null);
   await click(pool + '.rv-toggle');
+  assert.equal($('.rv-change span').textContent, 'Workers');
+  assert.equal($('.rv-change s').textContent, '4');
+  assert.equal($('.rv-change s').nextSibling.textContent, ' → ');
+  assert.equal($('.rv-change b').textContent, '6');
+  assert.equal($('.rv-fact').textContent, 'OwnerBuild team');
   await click(metrics + '.rv-toggle');
   assert.equal(all('.rv-body').length, 1);
   await click(metrics + '.rv-toggle');
   assert.equal($('.rv-body'), null);
   await click(pool + '.rv-check');
   assert.equal($(pool + '.rv-check').getAttribute('aria-pressed'), 'true');
+  assert.equal($(pool + '.rv-dot'), null);
+  assert.equal($('.rv-progress b').textContent, '1 of 7');
   await click(pool + '.rv-check');
   assert.equal(state.review.accepts.length, 0);
+  assert.ok($(pool + '.rv-dot'));
   await click(pool + '.rv-check');
   await click('article .nq-report-submit');
   assert.match($('.nq-report-sent').textContent, /Sent to .*1 accepted.*6 left/);
@@ -114,6 +123,7 @@ test('25–28: selection, dismissal, report, section and part notes, counts and 
   await add('.rv-title', 'Overall');
   assert.equal($('.rv-title + .rv-notes .rv-note').textContent.includes('Overall'), true);
   await add(pool + '.rv-comment', 'Section');
+  assert.equal($(pool + '.rv-dot'), null);
   await add('[data-block-id="notes"] [data-part="0"]', 'Owner?');
   await add('[data-block-id="steps"] [data-part="1"]', 'Queue?');
   await add('[data-block-id="steps"] [data-part="1"]', 'Again');
@@ -125,8 +135,12 @@ test('25–28: selection, dismissal, report, section and part notes, counts and 
   assert.equal($(pool + '.rv-comment').textContent, '5');
   await click('.rv-body [aria-label="Delete"]');
   assert.equal($(pool + '.rv-comment').textContent, '4');
+  await click(metrics + '.rv-check');
+  const counts = () => all('.nq-report-counts span').map(el => el.textContent);
+  assert.deepEqual(counts(), ['1 accepted', '5 comments', '5 left']);
   await click('.nq-report-submit');
-  assert.ok($(pool + '.rv-comment.sent'));
+  assert.deepEqual(counts(), ['0 accepted', '0 comments', '5 left']);
+  assert.equal($(pool + '.rv-comment.sent').textContent, '4');
   assert.equal($('[aria-label="Delete"]'), null);
   await click(pool + '.rv-comment');
   $('.rv-box textarea').value = 'Keep';
@@ -217,7 +231,9 @@ test('34, 35: all charts and table types, stable numeric order, nulls last, publ
   const { $, all, click, state, open, add } = await setup(t, data);
   await open();
   await click(metrics + '.rv-toggle');
-  assert.equal(all('.rv-stat').length, 4);
+  assert.deepEqual(all('.rv-stat').map(tile => [...tile.children].map(el => el.textContent)),
+    [['42', '+2', 'Jobs'], ['4', 'workers'], ['8', 'waiting'], ['3', 'regions']]);
+  assert.ok($('.rv-stat .up'));
   assert.match($('.rv-line').textContent, /-1,234.57 s/);
   assert.equal(all('.rv-line circle').length, 4);
   assert.equal(all('.rv-line [stroke-dasharray]').length, 1);
@@ -293,4 +309,111 @@ test('29: Next from an unasked row follows outline order, wraps to intro and nev
   assert.equal($('.rv-body'), null);
   assert.ok($('.rv-title + .rv-notes .rv-resolve'));
   assert.equal(state.log.some(([name]) => name === 'assetSectionAccept'), false);
+});
+
+test('26: typed words and their target survive another part, a row change, Next and Escape', async t => {
+  const data = publication(2);
+  data.review.comments = [structuredClone(answer)];
+  const { $, open, click, key, state } = await setup(t, data);
+  await open();
+  await click(pool + '.rv-toggle');
+  await click('.rv-fact');
+  const field = $('.rv-box textarea');
+  field.value = 'Keep this on the owner';
+  for (const selector of ['.rv-change', metrics + '.rv-toggle', '.rv-rest', pool + '.rv-toggle']) {
+    await click(selector);
+    assert.equal($('.rv-box textarea'), field);
+    assert.equal(field.value, 'Keep this on the owner');
+    if (selector === '.rv-rest') assert.ok($('[data-section-id="region0"] .rv-body'));
+  }
+  assert.ok($('.rv-fact.is-picked'));
+  await key('Escape');
+  assert.equal($('.rv-box textarea'), field);
+  await key('Enter');
+  const saved = state.review.comments.at(-1);
+  assert.deepEqual([saved.block_id, saved.part, saved.text], ['notes', 0, 'Keep this on the owner']);
+});
+
+for (const arrival of ['Next', 'update', 'sort']) {
+  test('25, 29, 35: reveal a hidden table thread on ' + arrival, async t => {
+    const data = publication(2);
+    const body = JSON.parse(data.asset.body);
+    const table = body.sections[1].blocks.at(-1);
+    for (let i = 0; i < 20; i++) table.rows.push([['Extra'], 100 + i, null, null]);
+    data.asset.body = JSON.stringify(body);
+    const part = arrival === 'sort' ? 2 : 22;
+    const note = { ...answer, section_id: 'metrics', block_id: table.id, part };
+    if (arrival !== 'update') data.review.comments = [note];
+    const { $, all, open, click, frame, state } = await setup(t, data);
+    await open();
+    await click(pool + '.rv-toggle');
+    if (arrival === 'Next') await click('.rv-rest');
+    else {
+      await click(metrics + '.rv-toggle');
+      assert.equal(all('tbody tr[data-part]').length, 20);
+      if (arrival === 'sort') {
+        await click('th:nth-child(2) button');
+        await click('th:nth-child(2) button');
+      } else {
+        state.review.comments = [note];
+        await frame();
+      }
+    }
+    assert.equal($(metrics + '.rv-comment.wait').textContent, '1');
+    assert.equal(all('tbody tr[data-part]').length, 23);
+    assert.equal($('.rv-more'), null);
+    assert.ok($('tr[data-part="' + part + '"] + tr .rv-answer'));
+  });
+}
+
+test('22, 30, 31: use known seat names and fall back to stream IDs without another read', async t => {
+  const data = publication(2);
+  data.review.comments = [structuredClone(answer)];
+  const { $, open, click, state, control } = await setup(t, data);
+  await open();
+  await click('.rv-rest');
+  await click(metrics + '.rv-check');
+  await click('.nq-report-submit');
+  const reads = state.log.length;
+  assert.ok($('.rv-meta').textContent.startsWith(data.asset.stream_id));
+  assert.ok($('.nq-report-sent').textContent.startsWith('Sent to ' + data.asset.stream_id));
+  assert.equal($('.rv-answer b').textContent, 'fixture:author');
+  control.update({ sessions: [
+    { stream_id: data.asset.stream_id, display_name: 'Fleet lead' },
+    { stream_id: 'fixture:author', display_name: 'Build lead' },
+  ] });
+  assert.ok($('.rv-meta').textContent.startsWith('Fleet lead'));
+  assert.ok($('.nq-report-sent').textContent.startsWith('Sent to Fleet lead'));
+  assert.equal($('.rv-answer b').textContent, 'Build lead');
+  assert.equal(state.log.length, reads);
+});
+
+test('29: progress uses the returned left count and disappears when nothing is asked', async t => {
+  const { $, open, frame, state } = await setup(t);
+  await open();
+  state.review.left = 3;
+  await frame();
+  assert.equal($('.rv-progress b').textContent, '4 of 7');
+  Object.assign(state.review, { asked: [], left: 0 });
+  await frame();
+  assert.equal($('.rv-progress'), null);
+  assert.equal($('.nq-report-submit').textContent, 'Done');
+});
+
+test('33: refused writes show plain sentences and log the code', async t => {
+  const { $, open, click, state, window } = await setup(t);
+  await open();
+  const warn = t.mock.method(console, 'warn', () => {});
+  for (const [code, message] of [
+    ['report_card_missing', 'This card is no longer open.'],
+    ['report_stale', 'This report has a newer version.'],
+    ['comment_sent', 'This comment has already been sent.'],
+    ['unexpected_code', 'The review could not be saved. Try again.'],
+  ]) {
+    state.failWrite = code;
+    await click(pool + '.rv-check');
+    assert.equal($('main .nq-feedback-error:not([hidden])').textContent, message);
+    assert.equal(window.document.body.textContent.includes(code), false);
+    assert.equal(warn.mock.calls.at(-1).arguments.at(-1), code);
+  }
 });

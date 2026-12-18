@@ -8,7 +8,7 @@ const anchorId = ({ section_id, block_id, part }) => JSON.stringify([section_id,
 
 // One viewer per publication. A review update replaces the marks and threads in place,
 // keeping the open section, table order and active text or recording.
-function createReportReview({ doc, host, asset, author, composer, write }) {
+function createReportReview({ doc, host, asset, author, authorName, composer, write }) {
   const report = asset.body;
   const root = make(doc, 'div', 'rv-review');
   host.replaceChildren(root);
@@ -52,6 +52,12 @@ function createReportReview({ doc, host, asset, author, composer, write }) {
 
   function compose(anchor, parentId) {
     if (readOnly) return;
+    // A press elsewhere must not discard or retarget a draft.
+    if (box && (box.field.value || box.sending)) {
+      box.field.focus({ preventScroll: true });
+      box.wrap.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
     closeBox();
     const { target, notes, address } = anchor;
     const wrap = make(doc, 'div', 'rv-compose', notes);
@@ -61,7 +67,7 @@ function createReportReview({ doc, host, asset, author, composer, write }) {
     field.placeholder = 'Comment';
     field.setAttribute('aria-label', 'Comment');
     const submit = button(form, 'rv-send', 'Add', send, 'up');
-    const current = box = { wrap, field, target, parentId, addressSection: address.section_id, id: anchorId(address) };
+    const current = box = { wrap, field, target, parentId, address, id: anchorId(address) };
     async function add(body) {
       if (current !== box || !body || current.sending || readOnly) return;
       current.sending = true;
@@ -123,7 +129,8 @@ function createReportReview({ doc, host, asset, author, composer, write }) {
       if (reply) {
         const mine = item.author === 'operator';
         line.className = mine ? 'rv-response' : 'rv-answer';
-        make(doc, 'b', '', line, mine ? 'You' : item.author);
+        const name = make(doc, 'b', '', line, mine ? 'You' : authorName(item.author));
+        if (!mine) name.dataset.author = item.author;
       }
       line.append(item.text);
       if (item.sent_revision == null && !readOnly) {
@@ -153,7 +160,6 @@ function createReportReview({ doc, host, asset, author, composer, write }) {
   }
 
   function toggle(id) {
-    if (box && box.addressSection !== 'intro' && openId !== id) closeBox();
     openId = id;
     draw();
   }
@@ -209,6 +215,21 @@ function createReportReview({ doc, host, asset, author, composer, write }) {
   }
 
   function paint() {
+    // The first 20 depend on the current sort. Incoming replies can also
+    // uncover a row while the table is already open.
+    let expanded = false;
+    function reveal(address) {
+      const { section_id, block_id, part } = address;
+      const table = tables.get(block_id);
+      if (!table || table.all || part == null) return;
+      if (anchors.has(anchorId({ section_id, block_id })) && !anchors.has(anchorId(address))) {
+        table.all = true;
+        expanded = true;
+      }
+    }
+    review.comments.forEach(reveal);
+    if (box) reveal(box.address);
+    if (expanded) return draw();
     const asked = new Map(review.asked.map(a => [a.section_id, a.state]));
     const accepted = new Map(review.accepts.map(a => [a.section_id, a]));
     const bySection = new Map();
@@ -216,7 +237,7 @@ function createReportReview({ doc, host, asset, author, composer, write }) {
       if (!bySection.has(note.section_id)) bySection.set(note.section_id, []);
       bySection.get(note.section_id).push(note);
     }
-    progress(root.querySelector('.rv-progress'), review.comments.some(c => c.waits_on === 'operator'));
+    if (review.asked.length) progress(root.querySelector('.rv-progress'), review.comments.some(c => c.waits_on === 'operator'));
     for (const [id, el] of rows) {
       const head = el.querySelector('.rv-head');
       head.querySelector('.rv-dot')?.remove();
@@ -241,10 +262,12 @@ function createReportReview({ doc, host, asset, author, composer, write }) {
     }
     if (box) {
       const spot = anchors.get(box.id);
-      if (!spot || readOnly || (box.parentId && !review.comments.some(n => n.comment_id === box.parentId))) closeBox();
+      // Keep the same field beneath its own header while its row is folded.
+      const row = rows.get(box.address.section_id);
+      if ((!spot && !row) || readOnly || (box.parentId && !review.comments.some(n => n.comment_id === box.parentId))) closeBox();
       else {
-        spot.notes.append(box.wrap);
-        box.target = spot.target;
+        (spot?.notes || row).append(box.wrap);
+        box.target = spot?.target || row.querySelector('.rv-head');
         box.target.classList.add('is-picked');
         if (active === box.field) active.focus({ preventScroll: true });
       }
@@ -258,10 +281,12 @@ function createReportReview({ doc, host, asset, author, composer, write }) {
     const title = make(doc, 'div', 'rv-title', root);
     make(doc, 'h2', '', title, report.title);
     const age = asset.updated_at && relativeTime(asset.updated_at, Date.now());
-    make(doc, 'div', 'rv-meta', title, [author, 'Revision ' + asset.revision, age].filter(Boolean).join('  ·  '));
+    const meta = make(doc, 'div', 'rv-meta', title);
+    make(doc, 'span', '', meta, authorName(author)).dataset.author = author;
+    meta.append('  ·  Revision ' + asset.revision + (age ? '  ·  ' + age : ''));
     anchor(title, { section_id: 'intro' });
     blocks(root, 'intro', report.intro || []);
-    make(doc, 'div', 'rv-progress', root);
+    if (review.asked.length) make(doc, 'div', 'rv-progress', root);
     let group;
     for (const section of report.sections) {
       if (section.group && group !== section.group) make(doc, 'h3', 'rv-group', root, section.group);
@@ -273,11 +298,17 @@ function createReportReview({ doc, host, asset, author, composer, write }) {
 
   return {
     revision: asset.revision,
+    refreshNames() {
+      for (const el of root.querySelectorAll('[data-author]')) {
+        const name = authorName(el.dataset.author);
+        if (el.textContent !== name) el.textContent = name;
+      }
+    },
     update(next, locked) {
       review = next;
       readOnly = locked;
       root.classList.toggle('is-locked', locked);
-      if (root.firstChild) paint();
+      if (root.firstChild && Boolean(root.querySelector('.rv-progress')) === Boolean(review.asked.length)) paint();
       else draw();
     },
     dispose() {

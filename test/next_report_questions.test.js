@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
+const { renderAsset } = require('../renderer/asset_render');
 const { createQuestions } = require('../renderer/next/questions');
 const { isVoiceEligible } = require('../renderer/voice_answers_binding');
 
@@ -50,7 +51,7 @@ const until = async (check, ms = 2000) => { const end = Date.now() + ms; while (
 const comment = (id, blockId, body, resolved = false) => ({ comment_id: id, section_id: 'moves', block_id: blockId, body, created_at: '2026-12-15T03:00:00Z', resolved });
 
 // The daemon's asset and comment calls for the one report row, recorded.
-function daemon({ comments = [], assetFails = false, commentsFail = false, holdComments = false } = {}) {
+function daemon({ comments = [], assetFails = false, commentsFail = false, holdComments = false, body = REPORT, projected = false } = {}) {
   const log = [];
   const state = { comments: comments.slice(), seq: 0, assetFails, commentsFail };
   let hold = holdComments ? new Promise(resolve => { state.release = resolve; }) : null;
@@ -60,7 +61,7 @@ function daemon({ comments = [], assetFails = false, commentsFail = false, holdC
     state,
     releaseComments: () => state.release?.(),
     cc: {
-      assetGet: async args => { log.push(['assetGet', args]); row(args); return state.assetFails ? { ok: false, error: 'asset_not_found' } : { ok: true, asset: { asset_id: ASSET, title: REPORT.title, body: REPORT, revision: 1, updated_at: new Date(Date.now() - 12 * 60000).toISOString() } }; },
+      assetGet: async args => { log.push(['assetGet', args]); row(args); return state.assetFails ? { ok: false, error: 'asset_not_found' } : { ok: true, body_projected: projected, asset: { asset_id: ASSET, title: REPORT.title, body, revision: 1, updated_at: new Date(Date.now() - 12 * 60000).toISOString() } }; },
       assetCommentsList: async args => { log.push(['assetCommentsList', args]); row(args); if (state.commentsFail) return { ok: false, error: 'asset_comments_unavailable' }; const snapshot = state.comments.slice(); if (hold) { const wait = hold; hold = null; await wait; } return { ok: true, comments: snapshot }; },
       assetCommentAdd: async args => { log.push(['assetCommentAdd', args]); row(args); state.comments.push(comment(`c${++state.seq}`, args.block_id, args.body)); return { ok: true }; },
       assetCommentEdit: async args => { log.push(['assetCommentEdit', args]); row(args); return { ok: true }; },
@@ -101,10 +102,10 @@ function dictation({ text = 'the dates are wrong', fail = false } = {}) {
   };
 }
 
-function setup(t, { comments, voice = { supported: () => false }, assetFails, commentsFail, holdComments, item = notice(), inventory } = {}) {
+function setup(t, { comments, voice = { supported: () => false }, assetFails, commentsFail, holdComments, item = notice(), inventory, body, projected } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="card"></div><div id="lane"></div></body></html>', { url: 'https://example.test/' });
   const { document, window } = dom.window;
-  const backend = daemon({ comments, assetFails, commentsFail, holdComments });
+  const backend = daemon({ comments, assetFails, commentsFail, holdComments, body, projected });
   const resolves = [];
   const report = seat(document);
   const control = createQuestions({
@@ -600,3 +601,71 @@ test('a report that could not be read stays failed through a comment recount tha
   await until(() => s.$('#card .nq-report-error').hidden);
   assert.equal(s.$('#card .nq-report-feedback').disabled, false);
 });
+
+test('Validation C: each projected version 1 document draws alone in each viewer', async t => {
+  const directory = path.join(path.dirname(FIXTURE), 'reports');
+  const files = fs.readdirSync(directory).filter(name => name.endsWith('.v1.json'));
+  assert.equal(files.length, 17);
+  for (const file of files) {
+    const body = fs.readFileSync(path.join(directory, file), 'utf8');
+    const report = JSON.parse(body);
+    assert.equal(report.schema_version, 1);
+    for (const viewer of ['card', 'desktop']) {
+      await t.test(viewer + ' ' + file, async t => {
+        let view;
+        if (viewer === 'card') {
+          const s = setup(t, { body, projected: true });
+          s.$('.nq-report-tile').click();
+          await flush();
+          view = s.report.host.querySelector('.slot-asset-report.is-card');
+          assert.deepEqual(footerLabels(s), ['Reject', 'Accept']);
+        } else {
+          const { window } = new JSDOM();
+          t.after(() => window.close());
+          view = renderAsset(window.document, 'report', body, {
+            classPrefix: 'slot-asset', asset: { asset_key: file, asset_id: file },
+          });
+          window.document.body.append(view);
+        }
+        assert.ok(view);
+        assert.equal(view.querySelector('.slot-asset-report-banner, .slot-asset-report-placeholder, .slot-asset-raw-json-fallback'), null);
+        const sections = [...view.querySelectorAll('.slot-asset-report-section')];
+        assert.deepEqual(sections.map(s => s.id), report.sections.map(s => s.id));
+        for (const [i, section] of report.sections.entries()) {
+          const blocks = [...sections[i].querySelectorAll('.slot-asset-report-block')];
+          assert.deepEqual(blocks.map(b => b.dataset.blockId), section.blocks.map(b => b.id));
+          for (const [j, block] of section.blocks.entries()) {
+            if (block.type === 'table') assert.equal(blocks[j].querySelectorAll('tbody tr').length, block.rows.length);
+          }
+        }
+      });
+    }
+  }
+});
+
+test('21, 33: removing a version 1 report leaves the open viewer and disables both decisions', async t => {
+  const s = setup(t);
+  await openReport(s);
+  await flush();
+  const original = block(s, 'b1');
+  s.control.assetFrame({ type: 'asset.removed', session_key: { stream_id: STREAM }, asset_id: ASSET });
+  await flush();
+  assert.equal(block(s, 'b1'), original);
+  assert.deepEqual(footerLabels(s), ['Reject', 'Accept']);
+  assert.ok(s.$('.nq-report-reject').disabled && s.$('.nq-report-accept').disabled);
+});
+
+for (const [name, body] of [['malformed JSON', '{broken'], ['unknown schema', JSON.stringify({ ...REPORT, schema_version: 9 })]]) {
+  test('21, 33: ' + name + ' keeps the legacy viewer fallback and answer controls', async t => {
+    const s = setup(t, { body });
+    s.$('.nq-report-tile').click();
+    await flush();
+    if (name === 'malformed JSON') assert.equal(s.$('.slot-asset-raw-json-fallback pre').textContent, body);
+    else assert.match(s.$('.slot-asset-report-banner').textContent, /schema 9/);
+    assert.deepEqual(footerLabels(s), ['Reject', 'Accept']);
+    assert.equal(s.$('.nq-report-reject').disabled, false);
+    s.$('.nq-report-accept').click();
+    await flush();
+    assert.deepEqual(s.resolves[0][2], { selections: ['accept'], submit: true });
+  });
+}

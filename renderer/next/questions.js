@@ -1015,6 +1015,7 @@ function createQuestions(options = {}) {
   // The report a report review card opens beside it, in the dashboard seat (options.report).
   const reportCards = new Map();
   const reports = createQuestionReports({ cc, doc, seat: options.report, buildId: options.buildId,
+    authorName: id => text(asArray(data.sessions).find(s => s?.stream_id === id)?.display_name) || id,
     onChange: () => { for (const id of reportCards.keys()) syncForms(id); } });
 
   // The report pane's head: where the question comes from and the report's age.
@@ -1665,7 +1666,11 @@ function createQuestions(options = {}) {
     const wasLater = owner && questionPlace(owner.id) === 'later';
     if (Object.prototype.hasOwnProperty.call(next, 'inventory')) { data.inventory = next.inventory; dataOverrides.add('inventory'); }
     if (Object.prototype.hasOwnProperty.call(next, 'notifications')) { data.notifications = next.notifications; dataOverrides.add('notifications'); }
-    if (Object.prototype.hasOwnProperty.call(next, 'sessions')) { data.sessions = next.sessions; dataOverrides.add('sessions'); }
+    if (Object.prototype.hasOwnProperty.call(next, 'sessions')) {
+      data.sessions = next.sessions;
+      dataOverrides.add('sessions');
+      reports.refreshNames();
+    }
     refresh();
     // Sent to Later elsewhere: a Design its card opened closes, as a Later from the card closes it. A card
     // already in Later when it opened Design keeps it.

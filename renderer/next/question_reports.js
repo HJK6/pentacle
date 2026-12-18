@@ -3,10 +3,48 @@
 const { createReportReview } = require('./report_review');
 const { renderReport, updateComments } = require('../report_render');
 
+const refusals = {
+  asset_invalid: 'The report or request is invalid.',
+  asset_body_too_large: 'This report is too large.',
+  report_projection_too_large: 'This report is too large for the older viewer.',
+  report_schema_off: 'Publishing this report format is disabled.',
+  report_schema_downgrade: 'This report cannot return to an older format.',
+  report_producer_immutable: 'This report cannot be replaced.',
+  report_changed_unmarked: 'The author must mark the changed sections.',
+  asset_not_found: 'This report is no longer available.',
+  asset_unauthorized: 'You do not have access to this report.',
+  asset_spec_ambiguous: 'More than one report matches this request.',
+  report_version_1: 'This report uses the older review controls.',
+  review_operator_only: 'Only the operator can review this report.',
+  report_needs_new_client: 'Update the app to review this report.',
+  report_stale: 'This report has a newer version.',
+  report_card_missing: 'This card is no longer open.',
+  comment_anchor_invalid: 'This part of the report is no longer available.',
+  comment_parent_invalid: 'This comment cannot take a reply or be resolved.',
+  comment_id_taken: 'A comment with this ID already exists.',
+  comment_not_found: 'This comment is no longer available.',
+  comment_not_yours: 'You can only change your own comments.',
+  comment_sent: 'This comment has already been sent.',
+  accept_sent: 'This acceptance has already been sent.',
+  comment_unsent: 'Send this comment before resolving it.',
+  report_nothing_unsent: 'Accept a section or add a comment before submitting.',
+  submit_id_conflict: 'This submission belongs to another review.',
+  report_unsent_pending: 'This review still has changes to send.',
+  report_card_open: 'Close the review before deleting the report.',
+};
+
+// The legacy renderer handles unsupported schemas and displays malformed payloads as-is.
+function versionTwoBody(body) {
+  if (typeof body === 'string') {
+    try { body = JSON.parse(body); } catch { return null; }
+  }
+  return body?.schema_version === 2 ? body : null;
+}
+
 // The report a report review card names, read from the daemon by its row (the publisher's session and
 // the asset id) and opened beside the card in the dashboard seat, where Design opens for a design review.
 // Version 1 counts comments separately. Version 2 reads the body and review together.
-function createQuestionReports({ cc, doc, seat, buildId, onChange }) {
+function createQuestionReports({ cc, doc, seat, buildId, authorName, onChange }) {
   const rows = new Map();
   let owner = null;
 
@@ -58,10 +96,9 @@ function createQuestionReports({ cc, doc, seat, buildId, onChange }) {
         if (asset) {
           const reply = await cc.assetGet?.({ ...target(entry.report), report_schema: 2, client_name: 'web', client_build: buildId });
           if (!reply || reply.ok === false || !reply.asset) throw new Error(reply?.error || 'The report could not be read.');
-          const body = typeof reply.asset.body === 'string' ? JSON.parse(reply.asset.body) : reply.asset.body;
-          if (![1, 2].includes(body?.schema_version)) throw Error('Unsupported report format.');
-          entry.asset = { ...reply.asset, body };
-          entry.v2 = body.schema_version === 2;
+          const body = versionTwoBody(reply.asset.body);
+          entry.v2 = !!body;
+          entry.asset = body ? { ...reply.asset, body } : reply.asset;
           mark(entry, 'report', '');
           if (entry.v2) {
             reading = 'review';
@@ -78,6 +115,8 @@ function createQuestionReports({ cc, doc, seat, buildId, onChange }) {
           }
         }
         if (!entry.v2) {
+          entry.review = null;
+          mark(entry, 'review', '');
           reading = 'comments';
           await readComments(entry);
           mark(entry, 'comments', '');
@@ -123,10 +162,12 @@ function createQuestionReports({ cc, doc, seat, buildId, onChange }) {
         for (const fields of Array.isArray(args) ? args : [args]) {
           if (readOnly(entry)) break;
           result = await cc[method]({ ...target(entry.report), expected_revision: entry.report.revision, ...fields });
-          if (!result?.ok) throw Error(result?.error_code || result?.error || 'The review could not be saved.');
+          if (!result?.ok) throw Error(result?.error_code || result?.error || 'unknown');
         }
       } catch (error) {
-        entry.writeError = error.message;
+        const code = error?.error_code || error?.message;
+        console.warn('Report review write failed', method, code && /^[a-z0-9_]+$/.test(code) ? code : 'unknown');
+        entry.writeError = Object.hasOwn(refusals, code) ? refusals[code] : 'The review could not be saved. Try again.';
         result = null;
       }
       if (result && method !== 'assetReviewSubmit') entry.submit = null;
@@ -175,7 +216,7 @@ function createQuestionReports({ cc, doc, seat, buildId, onChange }) {
     }
     if (entry.v2) {
       owner.viewer = createReportReview({
-        doc, host, asset: entry.asset, author: entry.report.stream_id, composer: owner.composer,
+        doc, host, asset: entry.asset, author: entry.report.stream_id, authorName, composer: owner.composer,
         write: (method, args) => write(entry, method, args),
       });
       owner.viewer.update(entry.review, readOnly(entry));
@@ -202,6 +243,8 @@ function createQuestionReports({ cc, doc, seat, buildId, onChange }) {
 
   return {
     keyOf,
+    authorName,
+    refreshNames() { owner?.viewer?.refreshNames(); },
     // { asset, unresolved, error, failed, loading } for the card; the first read starts on first use.
     info: row,
     forget(report) {
@@ -267,7 +310,7 @@ function createQuestionReports({ cc, doc, seat, buildId, onChange }) {
         if (frame.type === 'asset.removed') {
           entry.asset = null;
           mark(entry, 'report', 'The report was deleted.');
-          mountViewer(entry);
+          if (entry.v2) mountViewer(entry);
           onChange();
           continue;
         }

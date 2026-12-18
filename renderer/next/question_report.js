@@ -4,8 +4,8 @@ const { icon, make } = require('./question_blocks');
 const voice = require('./question_voice');
 const { relativeTime } = require('./design_viewer');
 
-// The tile and recording controls are shared. Only a version 1 body enables
-// the legacy answer path. A version 2 card submits the daemon's staged review.
+// The tile and recording controls are shared. A version 2 card submits the
+// daemon's staged review. All other stored bodies keep the legacy answer path.
 function mountReport(api, form, item, card, current) {
   const { doc } = api;
   const draft = current.draft;
@@ -206,7 +206,7 @@ function mountReport(api, form, item, card, current) {
     // The card itself does not name the format. Start with a disabled Submit.
     footer(button) {
       const info = reports.info(report);
-      if (!info.asset || info.v2) {
+      if (info.v2 !== false) {
         return button(done(info.review) ? 'Done' : 'Submit', 'next-question-send nq-primary nq-report-submit', submit);
       }
       const count = info.unresolved || 0;
@@ -223,7 +223,7 @@ function mountReport(api, form, item, card, current) {
     },
     footerKey: () => {
       const info = reports.info(report);
-      if (!info.asset || info.v2) return done(info.review) ? 'done' : 'submit';
+      if (info.v2 !== false) return done(info.review) ? 'done' : 'submit';
       const count = info.unresolved || 0;
       return count > 0 ? `feedback:${count}` : info.unresolved === null && !info.error ? 'counting' : 'decide';
     },
@@ -246,7 +246,7 @@ function mountReport(api, form, item, card, current) {
       );
       const sent = info.receipt;
       receipt.hidden = !sent;
-      if (sent) receipt.textContent = `Sent to ${report.stream_id} · ${sent.accepted} accepted · ${comments(sent.comments)} · ${sent.left} left`;
+      if (sent) receipt.textContent = `Sent to ${reports.authorName(report.stream_id)} · ${sent.accepted} accepted · ${comments(sent.comments)} · ${sent.left} left`;
       writeError.textContent = info.v2 && info.asset?.revision !== report.revision
         ? 'This publication is read-only. Open its new card to review it.' : info.writeError || '';
       writeError.hidden = !writeError.textContent;

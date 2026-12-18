@@ -105,6 +105,8 @@ async function reportReview(ctx) {
     await click('.rv-note [aria-label="Delete"]');
     await run('fixtureAudio.close()');
     await click(pool + '.rv-check');
+    await check('24, 29: accepting clears the dot and counts the decision',
+      `!q('${pool}.rv-dot') && q('.rv-progress b').textContent === '1 of 7'`);
     await click(pool + '.rv-check');
     await check('24: a second check clears the unsent accept', 'plan.review.accepts.length === 0');
     await click('[data-section-id="region0"] .rv-check');
@@ -124,12 +126,14 @@ async function reportReview(ctx) {
     await session.type('.rv-box textarea', 'Check the queue after the release.', { enter: true });
     await click(pool + '.rv-comment');
     await session.type('.rv-box textarea', 'Who owns rollout?', { enter: true });
-    await check('25–27: both comments are counted on the row', `q('.rv-comment').textContent === '2' && document.querySelectorAll('.rv-note').length === 2`);
+    await check('25–27, 31: comments clear the dot and update the row and all three counts', `
+      !q('${pool}.rv-dot') && q('.rv-comment').textContent === '2' && document.querySelectorAll('.rv-note').length === 2 &&
+      [...q('.nq-report-counts').children].map(el => el.textContent).join('/') === '1 accepted/2 comments/5 left'`);
     await shot('rv2-a-mid');
     await click('.rv-note [aria-label="Delete"]');
     await click('.nq-report-submit');
     await wait('q(".nq-report-sent")?.innerText.includes("5 left")', 'partial receipt');
-    await check('31: partial stays with counts and fixed marks', `q('.nq-report-sent').innerText.includes('1 accepted') && q('.rv-check[aria-pressed=true]').disabled && q('.rv-comment.sent')`);
+    await check('31: partial stays with counts and fixed marks', `q('.nq-report-sent').innerText.includes('1 accepted') && q('.rv-check[aria-pressed=true]').disabled && q('.rv-comment.sent')?.textContent === '1'`);
     await run(`(() => {
       const note = plan.review.comments[0];
       Object.assign(plan, ${JSON.stringify(publication(2))});
@@ -170,6 +174,12 @@ async function reportReview(ctx) {
       await check('34–35: line, mark, bars, split and typed table in ' + theme, `
         ['.rv-line circle', '.rv-line [stroke-dasharray]', '.rv-bar .rv-fill', '.rv-split i', 'td .rv-fill', 'td .attention']
           .every(s => q(s)?.getBoundingClientRect().height > 0) && q('.rv-bar').textContent.includes('100%')`);
+      await click(pool + '.rv-toggle');
+      await check('34: stats, change and facts in ' + theme, `
+        ['.rv-stat', '.rv-change', '.rv-fact'].every(s => q(s)?.getBoundingClientRect().height > 0) &&
+        q('.rv-stat').textContent === '42+2Jobs' && q('.rv-change s').textContent === '4' &&
+        q('.rv-change b').textContent === '6' && q('.rv-fact').textContent === 'OwnerBuild team'`);
+      await click('[data-section-id="metrics"] .rv-toggle');
     }
     report.ok('34: chart and table renders made no network requests', requests.length === 0, { requests });
     session.ws.off('message', record);
@@ -224,7 +234,7 @@ async function laneDone({ run, click, wait, check, shot }) {
   await wait(`!!q('${card}.nq-report-tile')`, 'embedded card');
   await click(card + '.nq-report-tile');
   await check('36: same viewer from the spec, intro only, Done is ready', `
-    q('.rv-title') && !q('.rv-row') && q('${card}.nq-report-submit').innerText === 'Done' && !q('${card}.nq-report-submit').disabled`);
+    q('.rv-title') && !q('.rv-row') && !q('.rv-progress') && q('${card}.nq-report-submit').innerText === 'Done' && !q('${card}.nq-report-submit').disabled`);
   await shot('rv2-lane');
   await click(card + '.nq-report-submit');
   await wait(`plan.log.some(([k,a]) => k === 'assetReviewSubmit' && a.question_id === 'review-3') && q('.report-card').hidden`, 'Done answers');
