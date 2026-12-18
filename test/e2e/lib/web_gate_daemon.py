@@ -12,6 +12,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 scratch = Path(sys.argv[1]).resolve()
+os.environ['PENTACLE_DESIGN_LIBRARY_ROOT'] = str(scratch / 'retention-library')
 owned_home = scratch / 'home'
 owned_home.mkdir(mode=0o700, exist_ok=True)
 

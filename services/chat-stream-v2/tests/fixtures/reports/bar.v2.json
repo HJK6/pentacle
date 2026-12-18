@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "title": "Capacity",
+  "sections": [
+    {
+      "id": "pool",
+      "title": "Workers",
+      "blocks": [
+        {
+          "id": "load",
+          "type": "chart",
+          "kind": "bar",
+          "title": "Load",
+          "rows": [
+            {
+              "label": "Build",
+              "value": 12
+            }
+          ],
+          "show_percent": true
+        }
+      ]
+    }
+  ]
+}

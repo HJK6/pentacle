@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "columns": [
+            "Queue",
+            "Median"
+          ],
+          "id": "trend",
+          "rows": [
+            [
+              [
+                "Mon"
+              ],
+              [
+                "3"
+              ]
+            ],
+            [
+              [
+                "Tue"
+              ],
+              [
+                "6"
+              ]
+            ]
+          ],
+          "type": "table"
+        }
+      ],
+      "id": "pool",
+      "status": "reference",
+      "title": "Workers"
+    }
+  ],
+  "title": "Capacity"
+}

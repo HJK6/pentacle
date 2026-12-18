@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "title": "Capacity",
+  "sections": [
+    {
+      "id": "pool",
+      "title": "Workers",
+      "blocks": [
+        {
+          "type": "para",
+          "id": "p",
+          "runs": [
+            "Review ",
+            {
+              "type": "code",
+              "text": "west"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

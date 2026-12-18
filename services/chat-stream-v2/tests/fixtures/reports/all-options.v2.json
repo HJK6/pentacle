@@ -1,0 +1,143 @@
+{
+  "schema_version": 2,
+  "title": "Capacity",
+  "intro": [
+    {
+      "id": "totals",
+      "type": "stats",
+      "items": [
+        {
+          "label": "Jobs",
+          "value": "42",
+          "delta": "+2",
+          "delta_tone": "up"
+        }
+      ]
+    }
+  ],
+  "sections": [
+    {
+      "id": "pool",
+      "title": "Workers",
+      "group": "Fleet",
+      "summary": "Raise the limit by two.",
+      "tag": "Plan",
+      "tone": "change",
+      "detail": "This week",
+      "needs_decision": true,
+      "blocks": [
+        {
+          "id": "trend",
+          "type": "chart",
+          "kind": "line",
+          "title": "Queue",
+          "unit": "s",
+          "labels": [
+            "Mon",
+            "Tue"
+          ],
+          "series": [
+            {
+              "name": "Median",
+              "values": [
+                3,
+                6
+              ]
+            }
+          ],
+          "marks": [
+            {
+              "at": 0.5,
+              "text": "Release"
+            }
+          ]
+        },
+        {
+          "id": "load",
+          "type": "chart",
+          "kind": "bar",
+          "title": "Load",
+          "rows": [
+            {
+              "label": "Build",
+              "value": 12
+            }
+          ],
+          "show_percent": true
+        },
+        {
+          "id": "mix",
+          "type": "chart",
+          "kind": "split",
+          "title": "Mix",
+          "parts": [
+            {
+              "label": "Build",
+              "value": 12
+            },
+            {
+              "label": "Test",
+              "value": 30
+            }
+          ]
+        },
+        {
+          "id": "limit",
+          "type": "change",
+          "label": "Workers",
+          "from": "4",
+          "to": "6"
+        },
+        {
+          "id": "notes",
+          "type": "facts",
+          "rows": [
+            {
+              "label": "Owner",
+              "runs": [
+                "Build team"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "rates",
+          "type": "table",
+          "columns": [
+            "Pool",
+            "Jobs",
+            "Seconds",
+            "State"
+          ],
+          "column_types": [
+            "text",
+            "number",
+            "bar",
+            "status"
+          ],
+          "rows": [
+            [
+              [
+                "East"
+              ],
+              42,
+              6,
+              {
+                "text": "Busy",
+                "tone": "attention"
+              }
+            ],
+            [
+              [
+                "West"
+              ],
+              null,
+              null,
+              null
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

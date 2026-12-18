@@ -366,12 +366,13 @@ function lab(t) {
   process.env.PENTACLE_CHROME = '/nonexistent/chrome';
   t.after(() => { if (chrome === undefined) delete process.env.PENTACLE_CHROME; else process.env.PENTACLE_CHROME = chrome; });
   const x = { root, library: path.join(root, 'library'), drop: path.join(root, 'drop'), fake: fixture.browser(), n: 0 };
+  x.fake.hooks.readQuestions = () => [];
   // Each call is a new publish; the pause keeps timestamps and history order distinct.
   x.publishDrop = async (drop, ...flags) => { await tick(); return run(['publish', '--drop', drop, '--staging', path.join(root, 'staging'), '--library', x.library, '--out', path.join(root, 'evidence-' + (++x.n)), ...flags], x.fake.hooks); };
   x.publish = (...flags) => x.publishDrop(x.drop, ...flags);
   x.write = (name, text) => { fs.writeFileSync(path.join(x.drop, 'payload', name), text); return run(['reindex', '--drop', x.drop]); };
   x.edit = change => { const file = path.join(x.drop, 'drop.json'), descriptor = L.readJson(file); change(descriptor); L.atomicJson(file, descriptor); };
-  x.cli = (command, ...flags) => run([command, '--library', x.library, '--project', 'example', ...flags]);
+  x.cli = (command, ...flags) => run([command, '--library', x.library, '--project', 'example', ...flags], x.fake.hooks);
   x.reader = () => L.createLibraryReader(x.library);
   x.revision = id => x.reader().revision('example', id);
   x.revisions = () => fs.readdirSync(path.join(x.library, 'projects/example/revisions')).filter(name => L.HASH.test(name));
@@ -547,7 +548,18 @@ test('plain finalize writes no dates, a legacy selection yields derived dates, a
 
 async function history(x, names) {
   const ids = {};
-  for (const name of names) { await x.write('a.html', fixture.page(name)); ids[name] = (await x.publish('--keep', 'all')).revision_id; }
+  // Seed unpruned history through the same refusal that preserves a publish
+  // when the question service is unavailable.
+  const read = x.fake.hooks.readQuestions;
+  x.fake.hooks.readQuestions = () => { throw new Error('offline'); };
+  try {
+    for (const name of names) {
+      await x.write('a.html', fixture.page(name));
+      const result = await x.publish();
+      assert.ok(result.pruned.refused);
+      ids[name] = result.revision_id;
+    }
+  } finally { x.fake.hooks.readQuestions = read; }
   return ids;
 }
 
@@ -565,7 +577,7 @@ test('prune keeps the last N intact selections, and its dry run changes nothing'
   await assert.rejects(x.cli('rollback', '--revision', ids.B), /pruned/);
   assert.equal((await x.cli('rollback', '--revision', ids.C)).current, true);
   assert.equal((await x.cli('verify')).verified, true);
-  await assert.rejects(x.cli('prune', '--keep', '1'), /at least 2/); await assert.rejects(x.cli('prune', '--keep', 'all'), /at least 2/); await assert.rejects(x.cli('prune', '--apply', 'now'), /only yes/);
+  await assert.rejects(x.cli('prune', '--keep', '1'), /at least 2/); await assert.rejects(x.cli('prune', '--apply', 'now'), /only yes/);
 });
 
 test('prune skips revisions that do not verify, and leaves drafts and never-selected revisions alone', async t => {
@@ -603,14 +615,17 @@ test('publish prunes by default only after selecting a new revision, and --keep 
   await x.write('a.html', fixture.page('E')); const e = await x.publish('--keep', '2');
   assert.equal(x.revisions().length, 2); assert.equal(e.pruned.removed.length, 2);
   await x.write('a.html', fixture.page('F')); const f = await x.publish('--keep', 'all');
-  assert.equal(x.revisions().length, 3); assert.equal(f.pruned, undefined);
-  await x.write('a.html', fixture.page('G')); await x.publish('--keep', 'all');
+  assert.equal(x.revisions().length, 3); assert.equal(f.pruned.keep_lowered, true);
+  await x.write('a.html', fixture.page('G')); const g = await x.publish('--keep', 'all');
+  assert.equal(g.pruned.keep_lowered, true); assert.equal(g.pruned.removed.length, 1);
+  await x.write('a.html', fixture.page('H')); const h = await x.publish('--keep', '10');
+  assert.equal(h.pruned.keep_lowered, true); assert.equal(h.pruned.removed.length, 1);
   const reused = await x.publish();
-  assert.equal(reused.reused, true); assert.equal(reused.pruned, undefined); assert.equal(x.revisions().length, 4, 'a reused publish does not prune');
+  assert.equal(reused.reused, true); assert.equal(reused.pruned, undefined); assert.equal(x.revisions().length, 3, 'a reused publish does not prune');
   const draft = path.join(x.root, 'incomplete'); fixture.pages(draft, { id: 'example', views: { a: fixture.page('Incomplete') } });
   const descriptor = L.readJson(path.join(draft, 'drop.json')); descriptor.complete = false; descriptor.missing_paths = ['gone.png']; L.atomicJson(path.join(draft, 'drop.json'), descriptor);
   const incomplete = await x.publishDrop(draft);
-  assert.equal(incomplete.incomplete, true); assert.equal(incomplete.pruned, undefined); assert.equal(x.revisions().length, 5);
+  assert.equal(incomplete.incomplete, true); assert.equal(incomplete.pruned, undefined); assert.equal(x.revisions().length, 4);
 });
 
 test('plain finalize drops dates inherited from a copied revision', async t => {
@@ -718,4 +733,93 @@ test('the real encoder makes a WebP of the rule size from a PNG, and the same in
   assert.deepEqual(one, two);
   assert.deepEqual(T.webpSize(one), size);
   assert.ok(one.length < 30 * 1024, `thumbnail is ${one.length} bytes`);
+});
+
+function openReview(revision_id) {
+  return { state: 'open', created_at: new Date().toISOString(), envelope: {
+    card: { kind: 'review', design: { project_id: 'example', design_id: 'web', revision_id } },
+    options: [{ value: 'approve' }],
+  } };
+}
+
+test('U7 a failed, late, incomplete or malformed prompt list preserves every publish', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: fixture.page('seed') } });
+  await history(x, ['A', 'B', 'C']);
+  const clock = t.mock.method(performance, 'now', () => 0);
+  const recent = { created_at: new Date().toISOString() };
+  for (const read of [
+    () => { throw new Error('unavailable'); },
+    () => Array(2000).fill(recent),
+    () => [openReview(undefined)],
+    () => { clock.mock.mockImplementation(() => 10001); return []; },
+  ]) {
+    const before = x.revisions();
+    x.fake.hooks.readQuestions = read;
+    await x.write('a.html', fixture.page('new-' + before.length));
+    const result = await x.publish();
+    assert.equal(result.current, true);
+    assert.ok(result.pruned.refused);
+    assert.deepEqual(x.revisions().sort(), [...before, result.revision_id].sort());
+  }
+});
+
+test('U8 cap both flags, retain holds above two and only bypass reviews for manual single-project pruning', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: fixture.page('seed') } });
+  const ids = await history(x, ['P', 'Q', 'R']);
+  const row = openReview(ids.R);
+  Object.assign(ids, await history(x, ['S', 'T']));
+  for (const count of ['10', 'all']) {
+    const preview = await x.cli('prune', '--keep', count);
+    assert.equal(preview.keep_lowered, true);
+    assert.deepEqual(preview.keep, [ids.T, ids.S, ids.R]);
+    assert.equal(preview.remove.length, 2);
+  }
+  let calls = 0;
+  x.fake.hooks.readQuestions = () => { calls++; return [row]; };
+  const result = await x.cli('prune', '--keep', '2', '--apply', 'yes');
+  assert.deepEqual(result.keep, [ids.T, ids.S, ids.Q, ids.R]);
+  assert.deepEqual(x.revisions().sort(), result.keep.sort());
+  await assert.rejects(x.publish('--ignore-reviews', 'yes'), /ignore-reviews/);
+  await assert.rejects(run(['prune', '--all-projects', '--ignore-reviews', 'yes', '--library', x.library], x.fake.hooks), /ignore-reviews/);
+  const bypass = await x.cli('prune', '--keep', '2', '--ignore-reviews', 'yes', '--apply', 'yes');
+  assert.deepEqual(bypass.keep, [ids.T, ids.S]);
+  assert.deepEqual(x.revisions().sort(), [ids.S, ids.T].sort());
+  assert.equal(calls, 1);
+});
+
+test('U9 rollback reaches the original until approval releases it and a prune runs', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: fixture.page('seed') } });
+  const ids = await history(x, ['Q', 'R']);
+  const row = openReview(ids.R);
+  x.fake.hooks.readQuestions = () => [row];
+  for (const name of ['S', 'T', 'U']) { await x.write('a.html', fixture.page(name)); ids[name] = (await x.publish()).revision_id; }
+  for (const name of ['Q', 'S', 'T', 'U']) {
+    await tick();
+    assert.equal((await x.cli('rollback', '--revision', ids[name])).current, true);
+  }
+  Object.assign(row, { state: 'consumed', answered_at: new Date().toISOString(), answer: { selections: ['approve'] } });
+  await x.cli('prune', '--apply', 'yes');
+  await assert.rejects(x.cli('rollback', '--revision', ids.Q), /pruned/);
+});
+
+test('U10 one read and one JSON line per project, including refusals before a healthy project', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: fixture.page('seed') } });
+  const ids = await history(x, ['A', 'B', 'C', 'D']);
+  fs.mkdirSync(path.join(x.library, 'projects/broken'));
+  const stub = path.join(x.root, 'agent-orch');
+  fs.writeFileSync(stub, `#!/bin/sh
+[ "$*" = "prompt list --limit 2000" ] || exit 2
+echo call >> "$CALLS"
+echo '{"type":"prompt.list.ok","ok":true,"questions":[]}'
+`, { mode: 0o755 });
+  const calls = path.join(x.root, 'calls');
+  const stdout = execFileSync(process.execPath, [require.resolve('../scripts/design-library.cjs'), 'prune', '--all-projects', '--library', x.library, '--apply', 'yes'],
+    { encoding: 'utf8', env: { PATH: x.root, CALLS: calls } });
+  assert.equal(fs.readFileSync(calls, 'utf8'), 'call\n');
+  const lines = stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(lines.map(line => line.project_id), ['broken', 'example']);
+  assert.match(lines[0].refused, /not verified/);
+  assert.equal(lines[1].applied, true);
+  assert.deepEqual(lines[1].remove.map(item => item.revision_id), [ids.A]);
+  assert.deepEqual(x.revisions().sort(), [ids.B, ids.C, ids.D].sort());
 });

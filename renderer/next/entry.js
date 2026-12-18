@@ -181,6 +181,14 @@ const designViewer = createDesignViewer(designCard, {
   onNavigate: onDesignNavigate,
   onFullScreen: toggleDashboardFullScreen,
   onClose: closeDashboard,
+  // The open design reviews of the Questions card: Home's In review row and the answer bar under a set.
+  reviews: {
+    list: () => questionsControl?.designReviews() ?? [],
+    subscribe: listener => questionsControl?.subscribe(() => listener()) ?? (() => {}),
+    picture: (blob, title, className) => questionsControl.picture(blob, title, className),
+    mountBar: (host, id, handlers) => questionsControl?.mountDesignAnswer(host, id, handlers) ?? null,
+    openQuestion: id => { setLanesVisible(true, 'questions'); questionsControl?.showQuestion(id); },
+  },
 });
 designCard.querySelector('.design-bar').dataset.grab = 'dash';
 // Catalog dashboards are this host's private catalog entries: hosted views open in the
@@ -221,6 +229,8 @@ function mountCatalogEntry(entry) {
 }
 let designOpen = false;
 let currentDesignPath = null;
+// What Design shows: what it was asked to open until it navigates, then where it navigated.
+let designShown = null;
 // A report opened from a report review card, in the dashboard seat where Design opens for a design review.
 const reportCard = node('section', 'card report-card', stage);
 reportCard.hidden = true;
@@ -993,7 +1003,7 @@ function syncLayout(admitted = null) {
   for (const transcript of transcripts) pictures.markPictures(transcript, pictureCard.hidden ? null : currentPicture?.id);
   if (designOpen && !state.layout.dash?.startsWith('design:')) {
     designOpen = false;
-    currentDesignPath = null;
+    currentDesignPath = designShown = null;
     designViewer.close();
     history.replaceState(history.state, '', '/');
   }
@@ -1010,7 +1020,11 @@ function syncDesignLinkMarks() {
   for (const card of Object.values(cards)) markDesignLinks(card.transcript, path);
 }
 
-function onDesignNavigate(target) {
+// The viewer's target carries the review that owns what it shows; the address is the rest.
+function onDesignNavigate(shown) {
+  const target = shown && { ...shown };
+  if (target) delete target.owner;
+  designShown = target;
   const path = core.buildDesignPath(target ?? undefined, 'workspace');
   currentDesignPath = path;
   // Keep the shared slot keyed to what the viewer actually shows after stepping,
@@ -1020,11 +1034,12 @@ function onDesignNavigate(target) {
   syncDesignLinkMarks();
 }
 
-function openDesign(target = null) {
+// `context.review` is the question a review card opened its set from.
+function openDesign(target = null, context = null) {
   const path = core.buildDesignPath(target ?? undefined, 'workspace');
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'design:' + path, innerWidth);
-  openDesignViewer(target);
+  openDesignViewer(target, context);
 }
 
 function followDesignLink(source, path) {
@@ -1036,11 +1051,12 @@ function followDesignLink(source, path) {
   else syncLayout();
 }
 
-function openDesignViewer(target) {
+function openDesignViewer(target, context = null) {
   currentDesignPath = null;
+  designShown = target;
   syncLayout();
   designOpen = true;
-  void designViewer.open(target);
+  void designViewer.open(target, context);
 }
 
 function toggleDashboardFullScreen() {
@@ -1255,15 +1271,17 @@ function laterMessageState(id) {
 
 // The Design beside a review card: the card opens it, steps it and closes it through these.
 const questionDesign = {
-  open: target => {
+  open: (target, context) => {
     const back = innerWidth < layout.PHONE_WIDTH && lanesVisible() && seatFace === 'questions';
-    openDesign(target);
+    openDesign(target, context);
     designReturn = designReturn || back;
   },
   showing() {
     const slot = state.layout.dash;
-    if (designCard.hidden || typeof slot !== 'string' || !slot.startsWith('design:')) return null;
-    return parseDesignRoute(slot.slice('design:'.length))?.target || null;
+    if (designCard.hidden || typeof slot !== 'string' || !slot.startsWith('design:') || !designShown) return null;
+    // With the review that owns it, from the viewer: a card's open owns Design before its board has loaded.
+    const owner = designViewer.owner();
+    return owner ? { ...designShown, owner } : designShown;
   },
   close: () => closeDashboard(),
 };
@@ -1284,6 +1302,7 @@ const questionReport = {
   close: () => closeDashboard(),
 };
 questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, storage, design: questionDesign, report: questionReport, recorderOptions: microphone.recorderOptions,
+  notificationStore: questionNotifications,
   sendLaterMessage: message => { const assistant = assistantSession(); return assistant ? store.sendTurn(assistant.stream_id, message) : ''; },
   retryLaterMessage: id => store.retryOptimisticSend(id), laterMessageState,
  getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),
