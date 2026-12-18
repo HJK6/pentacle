@@ -1026,6 +1026,8 @@ function onDesignNavigate(target) {
   state.layout = { ...state.layout, dash: 'design:' + path };
   replaceDesignAddress(window, target, 'workspace');
   syncDesignLinkMarks();
+  // A question that opened Design for its board or set no longer owns it once Design shows something else.
+  questionsControl?.designMoved(target);
 }
 
 // `context.review` is the question a review card opened its set from.

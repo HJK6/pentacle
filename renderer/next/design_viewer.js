@@ -40,7 +40,7 @@ function createDesignViewer(root, options = {}) {
   // Open design reviews and their answer bar come from the Questions card; the Design-only page has neither.
   const reviews = options.embedded ? null : options.reviews ?? null;
   let lifetime, request, timer, observer, unsubscribeReviews;
-  let catalog, homeData, etag, failed, notice, requestedTarget, requestedContext, active, canvas, answerBar, reviewRow = '';
+  let catalog, homeData, etag, failed, notice, requestedTarget, requestedContext, active, canvas, answerBar, answerSet, reviewRow = '';
   let projectFilter = null, query = '', searching = false, wide = false, seen = {};
   let pullStart = null, pulled = 0, popup = null, paintChoices = null;
 
@@ -367,15 +367,22 @@ function createDesignViewer(root, options = {}) {
     setPill.hidden = !counted || !phone();
   }
 
-  // The review a set belongs to: the question it was opened from for as long as that set is shown, otherwise
-  // the one open review of this board whose screens are exactly the set, in order. A question answered, sent
-  // to Later or dismissed is no longer open.
+  // The review a set belongs to: the question it was opened from for as long as that set is shown, while
+  // its screens are exactly the set, otherwise the one open review of this board whose screens are exactly
+  // the set, in order. A question answered, sent to Later or dismissed is no longer open.
   function knownReview() {
     if (!reviews || active?.scope.kind !== 'set') return null;
     const open = reviews.list();
     const { review, ids } = active.scope;
-    if (review) return open.find(candidate => candidate.id === review) ?? null;
-    return reviewOf(open, { project_id: active.project.id, design_id: active.design.id, view_ids: ids });
+    const target = { project_id: active.project.id, design_id: active.design.id, view_ids: ids };
+    if (review) return reviewOf(open.filter(candidate => candidate.id === review), target);
+    return reviewOf(open, target);
+  }
+
+  // The same set: the same screens in the same order of the same board, at any revision or layout.
+  function sameSet(a, b) {
+    return a?.scope.kind === 'set' && b?.scope.kind === 'set' && a.project.id === b.project.id &&
+      a.design.id === b.design.id && a.scope.ids.join(',') === b.scope.ids.join(',');
   }
 
   // What the address names: a set while one is shown, the board alone in a section or its list.
@@ -387,9 +394,9 @@ function createDesignViewer(root, options = {}) {
     options.onNavigate?.(target);
   }
 
-  // `want` is what to open the board as: { set: { ids, review, origin } }, { section: title }, or
-  // { whole: true } for the canvas of a large board on the phone layout. A set with none of its
-  // screens on the board opens as the board would without it.
+  // `want` is what to open the board as: { set: { ids, review, origin } }, { section } with the section's
+  // node or, from Show, its title, or { whole: true } for the canvas of a large board on the phone layout.
+  // A set with none of its screens on the board opens as the board would without it.
   function openDesign(project, design, screen, previous = null, focus = true, want = {}) {
     notice = '';
     requestedTarget = requestedContext = undefined;
@@ -404,7 +411,8 @@ function createDesignViewer(root, options = {}) {
       shown = set;
       scope = { kind: 'set', ids: [...want.set.ids], review: want.set.review ?? null, origin: want.set.origin ?? 'address', phone: phone() };
     } else if (!want.whole && (want.section !== undefined || !screen) && isSectioned(design, phone())) {
-      const section = want.section !== undefined ? sectionByTitle(design, want.section) : null;
+      const section = typeof want.section === 'string' ? sectionByTitle(design, want.section)
+        : design.nodes.includes(want.section) ? want.section : null;
       if (section) { shown = sectionDesign(design, section); scope = { kind: 'section', section }; }
       else scope = { kind: 'sections' };
     }
@@ -461,7 +469,7 @@ function createDesignViewer(root, options = {}) {
       item.insertAdjacentHTML('beforeend', nextIcon);
     };
     for (const { section, screens } of sectionGroups(design)) {
-      row(section.title, screens, () => openDesign(project, design, null, null, true, { section: section.title }));
+      row(section.title, screens, () => openDesign(project, design, null, null, true, { section }));
     }
     row('Whole board', boardScreens(design), () => openWhole(), true);
     sectionList.scrollTop = 0;
@@ -495,22 +503,27 @@ function createDesignViewer(root, options = {}) {
     openDesign(project, design, null, null, true, { set: { ids, review: review.id, origin: 'tile' } });
   }
 
-  // The answer bar belongs to a set whose review is known. While its own answer is on its way or its
-  // receipt shows it keeps that question; otherwise it follows the review the page knows.
+  // The answer bar belongs to a set whose review is known, and to that set only: anywhere else it leaves,
+  // even with its receipt showing. The same set shown again, on a newer board or another layout, keeps it
+  // and it reads the board shown now. While its own answer is on its way or its receipt shows it keeps
+  // that question; otherwise it follows the review the set knows.
   function paintAnswer() {
     const review = knownReview();
-    if (answerBar && !answerBar.holding() && answerBar.id !== review?.id) {
+    const set = active?.scope.kind === 'set' ? active : null;
+    if (answerBar && !(sameSet(answerSet, set) && (answerBar.holding() || answerBar.id === review?.id))) {
       answerBar.destroy();
-      answerBar = null;
+      answerBar = answerSet = null;
     }
-    if (!answerBar && review && active?.scope.kind === 'set') {
-      const set = active;
-      answerBar = reviews.mountBar(answer, review.id, {
+    if (answerBar) answerSet = set;
+    else if (set && review) {
+      answerSet = set;
+      const id = review.id;
+      answerBar = reviews.mountBar(answer, id, {
         origin: set.scope.origin,
-        changedAt: () => set.design.changed_at,
-        openQuestion: () => reviews.openQuestion(review.id),
+        changedAt: () => answerSet?.design.changed_at,
+        openQuestion: () => reviews.openQuestion(id),
         // After the receipt: a set opened from the Questions card closes with its question; any other returns Home.
-        done: () => { if (active === set && set.scope.origin !== 'card') goHome(); },
+        done: () => { if (answerSet && active === answerSet && answerSet.scope.origin !== 'card') goHome(); },
       });
     }
     const shown = !!answerBar;
@@ -524,7 +537,7 @@ function createDesignViewer(root, options = {}) {
 
   function dropAnswer() {
     answerBar?.destroy();
-    answerBar = null;
+    answerBar = answerSet = null;
     answer.hidden = true;
   }
 

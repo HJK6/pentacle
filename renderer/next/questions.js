@@ -907,21 +907,35 @@ function createQuestions(options = {}) {
     return !!shown && !!board && shown.project_id === board.project_id && shown.design_id === board.design_id;
   }
 
-  // `target` is the board, with the review's screens as `view_ids` when it opens as a set.
+  const setKey = ids => (Array.isArray(ids) ? ids.join(',') : '');
+
+  // `target` is the board, with the review's screens as `view_ids` when it opens as a set. The question owns
+  // Design for that board, or that exact set, until Design shows something else.
   function designOpen(item, target, viewId) {
     if (!options.design?.open) return;
     const board = { project_id: target.project_id, design_id: target.design_id };
     options.design.open({ ...target, ...(viewId ? { view_id: viewId } : {}) }, { review: item.id });
-    designOwner = { id: item.id, board };
+    designOwner = { id: item.id, board, ids: target.view_ids ? [...target.view_ids] : null };
   }
 
-  // Stepping the screens on the card moves a Design that shows this board to the same screen, keeping its set.
+  // Design moved: off its owner's board, or off the owner's set, it is no longer the question's to close.
+  function designMoved(target) {
+    if (!designOwner) return;
+    if (!sameBoard(target, designOwner.board) || (designOwner.ids && setKey(target.view_ids) !== setKey(designOwner.ids))) designOwner = null;
+  }
+
+  // Stepping the screens on the card moves a Design that shows this board to the same screen. A set moves
+  // only when it is this card's own screens, and keeps the card's question only while the card owns it;
+  // another review's set is left as it is.
   function designStep(item, board, viewId, stale) {
     if (stale || !options.design?.open) return;
     const shown = options.design.showing?.();
     if (!sameBoard(shown, board)) return;
-    options.design.open({ ...board, view_id: viewId, ...(shown.view_ids ? { view_ids: shown.view_ids } : {}) },
-      shown.view_ids && designOwner?.id === item.id ? { review: item.id } : null);
+    if (!shown.view_ids) { options.design.open({ ...board, view_id: viewId }, null); return; }
+    const ids = (item.card?.design?.screens ?? []).map(screen => screen.view_id);
+    if (setKey(shown.view_ids) !== setKey(ids)) return;
+    const owned = designOwner?.id === item.id && setKey(designOwner.ids) === setKey(ids);
+    options.design.open({ ...board, view_id: viewId, view_ids: ids }, owned ? { review: item.id } : null);
   }
 
   // Design opened for a question closes with it, unless he has moved Design to another board.
@@ -1647,7 +1661,7 @@ function createQuestions(options = {}) {
 
   return {
     update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose,
-    designReviews, mountDesignAnswer, picture: (blob, title, className) => pictures.frame(blob, title, className),
+    designReviews, mountDesignAnswer, designMoved, picture: (blob, title, className) => pictures.frame(blob, title, className),
     assetFrame, reportClosed, captureFocus: captureEditableFocus, restoreFocus: restoreEditableFocus,
   };
 }

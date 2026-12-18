@@ -59,14 +59,14 @@ function dom(width = 1440) {
 }
 
 // The viewer with a catalog queue; `reviews` is the Questions card's side, a fake or the real one.
-function viewer(t, { width = 1440, embedded = false, reviews = null, window = dom(width) } = {}) {
+function viewer(t, { width = 1440, embedded = false, reviews = null, window = dom(width), onNavigate } = {}) {
   const root = window.document.getElementById('app');
   const queue = [], handled = [];
   const fetch = async url => {
     if (url !== '/api/designs') return Response.json({ document: '<p>Live</p>' });
     return queue.shift() ?? new Response(null, { status: 304 });
   };
-  const view = createDesignViewer(root, { fetch, embedded, reviews, onNavigate: target => handled.push(target) });
+  const view = createDesignViewer(root, { fetch, embedded, reviews, onNavigate: target => { handled.push(target); onNavigate?.(target); } });
   t.after(() => { view.close(); });
   const $ = selector => root.querySelector(selector);
   const $$ = selector => [...root.querySelectorAll(selector)];
@@ -461,8 +461,9 @@ function reviewNotice(id, ids, { created_at = '2026-12-17T09:00:00Z', current = 
   };
 }
 
-// The workspace page in jsdom: the Questions card beside Design, wired as the entry wires them.
-function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, changed_at } = {}) {
+// The workspace page in jsdom: the Questions card beside Design, wired as the entry wires them. What Design
+// shows is what it was asked to open until it navigates, then where it navigated, as the entry's slot is.
+function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, changed_at, mic } = {}) {
   const window = dom(width);
   const { document } = window;
   const calls = [], closed = [];
@@ -474,7 +475,7 @@ function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, cha
   };
   control = createQuestions({
     document, notifications, receiptMs: RECEIPT, storage: null, sessions, design: bridge,
-    dictation: { supported: () => false, cancel: async () => {} },
+    dictation: mic ?? { supported: () => false, cancel: async () => {} },
     cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; }, chatFetchBlob: async () => ({ ok: true, content_b64: 'AAAA' }), ...cc },
   });
   control.mountCard(document.getElementById('card'), {});
@@ -485,7 +486,7 @@ function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, cha
     mountBar: (host, id, handlers) => control.mountDesignAnswer(host, id, handlers),
     openQuestion: id => control.showQuestion(id),
   };
-  ui = viewer(t, { window, reviews });
+  ui = viewer(t, { window, reviews, onNavigate: target => { shown = target; control.designMoved?.(target); } });
   t.after(() => control.dispose());
   // The board last changed before the reviews were asked, unless a test says otherwise.
   const boards = { big: board({ changed_at: changed_at ?? '2026-12-17T08:00:00Z' }) };
@@ -736,4 +737,182 @@ test('the bar sits under the canvas, outside the board that holds the pager and 
   assert.equal(answer.previousElementSibling, boardEl);
   assert.ok(boardEl.contains(w.ui.$('.design-step')) && boardEl.contains(w.ui.$('.design-zoom')));
   assert.equal(answer.contains(w.ui.$('.design-step')), false);
+});
+
+// ---------------------------------------------------------------- Independent QA, cycle 1: the findings
+// A recording fake: it logs start and cancel, and hears nothing.
+function fakeMic(log) {
+  return { supported: () => true, start: async () => { log.push('start'); }, cancel: async () => { log.push('cancel'); }, poll: () => ({}) };
+}
+
+test('a card step never rebinds another review\'s set: card A, Back, tile B on the same board, Next on A', async t => {
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2']), reviewNotice('b', ['s3', 's4'])]);
+  w.card('.nq-row[data-question-id="a"]').click();
+  w.respond();
+  w.card('.nq-shot').click();
+  await flush(12);
+  assert.deepEqual(w.ui.shown(), ['s1', 's2']);
+  w.ui.$('.design-board-bar [aria-label="Back"]').click();
+  w.ui.$('.design-review-tile[data-question="b"]').click();
+  assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'b');
+  w.respond();
+  w.card('.nq-nav-button[aria-label="Next screen"]').click();
+  await flush(12);
+  assert.deepEqual(w.ui.shown(), ['s3', 's4']);
+  assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'b');
+  assert.equal(w.ui.$('.design-board-title').textContent, 'Review b');
+  w.bar('.design-answer-approve').click();
+  await flush();
+  assert.deepEqual(w.calls.map(call => call[0]), ['notice-b']);
+});
+
+test('a set opened from the card belongs to it only while shown: after Whole board, answering on the card leaves Design open', async t => {
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+  w.card('.nq-row[data-question-id="a"]').click();
+  w.respond();
+  w.card('.nq-shot').click();
+  await flush(12);
+  w.ui.$('.design-whole').click();
+  w.card('.nq-approve').click();
+  await flush();
+  assert.equal(w.closed.length, 0);
+  assert.equal(w.ui.shown().length, 30);
+});
+
+test('a card opened with a set that is not its own screens knows no review from it', async t => {
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s3', 's4'] }, { review: 'a' });
+  assert.equal(w.ui.$('.design-answer').hidden, true);
+  assert.equal(w.ui.$('.design-board-title').textContent, 'Big board');
+});
+
+test('Show on a newer board refreshes the bar: a later date stops the approval, and an approval still returns Home', async t => {
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  w.bar('.design-answer-rest .design-answer-button').click();
+  w.type(w.bar('.design-answer-text'), 'Keep this');
+  const next = board({ changed_at: '2026-12-17T10:00:00Z' });
+  next.nodes.find(node => node.view === 's1').view = 'replacement';
+  w.ui.respond(catalog({ big: next }, 2), '2');
+  await w.ui.view.refresh();
+  w.ui.$('[aria-label="Show new version"]').click();
+  await flush();
+  assert.deepEqual(w.ui.shown(), ['s2']);
+  assert.equal(w.bar('.design-answer-bar').dataset.view, 'write', 'the bar keeps its place and the words');
+  assert.equal(w.bar('.design-answer-text').value, 'Keep this');
+  [...w.ui.root.querySelectorAll('.design-answer-foot button')].find(button => button.textContent === 'Cancel').click();
+  assert.equal(w.bar('.design-answer-line').textContent, 'This board changed after the review was asked.');
+  assert.equal(w.bar('.design-answer-approve').hidden, true);
+  assert.equal(w.bar('.design-answer-open').hidden, false);
+
+  // A newer board still older than the question: the approval goes, and Home follows the receipt.
+  const home = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+  home.respond();
+  await home.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  home.ui.respond(catalog({ big: board({ changed_at: '2026-12-17T08:30:00Z' }) }, 2), '2');
+  await home.ui.view.refresh();
+  home.ui.$('[aria-label="Show new version"]').click();
+  await flush();
+  home.bar('.design-answer-approve').click();
+  await flush();
+  await sleep(RECEIPT + 30);
+  await flush();
+  assert.equal(home.ui.$('.design-home').hidden, false);
+});
+
+test('Back while the bar records: the recording is cancelled and the typed words stay', async t => {
+  const log = [];
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])], { mic: fakeMic(log) });
+  w.respond();
+  await w.ui.open();
+  w.ui.$('.design-review-tile').click();
+  w.bar('.design-answer-rest .design-answer-button').click();
+  w.type(w.bar('.design-answer-text'), 'Typed first');
+  w.bar('.design-answer-mic').click();
+  await flush();
+  assert.equal(w.bar('.nq-voice-panel').hidden, false);
+  w.ui.$('.design-board-bar [aria-label="Back"]').click();
+  await flush();
+  assert.equal(w.ui.$('.design-home').hidden, false);
+  assert.deepEqual(log, ['start', 'cancel']);
+  w.ui.$('.design-review-tile').click();
+  w.bar('.design-answer-rest .design-answer-button').click();
+  assert.equal(w.bar('.design-answer-text').value, 'Typed first');
+  assert.equal(w.bar('.nq-voice-panel').hidden, true);
+});
+
+test('the mic is an icon with an accessible name, as on the card', async t => {
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])], { mic: fakeMic([]) });
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  w.bar('.design-answer-rest .design-answer-button').click();
+  const mic = w.bar('.design-answer-mic');
+  assert.equal(mic.textContent, '');
+  assert.equal(mic.getAttribute('aria-label'), 'Speak');
+  assert.ok(mic.querySelector('svg'));
+});
+
+test('two sections of one title: each row opens its own section', async t => {
+  const ui = viewer(t, { width: 390 });
+  const b = board();
+  b.nodes[1].title = b.nodes[0].title;
+  ui.respond(catalog({ big: b }));
+  await ui.open(big);
+  ui.$$('.design-section-row')[1].click();
+  await flush();
+  assert.equal(ui.shown()[0], 's10');
+  assert.equal(ui.$('.design-board-title').textContent, 'Part 1');
+});
+
+test('a feedback send that fails shows Not sent beside the box and keeps the words', async t => {
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])], {
+    cc: { notificationResolve: async () => ({ ok: false }), promptList: async () => ({ ok: true, questions: [{ question_id: 'a', state: 'open' }] }) },
+  });
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  w.bar('.design-answer-rest .design-answer-button').click();
+  w.type(w.bar('.design-answer-text'), 'Please change');
+  w.bar('.design-answer-send').click();
+  await flush();
+  assert.equal(w.bar('.design-answer-bar').dataset.view, 'write');
+  const notSent = w.bar('.design-answer-not-sent');
+  assert.equal(!!notSent.closest('[hidden]'), false);
+  assert.equal(notSent.hidden, false);
+  assert.equal(w.bar('.design-answer-text').value, 'Please change');
+});
+
+test('Whole board during the receipt: the bar stays with its set, and Design stays on the board', async t => {
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  w.bar('.design-answer-approve').click();
+  await flush();
+  assert.equal(w.bar('.design-answer-bar').dataset.view, 'receipt');
+  w.ui.$('.design-whole').click();
+  assert.equal(w.ui.shown().length, 30);
+  assert.equal(w.ui.$('.design-answer').hidden, true);
+  await sleep(RECEIPT + 30);
+  await flush();
+  assert.equal(w.ui.$('.design-board').hidden, false, 'no Home after a receipt the reader left');
+});
+
+test('a set opened from the card on the phone layout: one receipt, then Design closes and the card moves on', async t => {
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2']), reviewNotice('q2', ['s3'])], { width: 390 });
+  w.card('.nq-row[data-question-id="q1"]').click();
+  w.respond();
+  w.card('.nq-shot').click();
+  await flush(12);
+  assert.equal(w.ui.root.classList.contains('design-phone'), true);
+  assert.deepEqual(w.ui.shown(), ['s1', 's2']);
+  w.bar('.design-answer-approve').click();
+  await flush();
+  assert.equal(w.bar('.design-answer-receipt b').textContent, 'Approved');
+  assert.equal(w.closed.length, 0);
+  await sleep(RECEIPT + 30);
+  await flush();
+  assert.equal(w.closed.length, 1);
+  assert.equal(w.card('.next-question-sent-label'), null, 'no second receipt');
+  assert.equal(w.card('.nq-page').dataset.questionId, 'q2');
 });

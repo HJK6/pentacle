@@ -17,7 +17,7 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
   const label = item.card.design.label;
   const state = () => api.stateFor(item.id);
   const draftOf = () => state().draft;
-  let writing = false, sent = '', finished = false, focusNext = false;
+  let writing = false, sent = '', finished = false, focusNext = false, recording = null;
 
   const bar = make(doc, 'div', 'design-answer-bar', host);
   bar.dataset.questionId = item.id;
@@ -57,10 +57,11 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
     paint();
   });
   const dictation = api.dictation();
-  const mic = dictation?.supported() ? button(field, 'Speak', 'design-answer-mic', () => {
-    const rec = feedback();
+  const mic = dictation?.supported() ? button(field, '', 'design-answer-mic', () => {
+    const rec = recording = feedback();
     void voice.startRecording(api, item, rec, { isCurrent: same => draftOf().feedback === same, onTick: () => panel.paint(draftOf().feedback) });
   }) : null;
+  mic?.setAttribute('aria-label', 'Speak');
   mic?.appendChild(icon(doc, 'mic', 16));
   const panel = voice.mountVoicePanel(doc, write, () => { const rec = draftOf().feedback; if (rec) void voice.dropRecording(api, item, rec); });
   const error = make(doc, 'p', 'design-answer-error', write);
@@ -158,6 +159,9 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
     const rec = draftOf().feedback;
     const view = shows ? 'receipt' : busy ? 'status' : writing ? 'write' : 'rest';
     bar.dataset.view = view;
+    // Not sent shows where the answer was given: beside the approval, or in the feedback box's foot.
+    if (view === 'write') foot.prepend(notSent);
+    else who.append(notSent);
     rest.hidden = view !== 'rest';
     write.hidden = view !== 'write';
     status.hidden = view !== 'status';
@@ -189,7 +193,12 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
     paint,
     // Its own answer on its way or its receipt showing: the bar keeps its question until `done`.
     holding: () => !!sent && !finished && !['open', 'not_sent'].includes(state().phase),
-    destroy() { bar.remove(); },
+    // The bar leaves with its set: a recording it started is cancelled, and the typed words stay in the draft.
+    destroy() {
+      const rec = draftOf().feedback;
+      if (rec && rec === recording && voice.live(rec)) void voice.dropRecording(api, item, rec);
+      bar.remove();
+    },
   };
 }
 
