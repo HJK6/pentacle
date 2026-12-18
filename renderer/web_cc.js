@@ -17,7 +17,6 @@
 
 const RECONNECT_MIN_MS = 250;
 const RECONNECT_MAX_MS = 5000;
-const { createBrowserPopouts, parseAssetContext } = require('./browser_popouts');
 
 function chatPopoutContextFromSearch(search) {
   // URLSearchParams already percent-decodes the value. Decoding a second time
@@ -485,6 +484,7 @@ function buildHost(config) {
  * both at module scope, so this must run before any renderer script.
  */
 function installWebCc({
+  browserPopouts = null,
   clipboard = browserClipboard(),
   location = window.location,
   logger = console,
@@ -493,11 +493,11 @@ function installWebCc({
   if (!config) throw new Error('window.__PENTACLE_CONFIG__ is missing — the page was not served by the Pentacle web host');
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const transport = createTransport({ url: `${scheme}//${location.host}/cc`, logger });
-  const chatPopoutContext = chatPopoutContextFromSearch(location.search);
-  const assetPopoutContext = parseAssetContext(location.search);
-  const popouts = createBrowserPopouts({ win: window, location, chatPopoutContext,
+  const chatPopoutContext = browserPopouts && chatPopoutContextFromSearch(location.search);
+  const assetPopoutContext = browserPopouts?.parseAssetContext(location.search);
+  const popouts = browserPopouts?.createBrowserPopouts({ win: window, location, chatPopoutContext,
     assetPopoutContext, toast: showWebToast });
-  window.PentacleWebPopoutBridge = popouts;
+  if (popouts) window.PentacleWebPopoutBridge = popouts;
   window.HOST = buildHost(config);
   // Capture where a context menu is requested (capture phase, so it runs before
   // app.js's own contextmenu handler calls showContextMenu).

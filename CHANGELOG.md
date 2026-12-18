@@ -11,6 +11,8 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Retire classic web and its popout windows. Open Pentacle at `/`. Catalog boards that require additional host actions are unavailable on web. Their adapters and data are preserved. See [Web](docs/WEB_NEXT.md).
+
 - Follow lane changes across devices with the [lane updates feed](services/chat-stream-v2/docs/work-lanes.md#lane-updates-and-shared-seen-marks). Clients that opt into `work_lane_updates_v1` share seen marks and get goal estimates. Read the feed with `agent-orch work-lane updates --json`.
 
 - Draw the new web Lanes card as the phone draws lanes: a line of counts, a map of projects and lanes, lane cards grouped under their project, and a lane's page as one road of goals, with the phone's motion between levels. The card is 480 px wide and opens by itself on a window of 1108 px (1048 px with the rail on top). See [the lanes card](docs/web_work_lanes.md#the-lanes-card-in-the-new-web).

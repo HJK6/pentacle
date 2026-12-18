@@ -85,11 +85,11 @@ async function run() {
   const steps = [];
   try {
     process.env.PENTACLE_CONFIG = daemon.configFile;
-    web = await require('../../server').main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
+    web = await require('./lib/fixture_web').main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
     const debugPort = await getFreePort();
     browser = spawn(browserBinary, [...headlessChromeArgs(), '--no-sandbox',
       '--disable-gpu', '--window-size=1600,900', `--user-data-dir=${path.join(OUT, 'browser-profile')}`,
-      `--remote-debugging-port=${debugPort}`, new URL('/legacy/', web.url).href], { stdio: 'ignore' });
+      `--remote-debugging-port=${debugPort}`, new URL('/fixture.html', web.url).href], { stdio: 'ignore' });
     page = await cdp.connect(debugPort, { timeoutMs: 15000 });
     await page.waitFor(`document.querySelector('.session-item[data-stream-id=${JSON.stringify(sourceId)}]')`, { timeoutMs: 15000 });
     const configReadback = await page.eval('window.__PENTACLE_CONFIG__.features.assistantDirectTarget');
@@ -328,7 +328,7 @@ async function run() {
     const servedBuildId = await page.eval('window.__PENTACLE_CONFIG__.buildId');
     const result = { status: 'PASS', source: require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim(),
       servedBuildId,
-      files: Object.fromEntries(['renderer/app.js', 'renderer/assistant_direct_entry.js', 'renderer/dist/web/bundle.js', 'renderer/dist/web/styles.css', 'test/e2e/web_assistant_direct_entry_gate.cjs'].map(file => [file, hash(path.join(ROOT, file))])),
+      files: Object.fromEntries(['renderer/app.js', 'renderer/assistant_direct_entry.js', 'renderer/dist/web-fixture/bundle.js', 'renderer/dist/web-fixture/styles.css', 'test/e2e/web_assistant_direct_entry_gate.cjs'].map(file => [file, hash(path.join(ROOT, file))])),
       steps, requests: daemon.requests.filter(r => ['send', 'request_stream_events'].includes(r.type)).map(r => ({ type: r.type, stream_id: r.stream_id, request_id: r.request_id, optimistic_id: r.optimistic_id })) };
     fs.writeFileSync(path.join(OUT, 'verdict.json'), JSON.stringify(result, null, 2));
     console.log(`PASS assistant direct entry: ${OUT}`);

@@ -1056,8 +1056,8 @@ exit 0
         shutil.copyfile(HERE / "lib/test-runner.js", runner)
         (co / "services/chat-stream-v2/requirements.txt").touch()
         (co / "package-lock.json").write_text("{}")
-        (co / "renderer/dist/web").mkdir(parents=True)
-        (co / "renderer/dist/web/web.html").touch()
+        (co / "renderer/dist/web/next").mkdir(parents=True)
+        (co / "renderer/dist/web/next/index.html").touch()
         (co / "test/e2e").mkdir(parents=True)
         for name in ("web_wrap_paste_gate", "web_gate_interrupt", "viewport_live"):
             (co / "test/e2e" / (name + ".test.js")).touch()
@@ -1261,8 +1261,8 @@ class WebTerminalPreflight(Tmp):
         installed = checkout / "node_modules/.package-lock.json"
         installed.parent.mkdir()
         installed.write_text("{}")
-        (checkout / "renderer/dist/web").mkdir(parents=True)
-        (checkout / "renderer/dist/web/web.html").write_text("fixture")
+        (checkout / "renderer/dist/web/next").mkdir(parents=True)
+        (checkout / "renderer/dist/web/next/index.html").write_text("fixture")
         selected = "test/e2e/web_wrap_paste_gate.test.js" if web else "test/unit.test.js"
         (checkout / selected).parent.mkdir(parents=True, exist_ok=True)
         (checkout / selected).touch()

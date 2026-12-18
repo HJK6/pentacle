@@ -23,7 +23,7 @@ async function run() {
   if (!emptyHistoryNegative) daemon.seedAssistantHistory('Sidebar popout history probe');
   daemon.seedHistoryPressure({ targetRows: 205, noiseRows: 430 });
   process.env.PENTACLE_CONFIG = daemon.configFile;
-  const web = await require('../../server').main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
+  const web = await require('./lib/fixture_web').main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
   const browser = await chromium.launch({ headless: true, executablePath: browserBinary,
     args: headlessChromeArgs(['--no-sandbox'], { playwright: true }) });
   const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
@@ -77,7 +77,7 @@ async function run() {
         if (event.target?.id === 'sidebar-resizer') window.__sidebarPointer = event.pointerId;
       }, true);
     });
-    await page.goto(new URL('/legacy/', web.url).href);
+    await page.goto(new URL('/fixture.html', web.url).href);
     await page.waitForSelector('body.web-sidebar-resizable #sidebar-resizer[aria-valuenow]');
     let before = await read();
     assert.ok(Math.abs(before.top[0] - before.top[1]) <= 2 && Math.abs(before.bottom[0] - before.bottom[1]) <= 2);
@@ -293,7 +293,7 @@ async function run() {
     try {
       const context = { stream_id: 'mock-host:assistant', host: 'mock-host',
         desktop_host: 'mock-host', session_name: 'assistant', title: 'Disposable assistant' };
-      await popout.goto(`${new URL('/legacy/', web.url).href}?pentacle-chat-popout=${encodeURIComponent(JSON.stringify(context))}`);
+      await popout.goto(`${new URL('/fixture.html', web.url).href}?pentacle-chat-popout=${encodeURIComponent(JSON.stringify(context))}`);
       await popout.waitForSelector('body.chat-popout #cell-0 .slot-chat-list');
       await popout.locator('#cell-0 .slot-chat-list').getByText('Sidebar popout history probe', { exact: true })
         .waitFor({ state: 'visible', timeout: emptyHistoryNegative ? 3000 : 10000 });
@@ -357,8 +357,8 @@ async function run() {
     }
 
     const result = { status: 'PASS', source: require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
-      bundleSha256: hash(path.join(__dirname, '../../renderer/dist/web/bundle.js')),
-      stylesSha256: hash(path.join(__dirname, '../../renderer/dist/web/styles.css')),
+      bundleSha256: hash(path.join(__dirname, '../../renderer/dist/web-fixture/bundle.js')),
+      stylesSha256: hash(path.join(__dirname, '../../renderer/dist/web-fixture/styles.css')),
       samples, saved, restored, medium, narrow, wideAgain, extra };
     fs.writeFileSync(path.join(out, 'verdict.json'), JSON.stringify(result, null, 2));
     console.log(`PASS web sidebar resize: ${out}`);

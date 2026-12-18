@@ -35,7 +35,7 @@ async function stop(proc) {
 }
 const sourceBounds = () => Object.fromEntries(['main/chat_stream_client.js', 'renderer/src/chat_store_controller.ts',
  'renderer/src/shared_transcript_view.ts', 'test/e2e/send_refusal_gate.cjs', 'test/e2e/lib/send_refusal_fixture.py',
- 'renderer/dist/web/bundle.js', 'renderer/dist/web/chat_core.bundle.js', 'renderer/dist/web/styles.css']
+ 'renderer/dist/web-fixture/bundle.js', 'renderer/dist/web-fixture/chat_core.bundle.js', 'renderer/dist/web-fixture/styles.css']
  .map(file => [file, crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT,file))).digest('hex')]));
 async function run(runtimeDir) {
  fs.mkdirSync(out,{recursive:true,mode:0o700});assert.equal(fs.readdirSync(out).length,0,'fresh evidence directory required');
@@ -58,6 +58,7 @@ async function run(runtimeDir) {
   await wait(async()=>{try{const ws=new WebSocket('ws://127.0.0.1:'+port);await once(ws,'open');ws.close();return true;}catch{return false;}},Boolean,'daemon listen');
   trace.push({event:'daemon_start',pid:daemon.pid,at:Date.now()});
  };
+ await require('./lib/fixture_web').build();
  const source=sourceBounds();write('source-bounds.json',{head:execFileSync('git',['rev-parse','HEAD'],{cwd:ROOT,encoding:'utf8'}).trim(),files:source});
  let failureClass='HARNESS_ERROR';
  try {
@@ -121,7 +122,7 @@ async function run(runtimeDir) {
   }));process.env.PENTACLE_CONFIG=config;
   web=await require(path.join(ROOT,'server')).main(['--profile',config,'--bind','127.0.0.1','--port','0']);
   const debug=await getFreePort();const chrome=process.env.PENTACLE_TEST_BROWSER||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-  browser=spawn(chrome,[...headlessChromeArgs(),'--disable-gpu','--window-size=1600,1000','--user-data-dir='+path.join(out,'chrome'),'--remote-debugging-port='+debug,new URL('/legacy/', web.url).href],{stdio:'ignore'});
+  browser=spawn(chrome,[...headlessChromeArgs(),'--disable-gpu','--window-size=1600,1000','--user-data-dir='+path.join(out,'chrome'),'--remote-debugging-port='+debug,new URL('/fixture.html', web.url).href],{stdio:'ignore'});
   page=await cdp.connect(debug,{timeoutMs:20000});
   await page.waitFor('window.PentacleChatStore?.getState().connected === true',{timeoutMs:20000});
   await page.waitFor(`window.PentacleChatStore.getState().sessions.some(s=>s.stream_id===${JSON.stringify(stream)})`,{timeoutMs:20000});
@@ -134,7 +135,7 @@ async function run(runtimeDir) {
   const servedAssets=await page.eval(`(async()=>{const result={};for(const file of ['bundle.js','chat_core.bundle.js','styles.css']){
    const response=await fetch(file,{cache:'no-store'});if(!response.ok)throw Error('asset unavailable');
    const digest=await crypto.subtle.digest('SHA-256',await response.arrayBuffer());
-   result['renderer/dist/web/'+file]=Array.from(new Uint8Array(digest)).map(x=>x.toString(16).padStart(2,'0')).join('');}return result})()`);
+   result['renderer/dist/web-fixture/'+file]=Array.from(new Uint8Array(digest)).map(x=>x.toString(16).padStart(2,'0')).join('');}return result})()`);
   for(const [file,hash] of Object.entries(servedAssets))assert.equal(hash,source[file],'browser served candidate asset '+file);
   write('served-assets.json',servedAssets);
   failureClass='PRODUCT_FAIL';

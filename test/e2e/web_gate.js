@@ -44,8 +44,10 @@ const { startFakeCosmo } = require('./lib/fake_cosmo_server');
 const { withRuntimeDirectory, execWithRuntimeDirectory } = require('./lib/runtime_directory');
 const CONSUMER_ROOT = process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT
   ? fs.realpathSync(process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT) : path.join(__dirname, '..', '..');
-const { main: startHost } = process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT
-  ? require(path.join(CONSUMER_ROOT, 'server')) : require('../../server');
+// An installed consumer supplies its own immutable server and deployed dist.
+const installed = !!process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT;
+const hostEntry = path.join(CONSUMER_ROOT, installed ? 'server' : 'test/e2e/lib/fixture_web.js');
+const { main: startHost } = require(hostEntry);
 
 const ROOT = path.join(__dirname, '..', '..');
 const CHROME_CANDIDATES = [
@@ -589,7 +591,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       host = await startHostKeepingSignals(['--profile', profile, '--port', '0']);
       hostPort = host.port;
     }
-    const url = args.servedUrl || `http://127.0.0.1:${host.port}/legacy/`;
+    const url = args.servedUrl || `http://127.0.0.1:${host.port}${installed ? '/' : '/fixture.html'}`;
     report.note(`web host ${url}`);
 
     // Simulate `pentacle-web-start stop && pentacle-web-start`: tear the host
@@ -601,12 +603,12 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
     // (never reconnecting), which is a test artifact, not the shipped runtime.
     // A subprocess gets its own singleton, exactly like the operator's restart.
     // The daemon is a separate process and stays up, so inventory is preserved.
-    const startHostProcess = async () => {
+    const startHostProcess = async (entry = hostEntry) => {
       let lastErr;
       for (let i = 0; i < 40; i++) {
         assertNotStopping(runtime);
         const hostLog = fs.openSync(path.join(scratch, 'host.log'), 'a');
-        const proc = spawn(process.execPath, [path.join(CONSUMER_ROOT, 'server'), '--profile', profile, '--port', String(hostPort), ...hostAuthArgs],
+        const proc = spawn(process.execPath, [entry, '--profile', profile, '--port', String(hostPort), ...hostAuthArgs],
           { cwd: ROOT, stdio: ['ignore', hostLog, hostLog], env: { ...process.env, PENTACLE_RUNTIME_DIR: runtimeDir } });
         runtime.hostProc = proc;
         let dead = false;
@@ -623,13 +625,14 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       runtime.hostProc = null;
     };
     const startHostSamePort = async () => { await startHostProcess(); return hostPort; };
-    const restartHost = async () => { await stopHost(); await startHostSamePort(); return hostPort; };
+    const restartHost = async (entry = hostEntry) => { await stopHost(); await startHostProcess(entry); return hostPort; };
+    const startPublicHost = () => restartHost(path.join(CONSUMER_ROOT, 'server'));
     // Dashboard catalog hooks (hermetic runs only): a scratch catalog root
     // (or PENTACLE_TEST_CATALOG_ROOT), and assets seeded into the fixture
     // daemon's own asset DB through the production AssetStore.
     const catalogEnv = { python: args.python, assetsDb: path.join(scratch, 'assets.db'), scratch };
     const catalogFixture = fixture ? catalogFixtures.buildCatalogFixture(scratch, { hostedUrl: runtime.modelerFixture.url }) : null;
-    const configureModeler = fixture ? async (configured, page = '/legacy/') => {
+    const configureModeler = fixture ? async (configured, page = '/fixture.html') => {
       // Membership comes from the real seeded catalog; mode comes from the
       // real host's auth factory behind a scratch trusted identity proxy.
       if (configured !== null) {
@@ -773,7 +776,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       await new Promise((resolve) => setTimeout(resolve, args.timeoutMs));
     }
 
-    const ctx = { session, report, cdp, cdpPort, chromeBin: resolveChrome({ absolute: true }), url, python: args.python, wrapProof: args.wrapProof, timeoutMs: args.timeoutMs, tmux, fixture, runtime, restartHost, stopHost, startHostSamePort, killDaemon, startDaemonSamePort,
+    const ctx = { session, report, cdp, cdpPort, chromeBin: resolveChrome({ absolute: true }), url, python: args.python, wrapProof: args.wrapProof, timeoutMs: args.timeoutMs, tmux, fixture, runtime, startPublicHost, restartHost, stopHost, startHostSamePort, killDaemon, startDaemonSamePort,
       configureModeler, configureMic, configureSingleHost, modelerFixtureUrl: runtime.modelerFixture?.url, catalog };
     const failed = []; let passed = 0;
     for (const [name, fn] of scenarios.SCENARIOS.filter(([name]) => !args.scenarios?.length || args.scenarios.includes(name))) {

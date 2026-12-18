@@ -71,15 +71,22 @@ async function pollUntil(read, predicate, timeoutMs, label) {
 
 // ── the scenarios ───────────────────────────────────────────────────────────
 
-async function webDefaultRoutes({ session, report, url, timeoutMs }) {
+async function webDefaultRoutes({ session, report, url, timeoutMs, startPublicHost, restartHost }) {
+  await startPublicHost();
   try {
     await session.send('Page.navigate', { url: new URL('/', url).href });
     await session.waitFor(`location.pathname === '/' && window.cc && !!document.querySelector('.next-app')`, { timeoutMs });
     const nextLoaded = await session.eval(`performance.getEntriesByName(location.origin + '/next/bundle.js').length > 0`);
     report.ok('root runs the new shell and loads its bundle', nextLoaded);
+    const retired = await session.eval(`Promise.all(
+      ['/legacy', '/legacy/', '/web.html', '/fixture.html', '/bundle.js', '/asset-popout.html']
+        .map(async route => [route, (await fetch(route, { redirect: 'manual' })).status])
+    )`);
+    report.ok('production host rejects classic and test entries', retired.every(([, code]) => code === 404), retired);
   } finally {
+    await restartHost();
     await session.send('Page.navigate', { url });
-    await session.waitFor(`location.pathname === '/legacy/' && window.cc && !!document.querySelector('#session-list')`, { timeoutMs });
+    await session.waitFor(`location.pathname === '/fixture.html' && window.cc && !!document.querySelector('#session-list')`, { timeoutMs });
   }
   const assets = await session.eval(`(async () => {
     const loaded = ['/bundle.js', '/styles.css'].map(file =>
@@ -88,7 +95,7 @@ async function webDefaultRoutes({ session, report, url, timeoutMs }) {
     const icon = await fetch(document.querySelector('link[rel="icon"]').href);
     return { loaded, manifest: manifest.status, icon: icon.status };
   })()`);
-  report.ok('legacy shell loads its script, stylesheet, manifest and icon',
+  report.ok('renderer fixture loads its script, stylesheet, manifest and icon',
     assets.loaded.every(Boolean) && assets.manifest === 200 && assets.icon === 200, assets);
 }
 

@@ -32,7 +32,8 @@ including by direct URL.
 `hosted-view` entries and the `web-adapter` entries it can host, in catalog
 order. The new web grants only the asset actions (`assetList`, `assetGet`); a
 board that needs host context such as `household`, `assistantState`, `lanes` or
-`navigate` stays on `/legacy/`. Without a configured catalog the menu is Design
+`navigate` stays in the catalog but is unavailable on web. Its private adapter
+and backing data remain intact. Without a configured catalog the menu is Design
 alone. A web-adapter entry mounts in the dash card
 through the shared catalog loader (SRI, versioned `/dashboards/private/<v>/`
 files, register-only-own-id) with its loading, error and unavailable states, and

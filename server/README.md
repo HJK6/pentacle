@@ -87,12 +87,12 @@ node server --profile workstation \
 
 | Route | Purpose |
 |---|---|
-| `/` | `renderer/dist/web/web.html` with the computed config injected as `window.__PENTACLE_CONFIG__` |
+| `/` | `renderer/dist/web/next/index.html` with the computed config injected as `window.__PENTACLE_CONFIG__` |
 | `/api/config` | the same computed config as JSON — byte-identical to what `window.cc.getConfig()` returns |
 | `/api/health` | connection count plus the frozen served build SHA/id and daemon schema/protocol compatibility identity |
 | `/login` | GET the token form, POST the token to mint the auth cookie — present only in token auth; `404` under `--auth tailscale` |
 | `/dashboards/private/<catalog_version>/<path>` | a private dashboard file listed in `<dashboards.catalogRoot>/<catalog_version>/catalog.json`, served after auth only if beneath that version directory and matching its sha256; otherwise `404` (`server/private_dashboards.js`, [Dashboards view](../docs/dashboards_view.md#runtime-catalog)) |
-| everything else | a file under `renderer/dist/web/`; paths cannot escape it |
+| everything else | app files under `/next/`, icons under `/assets/`, the manifest and build metadata. Unknown paths return 404 |
 
 `GET /` answers `503` with a build hint when the bundle is missing. When auth is
 on, an unauthenticated GET navigation is `302`-redirected to `/login` and an
@@ -227,9 +227,7 @@ authority; the owned gate uses disposable fixtures.
   behaviours): `context-menu` → an HTML menu; both meeting methods show an
   unavailable-feature notice when the mic feature is enabled.
 - **`UNIMPLEMENTED`** — retained channels without a host handler: two chat-popout
-  channels and six optional dashboard channels. The browser popout manager
-  handles chat popouts locally; its fallback transport channels remain
-  unimplemented. The listed dashboard RPCs have no public provider. The parity
+  channels and six optional dashboard channels. Classic popout windows are retired. The listed dashboard RPCs have no public provider. The parity
   tests keep these gaps explicit.
 
 ### Native-method browser behaviours
@@ -350,13 +348,10 @@ profile-switching UX.
 
 ## Build
 
-`npm run build:web` → `renderer/dist/web/`. `scripts/build-web.js` derives
-`web.html` from `renderer/index.html` rather than maintaining a second source
-page. The UMD and classic scripts (`confirm_dialog.js`, the
-dashboard registry and boards, the prebuilt chat-core and cosmic bundles) stay
-`<script src>` tags — a CommonJS wrapper would redirect their `window` globals
-to `module.exports` — and `app.js` is bundled behind shims for `path` and
-`../config-loader`.
+`npm run build:web` writes the app, Design embed and their assets to
+`renderer/dist/web/`. The host freezes the public files at startup and hashes
+the served HTML, JavaScript and CSS for the build ID. Rebuild and restart the
+host to activate a change. Classic entry points and bundles are no longer served.
 
 ## Composer drafts
 

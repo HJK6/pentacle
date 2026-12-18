@@ -238,7 +238,7 @@ test('hosted entries use current policy/auth and leave profile configuration unc
  assert.equal(container.querySelector('h1').textContent, c.boards[0].name); assert.equal(config.dashboards.modeler3d.url, 'https://example.test/original'); board.unmount(refs); assert.equal(container.querySelector('iframe'), null); h.root.close();
 });
 test('app/build wiring loads optional catalog on view entry, preserves startup isolation and external scripts', () => {
-  const app = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8'); const build = fs.readFileSync(path.join(__dirname, '../scripts/build-web.js'), 'utf8');
+  const app = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8'); const build = fs.readFileSync(path.join(__dirname, './e2e/lib/fixture_web.js'), 'utf8');
   assert.match(app, /async function enterDashboardView\(\)/); assert.match(app, /await CFG_READY/); assert.match(app, /void enterDashboardView\(\)/); assert.match(app, /catalogViewGeneration\+\+/); assert.match(build, /dashboards-catalog-loader\.js/); assert.match(build, /dashboards-report-board\.js/);
 });
 

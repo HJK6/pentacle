@@ -27,7 +27,7 @@ const EXIT_TIMEOUT_MS = 20000;
 const CASES = [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]];
 
 function skipReason() {
-  if (!fs.existsSync(path.join(ROOT, 'renderer', 'dist', 'web', 'web.html'))) return 'web build missing (run npm run build:web)';
+  if (!fs.existsSync(path.join(ROOT, 'renderer', 'dist', 'web', 'next', 'index.html'))) return 'web build missing (run npm run build:web)';
   try { resolveChrome(); } catch (error) { return `Chrome unavailable: ${error.message}`; }
   return false;
 }

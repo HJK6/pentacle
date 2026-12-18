@@ -35,7 +35,7 @@ def source_bounds():
         files.extend(p for p in (ROOT / directory).rglob('*.py')
                      if not {'tests', 'test', '__pycache__'}.intersection(p.relative_to(ROOT).parts))
     files.extend((ROOT / 'server').rglob('*.js'))
-    files.extend(ROOT / 'renderer/dist/web' / name for name in ('bundle.js', 'chat_core.bundle.js', 'styles.css'))
+    files.extend(ROOT / 'renderer/dist/web-fixture' / name for name in ('bundle.js', 'chat_core.bundle.js', 'styles.css'))
     return {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(set(files))}
 
 
@@ -92,6 +92,7 @@ def run(out):
     failure_class = 'HARNESS_ERROR'
     cleanup = {}
     try:
+        subprocess.run(['node', 'test/e2e/lib/fixture_web.js', '--build'], cwd=ROOT, check=True)
         initial_source = source_bounds()
         (out / 'source-bounds-start.json').write_text(json.dumps(initial_source, indent=2, sort_keys=True))
         subprocess.run([sys.executable, str(wrapper), str(out), '--issue'], cwd=ROOT, env=env, check=True, capture_output=True)
@@ -182,7 +183,7 @@ def run(out):
         result['source_bounds_sha256'] = hashlib.sha256(json.dumps(initial_source, sort_keys=True).encode()).hexdigest()
         browser_proof = json.loads((out / 'browser-proof.json').read_text())
         for file, digest in browser_proof['servedAssets'].items():
-            assert digest == initial_source['renderer/dist/web/' + file], 'served artifact mismatch: ' + file
+            assert digest == initial_source['renderer/dist/web-fixture/' + file], 'served artifact mismatch: ' + file
         (out / 'verdict.json').write_text(json.dumps(result, indent=2))
         return result
     except Exception as error:

@@ -89,13 +89,13 @@ async function run() {
   let web, browser, page;
   try {
     process.env.PENTACLE_CONFIG = daemon.configFile;
-    web = await require(path.join(productRoot, 'server')).main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
+    web = await require(path.join(productRoot, 'test/e2e/lib/fixture_web')).main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
     let browserConnections = 0;
     web.wss.on('connection', () => { browserConnections++; });
     const debugPort = await getFreePort();
     browser = spawn(browserBinary, [...headlessChromeArgs(), '--no-sandbox',
       '--disable-gpu', '--window-size=1600,900', `--user-data-dir=${path.join(out, 'browser-profile')}`,
-      `--remote-debugging-port=${debugPort}`, new URL('/legacy/', web.url).href], { stdio: 'ignore' });
+      `--remote-debugging-port=${debugPort}`, new URL('/fixture.html', web.url).href], { stdio: 'ignore' });
     page = await cdp.connect(debugPort, { timeoutMs: 15000 });
     await page.waitFor(`document.querySelector('.session-item[data-stream-id=${JSON.stringify(targetId)}]')`, { timeoutMs: 15000 });
     await page.click(`.session-item[data-stream-id="${targetId}"]`);
