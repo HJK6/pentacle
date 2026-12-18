@@ -463,7 +463,7 @@ function reviewNotice(id, ids, { created_at = '2026-12-17T09:00:00Z', current = 
 
 // The workspace page in jsdom: the Questions card beside Design, wired as the entry wires them. What Design
 // shows is what it was asked to open until it navigates, then where it navigated, as the entry's slot is.
-function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, changed_at, mic, others = {}, receiptMs = RECEIPT } = {}) {
+function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, changed_at, mic, others = {}, receiptMs = RECEIPT, notificationStore } = {}) {
   const window = dom(width);
   const { document } = window;
   const calls = [], closed = [];
@@ -474,7 +474,7 @@ function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, cha
     close: () => { closed.push(Date.now()); shown = null; ui.view.close(); },
   };
   control = createQuestions({
-    document, notifications, receiptMs, storage: null, sessions, design: bridge,
+    document, notifications, receiptMs, storage: null, sessions, design: bridge, notificationStore,
     dictation: mic ?? { supported: () => false, cancel: async () => {} },
     cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; }, chatFetchBlob: async () => ({ ok: true, content_b64: 'AAAA' }), ...cc },
   });
@@ -1173,3 +1173,163 @@ test('the approval is checked again at the click: a board that changed since the
   host.querySelector('.design-answer-rest .design-answer-button').click();
   assert.equal(host.querySelector('.design-answer-text').value, 'Keep these words');
 });
+
+// ---------------------------------------------------------------- The approval's inputs, one row per cell
+// Every input the approval reads (owner, the question's presence, created_at, current, the listing's changed_at,
+// the listing's availability, the address's match count), by when it arrives and who opened the set. The page
+// is fed as the entry feeds it: one notification store for frames, notification.list, prompt.list and the
+// card's re-read. Each row ends with the approval sent, refused (Open question in its place), or no bar. A card
+// whose flag reads false at the click opens the board, not the set (item 8), so it has no bar: those cells are
+// 'no bar' for the card.
+const ASKED = '2026-12-17T09:00:00Z', EARLIER = '2026-12-17T08:00:00Z', LATER = '2026-12-17T10:00:00Z';
+
+function asked(id, { current, at = ASKED } = {}) {
+  const notice = reviewNotice(id, ['s1', 's2'], { current: true });
+  notice.question.spec_id = null;
+  if (current === undefined) delete notice.question.card.design.current; else notice.question.card.design.current = current;
+  if (at === null) delete notice.created_at; else notice.created_at = at;
+  return notice;
+}
+
+async function bench(t, origin, { first = [], prompted = null, board: boardAt = EARLIER, reread } = {}) {
+  let w = null;
+  const stream = createQuestionNotifications(() => w?.control.update({ notifications: stream.values() }),
+    prompted ? { promptList: async () => ({ ok: true, questions: prompted().map(promptRow) }) } : {});
+  stream.ingest(first);
+  const listed = { big: board({ changed_at: boardAt }) };
+  if (boardAt === null) delete listed.big.changed_at;
+  w = workspace(t, stream.values(), {
+    notificationStore: stream,
+    cc: { notificationList: async () => ({ ok: true, notifications: reread ? [reread()] : [] }) },
+  });
+  const respond = () => w.ui.respond(catalog(listed));
+  const b = {
+    w, stream,
+    deliver: (...notices) => { stream.ingest(notices); return flush(); },
+    listing: async (changed_at, { fail = false } = {}) => {
+      if (fail) w.ui.respond(new Response(null, { status: 500 }));
+      else {
+        const next = board({ changed_at });
+        if (changed_at === null) delete next.changed_at;
+        w.ui.respond(catalog({ big: next }, 2), '2');
+      }
+      await w.ui.view.refresh();
+    },
+    async open() {
+      if (origin === 'card') {
+        w.card('.nq-row[data-question-id="a"]').click();
+        respond();
+        w.card('.nq-shot').click();
+        await flush(12);
+      } else if (origin === 'tile') {
+        respond();
+        await w.ui.open();
+        w.ui.$('.design-review-tile[data-question="a"]').click();
+      } else {
+        respond();
+        await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+      }
+      await flush();
+    },
+    async outcome() {
+      const approve = w.bar('.design-answer-approve');
+      if (!approve) return 'no bar';
+      if (approve.hidden) return w.bar('.design-answer-open').hidden ? 'hidden' : 'refused';
+      approve.click();
+      await flush();
+      // A click refused at the last moment sends nothing and shows Open question.
+      return w.calls.length ? 'sent' : 'refused';
+    },
+  };
+  return b;
+}
+
+const MATRIX = [
+  // created_at: authoritative with the listing's date when both are readable.
+  { input: 'created_at', order: 'readable at draw, board older, flag false', origins: ORIGINS, expect: { card: 'no bar', other: 'sent' },
+    run: async b => { await b.open(); } , setup: { first: [asked('a', { current: false })] } },
+  { input: 'created_at', order: 'readable at draw, board newer', origins: ORIGINS, expect: 'refused',
+    setup: { first: [asked('a', { current: true })], board: LATER }, run: async b => { await b.open(); } },
+  { input: 'created_at', order: 'arrives after draw (prompt.list, then notification.list), board newer', origins: ORIGINS, expect: 'refused',
+    setup: { prompted: () => [asked('a', { current: true })], board: LATER },
+    run: async b => {
+      const version = b.stream.readVersion();
+      await b.stream.refreshIdentities();
+      await b.open();
+      b.stream.ingest([asked('a', { current: true })], version);
+      await flush();
+    } },
+  { input: 'created_at', order: 'arrives after draw, board older, flag false', origins: ORIGINS, expect: { card: 'no bar', other: 'sent' },
+    setup: { first: [asked('a', { current: false, at: null })] },
+    run: async b => { await b.open(); await b.deliver(asked('a', { current: false })); } },
+  // current: decides only when a date is unreadable; the newest observation wins, by arrival.
+  { input: 'current', order: 'false at draw, no date', origins: ORIGINS, expect: { card: 'no bar', other: 'refused' },
+    setup: { first: [asked('a', { current: false, at: null })] }, run: async b => { await b.open(); } },
+  { input: 'current', order: 'true at draw, later delivery false, no date', origins: ORIGINS, expect: 'refused',
+    setup: { first: [asked('a', { current: true, at: null })] },
+    run: async b => { await b.open(); await b.deliver(asked('a', { current: false, at: null })); } },
+  { input: 'current', order: 'false at draw, later delivery true, no date', origins: ORIGINS, expect: { card: 'no bar', other: 'sent' },
+    setup: { first: [asked('a', { current: false, at: null })] },
+    run: async b => { await b.open(); await b.deliver(asked('a', { current: true, at: null })); } },
+  { input: 'current', order: 'click re-read true, later delivery false, no date', origins: ['card'], expect: 'refused',
+    setup: { first: [asked('a', { current: true, at: null })], reread: () => asked('a', { current: true, at: null }) },
+    run: async b => { await b.open(); await b.deliver(asked('a', { current: false, at: null })); } },
+  { input: 'current', order: 'delivery false, click re-read true (newest), no date', origins: ['card'], expect: 'sent',
+    setup: { first: [asked('a', { current: false, at: null })], reread: () => asked('a', { current: true, at: null }) },
+    run: async b => { await b.open(); } },
+  { input: 'current', order: 'click re-read false, later delivery true, no date', origins: ['card'], expect: 'no bar',
+    setup: { first: [asked('a', { current: true, at: null })], reread: () => asked('a', { current: false, at: null }) },
+    run: async b => { await b.open(); await b.deliver(asked('a', { current: true, at: null })); } },
+  { input: 'current', order: 'readable dates win over a later false flag', origins: ORIGINS, expect: 'sent',
+    setup: { first: [asked('a', { current: true })] },
+    run: async b => { await b.open(); await b.deliver(asked('a', { current: false })); } },
+  // The listing's changed_at and its availability.
+  { input: 'listing changed_at', order: 'newer listing arrives after draw', origins: ORIGINS, expect: 'refused',
+    setup: { first: [asked('a', { current: true })] }, run: async b => { await b.open(); await b.listing(LATER); } },
+  { input: 'listing changed_at', order: 'missing at draw, flag false', origins: ORIGINS, expect: { card: 'no bar', other: 'refused' },
+    setup: { first: [asked('a', { current: false })], board: null }, run: async b => { await b.open(); } },
+  { input: 'listing changed_at', order: 'missing at draw, flag true', origins: ORIGINS, expect: 'sent',
+    setup: { first: [asked('a', { current: true })], board: null }, run: async b => { await b.open(); } },
+  { input: 'listing changed_at', order: 'missing in a later listing, flag false', origins: ORIGINS, expect: { card: 'no bar', other: 'refused' },
+    setup: { first: [asked('a', { current: false })] }, run: async b => { await b.open(); await b.listing(null); } },
+  { input: 'listing changed_at', order: 'missing in a later listing, a later delivery turns the flag false', origins: ORIGINS, expect: 'refused',
+    setup: { first: [asked('a', { current: true })] },
+    run: async b => { await b.open(); await b.listing(null); await b.deliver(asked('a', { current: false })); } },
+  { input: 'listing availability', order: 'a later listing fails: the last one stands', origins: ORIGINS, expect: 'sent',
+    setup: { first: [asked('a', { current: true })] }, run: async b => { await b.open(); await b.listing(null, { fail: true }); } },
+  { input: 'listing availability', order: 'a later listing fails after a newer one', origins: ORIGINS, expect: 'refused',
+    setup: { first: [asked('a', { current: true })] },
+    run: async b => { await b.open(); await b.listing(LATER); await b.listing(null, { fail: true }); } },
+  // The question's presence.
+  { input: 'question presence', order: 'answered elsewhere after draw', origins: ORIGINS, expect: 'no bar',
+    setup: { first: [asked('a', { current: true })] },
+    run: async b => { await b.open(); await b.deliver({ ...asked('a', { current: true }), state: 'answered' }); } },
+  // The address's match count; a card or a tile is bound to its question and the count is no input there.
+  { input: 'match count', order: 'a second identical review arrives after draw', origins: ['address'], expect: 'no bar',
+    setup: { first: [asked('a', { current: true })] }, run: async b => { await b.open(); await b.deliver(asked('b', { current: true })); } },
+  { input: 'match count', order: 'a second identical review arrives after draw', origins: ['card', 'tile'], expect: 'sent',
+    setup: { first: [asked('a', { current: true })] }, run: async b => { await b.open(); await b.deliver(asked('b', { current: true })); } },
+  { input: 'match count', order: 'none at draw: no owner', origins: ['address'], expect: 'no bar',
+    setup: { first: [] }, run: async b => { await b.open(); } },
+  { input: 'match count', order: 'two at draw, then the other leaves', origins: ['address'], expect: 'sent',
+    setup: { first: [asked('a', { current: true }), asked('b', { current: true })] },
+    run: async b => { await b.open(); await b.deliver({ ...asked('b', { current: true }), state: 'answered' }); } },
+  { input: 'match count', order: 'owner A, B arrives, A leaves: never B', origins: ['address'], expect: 'no bar',
+    setup: { first: [asked('a', { current: true })] },
+    run: async b => {
+      await b.open();
+      await b.deliver(asked('b', { current: true }));
+      await b.deliver({ ...asked('a', { current: true }), state: 'answered' });
+    } },
+];
+
+for (const row of MATRIX) {
+  for (const origin of row.origins) {
+    test(`approval matrix: ${row.input}, ${row.order}, opened from ${origin}`, async t => {
+      const b = await bench(t, origin, row.setup);
+      await row.run(b);
+      const expect = typeof row.expect === 'string' ? row.expect : row.expect[origin] ?? row.expect.other;
+      assert.equal(await b.outcome(), expect);
+    });
+  }
+}

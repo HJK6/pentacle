@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
 const { createQuestions } = require('../renderer/next/questions');
+const { createQuestionNotifications } = require('../renderer/next/question_notifications');
 
 const FIXTURE = path.join(__dirname, '..', 'services', 'chat-stream-v2', 'tests', 'fixtures', 'typed_cards_v1.json');
 const CARDS = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')).cards;
@@ -631,12 +632,18 @@ function design() {
   };
 }
 
+// The review card fed through the page's notification store, as the entry feeds it: the click's re-read
+// arrives there like any delivery.
 function reviewSetup(t, { fresh, current = true, extra = {} } = {}) {
   const item = notice('review');
   item.question.card.design.current = current;
   const bridge = design();
-  const s = setup([item], {
+  let s = null;
+  const stream = createQuestionNotifications(() => s?.control.update({ notifications: stream.values() }));
+  stream.ingest([item]);
+  s = setup(stream.values(), {
     design: bridge,
+    notificationStore: stream,
     cc: {
       chatFetchBlob: async () => ({ ok: true, content_b64: 'AAAA' }),
       notificationList: async () => {
@@ -651,7 +658,7 @@ function reviewSetup(t, { fresh, current = true, extra = {} } = {}) {
   });
   t.after(() => s.dispose());
   s.open('review');
-  return { s, bridge, item };
+  return { s, bridge, item, stream };
 }
 
 test('the review card steps through its own pictures, wraps, and the strip jumps', async t => {

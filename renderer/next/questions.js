@@ -1012,16 +1012,32 @@ function createQuestions(options = {}) {
     onLost();
   }
 
-  async function refreshDesignCurrent(item) {
+  // The question as the page has it now, or the one given once it has left the list.
+  function latestItem(item) {
+    return getSnapshot().list.find(candidate => candidate.id === item.id) ?? item;
+  }
+
+  // The card's design flag read again from the daemon at the click. The page's notification store
+  // (`options.notificationStore`, as the entry passes it) takes the record as one more arrival, ordered
+  // against every delivery, and the card and the bar read the latest question from it; nothing is kept here.
+  // Without a store the read decides only this click. Resolves to the flag this click should use: the latest
+  // question's after the store took the read, the read's own without a store (null when the record has none),
+  // or undefined when nothing was read, so the latest question stands.
+  async function rereadDesign(item) {
     const id = durableQuestionNotificationId(item.notification);
-    if (!id || typeof cc.notificationList !== 'function') return;
+    if (!id || typeof cc.notificationList !== 'function') return undefined;
+    const store = options.notificationStore;
+    const startedAt = store?.readVersion();
     try {
       const reply = await cc.notificationList({ notification_ids: [id] });
       const record = Array.isArray(reply?.notifications) ? reply.notifications.find(candidate => durableQuestionNotificationId(candidate) === id) : null;
-      if (!record) return;
-      const value = record.question?.card?.design?.current;
-      stateFor(item.id).designCurrent = value === undefined ? null : value;
-    } catch (_) { /* the last known value stands */ }
+      if (!record) return undefined;
+      if (store) {
+        store.ingest([record], startedAt);
+        return latestItem(item).card?.design?.current ?? null;
+      }
+      return record.question?.card?.design?.current ?? null;
+    } catch (_) { return undefined; }
   }
 
   // ---- design reviews for Design: the open ones, for Home's row and to know a set's review, and their answer bar
@@ -1038,9 +1054,10 @@ function createQuestions(options = {}) {
     const item = getSnapshot().list.find(candidate => candidate.id === id);
     if (!item?.card?.design) return null;
     stateFor(id).notification = item.notification;
-    // The bar reads the question as the card has it now: a later list can bring its date or current flag.
-    const latest = () => getSnapshot().list.find(candidate => candidate.id === id) ?? item;
-    const bar = mountAnswerBar(typedApi, host, item, { ...handlers, latest, source: sourceLabel(item.placement) });
+    // The bar reads the question as the card has it now: a later list can bring its date, its current flag
+    // or its source.
+    const latest = () => latestItem(item);
+    const bar = mountAnswerBar(typedApi, host, item, { ...handlers, latest, source: () => sourceLabel(latest().placement) });
     const form = { __questionItem: item, __typed: { paint: () => bar.paint() } };
     const forms = formsById.get(id) || new Set();
     forms.add(form);
@@ -1081,7 +1098,8 @@ function createQuestions(options = {}) {
     registerForm,
     designOpen,
     designStep,
-    refreshDesignCurrent,
+    rereadDesign,
+    latest: latestItem,
     dictation: getDictation,
     claimDictation,
     releaseDictation,

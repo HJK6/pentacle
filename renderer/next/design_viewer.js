@@ -294,6 +294,12 @@ function createDesignViewer(root, options = {}) {
     add(tile, 'span', 'design-tile-meta', design.title + (asked ? ' · ' + asked : ''));
   }
 
+  // Everything a tile draws or opens: a later list can bring a question's date, title or screens.
+  function reviewSignature() {
+    return JSON.stringify(openReviews().map(review => [review.id, review.title, review.created_at, review.project_id, review.design_id,
+      review.screens.map(screen => [screen.view_id, screen.title, screen.blob?.sha, screen.w, screen.h])]));
+  }
+
   function renderReviewRow(parent, list) {
     if (!list.length) return false;
     const heading = add(parent, 'h2', 'design-project-title design-review-title', 'In review');
@@ -324,7 +330,7 @@ function createDesignViewer(root, options = {}) {
       return;
     }
     const state = homeData.content(projectFilter, query);
-    reviewRow = JSON.stringify(openReviews().map(review => [review.id, review.title, review.screens.length]));
+    reviewRow = reviewSignature();
     if (state.empty) add(homeContents, 'p', 'design-empty', 'No designs yet.');
     else if (!state.matches.length) add(homeContents, 'p', 'design-empty', 'Nothing matches “' + query.trim() + '”.');
     else if (state.searching) {
@@ -398,10 +404,10 @@ function createDesignViewer(root, options = {}) {
     return review && { id: review.id, origin: 'address', project_id: project.id, design_id: design.id, ids: [...scope.ids] };
   }
 
-  // The board's date in the latest listing, which may be newer than the board shown.
+  // The board's date in the latest listing, which may be newer than the board shown. A listing without it, or
+  // without the board, has no readable date: the question's flag decides then, not the date the board drew with.
   function listedChange(set) {
-    const listed = catalog && getDesignTarget(catalog.projects, { project_id: set.project.id, design_id: set.design.id }).design;
-    return listed?.changed_at ?? set.design.changed_at;
+    return (catalog && getDesignTarget(catalog.projects, { project_id: set.project.id, design_id: set.design.id }).design?.changed_at) || undefined;
   }
 
   // The same set: the same screens in the same order of the same board, at any revision or layout.
@@ -584,8 +590,7 @@ function createDesignViewer(root, options = {}) {
       return;
     }
     if (active || !catalog) return;
-    const shown = JSON.stringify(openReviews().map(review => [review.id, review.title, review.screens.length]));
-    if (shown !== reviewRow) renderHome();
+    if (reviewSignature() !== reviewRow) renderHome();
   }
 
   function goHome(project = projectFilter, missing = false) {

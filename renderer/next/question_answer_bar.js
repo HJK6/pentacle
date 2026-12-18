@@ -7,15 +7,16 @@ const voice = require('./question_voice');
 // A design review answered where it is read: the bar under its set in Design. It offers what the review's
 // Questions card offers, the approval or feedback typed or spoken, through the card's own send, with the
 // question's one draft, so the card beside it shows the same words. After a send it shows its own receipt
-// for the card's receipt time, then calls `done`. Later stays on the card. What it shows is drawn from the
-// latest facts each time: the question as the card now has it (`latest`, the mounted one once it has left the
-// list) and the board's date in the latest listing (`changedAt`).
+// for the card's receipt time, then calls `done`. Later stays on the card. What it shows and what it sends are
+// drawn from the latest facts each time, and nothing read earlier is kept: the question as the page now has it
+// (`latest`, the mounted one once it has left the list), its source (`source`) and the board's date in the
+// latest listing (`changedAt`).
 const BUSY = { sending: 'Sending answer…', checking: 'Checking answer status…' };
 
-function mountAnswerBar(api, host, item, { source = '', origin = 'address', changedAt, latest = () => item, openQuestion, done } = {}) {
+function mountAnswerBar(api, host, item, { source = () => '', origin = 'address', changedAt, latest = () => item, openQuestion, done } = {}) {
   const { doc } = api;
-  const options = model.rawOptions(item.shown);
-  const approval = options[0];
+  // The approval is the question's first option, as the card offers it.
+  const approval = () => model.rawOptions(latest().shown)[0];
   const state = () => api.stateFor(item.id);
   const draftOf = () => state().draft;
   let writing = false, sent = '', finished = false, focusNext = false, recording = null;
@@ -35,10 +36,11 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
   // asked refuses it, and the bar shows Open question instead; a feedback draft stays as it is.
   const approve = button(rest, '', 'design-answer-button is-primary design-answer-approve', () => {
     if (boardChanged()) { paint(); return; }
-    answer('approved', model.optionAnswer(item.shown, approval.value));
+    const shown = latest().shown;
+    answer('approved', model.optionAnswer(shown, model.rawOptions(shown)[0].value));
   });
-  approve.append(icon(doc, 'ok', 14, 2.6), make(doc, 'span', '', null, approval.label));
-  approve.title = approval.label;
+  approve.append(icon(doc, 'ok', 14, 2.6));
+  const approveLabel = make(doc, 'span', '', approve);
   const reopen = button(rest, 'Open question', 'design-answer-button is-primary design-answer-open', () => openQuestion?.());
 
   // ---- feedback: the box, the mic, Cancel and Send feedback
@@ -95,7 +97,7 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
   receipt.setAttribute('role', 'status');
   receipt.appendChild(icon(doc, 'ok', 17, 2.2));
   const receiptWord = make(doc, 'b', '', receipt);
-  if (source) make(doc, 'span', '', receipt, `${source} has been told.`);
+  const receiptTold = make(doc, 'span', '', receipt);
 
   function button(parent, text, className, activate) {
     const control = make(doc, 'button', className, parent, text);
@@ -145,8 +147,7 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
     const now = latest();
     const board = Date.parse(changedAt?.() || ''), asked = Date.parse(now.notification?.created_at || '');
     if (Number.isFinite(board) && Number.isFinite(asked)) return board > asked;
-    const current = state().designCurrent !== undefined ? state().designCurrent : now.card?.design?.current;
-    return current === false;
+    return now.card?.design?.current === false;
   }
 
   function paint() {
@@ -181,9 +182,13 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
     if (changed) line.textContent = 'This board changed after the review was asked.';
     else {
       const label = latest().card?.design?.label ?? item.card.design.label;
-      if (source) { make(doc, 'b', '', line, source); line.append(` asks · ${label}`); }
+      const asker = source();
+      if (asker) { make(doc, 'b', '', line, asker); line.append(` asks · ${label}`); }
       else line.textContent = `Review · ${label}`;
     }
+    approveLabel.textContent = approve.title = approval().label;
+    receiptTold.textContent = source() ? `${source()} has been told.` : '';
+    receiptTold.hidden = !source();
     approve.hidden = changed;
     reopen.hidden = !changed;
     const recording = voice.live(rec);
