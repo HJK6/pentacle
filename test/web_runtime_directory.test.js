@@ -28,7 +28,7 @@ for (const keep of [false, true]) {
         p.stdout = new EventEmitter(); p.stderr = new EventEmitter();
         p.kill = signal => { p.signalCode = signal; p.emit('exit', null, signal); };
         children.push(p);
-        if (args[0].endsWith('/server')) observations.push(options.env.PENTACLE_RUNTIME_DIR);
+        if (args[0] === path.resolve(root, '../test/e2e/lib/fixture_web.js')) observations.push(options.env.PENTACLE_RUNTIME_DIR);
         else { assert.equal(command, 'synthetic-chrome'); assert.equal(options.detached, true); }
         return p;
       }
@@ -55,7 +55,7 @@ for (const keep of [false, true]) {
           if (name === 'net') return fakeNet;
           if (name === 'child_process') return { spawn, execFileSync: cmd => { assert.equal(cmd, 'which'); return 'synthetic-chrome'; } };
           if (name === './lib/runtime_directory') return { withRuntimeDirectory: run => withRuntimeDirectory(run, { env, tempRoot: root, filesystem: fakeFs }) };
-          if (name === '../../server') return { main: async () => {
+          if (name === path.resolve(root, '../test/e2e/lib/fixture_web.js')) return { main: async () => {
             observations.push(env.PENTACLE_RUNTIME_DIR);
             assert.ok(fs.existsSync(env.PENTACLE_RUNTIME_DIR));
             fs.writeFileSync(path.join(env.PENTACLE_RUNTIME_DIR, 'desktop-runtime.json'), 'synthetic');

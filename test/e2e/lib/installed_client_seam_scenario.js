@@ -45,7 +45,7 @@ async function installedClientSeam(ctx) {
     producer_sources: Object.fromEntries(['services/chat-stream-v2/session_summary.py', 'test/e2e/lib/web_gate_daemon.py',
       'test/e2e/lib/seed_web_gate.py'].map(file => [file, sha256(fs.readFileSync(path.join(ROOT, file)))])),
     consumer_assets: Object.fromEntries(['bundle.js', 'chat_core.bundle.js'].map(file =>
-      [file, sha256(fs.readFileSync(path.join(consumer, 'renderer/dist/web', file)))])),
+      [file, sha256(fs.readFileSync(path.join(consumer, 'renderer/dist/web/next', file)))])),
     stream_id: STREAM, expected: { text: fixture.text, update: fixture.update },
     frames,
     producer_runtime: [],
@@ -92,7 +92,8 @@ async function installedClientSeam(ctx) {
       window.WebSocket.prototype = Native.prototype;
       for (const key of ['CONNECTING','OPEN','CLOSING','CLOSED']) window.WebSocket[key] = Native[key];
     })();` });
-    await reloadDashboardPage(ctx);
+    await session.send('Page.navigate', { url: new URL('/', ctx.url).href });
+    await session.waitFor("!!window.__seamSockets && !!document.querySelector('.next-app')", { timeoutMs });
     await wait(`!!window.PentacleChatStore?.getState().sessions.find(row => row.stream_id === ${JSON.stringify(STREAM)})`, Boolean, 'real seam inventory in browser');
     await session.eval(`(() => {
       const stream = ${JSON.stringify(STREAM)};
@@ -195,7 +196,11 @@ async function installedClientSeam(ctx) {
     })));
     if (hook?.identifier) await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: hook.identifier });
     await session.eval('(() => { const p = window.__clientSeam; if(p) { p.unsubscribe(); p.observer.disconnect(); p.container.remove(); delete window.__clientSeam; } return true; })()');
-    await reloadDashboardPage(ctx);
+    if (new URL(ctx.url).pathname !== '/') {
+      await session.send('Page.navigate', { url: ctx.url });
+      await session.waitFor("typeof window.focusStreamId === 'function'", { timeoutMs });
+      await reloadDashboardPage(ctx);
+    }
   }
 }
 

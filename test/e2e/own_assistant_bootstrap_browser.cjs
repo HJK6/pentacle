@@ -27,10 +27,10 @@ async function main() {
     const receipt = JSON.parse(fs.readFileSync(path.join(out, 'work/assistant-receipt.json')));
     const config = path.join(out, 'work/assistant-client.cjs');
     process.env.PENTACLE_CONFIG = config;
-    web = await require(path.join(ROOT, 'server')).main(['--profile', config, '--bind', '127.0.0.1', '--port', '0']);
+    web = await require(path.join(ROOT, 'test/e2e/lib/fixture_web')).main(['--profile', config, '--bind', '127.0.0.1', '--port', '0']);
     const debugPort = await getFreePort();
     browser = spawn(chrome(), [...headlessChromeArgs(), '--no-sandbox',
-      '--disable-gpu', `--user-data-dir=${path.join(out, 'browser-profile')}`, `--remote-debugging-port=${debugPort}`, new URL('/legacy/', web.url).href], { stdio: 'ignore' });
+      '--disable-gpu', `--user-data-dir=${path.join(out, 'browser-profile')}`, `--remote-debugging-port=${debugPort}`, new URL('/fixture.html', web.url).href], { stdio: 'ignore' });
     page = await cdp.connect(debugPort, { timeoutMs: 15000 });
     await page.waitFor('window.PentacleChatStore?.getState().connected === true', { timeoutMs: 15000 });
     const stream = JSON.stringify(receipt.composite_stream_id);

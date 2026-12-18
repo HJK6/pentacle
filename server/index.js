@@ -412,8 +412,7 @@ function classifyDesignPath(pathname) {
 }
 
 function serveStatic(res, urlPath, configJson, frozen) {
-  const rel = urlPath === '/' ? 'next/index.html' : urlPath === '/legacy/' ? 'web.html'
-    : urlPath.replace(/^\/+/, '');
+  const rel = urlPath === '/' ? 'next/index.html' : urlPath.replace(/^\/+/, '');
   // Path traversal guard — a request must not escape the frozen bundle.
   if (path.isAbsolute(rel) || rel.split('/').includes('..')) {
     res.writeHead(403).end('forbidden');
@@ -423,7 +422,7 @@ function serveStatic(res, urlPath, configJson, frozen) {
   // id computed over them (no old-page/new-id skew mid-deploy).
   let body = frozen && frozen.files ? frozen.files.get(rel) : null;
   if (!body) {
-    if (rel === 'web.html' || rel === 'next/index.html') {
+    if (rel === 'next/index.html') {
       res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' })
         .end('The web bundle is not built yet. Run `npm run build:web`.');
       return;
@@ -446,7 +445,7 @@ function serveStatic(res, urlPath, configJson, frozen) {
   }).end(body);
 }
 
-async function main(argv = process.argv.slice(2)) {
+async function main(argv = process.argv.slice(2), snapshot) {
   const args = parseArgs(argv);
   if (args.help) {
     console.log('usage: node server --profile <name> [--port 7795] [--bind 127.0.0.1] [--token-file <path>] [--token-path <path>]\n'
@@ -501,7 +500,7 @@ async function main(argv = process.argv.slice(2)) {
   }
 
   // Freeze the served dist and derive the build id once, before any request.
-  const frozen = freezeWebDist(WEB_DIST);
+  const frozen = snapshot ?? freezeWebDist(WEB_DIST);
   let bridge;
   const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, configError, configWarnings,
     authorizeLaneShow: sender => bridge?.isAuthorizedSender(sender) === true,
@@ -607,10 +606,9 @@ async function main(argv = process.argv.slice(2)) {
     }
     if (designs.handle(req, res, urlPath)) return;
     if (localFileRoute.handle(req, res, urlPath)) return;
-    if (urlPath === '/next' || urlPath === '/next/' || urlPath === '/legacy') {
-      const to = urlPath === '/legacy' ? '/legacy/' : '/';
+    if (urlPath === '/next' || urlPath === '/next/') {
       const { search } = new URL(req.url, 'http://localhost');
-      res.writeHead(302, { location: to + search, 'cache-control': 'no-store' }).end();
+      res.writeHead(302, { location: '/' + search, 'cache-control': 'no-store' }).end();
       return;
     }
     // An identity host serves private catalog files to the operator viewer only.
@@ -656,7 +654,7 @@ async function main(argv = process.argv.slice(2)) {
   const actual = server.address();
   if (configError) console.warn(`[web] using fallback configuration: ${configError.message || configError}`);
   console.log(`[web] config ${configPath || '(fallback)'}`);
-  console.log(`[web] serving ${WEB_DIST}`);
+  console.log(`[web] serving ${snapshot ? 'supplied snapshot' : WEB_DIST}`);
   console.log(`[web] listening on http://${args.bind}:${actual.port}  (ws ${actual.port}/cc)`);
   console.log(`[web] auth ${!auth ? 'disabled (loopback, single-user)'
     : auth.mode === 'tailscale' ? `ENABLED (tailscale identity) origin=${auth.origin} logins=${args.allowLogins.length}`

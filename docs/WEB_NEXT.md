@@ -1,6 +1,6 @@
 # Pentacle Web: next view
 
-The new web opens at `/`. Both `/next` and `/next/` redirect there. Dashboard links and assets under `/next/` keep their existing addresses. The classic web is available at `/legacy/` under the same sign-in.
+The new web opens at `/`. Both `/next` and `/next/` redirect there. Dashboard links and assets under `/next/` keep their existing addresses. Classic web has retired. After sign-in, `/legacy`, `/legacy/`, `/web.html` and classic popout URLs return 404. Open `/` instead.
 
 `renderer/next/entry.js` installs the existing web bridge and uses the shared chat store and transcript renderer. `renderer/next/layout.js` owns the pure card layout transitions, including the shared dashboard or picture slot and lanes rules. The lanes card is independent of chat cards and keeps its navigation state when hidden. `renderer/terminal_view.js` provides the xterm setup shared with the current view. The new composer's capture and delivery paths use the existing browser recorder, voice take and chat bridge.
 
@@ -17,7 +17,7 @@ The workspace addresses are `/next/design`, `/next/design/<project>/<design>` an
 The **Dashboards** menu lists Design, followed by this host's visible catalog
 hosted-view entries and the web-adapter entries that need only the asset
 actions, in catalog order; with no catalog it lists Design alone. A board that
-needs other host actions stays on `/legacy/`. The active choice is marked and selecting it closes the
+needs other host actions remains in the catalog but is unavailable on web. The active choice is marked and selecting it closes the
 dashboard. Catalog entries open in the same dash card as Design. See
 [Packaging and access](dashboards_view.md#packaging-and-access).
 

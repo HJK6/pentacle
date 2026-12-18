@@ -249,7 +249,9 @@ To qualify an installed web version, additionally set
 source revision and pass `--pass-env PENTACLE_WEB_GATE_CONSUMER_ROOT`. Provision
 that checkout's locked dependencies and copy its exact deployed
 `renderer/dist/web` artifacts there; never rebuild a newer source and call it
-installed coverage. The candidate daemon stays in the invoking checkout.
+installed coverage. The installed client scenario reads the deployed app and chat core from
+`renderer/dist/web/next/` and exercises them at `/`. The candidate daemon
+stays in the invoking checkout.
 No configured root means candidate-only web coverage. Record actual deployment
 and mobile build/source receipts before selecting the finite support set;
 missing identities remain UNTESTED, not a main-branch substitution.
@@ -340,7 +342,14 @@ Every walk should:
 ## Web mode gate
 
 `test/e2e/web_gate.js` is the deterministic web-mode gate run by `Public checks`.
-It seeds a scratch `chat-stream-v2` sessions DB before boot (`test/e2e/lib/seed_web_gate.py`
+The default route scenario starts the production server, opens the app at `/`
+and checks that the retired routes and fixture are unavailable. Regression tests
+for the previous renderer use `test/e2e/lib/fixture_web.js`, which builds a
+separate `renderer/dist/web-fixture/` with the production app and a test page
+at `/fixture.html`. Only the test host loads this directory. The public build
+and server never load the test page.
+
+The gate seeds a scratch `chat-stream-v2` sessions DB before boot (`test/e2e/lib/seed_web_gate.py`
 — one visible session plus a short transcript), starts a loopback daemon on an
 ephemeral port against that DB, serves the web bundle, drives the served page in
 real headless Chrome over CDP, runs the named scenario functions in

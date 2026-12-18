@@ -27,6 +27,9 @@ const IDENTITY = {
   'x-forwarded-for': 'fd7a:115c:a1e0::1234:5678',
 };
 const ASSETS = {
+  '/manifest.webmanifest': '{"start_url":"/"}',
+  '/assets/favicon.fb6a0ab7fb20.png': 'fixture icon',
+  '/assets/favicon-180.c12119759db9.png': 'fixture touch icon',
   '/next/xterm.css': '/* fixture xterm stylesheet */',
   '/next/report.css': '/* fixture report viewer stylesheet */',
   '/next/style.css': '/* fixture Next stylesheet */',
@@ -42,6 +45,7 @@ async function startHost(t, mode) {
   fs.writeFileSync(profile, "module.exports={appName:'DesignRouteFixture',dashboards:{designLibraryRoot:__dirname}};\n");
   const dist = path.join(dir, 'dist');
   fs.mkdirSync(path.join(dist, 'next'), { recursive: true });
+  fs.mkdirSync(path.join(dist, 'assets'));
   for (const page of ['index.html', 'design-embed.html']) {
     fs.copyFileSync(path.join(__dirname, '../renderer/next', page), path.join(dist, 'next', page));
   }

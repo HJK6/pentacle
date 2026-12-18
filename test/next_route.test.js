@@ -63,9 +63,8 @@ for (const mode of ['loopback', 'token', 'identity']) {
     if (mode === 'identity') Object.assign(headers, identity);
 
     for (const [from, to] of [
-      ['/next', '/'], ['/next/', '/'], ['/legacy', '/legacy/'],
+      ['/next', '/'], ['/next/', '/'],
       ['/next/?lane=fixture', '/?lane=fixture'],
-      ['/legacy?context=fixture', '/legacy/?context=fixture'],
     ]) {
       const redirect = await request(from);
       assert.equal(redirect.status, 302, from);
@@ -95,21 +94,27 @@ for (const mode of ['loopback', 'token', 'identity']) {
     }
     // Design is the only bundled dashboard; no other dashboard has an address.
     for (const route of ['/next/forge', '/next/embed/forge', '/designs/']) assert.equal((await request(route)).status, 404, route);
-    await read('/next/bundle.js', 'text/javascript');
+    const bundle = await read('/next/bundle.js', 'text/javascript');
+    assert.doesNotMatch(bundle, /\/legacy\/|\/asset-popout\.html|\/fixture\.html/);
     await read('/next/style.css', 'text/css');
 
-    const legacy = await read('/legacy/', 'text/html');
-    assert.match(legacy, /id="session-list"/);
-    assert.match(legacy, /window\.__PENTACLE_CONFIG__=.*"appName":"RoutingFixture"/);
-    assert.doesNotMatch(legacy, /<base\b/i);
-    for (const [asset, type] of [
-      ['/bundle.js', 'text/javascript'],
-      ['/styles.css', 'text/css'],
-      ['/manifest.webmanifest', 'application/manifest+json'],
-      [legacy.match(/rel="icon"[^>]*href="([^"]+)"/)[1], 'image/png'],
-    ]) {
-      assert.ok(legacy.includes(`"${asset}"`), asset);
-      await read(asset, type);
+    assert.doesNotMatch(shell, /session-list|legacy|web\.html/);
+    for (const route of ['/legacy', '/legacy/', '/legacy?context=fixture', '/web.html',
+      '/fixture.html', '/bundle.js', '/bundle.js.map', '/styles.css', '/asset-popout.html',
+      '/asset-popout.bundle.js', '/asset-popout.bundle.js.map', '/chat_popout.css']) {
+      const response = await request(route);
+      assert.equal(response.status, 404, route);
+      await response.text();
     }
+    const manifest = JSON.parse(await read('/manifest.webmanifest', 'application/manifest+json'));
+    assert.equal(manifest.start_url, '/');
+    for (const icon of manifest.icons) await read('/' + icon.src, 'image/png');
   });
 }
+
+test('production dist contains no old shell or test fixture', () => {
+  const { OUT } = require('../scripts/build-web');
+  const extras = fs.readdirSync(OUT).filter(name =>
+    !['assets', 'manifest.webmanifest', 'next', 'build-commit.json'].includes(name));
+  assert.deepEqual(extras, []);
+});

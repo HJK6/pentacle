@@ -88,7 +88,7 @@ for (const [label, profile, closeFails] of [
       if (name === './lib/runtime_directory') return {
         withRuntimeDirectory: run => run(root, () => { observations.runtimeCleanup++; }),
       };
-      if (name === '../../server') return {
+      if (name === path.resolve(root, '../test/e2e/lib/fixture_web.js')) return {
         async main() { throw new Error('synthetic external host setup failure'); },
       };
       if (name.startsWith('./lib/')) return {};

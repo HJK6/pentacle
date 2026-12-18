@@ -19,7 +19,7 @@ const { spawn, execFileSync } = require('child_process');
 
 const cdp = require('./lib/cdp');
 const gate = require('./web_gate');
-const { main: startHost } = require('../../server');
+const { main: startHost } = require('./lib/fixture_web');
 
 const ROOT = path.join(__dirname, '..', '..');
 const CHROME = process.env.PENTACLE_CHROME
@@ -137,7 +137,7 @@ async function run(args) {
     const profile = gate.writeProfile(scratch, daemon.port);
     const hostPort = await gate.freePort();
     host = await startHost(['--profile', profile, '--port', String(hostPort)]);
-    const url = `http://127.0.0.1:${host.port}/legacy/`;
+    const url = `http://127.0.0.1:${host.port}/fixture.html`;
     console.log(`[proof] daemon :${daemon.port}  host ${url}`);
 
     const cdpPort = await gate.freePort();
