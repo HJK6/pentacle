@@ -1500,6 +1500,7 @@ async def _connect_rpc_ready(
     identity_token: str | None = None,
     infer_identity_token: bool = True,
     require_seat_token: bool = False,
+    lane_updates: bool = False,
 ):
     keepalive = _websocket_keepalive_from_env()
     ws = await websockets.connect(
@@ -1513,8 +1514,16 @@ async def _connect_rpc_ready(
     hello = _rpc_hello(config, from_stream_id=from_stream_id, infer_from_env=infer_from_env,
                        identity_token=identity_token, infer_identity_token=infer_identity_token)
     hello.require_seat_token = require_seat_token
+    if lane_updates:
+        hello["capabilities"] = {"work_lanes_v1": True, "work_lane_updates_v1": True}
     try:
         await send_frame(ws, hello, config=config)
+        if lane_updates:
+            ready = await _read_rpc_frame(ws, None, deadline=time.monotonic() + 10,
+                                          matches=lambda frame: frame.get("type") == "ready",
+                                          timeout_message="lane updates handshake timed out")
+            if not (ready.get("capabilities") or {}).get("work_lane_updates_v1"):
+                raise ValueError("daemon does not support lane updates")
     except BaseException:
         await _close_within(ws, _OWNER_DEADLINE.get())
         raise
@@ -1541,6 +1550,8 @@ async def _read_rpc_frame(
             continue
         if message_type in {"auth.error", "hello.error"}:
             raise PermissionError(str(message.get("error_code") or message.get("error") or message_type))
+        if message_type == "ready" and request_id is None and matches(message):
+            return message
         if message_type in {"welcome", "ready", "snapshot"}:
             continue
         if request_id is not None and message.get("request_id") != request_id:
@@ -1691,7 +1702,10 @@ async def _one_shot_rpc(
             wait_timeout = timeout
             if retry_eligible:
                 wait_timeout = min(timeout, _retry_wait_timeout(retry_deadline, attempts, retry_policy.max_attempts))
-            if payload.require_seat_token:
+            if verb == "work_lanes.updates":
+                ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id, lane_updates=True,
+                                              require_seat_token=payload.require_seat_token)
+            elif payload.require_seat_token:
                 ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id,
                                               infer_from_env=infer_from_env, require_seat_token=True)
             elif infer_from_env:
@@ -1782,7 +1796,7 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
                     "assistant.authority", "assistant.ruling", "assistant.transfer", "assistant.advise", "assistant.answer",
                     # Work-lanes v1 read verbs (`agent-orch work-lane list|show|adopt --preview`);
                     # the mutators stay `assistant.operation` with `operation: work_lane.*`.
-                    "work.unattended", "work.owed", "work.defer", "work_projects.list", "work_projects.show", "work_lanes.list", "work_lanes.show", "work_lanes.adopt_preview",
+                    "work.unattended", "work.owed", "work.defer", "work_projects.list", "work_projects.show", "work_lanes.list", "work_lanes.show", "work_lanes.updates", "work_lanes.adopt_preview",
                     "work_lanes.lane_id"}:
         raise ValueError("assistant_verb_invalid")
     payload = defer_stream_token(payload, enabled=verb == "assistant.transfer" and bool(from_stream_id),

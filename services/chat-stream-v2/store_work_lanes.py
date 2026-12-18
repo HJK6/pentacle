@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 
 from store_specs import EXPLICIT_GRANTS
 from work_lane_members import validate_members, validate_title
+import work_lane_updates
 from _shared.lane_icons import validate_icon
 from _shared.work_goals import EPIC_ID, derive_lane_id, goal_id, goal_progress, lane_work_status
 from work_lane_progress import lane_state, seat_live, seat_working
@@ -416,6 +417,7 @@ def ensure_work_lane_schema(conn: sqlite3.Connection) -> None:
         if column not in present:
             conn.execute(f"ALTER TABLE v2_assistant_composite_lanes ADD COLUMN {column} {ddl}")
     upgrade_events(conn, WORK_LANE_EVENTS_DDL)
+    work_lane_updates.ensure_schema(conn)
     from store_work_projects import ensure_work_project_schema
     ensure_work_project_schema(conn)
     ensure_work_index_schema(conn)
@@ -920,7 +922,7 @@ class _WorkLanesStoreMixin:
         return await self.read_feature(lambda conn: item_seats_conn(conn, spec_id))
 
     async def get_work_lane(self, lane_id: str, *, read: bool = False,
-                            events_after: str | None = None) -> dict[str, Any] | None:
+                            events_after: str | None = None, with_updates: bool = False) -> dict[str, Any] | None:
         def _op(conn):
             # Match the base early-out: an absent lane returns before any global
             # read, so a fault reading unrelated index state cannot turn a missing
@@ -947,6 +949,8 @@ class _WorkLanesStoreMixin:
                 if row is not None and lane_id in project["lanes"]:
                     row["project_id"] = project["project_id"]
                     break
+            if with_updates and row:
+                work_lane_updates.screens(conn, [row], detail=True)
             internal_members = row["_members"] if row is not None else members_conn(conn, lane, snapshot)
             # Public Store members retain the observation contract. Projection
             # keeps its private last-good/freshness inputs in _projection_row.
@@ -960,6 +964,8 @@ class _WorkLanesStoreMixin:
         def coherent(conn):
             with hue_transaction(conn, begin="BEGIN"):
                 return _op(conn)
+        if with_updates:
+            return await self.read_feature(coherent)
         return await (self.read if read else self.submit)(coherent)
 
     async def work_item_lane_membership(self, spec_id: str) -> dict:
@@ -999,7 +1005,7 @@ class _WorkLanesStoreMixin:
         """Spec IDs the due worked-time census reads; no enriched projection."""
         return await self.submit(work_lane_census_ids_conn)
 
-    async def work_lane_snapshot(self, *, include_done: bool = False, read: bool = False):
+    async def work_lane_snapshot(self, *, include_done: bool = False, read: bool = False, with_updates=False):
         """Read rows and index status in one coherent transaction."""
         def _op(conn):
             with hue_transaction(conn, begin="BEGIN"):
@@ -1012,7 +1018,11 @@ class _WorkLanesStoreMixin:
                     if row["lane_id"] in mapping:
                         row["project_id"] = mapping[row["lane_id"]]
                     row["_projects"] = projects
+                if with_updates:
+                    return rows, index_status_conn(conn), work_lane_updates.screens(conn, rows)
                 return rows, index_status_conn(conn)
+        if with_updates:
+            return await self.read_feature(_op)
         return await (self.read if read else self.submit)(_op)
 
     async def work_lane_handoff(self, predecessor: str, successor: str, *, check_only=False) -> list[dict[str, Any]]:
@@ -1563,11 +1573,16 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                              "WHERE lane_id=? AND kind='completed' AND cleared_at IS NULL",
                              (stamp, lane["lane_id"]))
         elif operation == "update":
-            if set(payload) - {"kind", "source_id", "summary", "grouped_source_ids"} \
+            if set(payload) - {"kind", "source_id", "summary", "grouped_source_ids", "goal_id"} \
                     or payload.get("kind") not in ("major_decision", "milestone"):
                 raise ValueError("work_lane_payload_invalid")
             source_id = _text(payload.get("source_id"), 200, "work_lane_payload_invalid", required=True)
             summary = _text(payload.get("summary"), UPDATE_TEXT_MAX, "work_lane_payload_invalid", required=True)
+            if "goal_id" in payload:
+                goal = payload["goal_id"]
+                if not isinstance(goal, str) or work_lane_updates.goals(conn).get(goal, {}).get("lane_id") != lane_id:
+                    raise ValueError("work_lanes_invalid")
+                event_payload = {k: v for k, v in payload.items() if k != "goal_id"}
             grouped = payload.get("grouped_source_ids")
             if grouped is not None and (not isinstance(grouped, list)
                                         or not all(isinstance(g, str) and g for g in grouped)):
@@ -1605,6 +1620,8 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
         update_id, publication_event_id, published = _publish_update_conn(
             conn, lane=lane, kind=kind, source_type=source_type, source_id=source_id, summary=summary,
             prior_state=prior_state, actor=actor, generation=generation, grouped_ids=grouped, stamp=stamp)
+        work_lane_updates.append(conn, update_id, lane["lane_id"],
+                                 payload.get("goal_id") if operation == "update" else None, kind, summary, stamp)
         update_kind = kind
         conn.execute("UPDATE v2_assistant_composite_lanes SET last_update_id=? WHERE lane_id=?",
                      (update_id, lane["lane_id"]))

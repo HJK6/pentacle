@@ -443,6 +443,10 @@ def test_each_update_kind_atomic_retry_restart_v12(kind):
             ups = [u for u in await lane_updates(env.store) if u["raw"]["lane_update"]["kind"] == kind]
             assert len(ups) == 1
             lu = ups[0]["raw"]["lane_update"]
+            # The same committed key survives restart in both the card and feed, even after a rollback.
+            feed = await env.store.read_feature(lambda conn: [tuple(row) for row in conn.execute(
+                "SELECT update_id,text FROM v2_work_lane_updates WHERE kind=?", (kind,))])
+            assert feed == [(lu["update_id"], expected_text)]
             assert ups[0]["text"] == expected_text and lu["summary"] == expected_text
             assert lu["lane_id"] == ctx_box["lid"] and lu["update_id"] == ups[0]["message_id"][len("publication:"):]
             assert set(lu) == {"update_id", "lane_id", "kind", "summary", "source", "state", "prior_state",

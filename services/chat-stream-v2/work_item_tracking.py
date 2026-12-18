@@ -479,18 +479,25 @@ def mutate_deferral_conn(conn, msg, auth, stamp):
         (spec_id,until_at,deferred_by,reason,wait_kind,registered_at,blocked_by_open,ended_at,ended_reason)
         VALUES (?,?,?,?,?,?,?,NULL,NULL)""",
         (spec, until_at, deferred_by, reason, expected_waits.WAIT_KIND, stamp, json.dumps(blocked_by)))
+    from work_lane_updates import wait_change
+    wait_change(conn, spec, member, snapshot["assigned"].get(spec), reason, until_at, stamp, bool(current))
     return {"spec_id": spec, "until": until_at, "deferred_by": deferred_by, "reason": reason,
             "expected_wait": True, "renewed": bool(current), "recipient": list(owner)}
 
 
-def deferral_handlers(store):
+def deferral_handlers(store, *, inventory=None):
     async def defer(msg):
         from store_work_lanes import _now
 
         def mutate(conn):
             return mutate_deferral_conn(conn, msg, msg.get("_auth_context") or {}, _now())
 
-        return {"type": "work.defer.ok", **await store._external_work_txn(mutate)}
+        result = await store._external_work_txn(mutate)
+        if result.get("expected_wait") and inventory is not None:
+            lanes = inventory()
+            if lanes is not None:
+                lanes.request_updates()
+        return {"type": "work.defer.ok", **result}
 
     return {"work.defer": defer}
 

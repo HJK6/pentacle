@@ -325,7 +325,22 @@ def test_maximum_goal_envelope_and_correlated_full_frame_budgets():
             lane['project_id'] = project_id
             frame['projects'].append({'project_id': project_id, 'title': '😀' * 60,
                                       'icon': 'briefcase', 'version': 1, 'lanes': [lane['lane_id']]})
-        assert len(_encode_frame(frame).encode()) <= limit
+        legacy_size = len(_encode_frame(frame).encode())
+        assert legacy_size <= limit
+        # Opted-in inventory has a 280-character update on each lane and at top level.
+        # Keep the same correlated membership and measure the complete serialized frame.
+        for lane in frame['lanes']:
+            latest = {'seq': 1, 'update_id': 'lane-update:' + lane['lane_id'] + ':' + 's' * 200,
+                      'lane_id': lane['lane_id'], 'lane_title': '😀' * 120, 'goal_id': maximum['goal_id'],
+                      'goal_title': maximum['title'], 'spec_id': None, 'kind': 'milestone', 'text': '😀' * 280,
+                      'ts': '2027-01-01T00:00:00.000Z', 'until': None, 'seen_mark': None}
+            lane.update(updates_new=8, latest_update=latest)
+            lane['goals'] = [dict(goal, eta_at=lane_keys['state_at'],
+                                  moving=1, blocked=0, waiting=0, left_h=1, parked_at='2026-12-01')
+                             for goal in lane['goals']]
+        frame.update(updates_new=count * 8, latest_update=latest)
+        size = len(_encode_frame(frame).encode())
+        assert size <= (447 if count == 16 else 1778) * 1024
 
 
 def test_source_membership_replacement_clears_completion_episode_even_if_still_terminal(tmp_path):

@@ -597,7 +597,7 @@ def assemble_server(**kwargs) -> Server:
     server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
     if server.store is not None:
         server.lane_rulings = AssistantLaneRulings(server)
-        server.handlers.update(deferral_handlers(server.store))
+        server.handlers.update(deferral_handlers(server.store, inventory=lambda: server.work_lanes))
         server.handlers.update(restart_notice.wire_handlers(server.store, lambda: server.error_alerts))
     server.host_transfer = HostTransfer(server)
     if server.sessions is not None:
@@ -616,7 +616,7 @@ def assemble_server(**kwargs) -> Server:
     from store_work_projects import WorkProjects
     server.work_projects = WorkProjects(server, server._work_lanes_reader)
     server.handlers.update(server.work_projects.wire_handlers())
-    server.lock_free_reads.update({"work_projects.list", "work_projects.show"})
+    server.lock_free_reads.update({"work_projects.list", "work_projects.show", "work_lanes.updates"})
     server.thread_ledger = ThreadLedger(server=server, shadow=DeliveryShadow())
     if server.store is not None:
         server.store.report_accepted_projection = report_accepted
