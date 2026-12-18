@@ -46,7 +46,7 @@ CATALOG_STALE_WARNING_SECONDS = 60 * 60
 # The transitional active name supports older workspaces.
 _DEFAULT_WORK_STATUSES = (
     "backlog", "ready_for_dev", "active", "in_progress",
-    "needs_qa", "blocked", "completed",
+    "needs_qa", "waiting", "blocked", "completed",
 )
 
 

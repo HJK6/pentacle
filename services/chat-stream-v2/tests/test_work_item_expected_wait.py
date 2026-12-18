@@ -4,6 +4,8 @@ import sqlite3
 
 import pytest
 
+from test_release_accountability import _commission
+
 from test_operator_wait_blocked_idle import FD, STALE, timestamp, tracking_clock  # noqa: F401
 from test_work_item_deferral import LocalPeer, grant, request
 from test_work_item_reminder_routing import LEAD, record_recipient_input, sweep
@@ -154,8 +156,10 @@ async def test_failure_report_ends_wait_early_and_ignores_unrelated_or_stale(tmp
         assert (await wait_row(s))["ended_at"] is None
         # A real accepted report from a seat scoped to the waiting item.
         await s.server.sessions.open("fixture", "observer", provider="shell", role="worker", no_watch=True,
-                                     parent_stream_id=FD, spec_ids=[FIRST])
+                                     parent_stream_id=FD, spec_ids=[FIRST],
+                                     spec_binding_provenance=_commission(FIRST, principal=FD))
         snapshot = await Ledger(s.store, sessions=s.server.sessions)._report_routing_snapshot("fixture:observer")
+        assert snapshot["qualified_spec_ids"] == [FIRST]
         await s.store.put_report({"report_id": "observer-failed", "from_stream_id": "fixture:observer",
                                   "to_stream_id": FD, "msg_id": 0, "status": "error", "summary": "Comparison input missing.",
                                   "findings": [], "next_action": "none", "ingested_at": registered},

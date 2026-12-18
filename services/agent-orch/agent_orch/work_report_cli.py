@@ -21,7 +21,7 @@ async def _read(config, verb, fields, *, timeout):
     timeout = min(20.0, max(0.01, timeout))
     deadline = time.monotonic() + timeout
     prefix = {"work.report.get": "work-report", "work.item.seats": "work-seats", "work.lane.state": "work-lane",
-              "work.release.certification": "work-certification"}[verb]
+              "work.wait.check": "work-wait", "work.release.certification": "work-certification"}[verb]
     request_id = f"{prefix}-{uuid.uuid4()}"
     try:
         async with asyncio.timeout(timeout):
@@ -80,6 +80,15 @@ async def get_certification(config, certification_id, *, timeout=20.0):
 def certification_main(argv):
     return _main(argv, command="agent-orch work certification", field="certification_id",
                  lookup=get_certification, ok_type="work.release.certification.ok")
+
+
+async def get_wait_check(config, check, *, timeout=20.0):
+    return await _read(config, "work.wait.check", {"check": json.loads(check)}, timeout=timeout)
+
+
+def wait_check_main(argv):
+    return _main(argv, command="agent-orch work wait-check", field="check", lookup=get_wait_check,
+                 ok_type="work.wait.check.ok")
 
 
 def lane_state_main(argv):

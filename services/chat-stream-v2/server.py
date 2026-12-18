@@ -2704,7 +2704,7 @@ class Server:
                     else:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif service_auth["service_actor"] == WORK_REPORT_READER:
-                    if verb not in {"work.report.get", "work.item.seats", "work.lane.state", "work.release.certification"}:
+                    if verb not in {"work.report.get", "work.item.seats", "work.lane.state", "work.wait.check", "work.release.certification"}:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif wmi_brief_producer.is_actor(service_auth["service_actor"]):
                     if verb != "tell":

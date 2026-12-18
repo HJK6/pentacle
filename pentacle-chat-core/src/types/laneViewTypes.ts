@@ -12,7 +12,7 @@ export type LaneViewDefaultGoal = {
   working?: boolean;
   left_h?: number | null;
   progress_at?: string | null;
-  /** Blocked members with a valid expected wait; `blocked` stays the raw count. */
+  wait_projection_version?: number;
   waiting?: number;
   wait?: { items: number; next_check: string };
 };
@@ -32,7 +32,6 @@ export type LaneViewMember = {
   status_line?: string | null;
   blocked_line?: string | null;
   next_line?: string | null;
-  /** Only `waiting` reads as Waiting; any other state leaves the item Blocked. */
   expected_wait?: { state: string; until: string; reason: string } | null;
   estimate_first?: { p25: number; median: number; p75: number } | null;
   worked?: { elapsed_h: number | null; censored: boolean; active_h: number | null; seats: number; qa_rounds: number; as_of: string } | null;

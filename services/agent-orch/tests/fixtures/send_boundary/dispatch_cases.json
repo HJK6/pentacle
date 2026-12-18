@@ -2111,6 +2111,16 @@
     "not_applicable": null
   },
   {
+    "command": "work retire-observation",
+    "argv": [
+      "work",
+      "retire-observation"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_retire_observation",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "work defer",
     "argv": [
       "work",
@@ -2859,6 +2869,18 @@
     "handler": "agent_orch.cli.<lambda>",
     "network_entry": null,
     "not_applicable": "subprocess passthrough"
+  },
+  {
+    "command": "work wait-check",
+    "argv": [
+      "work",
+      "wait-check",
+      "{}",
+      "--json"
+    ],
+    "handler": "agent_orch.work_report_cli.wait_check_main",
+    "network_entry": "work_report_cli.get_wait_check",
+    "expected_exit": 1
   },
   {
     "command": "report get",

@@ -60,8 +60,17 @@ DEFAULT_STATUSES = [
         "description": "Implementation done; a genuine human-only gate is the sole remaining acceptance.",
     },
     {
-        "name": "blocked",
+        "name": "waiting",
         "order": 6,
+        "display_label": "Waiting",
+        "color": "#66c2cf",
+        "is_terminal": False,
+        "default_visible": True,
+        "description": "Scheduled observation with a dated review.",
+    },
+    {
+        "name": "blocked",
+        "order": 7,
         "display_label": "Blocked",
         "color": "#d4a300",
         "is_terminal": False,
@@ -70,7 +79,7 @@ DEFAULT_STATUSES = [
     },
     {
         "name": "completed",
-        "order": 7,
+        "order": 8,
         "display_label": "Completed",
         "color": "#2dd4bf",
         "is_terminal": True,
@@ -79,7 +88,7 @@ DEFAULT_STATUSES = [
     },
     {
         "name": "deprecated",
-        "order": 8,
+        "order": 9,
         "display_label": "Deprecated",
         "color": "#7a7a7a",
         "is_terminal": True,
@@ -119,7 +128,10 @@ def _frontmatter(path: Path) -> dict[str, str]:
         if ":" not in line:
             continue
         key, value = line.split(":", 1)
-        result[key.strip()] = value.strip().strip('"')
+        value = value.strip()
+        if value.startswith("'") and value.endswith("'"):
+            value = value[1:-1].replace("''", "'")
+        result[key.strip()] = value.strip('"')
     return result
 
 
@@ -166,6 +178,8 @@ def parse_work_folder(folder: str | Path, lifecycle: str, statuses: list[dict]) 
         "owner": spec_fm.get("owner"),
         "epic": spec_fm.get("epic") or summary_fm.get("epic"),
         "status": status,
+        **{key: summary_fm[key] if isinstance(summary_fm[key], str) else None
+           for key in ("wait_set_at", "wait_until", "wait_reason") if key in summary_fm},
         "lifecycle": status,
         "frontmatter_status": spec_fm.get("status"),
         "created_at": spec_fm.get("created_at"),

@@ -1337,22 +1337,27 @@ async function nextLanesProjectsRun(ctx, _ownedIds, hooks) {
 const WAIT = { until: '2027-01-08T19:00:00Z', reason: 'Thirty-day comparison.', by: 'the operator', registered_at: '2026-12-16T19:00:00Z' };
 
 // Daemon-shaped lane with one all-waiting goal ahead of an actionable one: raw fields stay blocked, view fields wait.
-function waitingLane(state) {
+function waitingLane(state, { stored = false, blocker = false } = {}) {
   const waitingGoal = { goal_id: F.goalId('epic_fixture_waiting_observe'), epic_id: 'epic_fixture_waiting_observe', title: 'Fixture observation goal', rank: 0 };
   const nextGoal = { goal_id: F.goalId('epic_fixture_waiting_next'), epic_id: 'epic_fixture_waiting_next', title: 'Fixture actionable goal', rank: 1 };
   const observed = F.makeMember('spec_gate__next_lanes_wait_observe', waitingGoal.goal_id, {
-    title: 'Fixture thirty-day observation', status: 'blocked', blockers_text: 'Waiting for the thirty-day comparison.',
-    next_action_text: 'Compare wake counts.', expected_wait: { state, ...WAIT }, shipped: { report_id: 'release-fixture' } });
+    title: 'Fixture thirty-day observation', status: stored ? 'waiting' : 'blocked', blockers_text: stored ? null : 'Waiting for the thirty-day comparison.',
+    next_action_text: 'Compare wake counts.', next_line: 'Compare wake counts.', expected_wait: { state, ...WAIT }, shipped: { report_id: 'release-fixture' } });
   const members = [observed, ...[0, 1].map(index => F.makeMember(`spec_gate__next_lanes_wait_next_${index}`, nextGoal.goal_id,
     { title: `Fixture actionable spec ${index + 1}` }))];
-  const lane = F.makeLane({ laneId: F.ORDINARY_A_ID, title: 'Fixture waiting lane', members, goals: [waitingGoal, nextGoal], activity: 'blocked' });
+  if (blocker) members.push(F.makeMember('spec_gate__next_lanes_outage', waitingGoal.goal_id,
+    { title: 'Supplier outage', status: 'blocked', blocked_line: 'Supplier outage.' }));
+  const lane = F.makeLane({ laneId: F.ORDINARY_A_ID, title: 'Fixture waiting lane', members, goals: [waitingGoal, nextGoal],
+    activity: stored && !blocker ? 'idle' : 'blocked' });
   if (state !== 'waiting') return lane;
   for (const row of [lane.inventory, lane.projection]) {
-    Object.assign(row, { goal_view_classes: 'xq-', goal_view_road: 'qx', goal_view_counts: [0, 0, 1, 0, 1],
+    Object.assign(row, { goal_view_classes: blocker ? 'bq-' : 'xq-', goal_view_road: blocker ? 'bq' : 'qx',
+      goal_view_counts: blocker ? [0, 1, 1, 0, 0] : [0, 0, 1, 0, 1],
       // Mixed work: the actionable goal keeps the lane's ordinary activity, as project_lane sends it.
-      waiting: { items: 1, next_check: WAIT.until, activity: 'idle' } });
+      waiting: { items: 1, next_check: WAIT.until, activity: blocker ? 'blocked' : 'idle' } });
     for (const goal of row.goals) Object.assign(goal, goal.goal_id === waitingGoal.goal_id
-      ? { view_pos: 1, waiting: 1, wait: { items: 1, next_check: WAIT.until } } : { view_pos: 0 });
+      ? { view_pos: blocker ? 0 : 1, waiting: 1, wait: { items: 1, next_check: WAIT.until },
+          ...(stored ? { wait_projection_version: 2 } : {}) } : { view_pos: blocker ? 1 : 0 });
   }
   lane.projection.visibility_counts = { ...lane.projection.visibility_counts, waiting: 1 };
   return lane;
@@ -1374,14 +1379,15 @@ async function openWaitingItem(ctx, lane) {
   await ctx.session.click(rowSelector(F.ORDINARY_A_ID));
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' && document.querySelectorAll('.next-lanes-stop').length === 2`, 'waiting lane stops');
   const lanePage = await waitingPage(ctx);
-  await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-waiting-${lane.members[0].expected_wait.state}-lane.png`));
+  await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-${lane.members[0].status}-${lane.members[0].expected_wait.state}-lane.png`));
   await ctx.session.click(`.next-lanes-stop-open[data-goal-id="${goalId}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'goal' && !!document.querySelector('.next-lanes-member-title[data-spec-id="${specId}"]')`, 'waiting goal');
   const goalPage = await waitingPage(ctx);
+  await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-${lane.members[0].status}-${lane.members[0].expected_wait.state}-goal.png`));
   await ctx.session.click(`.next-lanes-member-title[data-spec-id="${specId}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec'`, 'waiting item');
   const itemPage = await waitingPage(ctx);
-  await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-waiting-${lane.members[0].expected_wait.state}-item.png`));
+  await ctx.session.screenshot(path.join(ctx.report.dir, `next-lanes-${lane.members[0].status}-${lane.members[0].expected_wait.state}-item.png`));
   return { lanePage, goalPage, itemPage, goalId };
 }
 
@@ -1412,6 +1418,24 @@ async function nextLanesWaitingRun(ctx, _ownedIds, hooks) {
     && /^Wait due · was until Jan 8 · Thirty-day comparison\.$/.test(returned.itemPage.facts.Review || '') && !('Waiting' in returned.itemPage.facts),
     returned);
   check(ctx, 'a returned wait is a real blocker again: its item reads Blocked', returned.itemPage.stage === 'Blocked', returned.itemPage.stage);
+  for (const stored of [false, true]) {
+    const mixed = waitingLane('waiting', { stored, blocker: true });
+    await install(ctx, hooks, 1440, [mixed], F.inventoryFrame([mixed]));
+    await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.ORDINARY_A_ID))})`, 'mixed lane row');
+    const page = await openWaitingItem(ctx, mixed);
+    check(ctx, `mixed goal preserves one independent blocker (stored=${stored})`,
+      page.goalPage.rowStages.filter(stage => stage === 'Blocked').length === 1
+      && page.goalPage.rowStages.filter(stage => stage === 'Waiting').length === 1
+      && page.itemPage.stage === 'Waiting' && page.itemPage.facts.Waiting.includes(WAIT.reason)
+      && (!stored || page.itemPage.facts.Waiting.includes(WAIT.until)), page);
+  }
+  const review = waitingLane('due', { stored: true });
+  await install(ctx, hooks, 1440, [review], F.inventoryFrame([review]));
+  await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.ORDINARY_A_ID))})`, 'stored review row');
+  const page = await openWaitingItem(ctx, review);
+  check(ctx, 'a stored review stays visible with its check time', page.itemPage.stage === 'Review due'
+    && page.itemPage.facts.Review.includes(WAIT.until) && page.goalPage.sections.includes('next-lanes-section-needs'), page);
+
 }
 
 module.exports = {

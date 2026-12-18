@@ -88,8 +88,8 @@ def test_real_socket_cli_accepted_and_rejected_reports(tmp_path, monkeypatch):
                    "PENTACLE_WORK_REPORT_READER_TOKEN": "synthetic-reader-secret",
                    "AGENT_ORCH_RUNTIME_DIR": str(tmp_path / "cli")}
 
-            async def cli(report_id):
-                proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "agent_orch.cli", "report", "get",
+            async def cli(report_id, command=("report", "get")):
+                proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "agent_orch.cli", *command,
                     report_id, "--json", "--timeout", "3", env=env,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                 out, err = await asyncio.wait_for(proc.communicate(), 8)
@@ -108,6 +108,20 @@ def test_real_socket_cli_accepted_and_rejected_reports(tmp_path, monkeypatch):
                 "report_id", "status", "from_stream_id", "provenance_qualified_spec_ids", "created_at")}
             assert {k: v for k, v in response.items() if k not in {"type", "request_id"}} == expected
             assert response["provenance_qualified_spec_ids"] == ["spec_demo__item_00"]
+            from contextlib import asynccontextmanager
+            from types import SimpleNamespace
+
+            @asynccontextmanager
+            async def evidence(spec):
+                yield {}
+
+            server.notify = SimpleNamespace(wait_question_input=evidence)
+            check = {"spec_id": "spec_demo__item_00", "source": "waiting", "previous": "2027-01-01T00:00:00Z",
+                     "revisions": {"spec.md": "a"*64, "summary.md": "b"*64}, "next_action": "Compare samples.",
+                     "wait_set_at": "2027-01-02T00:00:00Z", "wait_until": "2027-01-03T00:00:00Z",
+                     "wait_reason": "Collect more data."}
+            code, response = await cli(json.dumps(check), ("work", "wait-check"))
+            assert code == 0 and response["check"] == check and response["allowed"] is False, response
             code, response = await cli("rejected-only-not-ingested")
             assert code == 1 and response["error_code"] == "not_found"
             env["PENTACLE_WORK_REPORT_READER_TOKEN"] = "bad-reader-secret"
