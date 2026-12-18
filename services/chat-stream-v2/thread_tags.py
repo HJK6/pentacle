@@ -15,9 +15,11 @@ import yaml
 
 from retention import RetentionError, history_query as _history_query
 from store_work_index import _state_conn, effective_membership_ids_conn
+from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
 from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
+PLANNER = "thread.new_idea.planner"
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
 LEAD_PUBLISH_MODE = "thread.lead.publish.mode"
@@ -46,6 +48,7 @@ CHECK_OFF_REASON = "fleet_check_off"
 CHECK_WITHDRAWN = (CHECK_OFF_REASON, "fleet_gap_released")
 CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
+    PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off",
     REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
@@ -198,6 +201,11 @@ def instant(value):
 def setting_value(name, value):
     if not isinstance(name, str) or name not in DEFAULTS or not isinstance(value, str):
         raise ValueError("thread_setting_invalid")
+    if name == PLANNER:
+        parts = value.split("/")
+        if len(parts) in (3, 4) and all(part.strip() for part in parts):
+            return value
+        raise ValueError("thread_setting_invalid")
     if name == LEAD_PUBLISH_MODE:
         if value in {"off", "post", "reply"}:
             return value
@@ -254,8 +262,15 @@ def tag_argument(conn):
     return f" --tag <{choices} or none> (none requires --none-reason)"
 
 
-def set_setting(conn, name, value):
+def set_setting(conn, name, value, *, host=None):
     value = setting_value(name, value)
+    if name == PLANNER:
+        # Check availability only on write. Retiring a model must not change the saved choice.
+        provider, model, effort = value.split("/")[:3]
+        try:
+            resolve_fresh_spawn(provider=provider, model=model, effort=effort, host=host)
+        except SpawnProfileError as exc:
+            raise ValueError("thread_setting_invalid") from exc
     if name in CHECK_SETTINGS and CHECK_SETTINGS[name][0] == "guidance":
         from learning_migration import producer
         if producer(conn):
