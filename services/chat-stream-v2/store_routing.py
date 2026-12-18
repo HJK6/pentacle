@@ -8,6 +8,7 @@ Store.submit worker boundary through the composed façade.
 from __future__ import annotations
 
 import outcome_custody
+import thread_reply_duty
 from retention import history_query, next_receipt_rowid
 from _shared.advisor_rule import OPERATOR_ORIGIN
 
@@ -381,7 +382,13 @@ ADVERSE_TRANSPORT_CODES = frozenset({
 })
 
 
-def adverse_terminal(kind: str, reason: str, transport_code: str | None) -> bool:
+def adverse_terminal(kind: str, reason: str, transport_code: str | None, *, notice_id: str = "") -> bool:
+    # A stale copy or return cannot wake a replacement generation through
+    # an outcome addressed by stream alone. Other delivery failures still report.
+    if transport_code == "unknown_session":
+        from thread_lead_delivery import PREFIX
+        if kind == thread_reply_duty.RETURN_KIND or (kind == "thread_delivery" and notice_id.startswith(PREFIX)):
+            return False
     if kind in outcome_custody.KINDS or reason.startswith(SUPERSESSION_REASONS):
         return False
     return reason.startswith(ADVERSE_TERMINAL_REASONS) or transport_code in ADVERSE_TRANSPORT_CODES
@@ -623,6 +630,7 @@ def _open_direct_dispatches_conn(conn: sqlite3.Connection, stream_id: str,
            "AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p "
            "WHERE p.stream_id=r.stream_id AND p.dispatch_id=r.dispatch_id AND p.publish_kind='prose' "
            "AND json_extract(p.canonical_payload_json,'$.response_state')='final')")
+    sql += thread_reply_duty.exclude_held(conn)
     params: list[Any] = [stream_id]
     if target is not None:
         sql += " AND r.route_target=? AND r.route_target_generation=?"
@@ -660,6 +668,15 @@ def _member_finalized_conn(conn: sqlite3.Connection, stream_id: str, member_id: 
         "SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND reply_to_message_id=? "
         "AND (publish_kind='result' OR json_extract(canonical_payload_json,'$.response_state')='final') "
         "LIMIT 1", (stream_id, member_id)).fetchone() is not None
+
+
+def _end_return_notices_conn(conn, stream, event_id, stamp):
+    """End all undelivered returns covered by this reply, including a grouped reply."""
+    conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='reply_received',
+        lease_owner=NULL,lease_until=NULL WHERE terminal_at IS NULL AND delivered_at IS NULL
+        AND kind='thread_lead_return' AND notice_id IN (SELECT 'thread_lead_return:' || dispatch_id
+            FROM v2_assistant_composite_publications WHERE event_id=? AND stream_id=?)""",
+        (stamp, event_id, stream))
 
 
 def _record_pass_response_conn(conn, stream_id, stored, payload):
@@ -741,6 +758,21 @@ _ORDINARY_INPUT = """
 """
 
 
+def direct_reply_commands(route):
+    composite_stream_id, dispatch_id = route["stream_id"], route["dispatch_id"]
+    args = (f"--composite-stream-id {shlex.quote(composite_stream_id)} "
+            f"--dispatch-id {shlex.quote(dispatch_id)} "
+            f"--reply-to-message-id {shlex.quote(route['input_identity'])} ")
+    question = route["reply_to_question_id"]
+    if question:
+        args += f"--reply-to-question-id {shlex.quote(question)} "
+    ack = (f"agent-orch assistant publish --request-id {shlex.quote('publish:' + dispatch_id + ':ack')} "
+           f"{args}--publish-kind status --response-state acknowledged --message 'I received your message.'")
+    final = (f"agent-orch assistant publish --request-id {shlex.quote('publish:' + dispatch_id)} "
+             f"{args}--publish-kind prose --response-state final --owes '<none or label>' --message '<final answer>'")
+    return ack, final
+
+
 def pending_replies_command(stream_id, dispatch_id):
     return shlex.join(["agent-orch", "assistant", "pending-replies", "--composite-stream-id", stream_id,
                        "--dispatch-id", dispatch_id])
@@ -757,7 +789,7 @@ def _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_genera
     rows = conn.execute(f"""
         SELECT r.route_id,r.dispatch_id,r.input_identity,r.route_json,r.route_target,r.route_target_generation
         FROM v2_assistant_composite_routes r
-        WHERE r.stream_id=? AND {_ORDINARY_INPUT}
+        WHERE r.stream_id=? AND {_ORDINARY_INPUT} {thread_reply_duty.exclude_held(conn)}
         AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
                         WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
                         AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')
@@ -851,7 +883,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
 
 def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str, owner_stream_id: str,
                                      owner_generation: str, request_id: str, member_ids: list[str],
-                                     classification: dict, pending_ids: set[str], now: str, deferred=None) -> dict[str, Any]:
+                                     classification: dict, pending_ids: set[str], now: str, file_tags, deferred=None) -> dict[str, Any]:
     """Require every landed, unanswered member under the writer lock."""
     members = sorted(dict.fromkeys(member_ids))
     digest = _classification_digest(members, classification, 1)
@@ -861,21 +893,29 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
         return {"status": "coverage_mismatch", "pending": sorted(pending_ids),
                 "missing": sorted(pending_ids - submitted_ids),
                 "stale": sorted(submitted_ids - pending_ids)}
+    if deferred is None:
+        file_tags(classification)
+    delegated = thread_reply_duty.delegated(conn, stream_id, members)
+    removed = {item["message_id"] for item in delegated}
+    remaining = [member for member in members if member not in removed]
+    decisions = {member: classification[member] for member in remaining}
     conn.execute(
         """INSERT INTO v2_assistant_classification_passes(
             stream_id,owner_stream_id,owner_generation,request_id,payload_digest,revision,
-            member_ids_json,classification_json,first_response_json,deferred_json,created_at,updated_at
-        ) VALUES (?,?,?,?,?,1,?,?,'{}',?,?,?)""",
+            member_ids_json,classification_json,first_response_json,deferred_json,created_at,updated_at,state
+        ) VALUES (?,?,?,?,?,1,?,?,'{}',?,?,?,?)""",
         (stream_id, owner_stream_id, owner_generation, request_id, digest,
-         json.dumps(members, separators=(",", ":")),
-         json.dumps(classification, sort_keys=True, separators=(",", ":"), ensure_ascii=False), deferred, now, now))
+         json.dumps(remaining, separators=(",", ":")),
+         json.dumps(decisions, sort_keys=True, separators=(",", ":"), ensure_ascii=False), deferred, now, now,
+         "pending" if remaining else "final"))
     committed = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
-    return {"status": "committed", "receipt": {"request_id": request_id, "revision": 1,
+    return {"status": "committed", **({"delegated": delegated} if delegated else {}),
+            "receipt": {"request_id": request_id, "revision": 1,
             "members": members, "classification": classification}, "pass": _pass_view(conn, stream_id, committed)}
 
 
 def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str, request_id: str,
-                   inputs: dict, actor_stream_id: str, actor_generation: str, unavailable=False) -> dict[str, Any]:
+                   inputs: dict, actor_stream_id: str, actor_generation: str, file_tags, unavailable=False) -> dict[str, Any]:
     """Verify the owner and recover earlier decisions before checking new arrivals."""
     owner_stream_id, owner_generation = _classification_owner_conn(
         conn, stream_id, dispatch_id, actor_stream_id, actor_generation)
@@ -889,7 +929,9 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
             raise ValueError("assistant_classify_conflict") from exc
         if prior["payload_digest"] != _classification_digest(sorted(inputs), normalized, 1):
             raise ValueError("assistant_classify_conflict")
-        return {"status": "replayed", "receipt": {"request_id": request_id, "revision": 1,
+        delegated = thread_reply_duty.delegated(conn, stream_id, sorted(inputs))
+        return {"status": "replayed", **({"delegated": delegated} if delegated else {}),
+                "receipt": {"request_id": request_id, "revision": 1,
                 "members": sorted(inputs), "classification": normalized}, "pass": _pass_view(conn, stream_id, prior)}
     competing = _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_generation)
     if competing is not None:
@@ -900,7 +942,7 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
     return _record_classification_pass_conn(
         conn, stream_id=stream_id, owner_stream_id=owner_stream_id, owner_generation=owner_generation,
         request_id=request_id, member_ids=list(inputs), classification=classification,
-        pending_ids=pending_ids, now=_routing_iso_now(),
+        pending_ids=pending_ids, now=_routing_iso_now(), file_tags=file_tags,
         deferred=json.dumps([actor_stream_id, actor_generation]) if unavailable else None)
 
 
@@ -2450,11 +2492,12 @@ class _RoutingStoreMixin:
                 for key in ("direct_binding_origin", "recovery_origin", "desk_dispatch", "unanswered_marker_recorded"):
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
-                # Admission owns this input; classifier/rebind/retry cannot replace it.
-                if "input_meta" in prior_payload:
-                    merged_payload["input_meta"] = prior_payload["input_meta"]
-                else:
-                    merged_payload.pop("input_meta", None)
+                # Admission and custody own these fields, even across stale retries.
+                for key in ("input_meta", "turn_reply"):
+                    if key in prior_payload:
+                        merged_payload[key] = prior_payload[key]
+                    else:
+                        merged_payload.pop(key, None)
                 timings = dict(prior_payload.get("timings", {}))
                 if routing_state in {"resolved", "fallback_dispatched", "deferred", "routing_failed"}:
                     timings.setdefault("routed_at", stamp)
@@ -2525,6 +2568,8 @@ class _RoutingStoreMixin:
             if unfinished is None:
                 if pending_ids:
                     key = "classify:" + pending[0]["dispatch_id"]
+                    if thread_reply_duty.returned(conn, stream_id, pending_ids[0]):
+                        key += ":returned"
                     base["classify_command"] = shlex.join([
                         "agent-orch", "assistant", "classify", "--composite-stream-id", stream_id,
                         "--dispatch-id", dispatch_id, "--request-id", key, "--inputs-json", "-"])
@@ -2687,6 +2732,8 @@ class _RoutingStoreMixin:
         def _locked_op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                thread_reply_duty.check_publish(conn, stream_id, dispatch_id,
+                                               reply_to_message_ids or canonical_payload.get("reply_subset"))
                 strict = self._strict_publication_state_conn(conn, stream_id)["enabled"]
                 saved_payload, saved_event = canonical_payload, event
                 prior = conn.execute("SELECT canonical_payload_json FROM v2_assistant_composite_publications "
@@ -2740,6 +2787,9 @@ class _RoutingStoreMixin:
                     strict_publication=strict,
                     reply_to_message_ids=effective_reply_ids,
                 )
+                if not stored["duplicate"] and (publish_kind == "result"
+                        or saved_payload.get("response_state") in ("acknowledged", "final")):
+                    _end_return_notices_conn(conn, stream_id, stored["event_id"], stored["created_at"])
                 from assistant_owed import publication_effects
                 # A former desk retains direct dispatch authority. A declaration
                 # of no work and an immutable replay make no owed mutation.
@@ -2751,13 +2801,15 @@ class _RoutingStoreMixin:
                 stored.update(publication_effects(conn,stream_id,publication_key,saved_payload,
                     owed_flags or {},actor_stream_id,actor_generation,duplicate=stored.get("duplicate",False)))
                 if thread_tags_enabled:
-                    stored.update(thread_tags.publication_effects(
-                        conn, stored, publication_tags, actor=actor_stream_id, generation=actor_generation,
-                        is_ack=_direct_acknowledgment(
-                            direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
-                        tags_present=tags_present or bool(derived_tags), none_reason=none_reason,
-                        none_reason_present=none_reason_present, derived_none=derived_none,
-                    ))
+                    from thread_lead_delivery import first_tags
+                    with first_tags(conn, stream_id):
+                        stored.update(thread_tags.publication_effects(
+                            conn, stored, publication_tags, actor=actor_stream_id, generation=actor_generation,
+                            is_ack=_direct_acknowledgment(
+                                direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
+                            tags_present=tags_present or bool(derived_tags), none_reason=none_reason,
+                            none_reason_present=none_reason_present, derived_none=derived_none,
+                        ))
                 elif defer_tag_filing and not stored["duplicate"]:
                     _defer_publication_tags_conn(
                         conn, stored, publication_tags, actor_stream_id=actor_stream_id,
@@ -3100,6 +3152,8 @@ class _RoutingStoreMixin:
                     # earlier router/fallback boundary.
                     persisted_route_payload = dict(fallback_payload)
                     persisted_route_payload.update(payload)
+                    # A fallback decision cannot assign reply custody.
+                    persisted_route_payload.pop("turn_reply", None)
                     # These fields are diagnostic/physical-boundary receipts,
                     # not Luna's replacement routing decision.  Reapply them
                     # after the decision merge so a same-named model key can
@@ -4005,7 +4059,7 @@ class _RoutingStoreMixin:
                 if reason.startswith("unproved_after_deadline") and row["tell_id"]:
                     from store import settle_linked_tell_conn
                     settle_linked_tell_conn(conn, row["tell_id"])
-                if adverse_terminal(row["kind"], reason, terminal_transport_code):
+                if adverse_terminal(row["kind"], reason, terminal_transport_code, notice_id=row["notice_id"]):
                     enqueue_delivery_outcome_conn(conn, row, reason[:400])
                 return True
 

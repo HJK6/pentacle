@@ -1131,6 +1131,13 @@ class AssistantBindingStoreMixin:
                     "AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final'))",
                     (_stamp(), stream_id, target_stream_id, target_generation),
                 ).rowcount
+                if changed:
+                    conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?, terminal_reason='route_failed',
+                        lease_owner=NULL,lease_until=NULL WHERE terminal_at IS NULL AND delivered_at IS NULL
+                        AND notice_id IN (SELECT 'thread_lead_return:' || dispatch_id
+                            FROM v2_assistant_composite_routes WHERE stream_id=? AND route_target=?
+                            AND route_target_generation=? AND delivery_state='failed')""",
+                        (_stamp(), stream_id, target_stream_id, target_generation))
                 target = _seat_conn(conn, target_stream_id)
                 if (target and target["session_generation"] == target_generation
                         and target.get("close_kind") not in (None, "", "handed_off")):

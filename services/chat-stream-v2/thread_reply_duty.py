@@ -1,0 +1,259 @@
+"""Reply custody. The assistant reads the immutable admission minus its one possible return."""
+
+from datetime import datetime, timezone
+import json
+import os
+import shlex
+import time
+
+RETURN_KIND = "thread_lead_return"
+UNANSWERED_AFTER_SECONDS = 300
+INSTRUCTION = "You answer this message. Acknowledge or answer within 60 seconds of receiving it."
+
+
+def initialize(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_lead_returns (
+        stream_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+        returned_at TEXT NOT NULL, reason TEXT NOT NULL, acknowledged INTEGER NOT NULL,
+        PRIMARY KEY(stream_id,message_id))""")
+
+
+def landed_at(payload):
+    timings = payload.get("timings") or {}
+    if not isinstance(timings, dict):
+        return None
+    stamp = timings.get("landed_at") or timings.get("delivery_recorded_at")
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def timestamp(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def admission(conn, route, *, classified, store):
+    """Called for admitted copies only, before either the copy or decision is written."""
+    import thread_tags as tags
+
+    if tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "reply":
+        return "assistant", "mode"
+    if not classified:
+        return "assistant", "not_classified"
+    if (tags.setting(conn, tags.ENFORCE) != "on"
+            or not store._strict_publication_state_conn(conn, route["stream_id"])["enabled"]):
+        return "assistant", "not_enforced"
+    dispatch = route["dispatch_id"]
+    if conn.execute("""SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND dispatch_id=?
+                       UNION ALL SELECT 1 FROM v2_outbound_notices WHERE notice_id=? LIMIT 1""",
+                    (route["stream_id"], dispatch, "dispatch_no_reply:" + dispatch)).fetchone():
+        return "assistant", "already_handled"
+    start = landed_at(json.loads(route["route_json"]))
+    if start is None or time.time() - start >= 120:
+        return "assistant", "late"
+    return "lead", None
+
+
+def assistant_title():
+    """Use the primary composite's configured display name for operator-facing instructions."""
+    return os.environ.get("PENTACLE_ASSISTANT_COMPOSITE_TITLE", "").strip()[:120] or "The assistant"
+
+
+def instructions(message, start, acknowledged=False):
+    command = shlex.join(["agent-orch", "thread-ledger", "thread", "reply", message])
+    result = {"instruction": INSTRUCTION,
+              "ack_command": command + ' --ack --message "<text>"',
+              "final_command": command + ' --final --message "<text>"'}
+    if not acknowledged:
+        result["return_at"] = timestamp(start + UNANSWERED_AFTER_SECONDS)
+    return result
+
+
+def instruction_text(item):
+    lines = [item["instruction"]]
+    if "return_at" in item:
+        lines.append(f"{assistant_title()} takes over at {item['return_at']} if you have not replied.")
+    return "\n".join([*lines, item["ack_command"], item["final_command"]])
+
+
+def _installed(conn):
+    # These tables are installed together. Ordinary routing also runs before
+    # ledger initialization, and after an initialization failure.
+    return conn.execute("SELECT 1 FROM sqlite_schema WHERE name='v2_thread_lead_returns'").fetchone()
+
+
+def returned(conn, stream, message):
+    return _installed(conn) and conn.execute(
+        "SELECT * FROM v2_thread_lead_returns WHERE stream_id=? AND message_id=?", (stream, message)).fetchone()
+
+
+HELD = """d.duty='lead' AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b
+           WHERE b.stream_id=d.stream_id AND b.message_id=d.message_id)"""
+
+
+def held(conn, stream, message):
+    if _installed(conn):
+        return conn.execute(f"""SELECT d.* FROM v2_thread_lead_deliveries d
+            WHERE d.stream_id=? AND d.message_id=? AND {HELD}""", (stream, message)).fetchone()
+
+
+def exclude_held(conn):
+    """Predicate for routing queries with a route aliased to r."""
+    if not _installed(conn):
+        return ""
+    return f""" AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_deliveries d
+        WHERE d.stream_id=r.stream_id AND d.message_id=r.input_identity AND {HELD}) """
+
+
+def check_publish(conn, stream, dispatch, members):
+    if not (dispatch or members) or not _installed(conn):
+        return
+    row = conn.execute(f"""SELECT d.thread_id FROM v2_thread_lead_deliveries d
+        WHERE d.stream_id=? AND d.message_id IN (
+          SELECT input_identity FROM v2_assistant_composite_routes WHERE stream_id=? AND dispatch_id=?
+          UNION ALL SELECT value FROM json_each(?)) AND {HELD} LIMIT 1""",
+        (stream, stream, dispatch, json.dumps(members or []))).fetchone()
+    if row:
+        raise ValueError("thread_lead_holds_reply: " + row[0])
+
+
+def project_turn(conn, route):
+    """Reflect the immutable records in the route already read by the turn mirror."""
+    state = "held" if held(conn, route["stream_id"], route["input_identity"]) else "returned"
+    conn.execute("""UPDATE v2_assistant_composite_routes
+        SET route_json=json_set(route_json,'$.turn_reply',?) WHERE route_id=?""",
+        (state, route["route_id"]))
+
+
+def delegated(conn, stream, members):
+    if not _installed(conn):
+        return []
+    rows = conn.execute(f"""SELECT d.message_id,d.thread_id,d.lead_stream_id,d.lead_generation
+        FROM v2_thread_lead_deliveries d WHERE d.stream_id=?
+        AND d.message_id IN (SELECT value FROM json_each(?)) AND {HELD} ORDER BY d.message_id""",
+        (stream, json.dumps(members)))
+    return [{"message_id": row["message_id"], "thread_id": row["thread_id"],
+             "lead": {"stream_id": row["lead_stream_id"], "generation": row["lead_generation"]}}
+            for row in rows]
+
+
+def matches(targets, thread_id):
+    return [value for kind, value in targets if kind == "thread"] == [thread_id]
+
+
+_OPEN = """FROM v2_thread_lead_deliveries d JOIN v2_assistant_composite_routes r
+            ON r.stream_id=d.stream_id AND r.input_identity=d.message_id
+         WHERE d.stream_id=? AND r.delivery_state='landed' AND NOT EXISTS (
+             SELECT 1 FROM v2_assistant_composite_publications p
+             WHERE p.stream_id=d.stream_id AND p.reply_to_message_id=d.message_id
+             AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final'))"""
+
+
+def show(conn, stream, thread_id):
+    from store_routing import _member_answered_conn
+
+    now = time.time()
+    current, previous, lines = [], [], []
+    rows = conn.execute(f"""SELECT d.message_id,r.route_json {_OPEN}
+        AND d.thread_id=? AND d.duty='lead' ORDER BY r.created_at,r.rowid""", (stream, thread_id))
+    for row in rows:
+        message = row["message_id"]
+        back = returned(conn, stream, message)
+        if back:
+            previous.append({"message_id": message, "returned_at": back["returned_at"],
+                             "reason": back["reason"], "acknowledged": bool(back["acknowledged"])})
+            lines.append(f"Returned {message} at {back['returned_at']} ({back['reason']}, "
+                         f"acknowledged={bool(back['acknowledged'])})")
+        else:
+            start = landed_at(json.loads(row["route_json"]))
+            ack = _member_answered_conn(conn, stream, message)
+            item = dict(message_id=message, age_s=max(0, int(now - start)), acknowledged=ack,
+                        **instructions(message, start, ack))
+            current.append(item)
+            lines.append(f"Held {message}, age {item['age_s']}s, acknowledged={ack}\n" + instruction_text(item))
+    return {"held": current, "returned": previous}, lines
+
+
+def _reason(conn, store, route, thread, acknowledged, now):
+    import thread_leads
+    import thread_tags as tags
+
+    stream = route["stream_id"]
+    if "thread" not in tags.routing_kinds(conn):
+        return "kind_off"
+    if tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "reply":
+        return "mode_off"
+    if not store._strict_publication_state_conn(conn, stream)["enabled"]:
+        return "strict_off"
+    targets = tags.live_tags(conn, ("operator_message", stream, route["input_identity"]))
+    if not matches(targets, thread["thread_id"]):
+        return "retagged"
+    if thread["state"] != "open":
+        return "thread_not_open"
+    if not thread_leads.qualifies(conn, thread["thread_id"]):
+        return "no_lead"
+    start = landed_at(json.loads(route["route_json"]))
+    if not acknowledged and start is not None and now - start >= UNANSWERED_AFTER_SECONDS:
+        return "lead_silent"
+
+
+def _notify(conn, route, thread, reason, acknowledged):
+    from outbound_notices import ensure_notice_marker
+    from store_host_transfer import successor
+    from store_routing import (_insert_outbound_notice_conn, _requires_classification_conn,
+                               direct_reply_commands, pending_replies_command)
+    from thread_tags import tag_argument
+
+    stream, dispatch = route["stream_id"], route["dispatch_id"]
+    recipient, generation = successor(conn, route["route_target"], route["route_target_generation"])
+    notice = RETURN_KIND + ":" + dispatch
+    lines = [f"Thread {thread['thread_id']} {thread['title']}",
+             f"Message {route['input_identity']} returned to you ({reason}). Lead acknowledged: "
+             + ("yes" if acknowledged else "no"), route["body"]]
+    if not acknowledged and _requires_classification_conn(conn, route):
+        lines.append(pending_replies_command(stream, dispatch))
+    else:
+        ack, final = direct_reply_commands(route)
+        suffix = tag_argument(conn)
+        if not acknowledged:
+            lines.append(ack + suffix)
+        lines.append(final + suffix)
+    _insert_outbound_notice_conn(conn, notice_id=notice, kind=RETURN_KIND, dedupe_key=notice,
+                                 recipient_stream_id=recipient, tell_id=notice,
+                                 body=ensure_notice_marker(notice, "\n".join(lines)),
+                                 metadata={"root_generation": generation})
+
+
+def _return_one(conn, store, stream, message):
+    import thread_registry
+    from store_routing import _member_answered_conn
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        route = conn.execute(f"SELECT r.*,d.thread_id {_OPEN} AND d.message_id=? AND {HELD}",
+                             (stream, message)).fetchone()
+        if not route:
+            return
+        thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?",
+                              (stream, route["thread_id"])).fetchone()
+        acknowledged = _member_answered_conn(conn, stream, message)
+        now = time.time()
+        reason = _reason(conn, store, route, thread, acknowledged, now)
+        if reason:
+            conn.execute("""INSERT INTO v2_thread_lead_returns
+                (stream_id,message_id,thread_id,returned_at,reason,acknowledged) VALUES (?,?,?,?,?,?)""",
+                (stream, message, thread["thread_id"], timestamp(now), reason, acknowledged))
+            project_turn(conn, route)
+            _notify(conn, route, thread, reason, acknowledged)
+
+
+async def return_due(composite):
+    ledger = getattr(composite, "thread_ledger", None)
+    if not ledger or not ledger.available:
+        return
+    stream = ledger.composite_stream
+    messages = await ledger.store.read_feature(lambda conn: [row[0] for row in conn.execute(
+        f"SELECT d.message_id {_OPEN} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
+    for message in messages:
+        await ledger.write(lambda conn: _return_one(conn, ledger.store, stream, message))

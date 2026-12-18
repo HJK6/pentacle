@@ -106,6 +106,7 @@ from store_routing import (
     ROUTING_INTEGRITY_DDL,
     ROUTING_INTEGRITY_NOTICE_DDL,
     _RoutingStoreMixin,
+    _end_return_notices_conn,
     _routing_iso_now,
 )
 from store_specs import (
@@ -4435,12 +4436,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 source_generation,
             )
             route = conn.execute(
-                "SELECT dispatch_id,input_identity,reply_to_question_id FROM v2_assistant_composite_routes "
+                "SELECT dispatch_id,input_identity,reply_to_question_id,"
+                "json_extract(route_json,'$.turn_reply') AS turn_reply FROM v2_assistant_composite_routes "
                 "WHERE stream_id=? AND dispatch_id=? AND routing_state='resolved' "
                 "AND route_target=? AND route_target_generation=? AND delivery_state='landed' "
                 "AND json_extract(route_json,'$.admission_mode')='direct_primary'",
                 (composite_stream_id, dispatch["dispatch_id"], source_stream_id, source_generation),
             ).fetchone() if dispatch else None
+            if route and route["turn_reply"] == "held":
+                route = None
+                continue
             break
         if route is None:
             return None
@@ -4490,6 +4495,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
              canonical_json, dispatch_id, reply_to_message_id, reply_to_question_id, "status", "[]", "[]",
              int(cur.lastrowid), _routing_iso_now()),
         )
+        if route["turn_reply"] == "returned":
+            _end_return_notices_conn(conn, composite_stream_id, int(cur.lastrowid), _routing_iso_now())
         log.info(
             "assistant_mirror_turnfinal_projected source_event_id=%s trigger_event_id=%s "
             "dispatch_id=%s composite_event_id=%s",
@@ -4595,8 +4602,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "SELECT * FROM v2_assistant_composite_routes WHERE stream_id=? AND dispatch_id=? "
                 "AND routing_state='resolved' AND delivery_state='landed'",
                 (composite_stream_id, dispatch["dispatch_id"])).fetchone()
-            if route is None or json.loads(route["route_json"] or "{}").get("desk_dispatch"):
+            if route is None:
                 return
+            payload = json.loads(route["route_json"] or "{}")
+            if payload.get("desk_dispatch") or payload.get("turn_reply") == "returned":
+                return
+            if payload.get("turn_reply") == "held":
+                continue
             dispatch_id = route["dispatch_id"]
             notice_id = "dispatch_no_reply:" + dispatch_id
             if conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone():
@@ -4604,19 +4616,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if conn.execute("SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND dispatch_id=? LIMIT 1",
                             (composite_stream_id, dispatch_id)).fetchone():
                 return
-            import shlex
             from outbound_notices import ensure_notice_marker
-            from store_routing import _insert_outbound_notice_conn
-            args = (f"--composite-stream-id {shlex.quote(composite_stream_id)} "
-                    f"--dispatch-id {shlex.quote(dispatch_id)} "
-                    f"--reply-to-message-id {shlex.quote(route['input_identity'])} ")
-            question = route["reply_to_question_id"]
-            if question:
-                args += f"--reply-to-question-id {shlex.quote(question)} "
-            ack = (f"agent-orch assistant publish --request-id {shlex.quote('publish:' + dispatch_id + ':ack')} "
-                   f"{args}--publish-kind status --response-state acknowledged --message 'I received your message.'")
-            final = (f"agent-orch assistant publish --request-id {shlex.quote('publish:' + dispatch_id)} "
-                     f"{args}--publish-kind prose --response-state final --owes '<none or label>' --message '<final answer>'")
+            from store_routing import _insert_outbound_notice_conn, direct_reply_commands
+            ack, final = direct_reply_commands(route)
             if self._assistant_mirror_binding[composite_stream_id][4] == primary_assistant_name():
                 final += self.no_reply_final_suffix
             body = (f"No reply was published for dispatch {dispatch_id}.\n"

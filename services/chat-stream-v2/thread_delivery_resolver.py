@@ -118,7 +118,7 @@ def _precedence(row):
             row["selector"] in {"any", "all_led_lanes"}, row["is_default"], row["id"])
 
 
-def resolve(event, rows, *, desk, owner, led, parent):
+def resolve(event, rows, *, desk, owner, led, parent, thread_lead=None):
     selected = []
     if event.address_rule and event.address:
         direct = Delivery("direct", event.address, "immediate", event.address_rule)
@@ -134,7 +134,7 @@ def resolve(event, rows, *, desk, owner, led, parent):
     if event.subject[0] == "delivery" or event.kind == "delivery":
         return ()
 
-    bindings = {"desk": desk, "lane_owner": owner, "parent": parent}
+    bindings = {"desk": desk, "lane_owner": owner, "parent": parent, "thread_lead": thread_lead}
     applicable = [row for row in rows if _matches(event, row, led)
                   and (event.subject[0] != "report" or row["role"] == "parent"
                        or (row["role"] == "lane_owner" and event.kind == "failure" and event.place.get("lane")))]

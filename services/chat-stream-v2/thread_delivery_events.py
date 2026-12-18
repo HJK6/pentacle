@@ -671,7 +671,9 @@ def notice_decision(conn, row, start, joins, *, confirmed_at=None):
     target = target or settled_row["recipient_stream_id"]
     generation = (fact.get("proof_generation") or evidence.get("root_generation")
                   or evidence.get("recipient_generation"))
-    cohort = _cohort(conn, target, generation, settled or at)
+    # Thread leads need not hold a work lane, including at settlement.
+    cohort = ("thread_lead" if evidence.get("delivery_path") == "thread_lead"
+              else _cohort(conn, target, generation, settled or at))
     if cohort is None:
         return None
     link = _state(conn, HOLD_LINK, row["notice_id"])

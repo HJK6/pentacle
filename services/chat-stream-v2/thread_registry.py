@@ -73,11 +73,17 @@ CURRENT = """SELECT t.thread_id, t.stream_id,
     FROM v2_threads t WHERE t.stream_id=?"""
 
 
-def _show(conn, stream, identity):
+def _show(conn, stream, identity, *, allow_unregistered=False):
     if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
         raise ValueError("thread_id_invalid")
+    from thread_lead_delivery import describe, latest
+
+    decision = latest(conn, stream, identity)
     row = conn.execute(CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
     if row is None:
+        if allow_unregistered and decision:
+            return {"thread_id": identity, "state": "unregistered", "delivery": decision,
+                    "text": f"{identity} unregistered\n" + describe(decision)}
         raise ValueError("thread_not_found")
     lead = leads.current_lead(conn, identity)
     qualifies = lead is not None and leads.seat_active(conn, **lead)
@@ -87,7 +93,11 @@ def _show(conn, stream, identity):
         text += f"{lead['stream_id']} @ {lead['generation']} ({status})"
     else:
         text += "none"
-    return dict(row) | {"lead": lead, "lead_qualifies": qualifies, "text": text}
+    if decision:
+        text += "\n" + describe(decision)
+    import thread_reply_duty
+    replies, lines = thread_reply_duty.show(conn, stream, identity)
+    return dict(row) | replies | {"lead": lead, "lead_qualifies": qualifies, "delivery": decision, "text": "\n".join([text, *lines])}
 
 
 def _line(row):
@@ -146,7 +156,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None):
         operation = "opened"
     else:
         identity = args.get("thread_id")
-        current = _show(conn, stream, identity)
+        current = _show(conn, stream, identity, allow_unregistered=action == "thread.show")
         if action == "thread.show":
             return current
         if action == "thread.lead.set":

@@ -79,10 +79,13 @@ def validate(conn, stream_id, payload):
             if prior.get("note_type") == note_type and prior.get("ref") == ref:
                 raise ValueError(f"assistant_publish_repeat:{row['event_id']}")
     target = normalize(payload.get("message") or "")
+    # Only a daemon-built lead publication carries a thread identity. A
+    # proactive caller can choose the same key prefix, even while posts are off.
     rows = conn.execute(
         "SELECT p.event_id,e.event_json FROM v2_assistant_composite_publications p "
         "JOIN session_event_tail e ON e.event_id=p.event_id "
-        "WHERE p.stream_id=? AND e.recorded_at>=? ORDER BY p.event_id DESC",
+        "WHERE p.stream_id=? AND e.recorded_at>=? "
+        "AND json_extract(p.canonical_payload_json,'$.thread_id') IS NULL ORDER BY p.event_id DESC",
         (stream_id, time.time() - 3600))
     for row in rows:
         if normalize(str(json.loads(row["event_json"]).get("text") or "")) == target:
