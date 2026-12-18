@@ -468,12 +468,43 @@ BOUNDARY = {
 }
 
 
+def _recovery_grant_checks(variant: str, predecessor: dict, successor: dict) -> dict[str, bool]:
+    """The variant names the request path. A carried grant keeps its original issuer."""
+    source = json.loads(predecessor.get("spec_binding_provenance") or "[]")
+    grants = json.loads(successor.get("spec_binding_provenance") or "[]")
+    generation = predecessor.get("live_generation")
+    common = {"spec_id": RECOVERY_SPEC, "provenance": "spawn_explicit", "grantee_role": FD_ROLE}
+    if variant == "handoff_inherited":
+        issued = source[0].get("granted_at") if source else None
+        original = {**common, "granting_principal": "operator", "grantor_class": "operator",
+                    "granted_at": issued}
+        expected_source = [original]
+        expected = {**original, "carried_from": sid("fd0"), "carried_generation": generation}
+    elif variant == "spawn_explicit":
+        issued = grants[0].get("granted_at") if grants else None
+        expected_source = []
+        expected = {**common, "granting_principal": sid("fd0"), "grantor_class": "desk",
+                    "grantor_generation": generation, "granted_at": issued}
+    else:
+        raise ValueError(variant)
+    return {
+        "predecessor_grant": source == expected_source,
+        "predecessor_qualification": json.loads(predecessor.get("qualified_spec_ids") or "[]")
+            == [g["spec_id"] for g in expected_source],
+        "predecessor_generation": bool(generation),
+        "handoff_from_predecessor": successor.get("handoff_from_stream_id") == sid("fd0"),
+        "successor_holds_recovery_spec": json.loads(successor.get("qualified_spec_ids") or "[]") == [RECOVERY_SPEC],
+        "provenance_expected": grants == [expected],
+        "grant_time_present": isinstance(issued, str) and bool(issued.strip()),
+    }
+
+
 def run_handoff_recovery(root: Path, evidence: Path, *, assistant_role: str | None,
                          variant: str = "spawn_explicit") -> list[dict[str, Any]]:
     """A4 with A2, A5, A6, A7 and A8. Start from a bound FD shaped like the
     actual one (lead, hidden, parented); protected handoff (`spawn --handoff
-    --visibility default`, recovery spec `spawn_explicit` or `handoff_inherited`
-    from a predecessor holding it); the successor binds with its handoff proof;
+    --visibility default`, fresh recovery grant or the explicit
+    grant already held by the predecessor); the successor binds with its handoff proof;
     logout; `spawn --resume`; self-rebind by configured spec with CAS."""
     role_label = assistant_role or "<unset>"
     records: list[dict[str, Any]] = []
@@ -502,14 +533,14 @@ def run_handoff_recovery(root: Path, evidence: Path, *, assistant_role: str | No
                 "--timeout", "120"]
         if variant == "spawn_explicit":
             args[2:2] = ["--spec-id", RECOVERY_TOPIC]
+        predecessor = fd.row("fd0") or {}
         handoff = fd.cli("fd0", *args)
         succ_sid = str(handoff["json"].get("stream_id") or "")
         succ = succ_sid.partition(":")[2]
         srow = fd.row(succ) or {} if succ else {}
-        provenance = json.loads(srow.get("spec_binding_provenance") or "[]") if srow else []
-        qualified = json.loads(srow.get("qualified_spec_ids") or "[]") if srow else []
-        prov = next((p for p in provenance if p.get("spec_id") == RECOVERY_SPEC), {})
         handoff_rec = {"cell": "A4-handoff", **base, "handoff": {k: handoff[k] for k in ("rc", "json")},
+                       "predecessor_row": {k: predecessor.get(k) for k in
+                                           ("live_generation", "qualified_spec_ids", "spec_binding_provenance")},
                        "handoff_stderr": handoff["stderr"][-600:], "successor_row": {
                            k: srow.get(k) for k in ("parent_stream_id", "visibility", "role",
                                                      "handoff_from_stream_id", "qualified_spec_ids",
@@ -519,9 +550,8 @@ def run_handoff_recovery(root: Path, evidence: Path, *, assistant_role: str | No
             "handoff_ok": ok_handoff,
             "successor_top_level": ok_handoff and not srow.get("parent_stream_id"),
             "successor_visibility_hidden": srow.get("visibility") == "hidden",
-            "successor_holds_recovery_spec": RECOVERY_SPEC in qualified,
-            "provenance_expected": prov.get("provenance") == variant,
-            "granting_principal_present": bool(str(prov.get("granting_principal") or "").strip()),
+            "successor_is_lead": srow.get("role") == FD_ROLE,
+            **_recovery_grant_checks(variant, predecessor, srow),
         }
         if ok_handoff:
             rev0 = int(fd.binding().get("revision") or 0)
@@ -540,6 +570,7 @@ def run_handoff_recovery(root: Path, evidence: Path, *, assistant_role: str | No
         dead = dead_window_traffic(fd, "reconciled")
         resumed = fd.resume(succ)
         gen2 = fd.generation(succ)
+        resumed_row = fd.row(succ) or {}
         resume_ok = resumed["rc"] == 0 and resumed["json"].get("type") == "spawn.ok"
         resume_rec = {"cell": "A4-resume", **base, "logout": out, "resume": {k: resumed[k] for k in ("rc", "json")},
                       "resume_stderr": resumed["stderr"][-600:], "generation_before": gen1, "generation_after": gen2}
@@ -548,6 +579,10 @@ def run_handoff_recovery(root: Path, evidence: Path, *, assistant_role: str | No
             "resume_ok": resume_ok,
             "same_stream_id": resume_ok and resumed["json"].get("stream_id") == succ_sid,
             "new_generation": bool(gen2) and gen2 != gen1,
+            "recovery_grant_preserved": all(
+                json.loads(resumed_row.get(key) or "[]") == json.loads(srow.get(key) or "[]")
+                for key in ("qualified_spec_ids", "spec_binding_provenance")
+            ),
         }
         records.append(classify(resume_rec))
         if not resume_ok:
