@@ -944,9 +944,8 @@ class Server:
         #: last-delivered A as redundant while a different B for the same key
         #: is blocked in websocket.send().
         self._client_inflight_coalescible: dict[Any, tuple[str, str]] = {}
-        # A host-stats subscriber is admitted only beside its hello replay,
-        # under _host_stats_order_lock. Ordinary broadcasts retain their
-        # pre-hello registration semantics.
+        # Host stats fanout starts with the fresh replay in _admit_hello.
+        # Ordinary broadcasts retain their pre-hello registration semantics.
         self._host_stats_clients: set[Any] = set()
         # Stream identity proven by a per-request token. It is bound to the
         # websocket for the lifetime of the connection so a caller cannot use
@@ -1166,16 +1165,14 @@ class Server:
         return {"type": "hosts.stats", "hosts": self.host_stats_snapshot()}
 
     @asynccontextmanager
-    async def _host_stats_ordered(self, operation: str, websocket: Any = None, phase: str = "dispatch"):
+    async def _host_stats_ordered(self):
         """Hold the host-stats order lock; a waiter stalled past the alert threshold logs its holder."""
         alarm = asyncio.get_running_loop().call_later(
-            HOST_STATS_ORDER_STALL_ALERT_S, self._host_stats_order_stalled, operation, _monotonic())
+            HOST_STATS_ORDER_STALL_ALERT_S, self._host_stats_order_stalled, "merge_host_stats", _monotonic())
         try:
             async with self._host_stats_order_lock:
                 alarm.cancel()
-                state = self._connection_diagnostics.get(websocket)
-                self._host_stats_order_holder = (
-                    operation, state.conn_id if state is not None else None, phase, _monotonic())
+                self._host_stats_order_holder = ("merge_host_stats", None, "broadcast", _monotonic())
                 try:
                     yield
                 finally:
@@ -1194,12 +1191,14 @@ class Server:
         }, separators=(",", ":")), extra={"subsystem": "server", "bug_ref": "host_stats_greeting_stall_2026_12"})
 
     async def merge_host_stats(self, host: str, stats: dict[str, Any]) -> None:
-        async with self._host_stats_ordered("merge_host_stats", phase="broadcast"):
+        async with self._host_stats_ordered():
             normalized = validate_machine_stats(stats, host)
             if normalized is None:
                 raise ValueError("bad_stats")
             normalized["sampled_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             self._host_stats[host] = normalized
+            # broadcast snapshots recipients before its first auth wait. A
+            # new subscriber during that wait already replays this sample.
             await self.broadcast(self.hosts_stats_frame())
 
     # -- lifecycle ---------------------------------------------------------
@@ -2050,15 +2049,11 @@ class Server:
         except (TypeError, ValueError):
             request = None
         if isinstance(request, dict) and request.get("type") == "hello":
-            # Hello's fleet replay must share an ordering domain with the
-            # broadcast that can update it. The host-stats subscription is
-            # admitted only in this critical section, so no hosts.stats frame
-            # can queue before the replay. The replay is written outside it:
-            # this connection's send lock is requested with no yield after the
-            # order lock is released, so a newer hosts.stats frame queues
-            # behind the replay while a stalled socket holds only its own lock.
-            async with self._host_stats_ordered("hello", websocket):
-                result = self._admit_hello(websocket, await self._dispatch(raw, websocket=websocket))
+            result = await self._dispatch(raw, websocket=websocket)
+            # Subscribe, refresh replay and request the socket send lock
+            # without yielding. Never wait for another recipient's token
+            # check in a stats merge. Later samples queue behind this replay.
+            result = self._admit_hello(websocket, result)
             await self._send_direct(websocket, result, request_type="hello", request_id=request.get("request_id"))
             return
         request_id = request.get("request_id") if isinstance(request, dict) else None
@@ -4175,9 +4170,11 @@ class Server:
                 return self._scoped_hello_frames(events_mode)
             if self.store and self._operator_authenticated(websocket) and self._connection_trust[websocket].client_kind == 'pentacle-mobile':
                 try:
-                    async with self.sessions.assistant.authority_lock:
-                        await self.store.consent_operation('consent.client_support', {'capabilities': msg.get('capabilities', {})},
-                            await self._auth_context(websocket, {}), self.operator_credential_registry, self.sessions.assistant.role)
+                    # A protected handoff can hold authority_lock throughout
+                    # launch. This credential-only upsert checks the registry
+                    # in the Store transaction and never reads or grants a role.
+                    await self.store.consent_operation('consent.client_support', {'capabilities': msg.get('capabilities', {})},
+                        await self._auth_context(websocket, {}), self.operator_credential_registry, self.sessions.assistant.role)
                 except consent.ConsentError as exc:
                     if exc.code != "consent_registry_unavailable":
                         raise
@@ -4270,7 +4267,9 @@ class Server:
             "notifications": (await self.notify.snapshot_notifications(
                 summary=(events_mode == "summary"),
             ) if self.notify else []) + (
-                await self._consent_notifications_for_msg(msg) if self.store else []
+                # Only a verified operator can receive a consent projection.
+                await self._consent_notifications_for_msg(msg)
+                if self.store and (websocket is None or self._operator_authenticated(websocket)) else []
             ),
             "updates": [],
             "hosts": hosts,

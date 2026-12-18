@@ -227,3 +227,195 @@ def test_explicit_schedule_survives_restart_and_refuses_drift(tmp_path, recurrin
             await asyncio.gather(*tuple(ctl._background_spawns), return_exceptions=True)
             store.stop()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("pct", [21, 0], ids=["capped", "late-eligible"])
+def test_slow_capped_spawn_does_not_block_hello_or_stats(tmp_path, monkeypatch, pct):
+    import json
+    import threading
+
+    from test_host_stats_greeting_stall import Socket, _loads, _sample, _until
+
+    async def run():
+        store, runtime, pane, ctl, _, message = await fixture(tmp_path)
+        server = runtime.server
+        peer, other, existing = Socket("seat"), Socket("new"), Socket("subscriber")
+        existing.remote_address = ("192.0.2.20", 54321)
+        authenticated = json.dumps({"type": "hello", "stream_token": TOKEN, "from_stream_id": LEAD})
+        entered, resume = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        decide = runtime._pool_decision
+
+        def slow_decision(*args):
+            loop.call_soon_threadsafe(entered.set)
+            if not resume.wait(10):
+                raise AssertionError("pool decision was never released")
+            return decide(*args)
+
+        tasks = []
+        try:
+            await cap_fixture_pool(runtime, pct=pct)
+            # A remote subscriber forces a fresh token check on the merge too.
+            server._register_client(existing)
+            await server._serve(existing, authenticated)
+            assert existing in server._host_stats_clients
+            monkeypatch.setattr(runtime, "_pool_decision", slow_decision)
+            request = message(
+                "spawn", spec_id=SPEC, provider="codex", account="spare", model="gpt-6.2-sol",
+                effort="high", initial_prompt="native user prompt", objective="Capped launch",
+                idempotency_key="slow-cap")
+            spawn = asyncio.create_task(ctl.spawn(dict(request), "localhost"))
+            tasks.append(spawn)
+            await asyncio.wait_for(entered.wait(), 3)
+            for socket in (peer, other):
+                server._register_client(socket)
+            hello = asyncio.create_task(server._serve(peer, authenticated))
+            tasks.append(hello)
+            await asyncio.sleep(0)  # let the token-authenticated greeting enter dispatch
+            merge = asyncio.create_task(server.merge_host_stats("test-node", _sample(2.0)))
+            connect = asyncio.create_task(server._serve(other, json.dumps({"type": "hello"})))
+            tasks.extend((merge, connect))
+            _, pending = await asyncio.wait((hello, merge, connect), timeout=0.75)
+            assert not pending, (server._host_stats_order_holder, [t.done() for t in tasks])
+            await asyncio.gather(hello, merge, connect)
+            await asyncio.wait_for(_until(lambda: _loads(existing)[-1:] == [2.0]), 1)
+            assert not spawn.done()
+            assert server._client_authenticated_streams[peer] == LEAD
+            for socket in (peer, other):
+                assert [f["type"] for f in socket.sent[:3]] == ["hello", "snapshot", "hosts.stats"]
+            with pytest.raises(VerbError) as refused:
+                await asyncio.wait_for(asyncio.shield(spawn), 2)
+            assert refused.value.code == "account_pool_meter_unavailable"
+            assert refused.value.extra["reason"] == "pool_check_timeout"
+            assert not pane.launches
+            resume.set()
+            await store.read_feature(lambda conn: None)  # drain the late decision
+            assert not pane.launches
+            if pct == 0:
+                retry = await ctl.spawn(dict(request), "localhost")
+                assert retry["type"] == "spawn.ok"
+                assert pane.launches == 1
+        finally:
+            resume.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*tuple(ctl._background_spawns), return_exceptions=True)
+            for socket in (peer, other, existing):
+                server._unregister_client(socket)
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_capped_advisor_attempt_keeps_covered_spawn_pending(tmp_path, caplog):
+    import json
+    from types import SimpleNamespace
+
+    from advisor_sessions import KINDS_KEY, SHAPE_KEY
+    from assistant_composite import AssistantComposite, AssistantCompositeConfig
+
+    async def run():
+        store, runtime, pane, ctl, _, _ = await fixture(tmp_path)
+        server = runtime.server
+        rulings = server.lane_rulings
+        try:
+            await cap_fixture_pool(runtime)
+            owner = await store.fetch_session("localhost", "lead")
+            server.spawnctl, server.local_host = ctl, "localhost"
+            server.assistant_composite = AssistantComposite(store, config=AssistantCompositeConfig.from_env({
+                "PENTACLE_ASSISTANT_COMPOSITE_ENABLED": "1",
+                "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": "localhost:assistant",
+                "PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID": LEAD,
+                "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": owner["session_generation"],
+            }))
+            server.comms = SimpleNamespace(guidelines=SimpleNamespace(load=lambda role: ("id", "Review this.")))
+            await store.put(KINDS_KEY, json.dumps(["spawn"]))
+            await store.put(SHAPE_KEY, json.dumps({
+                "provider": "codex", "account": "spare", "model": "gpt-6.2-sol", "effort": "high"}))
+            row = await rulings._create(
+                action="spawn", key="covered", intent={"objective": "Review changes"}, requester=LEAD,
+                requester_generation=owner["session_generation"], binding=await rulings.request_binding("spawn"),
+                target="localhost:requested", target_generation="", covered=True)
+            advisors = rulings.advisor_sessions
+            for _ in range(2):
+                await advisors.tick()
+                assert len(advisors.tasks) == 1
+                await asyncio.wait_for(asyncio.gather(*advisors.tasks.values()), 2)
+            await advisors.tick()
+            rid = row["ruling_request_id"]
+            assert (await rulings._fetch(rid))["state"] == "pending"
+            attempts = await store.submit(lambda c: [tuple(r) for r in c.execute(
+                "SELECT end_reason, failed FROM v2_advisor_sessions WHERE ruling_request_id=?", (rid,))])
+            assert attempts == [("spawn_refused", 1)] * 2
+            errors = [r.exc_info[1] for r in caplog.records if r.name == "advisor_sessions" and r.exc_info]
+            assert [exc.code for exc in errors] == ["account_pool_cap_reached"] * 2
+            assert not advisors.tasks and not pane.launches
+            assert not await store.reservations(include_expired=True)
+        finally:
+            await rulings.stop()
+            store.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_slow_writer_with_remote_token_subscriber_does_not_block_new_greeting(tmp_path, monkeypatch, snapshot):
+    import json
+    import threading
+
+    from test_host_stats_greeting_stall import Socket, _loads, _sample, _until
+
+    async def run():
+        store, runtime, *_ = await fixture(tmp_path)
+        server = runtime.server
+        remote, new = Socket("remote-seat"), Socket("new")
+        remote.remote_address = ("192.0.2.20", 54321)
+        resume = threading.Event()
+        started, checking = asyncio.Event(), asyncio.Event()
+        loop = asyncio.get_running_loop()
+        tasks = []
+        try:
+            for socket in (remote, new):
+                server._register_client(socket)
+            await server._serve(remote, json.dumps({
+                "type": "hello", "stream_token": TOKEN, "from_stream_id": LEAD}))
+            assert server._client_authenticated_streams[remote] == LEAD
+            assert remote in server._host_stats_clients
+            token_state = store.stream_token_state
+
+            async def trace_check(*args, **kwargs):
+                checking.set()
+                return await token_state(*args, **kwargs)
+
+            def slow(conn):
+                loop.call_soon_threadsafe(started.set)
+                resume.wait(10)
+
+            monkeypatch.setattr(store, "stream_token_state", trace_check)
+            tasks.append(asyncio.create_task(store.submit(slow)))
+            await asyncio.wait_for(started.wait(), 3)
+            merge = asyncio.create_task(server.merge_host_stats("test-node", _sample(2.0)))
+            tasks.append(merge)
+            await asyncio.wait_for(checking.wait(), 3)
+            later = asyncio.create_task(server.merge_host_stats("test-node", _sample(3.0)))
+            connect = asyncio.create_task(server._serve(new, json.dumps({
+                "type": "hello", "subscribe": {"snapshot": snapshot}})))
+            tasks.extend((later, connect))
+            _, pending = await asyncio.wait((connect,), timeout=0.75)
+            assert not pending, ("new greeting stalled", server._host_stats_order_holder)
+            await connect
+            assert not merge.done() and not later.done()
+            assert _loads(new) == [2.0]
+            assert 2.0 not in _loads(remote)
+            resume.set()
+            await asyncio.gather(*tasks)
+            await asyncio.wait_for(_until(lambda: _loads(new)[-1:] == _loads(remote)[-1:] == [3.0]), 1)
+            assert _loads(new) == [2.0, 3.0]
+            assert _loads(remote) == sorted(_loads(remote))
+        finally:
+            resume.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for socket in (remote, new):
+                server._unregister_client(socket)
+            store.stop()
+
+    asyncio.run(run())
