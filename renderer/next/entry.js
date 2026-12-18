@@ -1301,7 +1301,7 @@ const questionReport = {
   showing: () => (!reportCard.hidden && isReportSlot(state.layout.dash) ? state.layout.dash.slice('report:'.length) : null),
   close: () => closeDashboard(),
 };
-questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, storage, design: questionDesign, report: questionReport, recorderOptions: microphone.recorderOptions,
+questionsControl = createQuestions({ document, cc, buildId: config.buildId, laneReads, renderLaneIcon, storage, design: questionDesign, report: questionReport, recorderOptions: microphone.recorderOptions,
   notificationStore: questionNotifications,
   sendLaterMessage: message => { const assistant = assistantSession(); return assistant ? store.sendTurn(assistant.stream_id, message) : ''; },
   retryLaterMessage: id => store.retryOptimisticSend(id), laterMessageState,
@@ -1354,7 +1354,7 @@ cc.onDisconnect?.(({ epoch }) => {
   lanesControl?.render();
   store.webHostDisconnected?.(epoch);
 });
-cc.onReconnect?.(({ epoch }) => { recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
+cc.onReconnect?.(({ epoch }) => { questionsControl?.assetFrame({ type: '__reconnect' }); recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
 const designRoute = initialDesignRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
 else syncLayout();

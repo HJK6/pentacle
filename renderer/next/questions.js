@@ -1013,9 +1013,9 @@ function createQuestions(options = {}) {
   }
 
   // The report a report review card opens beside it, in the dashboard seat (options.report).
-  const reportCardIds = new Set();
-  const reports = createQuestionReports({ cc, doc, seat: options.report,
-    onChange: () => { for (const id of reportCardIds) syncForms(id); } });
+  const reportCards = new Map();
+  const reports = createQuestionReports({ cc, doc, seat: options.report, buildId: options.buildId,
+    onChange: () => { for (const id of reportCards.keys()) syncForms(id); } });
 
   // The report pane's head: where the question comes from and the report's age.
   function reportTitle(item, info) {
@@ -1127,12 +1127,16 @@ function createQuestions(options = {}) {
     claimDictation,
     releaseDictation,
     reports,
-    trackReport: id => reportCardIds.add(id),
+    trackReport: (id, report) => reportCards.set(id, report),
     secretEntry,
     forgetSecret,
     saveSecret,
     reportTitle,
     reportOpened: item => syncForms(item.id),
+    reportSent(item, outcome, title) {
+      stateFor(item.id).receiptLabel = outcome === 'accept' ? 'Accepted' : 'Feedback sent';
+      markSent(item, title);
+    },
     isBlocked: item => BLOCKED_PHASES.includes(stateFor(item.id).phase),
   };
   const formOptions = {};
@@ -1563,8 +1567,16 @@ function createQuestions(options = {}) {
   function renderAll() {
     const focus = captureEditableFocus();
     // A secret card answered or closed elsewhere takes what was typed on it with it.
-    if (secretEntries.size) {
-      const open = new Set(getSnapshot().list.map(item => item.id));
+    if (secretEntries.size || reportCards.size) {
+      const snapshot = getSnapshot();
+      const open = new Set(snapshot.list.map(item => item.id));
+      for (const id of reportCards.keys()) {
+        if (!open.has(id) && !snapshot.snoozed.some(item => item.id === id)) {
+          reports.release(id);
+          reports.forget(reportCards.get(id));
+          reportCards.delete(id);
+        }
+      }
       for (const id of [...secretEntries.keys()]) if (!open.has(id)) secretEntries.delete(id);
     }
     for (const [container, mount] of [...mounts]) {
@@ -1690,7 +1702,7 @@ function createQuestions(options = {}) {
   // The daemon's asset frames reach an open report and the count on its card; the seat says when it
   // closed the report by itself.
   const assetFrame = frame => reports.frame(frame);
-  const reportClosed = () => { reports.closed(); for (const id of reportCardIds) syncForms(id); };
+  const reportClosed = () => { reports.closed(); for (const id of reportCards.keys()) syncForms(id); };
 
   return {
     update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose,

@@ -191,12 +191,13 @@ test('a report that cannot be read says so in the seat', async t => {
 
 for (const [what, fails, words] of [['the report', 'assetFails', 'The report could not be read.'],
   ['its comments', 'commentsFail', 'The comments on the report could not be read.']]) {
-  test(`when ${what} cannot be read, Reject and Accept stay disabled and the card shows the error with a Retry that re-reads`, async t => {
+  test(`when ${what} cannot be read, the decision stays disabled and the card shows the error with a Retry that re-reads`, async t => {
     const s = setup(t, { [fails]: true });
     await until(() => s.$('#card .nq-report-error') && !s.$('#card .nq-report-error').hidden);
     assert.equal(s.$('#card .nq-report-error-text').textContent, words);
-    assert.deepEqual(footerLabels(s), ['Reject', 'Accept']);
-    for (const name of ['.nq-report-reject', '.nq-report-accept']) {
+    const unknown = fails === 'assetFails';
+    assert.deepEqual(footerLabels(s), unknown ? ['Submit'] : ['Reject', 'Accept']);
+    for (const name of unknown ? ['.nq-report-submit'] : ['.nq-report-reject', '.nq-report-accept']) {
       const control = s.$(`#card ${name}`);
       assert.equal(control.disabled, true, `${name} is disabled`);
       control.click();
@@ -499,9 +500,8 @@ test('Reject and Accept wait until the comments are counted, and a comment frame
   assert.equal(s.$('#card .nq-report-accept').disabled, false, 'counted: Accept is ready');
   // A fresh card whose first comment read is held: a comment is made elsewhere while it is held.
   const held = setup(t, { holdComments: true });
-  assert.deepEqual(footerLabels(held), ['Reject', 'Accept']);
-  assert.equal(held.$('#card .nq-report-accept').disabled, true, 'Accept waits while the comments are read');
-  assert.equal(held.$('#card .nq-report-reject').disabled, true, 'Reject waits too');
+  assert.deepEqual(footerLabels(held), ['Submit']);
+  assert.equal(held.$('#card .nq-report-submit').disabled, true, 'no decision before the first report read');
   held.backend.state.comments.push(comment('c-elsewhere', 'b1', 'made on another device'));
   held.control.assetFrame({ type: 'asset.update', session_key: { host: 'fixture', session_name: 'v2-fixture01', stream_id: STREAM }, asset_id: ASSET, revision: 1 });
   held.backend.releaseComments();
