@@ -1039,3 +1039,137 @@ for (const origin of ORIGINS) {
     });
   }
 }
+
+// ---------------------------------------------------------------- The bar from the latest facts, whatever order they arrive in
+// The page's question lists, as the entry feeds them: prompt.list (no date, no current flag) and notification.list.
+const { createQuestionNotifications } = require('../renderer/next/question_notifications');
+
+function stale(id, { current = false } = {}) {
+  const notice = reviewNotice(id, ['s1', 's2'], { current });
+  notice.question.spec_id = null;
+  return notice;
+}
+
+function promptRow(notice) {
+  const envelope = structuredClone(notice.question);
+  delete envelope.card.design.current;
+  return { ...notice.question, notification_id: notice.notification_id, envelope: { ...envelope, title: notice.title, body: notice.body } };
+}
+
+async function delivered(t, prompted, { changed_at = '2026-12-17T10:00:00Z', target = { ...big, view_ids: ['s1', 's2'] } } = {}) {
+  const w = workspace(t, [], { changed_at });
+  const stream = createQuestionNotifications(() => w.control.update({ notifications: stream.values() }), {
+    promptList: async () => ({ ok: true, questions: prompted().map(promptRow) }),
+  });
+  w.respond();
+  await w.ui.open(target);
+  return { w, stream, approve: () => w.bar('.design-answer-approve') };
+}
+
+test('prompt.list then notification.list: the date that arrives second stops the approval of a changed board', async t => {
+  const a = stale('a');
+  const { w, stream, approve } = await delivered(t, () => [a]);
+  const version = stream.readVersion();
+  await stream.refreshIdentities();
+  await flush();
+  assert.equal(approve().hidden, false, 'no date and no flag yet');
+  stream.ingest([a], version);
+  await flush();
+  assert.equal(approve().hidden, true);
+  assert.equal(w.bar('.design-answer-open').hidden, false);
+  assert.equal(w.bar('.design-answer-line').textContent, 'This board changed after the review was asked.');
+});
+
+test('notification.list then prompt.list: the approval of a changed board stays stopped', async t => {
+  const a = stale('a');
+  const { w, stream, approve } = await delivered(t, () => [a]);
+  stream.ingest([a]);
+  await flush();
+  assert.equal(approve().hidden, true);
+  await stream.refreshIdentities();
+  await flush();
+  assert.equal(approve().hidden, true);
+  assert.equal(w.calls.length, 0);
+});
+
+test('an address bound on a partial list: a second identical review hides the bar, and the set never passes to it', async t => {
+  const a = stale('a', { current: true }), b = stale('b', { current: true });
+  let prompted = [a, b];
+  const { w, stream } = await delivered(t, () => prompted, { changed_at: '2026-12-17T08:00:00Z' });
+  stream.ingest([a]);
+  await flush();
+  assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'a');
+  await stream.refreshIdentities();
+  await flush();
+  assert.equal(w.control.designReviews().length, 2);
+  assert.equal(w.ui.$('.design-answer').hidden, true, 'two matches: no review is known');
+  assert.equal(w.ui.$('.design-project-crumb').hidden, true);
+  // A leaves: B is now the one match, but the address was A's.
+  prompted = [b];
+  w.control.update({ notifications: [b] });
+  await flush();
+  assert.equal(w.ui.$('.design-answer').hidden, true);
+  assert.equal(w.bridge.showing().owner.id, 'a');
+  assert.equal(w.calls.length, 0);
+});
+
+test('an address bound to A: when B leaves again, A is the one match and its bar returns', async t => {
+  const a = stale('a', { current: true }), b = stale('b', { current: true });
+  const { w, stream } = await delivered(t, () => [a, b], { changed_at: '2026-12-17T08:00:00Z' });
+  stream.ingest([a]);
+  await flush();
+  await stream.refreshIdentities();
+  await flush();
+  assert.equal(w.ui.$('.design-answer').hidden, true);
+  w.control.update({ notifications: [a] });
+  await flush();
+  assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'a');
+});
+
+test('a listing that arrives after the bar draws stops the approval, from an address, a tile or the card', async t => {
+  for (const origin of ['address', 'tile', 'card']) {
+    const w = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+    if (origin === 'card') {
+      w.card('.nq-row[data-question-id="a"]').click();
+      w.respond();
+      w.card('.nq-shot').click();
+      await flush(12);
+    } else if (origin === 'tile') {
+      w.respond();
+      await w.ui.open();
+      w.ui.$('.design-review-tile').click();
+    } else {
+      w.respond();
+      await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+    }
+    assert.equal(w.bar('.design-answer-approve').hidden, false, origin);
+    w.ui.respond(catalog({ big: board({ changed_at: '2026-12-17T10:00:00Z' }) }, 2), '2');
+    await w.ui.view.refresh();
+    assert.equal(w.ui.$('.design-update').hidden, false, origin + ': the newer board waits for Show');
+    assert.equal(w.bar('.design-answer-approve').hidden, true, origin);
+    assert.equal(w.bar('.design-answer-open').hidden, false, origin);
+  }
+});
+
+test('the approval is checked again at the click: a board that changed since the bar drew refuses it and keeps the draft', async t => {
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+  const host = w.document.createElement('div');
+  w.document.body.append(host);
+  let boardDate = '2026-12-17T08:00:00Z';
+  const bar = w.control.mountDesignAnswer(host, 'a', { origin: 'address', changedAt: () => boardDate });
+  t.after(() => bar.destroy());
+  bar.paint();
+  host.querySelector('.design-answer-rest .design-answer-button').click();
+  w.type(host.querySelector('.design-answer-text'), 'Keep these words');
+  [...host.querySelectorAll('.design-answer-foot button')].find(button => button.textContent === 'Cancel').click();
+  const approve = host.querySelector('.design-answer-approve');
+  assert.equal(approve.hidden, false);
+  boardDate = '2026-12-17T10:00:00Z';
+  approve.click();
+  await flush();
+  assert.equal(w.calls.length, 0, 'nothing is sent');
+  assert.equal(approve.hidden, true);
+  assert.equal(host.querySelector('.design-answer-open').hidden, false);
+  host.querySelector('.design-answer-rest .design-answer-button').click();
+  assert.equal(host.querySelector('.design-answer-text').value, 'Keep these words');
+});

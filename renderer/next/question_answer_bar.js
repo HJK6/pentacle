@@ -7,14 +7,15 @@ const voice = require('./question_voice');
 // A design review answered where it is read: the bar under its set in Design. It offers what the review's
 // Questions card offers, the approval or feedback typed or spoken, through the card's own send, with the
 // question's one draft, so the card beside it shows the same words. After a send it shows its own receipt
-// for the card's receipt time, then calls `done`. Later stays on the card.
+// for the card's receipt time, then calls `done`. Later stays on the card. What it shows is drawn from the
+// latest facts each time: the question as the card now has it (`latest`, the mounted one once it has left the
+// list) and the board's date in the latest listing (`changedAt`).
 const BUSY = { sending: 'Sending answer…', checking: 'Checking answer status…' };
 
-function mountAnswerBar(api, host, item, { source = '', origin = 'address', changedAt, openQuestion, done } = {}) {
+function mountAnswerBar(api, host, item, { source = '', origin = 'address', changedAt, latest = () => item, openQuestion, done } = {}) {
   const { doc } = api;
   const options = model.rawOptions(item.shown);
   const approval = options[0];
-  const label = item.card.design.label;
   const state = () => api.stateFor(item.id);
   const draftOf = () => state().draft;
   let writing = false, sent = '', finished = false, focusNext = false, recording = null;
@@ -30,7 +31,10 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
   const notSent = make(doc, 'span', 'design-answer-not-sent', who, 'Not sent');
   make(doc, 'span', 'design-answer-space', rest);
   const giveFeedback = button(rest, 'Give feedback', 'design-answer-button', () => startWriting());
+  // The approval is checked against the facts at the click: a board that has changed since the question was
+  // asked refuses it, and the bar shows Open question instead; a feedback draft stays as it is.
   const approve = button(rest, '', 'design-answer-button is-primary design-answer-approve', () => {
+    if (boardChanged()) { paint(); return; }
     answer('approved', model.optionAnswer(item.shown, approval.value));
   });
   approve.append(icon(doc, 'ok', 14, 2.6), make(doc, 'span', '', null, approval.label));
@@ -86,7 +90,7 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
   // ---- what follows a send: sending, checking, the receipt
   const status = make(doc, 'div', 'design-answer-status', bar);
   const statusText = make(doc, 'span', '', status);
-  const check = button(status, 'Check answer status', 'design-answer-button', () => { void api.reconcile(item); });
+  const check = button(status, 'Check answer status', 'design-answer-button', () => { void api.reconcile(latest()); });
   const receipt = make(doc, 'div', 'design-answer-receipt', bar);
   receipt.setAttribute('role', 'status');
   receipt.appendChild(icon(doc, 'ok', 17, 2.2));
@@ -122,7 +126,7 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
     if (!prepared) return;
     sent = kind;
     state().answeredIn = origin === 'card' ? 'design-card' : 'design';
-    void api.send(item, false, prepared);
+    void api.send(latest(), false, prepared);
   }
 
   // Send feedback while recording: stop, turn it into text, and answer with the typed text and the words.
@@ -138,9 +142,10 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
   // The review was asked before the board last changed: the board's date in the listing is later than the
   // question's. With either time unknown, the card's own flag says so.
   function boardChanged() {
-    const board = Date.parse(changedAt?.() || ''), asked = Date.parse(item.notification?.created_at || '');
+    const now = latest();
+    const board = Date.parse(changedAt?.() || ''), asked = Date.parse(now.notification?.created_at || '');
     if (Number.isFinite(board) && Number.isFinite(asked)) return board > asked;
-    const current = state().designCurrent !== undefined ? state().designCurrent : item.card.design.current;
+    const current = state().designCurrent !== undefined ? state().designCurrent : now.card?.design?.current;
     return current === false;
   }
 
@@ -174,8 +179,11 @@ function mountAnswerBar(api, host, item, { source = '', origin = 'address', chan
     bar.classList.toggle('is-changed', changed);
     line.replaceChildren();
     if (changed) line.textContent = 'This board changed after the review was asked.';
-    else if (source) { make(doc, 'b', '', line, source); line.append(` asks · ${label}`); }
-    else line.textContent = `Review · ${label}`;
+    else {
+      const label = latest().card?.design?.label ?? item.card.design.label;
+      if (source) { make(doc, 'b', '', line, source); line.append(` asks · ${label}`); }
+      else line.textContent = `Review · ${label}`;
+    }
     approve.hidden = changed;
     reopen.hidden = !changed;
     const recording = voice.live(rec);

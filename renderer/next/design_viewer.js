@@ -372,19 +372,36 @@ function createDesignViewer(root, options = {}) {
     setPill.hidden = !counted || !phone();
   }
 
-  // The open review a shown set belongs to: its owner's question while the owner's set is shown. A question
-  // answered, sent to Later or dismissed is no longer open.
+  // The open review a shown set belongs to, from the owner and the latest open questions each time: a card's or
+  // a tile's question while it is open; for an address, the one open review whose screens are exactly the set,
+  // and only while that is still the owner. Two matches, or a match that is not the owner, know no review; the
+  // set never passes to another. A question answered, sent to Later or dismissed is no longer open.
   function knownReview() {
     if (!reviews || !owner || active?.scope.kind !== 'set' || owner.ids?.join(',') !== active.scope.ids.join(',')) return null;
+    if (owner.origin === 'address') {
+      const match = addressMatch();
+      return match?.id === owner.id ? match : null;
+    }
     return reviews.list().find(candidate => candidate.id === owner.id) ?? null;
+  }
+
+  function addressMatch() {
+    const { project, design, scope } = active;
+    return reviewOf(reviews.list(), { project_id: project.id, design_id: design.id, view_ids: scope.ids });
   }
 
   // An address names no question: its set is owned by the one open review whose screens are exactly the set.
   function addressOwner() {
     if (!reviews || active?.scope.kind !== 'set') return null;
     const { project, design, scope } = active;
-    const review = reviewOf(reviews.list(), { project_id: project.id, design_id: design.id, view_ids: scope.ids });
+    const review = addressMatch();
     return review && { id: review.id, origin: 'address', project_id: project.id, design_id: design.id, ids: [...scope.ids] };
+  }
+
+  // The board's date in the latest listing, which may be newer than the board shown.
+  function listedChange(set) {
+    const listed = catalog && getDesignTarget(catalog.projects, { project_id: set.project.id, design_id: set.design.id }).design;
+    return listed?.changed_at ?? set.design.changed_at;
   }
 
   // The same set: the same screens in the same order of the same board, at any revision or layout.
@@ -535,7 +552,7 @@ function createDesignViewer(root, options = {}) {
       const id = review.id, origin = owner.origin;
       answerBar = reviews.mountBar(answer, id, {
         origin,
-        changedAt: () => answerSet?.design.changed_at,
+        changedAt: () => answerSet && listedChange(answerSet),
         openQuestion: () => reviews.openQuestion(id),
         // After the receipt: a set opened from the Questions card closes with its question; any other returns Home.
         done: () => { if (answerSet && active === answerSet && origin !== 'card') goHome(); },
@@ -644,6 +661,8 @@ function createDesignViewer(root, options = {}) {
         else if (pending) openDesign(pending.project, pending.design, null, null, false);
       } else if (active) {
         update.hidden = !pendingUpdate();
+        // The bar reads the board's date from this listing.
+        paintAnswer();
       } else {
         renderBar();
         paintChoices?.();

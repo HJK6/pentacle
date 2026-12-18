@@ -1038,7 +1038,9 @@ function createQuestions(options = {}) {
     const item = getSnapshot().list.find(candidate => candidate.id === id);
     if (!item?.card?.design) return null;
     stateFor(id).notification = item.notification;
-    const bar = mountAnswerBar(typedApi, host, item, { ...handlers, source: sourceLabel(item.placement) });
+    // The bar reads the question as the card has it now: a later list can bring its date or current flag.
+    const latest = () => getSnapshot().list.find(candidate => candidate.id === id) ?? item;
+    const bar = mountAnswerBar(typedApi, host, item, { ...handlers, latest, source: sourceLabel(item.placement) });
     const form = { __questionItem: item, __typed: { paint: () => bar.paint() } };
     const forms = formsById.get(id) || new Set();
     forms.add(form);
