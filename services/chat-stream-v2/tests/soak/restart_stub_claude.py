@@ -14,17 +14,20 @@ Control is file based so the harness can drive each stage deterministically:
   $RESTART_STUB_CONTROL/<session>.booting   written while holding readiness
   $RESTART_STUB_CONTROL/<session>.pasted    written when a submission is held
   $RESTART_STUB_CONTROL/<session>.inputs    one JSON line per received submission
+  $RESTART_STUB_CONTROL/stub.lease          held by the harness; the stub exits once it is released
 
 `--resume <id>` (the real resume path) reuses that native session id, so the
 resumed seat appends to the transcript the first generation wrote.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import sys
 import termios
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -48,6 +51,20 @@ def _wait_release() -> None:
         time.sleep(0.05)
 
 
+def _exit_with_harness() -> None:
+    """Exit once the harness releases its lease. The kernel releases it when the
+    harness dies by any signal, so the stub never outlives its harness."""
+    try:
+        lease = open(CONTROL / "stub.lease")
+    except OSError:
+        return  # no harness lease to follow
+
+    def watch() -> None:
+        fcntl.flock(lease, fcntl.LOCK_SH)
+        os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def _chrome() -> None:
     # Like Claude, request bracketed paste so a multi-line paste arrives as one submission.
     sys.stdout.write("\x1b[?2004h\n" + "─" * 40 + "\n❯\n" + "─" * 40 + "\n  ⏵⏵ bypass permissions on\n")
@@ -55,6 +72,7 @@ def _chrome() -> None:
 
 
 def main() -> int:
+    _exit_with_harness()
     argv = sys.argv[1:]
     # `claude --resume <id>` continues the same native session (and transcript).
     flag = next((f for f in ("--session-id", "--resume") if f in argv), None)

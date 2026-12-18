@@ -919,3 +919,70 @@ def test_socket_reap_refuses_unverified_live_fixture(tmp_path: Path, monkeypatch
                 (root / "s").unlink()
             if root.exists():
                 root.rmdir()
+
+
+CELL_SCRIPT = r'''
+import json, subprocess, sys, time
+from pathlib import Path
+from tests.soak import restart_matrix as rm
+
+root, end = Path(sys.argv[1]), sys.argv[2]
+if end == "teardown_error":
+    def kill_quiet(daemon):
+        raise RuntimeError("induced teardown failure")
+    rm.RestartDaemon.kill_quiet = kill_quiet
+with rm.cell_env(root / "env", root / "evidence") as cell:
+    for n in range(2):
+        cell.namespace.run("new-session", "-d", "-s", f"stub{n}",
+                           f"exec {sys.executable} {rm.STUB} --session-id stub{n}")
+    panes = cell.namespace.run("list-panes", "-a", "-F", "#{session_name} #{pane_pid}").stdout
+    stubs = [int(pid) for name, pid in (row.split() for row in panes.splitlines()) if name.startswith("stub")]
+    ps = ["ps", "-ww", "-o", "command=", "-p", ",".join(map(str, stubs))]
+    assert rm.wait_for(lambda: subprocess.run(ps, capture_output=True, text=True).stdout.count(
+        "restart_stub_claude.py") == len(stubs), timeout=10)
+    print(json.dumps({"socket": cell.namespace.socket, "stubs": stubs}), flush=True)
+    if end == "fail":
+        raise RuntimeError("induced cell failure")
+    while end.startswith("SIG"):
+        time.sleep(1)
+'''
+
+
+def _running_stubs(pids: list[int]) -> list[int]:
+    return [pid for pid in pids if "restart_stub_claude.py" in subprocess.run(
+        ["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout]
+
+
+@pytest.mark.requires("tmux usable", "ps argv readable")
+@pytest.mark.usefixtures("isolated_tmux_env")
+@pytest.mark.parametrize("end", ["return", "fail", "teardown_error", "SIGTERM", "SIGKILL"])
+def test_restart_cell_leaves_no_stub_behind(tmp_path: Path, end: str) -> None:
+    """However a restart-matrix cell ends, including a failed teardown step or a
+    TERM or KILL to the harness's process group (a command timeout), its stub
+    Claude panes exit. Short of SIGKILL, its tmux server is reaped too."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", CELL_SCRIPT, str(tmp_path), end], cwd=SERVICE_DIR,
+        env=dict(os.environ, PYTHONPATH=str(SERVICE_DIR.parent)), start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    info: dict = {}
+    try:
+        info = json.loads(proc.stdout.readline() or "{}")
+        assert len(info.get("stubs", [])) == 2, proc.stderr.read() if proc.poll() is not None else info
+        if end.startswith("SIG"):
+            os.killpg(proc.pid, getattr(signal, end))
+        proc.wait(timeout=30)
+        assert (proc.returncode == 0) == (end == "return")
+        deadline = time.monotonic() + 5
+        while _running_stubs(info["stubs"]) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert _running_stubs(info["stubs"]) == []
+        assert Path(info["socket"]).exists() == (end == "SIGKILL")
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+        for pid in _running_stubs(info.get("stubs", [])):
+            os.kill(pid, signal.SIGKILL)
+        if info.get("socket"):
+            subprocess.run(["tmux", "-N", "-S", info["socket"], "kill-server"], check=False,
+                           capture_output=True, timeout=5)
