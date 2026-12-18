@@ -28,36 +28,14 @@ function bind() {
     browser = await chromium.launch({ headless: true, ...process.env.CHROME_EXECUTABLE_PATH ? { executablePath: process.env.CHROME_EXECUTABLE_PATH } : { channel: "chrome" }, args: ["--no-sandbox"] });
     for (const width of [1440, 440]) {
       const page = currentPage = await browser.newPage({ viewport: { width, height: 900 } });
-      let r = await page.goto(origin + "/legacy/", { waitUntil: "domcontentloaded" });
-      if (r.status() !== 200) throw Error("legacy HTTP " + r.status());
-      await page.waitForSelector("#sidebar-toggle", { timeout: 3e4 });
-      if (!await page.locator("#btn-new").isVisible()) await page.locator("#sidebar-toggle").click();
-      await page.locator("#btn-new").click();
-      const machines = await page.locator("#new-session-location [data-loc]").evaluateAll((xs) => xs.map((x) => ({ id: x.dataset.loc, label: x.querySelector(".new-session-option-label").textContent.trim() })));
-      await page.locator("#new-session-location [data-loc]").first().click();
-      await page.waitForFunction(() => document.querySelectorAll("#spawn-provider option").length > 0 && !document.querySelector("#new-session-location").textContent.includes("Loading available spawn profiles"), null, { timeout: 3e4 });
-      const catalog = (await page.evaluate(() => window.cc.chatSpawnCatalog())).catalog;
-      const allowedModels = catalog.available_models || catalog.models || {};
-      const expectedProviders = Object.keys(allowedModels).filter((k) => Array.isArray(catalog.profiles?.desktop_manual?.[k]) && Object.keys(allowedModels[k] || {}).length);
-      await page.waitForFunction((expected) => JSON.stringify([...document.querySelectorAll("#spawn-provider option")].map((x) => x.value)) === JSON.stringify(expected), expectedProviders, { timeout: 1e4 });
-      const providers = await page.locator("#spawn-provider option").evaluateAll((xs) => xs.map((x) => x.value));
-      const oldChoices = {};
-      results[`catalogComparison${width}`] = {};
-      for (const provider of providers) {
-        const started = Date.now();
-        await page.locator("#spawn-provider").selectOption(provider);
-        const initial = await page.locator("#spawn-model option").evaluateAll((xs) => xs.map((x) => x.value));
-        const expected = Object.keys(allowedModels[provider] || {});
-        await page.waitForFunction((expected2) => JSON.stringify([...document.querySelectorAll("#spawn-model option")].map((x) => x.value)) === JSON.stringify(expected2), expected, { timeout: 1e4 });
-        oldChoices[provider] = await page.evaluate(() => ({ models: [...document.querySelectorAll("#spawn-model option")].map((x) => x.value), efforts: [...document.querySelectorAll("#spawn-effort option")].map((x) => x.value), accounts: [...document.querySelectorAll("#spawn-account option")].map((x) => x.value) }));
-        results[`catalogComparison${width}`][provider] = { initial, settled: oldChoices[provider].models, settledMs: Date.now() - started };
-        save();
-      }
-      await page.screenshot({ path: path.join(out, `current-choices-${width}.png`) });
-      step("current choices " + width);
-      r = await page.goto(origin + "/", { waitUntil: "domcontentloaded" });
+      const r = await page.goto(origin + "/", { waitUntil: "domcontentloaded" });
       if (r.status() !== 200) throw Error("next HTTP " + r.status());
       await page.waitForSelector(".next-composer-input", { timeout: 6e4 });
+      for (const route of ["/legacy", "/legacy/", "/web.html", "/bundle.js", "/asset-popout.html", "/fixture.html"]) {
+        const response = await page.request.get(origin + route, { maxRedirects: 0 });
+        if (response.status() !== 404) throw Error("retired route still reachable: " + route);
+      }
+      step("retired routes absent " + width);
       const served = await page.evaluate(async () => {
         const r2 = await fetch("/next/bundle.js", { cache: "no-store" });
         const bytes = await r2.arrayBuffer();
@@ -103,28 +81,36 @@ function bind() {
       const compare = await page.evaluate(async () => {
         const c = (await window.cc.chatSpawnCatalog()).catalog;
         const models = c.available_models || c.models || {}, profile = c.profiles?.desktop_manual || {};
-        return { expected: Object.keys(models).filter((k) => Array.isArray(profile[k]) && Object.keys(models[k] || {}).length), actual: [...document.querySelectorAll('[data-set="provider"]')].map((x) => x.dataset.val), models };
+        const config = window.__PENTACLE_CONFIG__;
+        const hosts = config.hostIds?.length ? config.hostIds : ["local"];
+        return { hosts, accounts: c.account_status?.accounts || [], expected: Object.keys(models).filter((k) => Array.isArray(profile[k]) && Object.keys(models[k] || {}).length), actual: [...document.querySelectorAll('[data-set="provider"]')].map((x) => x.dataset.val), models };
       });
-      if (JSON.stringify(compare.actual) !== JSON.stringify(compare.expected) || JSON.stringify(compare.actual) !== JSON.stringify(providers)) throw Error("provider choices mismatch");
-      for (const provider of providers) {
+      if (JSON.stringify(compare.actual) !== JSON.stringify(compare.expected)) throw Error("provider choices mismatch");
+      results[`catalogComparison${width}`] = {};
+      for (const provider of compare.expected) {
         await page.locator(`[data-set="provider"][data-val="${provider}"]`).click();
         const actual = await page.locator('[data-set="model"]').evaluateAll((xs) => xs.map((x) => x.dataset.val));
-        results[`catalogComparison${width}`][provider].next = actual;
+        results[`catalogComparison${width}`][provider] = actual;
         save();
-        if (JSON.stringify(actual) !== JSON.stringify(oldChoices[provider].models)) throw Error("model choices mismatch: " + provider);
+        if (JSON.stringify(actual) !== JSON.stringify(Object.keys(compare.models[provider]))) throw Error("model choices mismatch: " + provider);
         if (actual.length) {
           await page.locator(`[data-set="model"][data-val="${actual[0]}"]`).click();
-          const options = await page.evaluate(() => ({ efforts: [...document.querySelectorAll("[data-set=effort]")].map((x) => x.dataset.val), accounts: [...document.querySelectorAll("[data-set=account]")].map((x) => x.dataset.val), machines: [...document.querySelectorAll("[data-set=host]")].map((x) => ({ id: x.dataset.val, label: x.textContent.trim() })) }));
-          if (JSON.stringify(options.efforts) !== JSON.stringify(oldChoices[provider].efforts) || JSON.stringify(options.accounts) !== JSON.stringify(oldChoices[provider].accounts) || JSON.stringify(options.machines) !== JSON.stringify(machines)) throw Error("effort/account/machine choices mismatch: " + provider);
+          const options = await page.evaluate(() => {
+            const ids = field => [...document.querySelectorAll(`[data-set="${field}"]`)].map(x => x.dataset.val);
+            return { efforts: ids("effort"), accounts: ids("account"), machines: ids("host"),
+              selected: document.querySelector('[data-set="host"][aria-checked="true"]')?.dataset.val };
+          });
+          const efforts = compare.models[provider][actual[0]].efforts || [];
+          const accounts = ["claude", "codex"].includes(provider) ? compare.accounts.filter(row =>
+            row.host === options.selected && row.provider === provider && row.active && row.enabled
+            && row.health === "healthy" && row.alias).map(row => row.alias) : [];
+          if (JSON.stringify(options.efforts) !== JSON.stringify(efforts) ||
+              JSON.stringify(options.accounts) !== JSON.stringify(accounts) ||
+              JSON.stringify(options.machines) !== JSON.stringify(compare.hosts)) throw Error("effort/account/machine choices mismatch: " + provider);
         }
       }
       await page.screenshot({ path: path.join(out, `next-choices-${width}.png`) });
       step("available choices " + width);
-      r = await page.goto(origin + "/legacy/", { waitUntil: "domcontentloaded" });
-      if (r.status() !== 200) throw Error("legacy HTTP " + r.status());
-      await page.waitForSelector("#sidebar-toggle", { timeout: 3e4 });
-      await page.screenshot({ path: path.join(out, `current-root-${width}.png`) });
-      step("current web " + width);
       await page.close();
       currentPage = null;
     }

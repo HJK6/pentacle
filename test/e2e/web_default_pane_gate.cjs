@@ -75,12 +75,12 @@ async function firstVisit(name, { omitAssistant }) {
   const daemon = await startDaemon({ artifactsDir: dir, omitAssistant });
   let web, browser, page;
   try {
-    web = await require(path.join(root, 'server')).main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
+    web = await require(path.join(root, 'test/e2e/lib/fixture_web')).main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
     const port = await getFreePort();
     browser = spawn(browserBinary, [...headlessChromeArgs(), '--disable-gpu',
       '--window-size=1600,900', `--user-data-dir=${path.join(dir, 'chrome')}`, `--remote-debugging-port=${port}`, 'about:blank'], { stdio: 'ignore' });
     page = await cdp.connect(port, { timeoutMs: 15000 });
-    await page.send('Page.navigate', { url: new URL('/legacy/', web.url).href });
+    await page.send('Page.navigate', { url: new URL('/fixture.html', web.url).href });
     await page.waitFor("document.querySelectorAll('#session-list .session-item').length > 0", { timeoutMs: 15000 });
     await wait(1500);
     const observed = await page.eval(`(() => ({

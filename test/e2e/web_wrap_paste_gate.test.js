@@ -46,13 +46,13 @@ async function main() {
     return observed;
   };
   try {
-    web = await require(root + '/server').main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
+    web = await require(root + '/test/e2e/lib/fixture_web').main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
     const port = await getFreePort();
     browser = spawn(browserBinary, [...headlessChromeArgs(), '--disable-gpu', `--user-data-dir=${out}/chrome`,
       `--remote-debugging-port=${port}`, 'about:blank'], { stdio: ['ignore', 'ignore', fs.openSync(out + '/chrome.log', 'w')], detached: true });
     page = await cdp.connect(port, { timeoutMs: 15000 });
     result.browser = await page.send('Browser.getVersion');
-    await page.send('Page.navigate', { url: new URL('/legacy/', web.url).href });
+    await page.send('Page.navigate', { url: new URL('/fixture.html', web.url).href });
     await page.waitFor(`document.querySelector('.session-item[data-stream-id="${targetId}"]')`, { timeoutMs: 20000 });
     await page.click(`.session-item[data-stream-id="${targetId}"]`);
     await page.click('#cell-0 .cell-view-toggle[data-mode="chat"]');
@@ -225,8 +225,8 @@ async function main() {
     const composite = await startDaemon({ artifactsDir: compositeDir, directAssistant: false });
     let compositeWeb;
     try {
-      compositeWeb = await require(root + '/server').main(['--profile', composite.configFile, '--bind', '127.0.0.1', '--port', '0']);
-      await page.send('Page.navigate', { url: new URL('/legacy/', compositeWeb.url).href });
+      compositeWeb = await require(root + '/test/e2e/lib/fixture_web').main(['--profile', composite.configFile, '--bind', '127.0.0.1', '--port', '0']);
+      await page.send('Page.navigate', { url: new URL('/fixture.html', compositeWeb.url).href });
       await page.waitFor(`document.querySelector('.session-item[data-stream-id="${composite.sourceId}"]')`);
       await page.click(`.session-item[data-stream-id="${composite.sourceId}"]`);
       await page.waitFor(`document.querySelector('${input}')`);
@@ -265,7 +265,7 @@ if (require.main === module) {
     const { run, parseArgs } = require('./web_gate');
     out = path.resolve(proof.evidenceDir);
     process.env.PENTACLE_WEB_GATE_REPORT_ROOT = out;
-    const code = await run({ ...parseArgs(['--scenario', 'web-wrap-paste']), servedUrl: new URL('/legacy/', proof.url).href, wrapProof: proof });
+    const code = await run({ ...parseArgs(['--scenario', 'web-wrap-paste']), servedUrl: new URL('/fixture.html', proof.url).href, wrapProof: proof });
     if (code) throw new Error('served wrap/paste proof failed; retain the gate verdict');
     result.status = 'PASS';
   };

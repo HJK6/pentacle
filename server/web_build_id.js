@@ -4,7 +4,7 @@
 // (spec_pentacle__web_update_available_refresh_icon_2026_09).
 //
 // At startup the host FREEZES the served dist into memory and derives ONE
-// SHA256 build id from a sorted manifest of the exact served web.html and its
+// SHA256 build id from a sorted manifest of the exact served HTML and its
 // served bundle/style assets. Serving from the frozen snapshot guarantees the
 // running host always returns exactly the bytes its build id was computed over,
 // so concurrent requests can never mix an old page with a new id (or vice
@@ -22,7 +22,7 @@ const crypto = require('node:crypto');
 // incidental churn cannot force a spurious "update available".
 function isManifestFile(rel) {
   const lower = rel.toLowerCase();
-  return lower === 'web.html' || lower.endsWith('.js') || lower.endsWith('.css');
+  return lower.endsWith('.html') || lower.endsWith('.js') || lower.endsWith('.css');
 }
 
 function walk(dir, base = dir, out = []) {
@@ -49,9 +49,16 @@ function computeBuildId(manifest) {
   return crypto.createHash('sha256').update(material).digest('hex').slice(0, 16);
 }
 
-function freezeWebDist(distDir) {
+// An older build may still be on disk when a new host starts.
+function isPublicAsset(rel) {
+  return rel.startsWith('next/') || rel.startsWith('assets/')
+    || rel === 'manifest.webmanifest' || rel === 'build-commit.json';
+}
+
+function freezeWebDist(distDir, include = isPublicAsset) {
   const files = new Map();
   for (const rel of walk(distDir)) {
+    if (!include(rel)) continue;
     try {
       files.set(rel, fs.readFileSync(path.join(distDir, rel)));
     } catch {

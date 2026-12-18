@@ -36,7 +36,7 @@ async function run() {
   let web, browser, page;
   const observations = {};
   try {
-    web = await require(path.join(root, 'server')).main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
+    web = await require(path.join(root, 'test/e2e/lib/fixture_web')).main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
     const port = await getFreePort();
     browser = spawn(browserBinary, [...headlessChromeArgs(), '--disable-gpu',
       '--window-size=1600,900', `--user-data-dir=${path.join(out, 'chrome')}`, `--remote-debugging-port=${port}`, 'about:blank'], { stdio: 'ignore' });
@@ -47,7 +47,7 @@ async function run() {
       const original = window.setInterval;
       window.setInterval = (fn, ms, ...args) => original(fn, ms === 600000 ? 100 : ms, ...args);
     }` });
-    await page.send('Page.navigate', { url: new URL('/legacy/', web.url).href });
+    await page.send('Page.navigate', { url: new URL('/fixture.html', web.url).href });
     const attach = async () => {
       await page.waitFor(`document.querySelector('.session-item[data-stream-id="${targetId}"]')`, { timeoutMs: 15000 });
       await page.click(`.session-item[data-stream-id="${targetId}"]`);
@@ -191,7 +191,7 @@ async function run() {
     fs.writeFileSync(path.join(out, 'console.json'), JSON.stringify(page.consoleLines));
     fs.writeFileSync(path.join(out, 'verdict.json'), JSON.stringify({ status: legacy ? 'BASELINE_RED' : 'PASS', root,
       observations, fixtureConfigSha256: hash(daemon.configFile), harnessSha256: hash(__filename), nodeVersion: process.version, assets: ['bundle.js','chat_core.bundle.js'].map(file => ({ file,
-        sha256: hash(path.join(root, 'renderer/dist/web', file)) })) }, null, 2));
+        sha256: hash(path.join(root, 'renderer/dist/web-fixture', file)) })) }, null, 2));
     console.log(`${legacy ? 'BASELINE_RED' : 'PASS'} history retention/reconnect/reopen/reload/build recovery: ${out}`);
   } finally {
     page?.close();

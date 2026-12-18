@@ -718,11 +718,11 @@ async function restrictedDefaultAccount(ctx) {
   await session.click('#new-session-location [data-loc=local]');
   await session.waitFor("!!document.querySelector('#spawn-account option')",{timeoutMs:ctx.timeoutMs});
   const older=await session.eval("({options:[...document.querySelectorAll('#spawn-account option')].map(x=>[x.value,x.textContent.trim()]),value:document.querySelector('#spawn-account').value,disabled:document.getElementById('new-session-spawn').disabled})");
-  report.ok('web.html shows a restricted default by name, preselected, with Spawn enabled',JSON.stringify(older.options)===JSON.stringify(expected)&&older.value==='fixture-default'&&!older.disabled,older);
+  report.ok('fixture.html shows a restricted default by name, preselected, with Spawn enabled',JSON.stringify(older.options)===JSON.stringify(expected)&&older.value==='fixture-default'&&!older.disabled,older);
   await session.click('#new-session-spawn');
   await session.waitFor("window.__restrictedSpawns.length===1",{timeoutMs:ctx.timeoutMs});
   const olderRequest=await session.eval("window.__restrictedSpawns[0]");
-  report.ok('web.html names the untouched restricted default on the spawn request',olderRequest.account==='fixture-default',olderRequest);
+  report.ok('fixture.html names the untouched restricted default on the spawn request',olderRequest.account==='fixture-default',olderRequest);
   await session.screenshot(path.join(report.dir,'current-restricted-default-account.png'));
   await visit(ctx,1440); await session.eval(install);
   await session.click('.chats-button'); await session.click('[aria-label="New chat"]');

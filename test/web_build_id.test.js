@@ -1,6 +1,6 @@
 'use strict';
 // spec_pentacle__web_update_available_refresh_icon_2026_09 — host build identity.
-// The build id is a deterministic hash of the served web.html + JS + CSS: stable
+// The build id is a deterministic hash of the served next/index.html + JS + CSS: stable
 // across byte-identical rebuilds (no nag on an unchanged-byte restart), changes
 // when any served page/bundle/style byte changes, and ignores non-manifest
 // churn (source maps/icons/fonts).
@@ -15,10 +15,10 @@ const { freezeWebDist, isManifestFile, webHealthIdentity } = require('../server/
 function makeDist(overrides = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-dist-'));
   const files = {
-    'web.html': '<!doctype html><head><!--PENTACLE_CONFIG--></head><body></body>',
-    'bundle.js': 'console.log("v1")',
-    'styles.css': 'body{color:#fff}',
-    'bundle.js.map': '{"version":3,"sources":["a"]}',
+    'next/index.html': '<!doctype html><head><!--PENTACLE_CONFIG--></head><body></body>',
+    'next/bundle.js': 'console.log("v1")',
+    'next/style.css': 'body{color:#fff}',
+    'next/bundle.js.map': '{"version":3,"sources":["a"]}',
     'assets/favicon.png': 'PNGDATA',
     ...overrides,
   };
@@ -31,10 +31,10 @@ function makeDist(overrides = {}) {
 }
 
 test('manifest membership: page + JS + CSS only', () => {
-  assert.equal(isManifestFile('web.html'), true);
-  assert.equal(isManifestFile('bundle.js'), true);
-  assert.equal(isManifestFile('styles.css'), true);
-  assert.equal(isManifestFile('bundle.js.map'), false);
+  assert.equal(isManifestFile('next/index.html'), true);
+  assert.equal(isManifestFile('next/bundle.js'), true);
+  assert.equal(isManifestFile('next/style.css'), true);
+  assert.equal(isManifestFile('next/bundle.js.map'), false);
   assert.equal(isManifestFile('assets/favicon.png'), false);
   assert.equal(isManifestFile('manifest.webmanifest'), false);
 });
@@ -45,25 +45,25 @@ test('build id is deterministic across byte-identical dists (no nag on unchanged
   assert.ok(a.buildId, 'a non-null id');
   assert.equal(a.buildId, b.buildId, 'identical bytes => identical id');
   // The frozen snapshot carries the served bytes (what serveStatic will return).
-  assert.equal(a.files.get('web.html').toString().includes('<!--PENTACLE_CONFIG-->'), true);
+  assert.equal(a.files.get('next/index.html').toString().includes('<!--PENTACLE_CONFIG-->'), true);
 });
 
 test('changing a served bundle byte changes the id', () => {
   const base = freezeWebDist(makeDist());
-  const changed = freezeWebDist(makeDist({ 'bundle.js': 'console.log("v2")' }));
+  const changed = freezeWebDist(makeDist({ 'next/bundle.js': 'console.log("v2")' }));
   assert.notEqual(base.buildId, changed.buildId);
 });
 
 test('changing a served style byte changes the id', () => {
   const base = freezeWebDist(makeDist());
-  const changed = freezeWebDist(makeDist({ 'styles.css': 'body{color:#000}' }));
+  const changed = freezeWebDist(makeDist({ 'next/style.css': 'body{color:#000}' }));
   assert.notEqual(base.buildId, changed.buildId);
 });
 
 test('non-manifest churn (source map, icon) does not change the id', () => {
   const base = freezeWebDist(makeDist());
   const churn = freezeWebDist(makeDist({
-    'bundle.js.map': '{"version":3,"sources":["different"]}',
+    'next/bundle.js.map': '{"version":3,"sources":["different"]}',
     'assets/favicon.png': 'DIFFERENTPNG',
   }));
   assert.equal(base.buildId, churn.buildId, 'map/icon churn must not nag');
@@ -115,4 +115,19 @@ test('missing or invalid build metadata does not invent a commit', () => {
     assert.equal(freezeWebDist(makeDist({ 'build-commit.json': metadata })).buildCommit, null);
   }
   assert.equal(freezeWebDist(makeDist()).buildCommit, null);
+});
+
+test('shell and embed page changes change the build id', () => {
+  const base = freezeWebDist(makeDist());
+  for (const page of ['next/index.html', 'next/design-embed.html']) {
+    assert.notEqual(freezeWebDist(makeDist({ [page]: 'updated' })).buildId, base.buildId, page);
+  }
+});
+
+test('stale classic files never enter the production snapshot or change its id', () => {
+  const clean = freezeWebDist(makeDist());
+  const stale = freezeWebDist(makeDist({ 'web.html': 'old', 'bundle.js': 'old',
+    'asset-popout.html': 'old', 'fixture.html': 'test' }));
+  assert.deepEqual([...stale.files.keys()], [...clean.files.keys()]);
+  assert.equal(stale.buildId, clean.buildId);
 });

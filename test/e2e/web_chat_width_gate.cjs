@@ -60,12 +60,12 @@ async function run() {
     daemon.seedHistoryPressure({ targetRows: 25, noiseRows: 0 });
     daemon.seedAssistantHistory('Width popout history');
     process.env.PENTACLE_CONFIG = daemon.configFile;
-    web = await require('../../server').main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
+    web = await require('./lib/fixture_web').main(['--profile', daemon.configFile, '--bind', '127.0.0.1', '--port', '0']);
     browser = await chromium.launch({ headless: true,
       executablePath: process.env.PENTACLE_TEST_BROWSER || process.env.PENTACLE_CHROME, args: headlessChromeArgs(['--no-sandbox'], { playwright: true }) });
     const context = await browser.newContext({ viewport: { width: 1800, height: 1000 } });
     const page = await context.newPage();
-    await page.goto(new URL('/legacy/', web.url).href);
+    await page.goto(new URL('/fixture.html', web.url).href);
     // Terminal transport is the disposable counterpart; the chat UI is unmodified.
     await page.evaluate(() => { window.cc.createPty = async () => '%width-disposable'; window.cc.resizePty = () => {}; });
     await page.locator('.session-item[data-stream-id="mock-host:live"]').click();
@@ -105,13 +105,13 @@ async function run() {
     const popout = await context.newPage();
     const binding = { stream_id: 'mock-host:assistant', host: 'mock-host', desktop_host: 'mock-host',
       session_name: 'assistant', title: 'Disposable assistant' };
-    await popout.goto(`${new URL('/legacy/', web.url).href}?pentacle-chat-popout=${encodeURIComponent(JSON.stringify(binding))}`);
+    await popout.goto(`${new URL('/fixture.html', web.url).href}?pentacle-chat-popout=${encodeURIComponent(JSON.stringify(binding))}`);
     await popout.waitForFunction(() => document.querySelector('#cell-0 .slot-chat-list')?.textContent.includes('Width popout history'));
     await check(popout, 'popout saved wide', 1000, true);
     fs.writeFileSync(path.join(out, 'verdict.json'), JSON.stringify({ status: 'PASS',
       source: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
       inputs: Object.fromEntries(['renderer/app.js', 'renderer/chat_v3.css', 'test/e2e/web_chat_width_gate.cjs',
-        'renderer/dist/web/bundle.js', 'renderer/dist/web/styles.css'].map(file => [file, hash(path.join(__dirname, '../..', file))])),
+        'renderer/dist/web-fixture/bundle.js', 'renderer/dist/web-fixture/styles.css'].map(file => [file, hash(path.join(__dirname, '../..', file))])),
       samples }, null, 2));
     console.log(`PASS web chat width: ${out}`);
   } catch (error) {

@@ -63,9 +63,9 @@ is separate from structured-chat RPCs.
 
 ## Web host and browser boundary
 
-`npm run web` builds the renderer and starts `server/`. The build derives
-`renderer/dist/web/web.html` from `renderer/index.html` and bundles browser
-entrypoints. The host injects computed configuration as
+`npm run web` builds the renderer and starts `server/`. The build copies
+`renderer/next/index.html` into `renderer/dist/web/next/` and bundles the app
+and Design embed entry points. The host injects computed configuration as
 `window.__PENTACLE_CONFIG__`; `get-config` and `/api/config` strip the daemon
 credential and token path before exposing it to the browser.
 

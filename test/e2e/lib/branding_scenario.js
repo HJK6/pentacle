@@ -66,7 +66,7 @@ async function branding(ctx) {
       })()`);
       const relative = new URL(resource.url).pathname.slice(1);
       const source = fs.readFileSync(path.join(ROOT, 'renderer', relative));
-      const built = fs.readFileSync(path.join(ROOT, 'renderer/dist/web', relative));
+      const built = fs.readFileSync(path.join(ROOT, 'renderer/dist/web-fixture', relative));
       const mime = mimeEssence(fetched.contentType);
       const record = { ...resource, status: fetched.status, mime, blobType: fetched.mime, contentType: fetched.contentType, dimensions: fetched.dimensions,
         sourceSha256: sha(source), builtSha256: sha(built), browserSha256: sha(Buffer.from(fetched.bytes)) };
@@ -95,7 +95,7 @@ async function branding(ctx) {
 
     // Check every HTML surface actually shipped by this web build. Third-party
     // dashboard pages are external content and do not inherit app branding.
-    const auxiliary = fs.readdirSync(path.join(ROOT, 'renderer/dist/web')).filter(f => f.endsWith('.html') && f !== 'web.html');
+    const auxiliary = fs.readdirSync(path.join(ROOT, 'renderer/dist/web-fixture')).filter(f => f.endsWith('.html') && f !== 'fixture.html');
     for (const file of auxiliary) {
       const expectedUrl = new URL('/' + file, url).href;
       const { targetId } = await session.send('Target.createTarget', { url: 'about:blank' });

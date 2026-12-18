@@ -1269,7 +1269,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if not npm_info.get("reused") and "ci_output_tail" in npm_info:
                     state["extra"]["npm"] = {"ci_output_tail": npm_info["ci_output_tail"]}
                 failures.append(fail("dependencies", terminal_failure))
-        if web_selected and not (checkout / "renderer/dist/web/web.html").is_file():
+        if web_selected and not (checkout / "renderer/dist/web/next/index.html").is_file():
             failures.append(fail("dependencies", "selected web integration needs the web build"))
         if target.get("preflight_script") and not runner_preflight and not failures:
             failures += run_preflight_script(run_child, checkout / target["preflight_script"], env)

@@ -62,10 +62,10 @@ async function run() {
   let web,browser,main,chat,asset;
   try {
     process.env.PENTACLE_CONFIG = daemon.configFile;
-    web = await require('../../server').main(['--profile',daemon.configFile,'--bind','127.0.0.1','--port','0']);
+    web = await require('./lib/fixture_web').main(['--profile',daemon.configFile,'--bind','127.0.0.1','--port','0']);
     const debugPort = await getFreePort();
     browser = spawn(browserBinary,[...headlessChromeArgs(), '--no-sandbox','--disable-gpu','--window-size=1600,900',
-      `--user-data-dir=${path.join(out,'browser-profile')}`,`--remote-debugging-port=${debugPort}`,new URL('/legacy/', web.url).href],{stdio:'ignore'});
+      `--user-data-dir=${path.join(out,'browser-profile')}`,`--remote-debugging-port=${debugPort}`,new URL('/fixture.html', web.url).href],{stdio:'ignore'});
     main = await cdp.connect(debugPort,{timeoutMs:15000});
     await main.waitFor(`document.querySelector('.session-item[data-stream-id=${JSON.stringify(sourceId)}]')`,{timeoutMs:15000});
     const initialPressure = require('../../main/chat_stream_client').snapshot({includeEvents:true}).events.length;
@@ -143,7 +143,7 @@ async function run() {
     assert.equal(opened.transcript,true);
     assert.ok(opened.targetItems>=205,'cold child refetched the exact target history after crowd-out');
     assert.equal(opened.foreignPaint,false,'competing streams never paint in target popout');
-    assert.equal(new URL(opened.url).pathname, '/legacy/');
+    assert.equal(new URL(opened.url).pathname, '/fixture.html');
     assert.equal(opened.url.includes('Unsaved popout draft'),false);
     await realClick(chat,'#cell-0 .cell-chat-popout-action');
     await waitForTargetClosed(debugPort,chat.target.id);
@@ -178,12 +178,12 @@ async function run() {
       slotText:document.querySelector('#cell-0')?.textContent.slice(0,300)}))()`),null,2));
     await main.waitFor(`document.querySelector('#cell-0 .slot-asset-layer')?.textContent.includes('Disposable report body for popout proof')`,{timeoutMs:10000});
     await realClick(main, '#cell-0 .slot-asset-report-toc-item');
-    await main.waitFor(`location.pathname === '/legacy/' && location.hash === '#report-section'`, { timeoutMs: 5000 });
+    await main.waitFor(`location.pathname === '/fixture.html' && location.hash === '#report-section'`, { timeoutMs: 5000 });
     const contents = await main.eval(`(() => {
       const section = document.getElementById('report-section').getBoundingClientRect();
       return { path: location.pathname, hash: location.hash, visible: section.bottom > 0 && section.top < innerHeight };
     })()`);
-    assert.deepEqual(contents, { path: '/legacy/', hash: '#report-section', visible: true });
+    assert.deepEqual(contents, { path: '/fixture.html', hash: '#report-section', visible: true });
     await realClick(main,'#cell-0 .slot-asset-view-popout');
     await wait(300);
     const preAssetTargets = await cdp.listTargets(debugPort);
@@ -247,7 +247,7 @@ async function run() {
     await asset.waitFor(`document.querySelector('#pentacle-popout-return')?.textContent.includes('Open Pentacle main window')`,{timeoutMs:5000});
     const openerLost = await asset.eval(`(() => ({returnHref:document.querySelector('#pentacle-popout-return')?.getAttribute('href'),
       bodyStillVisible:document.querySelector('#asset-popout-content')?.textContent.includes('Disposable report body for popout proof')}))()`);
-    assert.equal(openerLost.returnHref,'/legacy/');
+    assert.equal(openerLost.returnHref,'/fixture.html');
     assert.equal(openerLost.bodyStillVisible,true);
     const result={status:'PASS',source:require('node:child_process').execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),
       opened:{...opened,url:new URL(opened.url).pathname},docked,assetOpened,assetDocked,

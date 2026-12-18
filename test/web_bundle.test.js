@@ -5,21 +5,21 @@ const path = require('node:path');
 
 const {
   build, scriptSources, styleSources, EXTERNAL_CSS, EXTERNAL_SCRIPTS, BUNDLE_ANCHOR, OUT, RENDERER,
-} = require('../scripts/build-web.js');
+} = require('./e2e/lib/fixture_web.js');
 
 const INDEX_HTML = fs.readFileSync(path.join(RENDERER, 'index.html'), 'utf8');
 const ENTRY = fs.readFileSync(path.join(RENDERER, 'web_entry.js'), 'utf8');
 
 let built = false;
 async function ensureBuilt() {
-  if (!built) { await build(); built = true; }
+  if (!built) { await require('../scripts/build-web').build(); await build(); built = true; }
 }
 
 test('every script index.html loads is either external or in web_entry.js, in order', () => {
   const fromIndex = scriptSources(INDEX_HTML);
   const bundled = [...ENTRY.matchAll(/require\('\.\/([^']+)'\)/g)]
     .map((m) => m[1])
-    .filter((p) => p !== 'web_cc');
+    .filter((p) => p !== 'web_cc' && p !== 'browser_popouts');
 
   // The web page reproduces index.html's script list exactly: the prebuilt
   // browser-ready files stay <script src> tags, the rest are bundled, and the
@@ -36,7 +36,7 @@ test('every script index.html loads is either external or in web_entry.js, in or
 
 test('window.cc installs before app.js in the entry', () => {
   // app.js reads window.cc and window.HOST at module scope.
-  const ccAt = ENTRY.indexOf("require('./web_cc').installWebCc()");
+  const ccAt = ENTRY.indexOf("require('./web_cc').installWebCc(");
   const appAt = ENTRY.indexOf("require('./app.js')");
   assert.ok(ccAt >= 0, 'the entry must install window.cc');
   assert.ok(appAt > ccAt, 'app.js runs after window.cc exists');
@@ -55,9 +55,9 @@ test('the bundle has no runtime Electron or Node requires', async () => {
   assert.match(bundle, /__PENTACLE_CONFIG__/, 'the injected-config shim must be in the bundle');
 });
 
-test('web.html references only files served from the bundle directory', async () => {
+test('fixture.html references only files served from the bundle directory', async () => {
   await ensureBuilt();
-  const html = fs.readFileSync(path.join(OUT, 'web.html'), 'utf8');
+  const html = fs.readFileSync(path.join(OUT, 'fixture.html'), 'utf8');
   const icons = [...html.matchAll(/<link[^>]+rel="(?:icon|apple-touch-icon|manifest)"[^>]+href="([^"]+)"/g)]
     .map(([, href]) => href);
   const refs = [...scriptSources(html), ...styleSources(html), ...icons];
@@ -65,8 +65,8 @@ test('web.html references only files served from the bundle directory', async ()
   assert.doesNotMatch(html, /<base\b/i);
   assert.equal(icons.length, 3);
   for (const ref of refs) {
-    assert.match(ref, /^\/(?!\/)/, `web.html must use a root-relative URL for ${ref}`);
-    assert.ok(fs.existsSync(path.join(OUT, ref)), `web.html references a missing file: ${ref}`);
+    assert.match(ref, /^\/(?!\/)/, `fixture.html must use a root-relative URL for ${ref}`);
+    assert.ok(fs.existsSync(path.join(OUT, ref)), `fixture.html references a missing file: ${ref}`);
   }
   const pageScripts = scriptSources(html).map(ref => ref.slice(1));
   assert.deepEqual(pageScripts, [...Object.values(EXTERNAL_SCRIPTS), 'bundle.js'].filter((s2) => pageScripts.includes(s2)),
@@ -74,16 +74,16 @@ test('web.html references only files served from the bundle directory', async ()
   assert.equal(pageScripts[pageScripts.length - 1], 'bundle.js', 'the bundle runs last');
 });
 
-test('web.html carries the config injection point and keeps the desktop markup', async () => {
+test('fixture.html carries the config injection point and keeps the desktop markup', async () => {
   await ensureBuilt();
-  const html = fs.readFileSync(path.join(OUT, 'web.html'), 'utf8');
+  const html = fs.readFileSync(path.join(OUT, 'fixture.html'), 'utf8');
 
   assert.match(html, /<!--PENTACLE_CONFIG-->/);
   assert.ok(html.indexOf('<!--PENTACLE_CONFIG-->') < html.indexOf('<script src="/bundle.js">'),
     'the config must be injected before the bundle runs');
   // The page is derived from index.html, so the app's DOM must survive verbatim.
   for (const id of ['settings-btn', 'web-refresh-btn', 'settings-list', 'toast-container']) {
-    assert.ok(html.includes(`id="${id}"`), `web.html lost #${id} from index.html`);
+    assert.ok(html.includes(`id="${id}"`), `fixture.html lost #${id} from index.html`);
   }
 });
 

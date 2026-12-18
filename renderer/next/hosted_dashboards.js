@@ -8,9 +8,8 @@
 const catalogLoader = require('../dashboards/catalog_loader.js');
 
 const API_ROOT = '/dashboards/private-api/';
-// Host actions the new web can grant: the daemon asset reads. Boards that need
-// host context only the classic page supplies (household, lanes, navigation)
-// stay on /legacy/.
+// Only asset reads are available. Leave boards needing additional actions
+// in the catalog but out of the menu.
 const NEXT_ACTIONS = new Set(['assetList', 'assetGet']);
 const runsHere = board => board.kind === 'hosted-view' || (board.actions || []).every(action => NEXT_ACTIONS.has(action));
 

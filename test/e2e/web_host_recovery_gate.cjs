@@ -71,7 +71,7 @@ async function main() {
   });
   const startWeb = async () => {
     const f = fs.openSync(out + "/web.log", "a");
-    web = spawn(process.execPath, [ROOT + "/server", "--profile", out + "/client.cjs", "--bind", "127.0.0.1", "--port", String(webPort)], { cwd: ROOT, env, stdio: ["ignore", f, f] });
+    web = spawn(process.execPath, [ROOT + "/test/e2e/lib/fixture_web.js", "--profile", out + "/client.cjs", "--bind", "127.0.0.1", "--port", String(webPort)], { cwd: ROOT, env, stdio: ["ignore", f, f] });
     fs.closeSync(f);
     webPids.push(web.pid);
     await wait(async () => {
@@ -94,7 +94,8 @@ async function main() {
   const dom = () => page.eval(`({rows:[...document.querySelectorAll('#cell-0 .slot-chat-row.is-user')].map(e=>e.textContent),optimistic:window.PentacleChatStore.getState().optimisticSends,connected:window.PentacleChatStore.getState().connected,body:document.querySelector('#cell-0')?.innerText})`);
   let classification = "HARNESS_ERROR";
   try {
-    write("source.json", { head: execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim(), files: Object.fromEntries(["renderer/web_cc.js", "renderer/app.js", "renderer/src/chat_store_controller.ts", "renderer/src/chat_core_entry.ts", "main/chat_stream_client.js", "main/cc_handlers.js", "test/e2e/web_host_recovery_gate.cjs", "test/e2e/lib/web_host_recovery_fixture.py", "test/e2e/lib/web_gate_daemon.py", "renderer/dist/web/bundle.js", "renderer/dist/web/chat_core.bundle.js"].map((n) => [n, hash(fs.readFileSync(ROOT + "/" + n))])), harness_sha256: hash(fs.readFileSync(__filename)), kind, red });
+    await require("./lib/fixture_web").build();
+    write("source.json", { head: execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim(), files: Object.fromEntries(["renderer/web_cc.js", "renderer/app.js", "renderer/src/chat_store_controller.ts", "renderer/src/chat_core_entry.ts", "main/chat_stream_client.js", "main/cc_handlers.js", "test/e2e/web_host_recovery_gate.cjs", "test/e2e/lib/web_host_recovery_fixture.py", "test/e2e/lib/web_gate_daemon.py", "renderer/dist/web-fixture/bundle.js", "renderer/dist/web-fixture/chat_core.bundle.js"].map((n) => [n, hash(fs.readFileSync(ROOT + "/" + n))])), harness_sha256: hash(fs.readFileSync(__filename)), kind, red });
     fs.writeFileSync(out + "/native.jsonl", "");
     execFileSync(python, [wrapper, out, "--issue"], { cwd: ROOT, env });
     execFileSync(tmuxBin, ["new-session", "-d", "-s", "send-refusal-fixture", "-x", "180", "-y", "50", [python, fixture, "provider", out].map(quote).join(" ")], { env });
@@ -207,7 +208,7 @@ async function main() {
       down.on("close", () => up.terminate());
     });
     const debug = await getFreePort();
-    browser = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [...headlessChromeArgs(), "--disable-gpu", "--window-size=1600,1000", "--user-data-dir=" + out + "/chrome", "--remote-debugging-port=" + debug, "http://127.0.0.1:" + hproxy.address().port], { stdio: "ignore" });
+    browser = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [...headlessChromeArgs(), "--disable-gpu", "--window-size=1600,1000", "--user-data-dir=" + out + "/chrome", "--remote-debugging-port=" + debug, "http://127.0.0.1:" + hproxy.address().port + "/fixture.html"], { stdio: "ignore" });
     page = await cdp.connect(debug, { timeoutMs: 2e4 });
     await page.waitFor("window.PentacleChatStore?.getState().connected === true", { timeoutMs: 2e4 });
     await page.waitFor(`window.PentacleChatStore.getState().sessions.some(s=>s.stream_id===${JSON.stringify(stream)})`, { timeoutMs: 2e4 });
@@ -218,7 +219,7 @@ async function main() {
     write("urgent-path-observation.json", { exists: urgentExists, expected: false, actualDOM: true });
     assert.equal(urgentExists, false, 'operator urgency control is retired');
     const assets = await page.eval(`(async()=>{const o={};for(const f of ['bundle.js','chat_core.bundle.js']){const r=await fetch(f),h=await crypto.subtle.digest('SHA-256',await r.arrayBuffer());o[f]=Array.from(new Uint8Array(h)).map(x=>x.toString(16).padStart(2,'0')).join('');}return o})()`);
-    for (const [n, h] of Object.entries(assets)) assert.equal(h, hash(fs.readFileSync(ROOT + "/renderer/dist/web/" + n)));
+    for (const [n, h] of Object.entries(assets)) assert.equal(h, hash(fs.readFileSync(ROOT + "/renderer/dist/web-fixture/" + n)));
     write("served-assets.json", assets);
     classification = "PRODUCT_FAIL";
     if (kind === "urgent") {

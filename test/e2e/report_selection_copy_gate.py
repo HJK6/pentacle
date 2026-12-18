@@ -22,7 +22,7 @@ from selenium.webdriver.common.keys import Keys
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-WEB = ROOT / "renderer" / "dist" / "web"
+WEB = ROOT / "renderer" / "dist" / "web-fixture"
 TEXT = "Copy this exact report passage before it vanishes."
 SECOND = "Second block remains readable after comments."
 CONFIG = {"hostname": "local", "features": {"chatUi": True}, "agents": {}, "hosts": {}}
@@ -47,11 +47,11 @@ class CandidateHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path in ("/", "/web.html"):
-            html = (WEB / "web.html").read_bytes()
+        if self.path in ("/", "/fixture.html"):
+            html = (WEB / "fixture.html").read_bytes()
             marker = b"<!--PENTACLE_CONFIG-->"
             if marker not in html:
-                raise GateFailure("HARNESS_ERROR", "candidate web.html has no config placeholder")
+                raise GateFailure("HARNESS_ERROR", "candidate fixture.html has no config placeholder")
             injected = b"<script>window.__PENTACLE_CONFIG__=" + json.dumps(CONFIG).encode() + b";</script>"
             body = html.replace(marker, injected)
             self.send_response(200)
@@ -234,13 +234,14 @@ def main():
             bundle_url = urljoin(url if url.endswith("/") else url + "/", "bundle.js")
             bundle = urllib.request.urlopen(bundle_url, timeout=15).read()
         else:
-            if not (WEB / "web.html").is_file() or not (WEB / "bundle.js").is_file():
+            subprocess.run(["node", "test/e2e/lib/fixture_web.js", "--build"], cwd=ROOT, check=True)
+            if not (WEB / "fixture.html").is_file() or not (WEB / "bundle.js").is_file():
                 raise GateFailure("HARNESS_ERROR", "run npm run build:web before the browser gate")
             bundle = (WEB / "bundle.js").read_bytes()
             handler = functools.partial(CandidateHandler, directory=str(WEB))
             server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
             threading.Thread(target=server.serve_forever, daemon=True).start()
-            url = f"http://127.0.0.1:{server.server_port}/web.html"
+            url = f"http://127.0.0.1:{server.server_port}/fixture.html"
         verdict["url"] = url
         verdict["bundle_sha256"] = sha256(bundle)
         with tempfile.TemporaryDirectory(prefix="pentacle-report-chrome-") as profile:
