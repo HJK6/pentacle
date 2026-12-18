@@ -278,6 +278,24 @@ export function readMarkdownFence(lines: string[], index: number): {
   };
 }
 
+// Keep user prose literal and let transcript cleanup skip complete or streaming code.
+export function splitFencedText(text: string) {
+  if (!text.includes('```')) return [{ source: text, code: null }];
+  const lines = text.split('\n');
+  const parts: { source: string; code: string | null }[] = [];
+  let start = 0;
+  for (let i = 0; i < lines.length;) {
+    const fence = readMarkdownFence(lines, i);
+    if (!fence) { i++; continue; }
+    if (start < i) parts.push({ source: lines.slice(start, i).join('\n'), code: null });
+    parts.push({ source: lines.slice(i, fence.next).join('\n'), code: fence.block.text });
+    i = fence.next;
+    start = i;
+  }
+  if (start < lines.length) parts.push({ source: lines.slice(start).join('\n'), code: null });
+  return parts;
+}
+
 // Parse a prose chunk (possibly multi-line) into block tokens. The caller is
 // expected to have already stripped the chat-specific non-prose lines (tool
 // labels, tree-char logs, "Working (...)" noise, dividers) — markdown applies

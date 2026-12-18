@@ -210,12 +210,6 @@ function detailFor(name: StateName) {
       ).selectSessionDetail(streamId);
     }
     case 'markdown_code':
-      // NOTE: the shared core collapses FENCED code blocks to "[code hidden]" for
-      // ALL desktop transcript display (pentacleEventInterpreter.collapseCodeBlocks),
-      // so a ```fence``` never paints a panel in the live chat. The real desktop
-      // code affordance is INLINE code (`.slot-chat-md-icode`, mono on the cosmic
-      // code-panel token). The baseline shows both: themed inline code plus the
-      // honest "[code hidden]" collapse of a block — faithful to the product rule.
       return seed([
         userEvent('which helper builds the bevel path?'),
         assistEvent('Call the `bevelPath(w, h, b)` helper — it returns the SVG `d` string.\n\n```js\nfunction bevelPath(w, h, b) {\n  return "M0 0 H" + (w - b) + " V" + h + " Z";\n}\n```'),

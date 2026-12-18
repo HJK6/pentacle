@@ -19,7 +19,6 @@ import { laneUpdateFromEvent, type PentacleLaneUpdate } from './workLanes';
 import { parseDashboardLinkEvent, type DashboardLink } from './dashboardLinks';
 import {
   coalesceInterpretedEvents,
-  collapseCodeBlocks,
   findCoalescibleTerminalDividerIndex,
   interpretPentacleEvent,
   isTransientTranscriptNoise,
@@ -1349,7 +1348,8 @@ export function selectSafeSessionSummaryPreview(
   if (!session) return null;
 
   const fallbackSegments = splitProvenancedNotificationAnswerSummaryText(session);
-  const fallbackText = normalizedEventText(fallbackSegments?.answerText ?? session.last_text ?? '');
+  const summary = fallbackSegments?.answerText ?? session.last_text ?? '';
+  const fallbackText = summary.includes('```') ? summary : normalizedEventText(summary);
   const kind = session.last_kind || 'ASSIST';
   const event = {
     daemon_seq: -1,
@@ -1381,7 +1381,7 @@ export function selectSafeSessionSummaryPreview(
 
   return {
     key: `preview:${streamId}:${safeSummaryPreviewVersion(session)}`,
-    text: collapseCodeBlocks(displayText || fallbackText),
+    text: displayText || fallbackText,
     label: interpretation.label,
     tone: interpretation.tone,
     kind,
@@ -2085,7 +2085,7 @@ function buildSessionTranscriptRows(
       tone: fallbackSuffixInterpretation.tone,
       provider: String(session.provider || ''),
       source: '',
-      text: collapseCodeBlocks(fallbackSuffixDisplayText || fallbackSuffixEvent.text),
+      text: fallbackSuffixDisplayText || fallbackSuffixEvent.text,
       kind: fallbackKind,
       isUser: fallbackSuffixInterpretation.tone === 'user',
       eventCase: fallbackSuffixInterpretation.caseId,
