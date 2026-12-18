@@ -85,7 +85,10 @@ def validate_asset_payload(content_type: str, payload: Any) -> str:
                 raise AssetValidationError(f"report payload is not valid JSON: {exc}") from exc
         else:
             parsed = payload
-        _validate_report(parsed)
+        if isinstance(parsed, dict) and type(parsed.get("schema_version")) is int and parsed["schema_version"] == 2:
+            _validate_report_v2(parsed)
+        else:
+            _validate_report(parsed)
         normalized = json.dumps(parsed, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         _check_body_size(normalized)
         return normalized
@@ -313,6 +316,189 @@ def _validate_runs(runs: Any, path: str) -> None:
                 href = _require_string(run, "href", f"{run_path}.href")
                 if not (href.startswith("http://") or href.startswith("https://")):
                     _raise_path(f"{run_path}.href", "must start with http:// or https://")
+
+
+# Keep this validator self-contained. The standalone CLI installs this file too.
+_TAG_TONES = ("plain", "add", "change", "attention")
+
+
+def _object(value, path, keys):
+    if not isinstance(value, Mapping):
+        _raise_path(path, "must be an object")
+    _reject_unknown_keys(value, path, keys)
+    return value
+
+
+def _array(value, path, low=0, high=None):
+    if not isinstance(value, list) or len(value) < low or (high is not None and len(value) > high):
+        _raise_path(path, f"expected a list of {low} to {high or 'unlimited'} items")
+    return value
+
+
+def _bounded_text(value, path, limit):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit:
+        _raise_path(path, f"expected 1 to {limit} characters")
+
+
+def _enum(value, path, choices):
+    if value not in choices:
+        _raise_path(path, "expected one of " + ", ".join(choices))
+
+
+def _boolean(obj, field, path):
+    if field in obj and not isinstance(obj[field], bool):
+        _raise_path(f"{path}.{field}", "must be a boolean")
+
+
+def _number(value, path, low=-10**12, high=10**12):
+    if type(value) not in (int, float) or not low <= value <= high:
+        _raise_path(path, f"expected a finite number in [{low}, {high}]")
+    return value
+
+
+def _validate_report_v2(doc):
+    _reject_unknown_keys(doc, "$", {"schema_version", "title", "intro", "sections"})
+    _require_string(doc, "title", "$.title")
+    seen = {"intro"}
+
+    def blocks(items, path, section):
+        for index, item in enumerate(_array(items, path)):
+            _validate_block_v2(item, f"{path}[{index}]", seen, section)
+
+    intro = doc.get("intro", [])
+    blocks(intro, "$.intro", "intro")
+    for index, section in enumerate(_array(doc.get("sections"), "$.sections", 0 if intro else 1)):
+        path = f"$.sections[{index}]"
+        if isinstance(section, Mapping) and "status" in section:
+            _raise_path(path + ".status", "unknown key for $.schema_version 2, remove the version 1 status")
+        _object(section, path, {"id", "title", "summary", "group", "tag", "tone", "detail",
+                                "needs_decision", "blocks"})
+        sid = _require_stable_id(section, path, seen)
+        _require_string(section, "title", f"{path}.title")
+        for key, limit in (("summary", 160), ("group", 40), ("tag", 16), ("detail", 48)):
+            if key in section:
+                _bounded_text(section[key], f"{path}.{key}", limit)
+        for key in ("tone", "detail"):
+            if key in section and "tag" not in section:
+                _raise_path(f"{path}.{key}", "requires tag")
+        _enum(section.get("tone", "plain"), f"{path}.tone", _TAG_TONES)
+        _boolean(section, "needs_decision", path)
+        blocks(section.get("blocks"), f"{path}.blocks", sid)
+
+
+def _validate_block_v2(block, path, seen, sid):
+    try:
+        _check_block_v2(block, path, seen, sid)
+    except TypeError as exc:
+        # Legacy run enums use set membership and reject arrays/objects as
+        # unhashable. Preserve the old validator but give v2 clients the path.
+        _raise_path(path, f"invalid field type: {exc}")
+
+
+def _check_block_v2(block, path, seen, sid):
+    if not isinstance(block, Mapping):
+        _raise_path(path, "must be an object")
+    kind = block.get("type")
+    if kind in ("para", "list", "callout"):
+        if kind == "callout" and not isinstance(block.get("kind", "info"), str):
+            _raise_path(f"{path}.kind", "expected a callout kind")
+        _validate_report_block(block, path=path, seen_ids=seen, section_id=sid)
+        return
+    _require_stable_id(block, path, seen)
+    if block.get("section_id", sid) != sid:
+        _raise_path(f"{path}.section_id", "must match containing section id")
+    common = {"id", "type", "section_id"}
+    if kind == "table":
+        _reject_unknown_keys(block, path, common | {"columns", "column_types", "rows"})
+        columns = _array(block.get("columns"), f"{path}.columns", 1)
+        for i, col in enumerate(columns):
+            if not isinstance(col, str) or not col.strip():
+                _raise_path(f"{path}.columns[{i}]", "expected a column name")
+        types = _array(block.get("column_types", ["text"] * len(columns)), f"{path}.column_types",
+                       len(columns), len(columns))
+        for i, cell_type in enumerate(types):
+            _enum(cell_type, f"{path}.column_types[{i}]", ("text", "number", "bar", "status"))
+        for i, row in enumerate(_array(block.get("rows"), f"{path}.rows")):
+            row_path = f"{path}.rows[{i}]"
+            _array(row, row_path, len(columns), len(columns))
+            for j, (cell, cell_type) in enumerate(zip(row, types)):
+                p = f"{row_path}[{j}]"
+                if cell_type == "text":
+                    _validate_runs(cell, p)
+                elif cell is None:
+                    continue
+                elif cell_type == "status":
+                    _object(cell, p, {"text", "tone"})
+                    _bounded_text(cell.get("text"), p + ".text", 16)
+                    _enum(cell.get("tone", "plain"), p + ".tone", _TAG_TONES)
+                else:
+                    _number(cell, p, 0 if cell_type == "bar" else -10**12)
+    elif kind == "stats":
+        _reject_unknown_keys(block, path, common | {"items"})
+        for i, item in enumerate(_array(block.get("items"), path + ".items", 1, 6)):
+            p = f"{path}.items[{i}]"
+            _object(item, p, {"label", "value", "delta", "delta_tone"})
+            _bounded_text(item.get("label"), p + ".label", 60)
+            _bounded_text(item.get("value"), p + ".value", 12)
+            if "delta" in item:
+                _bounded_text(item["delta"], p + ".delta", 8)
+            elif "delta_tone" in item:
+                _raise_path(p + ".delta_tone", "requires delta")
+            _enum(item.get("delta_tone", "plain"), p + ".delta_tone", ("plain", "up", "down"))
+    elif kind == "change":
+        _reject_unknown_keys(block, path, common | {"label", "from", "to"})
+        for key, limit in (("label", 24), ("from", 160), ("to", 160)):
+            if key in block or key == "to":
+                _bounded_text(block.get(key), f"{path}.{key}", limit)
+    elif kind == "facts":
+        _reject_unknown_keys(block, path, common | {"rows"})
+        for i, row in enumerate(_array(block.get("rows"), path + ".rows", 1, 12)):
+            p = f"{path}.rows[{i}]"
+            _object(row, p, {"label", "runs"})
+            _bounded_text(row.get("label"), p + ".label", 24)
+            _validate_runs(row.get("runs"), p + ".runs")
+    elif kind == "chart":
+        _validate_chart(block, path, common | {"kind", "title", "unit"})
+    else:
+        _raise_path(path + ".type", "unknown block type")
+
+
+def _validate_chart(block, path, common):
+    kind = block.get("kind")
+    _enum(kind, path + ".kind", ("line", "bar", "split"))
+    _bounded_text(block.get("title"), path + ".title", 80)
+    if "unit" in block:
+        _bounded_text(block["unit"], path + ".unit", 8)
+    if kind == "line":
+        _reject_unknown_keys(block, path, common | {"labels", "series", "marks"})
+        labels = _array(block.get("labels"), path + ".labels", 2, 24)
+        for i, label in enumerate(labels):
+            _bounded_text(label, f"{path}.labels[{i}]", 16)
+        for i, series in enumerate(_array(block.get("series"), path + ".series", 1, 4)):
+            p = f"{path}.series[{i}]"
+            _object(series, p, {"name", "values"})
+            _bounded_text(series.get("name"), p + ".name", 24)
+            values = _array(series.get("values"), p + ".values", len(labels), len(labels))
+            for j, value in enumerate(values):
+                _number(value, f"{p}.values[{j}]")
+        for i, mark in enumerate(_array(block.get("marks", []), path + ".marks", 0, 2)):
+            p = f"{path}.marks[{i}]"
+            _object(mark, p, {"at", "text"})
+            _number(mark.get("at"), p + ".at", 0, len(labels) - 1)
+            _bounded_text(mark.get("text"), p + ".text", 40)
+    else:
+        bar = kind == "bar"
+        key, low, high, limit = ("rows", 1, 12, 40) if bar else ("parts", 2, 6, 24)
+        _reject_unknown_keys(block, path, common | ({"rows", "show_percent"} if bar else {"parts"}))
+        _boolean(block, "show_percent", path)
+        total = 0
+        for i, row in enumerate(_array(block.get(key), f"{path}.{key}", low, high)):
+            p = f"{path}.{key}[{i}]"
+            _object(row, p, {"label", "value"})
+            _bounded_text(row.get("label"), p + ".label", limit)
+            total += _number(row.get("value"), p + ".value", 0)
+        if not bar and not total:
+            _raise_path(path + ".parts", "sum must be positive")
 
 
 def key_format_width(key_format: Any) -> int:

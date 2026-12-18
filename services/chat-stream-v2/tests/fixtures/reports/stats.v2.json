@@ -1,0 +1,24 @@
+{
+  "schema_version": 2,
+  "title": "Capacity",
+  "sections": [
+    {
+      "id": "pool",
+      "title": "Workers",
+      "blocks": [
+        {
+          "id": "totals",
+          "type": "stats",
+          "items": [
+            {
+              "label": "Jobs",
+              "value": "42",
+              "delta": "+2",
+              "delta_tone": "up"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

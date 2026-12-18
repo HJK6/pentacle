@@ -1,0 +1,19 @@
+{
+  "schema_version": 2,
+  "title": "Capacity",
+  "intro": [
+    {
+      "id": "totals",
+      "type": "stats",
+      "items": [
+        {
+          "label": "Jobs",
+          "value": "42",
+          "delta": "+2",
+          "delta_tone": "up"
+        }
+      ]
+    }
+  ],
+  "sections": []
+}

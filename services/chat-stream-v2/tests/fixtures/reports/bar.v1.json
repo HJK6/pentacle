@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "columns": [
+            "Load",
+            "Value"
+          ],
+          "id": "load",
+          "rows": [
+            [
+              [
+                "Build"
+              ],
+              [
+                "12"
+              ]
+            ]
+          ],
+          "type": "table"
+        }
+      ],
+      "id": "pool",
+      "status": "reference",
+      "title": "Workers"
+    }
+  ],
+  "title": "Capacity"
+}

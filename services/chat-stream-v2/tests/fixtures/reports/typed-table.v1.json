@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "columns": [
+            "Pool",
+            "Jobs",
+            "Seconds",
+            "State"
+          ],
+          "id": "rates",
+          "rows": [
+            [
+              [
+                "East"
+              ],
+              [
+                "42"
+              ],
+              [
+                "6"
+              ],
+              [
+                "Busy"
+              ]
+            ],
+            [
+              [
+                "West"
+              ],
+              [],
+              [],
+              []
+            ]
+          ],
+          "type": "table"
+        }
+      ],
+      "id": "pool",
+      "status": "reference",
+      "title": "Workers"
+    }
+  ],
+  "title": "Capacity"
+}

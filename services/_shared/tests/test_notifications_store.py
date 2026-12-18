@@ -506,6 +506,15 @@ def test_agent_question_answer_rejects_non_string_note(store):
     assert store.get_agent_question("q-store")["answer"] is None
 
 
+def test_report_preflight_without_normalized_answer_cannot_commit(store):
+    question = _create_store_question(store)
+    nid = question["notification_id"]
+    with pytest.raises(InvalidNotification, match="preflight"):
+        store.resolve_notification(nid, action_kind="resolved", by="operator", report_preflight=True)
+    assert store.get_notification(nid)["state"] == STATE_OPEN
+    assert store.get_agent_question(question["question_id"])["state"] == "open"
+
+
 def test_agent_question_resolved_notification_cascades_to_dismissed(store):
     question = _create_store_question(store, question_id="q-dismiss")
 

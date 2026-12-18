@@ -18,7 +18,7 @@ Adaptations at the two seams the reuse map allows:
     rides `comms.tell` (v2's one injection path) best-effort. The delete
     `audit_id` is synthesized (no lifecycle_audit subsystem in v2).
 
-Wire shapes (types + fields + error vocabulary) are byte-identical - verified
+Version 1 wire shapes (types + fields + error vocabulary) are byte-identical - verified
 against the `agent-orch asset` CLI (publish/list/get/comments/comments resolve/
 health) and the Pentacle review tab (asset.get/comments.list/read.set/review.set
 /comment.* + the asset.update / asset.removed pushes).
@@ -31,6 +31,7 @@ import functools
 import json
 import logging
 import re
+import sqlite3
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -50,6 +51,8 @@ from _shared.assets_store import (
     normalize_asset_identity,
 )
 
+from _shared import report_review as review
+from _shared.notifications_store import NotificationResolutionInProgress
 import report_producer
 
 log = logging.getLogger("chat_streamd_v2.assets")
@@ -86,6 +89,9 @@ class Assets:
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asset-store")
         self._store: AssetStore | None = None
         self._ready = asyncio.Event()
+        # No publication can cross a review's read, card check and store operation.
+        self._review_lock = asyncio.Lock()
+        self._delivery_lock = asyncio.Lock()
 
     async def start(self) -> None:
         self._store = await self._run(AssetStore, self._db_path)
@@ -115,7 +121,7 @@ class Assets:
     def wire_handlers(self) -> dict[str, Callable[[dict[str, Any]], Awaitable[Any]]]:
         verbs = ("publish", "get", "list", "health", "delete", "read.set", "review.set",
                  "comment.add", "comment.edit", "comment.delete", "comment.resolve",
-                 "comments.list", "comments.send_to_chat")
+                 "comments.list", "comments.send_to_chat", "review.get", "section.accept", "review.submit")
         return {**{f"asset.{v}": self.asset for v in verbs},
                 "dashboard.add": self.dashboard, "dashboard.remove": self.dashboard,
                 "dashboard.owner.transfer": self.transfer_catalog_owner}
@@ -304,12 +310,14 @@ class Assets:
         verb = str(msg.get("type") or "")
         try:
             await self._await_ready()
-            handler = getattr(self, "_" + verb.replace(".", "_"), None)
-            if handler is None:
-                return self._error(request_id, "asset_unknown_command", command=verb)
-            return await handler(msg, request_id)
+            if verb in ("asset.health", "asset.list", "asset.read.set"):
+                return await getattr(self, "_" + verb.replace(".", "_"))(msg, request_id)
+            async with self._review_lock:
+                return await self._dispatch_asset(msg, request_id, verb)
         except asyncio.TimeoutError:
             return self._error(request_id, "asset_store_not_ready")
+        except review.ReviewError as exc:
+            return self._error(request_id, str(exc), **exc.fields)
         except AssetBodyTooLarge as exc:
             return self._error(request_id, "asset_body_too_large", message=str(exc))
         except AssetNotFound:
@@ -329,6 +337,115 @@ class Assets:
         except Exception:  # noqa: BLE001 - every asset RPC must settle with a typed error
             log.exception("asset RPC failed before reply verb=%s", verb)
             return self._error(request_id, "asset_store_error")
+
+    @staticmethod
+    def _operator(msg):
+        auth = msg.get("_auth_context") or {}
+        return auth.get("operator_authenticated") is True and auth.get("operator_authority_source") != "stream_token"
+
+    async def _dispatch_asset(self, msg, request_id, verb):
+        handler = getattr(self, "_" + verb.replace(".", "_"), None)
+        if handler is None and verb not in {"asset.review.get", "asset.section.accept", "asset.review.submit"}:
+            return self._error(request_id, "asset_unknown_command", command=verb)
+        if verb == "asset.delete":
+            return await handler(msg, request_id)
+        if verb in ("asset.publish", "asset.get"):
+            reply = await handler(msg, request_id)
+            asset = reply["asset"]
+            doc = await self._run(review.document, asset)
+            if type(msg.get("report_schema")) is int and msg["report_schema"] == 2:
+                if verb == "asset.get" and asset["content_type"] == "report":
+                    log.info("report_schema=2 client_name=%r client_build=%r",
+                             str(msg.get("client_name", ""))[:64], str(msg.get("client_build", ""))[:64])
+                    if doc and self._operator(msg):
+                        reply["review"] = await self._call("review_snapshot", record=asset, operator=True)
+            elif doc:
+                reply["asset"] = dict(asset, body=await self._run(review.project, doc))
+                reply["body_projected"] = True
+            return reply
+
+        operator = self._operator(msg)
+        ok = {"type": verb + ".ok", "request_id": request_id}
+        if verb == "asset.review.submit" and operator and isinstance(msg.get("submit_id"), str):
+            target = self._target_session_key(msg, required=True)
+            prior = await self._call("submit_replay", msg=dict(msg, stream_id=target["stream_id"],
+                                                               asset_id=_asset_id(msg)))
+            if prior:
+                return {**ok, **prior}
+        record = await self._require_record(msg)
+        if not await self._run(review.document, record):
+            if (verb in ("asset.review.get", "asset.review.submit", "asset.section.accept")
+                    or (verb == "asset.comment.add" and msg.get("parent_comment_id") and not msg.get("block_id"))):
+                return self._error(request_id, "report_version_1", message="use asset comments for version 1")
+            return await handler(msg, request_id, record)
+
+        if verb == "asset.review.get":
+            return dict(ok, review=await self._call("review_snapshot", record=record, operator=operator))
+        if verb == "asset.comments.list":
+            rows = await self._call("review_comments", record=record, operator=operator,
+                                    unresolved=bool(msg.get("unresolved")))
+            return dict(ok, session_key=self._record_key(record), asset=asset_metadata(record), comments=rows)
+        if verb in ("asset.comments.send_to_chat", "asset.review.set"):
+            raise review.ReviewError("report_needs_new_client")
+        if not operator and (verb in ("asset.section.accept", "asset.review.submit")
+                             or (verb == "asset.comment.add" and not msg.get("parent_comment_id"))):
+            raise review.ReviewError("review_operator_only")
+        actor = "operator" if operator else msg["_auth_context"]["stream_id"]
+        await self.recover_submits(record)
+        question = None
+        if operator:
+            review.check_revision(record, msg)
+            if self.notify:
+                question = await self.notify.open_report_question(record["stream_id"], record["asset_id"])
+            if (not question or question["envelope"]["card"]["report"]["revision"] != record["revision"]
+                    or (verb == "asset.review.submit" and msg.get("question_id") != question["question_id"])):
+                raise review.ReviewError("report_card_missing")
+        if verb == "asset.review.submit":
+            if not isinstance(msg.get("submit_id"), str) or not msg["submit_id"].strip():
+                raise review.ReviewError("asset_invalid", message="submit_id is required")
+            failure = await self.notify.check_report_submit(msg, question)
+            if failure:
+                return self._error(request_id, failure["error_code"], message=failure.get("message", ""))
+        result = await self._call("review_write", record=record, actor=actor, msg=msg, question=question)
+        await self._broadcast_update(record)
+        if verb == "asset.review.submit":
+            await self._deliver_submit(result)
+            result = result["result"]
+        return {**ok, **result}
+
+    async def recover_submits(self, record=None):
+        for pending in await self._call("pending_submits", record=record):
+            try:
+                await self._deliver_submit(pending)
+            except Exception:
+                if record is not None:
+                    raise
+                # A transient failure must not prevent other rows from starting.
+                log.exception("report Submit delivery pending until next review write")
+
+    async def _deliver_submit(self, receipt):
+        async with self._delivery_lock:
+            submit_id = receipt["result"]["submit_id"]
+            # An older answer and recovery can both queue the same receipt.
+            if not await self._call("submit_pending", submit_id=submit_id):
+                return
+            try:
+                status = await self.notify.deliver_report_submit(receipt)
+            except (ConnectionError, TimeoutError, BlockingIOError, InterruptedError, NotificationResolutionInProgress):
+                raise
+            except Exception as exc:
+                if isinstance(exc, sqlite3.OperationalError) and getattr(exc, "sqlite_errorcode", 0) & 255 in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL,
+                ):
+                    raise
+                if receipt["result"]["left"] or not await self._call("record_submit_failure", submit_id=submit_id):
+                    raise
+                log.error("final Submit delivery failed submit_id=%r error=%s", submit_id, type(exc).__name__)
+                return
+            await self._call("finish_submit", submit_id=submit_id, status=status)
+
+    def answer_guard(self, report):
+        self._store.guard_answer(report)
 
     async def _asset_publish(self, msg: dict, request_id: str) -> dict:
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
@@ -563,8 +680,7 @@ class Assets:
         return {"type": "asset.delete.ok", "request_id": request_id,
                 "asset_id": record["asset_id"], "audit_id": uuid.uuid4().hex}
 
-    async def _asset_comment_add(self, msg: dict, request_id: str) -> dict:
-        record = await self._require_record(msg)
+    async def _asset_comment_add(self, msg: dict, request_id: str, record: dict) -> dict:
         run_index = msg.get("run_index")
         comment = await self._call(
             "add_comment", host=record["host"], session_name=record["session_name"],
@@ -577,24 +693,21 @@ class Assets:
         await self._broadcast_update(record)
         return {"type": "asset.comment.add.ok", "request_id": request_id, "comment": comment}
 
-    async def _asset_comment_edit(self, msg: dict, request_id: str) -> dict:
-        record = await self._require_record(msg)
+    async def _asset_comment_edit(self, msg: dict, request_id: str, record: dict) -> dict:
         comment = await self._call("edit_comment", comment_id=str(msg.get("comment_id") or ""),
                                    body=str(msg.get("body") or ""), host=record["host"],
                                    session_name=record["session_name"], asset_id=record["asset_id"])
         await self._broadcast_update(record)
         return {"type": "asset.comment.edit.ok", "request_id": request_id, "comment": comment}
 
-    async def _asset_comment_delete(self, msg: dict, request_id: str) -> dict:
-        record = await self._require_record(msg)
+    async def _asset_comment_delete(self, msg: dict, request_id: str, record: dict) -> dict:
         comment = await self._call("delete_comment", comment_id=str(msg.get("comment_id") or ""),
                                    host=record["host"], session_name=record["session_name"],
                                    asset_id=record["asset_id"])
         await self._broadcast_update(record)
         return {"type": "asset.comment.delete.ok", "request_id": request_id, "comment": comment}
 
-    async def _asset_comment_resolve(self, msg: dict, request_id: str) -> dict:
-        record = await self._require_record(msg)
+    async def _asset_comment_resolve(self, msg: dict, request_id: str, record: dict) -> dict:
         comment = await self._call(
             "resolve_comment", comment_id=str(msg.get("comment_id") or ""),
             resolved=msg.get("resolved") is not False,
@@ -605,8 +718,7 @@ class Assets:
         await self._broadcast_update(record)
         return {"type": "asset.comment.resolve.ok", "request_id": request_id, "comment": comment}
 
-    async def _asset_comments_list(self, msg: dict, request_id: str) -> dict:
-        record = await self._require_record(msg)
+    async def _asset_comments_list(self, msg: dict, request_id: str, record: dict) -> dict:
         comments = await self._call("list_comments", host=record["host"], session_name=record["session_name"],
                                     asset_id=record["asset_id"], unresolved_only=bool(msg.get("unresolved")))
         return {"type": "asset.comments.list.ok", "request_id": request_id,
@@ -621,8 +733,7 @@ class Assets:
         await self._broadcast_update(updated)
         return {"type": "asset.read.set.ok", "request_id": request_id, "asset": asset_metadata(updated)}
 
-    async def _asset_review_set(self, msg: dict, request_id: str) -> dict:
-        record = await self._require_record(msg)
+    async def _asset_review_set(self, msg: dict, request_id: str, record: dict) -> dict:
         review_status = str(msg.get("review_status") or msg.get("status") or "")
         updated = await self._call("set_review_status", host=record["host"], session_name=record["session_name"],
                                    asset_id=record["asset_id"], review_status=review_status)
@@ -634,8 +745,7 @@ class Assets:
         await self._broadcast_update(updated)
         return reply
 
-    async def _asset_comments_send_to_chat(self, msg: dict, request_id: str) -> dict:
-        record = await self._require_record(msg)
+    async def _asset_comments_send_to_chat(self, msg: dict, request_id: str, record: dict) -> dict:
         updated = await self._call("set_review_status", host=record["host"], session_name=record["session_name"],
                                    asset_id=record["asset_id"], review_status="changes_requested")
         unresolved = await self._call("list_comments", host=record["host"], session_name=record["session_name"],
@@ -683,12 +793,16 @@ class Assets:
         # request carried a bad stream token. Its scope is nevertheless exact:
         # knowing an asset id never permits newest-row fallback.
         if operator_authenticated:
-            target = self._target_session_key(msg, required=True)
+            target = self._target_session_key(msg, required=self._operator(msg))
             records = await self._call("find_assets_by_id", asset_id=asset_id)
-            for record in records:
-                if self._record_in_session(record, target):
-                    return record
-            raise AssetNotFound(asset_id)
+            if target:
+                for record in records:
+                    if self._record_in_session(record, target):
+                        if self._operator(msg) or not review.document(record):
+                            return record
+                        break
+                else:
+                    raise AssetNotFound(asset_id)
 
         # Only the server-derived token owner is authority. Wire claims and
         # message spec ids are deliberately absent from this decision.
