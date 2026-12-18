@@ -177,6 +177,31 @@ def test_checkpoint_rejects_identity_target_and_membership_changes(board, monkey
     assert result["facts"] is None
 
 
+@pytest.mark.parametrize("status", ["in_progress", "backlog", "analysis", "new_bucket"])
+def test_checkpoint_rejects_duplicate_with_stable_directory_times(board, monkeypatch, status):
+    from .test_spec_identity_snapshot import alias_file_timestamps
+
+    root, target, _ = board
+    work = root / "work"
+    bucket = work / status
+    if status == "backlog":
+        bucket.mkdir()  # Already scanned, but empty.
+    alias_file_timestamps(work, monkeypatch)
+    if bucket.exists():
+        alias_file_timestamps(bucket, monkeypatch)
+
+    def publish():
+        duplicate = bucket / "fixture__duplicate"
+        duplicate.mkdir(parents=True)
+        (duplicate / "spec.md").write_text(SPEC)
+
+    applied = during_scan(monkeypatch, target, publish)
+    result = work_checkpoint(TARGET_ID, root=root)
+    assert applied == [True]
+    assert result["state"] == "unverifiable", result
+    assert result["facts"] is None
+
+
 @pytest.mark.parametrize("identity", [TARGET_ID, "fixture__target"])
 def test_preexisting_duplicate_or_declared_alias_is_unverifiable(board, identity):
     root, _target, other = board

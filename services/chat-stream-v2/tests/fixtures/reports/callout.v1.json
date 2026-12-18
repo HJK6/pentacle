@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "id": "c",
+          "kind": "warn",
+          "runs": [
+            "Capacity"
+          ],
+          "title": "Note",
+          "type": "callout"
+        }
+      ],
+      "id": "pool",
+      "status": "reference",
+      "title": "Workers"
+    }
+  ],
+  "title": "Capacity"
+}

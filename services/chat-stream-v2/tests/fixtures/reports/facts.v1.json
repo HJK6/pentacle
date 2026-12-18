@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "columns": [
+            "Item",
+            "Value"
+          ],
+          "id": "notes",
+          "rows": [
+            [
+              [
+                "Owner"
+              ],
+              [
+                "Build team"
+              ]
+            ]
+          ],
+          "type": "table"
+        }
+      ],
+      "id": "pool",
+      "status": "reference",
+      "title": "Workers"
+    }
+  ],
+  "title": "Capacity"
+}

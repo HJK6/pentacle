@@ -730,6 +730,7 @@ const SCENARIOS = [
   ['next-scroll-focus', require('./next_scenarios').scrollAndFocus],
   ['next-new-chat-parity', require('./next_scenarios').newChatParity],
   ['next-restricted-default-account', require('./next_scenarios').restrictedDefaultAccount],
+  ['design-retention', require('../design_retention_probe.cjs').scenario],
   ['closed-chat-slot', closedChatSlot],
   // Host-restart walk runs LAST: it tears the host process (and briefly the
   // daemon) down, so it must not disturb the deterministic scenarios above.
