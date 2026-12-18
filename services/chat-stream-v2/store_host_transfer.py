@@ -465,7 +465,9 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
     # Current custody is mutable; original intent, decisions and reports remain
     # unchanged. The journal explains every exact-generation substitution.
     from work_owed import move_disposition_custody_conn
+    from thread_leads import follow_seat
     move_disposition_custody_conn(conn, sid, gen, target, tgen)
+    follow_seat(conn, sid, gen, target, tgen)
     for key,gkey in (('bound_stream_id','bound_generation'),('visible_chat_stream_id','visible_chat_generation')):
         conn.execute(f'''UPDATE v2_assistant_composite_lanes SET {key}=?,{gkey}=?,version=version+1,updated_at=?
             WHERE {key}=? AND {gkey}=?''',(target,tgen,stamp(),sid,gen))
