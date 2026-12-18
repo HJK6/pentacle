@@ -13,10 +13,12 @@ Classification: PASS, PRODUCT_FAIL (the daemon violated a target), HARNESS_ERROR
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -24,7 +26,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -377,35 +379,46 @@ def cell_env(root: Path, evidence: Path) -> Iterator[Cell]:
     control = root / "control"
     control.mkdir(exist_ok=True)
     namespace = TmuxNamespace(root)
-    daemon_holder: list[RestartDaemon] = []
     spawn_cwd = (root / "seats").resolve()
     transcript_dir = root / ".claude" / "projects" / slugify_cwd(str(spawn_cwd))
     namespace._env.update({
         "RESTART_STUB_CONTROL": str(control),
         "RESTART_STUB_TRANSCRIPT_DIR": str(transcript_dir),
     })
-    namespace.start()
-    wrapper = tmux_blocking_wrapper(root, namespace.socket, namespace.real_tmux, control)
-    daemon = RestartDaemon(root, namespace, wrapper)
-    daemon_holder.append(daemon)
-    cell = Cell(root, namespace, daemon, control, transcript_dir, evidence)
+    # As in the contract tier, a direct TERM to the runner unwinds the cell like Ctrl-C.
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
-        yield cell
+        with ExitStack() as stack:
+            # Every stub exits once this lease is released: last in teardown, or by
+            # the kernel when the harness is killed outright (SIGKILL, tree kill).
+            lease = stack.enter_context(open(control / "stub.lease", "w"))
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            namespace.start()
+            stack.callback(namespace.kill_server)
+            wrapper = tmux_blocking_wrapper(root, namespace.socket, namespace.real_tmux, control)
+            daemon = RestartDaemon(root, namespace, wrapper)
+            cell = Cell(root, namespace, daemon, control, transcript_dir, evidence)
+
+            def keep_log() -> None:
+                try:
+                    if daemon.logpath.exists():
+                        shutil.copy(daemon.logpath, evidence / "daemon.log")
+                except OSError:
+                    pass
+
+            def stop() -> None:
+                (control / "block_new_session").unlink(missing_ok=True)
+                cell.release()
+                if daemon.alive():
+                    daemon.stop(signal.SIGTERM)
+
+            # Callbacks run in reverse and each runs even if a later one raised.
+            stack.callback(keep_log)
+            stack.callback(daemon.kill_quiet)
+            stack.callback(stop)
+            yield cell
     finally:
-        try:
-            (control / "block_new_session").unlink(missing_ok=True)
-            cell.release()
-            if daemon.alive():
-                daemon.stop(signal.SIGTERM)
-        finally:
-            daemon.kill_quiet()
-            try:
-                import shutil
-                if daemon.logpath.exists():
-                    shutil.copy(daemon.logpath, evidence / "daemon.log")
-            except OSError:
-                pass
-            namespace.kill_server()
+        signal.signal(signal.SIGTERM, previous)
 
 
 def wait_for(predicate: Callable[[], Any], timeout: float, interval: float = 0.02) -> Any:
