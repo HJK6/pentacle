@@ -288,36 +288,61 @@ in the revision it selects. `record --library` and plain `finalize` record none.
 A revision written before this field is read the earlier way, deriving each date
 from whichever ancestors are still retained; after pruning such a kept rollback
 target can show later dates than it did before. That holds only until a project
-has N revisions from this tool.
+has enough verified revisions from this tool to fill its history.
 
 ```sh
-node scripts/design-library.cjs prune --library /private/design-library \
-  --project example [--keep 3] [--apply yes]
+node scripts/design-library.cjs prune --library /private/design-library --project example
+node scripts/design-library.cjs prune --library /private/design-library --all-projects
 ```
 
-`prune` keeps the last N distinct selections whose revision folder exists,
-verifies and is complete (default 3, at least 2, so a reader's previous verified
-selection survives a sync window). It reads the selection order from the
-project's history pointer files in timestamp order, then `current.json`, and
-walks it from the end; the selected revision is first. For publish A, B, C, roll
-back to A, publish D, the order is A, B, C, A, D and N=3 keeps D, A, C and removes
-B. Only complete, verifying revisions that appear in that order are removed;
-incomplete drafts, revisions that do not verify and revisions never selected
-stay. Without `--apply yes` it prints the removal set and its byte total and
-changes nothing. With it each folder is renamed into
-`.design-library-pruned/` beside the library root, outside the synchronized
-tree, and deleted there. History pointer files stay; `rollback` to a pruned
-revision fails saying so. It refuses when the selected revision has no
-`design_changes`, when the project has a sync conflict, or when the selection
-does not verify.
+Both commands preview the changes. Inspect the history, review originals,
+review iterations, removal reasons and bytes before adding `--apply yes`.
+The all-projects form prints one JSON line per project and continues after
+a refusal. Only the writer should apply a prune. It moves removed revisions
+to `.design-library-pruned/` outside the sync tree and deletes them there.
+History pointers stay. A rollback cannot restore deleted files.
 
-`publish` prunes the project the same way, only after it has selected a new
-revision and read it back verified; a publish that returns `reused` or
-`incomplete` prunes nothing. `--keep N` sets the count and `--keep all` skips
-pruning. A refused prune is reported in the result's `pruned.refused` without
-failing the publish. Deploy every web build that serves the library before the
-first publish with this tool, because older readers derive board dates from
-retained ancestors and would show moved dates.
+Each project keeps the **three most recent distinct selections** outside
+review holds. The selected revision always stays. The order comes from the
+timestamped history pointers followed by `current.json`. For A, B, C, a
+rollback to A and a publish of D, history keeps D, A and C. Only complete,
+verified revisions that have been selected can be removed. Drafts, damaged
+and never-selected revisions stay. A sync conflict, an unverified selection
+or missing board change dates prevents pruning.
+
+A design review also protects the selection immediately before the first
+reviewed revision and the three latest distinct reviewed revisions across
+all active boards in this project. Those holds use no history slots. The
+original follows the selection in effect at the first ask, including any
+rollback. An unreadable predecessor gives no original. Ask promptly after
+publishing. A hold cannot recover a revision already pruned.
+
+Approval ends a board's review. Feedback, dismissal and expiry leave 72 hours
+after the last ask or closure to continue. An open question, including one
+in Later, keeps the run active. Only asks from the last 30 days participate.
+Report reviews are separate. Each prune reads `agent-orch prompt list --limit
+2000` once with a ten-second timeout. A failed read, malformed design review
+or full page that does not reach beyond 34 days refuses pruning. Held
+questions do not count toward that limit.
+
+`publish` applies the rule after verifying a new selection. A reused or
+incomplete publish leaves cleanup to the next run. A refusal appears in
+`pruned.refused` and leaves the publish successful. Both commands allow
+`--keep 2`. Larger counts than three and `--keep all` are capped at three
+and report `keep_lowered: true` in the prune result. Only a manual
+single-project `prune` accepts `--ignore-reviews yes`. This bypasses the
+read and all holds, so check the preview first. Use a copy for publish trials.
+
+The writer runs `prune --all-projects --apply yes` nightly at 09:30 UTC.
+The [launchd template](../scripts/com.pentacle.design-library-prune.plist)
+uses the two possible Central local hours and checks UTC before running.
+For another time zone adjust the local triggers. Substitute the absolute
+checkout, home and library paths and check the executable search path.
+Validate the rendered file with `plutil -lint` and preview all projects
+with the same environment before enabling the agent. Check
+`~/Library/Logs/design-library-prune.log` and run `verify` for each project
+after the first night. To stop automatic cleanup, unload the agent and
+restore the previous writer scripts. Removed revisions remain deleted.
 
 Reuse a dedicated Syncthing folder for this library: publisher send-only,
 reader peers receive-only. Install immutable bytes first and `current.json`
