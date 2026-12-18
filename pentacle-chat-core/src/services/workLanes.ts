@@ -141,7 +141,7 @@ export type WorkLaneSeat = {
 
 /** Detail-only (work_lanes.show) goal facts over the goal's full membership. */
 export type WorkLaneWait = { items: number; next_check: string };
-/** A blocked item's registered observation. Only `waiting` is Waiting; the others return it as Blocked. */
+/** Review details for a scheduled observation. */
 export type WorkLaneExpectedWait = {
   state: 'waiting' | 'due' | 'ended' | 'question' | 'unverified';
   until: string; reason: string; by: string | null; registered_at: string | null; ended_reason?: string | null;
@@ -151,7 +151,7 @@ export type WorkLaneGoalDetail = {
   done_when?: string | null;
   eta_at?: string | null;
   moving?: number; blocked?: number; working?: boolean;
-  /** Blocked members whose expected wait is valid; `blocked` stays the raw count. */
+  wait_projection_version?: number;
   waiting?: number;
   wait?: WorkLaneWait;
   /** Hours left over open, non-exempt members; null when unknown or incomplete. */
@@ -470,6 +470,7 @@ function normalizeGoalDetail(raw: Rec): WorkLaneGoalDetail {
     ...('done_when' in raw ? { done_when: str(raw.done_when) } : {}),
     ...('eta_at' in raw ? { eta_at: str(raw.eta_at) } : {}),
     ...(moving !== null ? { moving } : {}), ...(blocked !== null ? { blocked } : {}),
+    ...('wait_projection_version' in raw ? { wait_projection_version: count(raw.wait_projection_version) ?? 0 } : {}),
     ...(waiting !== null ? { waiting } : {}), ...(wait ? { wait } : {}),
     ...(typeof raw.working === 'boolean' ? { working: raw.working } : {}),
     ...('left_h' in raw ? { left_h: finite(raw.left_h) !== null && (raw.left_h as number) >= 0 ? raw.left_h as number : null } : {}),

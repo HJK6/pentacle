@@ -192,7 +192,7 @@ def _load_statuses() -> tuple:
 
     Returns default workspace statuses if the file is missing or unreadable.
     """
-    default_names = {"backlog", "ready_for_dev", "in_progress", "needs_qa", "blocked", "completed"}
+    default_names = {"backlog", "ready_for_dev", "in_progress", "needs_qa", "waiting", "blocked", "completed"}
     default_live = default_names - {"completed"}
     try:
         data = json.loads(STATUSES_PATH.read_text(encoding="utf-8"))

@@ -40,6 +40,10 @@ const itemStageWords = new Map([
 
 /** The item stage word, also for a missing member, a terminal state and `done`. */
 export function readableItemStage(member: WorkLaneMember | null | undefined): string | null {
+  if (member?.status === 'waiting') {
+    const state = member.expected_wait?.state;
+    return state === 'waiting' ? 'Waiting' : state === 'due' || state === 'ended' ? 'Review due' : 'Unverified';
+  }
   if (member?.lead_seat) return 'In progress';
   // readableWaiting in readableLanes; this file is required as source by the web renderer, so it stays import-free.
   if (member?.status === 'blocked' && member.expected_wait?.state === 'waiting') return 'Waiting';

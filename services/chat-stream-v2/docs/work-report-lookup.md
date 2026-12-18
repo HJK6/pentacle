@@ -13,8 +13,8 @@ publisher uses the fixed `work-report-reader` service principal. Configure the
 daemon's `PENTACLE_WORK_REPORT_READER_TOKEN_FILE` with its own private mode-0600
 file owned by the daemon user. This uses the existing file-principal verifier:
 the credential cannot be shared with another service, is rechecked on every
-request, and removal or rotation revokes existing connections. It permits only `work.report.get`, `work.item.seats`
-and `work.lane.state`. The last lookup accepts a single lane ID and returns
+request, and removal or rotation revokes existing connections. It permits only `work.report.get`, `work.item.seats`,
+`work.release.certification`, `work.wait.check` and `work.lane.state`. The last lookup accepts a single lane ID and returns
 state, park flag, version and observation time. An absent product lane returns
 version zero. Reader failure never establishes absence.
 Its RPC hello cannot request a snapshot, and it
@@ -82,7 +82,7 @@ It verifies the copied manifest/archive before importing, installs root-owned
 read-only modules and bundled dependencies, probes them as the publisher, and
 atomically selects `releases/<SHA>` through `active`; `previous` retains the
 rollback target. The wrapper accepts only `report get`, `work seats`,
-`work lane-state` and `work certification`. It requires its dedicated credential and URL and strips
+`work lane-state`, `work wait-check` and `work certification`. It requires its dedicated credential and URL and strips
 seat and operator variables before dispatch.
 
 The fixed publisher launcher reads `reader.json` in that prefix before clearing
@@ -93,3 +93,9 @@ launcher supplies the credential, URL and an empty `AGENT_ORCH_TOKEN` after the
 reset, preserving authenticated memory-principal attribution. Preserve launcher,
 config and pointer preimages, and prove the actual publisher identity before
 publisher activation; installation alone is not that journey.
+
+The isolated publisher runs `work wait-check --json -- '<check JSON>'` under its writer lock.
+Require a successful response, an exact echo of the check and `allowed: true`.
+The check includes both revisions, source status, previous occurrence or null,
+next action, proposed UTC boundary, deadline and reason. The reader cannot move
+an item, retire an observation or mark a review delivered.

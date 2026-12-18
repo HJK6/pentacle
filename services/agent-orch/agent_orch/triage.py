@@ -17,6 +17,7 @@ TRIAGE_SCHEMA_VERSION = 1
 TRIAGE_TAG = "triage"
 TRIAGE_STATE_FILE = "triage.json"
 ACTIVE_STATUS_DIRS = ("backlog", "analysis", "ready_for_dev", "in_progress", "needs_qa", "blocked")
+DISCOVERY_STATUS_DIRS = ACTIVE_STATUS_DIRS + ("waiting",)
 SOURCE_ACTION_STATUS_DIRS = ACTIVE_STATUS_DIRS + ("deprecated",)
 MERGE_TARGET_STATUS_DIRS = ("backlog", "analysis", "ready_for_dev", "in_progress")
 DEFAULT_DEFER_HOURS = 24
@@ -228,7 +229,7 @@ def set_spec_tags(path: Path, tags: list[str]) -> None:
     path.write_text(_replace_tags(text, tags), encoding="utf-8")
 
 
-def iter_work_items(memory_root: Path, *, statuses: tuple[str, ...] = ACTIVE_STATUS_DIRS) -> list[WorkItem]:
+def iter_work_items(memory_root: Path, *, statuses: tuple[str, ...] = DISCOVERY_STATUS_DIRS) -> list[WorkItem]:
     items: list[WorkItem] = []
     work_root = memory_root / "work"
     for status in statuses:
@@ -378,7 +379,7 @@ def notification_payload(
 
 
 
-def _find_any_spec(memory_root: Path, spec_id: str, *, statuses: tuple[str, ...] = ACTIVE_STATUS_DIRS) -> WorkItem:
+def _find_any_spec(memory_root: Path, spec_id: str, *, statuses: tuple[str, ...] = DISCOVERY_STATUS_DIRS) -> WorkItem:
     for status in statuses:
         status_root = memory_root / "work" / status
         if not status_root.exists():

@@ -69,6 +69,7 @@ _ITEM_STAGE_WORDS = {
     "analysis": "Analysis",
     "in_progress": "Ready",
     "needs_qa": "Needs QA",
+    "waiting": "Waiting",
     "blocked": "Blocked",
     "completed": "Done",
     "deprecated": "Deprecated",
@@ -86,6 +87,9 @@ def _lane_word(state: str | None, parked: bool = False) -> str:
 
 
 def _item_stage(member: dict[str, Any]) -> str:
+    if member.get("status") == "waiting":
+        state = (member.get("expected_wait") or {}).get("state")
+        return "Waiting" if state == "waiting" else "Review due" if state in ("due", "ended") else "Unverified"
     if member.get("lead_seat"):
         return "In progress"
     status = member.get("status") or member.get("terminal")
@@ -117,10 +121,10 @@ def _print_members(members):
               f"[{(member.get('observation') or {}).get('quality', 'unknown')}]")
         wait = member.get("expected_wait")
         if wait:
-            # Raw Blocked stays on the line above; this says whether the observation still holds.
             word = _WAIT_WORDS.get(wait.get("state"), wait.get("state"))
             ended = f" ({wait['ended_reason']})" if wait.get("ended_reason") else ""
-            print(f"      {word} {wait.get('until')} (registered by {wait.get('by')}){ended}: {wait.get('reason')}")
+            by = f" (registered by {wait['by']})" if wait.get("by") else ""
+            print(f"      {word} {wait.get('until') or 'unknown'}{by}{ended}: {wait.get('reason') or ''}")
             if member.get("next_line"):
                 print(f"      Next check: {member['next_line']}")
         if member.get("shipped"):
@@ -180,6 +184,9 @@ def add_work_parser(subparsers) -> None:
     owed.add_argument("--json", action="store_true")
     owed.add_argument("--timeout", type=float, default=30.0)
     owed.set_defaults(func=cmd_owed)
+    retire = sub.add_parser("retire-observation", help="desk only: compare one observation with a JSON receipt on stdin")
+    retire.add_argument("--timeout", type=float, default=30.0)
+    retire.set_defaults(func=cmd_retire_observation)
     defer = sub.add_parser("defer", help="defer a blocked item's idle reminder, register an expected wait, or clear either")
     defer.add_argument("spec_id")
     action = defer.add_mutually_exclusive_group(required=True)
@@ -213,6 +220,14 @@ def cmd_owed(args: argparse.Namespace) -> int:
         suffix = f"  owed ID {item['owed_id']}" if item.get("owed_id") else ""
         print(f"    {item['spec_id']}  {item['closing_stream_id']}  {item['quality']}  parent {item['parent_stream_id']}{suffix}")
     return 0
+
+
+def cmd_retire_observation(args):
+    fields = json.load(sys.stdin)
+    if not isinstance(fields, dict) or set(fields) != {"spec_id", "expected", "revisions", "next_action"}:
+        print("Supply the complete observation receipt.", file=sys.stderr)
+        return 2
+    return _finish(_call(args, {"type": "work.wait.retire", **fields}))
 
 
 def cmd_defer(args: argparse.Namespace) -> int:

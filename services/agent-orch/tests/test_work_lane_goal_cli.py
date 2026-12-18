@@ -193,3 +193,13 @@ def test_show_prints_waiting_beside_raw_blocked(monkeypatch, capsys):
     assert 'Waiting until 2027-01-08T19:00:00+00:00 (registered by the operator): Thirty-day comparison.' in out
     assert 'Next check: Compare wake counts.' in out and 'Shipped: release-fixture' in out
     assert 'goal_view_counts: [0, 0, 0, 0, 1]' in out
+
+
+def test_show_stored_wait_with_blocker(capsys):
+    from agent_orch.work_lane_cli import _print_members
+    for state, label in (("waiting", "Waiting"), ("due", "Review due"), ("unverified", "Unverified")):
+        _print_members([dict(spec_id="spec_demo__a", status="waiting", expected_wait=WAIT | dict(state=state, by=None),
+                             next_line="Compare counts."), dict(spec_id="spec_demo__b", status="blocked")])
+        out = capsys.readouterr().out
+        assert f"spec_demo__a  {label}" in out and "spec_demo__b  Blocked" in out
+        assert WAIT["until"] in out and WAIT["reason"] in out and "Compare counts." in out

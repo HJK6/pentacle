@@ -47,8 +47,17 @@
       "description": "The exception, not the norm — most stories skip this; automated QA is the default/preferred validation. Entered only after dev AND automated QA are complete (unit/integration tests + code QA green) — NOT while any automated QA is still outstanding (that stays in_progress). Reached when the sole remaining acceptance is a genuine human-only gate (real device, real-money/external side effect, real-world event, or subjective visual judgment): manual QA to verify that remaining functionality. Items fully covered by green automation close directly to completed instead of parking here for a redundant manual eyeball."
     },
     {
-      "name": "blocked",
+      "name": "waiting",
       "order": 6,
+      "display_label": "Waiting",
+      "color": "#66c2cf",
+      "is_terminal": false,
+      "default_visible": true,
+      "description": "Scheduled observation with a dated review. Entry requires the publisher."
+    },
+    {
+      "name": "blocked",
+      "order": 7,
       "display_label": "Blocked",
       "color": "#d4a300",
       "is_terminal": false,
@@ -57,7 +66,7 @@
     },
     {
       "name": "completed",
-      "order": 7,
+      "order": 8,
       "display_label": "Completed",
       "color": "#2dd4bf",
       "is_terminal": true,
@@ -66,7 +75,7 @@
     },
     {
       "name": "deprecated",
-      "order": 8,
+      "order": 9,
       "display_label": "Deprecated",
       "color": "#7a7a7a",
       "is_terminal": true,

@@ -13,11 +13,11 @@ import test from 'node:test';
 const SHARED: Record<string, string | null> = {
   'src/services/laneProjects.ts': '92efcda8e171b6e29303be462252d92a0207e1cd',
   'src/services/lanesMap.ts': 'dc5968f0c49682383f222c436dac76ad13f7f0cb',
-  'src/services/readableLanes.ts': '5db2139999aaad2464b69314a06680cdf66e0e9a',
-  'src/types/laneViewTypes.ts': 'c8205ca38dfa8920db432535090ea8d8be6b39fb',
+  'src/services/readableLanes.ts': 'ee9c3009280b2bcedc3327bc63bc0f1f2e5404b5',
+  'src/types/laneViewTypes.ts': '3ed73b434b709970f49d282fecb8d215c541d751',
   'tests/laneProjects.test.ts': 'cff44d36d26bc408648f54ff87e7a27db125e67b',
   'tests/lanesMap.test.ts': 'caae09e8859cadcfee0b0d06adeca81b7b934630',
-  'tests/readableLanes.test.ts': '3e28ec81dd03ad68349e7d81a70e2b3985028fe1',
+  'tests/readableLanes.test.ts': '02391c3ff49fe964f089d47089bb81abfe840d0b',
   'tests/sharedLanesPin.test.ts': null,
   'tests/support/lanesMapExhaustive.ts': '7656a4a108f4a46c94cafe60b5b8f2d653dd669b',
 };

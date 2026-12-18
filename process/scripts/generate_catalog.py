@@ -209,7 +209,7 @@ def _duplicate_warning(doc_id: str, kept_path: Path, skipped_path: Path) -> str:
 # Epic status rollup. The four states are mutually exclusive and exhaustive
 # over all member configurations.
 _IN_FLIGHT_MEMBER_STATUSES = frozenset({
-    "analysis", "ready_for_dev", "in_progress", "needs_qa", "blocked",
+    "analysis", "ready_for_dev", "in_progress", "needs_qa", "waiting", "blocked",
 })
 
 
@@ -220,7 +220,7 @@ def roll_up_epic_status(member_statuses: list) -> str:
     - backlog    — no members, OR all members in {backlog, deprecated} with at
                    least one backlog. Nothing has progressed past backlog yet.
     - active     — any member in {analysis, ready_for_dev, in_progress,
-                   needs_qa, blocked}, OR at least one completed AND at least
+                   needs_qa, waiting, blocked}, OR at least one completed AND at least
                    one backlog. Work is in flight, or work has shipped with
                    more queued.
     - completed  — all members in {completed, deprecated}, at least one

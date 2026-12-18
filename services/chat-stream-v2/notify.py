@@ -455,6 +455,7 @@ class Notify:
         # report_may_read(producer, row). Set by the daemon to its Assets handler.
         self.report_assets = report_assets
         self._goal_question_input = asyncio.Lock()
+        self._wait_question_input = asyncio.Lock()
         self.alerts = alerts
         self._comms = comms
         self._broadcast = broadcast
@@ -1413,10 +1414,11 @@ class Notify:
             }
 
         await self._require_report(envelope)
-        question = await self._db.call(
-            "create_agent_question", envelope=envelope, actions=actions,
-            severity=frozen["severity"],
-        )
+        async with self._wait_question_input:
+            question = await self._db.call(
+                "create_agent_question", envelope=envelope, actions=actions,
+                severity=frozen["severity"],
+            )
         notification = await self._db.call("get_notification", str(question.get("notification_id") or ""))
         client_notification = await self._serialize(notification)
         if notification is not None and question.get("state") == "open":
@@ -1897,6 +1899,11 @@ class Notify:
         # Serialize a new question with the outbox's final input reservation.
         async with self._goal_question_input:
             yield await self.open_goal_questions()
+
+    @asynccontextmanager
+    async def wait_question_input(self, spec_id):
+        async with self._wait_question_input:
+            yield await self._db.call("wait_question_history", spec_id)
 
     async def open_questions_by_spec(self) -> dict[str, dict[str, Any]]:
         """Keep every open item's key and count only questions that need an answer now."""

@@ -27,7 +27,7 @@ def parser_leaves(parser, prefix=()):
 
 def test_dispatch_table_covers_parser_and_preargparse_report_route():
     leaves = dict(parser_leaves(cli.build_parser()))
-    assert set(leaves) | {"report get"} == {row["command"] for row in CASES}
+    assert set(leaves) | {"report get", "work wait-check"} == {row["command"] for row in CASES}
     for row in CASES:
         assert bool(row.get("network_entry")) != bool(row.get("not_applicable"))
         if row["command"] in leaves:
@@ -62,6 +62,10 @@ def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_p
     png.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=="))
     values = {"__FILE__": str(file), "__PNG__": str(png), "__JSON__": str(json_file), "__ROOT__": str(tmp_path)}
     argv = [values.get(arg, arg) for arg in row["argv"]]
+    if row["command"] == "work retire-observation":
+        import io
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+            "spec_id": "spec_fixture__observation", "expected": {}, "revisions": {}, "next_action": "Compare."})))
     if row["command"] == "send-design-link":
         # Supply a local recorded image while the real command exercises its RPC boundary.
         digest = hashlib.sha256(png.read_bytes()).hexdigest()
@@ -104,7 +108,7 @@ def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_p
     assert not any(socket.raw for socket in sockets)
     assert "sentinel" not in output.out + output.err
     assert "OPERATOR-must-not-appear" not in output.out + output.err
-    if row["command"] == "report get":
+    if row["command"] in {"report get", "work wait-check"}:
         assert result == 1
         assert not output.err
         assert json.loads(output.out)["error_code"] == "unavailable"
