@@ -614,11 +614,11 @@ test('pictures are read once per blob and a failed read leaves the card answerab
 
 // ---------------------------------------------------------------- the review card
 function design() {
-  const calls = { open: [], close: 0 };
+  const calls = { open: [], context: [], close: 0 };
   let shown = null;
   return {
     calls,
-    open: target => { calls.open.push(target); shown = target; },
+    open: (target, context) => { calls.open.push(target); calls.context.push(context); shown = target; },
     showing: () => shown,
     close: () => { calls.close += 1; shown = null; },
     navigate: target => { shown = target; },
@@ -670,9 +670,12 @@ test('clicking the picture opens that screen in Design beside the card; stepping
   assert.equal(s.$('.nq-shot-chip').textContent, 'Open in Design');
   s.$('.nq-shot').click();
   await flush();
-  assert.deepEqual(bridge.calls.open.at(-1), { project_id: design.project_id, design_id: design.design_id, view_id: design.screens[1].view_id });
+  const set = design.screens.map(screen => screen.view_id);
+  assert.deepEqual(bridge.calls.open.at(-1), { project_id: design.project_id, design_id: design.design_id, view_ids: set, view_id: design.screens[1].view_id });
+  assert.deepEqual(bridge.calls.context.at(-1), { review: item.question.question_id });
   s.$$('.nq-nav-button')[1].click();
   assert.equal(bridge.calls.open.at(-1).view_id, design.screens[2].view_id);
+  assert.deepEqual(bridge.calls.open.at(-1).view_ids, set, 'stepping keeps the set');
   bridge.navigate({ project_id: 'other', design_id: 'board' });
   const before = bridge.calls.open.length;
   s.$$('.nq-nav-button')[1].click();
@@ -715,6 +718,17 @@ test('a newer revision shows the line, opens the board without a view, and does 
   const before = bridge.calls.open.length;
   s.$$('.nq-nav-button')[1].click();
   assert.equal(bridge.calls.open.length, before);
+});
+
+test('the card opens its review as a set when the re-read gives true, null or absent, and without one when it gives false', async t => {
+  for (const [fresh, set] of [[true, true], [null, true], ['absent', true], [false, false]]) {
+    const { s, bridge, item } = reviewSetup(t, { fresh, current: true });
+    s.$('.nq-shot').click();
+    await flush();
+    const ids = item.question.card.design.screens.map(screen => screen.view_id);
+    assert.deepEqual(bridge.calls.open.at(-1).view_ids, set ? ids : undefined, String(fresh));
+    assert.equal(bridge.calls.open.at(-1).view_id, set ? ids[0] : undefined, String(fresh));
+  }
 });
 
 test('a missing flag becomes false after the re-read at the click; a failed re-read keeps the last known value', async t => {

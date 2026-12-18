@@ -9,6 +9,7 @@ const { createQuestionLater } = require('./question_later');
 const { createQuestionPictures } = require('./question_pictures');
 const { mountTypedForm } = require('./question_typed');
 const { createQuestionReports } = require('./question_reports');
+const { mountAnswerBar } = require('./question_answer_bar');
 const cardModel = require('./question_card_model');
 const { icon } = require('./question_blocks');
 
@@ -741,7 +742,9 @@ function createQuestions(options = {}) {
     current.receiptExpiresAt = Date.now() + (Number.isFinite(options.receiptMs) ? options.receiptMs : RECEIPT_MS);
     answeredIds.add(item.id);
     if (current.timer) clearTimeout(current.timer);
-    leaveQuestion(item.id);
+    // An answer sent from Design's answer bar keeps Design open for the bar's receipt.
+    const inDesign = current.answeredIn === 'design' || current.answeredIn === 'design-card';
+    leaveQuestion(item.id, inDesign);
     if (item.specId) {
       if (promptConfirmed && record && hasStoredAnswer(record)) {
         const entry = { text: storedAnswerText(record, item.model), answeredAt: answerTimestamp(record), record };
@@ -764,7 +767,11 @@ function createQuestions(options = {}) {
       if (current.phase !== 'sent') return;
       current.phase = 'answered';
       current.timer = null;
+      // After the bar's receipt a set opened from this card closes with its question; one opened from Home or
+      // an address goes Home by itself, so Design is no longer this question's to close.
+      if (inDesign && current.answeredIn !== 'design-card' && designOwner?.id === item.id) designOwner = null;
       renderAll();
+      if (inDesign) releaseDesign(item.id);
       emit();
     }, Math.max(0, Number.isFinite(options.receiptMs) ? options.receiptMs : RECEIPT_MS));
     renderAll();
@@ -900,16 +907,21 @@ function createQuestions(options = {}) {
     return !!shown && !!board && shown.project_id === board.project_id && shown.design_id === board.design_id;
   }
 
-  function designOpen(item, board, viewId) {
+  // `target` is the board, with the review's screens as `view_ids` when it opens as a set.
+  function designOpen(item, target, viewId) {
     if (!options.design?.open) return;
-    options.design.open({ ...board, ...(viewId ? { view_id: viewId } : {}) });
+    const board = { project_id: target.project_id, design_id: target.design_id };
+    options.design.open({ ...target, ...(viewId ? { view_id: viewId } : {}) }, { review: item.id });
     designOwner = { id: item.id, board };
   }
 
-  // Stepping the screens on the card moves a Design that shows this board to the same screen.
+  // Stepping the screens on the card moves a Design that shows this board to the same screen, keeping its set.
   function designStep(item, board, viewId, stale) {
     if (stale || !options.design?.open) return;
-    if (sameBoard(options.design.showing?.(), board)) options.design.open({ ...board, view_id: viewId });
+    const shown = options.design.showing?.();
+    if (!sameBoard(shown, board)) return;
+    options.design.open({ ...board, view_id: viewId, ...(shown.view_ids ? { view_ids: shown.view_ids } : {}) },
+      shown.view_ids && designOwner?.id === item.id ? { review: item.id } : null);
   }
 
   // Design opened for a question closes with it, unless he has moved Design to another board.
@@ -926,9 +938,9 @@ function createQuestions(options = {}) {
 
   // Leaving a question (answered, sent to Later, another question, the list, the seat closed) closes
   // the Design opened for it and stops a recording made for it.
-  function leaveQuestion(onlyId) {
+  function leaveQuestion(onlyId, keepDesign = false) {
     forgetSecret(onlyId);
-    releaseDesign(onlyId);
+    if (!keepDesign) releaseDesign(onlyId);
     reports.release(onlyId);
     endDictation(onlyId);
   }
@@ -1013,6 +1025,36 @@ function createQuestions(options = {}) {
     } catch (_) { /* the last known value stands */ }
   }
 
+  // ---- design reviews for Design: the open ones, for Home's row and to know a set's review, and their answer bar
+  function designReviews() {
+    return getSnapshot().list.filter(item => isWaiting(item) && item.card?.kind === 'review' && item.card.design && item.card.subkind !== 'report')
+      .map(item => ({
+        id: item.id, title: item.title, created_at: item.notification?.created_at,
+        project_id: item.card.design.project_id, design_id: item.card.design.design_id, screens: item.card.design.screens,
+      }));
+  }
+
+  // The bar is drawn for the question's one draft: it repaints with every place that draws the question.
+  function mountDesignAnswer(host, id, handlers = {}) {
+    const item = getSnapshot().list.find(candidate => candidate.id === id);
+    if (!item?.card?.design) return null;
+    stateFor(id).notification = item.notification;
+    const bar = mountAnswerBar(typedApi, host, item, { ...handlers, source: sourceLabel(item.placement) });
+    const form = { __questionItem: item, __typed: { paint: () => bar.paint() } };
+    const forms = formsById.get(id) || new Set();
+    forms.add(form);
+    formsById.set(id, forms);
+    return {
+      id, paint: bar.paint, holding: bar.holding,
+      destroy() {
+        const held = formsById.get(id);
+        held?.delete(form);
+        if (held && !held.size) formsById.delete(id);
+        bar.destroy();
+      },
+    };
+  }
+
   function getDictation() {
     if (dictationTried) return dictation;
     dictationTried = true;
@@ -1034,6 +1076,7 @@ function createQuestions(options = {}) {
     stateFor,
     syncForms,
     send,
+    reconcile: reconcileAfterUncertain,
     registerForm,
     designOpen,
     designStep,
@@ -1604,6 +1647,7 @@ function createQuestions(options = {}) {
 
   return {
     update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose,
+    designReviews, mountDesignAnswer, picture: (blob, title, className) => pictures.frame(blob, title, className),
     assetFrame, reportClosed, captureFocus: captureEditableFocus, restoreFocus: restoreEditableFocus,
   };
 }

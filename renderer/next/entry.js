@@ -181,6 +181,14 @@ const designViewer = createDesignViewer(designCard, {
   onNavigate: onDesignNavigate,
   onFullScreen: toggleDashboardFullScreen,
   onClose: closeDashboard,
+  // The open design reviews of the Questions card: Home's In review row and the answer bar under a set.
+  reviews: {
+    list: () => questionsControl?.designReviews() ?? [],
+    subscribe: listener => questionsControl?.subscribe(() => listener()) ?? (() => {}),
+    picture: (blob, title, className) => questionsControl.picture(blob, title, className),
+    mountBar: (host, id, handlers) => questionsControl?.mountDesignAnswer(host, id, handlers) ?? null,
+    openQuestion: id => { setLanesVisible(true, 'questions'); questionsControl?.showQuestion(id); },
+  },
 });
 designCard.querySelector('.design-bar').dataset.grab = 'dash';
 // Catalog dashboards are this host's private catalog entries: hosted views open in the
@@ -1020,11 +1028,12 @@ function onDesignNavigate(target) {
   syncDesignLinkMarks();
 }
 
-function openDesign(target = null) {
+// `context.review` is the question a review card opened its set from.
+function openDesign(target = null, context = null) {
   const path = core.buildDesignPath(target ?? undefined, 'workspace');
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'design:' + path, innerWidth);
-  openDesignViewer(target);
+  openDesignViewer(target, context);
 }
 
 function followDesignLink(source, path) {
@@ -1036,11 +1045,11 @@ function followDesignLink(source, path) {
   else syncLayout();
 }
 
-function openDesignViewer(target) {
+function openDesignViewer(target, context = null) {
   currentDesignPath = null;
   syncLayout();
   designOpen = true;
-  void designViewer.open(target);
+  void designViewer.open(target, context);
 }
 
 function toggleDashboardFullScreen() {
@@ -1255,9 +1264,9 @@ function laterMessageState(id) {
 
 // The Design beside a review card: the card opens it, steps it and closes it through these.
 const questionDesign = {
-  open: target => {
+  open: (target, context) => {
     const back = innerWidth < layout.PHONE_WIDTH && lanesVisible() && seatFace === 'questions';
-    openDesign(target);
+    openDesign(target, context);
     designReturn = designReturn || back;
   },
   showing() {

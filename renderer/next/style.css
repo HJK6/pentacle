@@ -288,7 +288,70 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
 .design-outline{bottom:62px;left:50%;width:min(240px,90%);max-height:calc(100% - 90px);overflow:auto;transform:translateX(-50%);z-index:2}
 .design-outline-section{margin:8px 10px 3px;color:var(--faint);font-size:12px;font-weight:500}
 
+/* A set: how much of its board it is and Whole board, in the bar or floating over the canvas on the phone layout. */
+.design-set-count{flex:none;margin-left:10px;padding:2px 9px;border-radius:9px;background:var(--raised);color:var(--dim);font-size:12.5px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.design-whole{flex:none;height:32px;margin-left:auto;padding:0 12px;border-radius:10px;color:var(--dim);font-size:13.5px;white-space:nowrap}
+.design-whole:hover{background:var(--hover);color:var(--text)}
+.design-set-pill{left:50%;top:10px;transform:translateX(-50%);height:34px;padding:0 4px 0 14px;gap:10px;font-size:12.5px;color:var(--dim);white-space:nowrap}
+.design-pill.design-set-pill button{height:26px;padding:0 11px;border-radius:13px;background:var(--hover);color:var(--text);font-weight:550}
+.design-board:has(.design-set-pill:not([hidden])) .design-update{top:54px}
+/* Home's In review row: a review's screens from its card, its count and an amber dot. */
+.design-review-title small{margin-left:7px;color:var(--faint);font-variant-numeric:tabular-nums}
+.design-unread.design-asks,.design-asks{background:var(--amber)}
+.design-review-tile .design-tile-still{flex:none}
+.design-review-tile .design-tile-pictures.is-phone .design-tile-still{height:80%;width:auto}
+.design-review-count{position:absolute;right:9px;bottom:9px;min-width:24px;height:22px;padding:0 7px;border-radius:11px;background:var(--float);box-shadow:0 0 0 1px var(--line);font-size:12px;font-weight:600;line-height:22px;text-align:center;color:var(--text);font-variant-numeric:tabular-nums}
+.design-phone .design-grid.design-reviews{display:flex;gap:12px;margin:0 -14px;padding:0 14px;overflow-x:auto;scrollbar-width:none}
+.design-phone .design-reviews::-webkit-scrollbar{display:none}
+.design-phone .design-reviews .design-tile{flex:0 0 62%}
+/* A large board on the phone layout: its sections, each with its first screens and count, then the whole board. */
+.design-sections{flex:1;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;padding:4px 16px 48px;scrollbar-width:none}
+.design-section-row{display:flex;align-items:center;gap:14px;width:100%;padding:10px 4px 10px 0;box-shadow:0 1px 0 var(--line);color:var(--faint);text-align:left}
+.design-section-pictures{flex:none;width:112px;aspect-ratio:16/10;border-radius:10px;display:flex;align-items:center;justify-content:center;gap:5%;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
+.design-section-pictures img{display:block;width:84%;aspect-ratio:16/10;object-fit:cover;object-position:top center;border-radius:3px}
+.design-section-pictures.is-phone img{width:auto;height:84%;aspect-ratio:auto;border-radius:4px}
+.design-section-words{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.design-section-words b{font-weight:550;font-size:14.5px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.design-section-words small{font-size:12.5px;color:var(--faint)}
+.design-section-row.is-whole{box-shadow:none;padding:18px 4px 18px 0}
+.design-section-row.is-whole b{font-weight:500;color:var(--dim)}
+.design-section-row svg{flex:none}
+/* A review's answer under its set: who asks, Give feedback and the approval; the feedback box and the receipt take its place. */
+.design-answer{flex:none;position:relative;z-index:2;background:var(--surface);box-shadow:0 -1px 0 var(--line)}
+.design-answer-bar{display:flex;align-items:center;min-height:62px;padding:11px 16px 11px 20px}
+.design-answer-bar>div{flex:1;min-width:0}
+.design-answer-rest{display:flex;align-items:center;gap:10px}
+.design-answer-who{display:flex;align-items:center;gap:9px;min-width:0;font-size:13.5px;color:var(--dim)}
+.design-answer-line{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.design-answer-line b{font-weight:550;color:var(--text)}
+.design-asks{flex:none;width:6px;height:6px;border-radius:50%}
+.design-answer-not-sent{flex:none;color:var(--amber);font-size:12.5px}
+.design-answer-space{flex:1}
+.design-answer-button{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:7px;height:38px;padding:0 17px;border-radius:11px;background:var(--raised);box-shadow:inset 0 0 0 1px var(--line);font-size:14px;font-weight:550;white-space:nowrap}
+.design-answer-button:hover{background:var(--press)}
+.design-answer-button.is-primary{background:var(--accent);color:var(--ink);box-shadow:none}
+.design-answer-button.is-primary:hover{background:var(--accent-hi)}
+.design-answer-button:disabled{opacity:.4;cursor:default}
+.design-answer-write{display:flex;flex-direction:column;gap:9px;max-width:780px;margin:0 auto}
+.design-answer-field{position:relative}
+.design-answer-text{display:block;width:100%;resize:none;padding:10px 48px 10px 12px;border:0;outline:0;border-radius:11px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line-strong);color:var(--text);font:inherit;line-height:1.45}
+.design-answer-text::placeholder{color:var(--faint)}
+.design-answer-mic{position:absolute;right:8px;bottom:8px;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent-line)}
+.design-answer-write .nq-voice-panel{border-radius:12px;background:var(--raised);box-shadow:inset 0 0 0 1px var(--line)}
+.design-answer-error{margin:0;font-size:12.5px;color:var(--amber)}
+.design-answer-foot{display:flex;align-items:center;gap:8px}
+.design-answer-status,.design-answer-receipt{display:flex;align-items:center;justify-content:center;gap:9px;font-size:14px;color:var(--dim)}
+.design-answer-receipt svg{color:var(--accent)}
+.design-answer-receipt b{color:var(--text);font-weight:600}
+.design-phone .design-answer-bar{padding:10px 12px 14px}
+.design-phone .design-answer-rest{flex-wrap:wrap;gap:9px}
+.design-phone .design-answer-who{width:100%;font-size:12.5px;padding-left:2px}
+.design-phone .design-answer-rest>.design-answer-space{display:none}
+.design-phone .design-answer-rest>.design-answer-button{flex:1;height:46px;font-size:15px}
+.design-phone .design-answer-status,.design-phone .design-answer-receipt{min-height:46px;flex-wrap:wrap}
+
 .design-phone .design-full,.design-phone .design-project-crumb,.design-phone .design-crumb-divider,.design-phone .design-scale,.design-phone .design-zoom button:not(.design-fit){display:none}
+.design-phone .design-project-crumb.is-kept,.design-phone .design-crumb-divider.is-kept{display:block}
 .design-phone .design-bar{padding-left:12px}
 .design-phone .design-home{padding:0 14px 36px}
 .design-phone .design-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 12px}

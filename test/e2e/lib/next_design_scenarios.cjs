@@ -1054,6 +1054,249 @@ async function loadBoard(ctx) {
   }
 }
 
+// Reviews as sets and sections on a phone (spec_pentacle__design_fast_reviews_and_sections_2026_12, E1–E4):
+// a board of thirty web screens in three sections, and design reviews asked through the gate's own daemon.
+const reviewsProject = 'reviews', reviewsBoard = 'big';
+const reviewsRoute = '/' + reviewsProject + '/' + reviewsBoard;
+const reviewSections = ['Intake', 'Review', 'Ship'];
+
+async function stageReviewsBoard(ctx) {
+  const { revision } = require('../../fixtures/design_library.cjs');
+  const { publishRevision, inventory } = require('../../../lib/design_library.cjs');
+  const scratch = ctx.runtime.fixtureScratch;
+  const ids = Array.from({ length: 30 }, (_, i) => 's' + i);
+  const staged = await revision(path.join(scratch, 'next-design-reviews'), {
+    id: reviewsProject, stills: view => view.id,
+    configure(drop, payload) {
+      const first = drop.views[0];
+      for (const id of ids) fs.writeFileSync(path.join(payload, id + '.html'), `<!doctype html><html><body><h1>Screen ${id}</h1></body></html>`);
+      drop.title = 'Reviews';
+      drop.files = inventory(payload);
+      drop.views = ids.map(id => ({ ...first, id, title: 'Screen ' + id, entry: id + '.html', viewport: { width: 1440, height: 900 } }));
+      const nodes = reviewSections.map((title, s) => ({ type: 'section', title, x: s * 7000 - 120, y: -130, w: 4 * 1600 + 240, h: 3 * 1100 + 260 }));
+      ids.forEach((view, i) => { const s = Math.floor(i / 10), j = i % 10; nodes.push({ type: 'screen', view, x: s * 7000 + (j % 4) * 1600, y: Math.floor(j / 4) * 1100 }); });
+      drop.designs = [{ id: reviewsBoard, title: 'Review board', nodes }];
+    },
+  });
+  publishRevision({ dir: staged.dir, library: path.join(scratch, 'design-library') });
+  await wait(ctx, `fetch('/api/designs').then(r => r.json()).then(c => c.projects.some(p => p.id === ${JSON.stringify(reviewsProject)} && p.sync === 'verified' && p.revision_id === ${JSON.stringify(staged.manifest.revision_id)}))`, 'review board verified', 15000);
+  return staged.manifest;
+}
+
+// A design review asked through the daemon's own prompt.ask, its pictures put in the daemon's blob store first.
+async function askReview(ctx, ownedIds, manifest, key, title, views) {
+  const H = require('./next_lanes_harness');
+  const blobs = path.join(ctx.runtime.fixtureScratch, 'blobs');
+  const screens = views.map(view => {
+    const body = Buffer.concat([PNG, Buffer.from(key + view)]);
+    const sha = createHash('sha256').update(body).digest('hex');
+    fs.mkdirSync(path.join(blobs, sha.slice(0, 2)), { recursive: true });
+    fs.writeFileSync(path.join(blobs, sha.slice(0, 2), sha), body);
+    return { view_id: view, title: 'Screen ' + view, blob: { sha, mime: 'image/png', bytes: body.length }, w: 1440, h: 900 };
+  });
+  const options = [{ label: `Approve ${views.length} screens`, value: 'approve' }];
+  const card = { v: 1, kind: 'review', design: { project_id: reviewsProject, design_id: reviewsBoard, revision_id: manifest.revision_id, label: 'revision 1', screens } };
+  const asked = await H.seedQuestion(ctx, ownedIds, { key, title, body: 'Approve these screens or say what to change.', options, card });
+  return { ...asked, views };
+}
+
+const reviewRow = id => `.nq-row[data-question-id="${id}"]`;
+const setShown = views => `JSON.stringify([...document.querySelectorAll('.design-card .design-screen')].map(node => node.dataset.view)) === ${JSON.stringify(JSON.stringify(views))}`;
+const storedAnswer = id => `window.cc.promptList({ open: false }).then(reply => reply.questions.find(question => question.question_id === ${JSON.stringify(id)}))`;
+
+async function withReviews(ctx, run) {
+  const H = require('./next_lanes_harness');
+  const ownedIds = [];
+  try { await run(ownedIds); }
+  finally {
+    await H.cleanupQuestions(ctx, ownedIds, ctx.report);
+    fs.rmSync(path.join(ctx.runtime.fixtureScratch, 'design-library', 'projects', reviewsProject), { recursive: true, force: true });
+  }
+}
+
+// E1: a review opened from the Questions card is its own screens with its answer; approving one from the bar
+// closes Design after both receipts; a step keeps the set; Whole board drops it and survives a reload.
+async function reviewSetJourney(ctx) {
+  const { session } = ctx;
+  await withReviews(ctx, async ownedIds => {
+    const manifest = await stageReviewsBoard(ctx);
+    const first = await askReview(ctx, ownedIds, manifest, 'e1-first', 'Review the intake screens', ['s12', 's3', 's25']);
+    const second = await askReview(ctx, ownedIds, manifest, 'e1-second', 'Review the ship screens', ['s21', 's22']);
+    await open(ctx, design);
+    await homeReady(ctx);
+    await click(ctx, '.rail-button[aria-label^="Questions"]');
+    await wait(ctx, `!!document.querySelector(${JSON.stringify(reviewRow(first.question_id))})`, 'the review is listed');
+    await click(ctx, reviewRow(first.question_id));
+    await wait(ctx, "!!document.querySelector('.nq-shot')", 'the review card');
+    await click(ctx, '.nq-shot');
+    await wait(ctx, setShown(first.views), 'only the review screens in Design');
+    await check(ctx, 'E1 the set shows its answer bar and how much of the board it is',
+      `!document.querySelector('.design-answer').hidden && document.querySelector('.design-set-count').textContent === '3 of 30 screens' &&
+        document.querySelector('.design-board-title').textContent === 'Review the intake screens' && location.search === '?set=s12,s3,s25'`);
+    await session.screenshot(path.join(ctx.report.dir, 'next-design-review-set-1440.png'));
+    await click(ctx, '.design-card ' + nextButton);
+    await wait(ctx, `location.pathname.endsWith('/s3') && location.search === '?set=s12,s3,s25'`, 'a step keeps the set');
+    ctx.report.ok('E1 after a step the address query still holds the set', true, await session.eval('location.pathname + location.search'));
+    await click(ctx, '.design-whole');
+    await wait(ctx, `document.querySelectorAll('.design-card .design-screen').length === 30`, 'the whole board');
+    await check(ctx, 'E1 Whole board opens the board on the same screen and the query is empty',
+      `!!document.querySelector('.design-screen.is-current[data-view="s3"]') && location.search === '' && location.pathname === ${JSON.stringify(design + reviewsRoute + '/s3')}`);
+    await session.send('Page.reload');
+    await wait(ctx, 'performance.getEntriesByType("navigation")[0]?.type === "reload"', 'reload');
+    await boardReady(ctx);
+    await check(ctx, 'E1 a reload opens the whole board at that screen',
+      `document.querySelectorAll('.design-card .design-screen').length === 30 && !!document.querySelector('.design-screen.is-current[data-view="s3"]')`);
+
+    // The second review, approved from the bar beside its card.
+    await click(ctx, '.rail-button[aria-label^="Questions"]');
+    await wait(ctx, `!!document.querySelector(${JSON.stringify(reviewRow(second.question_id))})`, 'the second review is listed');
+    await click(ctx, reviewRow(second.question_id));
+    await wait(ctx, "!!document.querySelector('.nq-shot')", 'the second review card');
+    await click(ctx, '.nq-shot');
+    await wait(ctx, setShown(second.views) + " && !document.querySelector('.design-answer').hidden", 'the second set with its bar');
+    await session.eval(`window.__receipts = { bar: '', card: '' }; new MutationObserver(() => {
+      const bar = document.querySelector('.design-answer-receipt:not([hidden])'), card = document.querySelector('.next-question-sent-label');
+      if (bar && !window.__receipts.bar) window.__receipts.bar = bar.textContent;
+      if (card && !window.__receipts.card) window.__receipts.card = card.textContent;
+    }).observe(document.body, { subtree: true, childList: true, attributes: true }); true`);
+    await click(ctx, '.design-answer-approve');
+    await wait(ctx, "window.__receipts.bar !== '' && window.__receipts.card !== ''", 'both receipts');
+    ctx.report.ok('E1 both receipts show', true, await session.eval('window.__receipts'));
+    await session.screenshot(path.join(ctx.report.dir, 'next-design-review-set-receipt-1440.png'));
+    await wait(ctx, "document.querySelector('.design-card').hidden", 'Design closes after the receipt');
+    await wait(ctx, `!document.querySelector('.next-question-sent-label') && (document.querySelector('.nq-page')?.dataset.questionId === ${JSON.stringify(first.question_id)} || document.querySelector('.nq-card-title')?.textContent === 'Questions')`, 'the card moves on');
+    ctx.report.ok('E1 Design has closed and the card has moved on', true);
+    const answered = await session.eval(storedAnswer(second.question_id));
+    ctx.report.ok('E1 the bar sent the approval option alone', answered?.state === 'answered' && JSON.stringify(answered.answer?.selections) === '["approve"]', answered?.answer);
+  });
+}
+
+// E2: Home starts with the open reviews; a tile opens its set with no Questions card, is answered from the bar,
+// and leaves; the daemon keeps the approval alone, and at 390 px typed feedback with no selection.
+async function homeInReview(ctx) {
+  const { session } = ctx;
+  await withReviews(ctx, async ownedIds => {
+    const manifest = await stageReviewsBoard(ctx);
+    const wide = await askReview(ctx, ownedIds, manifest, 'e2-wide', 'Approve the review screens', ['s1', 's2']);
+    const narrow = await askReview(ctx, ownedIds, manifest, 'e2-narrow', 'Check the ship screens', ['s27', 's28', 's29']);
+    const tile = id => `.design-review-tile[data-question="${id}"]`;
+    const rowFirst = `(() => { const heads = [...document.querySelectorAll('.design-project-title')].map(h => h.firstChild.textContent); return heads[0] === 'In review' && heads[1] === 'Recent'; })()`;
+    for (const width of [1440, 390]) {
+      await open(ctx, design, width);
+      await wait(ctx, `!!document.querySelector(${JSON.stringify(tile(wide.question_id))}) && !!document.querySelector(${JSON.stringify(tile(narrow.question_id))})`, 'review tiles at ' + width);
+      await check(ctx, 'E2 the In review row is above Recent at ' + width, rowFirst);
+      await session.screenshot(path.join(ctx.report.dir, 'next-design-home-in-review-' + width + '.png'));
+    }
+    await open(ctx, design, 1440);
+    await wait(ctx, `!!document.querySelector(${JSON.stringify(tile(wide.question_id))})`, 'the tile at 1440');
+    await click(ctx, tile(wide.question_id));
+    await wait(ctx, setShown(wide.views) + " && !document.querySelector('.design-answer').hidden", 'the set and its bar');
+    await check(ctx, 'E2 a tile opens its set without the Questions card', "!document.querySelector('.questions-face:not([hidden]) .nq-review') && document.querySelector('.lanes-card').hidden");
+    const geometry = await session.eval(`(() => {
+      const canvas = document.querySelector('.design-stage').getBoundingClientRect(), bar = document.querySelector('.design-answer').getBoundingClientRect();
+      const pager = document.querySelector('.design-step').getBoundingClientRect();
+      return { canvasBottom: canvas.bottom, barTop: bar.top, pagerBottom: pager.bottom };
+    })()`);
+    ctx.report.ok('E2 the canvas ends above the bar with the pager inside it at 1440', geometry.canvasBottom <= geometry.barTop + 0.5 && geometry.pagerBottom <= geometry.canvasBottom, geometry);
+    await click(ctx, '.design-answer-approve');
+    await wait(ctx, "!document.querySelector('.design-answer-receipt')?.hidden && /^Approved/.test(document.querySelector('.design-answer-receipt').textContent)", 'the bar receipt');
+    await session.screenshot(path.join(ctx.report.dir, 'next-design-home-in-review-receipt-1440.png'));
+    await wait(ctx, `!document.querySelector('.design-home').hidden && !document.querySelector(${JSON.stringify(tile(wide.question_id))})`, 'Home without the tile');
+    ctx.report.ok('E2 after the receipt Design is Home without the tile', true);
+    const approved = await session.eval(storedAnswer(wide.question_id));
+    ctx.report.ok('E2 prompt.list reads back the approval option alone', approved?.state === 'answered' &&
+      JSON.stringify(approved.answer?.selections) === '["approve"]' && !approved.answer?.custom_text, approved?.answer);
+
+    await open(ctx, design, 390);
+    await wait(ctx, `!!document.querySelector(${JSON.stringify(tile(narrow.question_id))})`, 'the tile at 390');
+    await click(ctx, tile(narrow.question_id));
+    await wait(ctx, setShown(narrow.views) + " && !document.querySelector('.design-answer').hidden", 'the set and its bar at 390');
+    const phoneGeometry = await session.eval(`(() => {
+      const canvas = document.querySelector('.design-stage').getBoundingClientRect(), bar = document.querySelector('.design-answer').getBoundingClientRect();
+      const pager = document.querySelector('.design-step').getBoundingClientRect(), buttons = [...document.querySelectorAll('.design-answer-rest > .design-answer-button:not([hidden])')].map(b => b.getBoundingClientRect());
+      return { canvasBottom: canvas.bottom, barTop: bar.top, pagerBottom: pager.bottom, buttons: buttons.map(b => [Math.round(b.left), Math.round(b.width)]), line: document.querySelector('.design-answer-who').getBoundingClientRect().bottom, buttonTop: buttons[0].top };
+    })()`);
+    ctx.report.ok('E2 at 390 the canvas ends above the bar, the line sits above two buttons that share the width', phoneGeometry.canvasBottom <= phoneGeometry.barTop + 0.5 &&
+      phoneGeometry.pagerBottom <= phoneGeometry.canvasBottom && phoneGeometry.buttons.length === 2 && phoneGeometry.line <= phoneGeometry.buttonTop, phoneGeometry);
+    await session.screenshot(path.join(ctx.report.dir, 'next-design-home-in-review-set-390.png'));
+    await click(ctx, '.design-answer-rest .design-answer-button:not(.is-primary)');
+    await wait(ctx, "document.querySelector('.design-answer-bar').dataset.view === 'write'", 'the feedback box');
+    const words = 'Move the totals above the line items.';
+    await session.eval(`(() => { const box = document.querySelector('.design-answer-text'); box.value = ${JSON.stringify(words)}; box.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    await session.screenshot(path.join(ctx.report.dir, 'next-design-home-in-review-feedback-390.png'));
+    await click(ctx, '.design-answer-send');
+    await wait(ctx, "/^Feedback sent/.test(document.querySelector('.design-answer-receipt:not([hidden])')?.textContent || '')", 'the feedback receipt');
+    await wait(ctx, `!document.querySelector('.design-home').hidden && !document.querySelector(${JSON.stringify(tile(narrow.question_id))})`, 'Home without the second tile');
+    const feedback = await session.eval(storedAnswer(narrow.question_id));
+    ctx.report.ok('E2 prompt.list reads back the typed feedback with no selection', feedback?.state === 'answered' &&
+      !feedback.answer?.selections?.length && (feedback.answer?.custom_text === words || feedback.answer?.text === words), feedback?.answer);
+  });
+}
+
+// E3: at 390 px the board opens as its sections; a section opens alone; a reload returns to the list; Whole board
+// opens everything; at 1440 px the same board is a canvas.
+async function sectionsPhone(ctx) {
+  const { session } = ctx;
+  await withReviews(ctx, async () => {
+    await stageReviewsBoard(ctx);
+    await open(ctx, design + reviewsRoute, 390);
+    await wait(ctx, "!!document.querySelector('.design-sections:not([hidden]) .design-section-row')", 'the list of sections');
+    await check(ctx, 'E3 one row per section with its count, then Whole board',
+      `JSON.stringify([...document.querySelectorAll('.design-section-row')].map(row => row.querySelector('b').textContent + ':' + row.querySelector('small').textContent)) ===
+        ${JSON.stringify(JSON.stringify([...reviewSections.map(title => title + ':10 screens'), 'Whole board:30 screens']))}`);
+    await session.screenshot(path.join(ctx.report.dir, 'next-design-sections-390.png'));
+    await session.eval("[...document.querySelectorAll('.design-section-row')][1].click(); true");
+    await wait(ctx, "document.querySelectorAll('.design-card .design-screen').length === 10 && document.querySelector('.design-board-title').textContent === 'Review'", 'one section alone');
+    await check(ctx, 'E3 the section holds only its screens', `[...document.querySelectorAll('.design-card .design-screen')].every(node => Number(node.dataset.view.slice(1)) >= 10 && Number(node.dataset.view.slice(1)) < 20)`);
+    await session.screenshot(path.join(ctx.report.dir, 'next-design-section-390.png'));
+    await click(ctx, '.design-card ' + nextButton);
+    await wait(ctx, "!!document.querySelector('.design-screen.is-current')", 'a step in the section');
+    await atPath(ctx, design + reviewsRoute);
+    await session.send('Page.reload');
+    await wait(ctx, 'performance.getEntriesByType("navigation")[0]?.type === "reload"', 'reload');
+    await wait(ctx, "!!document.querySelector('.design-sections:not([hidden]) .design-section-row')", 'the list again');
+    ctx.report.ok('E3 a reload in a section returns to the list', true);
+    await click(ctx, '.design-section-row.is-whole');
+    await wait(ctx, "document.querySelectorAll('.design-card .design-screen').length === 30", 'the whole board');
+    ctx.report.ok('E3 Whole board opens every screen', true);
+    await open(ctx, design + reviewsRoute, 1440);
+    await boardReady(ctx);
+    await check(ctx, 'E3 at 1440 the same board opens as a canvas', "document.querySelector('.design-sections').hidden && document.querySelectorAll('.design-card .design-screen').length === 30");
+  });
+}
+
+// E4: the Design-only page, served by the real server, opens a set address and keeps it while stepping, and
+// opens the board address as its sections.
+async function embedSet(ctx) {
+  const { session } = ctx;
+  await withReviews(ctx, async () => {
+    await stageReviewsBoard(ctx);
+    const { stopOwnedProcess } = require('../web_gate');
+    const { proc, origin } = await designServer(ctx);
+    try {
+      const set = embed + reviewsRoute + '?set=s4,s14,s24';
+      const served = await fetch(origin + set, { headers: fixtureIdentity });
+      ctx.report.ok('E4 the real server serves the set address', served.status === 200);
+      await session.send('Network.enable');
+      await session.send('Network.setExtraHTTPHeaders', { headers: fixtureIdentity });
+      await open(ctx, set, 390, origin);
+      await boardReady(ctx);
+      await check(ctx, 'E4 the set address opens its screens', `JSON.stringify([...document.querySelectorAll('.design-screen')].map(node => node.dataset.view)) === '["s4","s14","s24"]' && !document.querySelector('.design-answer:not([hidden])')`);
+      await click(ctx, nextButton);
+      await wait(ctx, `location.pathname === ${JSON.stringify(embed + reviewsRoute + '/s4')} && location.search === '?set=s4,s14,s24'`, 'a step keeps the set');
+      ctx.report.ok('E4 stepping keeps the set in the address', true, await session.eval('location.pathname + location.search'));
+      await session.screenshot(path.join(ctx.report.dir, 'next-design-embed-set-390.png'));
+      await open(ctx, embed + reviewsRoute, 390, origin);
+      await wait(ctx, "!!document.querySelector('.design-sections:not([hidden]) .design-section-row')", 'the sections list on the Design-only page');
+      ctx.report.ok('E4 the board address opens the sections list', true);
+    } finally {
+      await session.send('Network.setExtraHTTPHeaders', { headers: {} });
+      await session.send('Network.disable');
+      await stopOwnedProcess(proc);
+    }
+  });
+}
+
 function isolated(run) {
   return async ctx => {
     assert.ok(ctx.runtime.fixtureScratch, 'Design scenarios require the isolated web fixture');
@@ -1084,4 +1327,8 @@ module.exports = [
   ['next-design-link-phone', isolated(designLinkPhone)],
   ['next-picture-design-switch', isolated(pictureDesignSwitch)],
   ['next-design-load', isolated(loadBoard)],
+  ['next-design-review-set', isolated(reviewSetJourney)],
+  ['next-design-home-in-review', isolated(homeInReview)],
+  ['next-design-sections-phone', isolated(sectionsPhone)],
+  ['next-design-embed-set', isolated(embedSet)],
 ];

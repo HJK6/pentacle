@@ -1,0 +1,739 @@
+'use strict';
+
+// Design reviews open as sets, sections on a phone (spec_pentacle__design_fast_reviews_and_sections_2026_12):
+// U2 the set, U4 the In review row, U5 sections, U6 the answer bar.
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { JSDOM } = require('jsdom');
+const { createDesignViewer } = require('../renderer/next/design_viewer');
+const { createQuestions } = require('../renderer/next/questions');
+
+const flush = async (n = 6) => { for (let i = 0; i < n; i += 1) await new Promise(resolve => setImmediate(resolve)); };
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const RECEIPT = 60;
+const SHA = n => String(n).repeat(64).slice(0, 64);
+
+// A board of `count` screens in `sections` sections of equal size, a note, an arrow inside the first section,
+// one across sections, and `loose` screens outside every section. `phone` screens are taller than wide.
+function board({ count = 30, sections = 3, loose = 0, phone = false, prototypes = 0, changed_at = '2026-12-17T10:00:00Z' } = {}) {
+  const w = phone ? 400 : 1000, h = phone ? 860 : 700;
+  const per = Math.ceil(count / Math.max(1, sections));
+  const nodes = [];
+  for (let s = 0; s < sections; s += 1) nodes.push({ type: 'section', title: 'Part ' + (s + 1), x: s * 6000 - 100, y: -100, w: 5800, h: 20000 });
+  for (let i = 0; i < count; i += 1) {
+    const s = sections ? Math.floor(i / per) : 0, j = sections ? i % per : i;
+    nodes.push({ type: 'screen', view: 's' + i, title: 'Screen ' + i, x: s * 6000 + (j % 4) * (w + 200), y: Math.floor(j / 4) * (h + 200), w, h });
+  }
+  for (let i = 0; i < loose; i += 1) nodes.push({ type: 'screen', view: 'loose' + i, title: 'Loose ' + i, x: 100000 + i * 1200, y: 0, w, h });
+  nodes.push({ type: 'note', text: 'A note', x: 0, y: 30000, w: 600, h: 200 });
+  nodes.push({ type: 'arrow', from: 's0', to: 's1', label: 'inside' });
+  if (sections > 1) nodes.push({ type: 'arrow', from: 's0', to: 's' + per, label: 'across' });
+  const views = nodes.filter(node => node.type === 'screen').map((node, index) => ({
+    id: node.view, title: node.title, screenshots: [{ path: 'screenshots/' + node.view + '.png' }],
+    ...(index >= count + loose - prototypes ? { variant: 'prototype' } : {}),
+  }));
+  return { nodes, views, changed_at };
+}
+
+function catalog(boards = { big: board() }, revision = 1) {
+  const views = Object.values(boards).flatMap(item => item.views);
+  return {
+    schema: 'design-catalog.v1',
+    projects: [{
+      id: 'delivery', title: 'Delivery', revision_id: String(revision), manifest: { views },
+      designs: Object.entries(boards).map(([id, item]) => ({ id, title: id === 'big' ? 'Big board' : 'Board ' + id, changed_at: item.changed_at, nodes: item.nodes })),
+    }],
+  };
+}
+
+function dom(width = 1440) {
+  const page = new JSDOM('<!doctype html><html><body><main id="app"></main><div id="card"></div></body></html>', { url: 'http://example.test/next/design' });
+  const { window } = page;
+  Object.defineProperty(window, 'innerWidth', { configurable: true, get: () => width });
+  Object.defineProperties(window.HTMLElement.prototype, {
+    clientWidth: { configurable: true, get: () => width },
+    clientHeight: { configurable: true, get: () => 800 },
+  });
+  return window;
+}
+
+// The viewer with a catalog queue; `reviews` is the Questions card's side, a fake or the real one.
+function viewer(t, { width = 1440, embedded = false, reviews = null, window = dom(width) } = {}) {
+  const root = window.document.getElementById('app');
+  const queue = [], handled = [];
+  const fetch = async url => {
+    if (url !== '/api/designs') return Response.json({ document: '<p>Live</p>' });
+    return queue.shift() ?? new Response(null, { status: 304 });
+  };
+  const view = createDesignViewer(root, { fetch, embedded, reviews, onNavigate: target => handled.push(target) });
+  t.after(() => { view.close(); });
+  const $ = selector => root.querySelector(selector);
+  const $$ = selector => [...root.querySelectorAll(selector)];
+  return {
+    window, root, view, handled, $, $$,
+    respond: (body, etag = '1') => queue.push(Response.json(body, { headers: { ETag: '"' + etag + '"' } })),
+    async open(target, context) { await view.open(target, context); await flush(); },
+    shown: () => $$('.design-screen').map(node => node.dataset.view),
+    key(value) { return view.handleKey(new window.KeyboardEvent('keydown', { key: value })); },
+    pick(view) { root.querySelector(`.design-screen-hit[data-value="${view}"]`).click(); },
+  };
+}
+
+// A fake Questions side for the viewer alone: a list, a change signal, pictures and question opening.
+function fakeReviews(list = []) {
+  const listeners = new Set(), opened = [], bars = [];
+  return {
+    items: list, opened, bars,
+    list: () => list,
+    subscribe(listener) { listeners.add(listener); listener(); return () => listeners.delete(listener); },
+    change(next) { list.splice(0, list.length, ...next); for (const listener of listeners) listener(); },
+    // A picture is the card's own blob: its sha stands in for the image here.
+    picture(blob, title, className) {
+      return Object.assign(globalThis.__doc.createElement('span'), { className, title: blob.sha });
+    },
+    mountBar(host, id) {
+      const element = host.ownerDocument.createElement('div');
+      element.className = 'fake-bar';
+      element.dataset.question = id;
+      host.append(element);
+      const bar = { id, paint() {}, holding: () => false, destroy() { element.remove(); } };
+      bars.push(id);
+      return bar;
+    },
+    openQuestion: id => opened.push(id),
+  };
+}
+
+function review(id, ids, extra = {}) {
+  return {
+    id, title: 'Review ' + id, created_at: '2026-12-17T09:00:00Z', project_id: 'delivery', design_id: 'big',
+    screens: ids.map(view => ({ view_id: view, title: view, blob: { sha: SHA(1), mime: 'image/png' }, w: 1000, h: 700 })), ...extra,
+  };
+}
+
+const big = { project_id: 'delivery', design_id: 'big' };
+
+// ---------------------------------------------------------------- U2: a set opens as its own screens
+test('a set mounts exactly its screens in its order, and no section, arrow or note; the pager counts it', async t => {
+  const ui = viewer(t);
+  ui.respond(catalog());
+  await ui.open({ ...big, view_ids: ['s3', 's1', 's7'] });
+  assert.deepEqual(ui.shown(), ['s3', 's1', 's7']);
+  assert.equal(ui.$$('.design-section').length, 0);
+  assert.equal(ui.$$('.design-note').length, 0);
+  assert.equal(ui.$$('.design-arrows g path').length, 0);
+  assert.equal(ui.$('button[aria-label="Screens"]').textContent, '3 screens');
+  ui.$('button[aria-label="Screens"]').click();
+  assert.deepEqual(ui.$$('.design-outline button').map(button => button.dataset.value), ['s3', 's1', 's7']);
+  assert.deepEqual(ui.handled.at(-1), { ...big, view_ids: ['s3', 's1', 's7'] });
+});
+
+test('an id that is not a screen of the board is skipped; with none left the board opens without the set', async t => {
+  const ui = viewer(t);
+  ui.respond(catalog());
+  await ui.open({ ...big, view_ids: ['s2', 'gone', 's4'] });
+  assert.deepEqual(ui.shown(), ['s2', 's4']);
+  assert.equal(ui.$('.design-set-count').textContent, '2 of 30 screens');
+  assert.deepEqual(ui.handled.at(-1).view_ids, ['s2', 'gone', 's4'], 'the address keeps the set it was given');
+  ui.respond(catalog());
+  await ui.open({ ...big, view_ids: ['gone'] });
+  assert.equal(ui.shown().length, 30);
+  assert.equal(ui.$$('.design-section').length, 3);
+  assert.deepEqual(ui.handled.at(-1), big);
+  assert.equal(ui.$('.design-set-count').hidden, true);
+});
+
+test('a set of one screen opens with it current and Escape returns Home', async t => {
+  const ui = viewer(t);
+  ui.respond(catalog());
+  await ui.open({ ...big, view_ids: ['s5'] });
+  assert.deepEqual(ui.shown(), ['s5']);
+  assert.equal(ui.$('.design-step').hidden, true);
+  assert.equal(ui.$('.design-set-count').textContent, '1 of 30 screens');
+  assert.ok(ui.$('.design-screen[data-view="s5"]').classList.contains('is-current'));
+  assert.equal(ui.key('Escape'), true);
+  assert.equal(ui.$('.design-home').hidden, false);
+  assert.equal(ui.handled.at(-1), null);
+});
+
+test('rows of four web screens or six phone screens, by the first; on the phone layout web stacks and phone goes two a row', async t => {
+  const left = (ui, view) => Number.parseFloat(ui.$(`.design-screen[data-view="${view}"]`).style.left);
+  const top = (ui, view) => Number.parseFloat(ui.$(`.design-screen[data-view="${view}"]`).style.top);
+  const web = board({ count: 8, sections: 0 }), tall = board({ count: 8, sections: 0, phone: true });
+  for (const node of tall.nodes) if (node.view) { node.view = 'p' + node.view; }
+  for (const view of tall.views) view.id = 'p' + view.id;
+  const mixed = catalog({ big: { ...web, nodes: [...web.nodes, ...tall.nodes.filter(node => node.type === 'screen')], views: [...web.views, ...tall.views] } });
+  const desk = viewer(t);
+  desk.respond(mixed);
+  await desk.open({ ...big, view_ids: ['s0', 's1', 's2', 's3', 's4'] });
+  assert.equal(top(desk, 's3'), 0);
+  assert.ok(top(desk, 's4') > 0, 'the fifth web screen starts a row');
+  assert.equal(left(desk, 's4'), 0);
+  desk.respond(mixed);
+  await desk.open({ ...big, view_ids: ['ps0', 's0', 'ps1', 'ps2', 'ps3', 'ps4', 'ps5'] });
+  assert.equal(top(desk, 'ps4'), 0, 'a set led by a phone screen has six a row, a web screen among them');
+  assert.ok(top(desk, 'ps5') > 0);
+
+  const phone = viewer(t, { width: 390 });
+  phone.respond(mixed);
+  await phone.open({ ...big, view_ids: ['s0', 's1'] });
+  assert.equal(left(phone, 's1'), 0);
+  assert.ok(top(phone, 's1') > 0, 'web screens stack on the phone layout');
+  phone.respond(mixed);
+  await phone.open({ ...big, view_ids: ['ps0', 'ps1', 'ps2'] });
+  assert.equal(top(phone, 'ps1'), 0);
+  assert.ok(top(phone, 'ps2') > 0, 'phone screens go two a row');
+});
+
+test('the bar: count and Whole board outside the phone layout, a floating pill on it, the crumb only for a known review', async t => {
+  const fake = fakeReviews([review('q1', ['s1', 's2'])]);
+  const desk = viewer(t, { reviews: fake });
+  globalThis.__doc = desk.window.document;
+  desk.respond(catalog());
+  await desk.open({ ...big, view_ids: ['s1', 's2'] });
+  assert.equal(desk.$('.design-board-title').textContent, 'Review q1');
+  assert.equal(desk.$('.design-project-crumb').textContent, 'In review');
+  assert.equal(desk.$('.design-project-crumb').hidden, false);
+  assert.equal(desk.$('.design-set-count').textContent, '2 of 30 screens');
+  assert.equal(desk.$('.design-whole').hidden, false);
+  assert.equal(desk.$('.design-set-pill').hidden, true);
+  desk.respond(catalog());
+  await desk.open({ ...big, view_ids: ['s1', 's3'] });
+  assert.equal(desk.$('.design-board-title').textContent, 'Big board', 'no review is known: the board names the set');
+  assert.equal(desk.$('.design-project-crumb').hidden, true);
+  desk.$('.design-project-crumb').hidden = false;
+
+  const phone = viewer(t, { width: 390, reviews: fake });
+  phone.respond(catalog());
+  await phone.open({ ...big, view_ids: ['s1', 's2'] });
+  assert.equal(phone.$('.design-board-title').textContent, 'Review q1');
+  assert.equal(phone.$('.design-set-count').hidden, true);
+  assert.equal(phone.$('.design-whole').hidden, true);
+  assert.equal(phone.$('.design-set-pill').hidden, false);
+  assert.match(phone.$('.design-set-pill').textContent, /^2 of 30 screensWhole board$/);
+  // "In review" is not drawn on the phone layout: its crumb is hidden there by the stylesheet.
+  assert.equal(phone.$('.design-project-crumb').classList.contains('is-kept'), false);
+});
+
+test('Back and Escape: a current screen steps back to the overview, the overview returns Home', async t => {
+  const ui = viewer(t);
+  ui.respond(catalog());
+  await ui.open({ ...big, view_id: 's2', view_ids: ['s1', 's2', 's3'] });
+  assert.ok(ui.$('.design-screen[data-view="s2"]').classList.contains('is-current'));
+  assert.deepEqual(ui.handled.at(-1), { ...big, view_id: 's2', view_ids: ['s1', 's2', 's3'] });
+  ui.key('Escape');
+  assert.equal(ui.$$('.design-screen.is-current').length, 0);
+  assert.deepEqual(ui.handled.at(-1), { ...big, view_ids: ['s1', 's2', 's3'] });
+  ui.key('Escape');
+  assert.equal(ui.$('.design-home').hidden, false);
+  ui.respond(catalog());
+  await ui.open({ ...big, view_ids: ['s1', 's2'] });
+  ui.$('.design-board-bar [aria-label="Back"]').click();
+  assert.equal(ui.$('.design-home').hidden, false);
+  assert.equal(ui.handled.at(-1), null);
+});
+
+test('stepping keeps the set in the target; Whole board keeps the current screen and drops the set', async t => {
+  const ui = viewer(t);
+  ui.respond(catalog());
+  await ui.open({ ...big, view_ids: ['s1', 's9', 's4'] });
+  ui.pick('s9');
+  assert.deepEqual(ui.handled.at(-1), { ...big, view_id: 's9', view_ids: ['s1', 's9', 's4'] });
+  ui.$('button[aria-label="Next screen"]').click();
+  assert.deepEqual(ui.handled.at(-1), { ...big, view_id: 's4', view_ids: ['s1', 's9', 's4'] });
+  ui.$('.design-whole').click();
+  await flush();
+  assert.equal(ui.shown().length, 30);
+  assert.ok(ui.$('.design-screen[data-view="s4"]').classList.contains('is-current'));
+  assert.deepEqual(ui.handled.at(-1), { ...big, view_id: 's4' });
+  assert.equal(ui.$('.design-set-count').hidden, true);
+});
+
+test('Whole board on the phone layout opens the canvas of a board over 24 screens, not its sections', async t => {
+  const ui = viewer(t, { width: 390 });
+  ui.respond(catalog());
+  await ui.open({ ...big, view_ids: ['s1', 's2'] });
+  ui.$('.design-set-pill button').click();
+  await flush();
+  assert.equal(ui.$('.design-sections').hidden, true);
+  assert.equal(ui.$('.design-board').hidden, false);
+  assert.equal(ui.shown().length, 30);
+});
+
+test('Show on a new version keeps the set', async t => {
+  const ui = viewer(t);
+  ui.respond(catalog());
+  await ui.open({ ...big, view_ids: ['s1', 's2'] });
+  const next = catalog({ big: board({ changed_at: '2026-12-17T11:00:00Z' }) }, 2);
+  ui.respond(next, '2');
+  await ui.view.refresh();
+  assert.equal(ui.$('.design-update').hidden, false);
+  ui.$('[aria-label="Show new version"]').click();
+  await flush();
+  assert.deepEqual(ui.shown(), ['s1', 's2']);
+  assert.deepEqual(ui.handled.at(-1).view_ids, ['s1', 's2']);
+});
+
+// ---------------------------------------------------------------- U4: Home starts with what is in review
+test('the In review row: above Recent, newest first, with the card pictures, count, dot, title, board and age', async t => {
+  const now = Date.now(), at = minutes => new Date(now - minutes * 60000).toISOString();
+  const phoneShot = view => ({ view_id: view, title: view, blob: { sha: SHA(view.length), mime: 'image/png' }, w: 400, h: 860 });
+  const fake = fakeReviews([
+    review('old', ['s1', 's2'], { created_at: at(120) }),
+    { ...review('tall', [], { created_at: at(5) }), screens: ['s3', 's4', 's5', 's6'].map(phoneShot) },
+    review('gone-board', ['s1'], { design_id: 'missing', created_at: at(1) }),
+  ]);
+  const ui = viewer(t, { reviews: fake });
+  globalThis.__doc = ui.window.document;
+  ui.respond(catalog());
+  await ui.open();
+  assert.deepEqual(ui.$$('.design-project-title').map(h => h.firstChild.textContent), ['In review', 'Recent', 'Projects']);
+  assert.equal(ui.$('.design-review-title small').textContent, '2');
+  const tiles = ui.$$('.design-review-tile');
+  assert.deepEqual(tiles.map(tile => tile.dataset.question), ['tall', 'old'], 'newest first; a board not in the library is left out');
+  assert.equal(tiles[0].querySelectorAll('.design-tile-still').length, 3, 'three pictures for phone screens');
+  assert.equal(tiles[1].querySelectorAll('.design-tile-still').length, 1);
+  assert.equal(tiles[1].querySelector('.design-tile-still').title, SHA(1), "the card's own picture");
+  assert.equal(tiles[0].querySelector('.design-review-count').textContent, '4');
+  assert.ok(tiles[0].querySelector('.design-asks'));
+  assert.equal(tiles[0].querySelector('.design-tile-name').textContent, 'Review tall');
+  assert.equal(tiles[0].querySelector('.design-tile-meta').textContent, 'Big board · 5m ago');
+});
+
+test('with a project filter the row holds its reviews and the grid is headed Boards; with no review there is no row', async t => {
+  const fake = fakeReviews([review('q1', ['s1'])]);
+  const ui = viewer(t, { reviews: fake });
+  globalThis.__doc = ui.window.document;
+  ui.respond(catalog({ big: board(), other: board({ count: 2, sections: 0 }) }));
+  await ui.open();
+  ui.$('.design-filter').click();
+  ui.$('.design-pick .dash-project-choice[title="Delivery"]').click();
+  assert.deepEqual(ui.$$('.design-project-title').map(h => h.firstChild.textContent), ['In review', 'Boards']);
+  fake.change([]);
+  assert.deepEqual(ui.$$('.design-project-title').map(h => h.firstChild.textContent), []);
+  ui.$('.design-filter').click();
+  ui.$('.design-pick .dash-project-choice[title="All projects"]').click();
+  assert.deepEqual(ui.$$('.design-project-title').map(h => h.firstChild.textContent), ['Recent', 'Projects']);
+  assert.equal(ui.$('.design-review-tile'), null);
+});
+
+test('the Design-only page has no row and no bar', async t => {
+  const fake = fakeReviews([review('q1', ['s1', 's2'])]);
+  const ui = viewer(t, { embedded: true, reviews: fake });
+  globalThis.__doc = ui.window.document;
+  ui.respond(catalog());
+  await ui.open();
+  assert.equal(ui.$('.design-review-tile'), null);
+  ui.respond(catalog());
+  await ui.open({ ...big, view_ids: ['s1', 's2'] });
+  assert.equal(ui.$('.design-answer').hidden, true);
+  assert.deepEqual(fake.bars, []);
+});
+
+test('a tile opens its set with its bar and no Questions card; a tile leaves when its question does; one with no screen left opens its question', async t => {
+  const fake = fakeReviews([review('q1', ['s1', 'gone', 's2']), review('q2', ['nope'])]);
+  const ui = viewer(t, { reviews: fake });
+  globalThis.__doc = ui.window.document;
+  ui.respond(catalog());
+  await ui.open();
+  ui.$('.design-review-tile[data-question="q1"]').click();
+  assert.deepEqual(ui.shown(), ['s1', 's2'], 'stale or not, the screens still on the board');
+  assert.deepEqual(ui.handled.at(-1), { ...big, view_ids: ['s1', 'gone', 's2'] });
+  assert.deepEqual(fake.opened, []);
+  assert.equal(ui.$('.design-answer').hidden, false);
+  assert.equal(ui.$('.fake-bar').dataset.question, 'q1');
+  ui.$('.design-board-bar [aria-label="Back"]').click();
+  ui.$('.design-review-tile[data-question="q2"]').click();
+  assert.deepEqual(fake.opened, ['q2']);
+  assert.equal(ui.$('.design-home').hidden, false);
+  fake.change([review('q2', ['nope'])]);
+  assert.equal(ui.$('.design-review-tile[data-question="q1"]'), null);
+});
+
+// ---------------------------------------------------------------- U5: a large board opens as its sections on a phone
+test('sections: the list appears at 25 screens and two sections on the phone layout, and not otherwise', async t => {
+  const list = async (boards, target = big, width = 390) => {
+    const ui = viewer(t, { width });
+    ui.respond(catalog(boards));
+    await ui.open(target);
+    return ui.$('.design-sections').hidden === false;
+  };
+  assert.equal(await list({ big: board({ count: 25, sections: 2 }) }), true);
+  assert.equal(await list({ big: board({ count: 24, sections: 2 }) }), false);
+  assert.equal(await list({ big: board({ count: 30, sections: 1 }) }), false);
+  assert.equal(await list({ big: board() }, { ...big, view_id: 's3' }), false);
+  assert.equal(await list({ big: board() }, big, 1440), false);
+  assert.equal(await list({ big: board({ count: 25, sections: 2, prototypes: 1 }) }), true, 'a prototype counts as a screen');
+});
+
+test('sections: one row per section in board order with its pictures and count, none for loose screens, then Whole board', async t => {
+  const ui = viewer(t, { width: 390 });
+  ui.respond(catalog({ big: board({ count: 30, sections: 3, loose: 2 }) }));
+  await ui.open(big);
+  const rows = ui.$$('.design-section-row');
+  assert.deepEqual(rows.map(row => row.querySelector('b').textContent), ['Part 1', 'Part 2', 'Part 3', 'Whole board']);
+  assert.deepEqual(rows.map(row => row.querySelector('small').textContent), ['10 screens', '10 screens', '10 screens', '32 screens']);
+  assert.equal(rows[0].querySelectorAll('img').length, 1);
+  assert.equal(rows[0].querySelector('img').getAttribute('src'), '/design-media/delivery/1/screenshots/s0.png');
+  assert.equal(rows[3].querySelectorAll('img').length, 0);
+  assert.equal(ui.$('.design-board-title').textContent, 'Big board');
+  assert.deepEqual(ui.handled.at(-1), big);
+
+  const phones = viewer(t, { width: 390 });
+  phones.respond(catalog({ big: board({ phone: true }) }));
+  await phones.open(big);
+  assert.equal(phones.$('.design-section-row').querySelectorAll('img').length, 3, 'three pictures for phone screens');
+});
+
+test('a section holds its frame, its screens and the arrows between them, no note; the address stays the board', async t => {
+  const ui = viewer(t, { width: 390 });
+  ui.respond(catalog());
+  await ui.open(big);
+  ui.$$('.design-section-row')[0].click();
+  await flush();
+  assert.equal(ui.$$('.design-section').length, 1);
+  assert.deepEqual(ui.shown(), Array.from({ length: 10 }, (_, i) => 's' + i));
+  assert.equal(ui.$$('.design-note').length, 0);
+  assert.equal(ui.$$('.design-arrows g path').length, 1, 'only the arrow inside the section');
+  assert.equal(ui.$('.design-project-crumb').textContent, 'Big board');
+  assert.ok(ui.$('.design-project-crumb').classList.contains('is-kept'));
+  assert.equal(ui.$('.design-board-title').textContent, 'Part 1');
+  ui.pick('s3');
+  assert.deepEqual(ui.handled.at(-1), big, 'no screen in the address inside a section');
+  ui.key('Escape');
+  assert.equal(ui.$$('.design-screen.is-current').length, 0);
+  ui.key('Escape');
+  assert.equal(ui.$('.design-sections').hidden, false, 'Escape from the overview returns to the list');
+  ui.$$('.design-section-row')[1].click();
+  ui.$('.design-board-bar [aria-label="Back"]').click();
+  assert.equal(ui.$('.design-sections').hidden, false, 'Back in a section returns to the list');
+  assert.equal(ui.key('Escape'), true);
+  assert.equal(ui.$('.design-home').hidden, false, 'Escape on the list returns Home');
+  ui.respond(catalog());
+  await ui.open(big);
+  ui.$('.design-board-bar [aria-label="Back"]').click();
+  assert.equal(ui.$('.design-home').hidden, false, 'Back on the list returns Home');
+});
+
+test('Whole board from the list opens everything; Show keeps a section by title or falls back to the list', async t => {
+  const ui = viewer(t, { width: 390 });
+  ui.respond(catalog());
+  await ui.open(big);
+  ui.$('.design-section-row.is-whole').click();
+  await flush();
+  assert.equal(ui.shown().length, 30);
+  assert.equal(ui.$$('.design-note').length, 1);
+
+  ui.respond(catalog());
+  await ui.open(big);
+  ui.$$('.design-section-row')[1].click();
+  const renamed = board({ changed_at: '2026-12-17T11:00:00Z' });
+  ui.respond(catalog({ big: renamed }, 2), '2');
+  await ui.view.refresh();
+  ui.$('[aria-label="Show new version"]').click();
+  await flush();
+  assert.equal(ui.$('.design-board-title').textContent, 'Part 2');
+  renamed.nodes[1].title = 'Renamed';
+  ui.respond(catalog({ big: { ...renamed, changed_at: '2026-12-17T12:00:00Z' } }, 3), '3');
+  await ui.view.refresh();
+  ui.$('[aria-label="Show new version"]').click();
+  await flush();
+  assert.equal(ui.$('.design-sections').hidden, false);
+});
+
+// ---------------------------------------------------------------- U6: the answer bar, with the real Questions card
+function reviewNotice(id, ids, { created_at = '2026-12-17T09:00:00Z', current = true, design_id = 'big' } = {}) {
+  return {
+    notification_id: 'notice-' + id, producer: 'agent_question.v1', state: 'open', severity: 'info', created_at,
+    title: 'Review ' + id, body: 'Approve these screens.', actions: [{ kind: 'yes_no' }],
+    question: {
+      question_id: id, producer_stream_id: 'fixture:v2-lead', response_mode: 'single_choice', state: 'open', answer: null,
+      snoozed_until: null, allow_custom: true, options: [{ label: 'Approve all ' + ids.length + ' screens', value: 'approve' }],
+      card: {
+        v: 1, kind: 'review',
+        design: {
+          project_id: 'delivery', design_id, revision_id: 'c'.repeat(64), label: 'revision 3', current,
+          screens: ids.map(view => ({ view_id: view, title: 'Screen ' + view, blob: { sha: SHA(2), mime: 'image/png', bytes: 1 }, w: 1440, h: 900 })),
+        },
+      },
+    },
+  };
+}
+
+// The workspace page in jsdom: the Questions card beside Design, wired as the entry wires them.
+function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, changed_at } = {}) {
+  const window = dom(width);
+  const { document } = window;
+  const calls = [], closed = [];
+  let control = null, ui = null, shown = null;
+  const bridge = {
+    open: (target, context) => { shown = target; void ui.open(target, context); },
+    showing: () => shown,
+    close: () => { closed.push(Date.now()); shown = null; ui.view.close(); },
+  };
+  control = createQuestions({
+    document, notifications, receiptMs: RECEIPT, storage: null, sessions, design: bridge,
+    dictation: { supported: () => false, cancel: async () => {} },
+    cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; }, chatFetchBlob: async () => ({ ok: true, content_b64: 'AAAA' }), ...cc },
+  });
+  control.mountCard(document.getElementById('card'), {});
+  const reviews = {
+    list: () => control.designReviews(),
+    subscribe: listener => control.subscribe(() => listener()),
+    picture: (blob, title, className) => control.picture(blob, title, className),
+    mountBar: (host, id, handlers) => control.mountDesignAnswer(host, id, handlers),
+    openQuestion: id => control.showQuestion(id),
+  };
+  ui = viewer(t, { window, reviews });
+  t.after(() => control.dispose());
+  // The board last changed before the reviews were asked, unless a test says otherwise.
+  const boards = { big: board({ changed_at: changed_at ?? '2026-12-17T08:00:00Z' }) };
+  const respond = () => ui.respond(catalog(boards));
+  const card = selector => document.getElementById('card').querySelector(selector);
+  const type = (element, value) => { element.value = value; element.dispatchEvent(new window.Event('input', { bubbles: true })); };
+  return { window, document, control, ui, calls, closed, bridge, respond, card, type, bar: selector => ui.root.querySelector('.design-answer ' + selector) };
+}
+
+test('the bar shows for a set opened from the card, from a tile, and from an address matching exactly one open review', async t => {
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2'])]);
+  w.card('.nq-row[data-question-id="q1"]').click();
+  w.respond();
+  w.card('.nq-shot').click();
+  await flush(12);
+  assert.deepEqual(w.ui.shown(), ['s1', 's2']);
+  assert.equal(w.ui.$('.design-answer').hidden, false);
+  assert.equal(w.bar('.design-answer-line').textContent, 'Review · revision 3');
+
+  const tile = workspace(t, [reviewNotice('q1', ['s1', 's2'])]);
+  tile.respond();
+  await tile.ui.open();
+  tile.ui.$('.design-review-tile').click();
+  assert.equal(tile.ui.$('.design-answer').hidden, false);
+  assert.equal(tile.card('.nq-review'), null, 'no question card is opened');
+
+  const address = workspace(t, [reviewNotice('q1', ['s1', 's2'])]);
+  address.respond();
+  await address.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  assert.equal(address.ui.$('.design-answer').hidden, false);
+  assert.equal(address.ui.$('.design-project-crumb').textContent, 'In review');
+});
+
+test('no bar for two matching reviews, a set off by one id or in order, no open review, Whole board, a section or a board', async t => {
+  const absent = async (notifications, target, width = 1440) => {
+    const w = workspace(t, notifications, { width });
+    w.respond();
+    await w.ui.open(target);
+    return w;
+  };
+  const two = await absent([reviewNotice('q1', ['s1', 's2']), reviewNotice('q2', ['s1', 's2'])], { ...big, view_ids: ['s1', 's2'] });
+  assert.equal(two.ui.$('.design-answer').hidden, true);
+  assert.equal(two.ui.$('.design-project-crumb').hidden, true);
+  assert.equal((await absent([reviewNotice('q1', ['s1', 's2'])], { ...big, view_ids: ['s1', 's3'] })).ui.$('.design-answer').hidden, true);
+  assert.equal((await absent([reviewNotice('q1', ['s1', 's2'])], { ...big, view_ids: ['s2', 's1'] })).ui.$('.design-answer').hidden, true);
+  assert.equal((await absent([reviewNotice('q1', ['s1', 's2'])], { ...big, view_ids: ['s1', 's2', 's3'] })).ui.$('.design-answer').hidden, true);
+  assert.equal((await absent([], { ...big, view_ids: ['s1', 's2'] })).ui.$('.design-answer').hidden, true);
+  assert.equal((await absent([reviewNotice('q1', ['s1', 's2'])], big)).ui.$('.design-answer').hidden, true);
+  const whole = await absent([reviewNotice('q1', ['s1', 's2'])], { ...big, view_ids: ['s1', 's2'] });
+  whole.ui.$('.design-whole').click();
+  await flush();
+  assert.equal(whole.ui.$('.design-answer').hidden, true);
+  const section = await absent([reviewNotice('q1', ['s1', 's2'])], big, 390);
+  section.ui.$$('.design-section-row')[0].click();
+  assert.equal(section.ui.$('.design-answer').hidden, true);
+});
+
+test('the line names the source the card shows, and approval and feedback send exactly what the card sends', async t => {
+  const sessions = [{ stream_id: 'fixture:v2-lead', display_name: 'Pentacle web', visibility: 'default' }];
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2']), reviewNotice('q2', ['s1', 's2', 's3']), reviewNotice('q3', ['s4']), reviewNotice('q4', ['s5'])], { sessions });
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2', 's3'] });
+  assert.equal(w.bar('.design-answer-line').textContent, 'Pentacle web asks · revision 3');
+  assert.equal(w.bar('.design-answer-approve').textContent, 'Approve all 3 screens');
+  w.bar('.design-answer-approve').click();
+  await flush();
+  // The same answer on the card for an identical question.
+  w.card('.nq-row[data-question-id="q1"]').click();
+  w.card('.nq-approve').click();
+  await flush();
+  assert.deepEqual(w.calls.map(call => call.slice(1)), [['yes_no', { selections: ['approve'], submit: true }], ['yes_no', { selections: ['approve'], submit: true }]]);
+  assert.deepEqual(w.calls.map(call => call[0]), ['notice-q2', 'notice-q1']);
+
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s4'] });
+  w.bar('.design-answer-rest .design-answer-button').click();
+  w.type(w.bar('.design-answer-text'), '  Move the filter  ');
+  w.bar('.design-answer-send').click();
+  await flush();
+  w.control.showQuestion('q4');
+  w.card('.nq-footer-main .nq-secondary').click();
+  w.type(w.card('.nq-feedback-text'), '  Move the filter  ');
+  w.card('.nq-feedback-send').click();
+  await flush();
+  assert.deepEqual(w.calls.slice(2).map(call => call.slice(1)), [['yes_no', { custom_text: 'Move the filter', submit: true }], ['yes_no', { custom_text: 'Move the filter', submit: true }]]);
+});
+
+test('feedback: Send waits for text; Cancel and Escape keep it; the draft is shared with the card both ways; the card Cancel empties it', async t => {
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2'])]);
+  w.card('.nq-row[data-question-id="q1"]').click();
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  w.bar('.design-answer-rest .design-answer-button').click();
+  assert.equal(w.bar('.design-answer-bar').dataset.view, 'write');
+  assert.equal(w.bar('.design-answer-send').disabled, true);
+  w.type(w.bar('.design-answer-text'), 'Lead with the incumbent');
+  assert.equal(w.bar('.design-answer-send').disabled, false);
+  assert.equal(w.card('.nq-feedback-text').value, 'Lead with the incumbent', 'the card shows the same words');
+  w.type(w.card('.nq-feedback-text'), 'Lead with the incumbent price');
+  assert.equal(w.bar('.design-answer-text').value, 'Lead with the incumbent price', 'and the bar shows the card\'s');
+  [...w.ui.root.querySelectorAll('.design-answer-foot button')].find(button => button.textContent === 'Cancel').click();
+  assert.equal(w.bar('.design-answer-bar').dataset.view, 'rest');
+  w.bar('.design-answer-rest .design-answer-button').click();
+  assert.equal(w.bar('.design-answer-text').value, 'Lead with the incumbent price');
+  const escape = new w.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+  let reached = false;
+  w.document.addEventListener('keydown', () => { reached = true; });
+  w.bar('.design-answer-text').dispatchEvent(escape);
+  assert.equal(w.bar('.design-answer-bar').dataset.view, 'rest');
+  assert.equal(reached, false, 'Escape in the box does nothing else');
+  assert.equal(w.ui.$('.design-board').hidden, false);
+  w.bar('.design-answer-rest .design-answer-button').click();
+  w.card('.nq-feedback-cancel').click();
+  await flush();
+  assert.equal(w.bar('.design-answer-text').value, '', 'the card\'s Cancel discards the text, and the bar shows the box empty');
+  assert.equal(w.calls.length, 0);
+});
+
+test('a set opened from a tile or an address: the receipt, then Home without the tile', async t => {
+  const sessions = [{ stream_id: 'fixture:v2-lead', display_name: 'Pentacle web', visibility: 'default' }];
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2'])], { sessions });
+  w.respond();
+  await w.ui.open();
+  w.ui.$('.design-review-tile').click();
+  w.bar('.design-answer-approve').click();
+  await flush();
+  assert.equal(w.bar('.design-answer-bar').dataset.view, 'receipt');
+  assert.equal(w.bar('.design-answer-receipt').textContent, 'ApprovedPentacle web has been told.');
+  assert.equal(w.ui.$('.design-board').hidden, false);
+  await sleep(RECEIPT + 30);
+  await flush();
+  assert.equal(w.ui.$('.design-home').hidden, false, 'Home after the receipt');
+  assert.equal(w.ui.$('.design-review-tile'), null);
+  assert.equal(w.closed.length, 0);
+
+  const plain = workspace(t, [reviewNotice('q1', ['s1', 's2'])]);
+  plain.respond();
+  await plain.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  plain.bar('.design-answer-rest .design-answer-button').click();
+  plain.type(plain.bar('.design-answer-text'), 'Change it');
+  plain.bar('.design-answer-send').click();
+  await flush();
+  assert.equal(plain.bar('.design-answer-receipt').textContent, 'Feedback sent', 'no source, no second line');
+  await sleep(RECEIPT + 30);
+  await flush();
+  assert.equal(plain.ui.$('.design-home').hidden, false);
+});
+
+test('a set opened from the card: both receipts, then Design closes and the card moves on; answered on the card it closes at once', async t => {
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2']), reviewNotice('q2', ['s3'])]);
+  w.card('.nq-row[data-question-id="q1"]').click();
+  w.respond();
+  w.card('.nq-shot').click();
+  await flush(12);
+  w.bar('.design-answer-approve').click();
+  await flush();
+  assert.equal(w.bar('.design-answer-receipt b').textContent, 'Approved');
+  assert.equal(w.card('.next-question-sent-label').textContent, 'Answer sent');
+  assert.equal(w.closed.length, 0, 'Design waits for the receipt');
+  await sleep(RECEIPT + 30);
+  await flush();
+  assert.equal(w.closed.length, 1);
+  assert.equal(w.card('.next-question-sent-label'), null, 'no second receipt');
+  assert.equal(w.card('.nq-page').dataset.questionId, 'q2', 'the card moved on to the next question');
+
+  w.respond();
+  w.card('.nq-shot').click();
+  await flush(12);
+  assert.equal(w.ui.$('.design-answer').hidden, false);
+  w.card('.nq-approve').click();
+  await flush();
+  assert.equal(w.closed.length, 2, 'answered on the card: Design closes with its question');
+});
+
+test('the bar leaves when its question is answered elsewhere, and the set stays', async t => {
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2'])]);
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  assert.equal(w.ui.$('.design-answer').hidden, false);
+  w.card('.nq-row[data-question-id="q1"]').click();
+  w.card('.nq-approve').click();
+  await flush();
+  assert.equal(w.ui.$('.design-answer').hidden, true);
+  assert.deepEqual(w.ui.shown(), ['s1', 's2']);
+  assert.equal(w.ui.$('.design-board-title').textContent, 'Big board');
+});
+
+test('Not sent, Checking answer status and Check answer status show in the bar with the card\'s words', async t => {
+  let release;
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2'])], {
+    cc: {
+      notificationResolve: async () => ({ ok: false }),
+      promptList: () => new Promise(resolve => { release = resolve; }),
+    },
+  });
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  w.bar('.design-answer-approve').click();
+  await flush();
+  assert.equal(w.bar('.design-answer-bar').dataset.view, 'status');
+  assert.equal(w.bar('.design-answer-status span').textContent, 'Checking answer status…');
+  release({ ok: true, questions: [{ question_id: 'q1', state: 'open' }] });
+  await flush();
+  assert.equal(w.bar('.design-answer-bar').dataset.view, 'rest');
+  assert.equal(w.bar('.design-answer-not-sent').hidden, false);
+  assert.equal(w.bar('.design-answer-not-sent').textContent, 'Not sent');
+
+  const failed = workspace(t, [reviewNotice('q1', ['s1', 's2'])], {
+    cc: { notificationResolve: async () => ({ ok: false }), promptList: async () => { throw new Error('offline'); } },
+  });
+  failed.respond();
+  await failed.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  failed.bar('.design-answer-approve').click();
+  await flush();
+  assert.equal(failed.bar('.design-answer-status span').textContent, 'Answer status could not be checked.');
+  const check = failed.bar('.design-answer-status button');
+  assert.equal(check.textContent, 'Check answer status');
+  assert.equal(check.hidden, false);
+});
+
+test('the changed board: a later board date, or unknown times with the card flag false; the flag alone changes nothing', async t => {
+  const changed = async (options, notice) => {
+    const w = workspace(t, [notice], options);
+    w.respond();
+    await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+    return w;
+  };
+  const later = await changed({ changed_at: '2026-12-17T10:00:00Z' }, reviewNotice('q1', ['s1', 's2'], { created_at: '2026-12-17T09:00:00Z', current: false }));
+  assert.equal(later.bar('.design-answer-line').textContent, 'This board changed after the review was asked.');
+  assert.equal(later.bar('.design-answer-approve').hidden, true);
+  assert.equal(later.bar('.design-answer-open').hidden, false);
+  assert.equal(later.bar('.design-answer-rest .design-answer-button').textContent, 'Give feedback');
+  later.bar('.design-answer-open').click();
+  assert.equal(later.card('.nq-page').dataset.questionId, 'q1', 'Open question shows it in the Questions card');
+
+  const unknown = await changed({}, reviewNotice('q1', ['s1', 's2'], { created_at: 'not a time', current: false }));
+  assert.equal(unknown.bar('.design-answer-approve').hidden, true);
+  const flagOnly = await changed({ changed_at: '2026-12-17T08:00:00Z' }, reviewNotice('q1', ['s1', 's2'], { created_at: '2026-12-17T09:00:00Z', current: false }));
+  assert.equal(flagOnly.bar('.design-answer-approve').hidden, false);
+  assert.equal(flagOnly.bar('.design-answer-line').textContent, 'Review · revision 3');
+});
+
+test('the bar sits under the canvas, outside the board that holds the pager and zoom', async t => {
+  const w = workspace(t, [reviewNotice('q1', ['s1', 's2'])]);
+  w.respond();
+  await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+  const answer = w.ui.$('.design-answer'), boardEl = w.ui.$('.design-board');
+  assert.equal(answer.previousElementSibling, boardEl);
+  assert.ok(boardEl.contains(w.ui.$('.design-step')) && boardEl.contains(w.ui.$('.design-zoom')));
+  assert.equal(answer.contains(w.ui.$('.design-step')), false);
+});

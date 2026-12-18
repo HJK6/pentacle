@@ -55,7 +55,9 @@ function mountReview(api, form, item, card, current) {
     // The flag on the card can be missing or old: read it again from the daemon at the click.
     await api.refreshDesignCurrent(item);
     api.syncForms(item.id);
-    api.designOpen(item, board, isStale() ? undefined : screens[at()].view_id);
+    // A current review opens as its own screens, with the chosen one current; a stale one opens its board.
+    if (isStale()) api.designOpen(item, board);
+    else api.designOpen(item, { ...board, view_ids: screens.map(screen => screen.view_id) }, screens[at()].view_id);
   });
 
   let shownScreen = -1;
