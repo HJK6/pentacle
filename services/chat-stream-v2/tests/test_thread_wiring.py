@@ -450,8 +450,8 @@ def test_instruction_suffix_commits_in_writer_order_and_survives_failed_set(tmp_
         setting_committed, return_setting = asyncio.Event(), asyncio.Event()
         packet_prepared, enqueue_packet = asyncio.Event(), asyncio.Event()
 
-        def hold_setting(conn, name, value):
-            result = native_set(conn, name, value)
+        def hold_setting(conn, name, value, *, host=None):
+            result = native_set(conn, name, value, host=host)
             entered.set()
             assert release.wait(5)
             return result
