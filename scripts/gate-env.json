@@ -112,6 +112,7 @@
           "unit_workers": 2
         },
         "v2-smoke": {
+          "pass_env": ["PENTACLE_GATE_WINDOW"],
           "kind": "run_gate",
           "gate": "smoke",
           "needs": [
@@ -148,6 +149,7 @@
           "alias": "v2-merge"
         },
         "v2-pytest": {
+          "pass_env": ["PENTACLE_GATE_WINDOW"],
           "kind": "pytest_files",
           "quarantine_suite": "daemon",
           "needs": [
@@ -171,6 +173,7 @@
           "strict_capabilities": false
         },
         "v2-quarantined": {
+          "pass_env": ["PENTACLE_GATE_WINDOW"],
           "kind": "pytest_files",
           "needs": ["python", "node", "tmux"],
           "capabilities": "v2_host",
@@ -186,6 +189,7 @@
           "strict_capabilities": false
         },
         "npm-test": {
+          "pass_env": ["PENTACLE_GATE_WINDOW"],
           "kind": "npm_test",
           "needs": [
             "python",
@@ -215,6 +219,7 @@
           "kind": "pytest_files",
           "quarantine_suite": "cli",
           "pass_env": [
+            "PENTACLE_GATE_WINDOW",
             "AGENT_ORCH_MEMORY_REPO"
           ],
           "needs": [
@@ -234,6 +239,7 @@
           "capabilities": "pytest_owner"
         },
         "shared-pytest": {
+          "pass_env": ["PENTACLE_GATE_WINDOW"],
           "kind": "pytest_files",
           "quarantine_suite": "shared",
           "needs": [
@@ -276,6 +282,7 @@
           "strict_capabilities": false
         },
         "v2-unit-ci-shard": {
+          "pass_env": ["PENTACLE_GATE_WINDOW"],
           "kind": "run_gate",
           "gate": "unit",
           "needs": [

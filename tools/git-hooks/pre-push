@@ -104,6 +104,27 @@ if [ ! -x "$VENV/bin/python" ]; then
 fi
 PY="$VENV/bin/python"
 
+# On a configured issuer, keep the same sequential, all-blocking checks.
+# The queue validates the seat, clean HEAD and booking budget for each one.
+if [ "${PENTACLE_GATE_ROUTING+x}" = x ]; then
+  gate_root="$(mktemp -d "${TMPDIR:-/tmp}/pre-push.XXXXXXXX")"
+  echo "pre-push: gate evidence in $gate_root" >&2
+  run_push_gate() {
+    local target="$1"
+    shift
+    "$PY" scripts/gate_env.py run --profile pentacle --target "$target" \
+      --workspace "$gate_root/work" --evidence-dir "$gate_root/$target" \
+      --series "pre-push-$HEAD_SHA-$target" --purpose acceptance "$@"
+  }
+  run_push_gate v2-merge
+  if [ "$agent_orch" -eq 1 ]; then
+    run_push_gate cli-pytest --select tests --hook-suite
+  fi
+  run_push_gate shared-pytest --select tests --hook-suite
+  echo "pre-push: routed gates PASSED" >&2
+  exit 0
+fi
+
 echo "pre-push: running local v2 merge gate (run_gate.py merge)..." >&2
 "$PY" services/chat-stream-v2/tools/run_gate.py merge
 

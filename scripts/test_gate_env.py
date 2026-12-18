@@ -1757,6 +1757,87 @@ class MigratedTargets(Tmp):
             with self.assertRaises(ge.SetupFailure):ge.validate_selection(target,[],HERE.parent)
 
 
+class FleetPlacement(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.targets = ge.load_config()["profiles"]["pentacle"]["targets"]
+        self.config = {"issuer": ge.socket.gethostname(), "peer": "worker", "venv": "/peer/venv",
+                       "expect_seconds": {"shared-pytest": 60}, "spec": "fixture",
+                       "host_paths": ["native/", "services/_shared/tests/test_host.py"]}
+
+    def test_every_target_has_one_home_and_local_dependencies_win(self):
+        self.assertEqual(set(self.targets), ge.routing.PORTABLE | {"web-gate"})
+        for name, target in self.targets.items():
+            with self.subTest(target=name):
+                reason = ge.routing.placement(self.config, target, [], [], [])
+                self.assertEqual(bool(reason), name == "web-gate")
+                self.assertTrue(ge.routing.placement(self.config, target, [], [], ["native/signing"]))
+        for selection in (["tests"], ["tests/test_unit.py", "tests/test_host.py::test_x"]):
+            self.assertIsNotNone(ge.routing.placement(self.config, self.targets["shared-pytest"], selection, [], []))
+        npm = self.targets["npm-test"]
+        self.assertIsNone(ge.routing.placement(self.config, npm, [], ["test/e2e/lib/verdict.test.js"], []))
+        self.assertTrue(ge.routing.placement(self.config, npm, [], ["test/e2e/web_gate.js"], [], browser=True))
+
+    def test_unreachable_or_ineligible_runner_never_defaults_local(self):
+        for status in ({}, {"resource": "gate-runner:worker", "snapshot_available": True,
+                            "host_load": {"source": "unavailable"}}):
+            with mock.patch.object(subprocess, "check_output", return_value=json.dumps(status)):
+                with self.assertRaises(ValueError):
+                    ge.routing.check_peer("worker")
+
+    def test_no_booking_or_subject_on_invalid_direct_requests(self):
+        path = self.tmp / "routing.json"
+        for case in ("seat", "spec", "budget", "config", "dirty"):
+            cfg = dict(self.config)
+            if case == "spec":
+                del cfg["spec"]
+            if case == "budget":
+                cfg["expect_seconds"] = {}
+            path.write_text("{}" if case == "config" else json.dumps(cfg))
+            env = {"PENTACLE_GATE_ROUTING": str(path), "PENTACLE_GATE_WINDOW": "", "PENTACLE_GATE_HOST": "",
+                   "AGENT_ORCH_STREAM_ID": "" if case == "seat" else "x:y"}
+            with self.subTest(case=case), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(ge, "source_identity", return_value={"sha": "a"*40, "dirty": True}), \
+                    mock.patch.object(ge, "ensure_python_env") as prepare, mock.patch.object(os, "execvp") as launch:
+                rc = ge.main(["run", "--target", "shared-pytest", "--select", "tests", "--profile", "pentacle",
+                              "--workspace", str(self.tmp / "ws")])
+                self.assertEqual(rc, 3)
+                launch.assert_not_called()
+                prepare.assert_not_called()
+
+    def test_configured_pre_push_runs_all_suites_sequentially_and_stops_on_failure(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.tmp, text=True).strip()
+        git("init", "-q")
+        git("-c", "user.name=x", "-c", "user.email=x", "commit", "--allow-empty", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        file = self.tmp / "services/agent-orch/changed.py"
+        file.parent.mkdir(parents=True)
+        file.touch()
+        git("add", ".")
+        git("-c", "user.name=x", "-c", "user.email=x", "commit", "-qm", "change")
+        head = git("rev-parse", "HEAD")
+        (self.tmp / ".git/info/exclude").write_text(".venv/\n")
+        python = self.tmp / "services/chat-stream-v2/.venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/sh\necho "$@" >> .git/calls\ncase "$*" in *cli-pytest*) exit "$CLI_EXIT";; esac\n')
+        python.chmod(0o755)
+        hook = HERE.parent / "tools/git-hooks/pre-push"
+        for rc in (0, 3):
+            calls = self.tmp / ".git/calls"
+            calls.write_text("")
+            result = subprocess.run(["bash", str(hook), "origin"], cwd=self.tmp, capture_output=True,
+                input=f"refs/heads/local {head} refs/heads/main {base}\n", text=True,
+                env=dict(PATH=os.environ["PATH"], TMPDIR=str(self.tmp / ".git"), CLI_EXIT=str(rc), PENTACLE_GATE_ROUTING="fixture",
+                         PENTACLE_SKIP_PREPUSH=""))
+            self.assertEqual(result.returncode, rc, result.stderr)
+            commands = [line.split() for line in calls.read_text().splitlines()]
+            self.assertEqual([line[line.index("--target")+1] for line in commands],
+                             ["v2-merge", "cli-pytest"] + ([] if rc else ["shared-pytest"]))
+            for line in commands[1:]:
+                self.assertEqual(line[-3:], ["--select", "tests", "--hook-suite"])
+
+
 class QueuedAdmission(Tmp):
     def setUp(self):
         super().setUp()
@@ -1861,6 +1942,58 @@ class QueuedAdmission(Tmp):
                 else:
                     expected.add("base-pin.json")
                 self.assertEqual(names, expected)
+
+    def test_fleet_default_books_peer_and_preserves_prelease(self):
+        import gate_prelease as prelease
+        sys.path.insert(0, str(HERE.parent / "services/chat-stream-v2/tools"))
+        import gate_base
+
+        checkout = self.tmp / "source"
+        checkout.mkdir()
+        self.quarantine("2999-01-01")
+        shutil.move(self.tmp / "scripts", checkout / "scripts")
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(checkout), *args], text=True).strip()
+
+        git("init", "-q")
+        git("add", ".")
+        git("-c", "user.name=x", "-c", "user.email=x", "commit", "-qm", "fixture")
+        sha = git("rev-parse", "HEAD")
+        ref = "refs/pentacle/gate-targets/" + "a" * 32
+        git("update-ref", ref, sha)
+        pin = dict(candidate_sha=sha, target_tip=sha, merge_base=sha, fetched_ref=ref)
+        tool = {"path": sys.executable, "realpath": sys.executable, "version": "3.13.15", "sha256": "fixture"}
+        settings = self.tmp / "routing.json"
+        settings.write_text(json.dumps({"issuer": ge.socket.gethostname(), "peer": "worker",
+            "venv": "/test/venv", "expect_seconds": {"v2-merge-capacity": 90}, "spec": "fixture",
+            "host_paths": ["native/"]}))
+        fake_exe(self.tmp, "agent-orch", '{"resource":"gate-runner:worker","host_load":{"source":"peer"}, "snapshot_available":true}')
+        env = {"PENTACLE_GATE_ROUTING": str(settings), "PENTACLE_GATE_WINDOW": "", "PENTACLE_GATE_HOST": "",
+               "AGENT_ORCH_STREAM_ID": "issuer:v2-fixture",
+               "PATH": str(self.tmp) + os.pathsep + os.environ["PATH"]}
+        for mode in ("queue", "run"):
+            evidence = self.tmp / mode
+            argv = [mode, "--profile", "pentacle", "--target", "v2-merge-capacity", "--checkout", str(checkout),
+                    "--workspace", str(self.tmp / "ws"), "--evidence-dir", str(evidence)]
+            if mode == "queue":
+                argv += ["--spec", "fixture", "--expect-seconds", "90"]
+            with mock.patch.dict(os.environ, env), mock.patch.multiple(
+                    ge, REPO_ROOT=checkout, resolve_toolchain=lambda *a: ({"python": tool}, []),
+                    pick_locale=lambda *a: ("C", None), prepared_key=lambda *a: "fixture",
+                    ensure_python_env=lambda *a: (self.tmp / "venv", {}, []),
+                    check_dependencies=lambda *a: [], check_scratch=lambda *a: []), \
+                    mock.patch.object(gate_base, "fetch_pin", return_value=pin), \
+                    mock.patch.multiple(prelease, check_ssh_path=lambda *a: {"passed": True},
+                                        check_selectors=lambda *a: [], check_residue=lambda *a: [],
+                                        quarantine_checks=lambda *a: {"errors": {}, "warnings": []}), \
+                    mock.patch.object(ge.os, "chdir"), mock.patch.object(ge.os, "execvp") as book:
+                self.assertEqual(ge.main(argv), 0)
+            cmd = book.call_args.args[1]
+            self.assertIn("--host", cmd)
+            self.assertEqual(cmd[cmd.index("--host")+1], "worker")
+            self.assertEqual(cmd[cmd.index("--profile")+1], "v2-merge-capacity")
+            self.assertIn("--bundle-sha256", cmd)
+            self.assertIn("--base-pin", cmd)
 
     def test_queued_child_rechecks_source_and_date_before_preflight(self):
         self.quarantine("2000-01-01")

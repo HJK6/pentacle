@@ -366,11 +366,51 @@ def test_peer_refuses_wrong_subject_tree_before_starting_wrapper(candidate, monk
     assert not (root / "evidence").exists()
 
 
+@pytest.mark.parametrize("name,selection", [
+    ("v2-merge-capacity", []), ("shared-pytest", ["tests"]), ("npm-test", ["test/*.test.js"]),
+])
+def test_routed_target_binds_actual_attempt_and_selection(candidate, tmp_path, monkeypatch, name, selection):
+    import socket
+
+    script = FAKE_GATE_ENV
+    script = script.replace('{"attempt_id": "a1"}', '''{
+        "attempt_id": "a1", "status": "complete", "target": value("--target"),
+        "series_id": value("--series"), "spec_id": value("--spec"), "primary_outcome": outcome,
+        "identities": {"source": {"sha": sha, "dirty": False}}}''').replace(
+        '{"kind": "terminal", "outcome": outcome}', '''{"attempt_id": "a1", "stage": "subject_started",
+        "effective_selection": [args[i+1] for i, a in enumerate(args) if a == "--select"], "outcome": outcome}''')
+    script = script.replace('print("[gate-env]', '''assert value("--queued-commit") == sha
+(gate / "pytest.junit.xml").write_text('<testsuite tests="1" />')
+(gate / "quarantine.json.final").write_text('{"complete":true}')
+(gate / "npm-test-summary.json").write_text('{"passed":true}')
+print("[gate-env]''')
+    monkeypatch.setitem(globals(), "FAKE_GATE_ENV", script)
+    sha = gate_env_candidate(candidate, tmp_path, monkeypatch)
+    monkeypatch.syspath_prepend(str(peer.ROOT / "scripts"))
+    import gate_env
+    monkeypatch.setattr(gate_env, "source_identity", lambda _: {"sha": sha, "dirty": False})
+    monkeypatch.setattr(gate_env.routing, "settings", lambda: {"peer": "x"})
+    monkeypatch.setattr(peer.machines, "load_machines", lambda: (
+        SimpleNamespace(name="x", ssh_target="x", gate_runner_hostname=socket.gethostname()),))
+    candidate[candidate.index("--tier") + 1] = "target"
+    candidate.extend(["--gate-request", json.dumps({"target": name, "select": selection, "series": HOLD,
+                                                      "settings_digest": gate_env.ga.digest_of({"peer": "x"})}),
+                      "--spec", "fixture", "--attempt-manifest", str(tmp_path / "run.json")])
+    assert peer.main(candidate) == 0
+    manifest = manifest_matches(tmp_path / "state" / HOLD)
+    assert manifest["verified_attempt"] and manifest["target"] == name
+    assert manifest["runner_host"] == socket.gethostname().split(".")[0].lower()
+    assert json.loads((tmp_path / "run.json").read_text())["attempts"][0]["attempt_id"] == "a1"
+    assert not (tmp_path / "pentacle-peer-gate.lock").exists()
+
+
 def test_gate_env_declares_the_peer_window_for_the_peer_tiers():
     import json
     targets = json.loads((peer.ROOT / "scripts/gate-env.json").read_text())["profiles"]["pentacle"]["targets"]
-    for name in peer.TIMEOUTS:
-        assert "PENTACLE_GATE_WINDOW" in targets["v2-" + name]["pass_env"], name
+    for name, definition in targets.items():
+        if name != "web-gate":
+            effective = targets[definition.get("alias", name)]
+            assert "PENTACLE_GATE_WINDOW" in effective["pass_env"], name
 
 
 def test_failed_run_is_still_sealed_with_a_manifest(candidate, monkeypatch, tmp_path, capsys):
