@@ -324,12 +324,17 @@ class AssetStore:
                 ).fetchone()
                 if existing is not None:
                     host, session_name = existing["host"], existing["session_name"]
-            if existing is None:
-                existing = self._conn.execute(
+            predecessor = existing
+            if predecessor is None:
+                predecessor = self._conn.execute(
                     "SELECT * FROM assets WHERE host=? AND session_name=? AND asset_id=?",
                     (host, session_name, aid),
                 ).fetchone()
-            old = review.document(existing)
+                # Check the physical upsert target even on a spec miss. A v1
+                # spec miss must still take the original insert path.
+                if not spec_id or new:
+                    existing = predecessor
+            old = review.document(predecessor)
             if old:
                 review.check_changes(old, new)
             created_at = existing["created_at"] if existing is not None else ts
@@ -428,6 +433,19 @@ class AssetStore:
         with self._lock, self._conn:
             self._conn.execute("UPDATE report_submits SET delivery=? WHERE submit_id=? AND delivery='pending'",
                                (status, submit_id))
+
+    def submit_pending(self, submit_id):
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM report_submits WHERE submit_id=? AND delivery='pending'",
+                (submit_id,)).fetchone() is not None
+
+    def record_submit_failure(self, submit_id):
+        with self._lock, self._conn:
+            self._conn.execute("""UPDATE report_submits SET failures=failures+1,
+                                 delivery=CASE WHEN failures+1 >= 3 THEN 'failed' ELSE 'pending' END
+                                 WHERE submit_id=? AND delivery='pending'""", (submit_id,))
+            return not self.submit_pending(submit_id)
 
     def guard_answer(self, report):
         # Called after notification validation on its worker. Never enter the

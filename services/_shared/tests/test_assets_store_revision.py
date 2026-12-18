@@ -44,6 +44,19 @@ def test_publishing_again_clears_the_comments_of_the_old_publication(tmp_path):
     assert store.list_comments(host="fixture", session_name="v2-producer", asset_id="migration") == []
 
 
+def test_v1_unmatched_spec_upsert_preserves_original_row_and_comments(tmp_path):
+    store = AssetStore(tmp_path / "assets.db")
+    first = _publish(store, spec_id="original", now="2026-01-01T00:00:00Z")
+    key = dict(host="fixture", session_name="v2-producer", asset_id="migration")
+    store.add_comment(**key, section_id="s1", block_id="b1", body="Name the old host", author="operator")
+    before = store.list_comments(**key)
+    second = _publish(store, spec_id="other", now="2026-01-02T00:00:00Z")
+    assert store.find_assets_by_id("migration") == [second]
+    assert second["spec_id"] == "original" and second["revision"] == 2
+    assert second["created_at"] == first["created_at"] != second["updated_at"]
+    assert len(before) == 1 and store.list_comments(**key) == before
+
+
 def test_two_publishers_of_one_asset_id_are_two_rows_with_their_own_revisions(tmp_path):
     store = AssetStore(tmp_path / "assets.db")
     _publish(store)

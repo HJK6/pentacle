@@ -63,6 +63,7 @@ from _shared.notifications_store import (
     NotificationNotFound,
     NotificationResolutionConflict,
     NotificationResolutionInProgress,
+    ReportPreflightPassed,
     NotificationStore,
     NotificationStoreError,
     NotificationTerminalState,
@@ -167,14 +168,6 @@ def _secret_answer_allowed(*, selections: object, text: object, custom_text: obj
         return selections == [SECRET_DECLINE_VALUE] and text is None and custom_text is None
     given = [value for value in (text, custom_text) if value is not None]
     return len(given) == 1 and given[0] == QUESTION_SKIP_TEXT
-
-
-class _ReportChecked(Exception):
-    """A Submit preflight reached the last check before the question write."""
-
-
-def _stop_before_answer(answer):
-    raise _ReportChecked()
 
 
 def _card_report(envelope: dict[str, Any] | None) -> dict | None:
@@ -1354,7 +1347,11 @@ class Notify:
     async def _resume_pending(self, exc):
         pending = exc.fields.get("pending")
         if pending:
-            await self.report_assets._deliver_submit(pending)
+            try:
+                await self.report_assets._deliver_submit(pending)
+            except Exception as failure:
+                # The older answer is still refused with report_unsent_pending.
+                log.warning("report Submit still pending after answer guard: %s", type(failure).__name__)
 
     async def check_report_submit(self, msg, question):
         # Reuse the actual answer route all the way through validation, including
@@ -1367,7 +1364,7 @@ class Notify:
             await self.project_host_transfer()
             try:
                 result = await self._prompt_answer(probe, msg.get("request_id", ""), preflight=True)
-            except _ReportChecked:
+            except ReportPreflightPassed:
                 return None
             except (InvalidNotification, NotificationResolutionConflict, NotificationNotFound) as exc:
                 return self._prompt_error("", "prompt_invalid", message=str(exc))
@@ -2119,7 +2116,7 @@ class Notify:
         action_kind = str(action.get("kind") or "") if action is not None else "resolved"
         choice = (bool(action["choice"]) if action is not None and action_kind == "yes_no"
                   and isinstance(action.get("choice"), bool) else None)
-        guard = _stop_before_answer if preflight else self._report_guard(question)
+        guard = self._report_guard(question)
         if submit_id is not None:
             guard = None
             owner["report_submit_id"] = submit_id
@@ -2129,7 +2126,7 @@ class Notify:
                 actor_provenance=actor_provenance, choice=choice,
                 expected_question_owner=(question["producer_stream_id"], question.get("producer_session_generation")),
                 v2_answer_delivery=owner, selections=selections, custom_text=custom_text, note=note,
-                answer_source=answer_source, before_report_answer=guard,
+                answer_source=answer_source, before_report_answer=guard, report_preflight=preflight,
                 action_id=str(action.get("action_id") or "") if action and action.get("action_id") else None,
                 label=str(action.get("label") or "") if action and action.get("label") else None,
                 value=action.get("value") if action is not None and "value" in action else None)

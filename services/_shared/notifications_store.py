@@ -222,6 +222,10 @@ class InvalidNotification(NotificationStoreError):
     """Raised on invalid create/resolve input (bad severity, action, etc.)."""
 
 
+class ReportPreflightPassed(Exception):
+    """The Submit probe reached the last check before the question write."""
+
+
 def _default_path() -> str:
     return os.environ.get(DB_PATH_ENV) or str(DEFAULT_DB_PATH)
 
@@ -2121,6 +2125,7 @@ class NotificationStore(ErrorNotificationMixin):
         expected_question_owner: tuple[str, str | None] | None = None,
         answer_source: dict[str, Any] | None = None,
         before_report_answer: Callable[[dict], None] | None = None,
+        report_preflight: bool = False,
         now: str | None = None,
     ) -> dict:
         """Resolve an ``open`` notification via an operator/system action.
@@ -2191,6 +2196,8 @@ class NotificationStore(ErrorNotificationMixin):
             if row is None:
                 raise NotificationNotFound(notification_id)
             if row["state"] != STATE_OPEN:
+                if report_preflight:
+                    raise NotificationTerminalState(row["state"])
                 existing_resolution = json.loads(row["resolution"] or "{}")
                 existing_intent = _intent_from_resolution(notification_id, existing_resolution)
                 replay_question_row = self._conn.execute(
@@ -2329,6 +2336,10 @@ class NotificationStore(ErrorNotificationMixin):
                     resolution["v2_answer_delivery"] = owner
             # After every normal refusal, including answer normalization and source
             # reuse, but before closing the question or consuming a source.
+            if report_preflight:
+                if normalized_answer is None:
+                    raise InvalidNotification("report preflight requires a normalized answer")
+                raise ReportPreflightPassed()
             if before_report_answer is not None and normalized_answer is not None:
                 before_report_answer(normalized_answer)
             resolution_json = json.dumps(resolution)

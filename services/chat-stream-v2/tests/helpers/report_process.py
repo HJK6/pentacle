@@ -48,6 +48,13 @@ async def serve(root):
         server.handlers.update(notify.wire_handlers())
         await assets.start()
         try:
+            if (root / 'fail-final').exists():
+                async def reject_delivery(receipt):
+                    assert not receipt['result']['left']
+                    if (root / 'fail-final').read_text() == 'transient':
+                        raise TimeoutError()
+                    raise RuntimeError("permanent delivery error")
+                notify.deliver_report_submit = reject_delivery
             if hasattr(assets, 'recover_submits'):
                 await assets.recover_submits()
             port = await server.bind()

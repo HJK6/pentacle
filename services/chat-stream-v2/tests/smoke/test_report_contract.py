@@ -37,13 +37,9 @@ class Client:
                                                             SERVICE.parent / 'agent-orch'])),
                         PENTACLE_HOST_ID='fixture', AGENT_ORCH_RUNTIME_DIR=str(root / 'runtime'))
 
-    def start(self, enabled=True, legacy=False):
+    def start(self, enabled=True):
         self.stop()
         env = self.env.copy()
-        if legacy and os.environ.get('REPORT_BASE_SERVICES'):
-            base = Path(os.environ['REPORT_BASE_SERVICES'])
-            env['PYTHONPATH'] = os.pathsep.join(map(str, [base / 'chat-stream-v2', base,
-                                                          base / 'chat-stream-v2/tests']))
         if enabled:
             env['PENTACLE_REPORT_SCHEMA_2'] = '1'
         self.proc = subprocess.Popen([sys.executable, SERVICE / 'tests/helpers/report_process.py', self.root],
@@ -89,7 +85,8 @@ class Client:
         rid = uuid.uuid4().hex
         if verb.startswith('asset.'):
             fields.setdefault('asset_id', 'plan')
-            fields.setdefault('stream_id', OWNER)
+            if 'host' not in fields:
+                fields.setdefault('stream_id', OWNER)
         ws.send(json.dumps(dict(type=verb, request_id=rid, **fields)))
         while True:
             result = json.loads(ws.recv(timeout=10))
@@ -573,6 +570,47 @@ def test_a8_submit(c):
     assert len([p for p in c.control('drain') if 'answer=accept' in p]) == 2
 
 
+def test_a8_replay_by_session(c):
+    c.publish(report('pool'))
+    c.ask()
+    c.accept()
+    first = c.submit()
+    c.publish(report('pool'))
+    retry = c.submit(host='fixture', session_name='v2-test')
+    assert retry == dict(first, request_id=retry['request_id'])
+    c.submit(host='fixture', session_name='mate', error='submit_id_conflict')
+    assert len([p for p in c.control('drain') if 'answer=accept' in p]) == 1
+
+
+def test_a8_permanent_delivery_error(c):
+    def delivery():
+        with sqlite3.connect(c.root / 'assets.db') as db:
+            return db.execute("SELECT delivery, failures FROM report_submits").fetchone()
+
+    fault = c.root / 'fail-final'
+    fault.write_text('transient')
+    c.start()
+    c.publish(report('pool'))
+    c.ask()
+    c.accept()
+    c.add('c')
+    c.submit(error='asset_store_not_ready')
+    assert delivery() == ('pending', 0)
+    fault.write_text('permanent')
+    c.rpc('prompt.answer', question_id='q1', selections=['accept'], error='report_unsent_pending')
+    assert delivery() == ('pending', 1)
+    c.start()  # Second failure on startup. The third must release this row.
+    assert delivery() == ('pending', 2)
+    c.reply('c')
+    assert delivery() == ('failed', 3)
+    assert 'final Submit delivery failed' in (c.root / 'asset.log').read_text()
+    review = c.author()
+    assert review['accepted'] == ['pool'] and review['comments'][0]['comment_id'] == 'c'
+    c.rpc('prompt.answer', question_id='q1', selections=['accept'])
+    assert c.state() != 'open'
+    assert len([p for p in c.control('drain') if 'answer=accept' in p]) == 1
+
+
 def test_a8_concurrent_and_recovery(c):
     c.publish(report('pool', 'hold'))
     c.ask()
@@ -651,6 +689,34 @@ def test_a9_answers(c):
             expected = ('Skipped by operator' if mode == 'draft' else 'answer=accept' if mode == 'pending'
                         else args.get('text', 'answer=' + name))
             assert len(lines) == 1 and expected in lines[0], lines
+
+
+def test_a9_client_skip_later_and_clear(c):
+    # Phone be9293a7 questionSubmit.ts and daemonQuestionAnswer.ts, web
+    # next/questions.js through notification_ipc_bridge and chat_stream_client.
+    for qid in ('phone', 'web', 'cancel', 'clear'):
+        c.publish(report('pool'), asset_id=qid)
+        nid = c.ask(1, qid, qid)
+        c.accept(asset_id=qid)
+        before = c.get(asset_id=qid)['review']
+        if qid in ('phone', 'web'):
+            for until in ('2040-01-01T00:00:00.000Z', None):
+                c.rpc('prompt.snooze', question_id=qid, until=until)
+                status = c.rpc('prompt.status', question_id=qid)['question']
+                assert status['state'] == 'open' and bool(status.get('snoozed_until')) == bool(until)
+                assert c.get(asset_id=qid)['review'] == before
+        if qid == 'phone':
+            c.rpc('prompt.answer', question_id=qid, text='Skipped by operator')
+        elif qid == 'web':
+            c.rpc('notification.resolve', notification_id=nid, action_kind='yes_no',
+                  custom_text='Skipped by operator', submit=True, by='operator')
+        elif qid == 'cancel':
+            c.rpc('prompt.cancel', question_id=qid, note='withdrawn')
+        else:
+            c.rpc('notification.resolve', notification_id=nid, action_kind='resolved',
+                  note='withdrawn', by='operator')
+        assert c.state(qid) == ('answered' if qid in ('phone', 'web') else 'dismissed')
+        assert c.get(asset_id=qid)['review'] == before
 
 
 def test_a9_answer_wins(c):
@@ -739,28 +805,34 @@ def test_a10_anchors(c):
 def test_a11_legacy_upgrade(tmp_path):
     client = Client(tmp_path)
     try:
-        client.start(legacy=True)
-        client.publish(legacy_doc())
-        added = client.rpc('asset.comment.add', **PHONE, spec_id=SPEC)['comment']
-        assert added['author'] == 'operator'
-        client.rpc('asset.comment.add', **PHONE, spec_id=SPEC)
-        stored = client.rpc('asset.comments.list', spec_id=SPEC)['comments']
-        client.ask()
-        client.publish(legacy_doc(), asset_id='later')
-        client.ask(1, 'later', 'later')
-        client.rpc('prompt.snooze', question_id='later', until='2040-01-01T00:00:00Z')
+        # Use only a fresh synthetic session and its generation. Both stores
+        # under test come exclusively from the base daemon's checked-in dumps.
+        client.start()
         client.stop()
-        # Open copies of the database files. The validation run supplies an
-        # unmodified base release for the first process via REPORT_BASE_SERVICES.
         clone = tmp_path / 'upgraded'
         clone.mkdir(mode=0o700)
-        for path in tmp_path.glob('*.db'):
-            shutil.copyfile(path, clone / path.name)
+        shutil.copyfile(tmp_path / 'sessions.db', clone / 'sessions.db')
+        with sqlite3.connect(clone / 'sessions.db') as db:
+            generation, = db.execute("SELECT generation FROM v2_session_generations "
+                                     "WHERE host='fixture' AND session_name='v2-test'").fetchone()
+        source = FIXTURES.parent / 'report_upgrade'
+        stored = json.loads((source / 'comments.json').read_text())
+        assert len(stored) == 2 and stored[0]['author'] == 'operator'
+        added = stored[0]
+        with sqlite3.connect(clone / 'assets.db') as db:
+            db.executescript((source / 'assets.db.sql').read_text())
+            assert not {'part', 'sent_revision'} & {r[1] for r in db.execute('PRAGMA table_info(asset_comments)')}
+            assert db.execute('SELECT count(*) FROM asset_comments').fetchone() == (2,)
+        with sqlite3.connect(clone / 'notifications.db') as db:
+            sql = (source / 'notifications.db.sql').read_text()
+            db.executescript(sql.replace('51ebf15f7f244e969cb844697728df76', generation))
         upgraded = Client(clone)
         upgraded.env['TEST_SEED'] = client.env['TEST_SEED']
         client = upgraded
         client.start()
         assert client.rpc('asset.comments.list', spec_id=SPEC)['comments'] == stored
+        with sqlite3.connect(clone / 'assets.db') as db:
+            assert {'part', 'sent_revision'} <= {r[1] for r in db.execute('PRAGMA table_info(asset_comments)')}
         for qid in ('q1', 'later'):
             question = client.rpc('prompt.status', question_id=qid)['question']
             assert question['state'] == 'open' and question['envelope']['card']['subkind'] == 'report'
@@ -776,6 +848,7 @@ def test_a11_legacy_upgrade(tmp_path):
         sent = client.rpc('asset.comments.send_to_chat', spec_id=SPEC)
         assert sent['unresolved'] == 1 and sent['asset']['review_status'] == 'changes_requested'
         assert any('[asset.review]' in p for p in client.control('drain'))
+        assert client.rpc('asset.comment.add', **PHONE, spec_id=SPEC)['comment']['author'] == 'operator'
         client.rpc('asset.comment.add', **PHONE, parent_comment_id='unchecked', spec_id=SPEC)
         client.publish(legacy_doc())
         assert client.rpc('asset.comments.list', spec_id=SPEC)['comments'] == []

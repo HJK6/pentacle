@@ -211,6 +211,8 @@ An operator gets top-level `review` on a version 2 get with `report_schema:2`. U
 
 ### Operator writes
 
+On version 2 rows a verified stream token identifies a seat, even if that token grants operator authority elsewhere. Without a target the daemon checks the seat's own row first, then a unique row sharing its work item.
+
 Every write names the current publication and needs its open card. Use separate request IDs. These examples illustrate independent operations.
 
 ```jsonl

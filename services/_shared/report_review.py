@@ -178,7 +178,9 @@ def install(conn, columns):
     # original question and its recipient generation, independent of the live row.
     conn.execute("""CREATE TABLE IF NOT EXISTS report_submits (
         submit_id TEXT PRIMARY KEY, stream_id TEXT, asset_id TEXT, revision INTEGER,
-        question_id TEXT, receipt TEXT, delivery TEXT)""")
+        question_id TEXT, receipt TEXT, delivery TEXT, failures INTEGER NOT NULL DEFAULT 0)""")
+    if "failures" not in {r[1] for r in conn.execute("PRAGMA table_info(report_submits)")}:
+        conn.execute("ALTER TABLE report_submits ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
     conn.execute("""CREATE INDEX IF NOT EXISTS pending_submits ON report_submits(stream_id,asset_id)
                     WHERE delivery='pending'""")
 
@@ -390,7 +392,9 @@ class Review:
                        question_id=question["question_id"], notification_id=question["notification_id"],
                        producer_stream_id=question["producer_stream_id"],
                        producer_session_generation=question["producer_session_generation"], unresolved=count)
-        self.conn.execute("INSERT INTO report_submits VALUES (?,?,?,?,?,?,'pending')",
+        self.conn.execute("""INSERT INTO report_submits
+                          (submit_id,stream_id,asset_id,revision,question_id,receipt,delivery)
+                          VALUES (?,?,?,?,?,?,'pending')""",
                           (msg["submit_id"], receipt["stream_id"], self.key[2], self.revision,
                            question["question_id"], json.dumps(receipt)))
         return receipt

@@ -31,6 +31,7 @@ import functools
 import json
 import logging
 import re
+import sqlite3
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -51,6 +52,7 @@ from _shared.assets_store import (
 )
 
 from _shared import report_review as review
+from _shared.notifications_store import NotificationResolutionInProgress
 import report_producer
 
 log = logging.getLogger("chat_streamd_v2.assets")
@@ -365,7 +367,9 @@ class Assets:
         operator = self._operator(msg)
         ok = {"type": verb + ".ok", "request_id": request_id}
         if verb == "asset.review.submit" and operator and isinstance(msg.get("submit_id"), str):
-            prior = await self._call("submit_replay", msg=msg)
+            target = self._target_session_key(msg, required=True)
+            prior = await self._call("submit_replay", msg=dict(msg, stream_id=target["stream_id"],
+                                                               asset_id=_asset_id(msg)))
             if prior:
                 return {**ok, **prior}
         record = await self._require_record(msg)
@@ -421,8 +425,24 @@ class Assets:
 
     async def _deliver_submit(self, receipt):
         async with self._delivery_lock:
-            status = await self.notify.deliver_report_submit(receipt)
-            await self._call("finish_submit", submit_id=receipt["result"]["submit_id"], status=status)
+            submit_id = receipt["result"]["submit_id"]
+            # An older answer and recovery can both queue the same receipt.
+            if not await self._call("submit_pending", submit_id=submit_id):
+                return
+            try:
+                status = await self.notify.deliver_report_submit(receipt)
+            except (ConnectionError, TimeoutError, BlockingIOError, InterruptedError, NotificationResolutionInProgress):
+                raise
+            except Exception as exc:
+                if isinstance(exc, sqlite3.OperationalError) and getattr(exc, "sqlite_errorcode", 0) & 255 in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL,
+                ):
+                    raise
+                if receipt["result"]["left"] or not await self._call("record_submit_failure", submit_id=submit_id):
+                    raise
+                log.error("final Submit delivery failed submit_id=%r error=%s", submit_id, type(exc).__name__)
+                return
+            await self._call("finish_submit", submit_id=submit_id, status=status)
 
     def answer_guard(self, report):
         self._store.guard_answer(report)
