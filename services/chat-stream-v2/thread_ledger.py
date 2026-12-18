@@ -11,6 +11,7 @@ from typing import Any
 from retention import RetentionError
 from server import VerbError
 from store import FeatureReadTimeout
+from store_lifecycle_authority import front_desk_spec
 import store_host_transfer
 from store_routing import (
     _assistant_actor_conn, _classify_conn, _correct_classification_conn, _filing_status_conn,
@@ -24,6 +25,7 @@ from thread_filing import (
 from _shared.specs_service import _resolve_specs_memory_root
 import thread_delivery_events as delivery
 import thread_peer_ingress as peer
+import thread_leads
 import thread_registry
 import thread_request
 import thread_delivery_resolver as resolver
@@ -73,6 +75,12 @@ def _actor_role(conn, composite, server, auth):
                 and (advisor.get("stream_id"), advisor.get("generation")) == (stream, generation)):
             return "advisor", stream, generation
     return "seat", stream, generation
+
+
+def _require_lead(conn, actor, generation, identity):
+    thread_registry.require_enabled(conn)
+    if not isinstance(identity, str) or not thread_leads.lead_may_read(conn, actor, generation, identity):
+        raise ValueError(UNAUTHORIZED)
 
 
 def _subject(args, role, actor):
@@ -238,13 +246,34 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         " ORDER BY e.happened_at DESC,e.subject_id,e.subject_kind,e.subject_stream LIMIT ?", (*params, limit))]
 
 
+def _read_full_text(conn, row):
+    kind, stream, key = row["subject_kind"], row["subject_stream"], row["subject_id"]
+    try:
+        if kind == "operator_message":
+            entry = tags.resolve(conn, kind, key, stream)
+            text = entry.text if entry is not None else None
+        elif row["entry_kind"] == "publication" and kind == "publication":
+            text = tags.publication_text(conn, stream, key)
+        else:
+            return
+    except SOURCE_READ_ERRORS:
+        # A lost archive or one unreadable record must not cost the page.
+        text = None
+    row["full_text"] = isinstance(text, str)
+    row["text"] = text if row["full_text"] else row["opening_words"]
+
+
 def entry_line(row):
     key = f"{row['subject_kind']}:{row['subject_id']}"
     if row["subject_stream"]:
         key += " " + row["subject_stream"]
     detail = (" " + row["detail"]) if row["detail"] else ""
     missing = " [source missing]" if row["source_missing"] else ""
-    return f"{row['happened_at']} {row['entry_kind']}{detail} {row['author']} {key} {row['opening_words']}{missing}".rstrip()
+    prefix = f"{row['happened_at']} {row['entry_kind']}{detail} {row['author']} {key}"
+    if "full_text" in row:
+        mark = "" if row["full_text"] else " [not read in full]"
+        return f"{prefix} {row['text']}{mark}"
+    return f"{prefix} {row['opening_words']}{missing}".rstrip()
 
 
 def rollback_wait(conn):
@@ -735,7 +764,7 @@ class ThreadLedger:
         if action in thread_request.ACTIONS:
             return role, actor, generation
         if (role == "advisor" and (action in WRITES or action == "rebuild")
-                or role == "seat" and action not in {"tags", "timeline", "tag.add", "tag.remove"}):
+                or role == "seat" and action not in {"tags", "timeline", "tag.add", "tag.remove", "thread.show"}):
             raise ValueError(UNAUTHORIZED)
         return role, actor, generation
 
@@ -758,7 +787,11 @@ class ThreadLedger:
         def operation(conn):
             role, actor, generation = self._authorize(conn, action, auth)
             if action in thread_registry.ACTIONS:
-                return thread_registry.request(conn, self.composite_stream, action, args, actor, generation)
+                if role == "seat":
+                    _require_lead(conn, actor, generation, args.get("thread_id"))
+                desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
+                return thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
+                                               front_desk=desk)
             if action in thread_subscription.ACTIONS:
                 return thread_subscription.request(conn, self.composite, action, args, actor=actor)
             if action in thread_request.ACTIONS:
@@ -828,7 +861,12 @@ class ThreadLedger:
             elif action == "timeline":
                 target = _target(args)
                 if role == "seat" and target != ("stream", actor):
-                    raise ValueError(UNAUTHORIZED)
+                    if target[0] != "thread":
+                        raise ValueError(UNAUTHORIZED)
+                    _require_lead(conn, actor, generation, target[1])
+                full = args.get("full", False)
+                if not isinstance(full, bool) or (full and target[0] != "thread"):
+                    raise ValueError("thread_target_invalid")
                 entry_kind = args.get("kind")
                 if entry_kind is not None and (not isinstance(entry_kind, str)
                                                or entry_kind not in tags.SUBJECT_KINDS | {
@@ -838,6 +876,8 @@ class ThreadLedger:
                                      after_key=args.get("after_key"),
                                      kinds=(entry_kind,) if entry_kind else None)
                 for row in rows:
+                    if full:
+                        _read_full_text(conn, row)
                     if row["subject_kind"] != "delivery":
                         continue
                     for source in row["pointer"].get("sources", ()):
@@ -928,7 +968,8 @@ class ThreadLedger:
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
         try:
-            result = await self.store.read_feature(operation, slow=action in {"tags", "audit"})
+            history = action in {"tags", "audit"} or (action == "timeline" and args.get("full") is True)
+            result = await self.store.read_feature(operation, slow=history)
             if action == "audit" and not args.get("outbox"):
                 unread = await asyncio.to_thread(unread_spec_changes, self.memory_root, result.pop("memory_cursor"))
                 result["commits_not_yet_read"] = unread

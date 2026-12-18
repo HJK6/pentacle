@@ -196,6 +196,34 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread lead set",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "lead",
+      "set",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--stream",
+      "fixture:seat"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread lead clear",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "lead",
+      "clear",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread show",
     "argv": [
       "thread-ledger",

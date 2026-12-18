@@ -680,6 +680,23 @@ def ruling_entry(row, audit):
                  {"ruling_request_id": identity, "audit_id": audit["id"]}, f"{row['action']}:{row['ruling']}")
 
 
+def publication_text(conn, stream, key):
+    """Read the visible publication. Older payloads may only have event text."""
+    row = conn.execute(f"""SELECT canonical_payload_json, event_id FROM {PUBLICATION_TABLE}
+        WHERE stream_id=? AND publication_key=? AND merged_into_event_id IS NULL""", (stream, key)).fetchone()
+    if row is None:
+        return None
+    payload = json.loads(row["canonical_payload_json"])
+    if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+        return payload["message"]
+    source = bound_event(conn, row["event_id"])
+    if source is not None and source["stream_id"] == stream:
+        event = json.loads(source["event_json"])
+        if isinstance(event, dict):
+            return event.get("text")
+    return None
+
+
 def publication_entry(conn, row, *, event=None):
     if row is None or row["merged_into_event_id"] is not None:
         return None

@@ -8,10 +8,11 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
     "request", "rows.list", "rows.set", "rows.remove",
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list",
+    "thread.lead.set", "thread.lead.clear",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
           "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
-          "blocked", "thread", "thread_id", "title", "request_id", "state")
+          "blocked", "thread", "thread_id", "title", "request_id", "state", "full")
 
 
 def _after_key(value):
@@ -55,6 +56,8 @@ def register(subparsers, handler):
     selection = timeline.add_mutually_exclusive_group(required=True)
     for name in ("goal", "lane", "stream", "thread"):
         selection.add_argument("--" + name)
+    timeline.add_argument("--full", action="store_true", default=None,
+                          help="With --thread, read full operator messages and chat replies")
     timeline.add_argument("--kind", help="Filter by entry kind, including thread_event")
     timeline.add_argument("--limit", type=int)
     timeline.add_argument("--before", help="Strictly earlier than this time; skips entries tied with it")
@@ -69,6 +72,11 @@ def register(subparsers, handler):
         command.add_argument("thread_id")
         if action == "rename":
             command.add_argument("--title", required=True, help="One plain line")
+    leads = threads.add_parser("lead", help="Manage a thread's lead").add_subparsers(required=True)
+    assign = verb(leads, "set", "Assign a seat at its current generation", "thread.lead.set")
+    assign.add_argument("thread_id")
+    assign.add_argument("--stream", required=True, help="The seat's stream ID")
+    verb(leads, "clear", "Remove the lead", "thread.lead.clear").add_argument("thread_id")
     listing = verb(threads, "list", "List threads in the assistant chat", "thread.list")
     listing.add_argument("--state", choices=("open", "parked", "finished"))
     audit = verb(actions, "audit", "Count gaps and list open tagged instructions")

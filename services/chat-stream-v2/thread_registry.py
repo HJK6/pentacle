@@ -2,9 +2,13 @@
 
 import uuid
 
+from store_assistant_binding import _seat_conn
+from store_work_lanes import fd_backend_conn
+import thread_leads as leads
 import thread_tags as tags
 
-WRITES = frozenset({"thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish"})
+WRITES = frozenset({"thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish",
+                    "thread.lead.set", "thread.lead.clear"})
 READS = frozenset({"thread.show", "thread.list"})
 ACTIONS = WRITES | READS
 # Desired state, event and permitted starting states. Repeats are no-ops.
@@ -75,7 +79,15 @@ def _show(conn, stream, identity):
     row = conn.execute(CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
     if row is None:
         raise ValueError("thread_not_found")
-    return dict(row) | {"text": _line(row)}
+    lead = leads.current_lead(conn, identity)
+    qualifies = lead is not None and leads.seat_active(conn, **lead)
+    text = _line(row) + "\nLead "
+    if lead:
+        status = "qualifies" if qualifies else "does not qualify"
+        text += f"{lead['stream_id']} @ {lead['generation']} ({status})"
+    else:
+        text += "none"
+    return dict(row) | {"lead": lead, "lead_qualifies": qualifies, "text": text}
 
 
 def _line(row):
@@ -88,7 +100,24 @@ def _title(value):
     return value.strip()
 
 
-def request(conn, stream, action, args, actor, generation):
+def _set_lead(conn, current, sid, actor, generation, front_desk):
+    if current["state"] != "open":
+        raise ValueError("thread_transition_invalid")
+    seat = _seat_conn(conn, sid) if isinstance(sid, str) else None
+    if (not seat or sid == current["stream_id"] or fd_backend_conn(conn, sid, front_desk)
+            or not leads.seat_active(conn, sid, seat["session_generation"])):
+        raise ValueError("thread_lead_seat_ineligible")
+    target_generation = seat["session_generation"]
+    if leads.handoff_in_flight(conn, sid, target_generation):
+        raise ValueError("thread_lead_handoff_in_flight")
+    identity = current["thread_id"]
+    if leads.lead_thread_of(conn, sid) not in (None, identity):
+        raise ValueError("thread_lead_seat_busy")
+    if current["lead"] != {"stream_id": sid, "generation": target_generation}:
+        leads.write_lead_set(conn, identity, sid, target_generation, current["lead"], actor, generation)
+
+
+def request(conn, stream, action, args, actor, generation, *, front_desk=None):
     require_enabled(conn)
     if not stream:
         raise ValueError("thread_composite_unavailable")
@@ -120,6 +149,14 @@ def request(conn, stream, action, args, actor, generation):
         current = _show(conn, stream, identity)
         if action == "thread.show":
             return current
+        if action == "thread.lead.set":
+            _set_lead(conn, current, args.get("stream"), actor, generation, front_desk)
+            return _show(conn, stream, identity)
+        if action == "thread.lead.clear":
+            if current["lead"] is None:
+                return current
+            leads.write_lead_clear(conn, identity, current["lead"], actor, generation)
+            return _show(conn, stream, identity)
         if action == "thread.rename":
             title = _title(args.get("title"))
             if title == current["title"]:

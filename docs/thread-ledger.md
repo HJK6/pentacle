@@ -38,8 +38,8 @@ agent-orch thread-ledger thread finish <thread-id>
 ```
 
 The operator and the currently bound front desk can read and change threads.
-The advisor can read them. Other seats can tag their own direct messages
-without gaining access to the thread. A thread timeline includes each
+The advisor can read them. A lead can read its own thread. Any seat can tag
+its own direct messages without gaining access to the thread. A thread timeline includes each
 currently tagged subject once and the thread's own events. The earliest
 tagged message starts the conversation, even if you opened the thread later.
 The `thread_event` entries have fixed membership. The tag commands refuse
@@ -61,6 +61,66 @@ On unanswered messages, both tag corrections and `assistant classify --correct`
 can keep or remove existing thread tags. A removed tag cannot be added back
 while disabled. Already classified replies, retries and deferred filing can
 finish. Add `thread` back to read the retained history.
+
+### Assign a lead and read the conversation
+
+The operator or the currently bound front desk can assign, replace or clear
+a lead. Use a seat's stream ID. The daemon records its current generation
+in the same transaction as the change. No particular seat role is required.
+
+```sh
+agent-orch thread-ledger thread lead set <thread-id> --stream <stream-id>
+agent-orch thread-ledger thread show <thread-id> --json
+agent-orch thread-ledger timeline --thread <thread-id> --full
+agent-orch thread-ledger thread lead clear <thread-id>
+```
+
+`show` returns `lead` with `stream_id` and `generation`, or null, and a
+`lead_qualifies` flag. A lead qualifies while its recorded generation is open
+and active. The lead can use `show` and `timeline --thread` for that thread.
+The assignment grants no list, write, delivery or posting rights. An advisor
+who leads a thread keeps the advisor's reads.
+
+Use `--full` with a thread timeline to read operator messages and chat replies
+with line breaks intact. All thread readers can use it. The daemon reads
+operator routes through the paired history reader and replies by chat and
+publication key. A merged reply appears once. For older publications without
+a message the daemon tries the chat event. An empty string counts as a
+complete message. With `--json`, these entries keep `opening_words` and add
+`text` and `full_text`. If a record or archive is unavailable, `text` contains
+the opening words, `full_text` is false and the plain output marks that entry
+`[not read in full]`. The rest of the page and its cursor remain available.
+Other entry kinds keep their normal format.
+
+The latest `lead_set`, `lead_cleared`, `parked` or `finished` event determines
+the lead. A set or clear records one timeline entry and stores its seat and
+previous seat details in `v2_thread_lead_events` by event sequence.
+Repeating the same assignment or clearing an unled thread adds nothing.
+Parking and finishing end the assignment in the state change itself.
+Reopening leaves the thread unled.
+
+A handoff or host transfer moves the exact recorded generation to its
+successor in the custody transaction. Closing a seat without a successor
+or reopening it at another generation leaves the recorded lead in place
+and ends its access. Assign it again to bind the new generation. A seat can
+hold one thread even when that assignment no longer qualifies. To free it,
+replace or clear the lead, park the thread or finish it.
+
+Removing `thread` from `thread.tags.kinds` disables lead commands, thread
+reads and automatic moves. The history stays intact. If a seat moved while
+disabled, check `show` after reenabling and assign the successor explicitly.
+
+| Refusal | Meaning |
+| --- | --- |
+| `thread_disabled` | Enable the `thread` kind first. |
+| `thread_ledger_unauthorized` | The caller lacks access to this operation or thread. |
+| `thread_transition_invalid` | A lead can be set only on an open thread. |
+| `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired or a prepared transfer target. |
+| `thread_lead_handoff_in_flight` | The successor's proved predecessor is still active at its original generation. |
+| `thread_lead_seat_busy` | This stream already holds another thread at some generation. |
+| `thread_lead_successor_conflict` | Handoff stopped because the successor holds another thread. The earlier seat keeps its lead. |
+| `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. |
+| `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
 
 ## Publish and correct tags
 

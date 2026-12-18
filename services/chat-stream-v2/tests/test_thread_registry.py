@@ -231,9 +231,9 @@ def test_future_event_survives_rollback_and_rebuild(tmp_path):
             with conn:
                 sequence = conn.execute("""INSERT INTO v2_thread_events
                     (thread_id,operation,actor,actor_generation,created_at)
-                    VALUES (?, 'lead_set', ?, ?, ?)""", (identity, ROOT, h.generation, tags.timestamp())).lastrowid
+                    VALUES (?, 'future_event', ?, ?, ?)""", (identity, ROOT, h.generation, tags.timestamp())).lastrowid
                 entry = tags.resolve(conn, "thread_event", str(sequence), "")
-                assert entry.detail == "lead_set" and entry.pointer["thread_id"] == identity
+                assert entry.detail == "future_event" and entry.pointer["thread_id"] == identity
                 tags.ensure_entry(conn, entry)
                 return str(sequence)
 
@@ -246,7 +246,7 @@ def test_future_event_survives_rollback_and_rebuild(tmp_path):
             events = await timeline(h, identity, kind="thread_event")
             assert events == await timeline(h, identity) and len(events) == 4
             extra, = [row for row in events if row["subject_id"] == key]
-            assert extra["detail"] == "lead_set" and not extra["source_missing"]
+            assert extra["detail"] == "future_event" and not extra["source_missing"]
             assert extra["pointer"]["thread_id"] == identity
 
         await check()
