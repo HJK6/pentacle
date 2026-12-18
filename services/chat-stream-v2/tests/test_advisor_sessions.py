@@ -469,3 +469,63 @@ def test_delivered_spawn_starts_answer_timer_with_delayed_bootstrap_projection(m
             await h.tick()
             assert len(h.calls) == 2
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_unruled_mirror_replay_does_not_scan_unrelated_history(monkeypatch, reopened):
+    async def run():
+        async with session_rig(monkeypatch, ("session_close",)) as h:
+            row = await h.request("replay", action="session_close", covered=False)
+            rid = row["ruling_request_id"]
+            stream = h.server.assistant_composite.config.stream_id
+            identity = "ruling-unruled:" + rid
+            frames = []
+
+            async def broadcast(frame):
+                frames.append(frame)
+
+            h.server.broadcast = broadcast
+
+            def seed(conn):
+                with conn:
+                    conn.executemany(
+                        "INSERT INTO session_event_tail(stream_id, session_created_at, event_key, event_json, "
+                        "recorded_at, identity) VALUES (?, ?, ?, '{}', 0, ?)",
+                        ((seat, created, str(i), str(i)) for seat in ("other:chat", stream)
+                         for i in range(4000)))
+                    conn.execute(
+                        "INSERT INTO session_event_tail(stream_id, event_key, event_json, recorded_at, identity) "
+                        "VALUES ('other:chat', 'collision', '{}', 0, ?)", (identity,))
+
+            host, name = stream.split(":", 1)
+            created = (await h.store.fetch_session(host, name))["created_at"]
+            await h.store.submit(seed)
+            # Crash after the durable event, before mirror_sent. Keep the original
+            # sequence and text even if the retry reconstructs a different line.
+            original = {"stream_id": stream, "kind": "ASSIST_TEXT", "text": "original outcome"}
+            seq = await h.store.append_session_event(stream, original, identity=identity, limit=100)
+            assert seq is not None
+            if reopened:
+                def reopen(conn):
+                    with conn:
+                        conn.execute("UPDATE sessions SET created_at=? WHERE host=? AND session_name=?",
+                                     (created + "-reopened", host, name))
+                await h.store.submit(reopen)
+            steps = []
+
+            def progress():
+                steps.append(1)
+                return 0
+
+            await h.store.submit(lambda c: c.set_progress_handler(progress, 100))
+            try:
+                await h.r._mirror_unruled(row, "admitted unruled")
+            finally:
+                await h.store.submit(lambda c: c.set_progress_handler(None, 0))
+            assert frames == [{"type": "chat.event", "event": {**original, "daemon_seq": seq}}]
+            assert (await h.r._fetch(rid))["mirror_sent"] == 1
+            # A point lookup takes a few hundred SQLite instructions. Visiting
+            # even 4,000 unrelated rows costs more than 12,000 on the writer.
+            assert len(steps) < 30, len(steps)
+
+    asyncio.run(run())

@@ -1635,10 +1635,8 @@ class AssistantLaneRulings:
         )
         inserted = event_id is not None
         if event_id is None:
-            previous = await self.store.submit(lambda conn: conn.execute(
-                "SELECT event_id,event_json FROM session_event_tail WHERE identity=?",
-                ("ruling-unruled:" + rid,),
-            ).fetchone())
+            previous = await self.store.submit(lambda conn: self.store.first_session_event_by_identity_conn(
+                conn, composite.config.stream_id, "ruling-unruled:" + rid))
             if previous is None:
                 raise ValueError("assistant_ruling_mirror_receipt_missing")
             event_id = int(previous["event_id"])

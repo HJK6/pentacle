@@ -102,7 +102,11 @@ of its configured window with a future reset and reset identity; UNKNOWN is
 distinct from exhaustion. Uncapped pools gain no meter prerequisite. Controls
 persist across resets; a fresh below-cap observation restores eligibility.
 Selection and serialized final launch admission both check the control,
-including scheduled and delayed launches. A direct operator credential can
+including scheduled and delayed launches. The read-only pool check at selection
+has a one-second deadline. On timeout the daemon returns
+`account_pool_meter_unavailable` with reason `pool_check_timeout`.
+Reader contention can cause this refusal. A late result cannot start a launch.
+The final check still runs in the admission transaction. A direct operator credential can
 start a chat on an ineligible account by explicitly naming it, or resume a
 chat on its retained account. An ineligible default is refused. A trusted
 handoff, restore or transfer of the current primary or advisor can keep its

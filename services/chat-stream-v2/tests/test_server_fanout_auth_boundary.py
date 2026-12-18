@@ -51,18 +51,20 @@ def test_application_fanout_auth_matrix(daemon, monkeypatch, transport, stage):
     async def run():
         frames = await sensitive_frames(daemon)
         async with connected(daemon, peer(transport)) as (socket, welcome, _):
-            received = asyncio.Event()
-            original = daemon._diag_rx
-            def observed(ws, raw):
-                original(ws, raw)
-                received.set()
-            monkeypatch.setattr(daemon, "_diag_rx", observed)
             _, hello = signed_hello(daemon, welcome)
             if stage == "rejected_proof":
                 hello["auth_v2"]["proof"] = operator_auth.encode_b64url(b"x" * operator_auth.AUTH_PROOF_BYTES)
                 assert (await socket.rpc(hello))["error_code"] == "operator_auth_invalid"
             if stage == "delayed_hello":
-                await daemon._host_stats_order_lock.acquire()
+                received, resume = asyncio.Event(), asyncio.Event()
+                original = daemon._dispatch
+
+                async def delayed(raw, *, websocket):
+                    received.set()
+                    await resume.wait()
+                    return await original(raw, websocket=websocket)
+
+                monkeypatch.setattr(daemon, "_dispatch", delayed)
                 socket.feed(hello)
                 await asyncio.wait_for(received.wait(), 1)
             try:
@@ -79,7 +81,7 @@ def test_application_fanout_auth_matrix(daemon, monkeypatch, transport, stage):
                     assert delivered == [], (transport, stage, delivered)
             finally:
                 if stage == "delayed_hello":
-                    daemon._host_stats_order_lock.release()
+                    resume.set()
                     assert (await socket.receive(kind="ready"))["type"] == "ready"
             if stage == "rejected_proof":
                 retry = await socket.rpc({"type": "hello", "client": "native-bootstrap", "subscribe": {"mode": "rpc"}})
