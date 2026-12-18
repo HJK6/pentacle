@@ -59,9 +59,9 @@ Every time the transcript shows is in the zone of the device viewing it, with no
 
 ### Lazy history recovery
 
-A chat slot fetches recent history on demand. A failed fetch or a completed fetch that leaves no transcript rows retries after 1, 2, 4, 8 and 16 seconds while the slot remains on that stream and the host is connected. Switching streams, leaving chat, disconnecting or a successful load with rows cancels stale work; reconnect loads the active slots again. Retry starts a new budget.
-
-The slot shows “Loading messages…” while retries remain. After the budget, a successful empty fetch shows “No messages yet.” and a failed fetch shows “Messages could not be loaded.”; both offer Retry. This status remains visible above durable answered-question groups until ordinary transcript rows arrive. Diagnostic console records use subsystem `chat_history` and the transcript-collapse bug reference.
+The active [history reader](../renderer/next/chat_history.js) fetches
+visible streams and retries failed or incomplete reads. A complete empty
+read shows **No messages yet.** See [history and reconnect behavior](WEB_NEXT.md#chat-history-and-message-formatting).
 
 ## Status and navigation
 
@@ -93,29 +93,10 @@ Mono at 13px/20px. Compact density remains available at 12px/18px.
 
 ## Question completion and recovery
 
-The question overlay lists pane children in their original order followed by
-open durable notifications in creation/id order. Each page retains its draft by
-source identity. Selection bounds apply, custom text replaces selected options
-and their note. The primary action sends complete durable pages immediately and
-keeps incomplete drafts open. Labels are Send answer (one page), Send k of n
-(partial), and Send all answers (all complete). Pane children remain one atomic
-group: none are sent until every pane child is complete.
-Cancel and Escape close the overlay locally. Composer text cannot bypass a
-multi-page or mixed-source group.
-
-A durable unlocked page also offers Skip. It resolves through the ordinary
-answer bridge with `QUESTION_SKIP_TEXT` (`Skipped by operator`), exported from
-chat-core questionAnswerFormat. This reserved text means the operator declined
-the question. It is stored as an answered prompt and reaches the asker through
-the normal answer tell and await path; it is never a cancellation. Errors retain
-the page and use the existing reconciliation and inline warning.
-
-A complete pane group produces one `question.dismiss` call containing all child
-answers. Each durable notification uses the existing `notification.resolve`
-bridge. Successful identities remain locked during partial failures. If a
-resolution reply is lost, Check answer status reconciles `prompt.list` before
-resubmission; reconnect also retries that reconciliation. Existing stale-pane
-and text-send-failure recovery retains the serialized answer in the composer.
+The [Questions card](WEB_NEXT.md) shows one question at a time. It
+reconciles uncertain submissions against stored answers before allowing
+a retry. See the [card contracts](typed_question_cards.md#web) for choices,
+free text, Skip and review actions.
 
 Pentacle Web supports the public v2 single question per durable notification and
 multiple simultaneous notifications. Nested durable child-question protocols
@@ -126,14 +107,9 @@ answer is visible even without a transcript echo. The view inserts it by immutab
 resolution time, and a core answer row with the same notification identity takes
 precedence. Consumption timestamps do not move old answers later in the chat.
 
-The P6 voice-answer port adds only `voice_answers` and `voice_answers_status`
-wire types, USER-row status projection, and `voiceAnswersItemCount` from the
-pinned mobile shared core. Optimistic rows carry that metadata through the
-existing send/echo lifecycle; a host-refused binding keeps a failed row until
-explicit conversion to a plain voice note. Coverage never closes a question:
-only daemon acknowledgements update cards and counts. See
-[Web voice answers](web_voice_answers.md) for selection, refusal, capture and
-validation boundaries; no unrelated mobile core changes are included.
+[Web voice input](web_voice_answers.md) explains field dictation and the
+separate `voice_answers` metadata used by clients with recording bindings.
+Only daemon acknowledgements settle questions.
 
 The existing protocol stores/reports a choice Skip as `custom_text` and a
 free-text Skip as `text`. Both carry the same reserved value. Mobile's canonical

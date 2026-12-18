@@ -585,41 +585,11 @@ existing serial merge gate on the final clean committed candidate.
 
 ### Web composer recording
 
-In web mode, open the experimental Chat view and tap **Record voice message**
-in the chat composer to start a take in the viewer's browser. See the
-[web setup](../README.md#quick-start) for enabling Chat UI. The implementation
-is [the browser recorder and take lifecycle](../renderer/web_voice.js), mounted
-by [the chat composer](../renderer/app.js), with voice styles in
-[chat_v3.css](../renderer/chat_v3.css).
-
-While recording:
-
-- The composer capsule gains a green tint. Attachment, draft and text-send
-  controls are hidden, preserving their current contents for when recording ends
-- A Discard X, blinking dot and tabular `m:ss` timer sit beside the live waveform
-- Web Audio samples the same captured stream every 90 ms. The strip retains the
-  latest 46 bars; the complete level series is retained for the pending waveform
-- Live bars are 2.5 px wide with 2 px gaps in a right-aligned 26 px area. A clamped
-  level `l` gives height `max(1, round(l * 26))` and opacity `0.45 + 0.55 * l`.
-  New bars grow from scaleY 0.2 over 180 ms; existing bars keep their nodes
-- Tap the 40 px green **Stop and send** circle, with an outline mic glyph and
-  two 1.4 s pulse rings offset by 0.7 s, to finish. The dot uses a 1 s stepped
-  blink. As a web-only deviation from mobile, `prefers-reduced-motion`
-  disables rings and bar, dot and spinner animation
-
-The meter normalizes RMS audio levels from −60..0 dBFS to 0..1; it does not
-perform speech recognition. There is no live, partial or streaming
-transcription while recording. A take stops automatically at five minutes.
-Only one capture can be active across the page's chat slots at a time.
-
-Stopping immediately restores the composer controls and shows a right-aligned
-pending row in the transcript area. A muted ring spinner, mono 9 px
-`TRANSCRIBING` label (1 px letter spacing) and Discard X form the caption
-**above** the voice bubble. The bubble contains a decorative play glyph, 30
-peak bins from the full recording's levels, and its `m:ss` duration. The glyph
-is not a playback control. Pending bars are 2.5 px wide with 2 px gaps, height
-`max(2, round(l * 22))` and opacity `0.4 + 0.6 * l`; a take without samples uses
-30 fallback levels of 0.2. The pending spinner respects reduced motion too.
+Open a chat at `/` and choose **Record voice message**. The
+[composer](../renderer/next/composer.js) uses the [browser recorder](../renderer/web_voice.js)
+and [selected microphone](web_mic_source.md). One capture can be active
+on the page. Finish or cancel before starting another. The composer
+shows recording time and level, then a pending message during transcription.
 
 When the daemon advertises `outbound_commit_v1`, the chat composer commits the
 take before uploading it (`chat-stream:outbound-commit`, see
@@ -676,8 +646,7 @@ a secure context and `getUserMedia`; unsupported contexts show a disabled button
 with an explanation. Missing audio/metering capability or permission denial
 shows a retryable error; change the browser permission before retrying a denial.
 
-The chat button never toggles the host room microphone. The
-[separate room-mic path](desktop_config.md#per-chat-voice-messages) remains separate. See
+Chat recording leaves the [room microphone](room_mic_conversation.md) unchanged. See
 [web voice validation](E2E_HARNESS.md#web-voice-composer) for automated coverage
 and the distinction between fixture, browser and live release evidence.
 

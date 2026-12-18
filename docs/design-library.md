@@ -437,7 +437,7 @@ profile's `dashboards.designLibraryPollMs` and `dashboards.designLibrarySweepMs`
 change the 5 s and 60 s intervals; tests use them.
 
 Pictures and documents of private designs now stay in the private browser
-caches of the devices that open them (the Chrome app, the desktop app and the
+caches of the devices that open them (a browser or installed web app and the
 phone app's web view) until those caches evict them, including after a prune.
 Every route remains behind host authentication.
 

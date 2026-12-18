@@ -1,12 +1,12 @@
-# Pentacle Web: next view
+# Pentacle Web workspace
 
-The new web opens at `/`. Both `/next` and `/next/` redirect there. Dashboard links and assets under `/next/` keep their existing addresses. Classic web has retired. After sign-in, `/legacy`, `/legacy/`, `/web.html` and classic popout URLs return 404. Open `/` instead.
+Pentacle Web opens at `/`. Both `/next` and `/next/` redirect there. Dashboard links and assets under `/next/` keep their existing addresses. Classic web has retired. After sign-in, `/legacy`, `/legacy/`, `/web.html` and classic popout URLs return 404. Open `/` instead.
 
 `renderer/next/entry.js` installs the existing web bridge and uses the shared chat store and transcript renderer. `renderer/next/layout.js` owns the pure card layout transitions, including the shared dashboard or picture slot and lanes rules. The lanes card is independent of chat cards and keeps its navigation state when hidden. `renderer/terminal_view.js` provides the xterm setup shared with the current view. The new composer's capture and delivery paths use the existing browser recorder, voice take and chat bridge.
 
 Lane inventory uses the existing pushed frames and chat-core normalizer. The additive `cc.workLanesShow` bridge supplies complete lane, goal and member details; `renderer/next/lane_reads.js` validates pagination and holds replies only at the current inventory revision. Inventory pushes mostly change presence and working counts, which `detail_revision` excludes, so a held or failed read is read again only when the revision changes or once its result is ten minutes old (worked time is outside the revision too). The host may reuse an unchanged-revision detail reply for up to thirty minutes. Failed reads remain explicit and Retry reads at once. The lanes card draws the phone's lanes view from the shared lanes rules under `pentacle-chat-core/`, which are byte-identical in the web and mobile repositories (see [the lanes card](web_work_lanes.md#the-lanes-card-in-the-new-web)); it preserves daemon order for lanes without a road, and never infers absent membership from incomplete data.
 
-The questions view consumes the existing notification list and frames, answer operation and prompt reconciliation. Its renderer places a spec question only with positive lane membership, keeps uncertain answers from being sent twice, and reads stored answers for the spec's “You said” line. Eligible forms offer Skip, which sends the reserved text as a choice question’s custom text or a free-text question’s text. A selected answer can include a note in the same submission; both are displayed on its receipt and stored answer. The shared durable-question model supplies the current and next views; transcript name links are limited to unambiguous known lane and goal titles. The question mark opens Questions as a card, a second face of the Lanes seat: it lists the waiting questions by title and shows one at a time, drawn as its typed card when it carries one (see “Web” in [typed_question_cards.md](typed_question_cards.md)). A question without a card, or with one this build cannot read, is drawn with the plain form inside the same card.
+The questions view consumes the existing notification list and frames, answer operation and prompt reconciliation. Its renderer places a spec question only with positive lane membership, keeps uncertain answers from being sent twice, and reads stored answers for the spec's “You said” line. Eligible forms offer Skip, which sends the reserved text as a choice question’s custom text or a free-text question’s text. A selected answer can include a note in the same submission; both are displayed on its receipt and stored answer. Transcript name links are limited to unambiguous known lane and goal titles. The question mark opens Questions as a card, a second face of the Lanes seat: it lists the waiting questions by title and shows one at a time, drawn as its typed card when it carries one (see “Web” in [typed_question_cards.md](typed_question_cards.md)). A question without a card, or with one this build cannot read, is drawn with the plain form inside the same card.
 
 Design and later dashboards use the layout module's `dash` card. The dashboard supplies its own header, including full screen and close. On a phone the layout presents one main pane and hides the full-screen control. Opening Design fetches the current catalog, then checks it every ten seconds with the last entity tag. Home refreshes in place. An open board offers the newly published version with Show and keeps the camera and the current screen when available. Reload is in the title menu and phone pull-down refreshes Home.
 
@@ -29,9 +29,9 @@ needs other host actions remains in the catalog but is unavailable on web. The a
 dashboard. Catalog entries open in the same dash card as Design. See
 [Packaging and access](dashboards_view.md#packaging-and-access).
 
-Theme values are declared at the start of `renderer/next/style.css`. Dark is the default; the other themes are stored under `pentacle.next.theme`, separate from the current Web settings. The CSS after the token block uses those tokens.
+Theme values are declared at the start of `renderer/next/style.css`. Dark is the default; the other themes are stored under `pentacle.next.theme`. The CSS after the token block uses those tokens.
 
-Run `npm run build:web` to build the shell and the Design app page. The `next-*` scenarios in `test/e2e/lib/next_scenarios.js` run in the hermetic web gate; for a focused run use `node test/e2e/web_gate.js --scenario next-home-rail` with the prepared gate Python environment. The full release gate uses the `web-gate` target in `scripts/gate_env.py`. 
+Run `npm run build:web` to build the shell and the Design app page. The `next-*` scenarios in `test/e2e/lib/next_scenarios.js` run in the hermetic web gate; for a focused run use `node test/e2e/web_gate.js --scenario next-home-rail` with the prepared gate Python environment. The full release gate uses the `web-gate` target in `scripts/gate_env.py`.
 
 After an authorized web activation, `scripts/web-next-live-proof.cjs` checks the installed release over HTTPS at desktop and phone widths without creating a chat. Set `REPAIR_APP` to the immutable app directory, `REPAIR_SHA` and `REPAIR_PID` to the serving release and process, `REPAIR_NEXT_SHA256` to its next bundle hash, `REPAIR_ORIGIN` to the HTTPS origin, and `REPAIR_PROOF_DIR` to an owned evidence directory. The script verifies the PID and listener before and after its browser checks, records screenshots and comparison values, waits up to ten seconds for machine rows, and waits for the current web's catalog to settle before comparing choices. `CHROME_EXECUTABLE_PATH` can select a Chrome executable; otherwise Playwright uses its Chrome channel.
 
@@ -164,7 +164,7 @@ event.
 
 ### Loading the latest version
 
-The bridge checks the desktop's supported protocol range against each daemon welcome. If the ranges do not overlap, the new web shows a global notice naming the side to update; it clears after a compatible handshake. Missing both range fields means protocol 2, while malformed ranges fail the handshake. The bridge retries with capped backoff until a handshake succeeds.
+The bridge checks the web host's supported protocol range against each daemon welcome. If the ranges do not overlap, the new web shows a global notice naming the side to update; it clears after a compatible handshake. Missing both range fields means protocol 2, while malformed ranges fail the handshake. The bridge retries with capped backoff until a handshake succeeds.
 
 A page knows the build it was served (`buildId` in the injected config) and asks
 the host which build it serves now (`cc.getBuild`) on reconnect, when the page
@@ -190,8 +190,7 @@ input. **System default** is first. A selected microphone applies across
 all Next conversations. If only that input remains, the picker hides but
 the selection stays active. If the input disappears or the browser says
 it cannot be found, Next forgets it and the following recording uses the
-default. Permission and busy errors do not reset a choice. The current Web
-MIC panel and its preference are separate.
+default. Permission and busy errors do not reset a choice.
 
 Native thumbs are quiet at rest and clearer on hover or for 900 ms after
 scrolling. They widen under the pointer and take the theme accent when

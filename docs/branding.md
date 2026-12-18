@@ -16,15 +16,16 @@ padding, recoloring, corner mask or recentering is applied. Native platforms
 may apply their own outer icon shape.
 
 Every generated PNG filename contains its SHA256 prefix. The generator updates
-all HTML favicon/touch links and manifest icon URLs without changing the app's
-identity or start URL. Chrome can skip icon downloads when manifest metadata
+the manifest and top-level HTML files in `renderer/`. Check the generated
+filenames in `renderer/assets/` and update the favicon and touch icon links
+in `renderer/next/index.html` before building. Keep the manifest identity
+and start URL unchanged. Chrome can skip icon downloads when manifest metadata
 is unchanged; replacing bytes at the same URL can leave installed apps stale.
 The URL checks in `test/web_manifest_icons.test.js` cover both manifest and HTML
 consumers. A large logo change can require Chrome's app-identity confirmation;
 verify both an existing installation and a fresh one.
 
-The in-app titlebar displays the text wordmark **Pentacle**; browser tabs, asset
-popouts and installed apps use the logo. These surfaces have separate caches.
+Browser tabs and installed apps cache their icons separately.
 
 Rebuilding does not update a running web host's frozen snapshot. After an
 authorized host restart, compare the served icon bytes with the built files

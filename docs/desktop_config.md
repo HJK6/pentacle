@@ -16,23 +16,9 @@ example values from behavior when a key is omitted.
 
 ## Hosts and identity
 
-Slot host labels and machine stats use the same theme-aware host colours as
-sidebar glyphs. Labels sit on a neutral dark chip or white light-theme chip for
-readable text; stats reuse the established machine sigils and accessible host
-names. The titlebar keeps Settings and update controls; host identity appears
-in the sidebar and slot labels.
-
-Sidebar avatars and host filters use the established sigil for each configured
-host colour. The symbol itself carries that colour on a neutral background;
-hover and selection keep the colour. Dark/light palettes adjust glyph luminance
-(including golden yellow on light surfaces) for at least 3:1 graphic contrast.
-Host names and accessible labels remain the identity, independent of colour.
-
-With `chatStream.hosts: ['local', 'workstation']`, the sidebar and host filters
-identify both configured machines with their host labels and sigils; attached
-slots show the host label. No private host inventory is built into the renderer. Configure actual daemon identities
-and terminal transports when adding a host; a display label alone does not make
-a remote machine reachable.
+When multiple machines are known, the chat header identifies the host.
+Use the daemon’s actual host IDs and configure a terminal transport for
+each remote machine. A display label alone does not make a host reachable.
 
 | Key | Type and default | Effect |
 | --- | --- | --- |
@@ -50,8 +36,7 @@ takes priority over one under its resolved identity. `localHostId` takes
 priority for the local display/mic identity; `hostMap` takes priority for
 routing. Reverse routing searches the configured roster for an exact mapped
 identity. Names are never matched by substring. An empty identity falls back
-to `local`; an unlisted identity uses the first palette colour. Host selectors,
-sidebar rows, slot headers and machine stats use the resolved coloured glyph.
+to `local`; an unlisted identity uses the first palette colour.
 
 Supported colour tokens are `forest-green`, `royal-blue`, `red`, `orange`,
 `green`, `blue`, `purple`, `yellow`, and `cyan`. Unsupported tokens use the
@@ -98,10 +83,8 @@ provider models and effort. See [daemon setup](../services/chat-stream-v2/README
 | --- | --- | --- |
 | `features` | Object; example flags below | Defaults before saved Settings overrides. |
 | `features.chatUi` | Boolean; false | Requests the single assistant composite chat from the daemon. Chat view itself is always on. |
-| `features.defaultChatView` | Boolean; Chat when unset | Default view for newly opened sessions: Chat unless false (Terminal). Both views remain available per pane. Settings → Default view. A legacy saved `chatUi: false` migrates to Terminal. |
-| `features.chatFirstStyle` | Boolean; false | Optional chat-first look: warm Light/Dark palettes (Light when no theme is saved), workspace typography and sidebar styling. Layout and behaviour are unchanged. Reload after changing. See [workspace](chat_first_workspace.md). |
 | `features.inputBar` | Boolean; example true | Retained compatibility flag; currently unused. |
-| `features.usage` | Boolean; example false | Sidebar usage setting. Explicit false excludes live limits.update subscription frames; enabling it requires reload. Cached snapshot values may still paint. |
+| `features.usage` | Boolean; example false | Usage reporting setting. Explicit false excludes live limits.update subscription frames; enabling it requires reload. Cached snapshot values may still paint. |
 | `features.dashboards` | Boolean; false | Dashboard/widgets controls; actual backends require external adapters. |
 | `dashboards` | Object; absent | Dashboard view settings below. A host's `publicConfig` never sends `catalogRoot` to the renderer. |
 | `dashboards.catalogSpecId` | String; absent | Spec id under which the operator published the `dashboard-catalog` asset (`asset_id` `dashboard-catalog`). Unset = no catalog: the dashboards view shows only built-ins and makes no catalog call. Not secret; keep your own value in local configuration. See [Dashboards view](dashboards_view.md#runtime-catalog). |
@@ -109,35 +92,22 @@ provider models and effort. See [daemon setup](../services/chat-stream-v2/README
 | `dashboards.hidden` | String array; `[]` | Hide exact dashboard IDs, taking precedence over `showRetired`. |
 | `dashboards.showRetired` | Boolean; `false` | List registered retired boards after active boards. |
 | `dashboards.modeler3d.url` | String; absent | Absolute HTTP(S) viewer URL without embedded credentials. No default host; keep it in private local configuration. See [Dashboards view](dashboards_view.md) for states, sandbox limits and compatibility checks. |
-| `features.mic` | Boolean; false | Microphone panel and voice controls; requires a running mic server. Reload after changing. |
+| `features.mic` | Boolean; false | Allow the host to contact the configured microphone service. Browser recording uses device permissions. |
 | `features.sourceTags` | Boolean; false | Host tags on sessions. Reload after changing. |
 | `features.showTurnDuration` | Boolean; false | Timing annotations in Chat; changes live. |
 | `features.assistantRole` | String; absent or empty | Private opt-in for a daemon session with exactly this existing `role`. That row pins first and cannot be deleted in the browser. Public examples leave it off; do not commit a private role value. |
-| `features.assistantDirectTarget` | Object; absent | Optional temporary **web entry** alias: `{sourceStreamId, streamId, generation}`. The protected composite source row opens the exact ordinary target stream and generation when that target is online. Keep actual IDs in an ignored private web profile. Removing the object restores the prior entry route. |
 | `features.rawTmux` | Boolean; example false | Retained compatibility flag; currently unused. |
 | `mic` | Object; absent | Optional microphone settings below. |
 | `micServerUrl` | String; `http://127.0.0.1:7780` | Mic HTTP endpoint unless useStreamHost is enabled. |
 | `mic.useStreamHost` | Boolean; false | Derive `http://<chatStream.url hostname>:7780`. Missing/invalid chatStream URL falls back to micServerUrl. |
-| `mic.alwaysOnEnabled` | Boolean; false | Show the always-on controls. |
+| `mic.alwaysOnEnabled` | Boolean; false | Compatibility setting for clients with room microphone controls. |
 | `mic.autoSpawn` | Boolean; legacy compatibility input | Does not configure the web host's explicit microphone recovery action. |
 | `mic.startCommand` | Object; absent | Optional host-owned recovery command: absolute `file` path and string-array `args`. Requires `features.mic` and local mic mode (`useStreamHost` false). The host runs it only on a recovery request, with a 75-second timeout and readiness proof; it is stripped from browser configuration. |
-| `wakeWord` | String; absent | Text displayed in the sleeping mic state. Set it to the server's actual configured wake word. |
+| `wakeWord` | String; absent | Display hint for compatible clients. The service owns wake detection. |
 | `machineStats` | Object; absent, ignored | Accepted compatibility key for old overlays. No fields in this object configure web stats. |
 
-The direct assistant target is a temporary browser entry route, not a daemon
-alias. It uses the target's existing transcript, draft, questions, attachments,
-receipts and copy-chat-ID, while the official entry keeps its assistant label
-and green lamp. Each send checks the configured ID and generation against the
-current open inventory; an absent, offline or replaced target shows an error
-and keeps unsent text. The ordinary target row keeps its host glyph. This
-setting does not redirect the mobile app or change composite daemon delivery.
-Record the binding before changing it and update or remove it when the target
-conversation hands off; no successor is selected automatically.
-
-Microphone controls require an independently installed, running compatible HTTP
-service implementing the [mic-server contract](../mic-server/README.md). The
-public repository does not ship a microphone server; keep `features.mic: false`
-unless you operate that endpoint yourself.
+The [optional microphone service](../mic-server/README.md) runs separately.
+Keep `features.mic: false` until the intended service is ready.
 Set its URL (or useStreamHost), verify its `/status` response, then enable mic.
 For a hosted web profile, explicitly set `micServerUrl` to the endpoint reachable
 **from the web server**. A service on that same host uses
@@ -220,31 +190,9 @@ localHostId, hostMap, mic/micServerUrl and your feature flags when those explici
 choices differ from the defaults. A legacy machineStats object may remain but
 does not configure cards. Use config mappings for old local/remote aliases.
 
-Each terminal row has its own left/right divider in the browser
-renderer. Drag a divider to adjust only that row. Double-click or double-tap it
-to reset that row to 50/50. With a divider focused, Left/Right adjust by two
-percentage points, Home/End move to the width limits, and Enter resets that row.
-
-Each column keeps at least 220px when the workspace has room. A narrower
-workspace uses equal halves; widening it restores each row's preferred split.
-In narrow columns, scroll the header controls horizontally or use Tab to reach
-them. Maximizing any slot hides both dividers; restoring the grid restores both
-splits. Row heights and sidebar width are unchanged.
-
-Preferred left fractions are saved as `appearance.gridColSplitTop` and
-`appearance.gridColSplitBottom` in `pentacle.settings.v1` only after a completed
-adjustment or reset. Missing row preferences fall back to the older
-`appearance.gridColSplit` value, then 50/50. Invalid values use 50/50. Changing
-one row preserves the other row and unrelated settings; temporary width clamps
-never overwrite preferences. Each browser origin retains
-its own settings across reloads.
-
-Settings overrides are stored under `pentacle.settings.v1` in the renderer's
-localStorage. They override config defaults both before and after asynchronous
-configuration arrives. A saved Default view or Chat-first style choice therefore
-survives an upgrade or config change; change it in Settings (Chat-first style
-needs a reload). Preserve the browser profile and site storage to retain these overrides; a new
-profile starts with config defaults.
+Browser preferences and controls are described in the
+[workspace guide](WEB_NEXT.md#arrange-the-desktop-workspace). Reloading
+resets the layout. Switch to **Terminal** from the chat header.
 
 ## Limits health contract
 
@@ -294,8 +242,7 @@ prefers the window whose `windowDurationMins` is at least a week; business
 accounts that expose only `individualLimit` use that account-period quota,
 converting `remainingPercent` to the used percentage shown in Pentacle. The
 Claude probe binary is the absolute path in `PENTACLE_CLAUDE_BIN` (the legacy
-`PENTACLE_USAGE_CLAUDE_BIN` the Thoth deploy sets for its Claude shim is still
-read); the Codex binary is the absolute path in `PENTACLE_CODEX_BIN`. Neither is
+`PENTACLE_USAGE_CLAUDE_BIN` is still read); the Codex binary is the absolute path in `PENTACLE_CODEX_BIN`. Neither is
 ever searched on `PATH`: an unset or non-executable pin fails the probe closed as
 `pinned_executable_missing`. Codex
 `resets_at_iso` is authoritative UTC while `resets_text` renders in the host's
@@ -314,18 +261,13 @@ account relog can drop a directory's trust; re-trust it or repoint the variable.
 
 ## Per-chat voice messages
 
-With the compatible mic service configured, the per-chat mic button captures a message until a standalone `over` utterance or a second button click. Manual stop requires a service that drains pending audio/transcription before returning `/copy/stop`. The service must clear `on_last_copied` on every `/copy/start`; `/status` supplies the completed text when `on_listener_state` leaves `CAPTURING`.
-
-Each recording has its own completion guard. Identical consecutive messages are valid and send separately. The destination is the conversation selected when capture starts, even if the visible slot changes while transcription finishes. Agent replies remain text.
+The [chat composer](chat_protocol.md#web-composer-recording) records in
+the browser. See [microphone selection](web_mic_source.md) for device
+preferences and permissions.
 
 ### Optional wake-to-assistant voice
 
-A separately installed compatible local mic service can expose natural wake capture. Pentacle Web does not bundle that service or a speech model. Enable `features.mic`, configure the exact protected `features.assistantRole`, and explicitly set `mic.wakeTargetHost` to that assistant's canonical host ID. Keep `chatStream.snapshot` enabled (the default); `snapshot: false` is unsupported for wake delivery. Public defaults remain inactive.
-
-When the service reports wake capture enabled, say **Hey Zephyr** (or the microphone service’s private `MIC_ASSISTANT_NAME`), speak the message, then pause and say **over**. The browser uses fresh connected session inventory to select the unique current role holder on the configured host, regardless of the focused chat. Ambiguous or disconnected inventory defers delivery. The mic panel shows readiness, pending work and errors. Manual mic-button capture continues to send to its original chat.
-
-An unfinished wake capture is discarded after **30 seconds without an accepted speech segment**, returning to listening without sending text or copying to the clipboard. The monotonic idle clock starts at the wake and refreshes only when a nonempty, current, unsuppressed transcript is accepted; silence and rejected audio do not extend it. Speech still being transcribed when the timeout fires is discarded too. The bound exceeds the service's 15-second speech split plus recognition time: the measured maximum normal acceptance gap was 19.78 seconds across four intervals in two completed captures, so 30 seconds leaves pause headroom. A nonempty noise hallucination can still extend the deadline.
-
-Repeating the configured **Hey Zephyr** phrase at the start of a new segment replaces the unfinished wake capture, keeping only words after the new wake. A wake phrase quoted mid-segment or **Hey Pentacle** for separate local actions stays in the current wake text. If the pending-delivery queue is full, a new wake is refused and the existing unfinished capture keeps its deadline. Already completed pending messages survive re-arm and timeout. Manual, answer, followup and local-action captures keep their existing completion rules; shared local-action policy assigns local-action origin and therefore has no wake timeout.
-
-The service's completion claim is atomic across clients. The browser holds one claimed message while waiting for an assistant and creates only one `sendTurn` for it; the existing chat send/retry lifecycle handles subsequent transport. Turning the mic Off cancels held work before the request, and service lifecycle changes invalidate older work. Pending and latest-claim review data are in memory; a service or browser crash can lose an unsent claim. Review an unconfirmed claim in the local service and check the chat before explicitly retrying; the browser does not reconstruct or automatically create a second message. Startup and persistent-mute behavior are controlled by the external service.
+Room capture requires a separate compatible service and a client that
+can deliver the captured message. The [room microphone protocol](room_mic_conversation.md)
+describes the conversation ID and spoken replies. Browser dictation works
+independently of that integration.
