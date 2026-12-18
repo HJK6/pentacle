@@ -5882,12 +5882,17 @@ class Server:
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
         lane_id = str(msg.get("lane_id") or "")
+        slices = msg.get("with_slices", False)
+        if type(slices) is not bool or (slices and any(k in msg for k in (
+                "changed_after", "events_after", "members_after", "goal_id"))):
+            raise VerbError("work_lane_slice_read_invalid", "slices require a full lane detail read")
         # A known cursor answers as a .delta, which reads only the events from events_after on.
         after, event_after = msg.get("changed_after"), msg.get("events_after")
         known = (isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
                  and after in self._lane_detail_history.get(lane_id, {}))
         try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if known else None,
-                                                   with_updates=self._lane_updates_enabled(msg)) if lane_id else None
+                                                   with_updates=self._lane_updates_enabled(msg),
+                                                   with_slices=slices) if lane_id else None
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
         if shown is None or shown["_projection_row"] is None:
             self._lane_detail_history.pop(lane_id, None)

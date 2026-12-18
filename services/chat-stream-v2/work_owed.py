@@ -11,7 +11,7 @@ import time
 import uuid
 
 from store_specs import effective_assignment, task_owner, _hydrate_spec_row, _row
-from store_work_index import _state_conn
+from store_work_index import _state_conn, save_index_conn
 from _shared.work_observations import timestamp
 
 STATE_KEY = "_lead_dispositions"
@@ -31,9 +31,7 @@ def _save(conn, state, registry):
     if registry == state.get(STATE_KEY):
         return
     state[STATE_KEY] = registry
-    conn.execute("INSERT INTO v2_work_index_state(singleton,state_json) VALUES (1,?) "
-                 "ON CONFLICT(singleton) DO UPDATE SET state_json=excluded.state_json",
-                 (json.dumps(state, separators=(",", ":")),))
+    save_index_conn(conn, state)
 
 
 def _owners(conn):
