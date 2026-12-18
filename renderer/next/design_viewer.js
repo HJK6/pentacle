@@ -120,6 +120,8 @@ function createDesignViewer(root, options = {}) {
   const homeContents = add(home, 'div', 'design-home-contents');
   const sectionList = add(root, 'div', 'design-sections');
   sectionList.setAttribute('role', 'list');
+  sectionList.setAttribute('aria-label', 'Sections');
+  sectionList.tabIndex = -1;
   const board = add(root, 'div', 'design-board');
   const drawing = add(board, 'div', 'design-drawing');
   const update = add(board, 'div', 'design-update design-pill');
@@ -413,7 +415,7 @@ function createDesignViewer(root, options = {}) {
       renderSections();
       paintAnswer();
       navigate();
-      if (focus) sectionList.querySelector('button')?.focus({ preventScroll: true });
+      if (focus) sectionList.focus({ preventScroll: true });
       return;
     }
     canvas = mountDesignCanvas(drawing, {

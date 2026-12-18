@@ -305,7 +305,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
 .design-phone .design-reviews::-webkit-scrollbar{display:none}
 .design-phone .design-reviews .design-tile{flex:0 0 62%}
 /* A large board on the phone layout: its sections, each with its first screens and count, then the whole board. */
-.design-sections{flex:1;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;padding:4px 16px 48px;scrollbar-width:none}
+.design-sections{flex:1;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;padding:4px 16px 48px;scrollbar-width:none;outline:none}
 .design-section-row{display:flex;align-items:center;gap:14px;width:100%;padding:10px 4px 10px 0;box-shadow:0 1px 0 var(--line);color:var(--faint);text-align:left}
 .design-section-pictures{flex:none;width:112px;aspect-ratio:16/10;border-radius:10px;display:flex;align-items:center;justify-content:center;gap:5%;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
 .design-section-pictures img{display:block;width:84%;aspect-ratio:16/10;object-fit:cover;object-position:top center;border-radius:3px}

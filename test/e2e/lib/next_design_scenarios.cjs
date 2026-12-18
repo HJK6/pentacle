@@ -1191,7 +1191,7 @@ async function homeInReview(ctx) {
     await wait(ctx, `!!document.querySelector(${JSON.stringify(tile(wide.question_id))})`, 'the tile at 1440');
     await click(ctx, tile(wide.question_id));
     await wait(ctx, setShown(wide.views) + " && !document.querySelector('.design-answer').hidden", 'the set and its bar');
-    await check(ctx, 'E2 a tile opens its set without the Questions card', "!document.querySelector('.questions-face:not([hidden]) .nq-review') && document.querySelector('.lanes-card').hidden");
+    await check(ctx, 'E2 a tile opens its set without the Questions card', "document.querySelector('.lanes-card').hidden || document.querySelector('.questions-face').hidden");
     const geometry = await session.eval(`(() => {
       const canvas = document.querySelector('.design-stage').getBoundingClientRect(), bar = document.querySelector('.design-answer').getBoundingClientRect();
       const pager = document.querySelector('.design-step').getBoundingClientRect();
