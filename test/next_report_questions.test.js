@@ -47,6 +47,10 @@ function notice(extra = {}) {
 
 const flush = async (n = 10) => { for (let i = 0; i < n; i += 1) await new Promise(resolve => setImmediate(resolve)); };
 const until = async (check, ms = 2000) => { const end = Date.now() + ms; while (Date.now() < end) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 5)); } assert.ok(check(), 'timed out waiting'); };
+// Observe the receipt as soon as it appears. Keep it mounted throughout the
+// wait even if the event loop stalls. Teardown clears the dismissal timer.
+const receiptTimeout = 10_000;
+const waitForReceipt = s => until(() => s.$('.next-question-sent-label'), receiptTimeout);
 
 const comment = (id, blockId, body, resolved = false) => ({ comment_id: id, section_id: 'moves', block_id: blockId, body, created_at: '2026-12-15T03:00:00Z', resolved });
 
@@ -109,7 +113,7 @@ function setup(t, { comments, voice = { supported: () => false }, assetFails, co
   const resolves = [];
   const report = seat(document);
   const control = createQuestions({
-    document, notifications: [item], receiptMs: 30, storage: null, dictation: voice, report, inventory,
+    document, notifications: [item], receiptMs: 2 * receiptTimeout, storage: null, dictation: voice, report, inventory,
     cc: { notificationResolve: async (...args) => { resolves.push(args); return { ok: true }; }, ...backend.cc },
   });
   control.mountCard(document.getElementById('card'), { onClose: () => {} });
@@ -225,10 +229,9 @@ test('Accept answers at once with accept and no text, and the receipt reads Acce
   const s = setup(t);
   await flush();
   s.$('#card .nq-report-accept').click();
-  await flush();
+  await waitForReceipt(s);
   assert.equal(s.resolves.length, 1);
   assert.deepEqual(s.resolves[0][2], { selections: ['accept'], submit: true });
-  await until(() => s.$('.next-question-sent-label'));
   assert.equal(s.$('.next-question-sent-label').textContent, 'Accepted');
   assert.deepEqual(otherAssetCalls(s), []);
 });
@@ -250,9 +253,8 @@ test('Reject opens the reason box; its Reject waits for text, Cancel closes it, 
   s.type(s.$('#card .nq-reject-text'), 'Wrong host in section 2');
   assert.equal(s.$('#card .nq-reject-send').disabled, false);
   s.$('#card .nq-reject-send').click();
-  await flush();
+  await waitForReceipt(s);
   assert.deepEqual(s.resolves[0][2], { selections: ['reject'], custom_text: 'Wrong host in section 2', submit: true });
-  await until(() => s.$('.next-question-sent-label'));
   assert.equal(s.$('.next-question-sent-label').textContent, 'Rejected');
   assert.equal(s.$('.next-question-sent-answer').textContent, 'Wrong host in section 2');
   assert.deepEqual(otherAssetCalls(s), []);
@@ -333,9 +335,8 @@ test('Submit feedback sends the count as text and the receipt reads Feedback sen
     await until(() => s.$('#card .nq-report-feedback'));
     assert.equal(s.$('#card .nq-report-feedback .nq-count').textContent, String(count), 'only unresolved comments count');
     s.$('#card .nq-report-feedback').click();
-    await flush();
+    await waitForReceipt(s);
     assert.deepEqual(s.resolves[0][2], { selections: ['feedback'], custom_text: words, submit: true });
-    await until(() => s.$('.next-question-sent-label'));
     assert.equal(s.$('.next-question-sent-label').textContent, 'Feedback sent');
     assert.equal(s.$('.next-question-sent-answer').textContent, `${words} on the report`);
     assert.deepEqual(otherAssetCalls(s), []);
