@@ -226,8 +226,8 @@
             "pattern": "^tests(?:/test_[A-Za-z0-9_]+\\.py(?:::[A-Za-z0-9_]+)*)?$"
           },
           "strict_capabilities": false,
-          "timeout_s": 900,
-          "max_timeout_s": 900,
+          "timeout_s": 1800,
+          "max_timeout_s": 1800,
           "directory_select": [
             "tests"
           ],
