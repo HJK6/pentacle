@@ -425,6 +425,10 @@ class AssistantComposite:
         self._owner = f"assistant-router-{uuid.uuid4().hex[:12]}"
         self._activity_lock = asyncio.Lock()
         self._activity = {"version": 1, "inputs": {}, "pending_count": 0, "waiting_for_operator_count": 0, "oldest_pending_at": None, "has_more": False}
+        #: Presence, wired by main: reads the bound seat's provider turn.
+        self.turn_observer: Any = None
+        self._published_turn: tuple[bool, int | None] | None = None
+        self._closed_binding: tuple[str, str] | None = None
 
     @property
     def enabled(self) -> bool:
@@ -512,6 +516,7 @@ class AssistantComposite:
                 if self.broadcast is not None:
                     await self.broadcast({"type": "assistant.binding.changed",
                                           **receipt["new_binding"]})
+                await self.publish_turn(force=True)
             return receipt
 
     async def target_closed(self, stream_id: str, generation: str | None) -> None:
@@ -523,6 +528,10 @@ class AssistantComposite:
         )
         if changed:
             await self.refresh_activity()
+        if (stream_id, generation) == (self.config.direct_primary_stream_id,
+                                       self.config.direct_primary_generation):
+            self._closed_binding = (stream_id, generation)
+            await self.publish_turn(force=True)
 
     def is_backend_stream(self, stream_id: object) -> bool:
         """Whether a target is one of this composite's hidden backend seats."""
@@ -758,16 +767,61 @@ class AssistantComposite:
     def activity_snapshot(self):
         return deepcopy(self._activity)
 
-    def working_payload(self):
+    def bound_turn(self) -> tuple[bool, int | None]:
+        """Whether the bound seat's turn drives this composite, and its start.
+
+        A direct-primary composite with a turn observer follows the bound
+        generation's provider turn; no binding, or none observed, is idle.
+        Any other composite keeps the oldest-pending clock.
+        """
+        if self.turn_observer is None or not (self.env_config.direct_primary or self.config.direct_primary):
+            return False, None
+        binding = (self.config.direct_primary_stream_id, self.config.direct_primary_generation)
+        if not self.config.direct_primary or binding == self._closed_binding:
+            return True, None
+        return True, self.turn_observer.current_turn_started_ms(
+            self.config.direct_primary_stream_id, self.config.direct_primary_generation,
+        )
+
+    def working_payload(self, now_ms: int | None = None):
         from assistant_activity import _elapsed
-        now = _now_iso()
+        projected, started = self.bound_turn()
+        if projected:
+            now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+            now = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+            timing = {"tokens_phase": "down" if started is not None else "idle",
+                      "elapsed_ms": max(0, now_ms - started) if started is not None else 0,
+                      "working_turn_started_ms": started}
+        else:
+            now = _now_iso()
+            timing = {"tokens_phase": "down" if self._activity["pending_count"] else "idle",
+                      "elapsed_ms": _elapsed(self._activity["oldest_pending_at"], now) or 0}
         return {"stream_id": self.config.stream_id, "timestamp": now,
                 "tokens_input": 0, "tokens_output": 0, "tokens_cache_read": 0, "tokens_cache_creation": 0,
-                "tokens_phase": "down" if self._activity["pending_count"] else "idle",
                 "shell_count_started": 0, "tasks": [],
                 "task_summary": {"total": 0, "done": 0, "in_progress": 0, "open": 0},
-                "elapsed_ms": _elapsed(self._activity["oldest_pending_at"], now) or 0,
-                "assistant_activity": self.activity_snapshot()}
+                **timing, "assistant_activity": self.activity_snapshot()}
+
+    async def bound_turn_observed(self, stream_id: str) -> None:
+        """Presence emitted for a stream; follow it only for the bound seat."""
+        if self.enabled and stream_id and stream_id == self.config.direct_primary_stream_id:
+            await self.publish_turn()
+
+    async def publish_turn(self, *, force: bool = False) -> None:
+        """Send the composite's turn when it changed, or on a binding change.
+
+        The session row carries the start too, so a client seeded from a cached
+        inventory shows the current turn before its first live frame.
+        """
+        turn = self.bound_turn()
+        if not self.enabled or not turn[0] or (turn == self._published_turn and not force):
+            return
+        self._published_turn = turn
+        if self.sessions is not None and self.sessions.apply_live(
+                self.config.stream_id, working_turn_started_ms=turn[1]) is not None:
+            await self.sessions.emit_inventory()
+        if self.broadcast is not None:
+            await self.broadcast({"type": "working.state", **self.working_payload()})
 
     async def refresh_activity(self, *, broadcast=True):
         if not self.enabled:
@@ -792,9 +846,14 @@ class AssistantComposite:
 
     def project_session(self, row: dict[str, Any]) -> dict[str, Any]:
         projected = dict(row)
+        projected.pop("working_turn_started_ms", None)
+        turn_projected, started = self.bound_turn()
+        working = started is not None if turn_projected else bool(self._activity["pending_count"])
+        if turn_projected:
+            projected["working_turn_started_ms"] = started
         projected.update({
-            "working": bool(self._activity["pending_count"]),
-            "working_label": (f"Waiting for {self.config.title}" if self._activity["pending_count"] else
+            "working": working,
+            "working_label": (f"Waiting for {self.config.title}" if working else
                               "Waiting for you" if self._activity["waiting_for_operator_count"] else None),
             "assistant_activity": self.activity_snapshot(),
             "session_kind": "assistant_composite",

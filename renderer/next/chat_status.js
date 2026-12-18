@@ -46,8 +46,11 @@ function workingClock() {
       const id = session?.stream_id;
       if (composite(session)) {
         if (!session.working || !Number.isFinite(elapsed)) { starts.delete(id); return ''; }
-        const start = steady(starts.get(id), now - elapsed);
-        starts.set(id, { start, reported: true, shown: now });
+        // A new front-desk turn restarts the time, even within the tolerance.
+        const turnStart = session.working_turn_started_ms;
+        const previous = starts.get(id);
+        const start = steady(previous?.turnStart === turnStart ? previous : null, now - elapsed);
+        starts.set(id, { start, reported: true, shown: now, turnStart });
         return formatElapsed(now - start);
       }
       if (!id || !hasConfirmedWork(session, draft, turn?.phase)) { starts.delete(id); return ''; }

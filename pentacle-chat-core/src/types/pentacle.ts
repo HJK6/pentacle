@@ -243,6 +243,9 @@ export interface PentacleSessionSummary {
   pending: boolean;
   working: boolean;
   working_label?: string;
+  // Assistant composite only: epoch ms start of the bound front desk's current
+  // turn. Absent means an older daemon; null means idle.
+  working_turn_started_ms?: number | null;
   // Existing daemon capture metadata: transport_unknown is not checked idle.
   capture_liveness?: string;
   // Canonical daemon lifecycle for newly admitted sessions. Older daemons and
@@ -580,6 +583,8 @@ export interface WorkingStateData {
   tasks: WorkingTaskData[];
   task_summary: WorkingTaskSummary;
   elapsed_ms: number;
+  // Assistant composite only; see PentacleSessionSummary.
+  working_turn_started_ms?: number | null;
 }
 
 export type TurnPhase = 'idle' | 'pending' | 'working';

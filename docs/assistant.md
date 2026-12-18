@@ -338,6 +338,27 @@ work, owner or progress. Status summaries need correlated current evidence;
 when it is insufficient, the conversation backend requests authority review
 and the authority publishes its own response.
 
+### Composite working time
+
+A direct-primary composite shows Working, and its time, only for the bound
+front desk's current provider turn. The turn comes from presence's working
+tracker for the bound stream and generation. A turn starts at the spinner's
+reported start and ends on idle, the tracker watchdog, a binding change or the
+bound seat's close. A spinner time that rolls back is a new turn even with no
+idle sample between. Rounded spinner samples of one turn keep one start.
+
+Owed inputs do not hold or restart the clock. `pending_count`,
+`waiting_for_operator_count`, `oldest_pending_at` and the owed list keep their
+meaning. A pending input with an idle front desk shows no working time.
+
+`working.state` frames, hello snapshots and the composite session row carry
+`working_turn_started_ms`: epoch milliseconds, or `null` when idle. Summary
+rows keep an explicit `null`. An absent field comes from a daemon or composite
+without this projection, which keeps the older pending-input clock. Clients
+time a turn from the latest frame's `elapsed_ms` and use the session row's
+start only until the first frame, so a freshly opened tab shows the time at
+once. A changed start restarts the client's smoothing.
+
 Agent peers may address the primary assistant composite by stable literal
 `assistant` or its configured name (`PENTACLE_ASSISTANT_PRIMARY_NAME`, default
 `assistant`), with

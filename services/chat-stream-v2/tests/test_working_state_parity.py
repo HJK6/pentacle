@@ -151,3 +151,479 @@ def test_hello_snapshot_contains_tracker_working_states(monkeypatch: pytest.Monk
     # The 9m52s label anchors the turn at -582s. Hello renders that same
     # anchor at daemon-now (602s), rather than returning an older cached frame.
     assert snapshot["working_states"][stream_id]["elapsed_ms"] == 1_184_000
+
+
+# --- The composite's working time follows the bound front desk's turn ------
+
+COMPOSITE = "fixture:assistant"
+FRONT_DESK = "hosta:front-desk"
+FRONT_DESK_GENERATION = "front-desk-gen-1"
+# 2026-12-18T15:22:32Z; the oldest owed input was accepted exactly 7 h earlier.
+NOW_S = 1_797_607_352.0
+SEVEN_HOURS_MS = 7 * 3600 * 1000
+
+
+def _iso(seconds_before_now: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(NOW_S - seconds_before_now, tz=timezone.utc).isoformat()
+
+
+class _Rows:
+    """The slice of the session registry presence and the server read."""
+
+    def __init__(self, rows):
+        self.rows = {row["stream_id"]: dict(row) for row in rows}
+
+    def get(self, stream_id):
+        row = self.rows.get(stream_id)
+        return None if row is None else dict(row)
+
+    def list_open(self):
+        return [dict(row) for row in self.rows.values()]
+
+    def apply_live(self, stream_id, **overlay):
+        row = self.rows.get(stream_id)
+        if row is None:
+            return None
+        row.update(overlay)
+        return dict(row)
+
+    async def emit_inventory(self):
+        self.inventory_emits = getattr(self, "inventory_emits", 0) + 1
+
+
+def _seed_owed_and_answered(conn):
+    """One input acknowledged 7 h ago with no final, three newer answered."""
+    from retention import ROUTE_TABLE
+    import json
+
+    def route(identity, seconds_before_now):
+        stamp = _iso(seconds_before_now)
+        conn.execute(
+            f"INSERT INTO {ROUTE_TABLE} "
+            "(route_id, stream_id, input_identity, payload_digest, input_request_id, body, "
+            "routing_state, delivery_state, created_at, updated_at, dispatch_id, route_json) "
+            "VALUES (?, ?, ?, 'digest', ?, 'body', 'resolved', 'landed', ?, ?, ?, '{}')",
+            (f"{COMPOSITE}:{identity}", COMPOSITE, identity, identity, stamp, stamp,
+             f"{COMPOSITE}:dispatch-{identity}"),
+        )
+
+    def publish(identity, seconds_before_now, kind, marker):
+        conn.execute(
+            "INSERT INTO v2_assistant_composite_publications "
+            "(publication_key, stream_id, payload_digest, canonical_payload_json, dispatch_id, "
+            "reply_to_message_id, publish_kind, event_id, created_at) "
+            "VALUES (?, ?, 'digest', ?, ?, ?, ?, 1, ?)",
+            (f"{COMPOSITE}:pub-{identity}-{kind}", COMPOSITE,
+             json.dumps({"message": "m", **({"response_state": marker} if marker else {})}),
+             f"{COMPOSITE}:dispatch-{identity}", identity, kind, _iso(seconds_before_now)),
+        )
+
+    route("owed", 7 * 3600)
+    publish("owed", 7 * 3600 - 18, "status", "acknowledged")
+    for index, age in enumerate((3000, 1200, 300)):
+        route(f"answered-{index}", age)
+        publish(f"answered-{index}", age - 30, "result", "final")
+    conn.commit()
+
+
+def _front_desk_row(generation=FRONT_DESK_GENERATION):
+    return {"stream_id": FRONT_DESK, "host": "hosta", "session_name": "front-desk",
+            "provider": "claude", "session_generation": generation, "online": True}
+
+
+async def _observe_front_desk(presence, label, *, generation=FRONT_DESK_GENERATION):
+    """Drive one capture through presence's single working owner."""
+    from presence import _RemoteCaptureState
+
+    key = (FRONT_DESK, generation)
+    state = presence._capture_state.setdefault(key, _RemoteCaptureState())
+    state.capture_liveness = "idle"
+    working = bool(label)
+    await presence._apply_capture_state(
+        presence.sessions.get(FRONT_DESK) or _front_desk_row(generation), key, state,
+        pane="pane", preview="preview",
+        live={"working": working, "working_label": label or ""},
+    )
+
+
+async def _composite_fixture(monkeypatch):
+    import time as time_module
+
+    import assistant_composite
+    from assistant_composite import AssistantComposite, AssistantCompositeConfig
+    from presence import RemotePresence
+    from store import Store
+
+    clock = {"s": NOW_S}
+    monkeypatch.setattr(time_module, "time", lambda: clock["s"])
+    # The legacy projection read wall-clock ISO time; pin it to the same clock.
+    monkeypatch.setattr(assistant_composite, "_now_iso", lambda: _iso(NOW_S - clock["s"]))
+    store = Store(":memory:")
+    store.start()
+    await store.submit(_seed_owed_and_answered)
+    rows = _Rows([
+        {"stream_id": COMPOSITE, "host": "fixture", "session_name": "assistant",
+         "provider": "composite", "session_generation": "composite-gen"},
+        _front_desk_row(),
+    ])
+    frames: list[dict] = []
+
+    async def broadcast(frame):
+        frames.append(frame)
+
+    composite = AssistantComposite(store, config=AssistantCompositeConfig(
+        enabled=True, stream_id=COMPOSITE,
+        direct_primary_stream_id=FRONT_DESK, direct_primary_generation=FRONT_DESK_GENERATION,
+    ), broadcast=broadcast, sessions=rows)
+    presence = RemotePresence(rows, hosts=object(), broadcast=broadcast)
+    # main.run() wires the same observer.
+    composite.turn_observer = presence
+    server = assemble_server(local_host="hosta", sessions=rows)
+    server.assistant_composite = composite
+    server.working_state_trackers.append(presence.tracker)
+    return store, rows, frames, composite, presence, server, clock
+
+
+async def _hello_working_state(server):
+    """The hello snapshot as a composite-capable client receives it."""
+    import json
+
+    class Socket:
+        remote_address = ("127.0.0.1", 12345)
+
+        async def send(self, _payload):
+            return None
+
+    client = Socket()
+    server._register_client(client)
+    try:
+        frames = await server._dispatch(json.dumps({
+            "type": "hello", "capabilities": {"assistant_composite_v1": True},
+        }), websocket=client)
+    finally:
+        server._unregister_client(client)
+    snapshot = frames[1]
+    return snapshot["working_states"].get(COMPOSITE), snapshot
+
+
+def _composite_frames(frames):
+    return [frame for frame in frames
+            if frame.get("type") == "working.state" and frame.get("stream_id") == COMPOSITE]
+
+
+def test_composite_time_is_the_bound_front_desk_turn_not_the_oldest_owed_input(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        try:
+            await _observe_front_desk(presence, "Determining… (12s · thinking)")
+            await composite.refresh_activity()
+
+            live = _composite_frames(frames)[-1]
+            hello, _ = await _hello_working_state(server)
+            for payload in (live, hello):
+                activity = payload["assistant_activity"]
+                assert activity["pending_count"] == 1
+                assert activity["oldest_pending_at"] == _iso(7 * 3600)
+                assert payload["elapsed_ms"] == 12_000, payload["elapsed_ms"]
+                assert payload["tokens_phase"] == "down"
+            session = server._project_assistant_composite_session(rows.get(COMPOSITE))
+            assert session["working"] is True
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def _listen(composite, presence):
+    presence.turn_listeners.append(composite.bound_turn_observed)
+
+
+async def _publish_owed_final(store):
+    """The front desk answers the seven-hour input mid-turn."""
+    import json
+
+    def publish(conn):
+        conn.execute(
+            "INSERT INTO v2_assistant_composite_publications "
+            "(publication_key, stream_id, payload_digest, canonical_payload_json, dispatch_id, "
+            "reply_to_message_id, publish_kind, event_id, created_at) "
+            "VALUES (?, ?, 'digest', ?, ?, 'owed', 'result', 2, ?)",
+            (f"{COMPOSITE}:pub-owed-final", COMPOSITE, json.dumps({"response_state": "final"}),
+             f"{COMPOSITE}:dispatch-owed", _iso(0)),
+        )
+        conn.commit()
+
+    await store.submit(publish)
+
+
+def test_idle_front_desk_hides_the_time_and_keeps_the_input_owed(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        _listen(composite, presence)
+        try:
+            await composite.refresh_activity()
+            await _observe_front_desk(presence, "Determining… (12s · thinking)")
+            clock["s"] += 5
+            await _observe_front_desk(presence, None)
+
+            live = _composite_frames(frames)[-1]
+            hello, _ = await _hello_working_state(server)
+            for payload in (live, hello):
+                assert payload["tokens_phase"] == "idle"
+                assert payload["elapsed_ms"] == 0
+                assert payload["working_turn_started_ms"] is None
+                assert payload["assistant_activity"]["pending_count"] == 1
+                assert payload["assistant_activity"]["oldest_pending_at"] == _iso(7 * 3600)
+            session = server._project_assistant_composite_session(rows.get(COMPOSITE))
+            assert session["working"] is False
+            assert session["working_turn_started_ms"] is None
+            assert session["working_label"] is None
+            assert session["assistant_activity"]["pending_count"] == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_active_then_idle_through_summary_profiles_hello_and_inventory(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        _listen(composite, presence)
+        mobile = type("Phone", (), {"remote_address": ("127.0.0.1", 12346)})()
+        monkeypatch.setattr(server, "_uses_mobile_summary", lambda websocket: websocket is mobile)
+        server._client_assistant_composite_v1[mobile] = True
+        try:
+            await composite.refresh_activity()
+            await _observe_front_desk(presence, "Determining… (12s · thinking)")
+            start_ms = int(NOW_S * 1000) - 12_000
+            for working, started, elapsed in ((True, start_ms, 12_000), (False, None, 0)):
+                if not working:
+                    clock["s"] += 3
+                    await _observe_front_desk(presence, None)
+                else:
+                    assert rows.inventory_emits >= 1
+                # The registry row carries the start, so the inventory changes.
+                assert rows.rows[COMPOSITE]["working_turn_started_ms"] == started
+                session = server._project_assistant_composite_session(rows.get(COMPOSITE))
+                assert session["working"] is working
+                for mobile_profile in (False, True):
+                    [summary] = server._summary_snapshot_sessions([session], mobile=mobile_profile)
+                    assert "working_turn_started_ms" in summary
+                    assert summary["working_turn_started_ms"] == started
+                    assert summary["working"] is working
+                    assert ("assistant_activity" in summary) is not mobile_profile
+                hello, snapshot = await _hello_working_state(server)
+                [row] = [row for row in snapshot["sessions"] if row["stream_id"] == COMPOSITE]
+                assert row["working_turn_started_ms"] == started and row["working"] is working
+                assert hello["working_turn_started_ms"] == started
+                live = _composite_frames(frames)[-1]
+                phone = server._frame_for_client(mobile, "working.state", live)
+                assert "assistant_activity" not in phone
+                for payload in (hello, live, phone):
+                    assert payload["elapsed_ms"] == elapsed
+                    assert payload["tokens_phase"] == ("down" if working else "idle")
+                assert live["assistant_activity"]["pending_count"] == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_legacy_rows_and_other_composites_stay_sparse_and_unchanged(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        try:
+            ordinary = {"stream_id": "hosta:other", "provider": "claude", "working": True}
+            [summary] = server._summary_snapshot_sessions([ordinary])
+            assert "working_turn_started_ms" not in summary
+            # Without a direct-primary binding the composite keeps its pending clock.
+            from assistant_composite import AssistantCompositeConfig
+            legacy_config = AssistantCompositeConfig(enabled=True, stream_id=COMPOSITE)
+            composite.env_config = composite.config = legacy_config
+            await composite.refresh_activity()
+            payload = composite.working_payload(int(NOW_S * 1000))
+            assert "working_turn_started_ms" not in payload
+            assert payload["elapsed_ms"] == SEVEN_HOURS_MS
+            session = server._project_assistant_composite_session(rows.get(COMPOSITE))
+            assert "working_turn_started_ms" not in session and session["working"] is True
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("first", "gap_s", "second", "elapsed"),
+    [
+        ("Determining… (12s · thinking)", 0.5, "Determining… (1s · thinking)", 1_000),
+        # A 1 s turn, then a new one at 0 s, inside the web's smoothing window.
+        ("Determining… (1s · thinking)", 1.6, "Determining… (0s · thinking)", 0),
+    ],
+)
+def test_back_to_back_turns_reset_without_an_idle_sample(monkeypatch, first, gap_s, second, elapsed):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        _listen(composite, presence)
+        try:
+            await composite.refresh_activity()
+            await _observe_front_desk(presence, first)
+            before = _composite_frames(frames)[-1]["working_turn_started_ms"]
+            clock["s"] += gap_s
+            await _observe_front_desk(presence, second)
+
+            live = _composite_frames(frames)[-1]
+            assert live["working_turn_started_ms"] != before
+            assert live["working_turn_started_ms"] == int(clock["s"] * 1000) - elapsed
+            assert live["elapsed_ms"] == elapsed
+            # An active turn at 0 s is still working, unlike idle.
+            assert live["tokens_phase"] == "down"
+            session = server._project_assistant_composite_session(rows.get(COMPOSITE))
+            assert session["working"] is True
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_rounded_spinner_samples_keep_one_turn_start(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        _listen(composite, presence)
+        try:
+            await composite.refresh_activity()
+            await _observe_front_desk(presence, "Determining… (12s · thinking)")
+            published = len(_composite_frames(frames))
+            start = _composite_frames(frames)[-1]["working_turn_started_ms"]
+            # Whole-second labels read with up to a second of capture jitter.
+            for gap_s, label in ((0.9, "12s"), (0.6, "13s"), (1.4, "14s"), (0.2, "15s"), (1.3, "16s")):
+                clock["s"] += gap_s
+                await _observe_front_desk(presence, f"Determining… ({label} · thinking)")
+            assert len(_composite_frames(frames)) == published
+            assert presence.tracker.turn_started_ms(FRONT_DESK) == start
+            assert composite.working_payload()["elapsed_ms"] == int(clock["s"] * 1000) - start
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_watchdog_silence_ends_the_composite_turn(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        _listen(composite, presence)
+        try:
+            await composite.refresh_activity()
+            await _observe_front_desk(presence, "Determining… (12s · thinking)")
+            clock["s"] += presence.tracker.watchdog_silence_ms / 1000
+            await presence._emit_tracker_heartbeats()
+
+            live = _composite_frames(frames)[-1]
+            assert live["working_turn_started_ms"] is None
+            assert live["elapsed_ms"] == 0 and live["tokens_phase"] == "idle"
+            assert live["assistant_activity"]["pending_count"] == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_final_published_mid_turn_keeps_the_turn_clock(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        _listen(composite, presence)
+        try:
+            await composite.refresh_activity()
+            await _observe_front_desk(presence, "Determining… (12s · thinking)")
+            start = _composite_frames(frames)[-1]["working_turn_started_ms"]
+            clock["s"] += 4
+            await _publish_owed_final(store)
+            await composite.refresh_activity()
+
+            live = _composite_frames(frames)[-1]
+            assert live["assistant_activity"]["pending_count"] == 0
+            assert live["assistant_activity"]["oldest_pending_at"] is None
+            assert live["working_turn_started_ms"] == start
+            assert live["elapsed_ms"] == 16_000 and live["tokens_phase"] == "down"
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_rebind_and_close_reset_the_turn_with_counts_unchanged(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        _listen(composite, presence)
+        successor = "front-desk-gen-2"
+
+        async def rebind_assistant(**kwargs):
+            return {"duplicate": False,
+                    "old_binding": {"stream_id": FRONT_DESK, "generation": FRONT_DESK_GENERATION},
+                    "new_binding": {"stream_id": kwargs["target_stream_id"],
+                                    "generation": kwargs["target_generation"]}}
+
+        monkeypatch.setattr(store, "rebind_assistant", rebind_assistant)
+        try:
+            await composite.refresh_activity()
+            await _observe_front_desk(presence, "Determining… (12s · thinking)")
+            counts = dict(composite.activity_snapshot())
+
+            # The successor generation replaces the row and is already mid-turn.
+            rows.rows[FRONT_DESK] = _front_desk_row(successor)
+            clock["s"] += 2
+            await _observe_front_desk(presence, "Determining… (3s · thinking)", generation=successor)
+            await composite.rebind({"request_id": "rebind-1", "expected_revision": 0,
+                                    "target_stream_id": FRONT_DESK, "target_generation": successor},
+                                   actor_stream_id="hosta:lead")
+            live = _composite_frames(frames)[-1]
+            assert live["working_turn_started_ms"] == int(clock["s"] * 1000) - 3_000
+            assert live["elapsed_ms"] == 3_000
+
+            # A delayed capture from the predecessor generation cannot drive it.
+            published = len(_composite_frames(frames))
+            clock["s"] += 1
+            await _observe_front_desk(presence, "Determining… (40s · thinking)")
+            assert all(frame["working_turn_started_ms"] != int(clock["s"] * 1000) - 40_000
+                       for frame in _composite_frames(frames)[published:])
+            assert composite.working_payload()["working_turn_started_ms"] is None
+
+            # The successor closes while its turn is still tracked.
+            await _observe_front_desk(presence, "Determining… (5s · thinking)", generation=successor)
+            assert composite.working_payload()["working_turn_started_ms"] is not None
+            published = len(_composite_frames(frames))
+            await composite.target_closed(FRONT_DESK, successor)
+            [closed] = _composite_frames(frames)[published:]
+            assert closed["working_turn_started_ms"] is None and closed["elapsed_ms"] == 0
+            assert closed["assistant_activity"] == counts
+            clock["s"] += 1
+            await _observe_front_desk(presence, "Determining… (6s · thinking)", generation=successor)
+            assert composite.working_payload()["working_turn_started_ms"] is None
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_clearing_the_binding_emits_idle(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        _listen(composite, presence)
+
+        async def rebind_assistant(**kwargs):
+            return {"duplicate": False,
+                    "old_binding": {"stream_id": FRONT_DESK, "generation": FRONT_DESK_GENERATION},
+                    "new_binding": {"stream_id": "", "generation": ""}}
+
+        monkeypatch.setattr(store, "rebind_assistant", rebind_assistant)
+        try:
+            await composite.refresh_activity()
+            await _observe_front_desk(presence, "Determining… (12s · thinking)")
+            await composite.rebind({"request_id": "clear-1", "expected_revision": 0, "clear": True},
+                                   actor_stream_id="hosta:lead")
+            live = _composite_frames(frames)[-1]
+            assert live["working_turn_started_ms"] is None and live["tokens_phase"] == "idle"
+        finally:
+            store.stop()
+
+    asyncio.run(run())

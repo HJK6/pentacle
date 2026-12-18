@@ -3741,7 +3741,7 @@ class Server:
             "routing_integrity_event_id", "routing_integrity_updated_at", "agent_id", "preview", "attached",
             "created", "last_activity", "pane_pid", "pane_status", "capture_liveness", "close_pending",
             "close_intent_id", "close_requested_at", "session_generation", "turn_state",
-            "session_kind", "capabilities", "assistant_activity",
+            "session_kind", "capabilities", "assistant_activity", "working_turn_started_ms",
             "turn_state_since", "turn_state_sources", "host_status",
             "host_status_reason", "host_status_since",
             "bootstrap_state", "state", "agents", "objective", "objective_source",
@@ -3755,12 +3755,15 @@ class Server:
             "parent_stream_id", "handoff_from_stream_id", "opened_by_host_id",
             "host_status", "host_status_reason", "host_status_since",
         })
+        # A supplied null turn start means idle; dropping it would read as legacy.
+        explicit = frozenset({"working_turn_started_ms"})
         return [
             {
                 field: session[field]
                 for field in fields
                 if field in session
-                and (field in legacy or session[field] not in (None, "", False, 0, [], {}))
+                and (field in legacy or field in explicit
+                     or session[field] not in (None, "", False, 0, [], {}))
             }
             for session in sessions
             if isinstance(session, dict)
@@ -4347,7 +4350,7 @@ class Server:
                     if isinstance(payload, dict)
                 })
         for composite in self._enabled_composites():
-            merged[composite.config.stream_id] = composite.working_payload()
+            merged[composite.config.stream_id] = composite.working_payload(daemon_now_ms)
         return merged
 
     # Session registry verbs. Every one is a thin adapter: parse the envelope,
