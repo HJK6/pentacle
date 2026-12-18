@@ -120,6 +120,12 @@ in the same design. A view goes on at most one board. Give a screen both
 coordinates or omit both. Unplaced screens start after the placed nodes, with
 prototypes first and the rest in rows of four, or five for phone-only rows.
 
+Sections are also how a large board reads on a phone: on the phone layout Design
+opens a board of more than 24 screens and at least two sections as a list of
+its sections, and a screen in no section is reached only through Whole board
+(see [WEB_NEXT.md](WEB_NEXT.md)). A design review opens as a set of its screens,
+addressed `/next/design/<project>/<board>?set=<view>,<view>`.
+
 Views left out of explicit boards still appear in Design. Each legacy group
 becomes a board, and views without a group share a board named after the
 project. Derived IDs use `group-` plus the SHA-256 of the exact group name,

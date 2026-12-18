@@ -1510,6 +1510,7 @@ async def run(args: argparse.Namespace) -> int:
     if assistant_config.enabled and server.lane_rulings is not None:
         await server.lane_rulings.start()
     await lifted  # both are fast; ensure done before the background tasks below
+    await assets.recover_submits()
     await server.configure_error_alerts(outbound, alerts)
     # The ledger's start ran before the sink existed; announce its outcome now.
     try:

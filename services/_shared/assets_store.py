@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import report_review as review
 from .asset_schema import (
     report_block_text,
     report_has_block,
@@ -242,6 +243,7 @@ class AssetStore:
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(asset_comments)").fetchall()
             }
+            review.install(self._conn, comment_columns)
             if "resolution_note" not in comment_columns:
                 self._conn.execute("ALTER TABLE asset_comments ADD COLUMN resolution_note TEXT")
             self._conn.execute(
@@ -300,35 +302,41 @@ class AssetStore:
             raise InvalidAsset("title must be non-empty")
         content_type = normalize_content_type(content_type)
         body = validate_asset_payload(content_type, body)
+        new = review.document(dict(content_type=content_type, body=body))
+        if new:
+            if os.environ.get("PENTACLE_REPORT_SCHEMA_2") != "1":
+                raise review.ReviewError("report_schema_off")
+            review.project(new)
         normalized_tags = normalize_tags(tags)
         aid = normalize_asset_identity(asset_id or uuid.uuid4())
         if not aid:
             raise InvalidAsset("asset_id must be non-empty")
         ts = now or _iso_now()
         tags_json = json.dumps(normalized_tags, ensure_ascii=False, separators=(",", ":"))
-        with self._lock:
+        with self._lock, self._conn:
             self._require_open()
+            self._conn.execute("BEGIN IMMEDIATE")
+            existing = None
             if spec_id:
                 existing = self._conn.execute(
-                    """
-                    SELECT host, session_name, created_at FROM assets
-                    WHERE spec_id = ? AND asset_id = ?
-                    ORDER BY updated_at DESC
-                    LIMIT 1
-                    """,
+                    "SELECT * FROM assets WHERE spec_id=? AND asset_id=? ORDER BY updated_at DESC LIMIT 1",
                     (spec_id, aid),
                 ).fetchone()
                 if existing is not None:
-                    host = existing["host"]
-                    session_name = existing["session_name"]
-            else:
-                existing = self._conn.execute(
-                    """
-                    SELECT host, session_name, created_at FROM assets
-                    WHERE host = ? AND session_name = ? AND asset_id = ?
-                    """,
+                    host, session_name = existing["host"], existing["session_name"]
+            predecessor = existing
+            if predecessor is None:
+                predecessor = self._conn.execute(
+                    "SELECT * FROM assets WHERE host=? AND session_name=? AND asset_id=?",
                     (host, session_name, aid),
                 ).fetchone()
+                # Check the physical upsert target even on a spec miss. A v1
+                # spec miss must still take the original insert path.
+                if not spec_id or new:
+                    existing = predecessor
+            old = review.document(predecessor)
+            if old:
+                review.check_changes(old, new)
             created_at = existing["created_at"] if existing is not None else ts
             self._conn.execute(
                 """
@@ -363,15 +371,94 @@ class AssetStore:
                     ts,
                 ),
             )
-            # Feedback model: re-publishing an asset does not retain prior comments.
-            # A revision is a fresh document; the operator re-comments if needed.
-            if existing is not None:
-                self._conn.execute(
-                    "DELETE FROM asset_comments WHERE host = ? AND session_name = ? AND asset_id = ?",
-                    (host, session_name, aid),
-                )
-            self._conn.commit()
-            return self._get_locked(host, session_name, aid)
+            record = self._get_locked(host, session_name, aid)
+            key = (host, session_name, aid)
+            if old:
+                review.carry(self._conn, key, old, new)
+            elif existing is not None:
+                self._conn.execute(f"DELETE FROM asset_comments WHERE {review.SCOPE}", key)
+            if new:
+                review.Review(self._conn, record, new).save()
+            return record
+
+    def review_snapshot(self, record, operator):
+        with self._lock:
+            return review.Review(self._conn, record, review.document(record)).snapshot(operator)
+
+    def review_comments(self, record, operator, unresolved):
+        with self._lock:
+            rows = review.entries(self._conn, review.row_key(record))
+            resolved = {r["comment_id"] for r in rows if r["resolved"]}
+            return [r for r in rows if (operator or r["sent_revision"] is not None)
+                    and (not unresolved or (r["parent_comment_id"] or r["comment_id"]) not in resolved)]
+
+    def review_write(self, record, actor, msg, question):
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._get_locked(*review.row_key(record))
+            if not current or current["revision"] != record["revision"]:
+                raise review.ReviewError("report_stale")
+            if actor == "operator":
+                review.check_revision(current, msg)
+            state = review.Review(self._conn, current, review.document(current))
+            if msg["type"] == "asset.review.submit":
+                return state.submit(msg, question)
+            if msg["type"] == "asset.section.accept":
+                result = state.accept(msg.get("section_id"), msg.get("accepted"))
+            else:
+                result = state.comment(msg, actor, _iso_now())
+            state.save()
+            return result
+
+    def submit_replay(self, msg):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM report_submits WHERE submit_id=?", (msg["submit_id"],)).fetchone()
+            if row is None:
+                return None
+            if (type(msg.get("expected_revision")) is not int or msg["expected_revision"] != row["revision"]
+                    or any(msg.get(k) != row[k] for k in ("stream_id", "asset_id", "question_id"))):
+                raise review.ReviewError("submit_id_conflict")
+            return json.loads(row["receipt"])["result"]
+
+    def pending_submits(self, record=None):
+        sql = "SELECT receipt FROM report_submits WHERE delivery='pending'"
+        args = ()
+        if record:
+            sql += " AND stream_id=? AND asset_id=?"
+            args = (record["stream_id"], record["asset_id"])
+        with self._lock:
+            return [json.loads(r[0]) for r in self._conn.execute(sql + " ORDER BY rowid", args)]
+
+    def finish_submit(self, submit_id, status):
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE report_submits SET delivery=? WHERE submit_id=? AND delivery='pending'",
+                               (status, submit_id))
+
+    def submit_pending(self, submit_id):
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM report_submits WHERE submit_id=? AND delivery='pending'",
+                (submit_id,)).fetchone() is not None
+
+    def record_submit_failure(self, submit_id):
+        with self._lock, self._conn:
+            self._conn.execute("""UPDATE report_submits SET failures=failures+1,
+                                 delivery=CASE WHEN failures+1 >= 3 THEN 'failed' ELSE 'pending' END
+                                 WHERE submit_id=? AND delivery='pending'""", (submit_id,))
+            return not self.submit_pending(submit_id)
+
+    def guard_answer(self, report):
+        # Called after notification validation on its worker. Never enter the
+        # notification store while holding the asset store lock.
+        with self._lock:
+            current = self._get_locked(*report["stream_id"].split(":", 1), report["asset_id"])
+            if not current or current["revision"] != report["revision"]:
+                raise review.ReviewError("report_stale")
+            if review.document(current):
+                pending = next((r for r in self.pending_submits(current)
+                                if not r["result"]["left"] and r["result"]["revision"] == current["revision"]), None)
+                if pending or any(self.review_snapshot(current, True)["unsent"].values()):
+                    raise review.ReviewError("report_unsent_pending", pending=pending)
 
     def mutate_dashboard_catalog(self, *, spec_id: str, asset_id: str, edit: Any) -> tuple[dict, dict]:
         """One serialized read/edit/write, preserving the catalog's asset and
@@ -763,6 +850,7 @@ class AssetStore:
             record = self._get_locked(host, session_name, asset_id)
             if record is None:
                 raise AssetNotFound(asset_id)
+            self._conn.execute(f"DELETE FROM report_reviews WHERE {review.SCOPE}", (host, session_name, asset_id))
             self._conn.execute(
                 "DELETE FROM asset_comments WHERE host = ? AND session_name = ? AND asset_id = ?",
                 (host, session_name, asset_id),

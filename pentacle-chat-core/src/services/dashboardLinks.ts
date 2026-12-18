@@ -2,6 +2,8 @@ export interface DesignTarget {
   project_id: string;
   design_id: string;
   view_id?: string;
+  /** A set of the board's screens, 1 to 12 distinct ids. Addresses only: a chat link cannot carry one. */
+  view_ids?: string[];
 }
 
 export type DesignPresentation = 'workspace' | 'embed';
@@ -16,6 +18,7 @@ export interface DashboardLink {
 
 const designId = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const revisionId = /^[0-9a-f]{64}$/;
+const setLimit = 12;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -75,14 +78,25 @@ export function parseDashboardLinkEvent(event: unknown): DashboardLink | null {
   return result;
 }
 
+// An address target is a link target that may also name a set of the board's screens.
+function parseAddressTarget(value: unknown): DesignTarget | null {
+  if (!isRecord(value) || !hasOwn(value, 'view_ids')) return parseDesignTarget(value);
+  const { view_ids: ids, ...rest } = value;
+  const parsed = parseDesignTarget(rest);
+  if (!parsed || !Array.isArray(ids) || !ids.length || ids.length > setLimit ||
+    !ids.every(isDesignId) || new Set(ids).size !== ids.length) return null;
+  return { ...parsed, view_ids: [...ids] };
+}
+
 /** Build a current-revision path using the presentation selected by the caller. */
 export function buildDesignPath(target: DesignTarget | undefined, presentation: DesignPresentation): string | null {
   if (presentation !== 'workspace' && presentation !== 'embed') return null;
   const prefix = presentation === 'workspace' ? '/next/design' : '/next/embed/design';
   if (target === undefined) return prefix;
 
-  const parsed = parseDesignTarget(target);
+  const parsed = parseAddressTarget(target);
   if (!parsed) return null;
   const board = `${prefix}/${parsed.project_id}/${parsed.design_id}`;
-  return parsed.view_id === undefined ? board : `${board}/${parsed.view_id}`;
+  const path = parsed.view_id === undefined ? board : `${board}/${parsed.view_id}`;
+  return parsed.view_ids ? `${path}?set=${parsed.view_ids.join(',')}` : path;
 }

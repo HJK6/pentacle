@@ -1,0 +1,19 @@
+{
+  "schema_version": 2,
+  "title": "Capacity",
+  "sections": [
+    {
+      "id": "pool",
+      "title": "Workers",
+      "blocks": [
+        {
+          "id": "limit",
+          "type": "change",
+          "label": "Workers",
+          "from": "4",
+          "to": "6"
+        }
+      ]
+    }
+  ]
+}

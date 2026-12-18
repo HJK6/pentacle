@@ -13,7 +13,8 @@ function initialDesignRoute(window, presentation) {
 
 function replaceDesignAddress(window, target, presentation) {
   const path = buildDesignPath(target ?? undefined, presentation);
-  if (path && path !== window.location.pathname) {
+  // The query is compared too: stepping keeps a set and leaving it drops it.
+  if (path && path !== window.location.pathname + window.location.search) {
     window.history.replaceState(window.history.state, '', path);
   }
 }
