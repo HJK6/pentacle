@@ -71,11 +71,25 @@ When the question is asked, the daemon checks the row the card names; these chec
 
 While the card is open:
 
-- Publishing the row again clears the question, so it leaves every client as a question closed elsewhere does, and queues one line to the asking seat through the outbox that carries the snooze notice: `[notification.superseded] notification_id=<id> asset_id=<asset_id> revision=<new revision>`. That publication's comments are gone; ask a new card.
+- Publishing the row again clears the question, so it leaves every client as a question closed elsewhere does, and queues one line to the asking seat through the outbox that carries the snooze notice: `[notification.superseded] notification_id=<id> asset_id=<asset_id> revision=<new revision>`. Ask a new card. Version 1 clears comments. Version 2 retains unresolved threads and drafts.
 - An answer for a card whose `revision` is no longer current is refused with `report_stale`, and nothing reaches the asker.
 - `asset.delete` of the row is refused with `report_card_open` and the question's `question_id` and `title`. Once the question is answered, skipped or cleared, delete works as before.
 
-Answers use the usual transport: Accept is `selections: ['accept']`; Reject is `selections: ['reject']` with the reason as `custom_text`; Submit feedback is `selections: ['feedback']` with `custom_text` `<n> comments` (`1 comment`). The comments stay in the report's comment store: after every answer the asking agent reads `agent-orch asset comments <asset_id> --unresolved` (with `--session <publisher>` when the row is not its own), treats `reject` without a reason as incomplete and text without a selection as feedback in words. Answers never change `review_status`.
+For version 1 the usual transport applies. Accept is `selections: ['accept']`; Reject is `selections: ['reject']` with the reason as `custom_text`; Submit feedback is `selections: ['feedback']` with `custom_text` `<n> comments` (`1 comment`). The comments stay in the report's comment store: after every answer the asking agent reads `agent-orch asset comments <asset_id> --unresolved` (with `--session <publisher>` when the row is not its own), treats `reject` without a reason as incomplete and text without a selection as feedback in words. Answers never change `review_status`.
+
+### Version 2 review
+
+The options and card stay unchanged. Enable version 2 publication with the daemon setting `PENTACLE_REPORT_SCHEMA_2=1` (default off). Follow the [wire frames and refusals](report_assets.md#version-2) for `asset.get` with `report_schema:2`, section accepts, comments and Submit. The operator stages changes against the open publication. Only the operator sees drafts. An upgraded viewer uses the returned review and Submit instead of drawing Reject. Older clients get a version 1 projection and can answer but cannot write comments.
+
+A partial `asset.review.submit` leaves the question open. The asking seat receives one line through the superseded-notice outbox.
+
+```text
+[report.submitted] notification_id=<id> asset_id=<asset_id> revision=<n> accepted=<k> comments=<m> left=<j>
+```
+
+At zero left, Submit answers through the existing route. No unresolved threads means `selections:["accept"]`. Otherwise the selection is `["feedback"]` with the unresolved top comment count as `custom_text` (`1 comment` or `<n> comments`). Done is the same Submit with nothing staged and zero left. The daemon records the operation with the marks and retries delivery after restart and before another review write. A closed question takes no second answer.
+
+Older answers, including spoken or text alone, leave the review intact. After normal validation, staged items or a pending final Submit block such answers with `report_unsent_pending` and trigger pending delivery. Skip, clear, Later and hold stay unchanged. After every notice and answer the owner or a seat sharing the work item runs `agent-orch asset review <asset_id>` (add `--session <publisher>` for a peer). Answer threads with `agent-orch asset comments reply <asset_id> <comment_id> --text <words>`.
 
 ## Refusals
 
