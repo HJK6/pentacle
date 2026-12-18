@@ -58,7 +58,8 @@ async function run(runtimeDir) {
   await wait(async()=>{try{const ws=new WebSocket('ws://127.0.0.1:'+port);await once(ws,'open');ws.close();return true;}catch{return false;}},Boolean,'daemon listen');
   trace.push({event:'daemon_start',pid:daemon.pid,at:Date.now()});
  };
- await require('./lib/fixture_web').build();
+ const fixtureWeb = require('./lib/fixture_web');
+ await fixtureWeb.build();
  const source=sourceBounds();write('source-bounds.json',{head:execFileSync('git',['rev-parse','HEAD'],{cwd:ROOT,encoding:'utf8'}).trim(),files:source});
  let failureClass='HARNESS_ERROR';
  try {
@@ -120,7 +121,7 @@ async function run(runtimeDir) {
    features:{chatUi:true,inputBar:true,mic:false,dashboards:false},hosts:{local:{kind:'local'}},agents:{},tmux:tmuxBin,
    chatStream:{url:'ws://127.0.0.1:'+proxy.address().port,localHost:'local',hosts:['local'],tokenPath:path.join(out,'operator-auth/token'),autoStart:false}
   }));process.env.PENTACLE_CONFIG=config;
-  web=await require(path.join(ROOT,'server')).main(['--profile',config,'--bind','127.0.0.1','--port','0']);
+  web=await require(path.join(ROOT,'server')).main(['--profile',config,'--bind','127.0.0.1','--port','0'], fixtureWeb.snapshot());
   const debug=await getFreePort();const chrome=process.env.PENTACLE_TEST_BROWSER||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   browser=spawn(chrome,[...headlessChromeArgs(),'--disable-gpu','--window-size=1600,1000','--user-data-dir='+path.join(out,'chrome'),'--remote-debugging-port='+debug,new URL('/fixture.html', web.url).href],{stdio:'ignore'});
   page=await cdp.connect(debug,{timeoutMs:20000});
