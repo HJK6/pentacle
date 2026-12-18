@@ -89,16 +89,13 @@ def test_hello_hosts_stats_replay_cannot_follow_a_newer_broadcast() -> None:
         )
         await dispatch_started.wait()
 
-        merge_task = asyncio.create_task(server.merge_host_stats("hosta", _sample("hosta", 2.0)))
-        await asyncio.sleep(0)
-        if merge_task.done():
-            # On the unfixed server, the newer broadcast is free to overtake
-            # the paused hello reply; wait until the fake writer observes it.
-            await asyncio.wait_for(websocket.new_sample_sent.wait(), timeout=1.0)
-
-        release_dispatch.set()
-        await serve_task
-        await merge_task
+        try:
+            await asyncio.wait_for(server.merge_host_stats("hosta", _sample("hosta", 2.0)), 1.0)
+            assert websocket not in server._host_stats_clients
+            assert not websocket.sent
+        finally:
+            release_dispatch.set()
+            await serve_task
         await asyncio.wait_for(websocket.new_sample_sent.wait(), timeout=1.0)
 
         samples = [
@@ -106,7 +103,8 @@ def test_hello_hosts_stats_replay_cannot_follow_a_newer_broadcast() -> None:
             for frame in websocket.sent
             if frame.get("type") == "hosts.stats"
         ]
-        assert samples == [1.0, 2.0]
+        assert samples == [2.0]
+        assert [frame["type"] for frame in websocket.sent] == ["hello", "snapshot", "hosts.stats"]
         server._unregister_client(websocket)
 
     asyncio.run(run())

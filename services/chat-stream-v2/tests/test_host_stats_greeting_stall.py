@@ -166,7 +166,7 @@ def test_busy_client_writer_cannot_stall_others_or_reorder_its_replay() -> None:
 def test_stall_alert_names_holder_only_when_the_order_lock_is_stalled(caplog, monkeypatch) -> None:
     monkeypatch.setattr(server_module, "HOST_STATS_ORDER_STALL_ALERT_S", 0.05)
 
-    async def run() -> list[str]:
+    async def run() -> None:
         mobile, new = Socket("mobile"), Socket("new")
         server, _calls = _setup(mobile, new)
         # Normal case: greetings and stats without a stall raise no alert.
@@ -175,35 +175,36 @@ def test_stall_alert_names_holder_only_when_the_order_lock_is_stalled(caplog, mo
         await asyncio.sleep(0.1)
         assert "host_stats_order_stall" not in caplog.text
 
-        # A hello whose store read stalls holds the shared order lock.
-        release = asyncio.Event()
-        plain = server._dispatch
+        # A stalled stats broadcast still has a real holder to diagnose.
+        entered, release = asyncio.Event(), asyncio.Event()
+        plain = server.broadcast
 
-        async def stalled(raw: str, *, websocket: Socket) -> list[dict]:
+        async def stalled(frame):
+            entered.set()
             await release.wait()
-            return await plain(raw, websocket=websocket)
+            await plain(frame)
 
-        server._dispatch = stalled  # type: ignore[method-assign]
-        hello = asyncio.create_task(server._serve(new, HELLO))
-        await asyncio.sleep(0)
+        server.broadcast = stalled
         merge = asyncio.create_task(server.merge_host_stats("test-node", _sample(2.0)))
-        await asyncio.sleep(0.15)
-        release.set()
-        await asyncio.gather(hello, merge)
-        conn_id = server._connection_diagnostics[new].conn_id
-        for websocket in (mobile, new):
-            server._unregister_client(websocket)
-        return [conn_id]
+        await asyncio.wait_for(entered.wait(), 1)
+        later = asyncio.create_task(server.merge_host_stats("test-node", _sample(3.0)))
+        try:
+            await asyncio.wait_for(_until(lambda: "host_stats_order_stall" in caplog.text), 1)
+        finally:
+            release.set()
+            await asyncio.gather(later, merge)
+            for websocket in (mobile, new):
+                server._unregister_client(websocket)
 
     with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.server"):
-        (conn_id,) = asyncio.run(run())
+        asyncio.run(run())
     lines = [r.getMessage() for r in caplog.records if "host_stats_order_stall" in r.getMessage()]
     assert len(lines) == 1, lines
     payload = json.loads(lines[0].split(" ", 1)[1])
     assert payload["waiter"] == "merge_host_stats" and payload["waited_ms"] >= 50
-    assert payload["holder"]["operation"] == "hello"
-    assert payload["holder"]["conn_id"] == conn_id
-    assert payload["holder"]["phase"] == "dispatch"
+    assert payload["holder"]["operation"] == "merge_host_stats"
+    assert payload["holder"]["conn_id"] is None
+    assert payload["holder"]["phase"] == "broadcast"
     assert payload["holder"]["held_ms"] >= 50
     assert set(payload) == {"waiter", "waited_ms", "holder"}
     assert set(payload["holder"]) == {"operation", "conn_id", "phase", "held_ms"}

@@ -13,27 +13,22 @@ from test_connection_logging import (
 )
 
 
-def test_timely_hello_survives_eleven_second_ordering_wait(daemon, monkeypatch):
+def test_timely_hello_survives_eleven_second_dispatch_delay(daemon, monkeypatch):
     async def run():
         async with connected(daemon, ScriptedSocket("192.0.2.20")) as (socket, welcome, _):
             _, hello = signed_hello(daemon, welcome)
-            received = asyncio.Event()
-            original = daemon._diag_rx
-            def observed(peer, raw):
-                original(peer, raw)
-                if json.loads(raw).get("type") == "hello":
-                    received.set()
-            monkeypatch.setattr(daemon, "_diag_rx", observed)
-            # The product auth clock: one second after issuance at receipt, then
-            # eleven seconds later (past the ten-second nonce) while ordering waits.
+            # Advance the clock between receipt and authentication.
             expires = welcome["auth"]["operator"]["expires_at"]
             now = [expires - 9]
             monkeypatch.setattr(server_module.time, "time", lambda: now[0])
-            async with daemon._host_stats_order_lock:
-                socket.feed(hello)
-                # Received while the ordering lock is still held, before the wait.
-                await asyncio.wait_for(received.wait(), 30)
+            original = daemon._dispatch
+
+            async def delayed(raw, *, websocket):
                 now[0] = expires + 2
+                return await original(raw, websocket=websocket)
+
+            monkeypatch.setattr(daemon, "_dispatch", delayed)
+            socket.feed(hello)
             reply = await socket.receive()
             assert reply["type"] == "ready", reply
             assert daemon._operator_authenticated(socket)
@@ -88,4 +83,61 @@ def test_non_handshake_count_covers_the_whole_connection(daemon, caplog, deliver
                 assert (await socket.rpc(hello))["type"] == "hello.error"
         close = one(caplog, "close")
         assert close["non_handshake_tx"] == (0 if delivery == "handshake" else 1)
+    asyncio.run(run())
+
+
+def test_mobile_hello_records_support_during_protected_spawn(daemon):
+    async def run():
+        async with connected(daemon, ScriptedSocket("192.0.2.20")) as (socket, welcome, _):
+            cid, hello = signed_hello(daemon, welcome, client="pentacle-mobile")
+            hello["capabilities"]["consent_open_v1"] = True
+            # A protected scheduled handoff owns this lock through launch.
+            async with daemon.sessions.assistant.authority_lock:
+                reply = asyncio.create_task(socket.rpc(hello))
+                done, _ = await asyncio.wait([reply], timeout=1)
+            assert (await reply)["type"] == "ready"
+            assert done, "mobile hello waited for launch authority"
+
+            support = await daemon.store.submit(lambda c: c.execute(
+                "SELECT data FROM v2_consent_clients WHERE credential_id=?", (cid,)).fetchone())
+            assert json.loads(support["data"])["consent_open_v1"]
+
+    asyncio.run(run())
+
+
+def test_consent_devices_still_waits_for_authority(daemon, monkeypatch):
+    async def run():
+        async with connected(daemon, ScriptedSocket("192.0.2.20")) as (socket, welcome, _):
+            _, hello = signed_hello(daemon, welcome)
+            assert (await socket.rpc(hello))["type"] == "ready"
+            auth = await daemon._auth_context(socket, {})
+            entered = asyncio.Event()
+            operation = daemon.store.consent_operation
+
+            async def observe(*args):
+                entered.set()
+                return await operation(*args)
+
+            monkeypatch.setattr(daemon.store, "consent_operation", observe)
+            async with daemon.sessions.assistant.authority_lock:
+                request = asyncio.create_task(daemon._on_consent({
+                    "type": "consent_key.devices", "_auth_context": auth}))
+                done, _ = await asyncio.wait([request], timeout=0.1)
+                assert not entered.is_set() and not done
+            assert (await request)["type"] == "consent_key.devices.ok"
+            assert entered.is_set()
+
+    asyncio.run(run())
+
+
+def test_revoked_mobile_hello_cannot_register_capabilities(daemon):
+    async def run():
+        async with connected(daemon, ScriptedSocket("192.0.2.20")) as (socket, welcome, _):
+            cid, hello = signed_hello(daemon, welcome, client="pentacle-mobile")
+            hello["capabilities"]["consent_open_v1"] = True
+            daemon.operator_credential_registry.revoke(cid)
+            assert (await socket.rpc(hello))["type"] == "hello.error"
+            assert not await daemon.store.submit(lambda c: c.execute(
+                "SELECT 1 FROM v2_consent_clients WHERE credential_id=?", (cid,)).fetchone())
+
     asyncio.run(run())

@@ -31,6 +31,13 @@ uses the core `Store.children_of` call. Actor-scoped asset lists and usage inspe
 lineage and provenance reads on the writer under the actor lock. The nudger's
 `NudgeJob.event_tail` uses the writer until the archive pair is bound because
 its page projection can initialize the pair and needs retained receipts.
+
+Protected scheduled handoffs are an exception to the lock rule. They retain
+authority and lifecycle locks across account selection. The advisory pool
+preflight in `AccountRuntime._pool_launch` may wait up to one second on the
+feature reader while holding those locks. Timeout refuses the attempt.
+`admit_launch` rechecks eligibility in the writer transaction before launch.
+
 A feature read callback is synchronous and returns fully materialised results, never a cursor
 or iterator. It manages no transaction and never waits on another read; a read submitted from
 inside the reader's callback, on its thread or bridged to an event loop, raises.
