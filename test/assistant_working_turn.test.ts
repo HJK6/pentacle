@@ -128,11 +128,11 @@ test('an older daemon\'s composite keeps its time while working, past the ordina
 test('an ordinary session\'s working time still expires without a fresh frame', () => {
   const store = new ChatStoreController();
   store.setClockForTests(() => NOW);
-  store.applyFrame({ type: 'snapshot', events: [], sessions: [{ stream_id: 'hosta:worker', host: 'hosta',
+  store.applyFrame({ type: 'snapshot', events: [], sessions: [{ stream_id: 'worker-host:worker', host: 'worker-host',
     session_name: 'worker', provider: 'claude', session_generation: 'worker-generation', working: true }] });
   const { working_turn_started_ms: _absent, assistant_activity: _none, ...ordinary } =
-    frame(null, 4_000, { tokens_phase: 'down', stream_id: 'hosta:worker' });
+    frame(null, 4_000, { tokens_phase: 'down', stream_id: 'worker-host:worker' });
   store.applyFrame(ordinary);
-  assert.equal(store.getWorkingElapsedMs('hosta:worker', NOW + 15_000), 19_000);
-  assert.equal(store.getWorkingElapsedMs('hosta:worker', NOW + 15_001), null);
+  assert.equal(store.getWorkingElapsedMs('worker-host:worker', NOW + 15_000), 19_000);
+  assert.equal(store.getWorkingElapsedMs('worker-host:worker', NOW + 15_001), null);
 });
