@@ -62,6 +62,10 @@ def test_publish_parser_supports_repeated_tag(tail):
     (["thread", "show", "key"], "thread.show", {"thread_id": "key"}),
     (["thread", "list", "--state", "parked"], "thread.list", {"state": "parked"}),
     (["timeline", "--thread", "key", "--kind", "thread_event"], "timeline", {"thread": "key", "kind": "thread_event"}),
+    (["thread", "lead", "set", "key", "--stream", "fixture:seat"], "thread.lead.set",
+     {"thread_id": "key", "stream": "fixture:seat"}),
+    (["thread", "lead", "clear", "key"], "thread.lead.clear", {"thread_id": "key"}),
+    (["timeline", "--thread", "key", "--full"], "timeline", {"thread": "key", "full": True}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []

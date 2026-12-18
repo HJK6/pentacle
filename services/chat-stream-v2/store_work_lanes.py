@@ -1041,8 +1041,18 @@ class _WorkLanesStoreMixin:
                     return []
                 from work_attendance import require_analysis_custody
                 require_analysis_custody(conn, prev, succ)
+                import thread_leads
+                from thread_tags import routing_kinds
+                # Check before question transfer and again under the binding write lock.
+                # Only the exact predecessor moves. Even a stale successor binding reserves its seat.
+                if "thread" in routing_kinds(conn):
+                    thread_id = thread_leads.lead_thread_of(conn, predecessor)
+                    lead = thread_leads.current_lead(conn, thread_id) if thread_id else None
+                    if lead and lead["generation"] == prev["session_generation"]:
+                        other = thread_leads.lead_thread_of(conn, successor)
+                        if other is not None and other != thread_id:
+                            raise thread_leads.ThreadLeadError("thread_lead_successor_conflict")
                 if check_only:
-                    # Check before question transfer, then again when moving bindings.
                     conn.commit()
                     return []
                 moved = []
@@ -1075,6 +1085,8 @@ class _WorkLanesStoreMixin:
                                   actor=DAEMON_ACTOR, generation=None, prior=lane["work_state"],
                                   nxt=lane["work_state"], expected=lane["version"], payload=payload, stamp=stamp)
                     moved.append({"lane_id": lane["lane_id"], "event_id": source})
+                thread_leads.follow_seat(conn, predecessor, prev["session_generation"],
+                                         successor, succ["session_generation"])
                 conn.commit()
                 return moved
             except BaseException:

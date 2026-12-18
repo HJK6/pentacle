@@ -2,9 +2,13 @@
 
 import uuid
 
+from store_assistant_binding import _seat_conn
+from store_work_lanes import fd_backend_conn
+import thread_leads as leads
 import thread_tags as tags
 
-WRITES = frozenset({"thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish"})
+WRITES = frozenset({"thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish",
+                    "thread.lead.set", "thread.lead.clear"})
 READS = frozenset({"thread.show", "thread.list"})
 ACTIONS = WRITES | READS
 # Desired state, event and permitted starting states. Repeats are no-ops.
@@ -26,6 +30,11 @@ def initialize(conn):
         CHECK((title IS NOT NULL) = (operation IN ('opened','renamed'))))""")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_events_thread
         ON v2_thread_events(thread_id,sequence)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_lead_events (
+        sequence INTEGER PRIMARY KEY REFERENCES v2_thread_events(sequence),
+        lead_stream_id TEXT, lead_generation TEXT, previous_stream_id TEXT, previous_generation TEXT,
+        CHECK((lead_stream_id IS NULL) = (lead_generation IS NULL)),
+        CHECK((previous_stream_id IS NULL) = (previous_generation IS NULL)))""")
 
 
 def require_enabled(conn):
@@ -34,12 +43,23 @@ def require_enabled(conn):
 
 
 def resolve(conn, identity):
-    row = conn.execute("SELECT * FROM v2_thread_events WHERE sequence=?", (identity,)).fetchone()
+    row = conn.execute("""SELECT e.*, l.lead_stream_id, l.lead_generation,
+        l.previous_stream_id, l.previous_generation FROM v2_thread_events e
+        LEFT JOIN v2_thread_lead_events l USING(sequence) WHERE e.sequence=?""", (identity,)).fetchone()
     if row is None:
         return None
     pointer = {key: row[key] for key in ("thread_id", "sequence", "actor_generation")}
+    text = row["title"] or ""
+    if row["operation"] in ("lead_set", "lead_cleared"):
+        text = "lead record incomplete"
+        if row["operation"] == "lead_set" and row["lead_stream_id"] and row["lead_generation"]:
+            text = f"{row['lead_stream_id']} @ {row['lead_generation']}"
+            if row["previous_stream_id"]:
+                text += f" replaces {row['previous_stream_id']} @ {row['previous_generation']}"
+        elif row["operation"] == "lead_cleared" and row["previous_stream_id"]:
+            text = f"{row['previous_stream_id']} @ {row['previous_generation']}"
     return tags.Entry(("thread_event", "", str(row["sequence"])), "thread_event", row["created_at"],
-                      row["actor"], row["title"] or "", pointer, detail=row["operation"])
+                      row["actor"], text, pointer, detail=row["operation"])
 
 
 # A newer writer may have added other events. Keep them on the timeline
@@ -59,7 +79,15 @@ def _show(conn, stream, identity):
     row = conn.execute(CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
     if row is None:
         raise ValueError("thread_not_found")
-    return dict(row) | {"text": _line(row)}
+    lead = leads.current_lead(conn, identity)
+    qualifies = lead is not None and leads.seat_active(conn, **lead)
+    text = _line(row) + "\nLead "
+    if lead:
+        status = "qualifies" if qualifies else "does not qualify"
+        text += f"{lead['stream_id']} @ {lead['generation']} ({status})"
+    else:
+        text += "none"
+    return dict(row) | {"lead": lead, "lead_qualifies": qualifies, "text": text}
 
 
 def _line(row):
@@ -72,7 +100,24 @@ def _title(value):
     return value.strip()
 
 
-def request(conn, stream, action, args, actor, generation):
+def _set_lead(conn, current, sid, actor, generation, front_desk):
+    if current["state"] != "open":
+        raise ValueError("thread_transition_invalid")
+    seat = _seat_conn(conn, sid) if isinstance(sid, str) else None
+    if (not seat or sid == current["stream_id"] or fd_backend_conn(conn, sid, front_desk)
+            or not leads.seat_active(conn, sid, seat["session_generation"])):
+        raise ValueError("thread_lead_seat_ineligible")
+    target_generation = seat["session_generation"]
+    if leads.handoff_in_flight(conn, sid, target_generation):
+        raise ValueError("thread_lead_handoff_in_flight")
+    identity = current["thread_id"]
+    if leads.lead_thread_of(conn, sid) not in (None, identity):
+        raise ValueError("thread_lead_seat_busy")
+    if current["lead"] != {"stream_id": sid, "generation": target_generation}:
+        leads.write_lead_set(conn, identity, sid, target_generation, current["lead"], actor, generation)
+
+
+def request(conn, stream, action, args, actor, generation, *, front_desk=None):
     require_enabled(conn)
     if not stream:
         raise ValueError("thread_composite_unavailable")
@@ -104,6 +149,14 @@ def request(conn, stream, action, args, actor, generation):
         current = _show(conn, stream, identity)
         if action == "thread.show":
             return current
+        if action == "thread.lead.set":
+            _set_lead(conn, current, args.get("stream"), actor, generation, front_desk)
+            return _show(conn, stream, identity)
+        if action == "thread.lead.clear":
+            if current["lead"] is None:
+                return current
+            leads.write_lead_clear(conn, identity, current["lead"], actor, generation)
+            return _show(conn, stream, identity)
         if action == "thread.rename":
             title = _title(args.get("title"))
             if title == current["title"]:
