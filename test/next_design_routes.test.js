@@ -102,6 +102,52 @@ test('parser accepts only canonical Design addresses and returns the target iden
   }
 });
 
+// A board or screen address may carry one `set` of 1 to 12 distinct view ids.
+const TWELVE = Array.from({ length: 12 }, (_, i) => 's' + i);
+const SETS = [
+  ['/project-1/board?set=b,a', { project_id: 'project-1', design_id: 'board', view_ids: ['b', 'a'] }],
+  ['/project-1/board/screen?set=screen,other', { project_id: 'project-1', design_id: 'board', view_id: 'screen', view_ids: ['screen', 'other'] }],
+  ['/project-1/board?set=' + TWELVE.join(','), { project_id: 'project-1', design_id: 'board', view_ids: TWELVE }],
+  ['/project-1/board?set=one', { project_id: 'project-1', design_id: 'board', view_ids: ['one'] }],
+];
+// A set that breaks its rule is dropped and the path is read as it is.
+const DROPPED_SETS = [
+  ['/project-1/board?set=', { project_id: 'project-1', design_id: 'board' }],
+  ['/project-1/board?set=' + [...TWELVE, 's12'].join(','), { project_id: 'project-1', design_id: 'board' }],
+  ['/project-1/board?set=a,b,a', { project_id: 'project-1', design_id: 'board' }],
+  ['/project-1/board/screen?set=a,Bad', { project_id: 'project-1', design_id: 'board', view_id: 'screen' }],
+  ['/project-1/board?set=a%2Cb', { project_id: 'project-1', design_id: 'board' }],
+  ['/project-1/board?set=a,,b', { project_id: 'project-1', design_id: 'board' }],
+];
+// Any other query, a second parameter, a repeated set, a fragment, or a set on Home is unreadable.
+const UNREADABLE_SETS = ['/project-1/board?x=1', '/project-1/board?set=a&x=1', '/project-1/board?x=1&set=a', '/project-1/board?set=a&set=b',
+  '/project-1/board?set=a#top', '/project-1/board#x?set=a', '?set=a', '/project-1/board?sets=a', '/project-1/board?SET=a', '/project-1/board?set=a&'];
+
+test('a set is read in order for both presentations, a broken set is dropped and any other query is unreadable', () => {
+  const { parseDesignRoute } = require('../lib/design_routes.cjs');
+  for (const [prefix, mode] of [[WORKSPACE, 'workspace'], [EMBED, 'embed']]) {
+    for (const [suffix, target] of [...SETS, ...DROPPED_SETS]) assert.deepEqual(parseDesignRoute(prefix + suffix), { mode, target }, prefix + suffix);
+    for (const suffix of UNREADABLE_SETS) assert.equal(parseDesignRoute(prefix + suffix), null, prefix + suffix);
+  }
+});
+
+test('the server serves a readable set address as its path, in both presentations, and 404s the unreadable ones', async t => {
+  const port = await startHost(t, 'identity');
+  const headers = IDENTITY;
+  const next = await request(port, '/', { headers });
+  for (const [suffix] of [...SETS, ...DROPPED_SETS]) {
+    const workspace = await request(port, WORKSPACE + suffix, { headers });
+    assert.equal(workspace.status, 200, WORKSPACE + suffix);
+    assert.equal(workspace.body, next.body);
+    const standalone = await request(port, EMBED + suffix, { headers });
+    assert.equal(standalone.status, 200, EMBED + suffix);
+    assert.equal(standalone.body, fs.readFileSync(path.join(__dirname, '../renderer/next/design-embed.html'), 'utf8'));
+  }
+  for (const suffix of UNREADABLE_SETS.filter(suffix => !suffix.includes('#'))) {
+    for (const prefix of [WORKSPACE, EMBED]) assert.equal((await request(port, prefix + suffix, { headers })).status, 404, prefix + suffix);
+  }
+});
+
 test('identity mode serves the exact workspace and standalone shells with their assets', async t => {
   const port = await startHost(t, 'identity');
   const headers = IDENTITY;
