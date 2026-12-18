@@ -6775,7 +6775,7 @@ def build_parser() -> argparse.ArgumentParser:
     assistant_publish_parser.add_argument("--message", required=True)
     for publication in (assistant_publish_parser, send_file_parser, send_image_parser, design_link_parser):
         publication.add_argument("--tag", dest="tags", action="append",
-                                 help="Publication goal:<id>, lane:<id>, management, idea, issue, general_question, or none (repeatable)")
+                                 help="Publication goal:<id>, lane:<id>, thread:<id>, management, idea, issue, general_question, or none (repeatable)")
         publication.add_argument("--none-reason", help="Explain --tag none in one nonblank line of up to 200 characters")
     for owed_flags_parser in (assistant_publish_parser, send_file_parser):
         owed_flags_parser.add_argument("--owes")
@@ -6796,7 +6796,7 @@ def build_parser() -> argparse.ArgumentParser:
     classify_parser.add_argument("--dispatch-id", required=True)
     classify_parser.add_argument(
         "--inputs-json",
-        help='JSON map input_id -> {"tags": ["goal:<id>"|"lane:<id>"|"management"|"idea"|"issue"|"general_question"|"none"], '
+        help='JSON map input_id -> {"tags": ["goal:<id>"|"lane:<id>"|"thread:<id>"|"management"|"idea"|"issue"|"general_question"|"none"], '
              '"none_reason": "..."}; omit or pass - to read stdin')
     classify_parser.add_argument(
         "--correct", action="store_true",

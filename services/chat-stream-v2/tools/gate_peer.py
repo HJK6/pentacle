@@ -83,6 +83,9 @@ import time
 sys.dont_write_bytecode = True
 venv, url, commit, tier, workers, run_id, min_free_mb, selected, tool_bin, purpose, spec, pin_arg, bundle_sha, subject_tree = sys.argv[1:]
 TARGETS = {"contract": "v2-contract", "unit": "v2-unit", "merge": "v2-merge"}
+request = json.loads(selected) if tier == "target" else None
+if request:
+    TARGETS[tier] = request["target"]
 if not RUN.match(run_id):
     raise ValueError("invalid run id")
 if tool_bin:
@@ -110,6 +113,22 @@ def seal(exit_code, output):
                 "target": TARGETS.get(tier, "file"), "attempt_id": terminal.parent.name if terminal else None,
                 "outcome": outcome, "exit_code": exit_code, "created_at": started, "finished_at": time.time(),
                 "files": {name: {"sha256": digest(path), "bytes": path.stat().st_size} for name, path in listing(root).items()}}
+    if request:
+        manifest.update(runner_host=socket.gethostname().split(".")[0].lower(),
+                        request_sha256=hashlib.sha256(selected.encode()).hexdigest())
+        if terminal and exit_code == 0:
+            # Validate the originals, before transport redaction changes event bytes.
+            index = json.loads((evidence / "test-attempts.v1.json").read_text())
+            [attempt] = index["attempts"]
+            event = json.loads(terminal.read_text())
+            manifest["verified_attempt"] = (
+                attempt["attempt_id"] == terminal.parent.name == event["attempt_id"]
+                and attempt["target"] == request["target"]
+                and attempt["series_id"] == (request["series"] or run_id)
+                and attempt["spec_id"] == spec and attempt["status"] == "complete"
+                and attempt["identities"]["source"] == {"sha": commit, "dirty": False}
+                and attempt["primary_outcome"] == "pass" and event["stage"] == "subject_started"
+                and event["effective_selection"] == request["select"])
     if pin_arg:
         manifest.update(bundle_sha256=bundle_sha, subject_tree=subject_tree)
     (root / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
@@ -221,12 +240,30 @@ try:
                    "--workspace", str(scratch / "w"), "--target", TARGETS[tier], "--evidence-dir", str(evidence),
                    "--attempt-manifest", str(root / "attempts.json"), "--series", run_id, "--purpose", purpose,
                    "--pass-env", "PENTACLE_GATE_WINDOW", *(["--spec", spec] if spec else [])]
+            if request:
+                if request["series"]:
+                    cmd[cmd.index("--series") + 1] = request["series"]
+                for item in request["select"]:
+                    cmd.extend(["--select", item])
+                for key in ("shard_index", "shard_count", "timeout_seconds", "prior_attempt", "instruction_digest"):
+                    if request.get(key) is not None:
+                        cmd.append("--" + key.replace("_", "-") + "=" + str(request[key]))
+                for key in ("changed_tests", "history_complete", "rebuild", "hook_suite"):
+                    if request.get(key):
+                        cmd.append("--" + key.replace("_", "-"))
+                # gate_env checks the imported HEAD and current quarantine before preparation
+                # and immediately before launching its subject.
+                home = scratch.resolve() / "w" / "runs" / "00000000" / "home"
+                cmd.extend(["--queued-commit", commit, "--queued-home-bytes", str(len(os.fsencode(home)))])
             if pin_path:
                 cmd.extend(("--base-pin", str(pin_path)))
             user = getpass.getuser()
             env = {"PATH": os.pathsep.join([*([str(tool_bin)] if tool_bin else []), str(Path(venv) / "bin"), os.defpath]),
                    "HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"), "LANG": "C.UTF-8",
                    "USER": user, "LOGNAME": user, "PENTACLE_GATE_WINDOW": window}
+            if request and "instruction_root" in request:
+                env["AGENT_ORCH_MEMORY_REPO"] = request["instruction_root"]
+                cmd.extend(["--pass-env", "AGENT_ORCH_MEMORY_REPO"])
             cwd = repo
         # From here the queue's cleanup signals this whole group. gate_env answers by
         # stopping its subject and writing its terminal, so this wrapper outlives the
@@ -241,6 +278,10 @@ try:
         else:
             chosen = [p for p in (gate / ("v2-" + tier + "-evidence.json"), evidence / "test-attempts.v1.json") if p.is_file()]
             chosen += sorted(evidence.glob("attempts/*/[0-9][0-9][0-9][0-9]-*.json"))
+            if request and gate.is_dir():
+                chosen += [p for p in sorted(gate.iterdir()) if p.is_file() and not p.is_symlink()
+                           and (p.name in ("pytest.junit.xml", "quarantine.json.final", "npm-test-summary.json")
+                                or p.name.endswith(("-evidence.json", ".junit.xml", ".log")))]
             if tier == "merge" and gate.is_dir():
                 chosen += [p for p in sorted(gate.iterdir()) if p.is_file() and p.name.endswith((".junit.xml", ".log"))]
         return_evidence(chosen)
@@ -342,7 +383,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 PIN_FIELDS = {"remote", "target_ref", "candidate_sha", "fetched_ref", "target_tip",
               "merge_base", "pinned_at", "verified"}
 ATTEMPT_RECORD = re.compile(r"^[0-9]{4}-(started|prepared|subject_started|terminal)\.json$")
-TIMEOUTS = {"contract": 1800, "unit": 18600, "merge": 12600}  # each includes gate_env's own prepare
+TIMEOUTS = {"target": 14520, "contract": 1800, "unit": 18600, "merge": 12600}  # each includes gate_env's own prepare
 
 
 def _check_pin(pin, candidate):
@@ -435,6 +476,58 @@ def _maintain(args):
     return result.returncode
 
 
+def _gate_request(args):
+    """Recheck the issuing checkout and the closed request after waiting for a lease."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import gate_env
+    data = json.loads(args.gate_request)
+    if not isinstance(data, dict) or data.get("target") not in gate_env.routing.PORTABLE:
+        raise ValueError("invalid peer target")
+    try:
+        gate_env.require_queued_source(gate_env.source_identity(ROOT), args.commit)
+        gate_env.require_live_quarantine(ROOT)
+    except gate_env.SetupFailure as exc:
+        raise ValueError(str(exc)) from exc
+    profile = gate_env.load_config()["profiles"]["pentacle"]
+    target = profile["targets"][data["target"]]
+    if (not args.spec or not isinstance(data.get("select"), list)
+            or not all(isinstance(item, str) and not item.startswith("-") for item in data["select"])
+            or ("instruction_root" in data and (data["target"] != "cli-pytest"
+                or not SHA256.fullmatch(data.get("instruction_digest", ""))))):
+        raise ValueError("invalid peer selection")
+    settings = gate_env.routing.settings()
+    if settings["peer"] != args.peer or data.get("settings_digest") != gate_env.ga.digest_of(settings):
+        raise ValueError("issuer routing settings changed after admission")
+    return data, target
+
+
+def _check_target_result(args, request, target, evidence, run_id, hostname):
+    """Never substitute the admission receipt for a successful peer terminal."""
+    manifest = json.loads(evidence["manifest.json"])
+    expected = dict(run_id=run_id, target=request["target"], commit=args.commit, outcome="pass",
+                    exit_code=0, subject_tree=args.subject_tree, bundle_sha256=args.bundle_sha256,
+                    runner_host=hostname.split(".")[0].lower(), verified_attempt=True,
+                    request_sha256=hashlib.sha256(args.gate_request.encode()).hexdigest())
+    if any(manifest.get(k) != v for k, v in expected.items()):
+        raise ValueError("peer manifest identity or verdict mismatch")
+    if target["kind"] == "run_gate":
+        result = json.loads(evidence["v2-" + target["gate"] + "-evidence.json"])
+        if result["sha"] != args.commit:
+            raise ValueError("runner evidence commit mismatch")
+    elif target["kind"] == "pytest_files":
+        ET.fromstring(evidence["pytest.junit.xml"])
+        if target.get("quarantine_suite") and not request.get("hook_suite"):
+            if json.loads(evidence["quarantine.json.final"]).get("complete") is not True:
+                raise ValueError("incomplete peer pytest witness")
+    else:
+        json.loads(evidence["npm-test-summary.json"])
+    if not manifest.get("attempt_id") or not any(
+            key.endswith("-terminal.json") and json.loads(value).get("outcome") == "pass"
+            for key, value in evidence.items()):
+        raise ValueError("missing successful peer attempt")
+    print("runner host=" + manifest["runner_host"] + " target=" + request["target"])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog="Remove a stale lock only after owner verification.")
     parser.add_argument("--peer", required=True)
@@ -444,7 +537,9 @@ def main(argv=None):
     maintaining = bool({"--inspect", "--forget"} & {arg.split("=", 1)[0] for arg in (argv or sys.argv[1:])})
     for name in ("bundle", "commit", "venv"):
         parser.add_argument("--" + name, required=not maintaining)
-    parser.add_argument("--tier", choices=("unit", "contract", "file", "merge"), required=not maintaining)
+    parser.add_argument("--tier", choices=("unit", "contract", "file", "merge", "target"), required=not maintaining)
+    parser.add_argument("--gate-request", help=argparse.SUPPRESS)
+    parser.add_argument("--attempt-manifest", type=Path)
     parser.add_argument("--path")
     parser.add_argument("--tool-bin", help="peer-home-relative tool directory")
     parser.add_argument("--evidence-dir", type=Path, required=not maintaining)
@@ -469,7 +564,12 @@ def main(argv=None):
         if leased is not None and leased != args.peer:
             raise ValueError(f"gate host {leased} does not match --peer {args.peer}")
         window = os.environ.get("PENTACLE_GATE_WINDOW", "")
-        held_merge = args.tier == "merge" and (leased is not None or window.startswith("hold-"))
+        routed = args.tier == "target"
+        if routed != bool(args.gate_request) or (routed and (not leased or not HOLD_ID.fullmatch(window))):
+            raise ValueError("a routed target requires a peer lease and a gate request")
+        if routed:
+            request, target = _gate_request(args)
+        held_merge = args.tier in ("target", "merge") and (leased is not None or window.startswith("hold-"))
         if held_merge and (not leased or not HOLD_ID.fullmatch(window)):
             detail = "held peer merge requires a native host and hold"
             _record_pin_refusal(args, None, window, detail)
@@ -491,7 +591,7 @@ def main(argv=None):
         if args.spec and not re.match(r"^[A-Za-z0-9._:-]{1,128}$", args.spec):
             raise ValueError("invalid spec id")
         command = shlex.join(["python3", "-c", code, args.venv, origin, args.commit, args.tier,
-                              str(args.workers), run_id, str(floor), args.path or "", args.tool_bin or "",
+                              str(args.workers), run_id, str(floor), args.gate_request or args.path or "", args.tool_bin or "",
                               purpose, args.spec or "", args.base_pin or "", args.bundle_sha256 or "",
                               args.subject_tree or ""])
         timeout = (15600 if args.path == "services/chat-stream-v2/tests/soak" else 2700) if args.tier == "file" \
@@ -499,6 +599,8 @@ def main(argv=None):
         result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
                                 input=bundle, capture_output=True, timeout=timeout)
         evidence = {}
+        if routed:
+            args.evidence_dir = args.evidence_dir / run_id
         if result.stdout:
             args.evidence_dir.mkdir(parents=True, exist_ok=True)
             with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
@@ -508,7 +610,9 @@ def main(argv=None):
                                       "peer-base-pin-refusal.json") or
                         (args.tier != "file" and (item.name == "test-attempts.v1.json" or ATTEMPT_RECORD.match(item.name))) or
                         (args.tier == "file" and (item.name == "file-junit.xml" or item.name.endswith(".json"))) or
-                        (args.tier == "merge" and item.name.endswith((".junit.xml", ".log")))
+                        (routed and item.name in ("pytest.junit.xml", "quarantine.json.final", "npm-test-summary.json")) or
+                        (routed and item.name.endswith("-evidence.json")) or
+                        (args.tier in ("merge", "target") and item.name.endswith((".junit.xml", ".log")))
                     ):
                         data = archive.extractfile(item).read()
                         for name in (args.peer, peer.ssh_target) if item.name != "manifest.json" else ():
@@ -528,14 +632,25 @@ def main(argv=None):
                 if (not counts or not counts["tests"] or (counts["tests"] <= counts["errors"] and not counts["failures"]) or counts["skipped"]
                         or (not result.returncode and (counts["errors"] or counts["failures"]))):
                     raise ValueError("incomplete soak verdict")
+        if routed and not result.returncode:
+            _check_target_result(args, request, target, evidence, run_id,
+                                 getattr(peer, "gate_runner_hostname", None) or args.peer)
+        if routed and args.attempt_manifest and "manifest.json" in evidence:
+            from gate_attempts import register_in_manifest
+            manifest = json.loads(evidence["manifest.json"])
+            if manifest.get("attempt_id"):
+                register_in_manifest(args.attempt_manifest, dict(
+                    attempt_id=manifest["attempt_id"], spec_id=args.spec, series_id=request["series"] or run_id,
+                    host=manifest["runner_host"], evidence_root=f"~/.local/state/pentacle-peer-gate/{run_id}/evidence",
+                    export_root=str(args.evidence_dir)))
         if result.returncode:
             print(args.tier + " FAIL: " + result.stderr.decode(errors="replace"), file=sys.stderr)
             return result.returncode
-        if args.tier != "file" and json.loads(evidence["v2-" + args.tier + "-evidence.json"])["sha"] != args.commit:
+        if args.tier not in ("target", "file") and json.loads(evidence["v2-" + args.tier + "-evidence.json"])["sha"] != args.commit:
             raise ValueError("runner evidence commit mismatch")
         print(args.tier + " PASS")
         return 0
-    except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError, tarfile.TarError, ET.ParseError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError, tarfile.TarError, ET.ParseError) as exc:
         outcome = "file NO VERDICT: " if args.tier == "file" else "peer failure: "
         print(outcome + (type(exc).__name__ if isinstance(exc, subprocess.TimeoutExpired) else str(exc)), file=sys.stderr)
         return 1

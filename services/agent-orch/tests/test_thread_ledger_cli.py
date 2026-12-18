@@ -52,6 +52,16 @@ def test_publish_parser_supports_repeated_tag(tail):
       "after_key": ["2026-12-13T05:00:00.000000Z", "input-1", "direct_message", "fixture:seat"]}),
     (["audit", "--outbox", "--since", "2026-12-13T00:00:00Z"], "audit",
      {"outbox": True, "since": "2026-12-13T00:00:00Z"}),
+    (["thread", "open", "--title", "An idea", "--request-id", "retry"], "thread.open",
+     {"title": "An idea", "request_id": "retry"}),
+    (["thread", "open", "--title", "Another"], "thread.open", {"title": "Another"}),
+    (["thread", "rename", "key", "--title", "New"], "thread.rename", {"thread_id": "key", "title": "New"}),
+    (["thread", "park", "key"], "thread.park", {"thread_id": "key"}),
+    (["thread", "reopen", "key"], "thread.reopen", {"thread_id": "key"}),
+    (["thread", "finish", "key"], "thread.finish", {"thread_id": "key"}),
+    (["thread", "show", "key"], "thread.show", {"thread_id": "key"}),
+    (["thread", "list", "--state", "parked"], "thread.list", {"state": "parked"}),
+    (["timeline", "--thread", "key", "--kind", "thread_event"], "timeline", {"thread": "key", "kind": "thread_event"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
