@@ -926,15 +926,22 @@ function createQuestions(options = {}) {
 
   // A picture click re-reads before it opens Design. Each click holds a token; leaving its question and any
   // newer click take it back, and after the read the click opens Design only with its token still held, its
-  // question still waiting (not answered, closed or in Later) and still the one the card shows.
+  // question not answered or dismissed, and its Later state what it was at the click. Where the card is
+  // mounted (the Questions card, a lane, a spec page, the Later list) does not matter.
   let designPick = null;
   function pickDesign(item) {
-    designPick = { id: item.id };
+    designPick = { id: item.id, place: questionPlace(item.id) };
     return designPick;
   }
   function pickStands(pick) {
-    return pick === designPick && view.mode === 'one' && view.id === pick.id &&
-      getSnapshot().list.some(candidate => candidate.id === pick.id && isWaiting(candidate));
+    return pick === designPick && pick.place !== null && questionPlace(pick.id) === pick.place;
+  }
+  // 'open' or 'later' while the question waits, null once it is answered, dismissed or gone.
+  function questionPlace(id) {
+    if (answeredIds.has(id) || ['sent', 'answered', 'closed'].includes(stateById.get(id)?.phase)) return null;
+    const snapshot = getSnapshot();
+    if (snapshot.snoozed.some(item => item.id === id)) return 'later';
+    return snapshot.list.some(item => item.id === id) ? 'open' : null;
   }
 
   // Design this question's card opened closes with it while Design still shows that board.
@@ -1642,13 +1649,15 @@ function createQuestions(options = {}) {
   }
 
   function update(next = {}) {
+    const owner = options.design?.showing?.()?.owner;
+    const wasLater = owner && questionPlace(owner.id) === 'later';
     if (Object.prototype.hasOwnProperty.call(next, 'inventory')) { data.inventory = next.inventory; dataOverrides.add('inventory'); }
     if (Object.prototype.hasOwnProperty.call(next, 'notifications')) { data.notifications = next.notifications; dataOverrides.add('notifications'); }
     if (Object.prototype.hasOwnProperty.call(next, 'sessions')) { data.sessions = next.sessions; dataOverrides.add('sessions'); }
     refresh();
-    // Sent to Later elsewhere: a Design its card opened closes, as a Later from the card closes it.
-    const owner = options.design?.showing?.()?.owner;
-    if (owner?.origin === 'card' && getSnapshot().snoozed.some(item => item.id === owner.id)) leaveQuestion(owner.id);
+    // Sent to Later elsewhere: a Design its card opened closes, as a Later from the card closes it. A card
+    // already in Later when it opened Design keeps it.
+    if (owner?.origin === 'card' && !wasLater && questionPlace(owner.id) === 'later') leaveQuestion(owner.id);
     return getSnapshot();
   }
 

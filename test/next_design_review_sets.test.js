@@ -465,7 +465,7 @@ function reviewNotice(id, ids, { created_at = '2026-12-17T09:00:00Z', current = 
 
 // The workspace page in jsdom: the Questions card beside Design, wired as the entry wires them. What Design
 // shows is what it was asked to open until it navigates, then where it navigated, as the entry's slot is.
-function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, changed_at, mic, others = {}, receiptMs = RECEIPT, notificationStore } = {}) {
+function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, changed_at, mic, others = {}, receiptMs = RECEIPT, notificationStore, inventory } = {}) {
   const window = dom(width);
   const { document } = window;
   const calls = [], closed = [];
@@ -476,7 +476,7 @@ function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, cha
     close: () => { closed.push(Date.now()); shown = null; ui.view.close(); },
   };
   control = createQuestions({
-    document, notifications, receiptMs, storage: null, sessions, design: bridge, notificationStore,
+    document, notifications, receiptMs, storage: null, sessions, design: bridge, notificationStore, ...(inventory ? { inventory } : {}),
     dictation: mic ?? { supported: () => false, cancel: async () => {} },
     cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; }, chatFetchBlob: async () => ({ ok: true, content_b64: 'AAAA' }), ...cc },
   });
@@ -1386,3 +1386,66 @@ test('a picture click opens nothing when its question is answered, dismissed, se
     }
   }
 });
+
+// Where the card is mounted does not matter: the Questions card, a lane, a spec page, or the Later list.
+// Only the question's own exits (answered, dismissed, its Later state changing, leaving it) and a newer
+// click drop the open; the main card moving to another question leaves only the question it showed.
+const MOUNTS = ['main', 'lane', 'spec page', 'Later list'];
+const PICK_EXITS = ['none', 'answer', 'dismiss', 'Later mid-read', 'switch card', 'newer click'];
+const LANES = { lanes: [{ lane_id: 'lane-a', title: 'Pentacle', members_total: 1, progress: { members: [{ spec_id: 'spec-a', title: 'Spec A' }] } }] };
+
+for (const mount of MOUNTS) {
+  test(`a picture click from the ${mount} opens Design unless its question is left during the read`, async t => {
+    for (const exit of PICK_EXITS) {
+      let w = null;
+      const finishes = [];
+      const a = asked('a', { current: true }), b = asked('b', { current: true });
+      a.question.spec_id = 'spec-a';
+      const first = mount === 'Later list' ? withLater(a) : a;
+      const stream = createQuestionNotifications(() => w?.control.update({ notifications: stream.values() }));
+      stream.ingest([first, b]);
+      w = workspace(t, stream.values(), {
+        notificationStore: stream, inventory: LANES,
+        cc: { notificationList: () => new Promise(resolve => finishes.push(() => resolve({ ok: true, notifications: [first] }))) },
+      });
+      const embedded = mount === 'lane' || mount === 'spec page';
+      let shot = () => w.card('.nq-shot');
+      if (embedded) {
+        const host = w.document.createElement('div');
+        w.document.body.append(host);
+        w.control.mountCards(host, mount === 'lane' ? { level: 'lane', laneId: 'lane-a' } : { level: 'spec', specId: 'spec-a', laneId: 'lane-a' });
+        shot = () => host.querySelector('.nq-shot');
+      } else w.control.showQuestion('a');
+      assert.equal(w.control.getSnapshot()[mount === 'Later list' ? 'snoozed' : 'list'].some(item => item.id === 'a'), true, mount);
+      assert.equal(shot()?.disabled, false, `${mount}: the picture is enabled`);
+      shot().click();
+      if (exit === 'answer') stream.ingest([{ ...first, state: 'answered' }]);
+      else if (exit === 'dismiss') stream.ingest([{ ...first, state: 'dismissed' }]);
+      else if (exit === 'Later mid-read') stream.ingest([mount === 'Later list' ? a : withLater(a)]);
+      else if (exit === 'switch card') w.control.showQuestion('b');
+      else if (exit === 'newer click') shot().click();
+      await flush();
+      w.respond();
+      finishes[0]();
+      await flush(16);
+      const label = `${mount} / ${exit}`;
+      const opens = exit === 'none' || (exit === 'switch card' && embedded);
+      assert.equal(w.ui.view.owner()?.id ?? null, opens ? 'a' : null, label + ': the first click');
+      if (opens) {
+        assert.deepEqual(w.ui.shown(), ['s1', 's2'], label);
+        assert.equal(w.ui.view.owner().origin, 'card', label);
+        // A later delivery that leaves the question where it was keeps the Design it opened.
+        stream.ingest([b]);
+        await flush();
+        assert.equal(w.closed.length, 0, label + ': still open after another delivery');
+        assert.equal(w.ui.view.owner()?.id, 'a', label);
+      }
+      if (exit === 'newer click') {
+        w.respond();
+        finishes[1]();
+        await flush(16);
+        assert.equal(w.ui.view.owner()?.id, 'a', label + ': the newer click opens Design');
+      }
+    }
+  });
+}
