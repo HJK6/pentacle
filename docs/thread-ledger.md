@@ -50,8 +50,10 @@ finished thread. Parking a finished thread returns `thread_transition_invalid`.
 Titles take one nonblank line. You can rename a thread in any state. Repeating
 the current state or title adds no event. The registry uses `v2_threads` for
 identity and `v2_thread_events` for history. The latest state change and the
-latest title are read independently by event sequence. `thread-ledger rebuild`
-restores event entries from that history.
+latest title are read independently by event sequence. Events from newer
+versions remain on the timeline after rollback. Unrecognized events leave
+both fields unchanged. `thread-ledger rebuild` restores event entries from
+that history.
 
 Removing only `thread` from the enabled kinds disables the thread commands
 and `timeline --thread` with `thread_disabled`. New thread tags are refused.

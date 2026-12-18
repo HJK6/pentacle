@@ -21,7 +21,7 @@ def initialize(conn):
         request_id TEXT, UNIQUE(stream_id, request_id))""")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_events (
         sequence INTEGER PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
-        operation TEXT NOT NULL CHECK(operation IN ('opened','renamed','parked','reopened','finished')),
+        operation TEXT NOT NULL,
         title TEXT, actor TEXT NOT NULL, actor_generation TEXT, created_at TEXT NOT NULL,
         CHECK((title IS NOT NULL) = (operation IN ('opened','renamed'))))""")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_events_thread
@@ -42,11 +42,13 @@ def resolve(conn, identity):
                       row["actor"], row["title"] or "", pointer, detail=row["operation"])
 
 
+# A newer writer may have added other events. Keep them on the timeline
+# while deriving each field only from operations that set it.
 CURRENT = """SELECT t.thread_id, t.stream_id,
-    (SELECT title FROM v2_thread_events WHERE thread_id=t.thread_id AND title IS NOT NULL
+    (SELECT title FROM v2_thread_events WHERE thread_id=t.thread_id AND operation IN ('opened','renamed')
         ORDER BY sequence DESC LIMIT 1) AS title,
     (SELECT CASE WHEN operation IN ('opened','reopened') THEN 'open' ELSE operation END
-        FROM v2_thread_events WHERE thread_id=t.thread_id AND operation!='renamed'
+        FROM v2_thread_events WHERE thread_id=t.thread_id AND operation IN ('opened','reopened','parked','finished')
         ORDER BY sequence DESC LIMIT 1) AS state
     FROM v2_threads t WHERE t.stream_id=?"""
 

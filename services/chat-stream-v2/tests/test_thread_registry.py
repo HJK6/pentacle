@@ -220,6 +220,48 @@ def test_paging_and_rebuild_from_event_rows(tmp_path, monkeypatch):
     run(tmp_path, body)
 
 
+def test_future_event_survives_rollback_and_rebuild(tmp_path):
+    async def body(h):
+        await configure(h)
+        identity = await opened(h, "First")
+        await command(h, "park", identity)
+        before = await command(h, "rename", identity, title="Later")
+
+        def newer_writer(conn):
+            with conn:
+                sequence = conn.execute("""INSERT INTO v2_thread_events
+                    (thread_id,operation,actor,actor_generation,created_at)
+                    VALUES (?, 'lead_set', ?, ?, ?)""", (identity, ROOT, h.generation, tags.timestamp())).lastrowid
+                entry = tags.resolve(conn, "thread_event", str(sequence), "")
+                assert entry.detail == "lead_set" and entry.pointer["thread_id"] == identity
+                tags.ensure_entry(conn, entry)
+                return str(sequence)
+
+        key = await h.store.submit(newer_writer)
+
+        async def check():
+            assert await command(h, "show", identity) == before
+            listed, = (await command(h, "list", state="parked"))["threads"]
+            assert (listed["thread_id"], listed["title"], listed["state"]) == (identity, "Later", "parked")
+            events = await timeline(h, identity, kind="thread_event")
+            assert events == await timeline(h, identity) and len(events) == 4
+            extra, = [row for row in events if row["subject_id"] == key]
+            assert extra["detail"] == "lead_set" and not extra["source_missing"]
+            assert extra["pointer"]["thread_id"] == identity
+
+        await check()
+
+        def remove_entry(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_thread_entries WHERE subject_kind='thread_event' AND subject_id=?", (key,))
+
+        await h.store.submit(remove_entry)
+        assert len(await timeline(h, identity)) == 3
+        await h.ledger.request("rebuild", {}, OPERATOR)
+        await check()
+    run(tmp_path, body)
+
+
 def test_unknown_publication_target_is_reported_and_stored(tmp_path):
     async def body(h):
         await configure(h)
