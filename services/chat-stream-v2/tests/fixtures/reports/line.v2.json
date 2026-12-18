@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "title": "Capacity",
+  "sections": [
+    {
+      "id": "pool",
+      "title": "Workers",
+      "blocks": [
+        {
+          "id": "trend",
+          "type": "chart",
+          "kind": "line",
+          "title": "Queue",
+          "unit": "s",
+          "labels": [
+            "Mon",
+            "Tue"
+          ],
+          "series": [
+            {
+              "name": "Median",
+              "values": [
+                3,
+                6
+              ]
+            }
+          ],
+          "marks": [
+            {
+              "at": 0.5,
+              "text": "Release"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

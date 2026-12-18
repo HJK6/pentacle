@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 import gate_attempts as ga  # noqa: E402
+import gate_routing as routing  # noqa: E402
 from instruction_snapshot import ENV_NAME, instruction_snapshot  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -813,7 +814,7 @@ UNKNOWN = ga.UNKNOWN
 def harness_identity() -> str:
     h = hashlib.sha256()
     for p in (Path(__file__), HERE / "lib" / "gate_attempts.py", HERE / "lib" / "instruction_snapshot.py",
-              HERE / "lib" / "gate_prelease.py", CONFIG_PATH):
+              HERE / "lib" / "gate_prelease.py", HERE / "lib" / "gate_routing.py", CONFIG_PATH):
         h.update(p.read_bytes())
     return h.hexdigest()
 
@@ -935,7 +936,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--tmp-root", type=Path)
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument("--checkout", type=Path, default=REPO_ROOT, help=argparse.SUPPRESS)
+    parser.add_argument("--hook-suite", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--instruction-digest", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    fleet = None
+    routing_error = None
+    if routing.SETTING in os.environ and args.command != "prepare":
+        if os.environ.get("PENTACLE_GATE_HOST"):
+            parser.error("peer bookings must use the held peer transport")
+        if args.queued_commit:
+            if not re.fullmatch(r"hold-[0-9a-f]{32}", os.environ.get(routing.WINDOW, "")):
+                parser.error("queue handoff requires a lease")
+        elif args.command == "queue" or args.target != "web-gate":
+            if os.environ.get(routing.WINDOW):
+                parser.error("already under a lease, invoke gate_env directly outside gate run")
+            try:
+                fleet = routing.configure(args)
+            except (OSError, ValueError, TypeError) as exc:
+                routing_error = str(exc)
+            if args.command == "run":
+                if argv[0] != "run":
+                    parser.error("place run before wrapper options")
+                args.command = argv[0] = "queue"
     queuing = args.command == "queue"
     if queuing and argv[0] != "queue":
         parser.error("place queue before wrapper options")
@@ -1024,6 +1046,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     scratch_allocated = False
     queue_command = None
     try:
+        if routing_error:
+            raise SetupFailure([fail("routing", routing_error)])
         if args.history_complete and (missing_identity or args.prior_attempt):
             raise SetupFailure([fail("identity_args", "--history-complete requires full identity and no prior attempt")])
         if args.command in ("run", "queue") and not args.target:
@@ -1066,7 +1090,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     raise SetupFailure([fail("prelease_ssh_path", "gate HOME byte length changed while waiting")])
                 require_live_quarantine(checkout)
             else:
-                if args.profile != "pentacle" or not (target.get("gate") in ("merge", "unit") or args.target == "cli-pytest"):
+                if args.profile != "pentacle" or not (fleet or target.get("gate") in ("merge", "unit") or args.target == "cli-pytest"):
                     raise SetupFailure([fail("selection", "queue supports daemon merge/unit and cli-pytest")])
                 if (not args.spec or not args.expect_seconds
                         or not 0 < args.expect_seconds <= args.max_seconds <= 14400):
@@ -1090,14 +1114,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             warn_default("--timeout-seconds", args.timeout_seconds, timeout_s)
         selection = validate_selection(target, args.select, checkout) if target["kind"] != "prepare" else []
         resolved_selection = list(selection)  # retained even when setup fails before prepared
+        if args.hook_suite:
+            if args.target not in ("cli-pytest", "shared-pytest") or selection != ["tests"]:
+                raise SetupFailure([fail("selection", "hook suite requires a complete CLI or shared suite")])
+            # The optional hook has always made all cases blocking, including quarantined cases.
+            target = dict(target, quarantine_suite=None)
+        subject_target = target
         if queuing:
             # Reuse the full gate's venv key. The admission checks do not probe tmux or launch tiers.
             target = dict(target, kind="prepare", capabilities=None, preflight_script=None,
+                          npm_ci=False, npm_build=[], process_listing=False,
                           needs=[name for name in target["needs"] if name != "tmux"])
         # This explicitly selected integration file boots the same fixture as web-gate.
         # Reuse its declared prerequisites before preparing the exact child context.
         selected_files = set()
-        if target["kind"] == "npm_test":
+        if subject_target["kind"] == "npm_test":
             node_tools, tool_failures = resolve_toolchain(config, ["node"])
             if tool_failures:
                 raise SetupFailure(tool_failures)
@@ -1108,6 +1139,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             "test/e2e/web_wrap_paste_served.test.js"})
         browser_needed = args.target == "web-gate" or web_selected or bool(selected_files & {
             "test/e2e/console_capture.test.js", "test/e2e/viewport_live.test.js", "test/e2e/web_gate.js"})
+        needs_browser = browser_needed
+        if queuing:
+            web_selected = interrupt_selected = browser_needed = False
         if web_selected:
             web = profile["targets"]["web-gate"]
             target = dict(target, npm_build=web["npm_build"], test_file_timeout_ms=web["timeout_s"] * 1000)
@@ -1126,6 +1160,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             except ValueError as exc:
                 raise SetupFailure([fail("dependencies", str(exc), "supply the frozen read-only CLI instruction snapshot")]) from exc
 
+        if args.instruction_digest and (not instruction_input or
+                                        instruction_input["manifest"]["sha256"] != args.instruction_digest):
+            raise SetupFailure([fail("dependencies", "peer instruction snapshot mismatch")])
         failures = check_layout(checkout, workspace, evidence, home, tmp, basetemp, config["max_tmpdir_bytes"])
         if failures:
             raise SetupFailure(failures)
@@ -1211,11 +1248,26 @@ def main(argv: Optional[List[str]] = None) -> int:
             child_args = ["run", *argv[1:], "--workspace", str(workspace), "--tmp-root", str(tmp_root),
                           "--evidence-dir", str(evidence), "--base-pin", str(frozen_pin),
                           "--queued-commit", queued_sha, "--queued-home-bytes", str(len(os.fsencode(home)))]
+            if fleet:
+                child_args += ["--spec", args.spec]
             if args.attempt_manifest:
                 child_args += ["--attempt-manifest", str(args.attempt_manifest.resolve())]
-            queue_command = ["agent-orch", "gate", "run", "--spec", args.spec, "--commit", queued_sha,
+            runner = []
+            child = [sys.executable, str(Path(__file__).resolve()), *child_args]
+            if fleet:
+                try:
+                    placement, runner, remote = routing.route(
+                        fleet, args, subject_target, selection, selected_files, checkout, queued_pin,
+                        frozen_pin, evidence, instruction_input, needs_browser)
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+                    raise SetupFailure([fail("routing", str(exc))]) from exc
+                state["extra"]["placement"] = placement
+                log("placement=" + json.dumps(placement, sort_keys=True))
+                if remote:
+                    child = remote
+            queue_command = ["agent-orch", "gate", "run", *runner, "--spec", args.spec, "--commit", queued_sha,
                              "--expect-seconds", str(args.expect_seconds), "--max-seconds", str(args.max_seconds),
-                             "--", sys.executable, str(Path(__file__).resolve()), *child_args]
+                             "--", *child]
             state["evidence"] = evidence_refs(log_dir)
         if runner_preflight:
             env["PENTACLE_GATE_PREFLIGHT_DONE"] = str(os.getpid())
@@ -1410,6 +1462,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("[gate-env] index/manifest not updated (events are authoritative): %s" % exc, file=sys.stderr)
 
     if state["outcome"] == "setup_failure":
+        if queuing and routing.SETTING in os.environ:
+            print(f"[gate-env] no local fallback. Use a clean checkout and verified seat: python3 scripts/gate_env.py "
+                  f"queue --profile pentacle --target {args.target} --workspace WORKSPACE --spec SPEC "
+                  "--expect-seconds SECONDS with the original selectors", file=sys.stderr)
         for f in state["extra"].get("failures", []):
             print("[gate-env] SETUP FAILURE %s: %s" % (f["code"], f["detail"]) + (" -> " + f["remediation"] if f["remediation"] else ""), file=sys.stderr)
     if missing_identity:

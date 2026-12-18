@@ -31,6 +31,7 @@ from .wsclient import (
     asset_comment_resolve_once,
     asset_comments_list_once,
     asset_get_once,
+    asset_review_once,
     asset_health_once,
     asset_list_once,
     asset_publish_once,
@@ -3606,6 +3607,19 @@ def dashboard(args: argparse.Namespace) -> int:
         return exit_code
 
 
+def _print_asset_review(review: dict) -> None:
+    print(f"{review['stream_id']} {review['asset_id']} revision={review['revision']} schema_version=2")
+    for field in ("accepted", "needs_operator"):
+        print(f"{field}=" + ", ".join(review[field]))
+    for comment in review["comments"]:
+        print(f"section={comment['section_id']} block={comment['block_id']} part={comment['part']} "
+              f"waits_on={comment['waits_on']} excerpt={comment['excerpt']}")
+        for entry in [comment, *comment["replies"]]:
+            prefix = "  " if entry is not comment else ""
+            print(f"{prefix}{entry['comment_id']} {entry['created_at']} {entry['author']} "
+                  f"sent_revision={entry['sent_revision']} {entry['text']}")
+
+
 def asset(args: argparse.Namespace) -> int:
     timeout = float(getattr(args, "timeout", 30.0) or 30.0)
     command = getattr(args, "asset_command", None) or "publish"
@@ -3639,9 +3653,34 @@ def asset(args: argparse.Namespace) -> int:
             )
             _print_response(response)
             return 0 if response.get("type") == f"asset.{command}.ok" else 1
+        if command == "review":
+            if not args.asset_id_arg or args.asset_extra_args:
+                raise ValueError("asset review requires <asset_id>")
+            payload = _asset_session_payload_from_args(
+                args, caller_stream_id=caller_stream_id, require_stream_id=not args.spec_id)
+            payload.update(type="asset.review.get", asset_id=args.asset_id_arg)
+            response = asyncio.run(asset_review_once(config, payload, timeout=timeout))
+            if response.get("type") != "asset.review.get.ok":
+                _print_response(response)
+                return 1
+            if args.json:
+                _print_response(response["review"])
+            else:
+                _print_asset_review(response["review"])
+            return 0
         if command == "comments":
             subcommand_or_asset_id = getattr(args, "asset_id_arg", None)
             extra = list(getattr(args, "asset_extra_args", None) or [])
+            if subcommand_or_asset_id == "reply" and (extra or getattr(args, "text", None)):
+                if len(extra) != 2 or not (args.text or "").strip():
+                    raise ValueError("asset comments reply requires <asset_id> <comment_id> --text <words>")
+                payload = _asset_session_payload_from_args(
+                    args, caller_stream_id=caller_stream_id, require_stream_id=not args.spec_id)
+                payload.update(type="asset.comment.add", asset_id=extra[0], parent_comment_id=extra[1],
+                               body=args.text)
+                response = asyncio.run(asset_review_once(config, payload, timeout=timeout))
+                _print_response(response)
+                return 0 if response.get("type") == "asset.comment.add.ok" else 1
             if subcommand_or_asset_id == "resolve":
                 if len(extra) != 2:
                     raise ValueError("asset comments resolve requires <asset_id> <comment_id>")
@@ -7395,7 +7434,7 @@ def build_parser() -> argparse.ArgumentParser:
     transfer_owner.set_defaults(func=dashboard)
 
     asset_parser = subparsers.add_parser("asset")
-    asset_parser.add_argument("asset_command", nargs="?", choices=["publish", "list", "get", "comments", "health"], default="publish")
+    asset_parser.add_argument("asset_command", nargs="?", choices=["publish", "list", "get", "comments", "review", "health"], default="publish")
     asset_parser.add_argument("asset_id_arg", nargs="?")
     asset_parser.add_argument("asset_extra_args", nargs="*")
     asset_parser.add_argument("--title")
@@ -7412,6 +7451,8 @@ def build_parser() -> argparse.ArgumentParser:
     asset_parser.add_argument("--asset-id")
     asset_parser.add_argument("--unresolved", action="store_true")
     asset_parser.add_argument("--note")
+    asset_parser.add_argument("--text")
+    asset_parser.add_argument("--json", action="store_true")
     asset_parser.add_argument("--timeout", type=float, default=30.0)
     asset_parser.set_defaults(func=asset)
 
