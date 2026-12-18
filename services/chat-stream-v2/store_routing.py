@@ -804,12 +804,16 @@ def _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_gene
     return dict(row) if row else None
 
 
-def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False) -> dict[str, dict]:
+def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False,
+                                    correction_stream: str | None = None) -> dict[str, dict]:
     """Normalize each input's exact tags and optional none reason, reusing the
     tag parser, exclusivity rule and single-line reason validator. Raises on any
     invalid member so a classify request validates atomically."""
     import thread_tags
     kinds = thread_tags.routing_kinds(conn, unavailable=unavailable)
+    retain_threads_only = correction_stream is not None and "thread" not in kinds
+    if retain_threads_only:
+        kinds.append("thread")
     classification: dict[str, dict] = {}
     for input_id, spec in sorted(inputs.items()):
         if (not isinstance(spec, dict) or set(spec) - {"tags", "none_reason"}
@@ -822,6 +826,12 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             thread_tags.assert_tag_set(targets)
         except ValueError as exc:
             raise ValueError("assistant_classify_tags_invalid") from exc
+        if retain_threads_only:
+            # Both correction routes still hold the writer lock on the pre-correction rows.
+            threads = {target for target in targets if target[0] == "thread"}
+            subject = ("operator_message", correction_stream, input_id)
+            if threads and not threads.issubset(thread_tags.live_tags(conn, subject)):
+                raise ValueError("assistant_classify_tags_invalid")
         reason = None
         if "none_reason" in spec:
             if targets != [thread_tags.NONE]:
@@ -909,7 +919,7 @@ def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, di
         raise ValueError("assistant_classify_revision_conflict: refresh with "
                          + pending_replies_command(stream_id, dispatch_id))
     members = set(json.loads(pass_row["member_ids_json"]))
-    validated = _validate_classification_inputs(conn, corrections)
+    validated = _validate_classification_inputs(conn, corrections, correction_stream=stream_id)
     for member in corrections:
         if member not in members:
             raise ValueError("assistant_classify_correction_member_unknown")
@@ -934,7 +944,7 @@ def _revise_pass_conn(conn, row, changes, now):
          row["stream_id"], row["owner_stream_id"], row["owner_generation"], row["request_id"]))
 
 
-def sync_pending_correction_conn(conn, subject):
+def sync_pending_correction_conn(conn, subject, proposed, none_reason):
     """A ledger correction and its outstanding coverage revision share one transaction."""
     import thread_tags
     _, stream_id, identity = subject
@@ -947,11 +957,11 @@ def sync_pending_correction_conn(conn, subject):
     if (not row or identity not in json.loads(row["member_ids_json"])
             or identity in json.loads(row["first_response_json"])):
         return
-    live = [ep for ep in thread_tags.episodes(conn, subject) if ep["retired_at"] is None]
-    decision = {"tags": [thread_tags.tag_text((ep["target_kind"], ep["target_id"])) for ep in live]}
-    if len(live) == 1 and live[0]["none_reason"]:
-        decision["none_reason"] = live[0]["none_reason"]
-    _revise_pass_conn(conn, row, _validate_classification_inputs(conn, {identity: decision}), _routing_iso_now())
+    decision = {"tags": [thread_tags.tag_text(target) for target in proposed]}
+    if none_reason is not None:
+        decision["none_reason"] = none_reason
+    validated = _validate_classification_inputs(conn, {identity: decision}, correction_stream=stream_id)
+    _revise_pass_conn(conn, row, validated, _routing_iso_now())
 
 
 def _requires_classification_conn(conn, route):

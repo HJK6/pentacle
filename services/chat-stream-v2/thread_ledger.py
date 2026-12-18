@@ -14,7 +14,7 @@ from store import FeatureReadTimeout
 import store_host_transfer
 from store_routing import (
     _assistant_actor_conn, _classify_conn, _correct_classification_conn, _filing_status_conn,
-    _reconcile_deferred_tag_filing_conn, _routing_iso_now,
+    _reconcile_deferred_tag_filing_conn, _routing_iso_now, sync_pending_correction_conn,
 )
 from store_work_index import effective_membership_ids_conn
 from thread_filing import (
@@ -24,6 +24,7 @@ from thread_filing import (
 from _shared.specs_service import _resolve_specs_memory_root
 import thread_delivery_events as delivery
 import thread_peer_ingress as peer
+import thread_registry
 import thread_request
 import thread_delivery_resolver as resolver
 import thread_subscription
@@ -31,13 +32,15 @@ import thread_source_events as source_events
 import thread_source_audit
 import thread_tags as tags
 
-ACTIONS = frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief",
-                     "setting.get", "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
-WRITES = frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"}) | thread_request.WRITES
+ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
+                      "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
+           | thread_registry.ACTIONS)
+WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
+          | thread_request.WRITES | thread_registry.WRITES)
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get",
-                             "subscription.list", "rebuild", "rows.list"))
+                             "subscription.list", "rebuild", "rows.list", *thread_registry.READS))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 #: kv key holding the episode of an announced initialize failure until a later boot recovers it.
@@ -145,8 +148,8 @@ def _goal_lanes(state):
             for identity, record in state.get("goal_observations", {}).items()}
 
 
-def _target(args, *, stream_ok=True):
-    choices = ("goal", "lane", "stream") if stream_ok else ("goal", "lane")
+def _target(args, *, brief=False):
+    choices = ("goal", "lane") if brief else ("goal", "lane", "stream", "thread")
     selected = [(name, args[name]) for name in choices if args.get(name) is not None]
     if len(selected) != 1 or not isinstance(selected[0][1], str) or not selected[0][1].strip():
         raise ValueError("thread_target_invalid")
@@ -187,6 +190,10 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
+    if kind == "thread":
+        thread_registry.require_enabled(conn)
+        if not tags.THREAD_ID.fullmatch(identity):
+            raise ValueError("thread_id_invalid")
     if type(limit) is not int or not 0 < limit < 2**63:
         raise ValueError("thread_limit_invalid")
     params = []
@@ -205,9 +212,16 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
                 marks = ",".join("?" for _ in goals)
                 filter_sql += f" OR (t.target_kind='goal' AND t.target_id IN ({marks}))"
                 params.extend(goals)
-        where.append("""EXISTS (SELECT 1 FROM v2_thread_tags t
+        tagged = """EXISTS (SELECT 1 FROM v2_thread_tags t
             WHERE t.subject_kind=e.subject_kind AND t.subject_stream=e.subject_stream AND t.subject_id=e.subject_id
-            AND t.retired_at IS NULL AND (""" + filter_sql + "))")
+            AND t.retired_at IS NULL AND (""" + filter_sql + "))"
+        if kind == "thread":
+            # Event membership comes solely from the immutable source row.
+            tagged = f"""((e.subject_kind!='thread_event' AND {tagged}) OR
+                (e.subject_kind='thread_event' AND e.subject_id IN (
+                    SELECT CAST(sequence AS TEXT) FROM v2_thread_events WHERE thread_id=?)))"""
+            params.append(identity)
+        where.append(tagged)
     if before is not None:
         where.append("e.happened_at<?")
         params.append(_date(before))
@@ -277,18 +291,21 @@ def audit_rows(conn, since):
         unknown_goal += " AND t.target_id NOT IN (" + ",".join("?" for _ in known_goals) + ")"
     unknown_lane = """t.target_kind='lane' AND NOT EXISTS (
         SELECT 1 FROM v2_assistant_composite_lanes l WHERE l.lane_id=t.target_id)"""
+    unknown_thread = """t.target_kind='thread' AND NOT EXISTS (
+        SELECT 1 FROM v2_threads r WHERE r.thread_id=t.target_id)"""
     data = {
         "none": _audit_category(conn, join_tags, "t.target_kind='none'" + boundary, args, examples=False),
         "missing_place": _audit_category(conn, join_tags,
                                          "t.target_kind='none' AND t.none_reason IS NOT NULL" + flag_boundary,
                                          args, extra=",t.none_reason,t.set_at", sample_time="t.set_at"),
-        "never_tagged": _audit_category(conn, "", """NOT EXISTS (SELECT 1 FROM v2_thread_tags t
+        "never_tagged": _audit_category(conn, "", """e.entry_kind!='thread_event' AND NOT EXISTS (
+            SELECT 1 FROM v2_thread_tags t
             WHERE t.subject_kind=e.subject_kind AND t.subject_stream=e.subject_stream
             AND t.subject_id=e.subject_id)""" + boundary, args),
         "no_reply": _audit_category(conn, join_replies,
                                     "e.entry_kind='direct_message' AND f.reply_state='no_reply'" + boundary, args),
         "unknown_target": _audit_category(conn, join_tags,
-                                          f"(({unknown_goal}) OR ({unknown_lane}))" + boundary,
+                                          f"(({unknown_goal}) OR ({unknown_lane}) OR ({unknown_thread}))" + boundary,
                                           (*known_goals, *args), extra=",t.target_kind,t.target_id"),
         "missing_source": _audit_category(conn, "", "e.source_missing=1" + boundary, args),
     }
@@ -434,8 +451,10 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
         WHERE written_at<=? AND (subject_kind,subject_stream,subject_id)>(?,?,?)
         UNION SELECT subject_kind,subject_stream,subject_id FROM v2_thread_tags
         WHERE set_at<=? AND (subject_kind,subject_stream,subject_id)>(?,?,?)
+        UNION SELECT 'thread_event','',CAST(sequence AS TEXT) FROM v2_thread_events
+        WHERE created_at<=? AND ('thread_event','',CAST(sequence AS TEXT))>(?,?,?)
         {tags.HEARTBEAT_REBUILD_SUBJECTS}
-        ORDER BY 1,2,3 LIMIT ?""", ((cutoff, *after) * 4) + (REBUILD_PAGE_SIZE,)).fetchall()
+        ORDER BY 1,2,3 LIMIT ?""", ((cutoff, *after) * 5) + (REBUILD_PAGE_SIZE,)).fetchall()
     writes, memory_subjects = [], []
     with ExitStack() as sources:
         question_db = None
@@ -602,6 +621,7 @@ class ThreadLedger:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
+                thread_registry.initialize(conn)
                 thread_subscription.initialize(conn)
                 thread_request.initialize(conn)
                 # Item reminders resolve from these rows whether or not the shadow runs.
@@ -731,12 +751,14 @@ class ThreadLedger:
         if action == "brief":
             from thread_brief import brief
             try:
-                return await brief(self, _target(args, stream_ok=False), auth)
+                return await brief(self, _target(args, brief=True), auth)
             except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
 
         def operation(conn):
             role, actor, generation = self._authorize(conn, action, auth)
+            if action in thread_registry.ACTIONS:
+                return thread_registry.request(conn, self.composite_stream, action, args, actor, generation)
             if action in thread_subscription.ACTIONS:
                 return thread_subscription.request(conn, self.composite, action, args, actor=actor)
             if action in thread_request.ACTIONS:
@@ -745,7 +767,13 @@ class ThreadLedger:
             if action in {"tag.add", "tag.remove"}:
                 entry = _find_subject(conn, args, role, actor, correcting=True,
                                       questions_path=self.questions_path)
-                target = tags.parse_tag(args.get("tag"), tags.setting(conn, tags.KINDS).split(","))
+                kinds = tags.routing_kinds(conn)
+                if action == "tag.remove":
+                    live = tags.live_tags(conn, entry.subject)
+                    if "thread" not in kinds and any(
+                            t[0] == "thread" and tags.tag_text(t) == args.get("tag") for t in live):
+                        kinds.append("thread")
+                target = tags.parse_tag(args.get("tag"), kinds)
                 if action == "tag.add" and target == tags.GENERAL_QUESTION and any(
                         not tags.is_exclusive(live) for live in tags.live_tags(conn, entry.subject)):
                     # general_question may not join a work set; reclassify by removing the work tags first.
@@ -767,7 +795,6 @@ class ThreadLedger:
                     # under required tagging it carries a none decision and needs a
                     # nonblank reason (atomic refusal without one). A reason on a
                     # non-collapsing removal has nowhere to land, so reject it.
-                    live = tags.live_tags(conn, entry.subject)
                     collapses = target in live and len(live) == 1
                     if "none_reason" in args:
                         if not collapses:
@@ -775,12 +802,11 @@ class ThreadLedger:
                         none_reason = tags.normalize_none_reason(args["none_reason"])
                     if collapses and require_reason and none_reason is None:
                         raise ValueError("thread_tag_none_reason_required")
+                sync = primary_subject and entry.subject[0] == "operator_message"
                 row = tags.apply_tag(conn, entry, target, action.split(".")[1],
                                      origin="correction", actor=actor, generation=generation,
-                                     none_reason=none_reason)
-                if primary_subject and entry.subject[0] == "operator_message" and row:
-                    from store_routing import sync_pending_correction_conn
-                    sync_pending_correction_conn(conn, entry.subject)
+                                     none_reason=none_reason,
+                                     before_change=sync_pending_correction_conn if sync else None)
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
@@ -805,7 +831,8 @@ class ThreadLedger:
                     raise ValueError(UNAUTHORIZED)
                 entry_kind = args.get("kind")
                 if entry_kind is not None and (not isinstance(entry_kind, str)
-                                               or entry_kind not in tags.SUBJECT_KINDS | {"lane_update", "delivery", "failure"}):
+                                               or entry_kind not in tags.SUBJECT_KINDS | {
+                                                   "lane_update", "delivery", "failure", "thread_event"}):
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
                                      after_key=args.get("after_key"),

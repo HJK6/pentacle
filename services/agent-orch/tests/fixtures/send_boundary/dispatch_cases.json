@@ -133,6 +133,92 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread open",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "open",
+      "--title",
+      "Example thread"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread rename",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "rename",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--title",
+      "Updated thread"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread park",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "park",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread reopen",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "reopen",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread finish",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "finish",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread show",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "show",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread list",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "list"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger audit",
     "argv": [
       "thread-ledger",
@@ -1894,6 +1980,93 @@
       "fixture:composite"
     ],
     "handler": "agent_orch.work_lane_cli.cmd_show",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane slices",
+    "argv": [
+      "work-lane",
+      "slices",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slices",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane slice-create",
+    "argv": [
+      "work-lane",
+      "slice-create",
+      "fixture",
+      "Chat",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slice_edit",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane slice-rename",
+    "argv": [
+      "work-lane",
+      "slice-rename",
+      "fixture",
+      "sl-demo",
+      "Chat",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slice_edit",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane slice-remove",
+    "argv": [
+      "work-lane",
+      "slice-remove",
+      "fixture",
+      "sl-demo",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slice_edit",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane set-slice",
+    "argv": [
+      "work-lane",
+      "set-slice",
+      "fixture",
+      "g-demo",
+      "--clear",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slice_edit",
     "network_entry": "assistant_once",
     "not_applicable": null
   },

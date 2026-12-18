@@ -7,10 +7,11 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "tag.add", "tag.remove", "tags", "timeline", "audit", "rebuild", "brief", "setting.get", "setting.set",
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
     "request", "rows.list", "rows.set", "rows.remove",
+    "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
           "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
-          "blocked")
+          "blocked", "thread", "thread_id", "title", "request_id", "state")
 
 
 def _after_key(value):
@@ -39,7 +40,7 @@ def register(subparsers, handler):
         command = verb(correction, action, f"{action.capitalize()} a target", "tag." + action)
         command.add_argument("--subject", required=True, help="Subject kind and source ID")
         command.add_argument("--stream", help="Stream containing the source record")
-        command.add_argument("--tag", required=True, help="Target kind and ID, or enabled bare kind")
+        command.add_argument("--tag", required=True, help="Enabled goal:<id>, lane:<id>, thread:<id> or other tag")
         if action == "add":
             command.add_argument("--none-reason", help="Explain --tag none in one nonblank line of up to 200 characters")
         else:
@@ -52,13 +53,24 @@ def register(subparsers, handler):
     tags.add_argument("--stream", help="Stream containing the source record")
     timeline = verb(actions, "timeline", "Read entries newest first")
     selection = timeline.add_mutually_exclusive_group(required=True)
-    for name in ("goal", "lane", "stream"):
+    for name in ("goal", "lane", "stream", "thread"):
         selection.add_argument("--" + name)
-    timeline.add_argument("--kind")
+    timeline.add_argument("--kind", help="Filter by entry kind, including thread_event")
     timeline.add_argument("--limit", type=int)
     timeline.add_argument("--before", help="Strictly earlier than this time; skips entries tied with it")
     timeline.add_argument("--after-key", type=_after_key,
                           help="Continue after the printed next_key, with no gap at tied times")
+    threads = actions.add_parser("thread", help="Manage named timelines").add_subparsers(required=True)
+    opening = verb(threads, "open", "Open a new thread", "thread.open")
+    opening.add_argument("--title", required=True, help="One plain line")
+    opening.add_argument("--request-id", help="Reuse this ID to retry an open without duplicating the thread")
+    for action in ("rename", "park", "reopen", "finish", "show"):
+        command = verb(threads, action, f"{action.capitalize()} a thread", "thread." + action)
+        command.add_argument("thread_id")
+        if action == "rename":
+            command.add_argument("--title", required=True, help="One plain line")
+    listing = verb(threads, "list", "List threads in the assistant chat", "thread.list")
+    listing.add_argument("--state", choices=("open", "parked", "finished"))
     audit = verb(actions, "audit", "Count gaps and list open tagged instructions")
     audit.add_argument("--since")
     audit.add_argument("--outbox", action="store_true", default=None,

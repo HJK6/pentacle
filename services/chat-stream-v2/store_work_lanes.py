@@ -2,8 +2,8 @@
 
 A lane is first-class when ``v2_assistant_composite_lanes.work_state`` is set.
 Routing ``phase`` is never read or written here; product operations and
-routing operations share the lane ``version`` CAS counter.  Every product
-operation writes one ``v2_work_lane_events`` row, and when it has an update
+routing operations share the lane ``version`` CAS counter.  Slice edits have separate receipts. Other
+product operations write one ``v2_work_lane_events`` row, and when it has an update
 kind, one ``lane_update`` publication into the composite timeline, in the same
 ``BEGIN IMMEDIATE`` transaction as the lane change.
 """
@@ -24,11 +24,12 @@ log = logging.getLogger(__name__)
 
 from store_specs import EXPLICIT_GRANTS
 from work_lane_members import validate_members, validate_title
+import work_lane_slices
 import work_lane_updates
 from _shared.lane_icons import validate_icon
 from _shared.work_goals import EPIC_ID, derive_lane_id, goal_id, goal_progress, lane_work_status
 from work_lane_progress import lane_state, seat_live, seat_working
-from store_work_index import (ensure_work_index_schema, member_ids, members_conn, _state_conn, _SPEC_ID_CHUNK,
+from store_work_index import (ensure_work_index_schema, save_index_conn, member_ids, members_conn, _state_conn, _SPEC_ID_CHUNK,
                               effective_membership_conn, effective_membership_ids_conn,
                               effective_member_ids, enrich_goals_conn)
 from store_work_lane_episodes import (ensure_work_lane_episodes_schema, lead_reported_done_conn,
@@ -94,7 +95,8 @@ WORK_LANE_INDEX_DDL = (
 WORK_STATES = ("active", "paused", "blocked", "done")
 OPEN_WORK_STATES = ("active", "paused", "blocked")
 OWNER_KINDS = ("operator", "fd")
-PRODUCT_OPERATIONS = ("adopt", "set_state", "set_lead", "set_chat", "set_text", "update", "set_members")
+ACTIVITY_OPERATIONS = ("adopt", "set_state", "set_lead", "set_chat", "set_text", "update", "set_members")
+PRODUCT_OPERATIONS = (*ACTIVITY_OPERATIONS, "slice")
 UPDATE_KINDS = ("major_decision", "lane_started", "lane_completed", "lane_blocked", "lane_unblocked", "milestone")
 TITLE_MAX = 120
 SUMMARY_MAX = 512
@@ -164,9 +166,7 @@ def _accept_goals_conn(conn, goals: list[str], lane_id: str, stamp: str) -> None
                       path=pending.get("path"), quality="fresh", error=None)
         observations[epic] = record
     state["goal_observations"] = observations
-    conn.execute("INSERT INTO v2_work_index_state(singleton,state_json) VALUES (1,?) "
-                 "ON CONFLICT(singleton) DO UPDATE SET state_json=excluded.state_json",
-                 (json.dumps(state, separators=(",", ":")),))
+    save_index_conn(conn, state, goals_changed=True)
 
 
 class WorkLaneCloseBlocked(ValueError):
@@ -788,10 +788,10 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
         lane["_work_index_available"] = index_available
         lane["_has_work_seat"] = _has_work_seat_conn(conn, lane)
         lane["_has_external_work"] = _has_external_work(lane)
-        marks = ",".join("?" for _ in PRODUCT_OPERATIONS)
+        marks = ",".join("?" for _ in ACTIVITY_OPERATIONS)
         fd_stamp = conn.execute(
             f"SELECT MAX(created_at) FROM v2_work_lane_events WHERE lane_id=? AND operation IN ({marks})",
-            (lane["lane_id"], *PRODUCT_OPERATIONS)).fetchone()[0]
+            (lane["lane_id"], *ACTIVITY_OPERATIONS)).fetchone()[0]
         lane["_fd_updated_at"] = fd_stamp or lane.get("first_admitted_at")
         # Entry into the current state; renames and membership edits keep their state.
         state_at = conn.execute(
@@ -869,8 +869,10 @@ class _WorkLanesStoreMixin:
         identity = {"stream_id": stream_id, "operation": operation, "lane_id": lane_id,
                     "expected_lane_version": expected_lane_version, "payload": payload,
                     "actor_stream_id": actor_stream_id}
+        if operation == "slice":
+            identity["actor_generation"] = actor_generation
         # Preserve retries of old requests whose event digest included the retired input.
-        legacy_digest = _digest(identity) if "operator_confirmation" in payload else None
+        legacy_digest = _digest(identity) if operation != "slice" and "operator_confirmation" in payload else None
         if legacy_digest:
             payload = {key: value for key, value in payload.items() if key != "operator_confirmation"}
             identity["payload"] = payload
@@ -922,7 +924,8 @@ class _WorkLanesStoreMixin:
         return await self.read_feature(lambda conn: item_seats_conn(conn, spec_id))
 
     async def get_work_lane(self, lane_id: str, *, read: bool = False,
-                            events_after: str | None = None, with_updates: bool = False) -> dict[str, Any] | None:
+                            events_after: str | None = None, with_updates: bool = False,
+                            with_slices: bool = False) -> dict[str, Any] | None:
         def _op(conn):
             # Match the base early-out: an absent lane returns before any global
             # read, so a fault reading unrelated index state cannot turn a missing
@@ -959,6 +962,7 @@ class _WorkLanesStoreMixin:
             total = conn.execute("SELECT COUNT(*) FROM v2_work_lane_events WHERE lane_id=?", (lane_id,)).fetchone()[0]
             return {"lane": lane, "events": events, "events_total": total, "updates": updates,
                     "members": public_members,
+                    **(work_lane_slices.detail(conn, lane_id) if with_slices else {}),
                     "_projection_row": row, "_work_index": index_status_conn(conn),
                     "_trail_events": trail_events_conn(conn, lane_id), "_unblocks": unblocks_conn(conn)}
         def coherent(conn):
@@ -1408,6 +1412,12 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
         _assistant_actor_conn(conn, actor, generation)
     except ValueError as exc:
         raise ValueError("work_lane_actor_unverified") from exc
+    receipt = conn.execute("SELECT * FROM v2_work_slice_events WHERE event_id=?", (request_id,)).fetchone()
+    if receipt is not None:
+        if operation != "slice" or receipt["payload_digest"] != digest:
+            raise ValueError("work_lane_idempotency_conflict")
+        return {"duplicate": True, "event": dict(_event_out(receipt), operation="slice"),
+                "lane": lane_row_conn(conn, receipt["lane_id"]), "update": None}
     prior = conn.execute("SELECT * FROM v2_work_lane_events WHERE event_id=?", (request_id,)).fetchone()
     if prior is not None:
         if prior["payload_digest"] not in (digest, legacy_digest):
@@ -1448,7 +1458,11 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
         event_payload = payload
         update = None
         changes: dict[str, Any] = {}
-        if operation == "set_state":
+        if operation == "slice":
+            if prior_state == "done":
+                raise ValueError("work_lane_closed")
+            event_payload = work_lane_slices.apply(conn, lane_id, payload, TITLE_MAX)
+        elif operation == "set_state":
             allowed = {"to", "blocker", "outcome", "resolution", "reason", "next_action", "parked"}
             if set(payload) - allowed or payload.get("to") not in WORK_STATES:
                 raise ValueError("work_lane_payload_invalid")
@@ -1593,7 +1607,8 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             update = (payload["kind"], "decision" if payload["kind"] == "major_decision" else "milestone",
                       summary, grouped)
         changes["version"] = int(lane["version"]) + 1
-        changes["updated_at"] = stamp
+        if operation != "slice":
+            changes["updated_at"] = stamp
         sets = ", ".join(f"{k}=?" for k in changes)
         cur = conn.execute(f"UPDATE v2_assistant_composite_lanes SET {sets} WHERE lane_id=? AND version=?",
                            (*changes.values(), lane["lane_id"], lane["version"]))
@@ -1611,6 +1626,13 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
         lane = lane_row_conn(conn, lane["lane_id"])
     if fault is not None:
         fault(operation)
+    if operation == "slice":
+        conn.execute("INSERT INTO v2_work_slice_events(event_id,lane_id,actor_stream_id,actor_generation,"
+                     "expected_lane_version,payload_json,payload_digest,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                     (request_id, lane_id, actor, generation, expected, _canonical(event_payload), digest, stamp))
+        receipt = conn.execute("SELECT * FROM v2_work_slice_events WHERE event_id=?", (request_id,)).fetchone()
+        return {"duplicate": False, "event": dict(_event_out(receipt), operation="slice"),
+                "lane": lane, "update": None}
     update_ref = None
     update_kind = update_id = publication_event_id = None
     published = None
