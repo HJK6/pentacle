@@ -229,6 +229,8 @@ function mountCatalogEntry(entry) {
 }
 let designOpen = false;
 let currentDesignPath = null;
+// What Design shows: what it was asked to open until it navigates, then where it navigated.
+let designShown = null;
 // A report opened from a report review card, in the dashboard seat where Design opens for a design review.
 const reportCard = node('section', 'card report-card', stage);
 reportCard.hidden = true;
@@ -1001,7 +1003,7 @@ function syncLayout(admitted = null) {
   for (const transcript of transcripts) pictures.markPictures(transcript, pictureCard.hidden ? null : currentPicture?.id);
   if (designOpen && !state.layout.dash?.startsWith('design:')) {
     designOpen = false;
-    currentDesignPath = null;
+    currentDesignPath = designShown = null;
     designViewer.close();
     history.replaceState(history.state, '', '/');
   }
@@ -1018,7 +1020,11 @@ function syncDesignLinkMarks() {
   for (const card of Object.values(cards)) markDesignLinks(card.transcript, path);
 }
 
-function onDesignNavigate(target) {
+// The viewer's target carries the review that owns what it shows; the address is the rest.
+function onDesignNavigate(shown) {
+  const target = shown && { ...shown };
+  if (target) delete target.owner;
+  designShown = target;
   const path = core.buildDesignPath(target ?? undefined, 'workspace');
   currentDesignPath = path;
   // Keep the shared slot keyed to what the viewer actually shows after stepping,
@@ -1026,8 +1032,6 @@ function onDesignNavigate(target) {
   state.layout = { ...state.layout, dash: 'design:' + path };
   replaceDesignAddress(window, target, 'workspace');
   syncDesignLinkMarks();
-  // A question that opened Design for its board or set no longer owns it once Design shows something else.
-  questionsControl?.designMoved(target);
 }
 
 // `context.review` is the question a review card opened its set from.
@@ -1049,6 +1053,7 @@ function followDesignLink(source, path) {
 
 function openDesignViewer(target, context = null) {
   currentDesignPath = null;
+  designShown = target;
   syncLayout();
   designOpen = true;
   void designViewer.open(target, context);
@@ -1273,8 +1278,10 @@ const questionDesign = {
   },
   showing() {
     const slot = state.layout.dash;
-    if (designCard.hidden || typeof slot !== 'string' || !slot.startsWith('design:')) return null;
-    return parseDesignRoute(slot.slice('design:'.length))?.target || null;
+    if (designCard.hidden || typeof slot !== 'string' || !slot.startsWith('design:') || !designShown) return null;
+    // With the review that owns it, from the viewer: a card's open owns Design before its board has loaded.
+    const owner = designViewer.owner();
+    return owner ? { ...designShown, owner } : designShown;
   },
   close: () => closeDashboard(),
 };

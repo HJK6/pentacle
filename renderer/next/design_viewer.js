@@ -40,7 +40,12 @@ function createDesignViewer(root, options = {}) {
   // Open design reviews and their answer bar come from the Questions card; the Design-only page has neither.
   const reviews = options.embedded ? null : options.reviews ?? null;
   let lifetime, request, timer, observer, unsubscribeReviews;
-  let catalog, homeData, etag, failed, notice, requestedTarget, requestedContext, active, canvas, answerBar, answerSet, reviewRow = '';
+  let catalog, homeData, etag, failed, notice, requestedTarget, active, canvas, answerBar, answerSet, reviewRow = '';
+  // The review that owns what Design shows: { id, origin: card | tile | address, project_id, design_id, ids }.
+  // Only an explicit open makes one (the Questions card, a tile on Home, or an address whose set is exactly one
+  // open review); it lasts while Design shows that board, its set or no set, and goes Home, to another board or
+  // to another set without it.
+  let owner = null;
   let projectFilter = null, query = '', searching = false, wide = false, seen = {};
   let pullStart = null, pulled = 0, popup = null, paintChoices = null;
 
@@ -351,7 +356,7 @@ function createDesignViewer(root, options = {}) {
     renderBar();
     if (!active) { setPill.hidden = true; return; }
     const { project, design } = active;
-    const review = scope === 'set' ? knownReview() : null;
+    const review = knownReview();
     const crumb = scope === 'set' ? (review ? 'In review' : '') : scope === 'section' ? design.title : scope === 'sections' ? '' : project.title;
     breadcrumb.textContent = crumb;
     breadcrumb.setAttribute('aria-label', crumb);
@@ -367,16 +372,19 @@ function createDesignViewer(root, options = {}) {
     setPill.hidden = !counted || !phone();
   }
 
-  // The review a set belongs to: the question it was opened from for as long as that set is shown, while
-  // its screens are exactly the set, otherwise the one open review of this board whose screens are exactly
-  // the set, in order. A question answered, sent to Later or dismissed is no longer open.
+  // The open review a shown set belongs to: its owner's question while the owner's set is shown. A question
+  // answered, sent to Later or dismissed is no longer open.
   function knownReview() {
+    if (!reviews || !owner || active?.scope.kind !== 'set' || owner.ids?.join(',') !== active.scope.ids.join(',')) return null;
+    return reviews.list().find(candidate => candidate.id === owner.id) ?? null;
+  }
+
+  // An address names no question: its set is owned by the one open review whose screens are exactly the set.
+  function addressOwner() {
     if (!reviews || active?.scope.kind !== 'set') return null;
-    const open = reviews.list();
-    const { review, ids } = active.scope;
-    const target = { project_id: active.project.id, design_id: active.design.id, view_ids: ids };
-    if (review) return reviewOf(open.filter(candidate => candidate.id === review), target);
-    return reviewOf(open, target);
+    const { project, design, scope } = active;
+    const review = reviewOf(reviews.list(), { project_id: project.id, design_id: design.id, view_ids: scope.ids });
+    return review && { id: review.id, origin: 'address', project_id: project.id, design_id: design.id, ids: [...scope.ids] };
   }
 
   // The same set: the same screens in the same order of the same board, at any revision or layout.
@@ -385,21 +393,24 @@ function createDesignViewer(root, options = {}) {
       a.design.id === b.design.id && a.scope.ids.join(',') === b.scope.ids.join(',');
   }
 
-  // What the address names: a set while one is shown, the board alone in a section or its list.
+  // What the address names: a set while one is shown, the board alone in a section or its list. It carries
+  // the owner, which is not part of the address.
   function navigate(current) {
     const target = active ? { project_id: active.project.id, design_id: active.design.id } : null;
     const scope = active?.scope.kind;
     if (target && current && scope !== 'section' && scope !== 'sections') target.view_id = current;
     if (scope === 'set') target.view_ids = [...active.scope.ids];
+    if (target && owner) target.owner = { ...owner, ids: owner.ids && [...owner.ids] };
     options.onNavigate?.(target);
   }
 
-  // `want` is what to open the board as: { set: { ids, review, origin } }, { section } with the section's
-  // node or, from Show, its title, or { whole: true } for the canvas of a large board on the phone layout.
-  // A set with none of its screens on the board opens as the board would without it.
+  // `want` is what to open the board as: { set: { ids } }, { section } with the section's node or, from Show,
+  // its title, or { whole: true } for the canvas of a large board on the phone layout. A set with none of its
+  // screens on the board opens as the board would without it. `want.owner` ({ id, origin, ids }) is an explicit
+  // open's owner; without one the owner stays while this is its board and its set or no set.
   function openDesign(project, design, screen, previous = null, focus = true, want = {}) {
     notice = '';
-    requestedTarget = requestedContext = undefined;
+    requestedTarget = undefined;
     markSeen(project, design);
     canvas?.destroy();
     canvas = null;
@@ -409,7 +420,7 @@ function createDesignViewer(root, options = {}) {
     const set = want.set && setDesign(design, want.set.ids, phone());
     if (set) {
       shown = set;
-      scope = { kind: 'set', ids: [...want.set.ids], review: want.set.review ?? null, origin: want.set.origin ?? 'address', phone: phone() };
+      scope = { kind: 'set', ids: [...want.set.ids], phone: phone() };
     } else if (!want.whole && (want.section !== undefined || !screen) && isSectioned(design, phone())) {
       const section = typeof want.section === 'string' ? sectionByTitle(design, want.section)
         : design.nodes.includes(want.section) ? want.section : null;
@@ -417,6 +428,10 @@ function createDesignViewer(root, options = {}) {
       else scope = { kind: 'sections' };
     }
     active = { project, design, shown, scope };
+    if (want.owner) owner = { id: want.owner.id, origin: want.owner.origin, project_id: project.id, design_id: design.id, ids: want.owner.ids ? [...want.owner.ids] : null };
+    else if (owner && (owner.project_id !== project.id || owner.design_id !== design.id ||
+      (scope.kind === 'set' && owner.ids?.join(',') !== scope.ids.join(',')))) owner = null;
+    if (!owner) owner = addressOwner();
     const current = screen && shown.nodes.some(node => node.type === 'screen' && node.view === screen.view) ? screen.view : undefined;
     renderMode();
     if (scope.kind === 'sections') {
@@ -500,7 +515,7 @@ function createDesignViewer(root, options = {}) {
     const { project, design } = getDesignTarget(catalog.projects, { project_id: review.project_id, design_id: review.design_id });
     const ids = review.screens.map(screen => screen.view_id);
     if (!design || !setDesign(design, ids, phone())) { reviews.openQuestion(review.id); return; }
-    openDesign(project, design, null, null, true, { set: { ids, review: review.id, origin: 'tile' } });
+    openDesign(project, design, null, null, true, { set: { ids }, owner: { id: review.id, origin: 'tile', ids } });
   }
 
   // The answer bar belongs to a set whose review is known, and to that set only: anywhere else it leaves,
@@ -517,13 +532,13 @@ function createDesignViewer(root, options = {}) {
     if (answerBar) answerSet = set;
     else if (set && review) {
       answerSet = set;
-      const id = review.id;
+      const id = review.id, origin = owner.origin;
       answerBar = reviews.mountBar(answer, id, {
-        origin: set.scope.origin,
+        origin,
         changedAt: () => answerSet?.design.changed_at,
         openQuestion: () => reviews.openQuestion(id),
         // After the receipt: a set opened from the Questions card closes with its question; any other returns Home.
-        done: () => { if (answerSet && active === answerSet && answerSet.scope.origin !== 'card') goHome(); },
+        done: () => { if (answerSet && active === answerSet && origin !== 'card') goHome(); },
       });
     }
     const shown = !!answerBar;
@@ -541,10 +556,16 @@ function createDesignViewer(root, options = {}) {
     answer.hidden = true;
   }
 
-  // The open questions changed: Home's row, and the crumb, title and bar of a set.
+  // The open questions changed: Home's row, and the crumb, title and bar of a set. A set from an address
+  // with no owner yet takes the review that now matches it.
   function reviewsChanged() {
     if (!lifetime) return;
-    if (active?.scope.kind === 'set') { renderMode(); paintAnswer(); return; }
+    if (active?.scope.kind === 'set') {
+      if (!owner && (owner = addressOwner())) navigate(canvas?.snapshot().current);
+      renderMode();
+      paintAnswer();
+      return;
+    }
     if (active || !catalog) return;
     const shown = JSON.stringify(openReviews().map(review => [review.id, review.title, review.screens.length]));
     if (shown !== reviewRow) renderHome();
@@ -557,8 +578,8 @@ function createDesignViewer(root, options = {}) {
       home.scrollTop = 0;
     }
     dropAnswer();
-    active = null;
-    requestedTarget = requestedContext = undefined;
+    active = owner = null;
+    requestedTarget = undefined;
     projectFilter = project;
     notice = missing ? 'This design is no longer available.' : '';
     renderMode();
@@ -587,7 +608,7 @@ function createDesignViewer(root, options = {}) {
     const scope = active.scope;
     const snapshot = canvas?.snapshot() ?? null;
     const screen = snapshot && pending.design.nodes.find(node => node.type === 'screen' && node.view === snapshot.current);
-    const want = scope.kind === 'set' ? { set: { ids: scope.ids, review: scope.review, origin: scope.origin } }
+    const want = scope.kind === 'set' ? { set: { ids: scope.ids } }
       : scope.kind === 'section' ? { section: scope.section.title } : { whole: scope.whole };
     openDesign(pending.project, pending.design, scope.kind === 'sections' ? null : screen, snapshot, true, want);
   }
@@ -613,9 +634,7 @@ function createDesignViewer(root, options = {}) {
       failed = false;
       if (requestedTarget) {
         const found = getDesignTarget(catalog.projects, requestedTarget);
-        // A set opened from a question card belongs to that question; one from an address to the review it matches.
-        const review = requestedContext?.review ?? null;
-        const want = requestedTarget.view_ids ? { set: { ids: requestedTarget.view_ids, review, origin: review ? 'card' : 'address' } } : {};
+        const want = requestedTarget.view_ids ? { set: { ids: requestedTarget.view_ids } } : {};
         if (found.design) openDesign(found.project, found.design, found.screen, null, true, want);
         else goHome(undefined, true);
       } else if (active?.scope.kind === 'sections') {
@@ -655,7 +674,7 @@ function createDesignViewer(root, options = {}) {
     if (scope?.kind === 'set' && scope.phone !== phone()) {
       const snapshot = canvas?.snapshot();
       const screen = snapshot?.current ? boardScreens(active.design).find(node => node.view === snapshot.current) : null;
-      openDesign(active.project, active.design, screen, null, false, { set: { ids: scope.ids, review: scope.review, origin: scope.origin } });
+      openDesign(active.project, active.design, screen, null, false, { set: { ids: scope.ids } });
       return;
     }
     if ((scope?.kind === 'sections' || scope?.kind === 'section') && !phone()) {
@@ -693,14 +712,19 @@ function createDesignViewer(root, options = {}) {
     return canvas?.handleKey(event.key) ?? false;
   }
 
-  // `context.review` is the question a set was opened from, by the Questions card.
+  // `context` is the owner a question card opens Design with: { review, origin = 'card', view_ids = the target's }.
   function open(target = null, context = null) {
     close();
     lifetime = new window.AbortController();
     const signal = lifetime.signal;
     root.dataset.designView = options.embedded ? 'embed' : 'workspace';
     requestedTarget = target;
-    requestedContext = context;
+    // Opened from a question card, Design belongs to that question from now; from an address, to the review
+    // its set matches once it shows.
+    owner = context?.review && target ? {
+      id: context.review, origin: context.origin ?? 'card', project_id: target.project_id, design_id: target.design_id,
+      ids: context.view_ids ? [...context.view_ids] : target.view_ids ? [...target.view_ids] : null,
+    } : null;
     if (reviews) unsubscribeReviews = reviews.subscribe(reviewsChanged);
     seen = readSeen();
     clearSearch();
@@ -752,7 +776,7 @@ function createDesignViewer(root, options = {}) {
     dropAnswer();
     sectionList.replaceChildren();
     reviewRow = '';
-    active = catalog = homeData = etag = requestedTarget = requestedContext = null;
+    active = owner = catalog = homeData = etag = requestedTarget = null;
     failed = false;
     notice = '';
     clearSearch();
@@ -762,7 +786,7 @@ function createDesignViewer(root, options = {}) {
     setPull(0);
   }
 
-  return { open, close, refresh, handleKey };
+  return { open, close, refresh, handleKey, owner: () => owner && { ...owner, ids: owner.ids && [...owner.ids] } };
 }
 
 module.exports = { createDesignViewer, relativeTime };

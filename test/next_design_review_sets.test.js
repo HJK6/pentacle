@@ -339,7 +339,7 @@ test('a tile opens its set with its bar and no Questions card; a tile leaves whe
   await ui.open();
   ui.$('.design-review-tile[data-question="q1"]').click();
   assert.deepEqual(ui.shown(), ['s1', 's2'], 'stale or not, the screens still on the board');
-  assert.deepEqual(ui.handled.at(-1), { ...big, view_ids: ['s1', 'gone', 's2'] });
+  assert.deepEqual(ui.handled.at(-1), { ...big, view_ids: ['s1', 'gone', 's2'], owner: { id: 'q1', origin: 'tile', ...big, ids: ['s1', 'gone', 's2'] } });
   assert.deepEqual(fake.opened, []);
   assert.equal(ui.$('.design-answer').hidden, false);
   assert.equal(ui.$('.fake-bar').dataset.question, 'q1');
@@ -463,18 +463,18 @@ function reviewNotice(id, ids, { created_at = '2026-12-17T09:00:00Z', current = 
 
 // The workspace page in jsdom: the Questions card beside Design, wired as the entry wires them. What Design
 // shows is what it was asked to open until it navigates, then where it navigated, as the entry's slot is.
-function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, changed_at, mic } = {}) {
+function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, changed_at, mic, others = {}, receiptMs = RECEIPT } = {}) {
   const window = dom(width);
   const { document } = window;
   const calls = [], closed = [];
   let control = null, ui = null, shown = null;
   const bridge = {
     open: (target, context) => { shown = target; void ui.open(target, context); },
-    showing: () => shown,
+    showing: () => { const owner = ui.view.owner(); return shown && (owner ? { ...shown, owner } : shown); },
     close: () => { closed.push(Date.now()); shown = null; ui.view.close(); },
   };
   control = createQuestions({
-    document, notifications, receiptMs: RECEIPT, storage: null, sessions, design: bridge,
+    document, notifications, receiptMs, storage: null, sessions, design: bridge,
     dictation: mic ?? { supported: () => false, cancel: async () => {} },
     cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; }, chatFetchBlob: async () => ({ ok: true, content_b64: 'AAAA' }), ...cc },
   });
@@ -486,10 +486,10 @@ function workspace(t, notifications, { width = 1440, sessions = [], cc = {}, cha
     mountBar: (host, id, handlers) => control.mountDesignAnswer(host, id, handlers),
     openQuestion: id => control.showQuestion(id),
   };
-  ui = viewer(t, { window, reviews, onNavigate: target => { shown = target; control.designMoved?.(target); } });
+  ui = viewer(t, { window, reviews, onNavigate: target => { shown = target && { ...target }; if (shown) delete shown.owner; } });
   t.after(() => control.dispose());
   // The board last changed before the reviews were asked, unless a test says otherwise.
-  const boards = { big: board({ changed_at: changed_at ?? '2026-12-17T08:00:00Z' }) };
+  const boards = { big: board({ changed_at: changed_at ?? '2026-12-17T08:00:00Z' }), ...others };
   const respond = () => ui.respond(catalog(boards));
   const card = selector => document.getElementById('card').querySelector(selector);
   const type = (element, value) => { element.value = value; element.dispatchEvent(new window.Event('input', { bubbles: true })); };
@@ -766,25 +766,79 @@ test('a card step never rebinds another review\'s set: card A, Back, tile B on t
   assert.deepEqual(w.calls.map(call => call[0]), ['notice-b']);
 });
 
-test('a set opened from the card belongs to it only while shown: after Whole board, answering on the card leaves Design open', async t => {
+test('a Design opened from the card closes with its question after Whole board, and not after Home', async t => {
+  const whole = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+  whole.card('.nq-row[data-question-id="a"]').click();
+  whole.respond();
+  whole.card('.nq-shot').click();
+  await flush(12);
+  whole.ui.$('.design-whole').click();
+  assert.equal(whole.ui.$('.design-answer').hidden, true, 'no bar off the set');
+  assert.equal(whole.bridge.showing().owner.id, 'a', 'the card still owns the board');
+  whole.card('.nq-approve').click();
+  await flush();
+  assert.equal(whole.closed.length, 1);
+
+  const home = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+  home.card('.nq-row[data-question-id="a"]').click();
+  home.respond();
+  home.card('.nq-shot').click();
+  await flush(12);
+  home.ui.$('.design-board-bar [aria-label="Back"]').click();
+  home.card('.nq-approve').click();
+  await flush();
+  assert.equal(home.closed.length, 0);
+});
+
+test('identical screens: tile B stays B\'s when card A steps, and B leaving never hands the set to A', async t => {
+  const a = reviewNotice('a', ['s1', 's2']), b = reviewNotice('b', ['s1', 's2']);
+  const w = workspace(t, [a, b]);
+  w.card('.nq-row[data-question-id="a"]').click();
+  w.respond();
+  w.card('.nq-shot').click();
+  await flush(12);
+  w.ui.$('.design-board-bar [aria-label="Back"]').click();
+  w.ui.$('.design-review-tile[data-question="b"]').click();
+  assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'b');
+  const opened = w.ui.handled.length;
+  w.respond();
+  w.card('.nq-nav-button[aria-label="Next screen"]').click();
+  await flush(12);
+  assert.equal(w.ui.handled.length, opened, 'the step leaves Design as it is');
+  assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'b');
+  assert.equal(w.bridge.showing().owner.origin, 'tile');
+  w.control.update({ notifications: [a] });
+  await flush();
+  assert.equal(w.ui.$('.design-answer').hidden, true, 'B answered elsewhere: no bar, and not A\'s');
+  assert.equal(w.ui.$('.design-project-crumb').hidden, true);
+  assert.equal(w.calls.length, 0);
+});
+
+test('the card owns the Design it opens before the board has loaded: answering then closes it', async t => {
+  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
+  w.card('.nq-row[data-question-id="a"]').click();
+  w.card('.nq-shot').click();
+  await flush(12);
+  assert.equal(w.ui.$('.design-board').hidden, true, 'the catalog has not answered');
+  assert.equal(w.bridge.showing().owner.id, 'a');
+  w.card('.nq-approve').click();
+  await flush();
+  assert.equal(w.closed.length, 1);
+});
+
+test('the card that owns Design steps it and keeps owning it', async t => {
   const w = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
   w.card('.nq-row[data-question-id="a"]').click();
   w.respond();
   w.card('.nq-shot').click();
   await flush(12);
-  w.ui.$('.design-whole').click();
-  w.card('.nq-approve').click();
-  await flush();
-  assert.equal(w.closed.length, 0);
-  assert.equal(w.ui.shown().length, 30);
-});
-
-test('a card opened with a set that is not its own screens knows no review from it', async t => {
-  const w = workspace(t, [reviewNotice('a', ['s1', 's2'])]);
   w.respond();
-  await w.ui.open({ ...big, view_ids: ['s3', 's4'] }, { review: 'a' });
-  assert.equal(w.ui.$('.design-answer').hidden, true);
-  assert.equal(w.ui.$('.design-board-title').textContent, 'Big board');
+  w.card('.nq-nav-button[aria-label="Next screen"]').click();
+  await flush(12);
+  assert.deepEqual(w.ui.handled.at(-1), {
+    ...big, view_id: 's2', view_ids: ['s1', 's2'], owner: { id: 'a', origin: 'card', ...big, ids: ['s1', 's2'] },
+  });
+  assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'a');
 });
 
 test('Show on a newer board refreshes the bar: a later date stops the approval, and an approval still returns Home', async t => {
@@ -916,3 +970,72 @@ test('a set opened from the card on the phone layout: one receipt, then Design c
   assert.equal(w.card('.next-question-sent-label'), null, 'no second receipt');
   assert.equal(w.card('.nq-page').dataset.questionId, 'q2');
 });
+
+// One table over who opened the set, where the reader went, and where the question was answered: the bar's
+// question, whether Design closes, and the bar's receipt. Its receipt is long enough to be seen on a busy host.
+const TABLE_RECEIPT = 300;
+const ORIGINS = ['card', 'tile', 'address'];
+const EXITS = ['stay', 'whole', 'home', 'other tile', 'other board', 'show'];
+const SOURCES = ['bar', 'card', 'elsewhere'];
+const expectedBar = exit => (exit === 'stay' || exit === 'show' ? 'a' : exit === 'other tile' ? 'b' : undefined);
+const expectedClose = (origin, exit) => origin === 'card' && ['stay', 'whole', 'show'].includes(exit);
+
+for (const origin of ORIGINS) {
+  for (const exit of EXITS) {
+    test(`ownership: opened from ${origin}, ${exit}, answered on the bar, the card or elsewhere`, async t => {
+      for (const source of SOURCES) {
+        if (source === 'bar' && expectedBar(exit) !== 'a') continue;
+        const a = reviewNotice('a', ['s1', 's2']), b = reviewNotice('b', ['s3', 's4']);
+        const others = { other: board({ count: 4, sections: 1, changed_at: '2026-12-17T07:00:00Z' }) };
+        const w = workspace(t, [a, b], { others, receiptMs: TABLE_RECEIPT });
+        const label = `${origin} / ${exit} / ${source}`;
+        if (origin === 'card') {
+          w.card('.nq-row[data-question-id="a"]').click();
+          w.respond();
+          w.card('.nq-shot').click();
+          await flush(12);
+        } else if (origin === 'tile') {
+          w.respond();
+          await w.ui.open();
+          w.ui.$('.design-review-tile[data-question="a"]').click();
+        } else {
+          w.respond();
+          await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
+        }
+        assert.equal(w.bar('.design-answer-bar')?.dataset.questionId, 'a', label + ': opened');
+        if (exit === 'whole') w.ui.$('.design-whole').click();
+        if (['home', 'other tile', 'other board'].includes(exit)) w.ui.$('.design-board-bar [aria-label="Back"]').click();
+        if (exit === 'other tile') w.ui.$('.design-review-tile[data-question="b"]').click();
+        if (exit === 'other board') w.ui.$('.design-tile[aria-label="Board other"]').click();
+        if (exit === 'show') {
+          w.ui.respond(catalog({ big: board({ changed_at: '2026-12-17T08:30:00Z' }), ...others }, 2), '2');
+          await w.ui.view.refresh();
+          w.ui.$('[aria-label="Show new version"]').click();
+          await flush();
+        }
+        await flush();
+        assert.equal(w.bar('.design-answer-bar')?.dataset.questionId, expectedBar(exit), label + ': bar');
+        if (source === 'bar') {
+          w.bar('.design-answer-approve').click();
+          await flush();
+          assert.equal(w.bar('.design-answer-bar').dataset.view, 'receipt', label + ': the bar\'s receipt');
+        } else if (source === 'card') {
+          w.control.showQuestion('a');
+          w.card('.nq-approve').click();
+          await flush();
+          if (expectedBar(exit) === 'a' && !expectedClose(origin, exit)) assert.equal(w.ui.$('.design-answer').hidden, true, label + ': no bar receipt');
+        } else {
+          if (origin === 'card') w.control.showQuestion('a');
+          w.control.update({ notifications: [b] });
+          await flush();
+        }
+        await sleep(TABLE_RECEIPT + 50);
+        await flush();
+        assert.equal(w.closed.length, expectedClose(origin, exit) ? 1 : 0, label + ': close');
+        assert.deepEqual(w.calls.map(call => call[0]), source === 'elsewhere' ? [] : ['notice-a'], label + ': answered once');
+        if (source === 'bar' && origin !== 'card') assert.equal(w.ui.$('.design-home').hidden, false, label + ': Home after the receipt');
+        if (exit === 'other tile') assert.equal(w.bar('.design-answer-bar')?.dataset.questionId, 'b', label + ': B keeps its bar');
+      }
+    });
+  }
+}

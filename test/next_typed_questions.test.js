@@ -613,12 +613,18 @@ test('pictures are read once per blob and a failed read leaves the card answerab
 });
 
 // ---------------------------------------------------------------- the review card
+// Design as the viewer reports it: what it shows and the review that owns it, made by an explicit open.
 function design() {
   const calls = { open: [], context: [], close: 0 };
   let shown = null;
   return {
     calls,
-    open: (target, context) => { calls.open.push(target); calls.context.push(context); shown = target; },
+    open: (target, context) => {
+      calls.open.push(target);
+      calls.context.push(context);
+      const owner = context?.review ? { id: context.review, origin: context.origin ?? 'card', project_id: target.project_id, design_id: target.design_id, ids: context.view_ids ?? target.view_ids ?? null } : null;
+      shown = owner ? { ...target, owner } : target;
+    },
     showing: () => shown,
     close: () => { calls.close += 1; shown = null; },
     navigate: target => { shown = target; },
@@ -676,6 +682,7 @@ test('clicking the picture opens that screen in Design beside the card; stepping
   s.$$('.nq-nav-button')[1].click();
   assert.equal(bridge.calls.open.at(-1).view_id, design.screens[2].view_id);
   assert.deepEqual(bridge.calls.open.at(-1).view_ids, set, 'stepping keeps the set');
+  assert.deepEqual(bridge.calls.context.at(-1), { review: item.question.question_id, origin: 'card', view_ids: set }, 'and its owner');
   bridge.navigate({ project_id: 'other', design_id: 'board' });
   const before = bridge.calls.open.length;
   s.$$('.nq-nav-button')[1].click();
