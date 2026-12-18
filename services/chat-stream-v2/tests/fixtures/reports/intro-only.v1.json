@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "columns": [
+            "Measure",
+            "Value",
+            "Change"
+          ],
+          "id": "totals",
+          "rows": [
+            [
+              [
+                "Jobs"
+              ],
+              [
+                "42"
+              ],
+              [
+                "+2"
+              ]
+            ]
+          ],
+          "type": "table"
+        }
+      ],
+      "id": "intro",
+      "status": "reference",
+      "title": "Overview"
+    }
+  ],
+  "title": "Capacity"
+}
