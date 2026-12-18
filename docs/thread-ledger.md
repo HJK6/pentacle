@@ -22,8 +22,8 @@ The optional request ID lets you retry an open after losing its response.
 Use the returned ID in `thread:<thread-id>` when classifying an input,
 publishing a reply or correcting a subject. Keep `idea` on a new idea.
 One message can carry several thread tags alongside goals, lanes,
-`management`, `idea` and `issue`. Thread tags leave placement, delivery
-and goal and lane briefs unchanged.
+`management`, `idea` and `issue`. Thread tags leave goal and lane briefs unchanged.
+Delivery and reply duty depend on the lead settings below.
 
 ```sh
 agent-orch thread-ledger tag add --subject operator_message:<input-id> --tag thread:<thread-id>
@@ -78,8 +78,9 @@ agent-orch thread-ledger thread lead clear <thread-id>
 `show` returns `lead` with `stream_id` and `generation`, or null, and a
 `lead_qualifies` flag. A lead qualifies while its recorded generation is open
 and active. The lead can use `show` and `timeline --thread` for that thread.
-The assignment grants no list, write, delivery or posting rights. An advisor
-who leads a thread keeps the advisor's reads.
+Posting requires the setting below. The assignment grants no access to the
+thread list or registry changes. An advisor who leads a thread keeps the
+advisor's reads.
 
 Use `--full` with a thread timeline to read operator messages and chat replies
 with line breaks intact. All thread readers can use it. The daemon reads
@@ -121,6 +122,218 @@ disabled, check `show` after reenabling and assign the successor explicitly.
 | `thread_lead_successor_conflict` | Handoff stopped because the successor holds another thread. The earlier seat keeps its lead. |
 | `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command repairs it. Turn off the `thread` kind to let handoffs and transfers run again, and report the damaged thread. |
 | `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
+
+### Deliver messages to a thread lead
+
+Enable the `thread` kind in `thread.tags.kinds` first. Start in observation
+mode and check `delivery` on the thread before enabling copies.
+
+```sh
+agent-orch thread-ledger setting set thread.delivery.lead.mode observe
+agent-orch thread-ledger thread show <thread-id> --json
+agent-orch thread-ledger setting set thread.delivery.lead.mode on
+```
+
+The default mode is `off`. With either the kind disabled or the mode off,
+filing records no delivery decision. In `observe`, eligible messages get
+`observe_only`. In `on`, the lead gets a copy with the thread ID and title,
+message ID, send time, attachment count and full original text. Attachments
+stay on the original message. The assistant receives the direct dispatch.
+The copy states whether the assistant or the lead answers. The current
+assignment and the recorded duty control who can reply.
+
+The ledger decides once per operator message when it first gets tags,
+including through a reply, a manual addition or recovered filing. It uses
+the complete tag set at the end of that write and the lead and settings
+then in effect. Exactly one live thread tag must remain. Any previous tag
+history, even retired tags or `none`, precludes a new decision. A correction,
+a new lead, a rebuild or enabling delivery never sends old messages.
+
+`thread show` returns the latest decision in insertion order. A refusal
+shows the first applicable reason.
+
+| Reason | Meaning |
+| --- | --- |
+| `not_ordinary` | The input is outside the ordinary direct operator route, for example voice context. |
+| `thread_unregistered` | The ID has a decision but no registered thread. |
+| `thread_not_open` | The thread is parked or finished. |
+| `no_lead` | No lead is assigned. |
+| `lead_not_live` | The assigned seat or its recorded generation is inactive. |
+| `already_answered` | A final answer or result exists. An acknowledgement alone still permits a copy. |
+| `no_row` | No subscription row selected the lead. |
+| `observe_only` | The message qualified during observation. |
+
+An admission retains its original recipient, generation and notice ID in
+`v2_thread_lead_deliveries`. The `copy` field follows the current outbox
+recipient and generation. Its state is `queued`, `proof_pending`, `landed`,
+`unproved` after the proof deadline, or `failed` with a reason. The audit
+pairs the `thread_lead` delivery with its admission separately from the
+direct dispatch.
+
+A queued copy survives switching delivery off. A replacement alone leaves
+the original recipient in place. Handoff and host transfer move an
+unattempted copy only when the successor holds that thread at the exact
+generation during the custody write. Otherwise it ends with
+`lead_did_not_follow`. A closed or stale seat fails with `unknown_session`.
+Neither failure sends a delivery outcome to a replacement seat. Ordinary
+delivery outcomes and genuine proof timeouts retain their usual handling.
+Handoff leaves claimed copies with the original seat. An unresolved attempt
+or claim blocks host transfer commit. The daemon never resends a copy
+awaiting proof.
+
+### Post as the lead
+
+With the `thread` kind enabled, the operator or front desk can turn on
+posting. The default is `off`. Run the post commands from the assigned seat.
+
+```sh
+agent-orch thread-ledger setting set thread.lead.publish.mode post
+agent-orch thread-ledger thread post <thread-id> --key first --message "The draft is ready."
+agent-orch thread-ledger thread post <thread-id> --key progress --message "Checking the draft." --status
+```
+
+Each post adds one assistant line to the chat and one entry on the thread
+timeline. It sends no input or notification to the front desk and no push.
+The event carries the lead in `raw.actor_stream_id`, the seat and generation
+in `raw.published_by` and the thread's `id` and current `title` in `raw.thread`.
+
+Supply a string thread ID, a key of one to 120 characters without whitespace,
+a nonempty message and optionally a boolean `status`. The command returns
+`publication_key`, `event_id` and `duplicate`. To retry, use the same key, text
+and kind on the same thread. The daemon checks the current assignment again,
+then broadcasts the original event with its original title and ID. The
+preview and timeline stay unchanged. A new lead must choose a fresh key.
+
+After transport authentication, the first applicable refusal wins in this order.
+
+| Refusal | Meaning |
+| --- | --- |
+| `thread_disabled` | The thread kind is disabled. |
+| `thread_lead_publish_off` | Lead posting is off. |
+| `thread_post_invalid` | The named field is missing, invalid or extra. |
+| `thread_unregistered`, `thread_not_open` | The thread is unknown in this chat, parked or finished. |
+| `thread_lead_unverified` | The verified seat and generation must be the current active lead. |
+| `thread_post_conflict` | The publication key already belongs to a different writer, generation, text or kind. |
+
+Keys are stored as `thread-post:<thread-id>:<key>` in the shared publication
+table. A front desk note can occupy the same key. Strict publication ignores
+lead text when comparing a new front desk note, even after posting is disabled.
+Front desk notes remain subject to the text check under every key.
+
+Run `agent-orch thread-ledger setting set thread.lead.publish.mode off` to stop
+new posts and retries while keeping existing lines.
+
+### Answer a delegated message
+
+Enable the `thread` kind and lead delivery, then set the publication mode.
+
+```sh
+agent-orch thread-ledger setting set thread.delivery.lead.mode on
+agent-orch thread-ledger setting set thread.lead.publish.mode reply
+agent-orch thread-ledger thread show <thread-id>
+```
+
+The default publication mode `off` disables posts and replies. The `post`
+mode allows posts alone. The `reply` mode allows both. Disabling the
+`thread` kind blocks both commands in every mode.
+
+Only a new copy admitted during the assistant's first classification can give the
+lead the duty to answer. The decision records `duty=lead` or `duty=assistant`.
+For the assistant it records the first applicable reason. The copy uses the
+primary display name from `PENTACLE_ASSISTANT_COMPOSITE_TITLE`, falling
+back to “The assistant” when unset or blank. The same name appears in
+the lead's return instructions.
+
+| Reason | Why the assistant answers |
+| --- | --- |
+| `mode` | The publication mode is not `reply`. |
+| `not_classified` | The tags came from another path, including deferred filing. |
+| `not_enforced` | First-reply enforcement or strict publication is off. |
+| `already_handled` | The dispatch has a publication or a no-reply notice. |
+| `late` | The message landed at least 120 seconds ago or the landing time is unknown. |
+
+The assistant's classification receipt covers every submitted message. The
+`delegated` list identifies each message removed from the assistant's pass and its
+thread and lead. An empty pass is final. Delegated messages stay out of
+the assistant's pending inputs, batches, heartbeat reminders and turn-end actions.
+Until a return, even after a lead's final, the assistant's attempt to include one
+in a reply fails with `thread_lead_holds_reply`.
+
+Turn processing reads the internal `turn_reply` field on the existing route.
+Admission and return project it in the same transaction as their source records.
+To reconstruct it on a retained route, match the stream and input identity
+to the delivery's stream and message ID. Leave the field absent unless duty
+is `lead`. For that duty, use `returned` if a return exists for the same pair
+and `held` otherwise. A timeline rebuild leaves these records intact.
+
+Read `held` in `thread show` when taking over a thread. It lists messages
+oldest first, even while a copy is queued. Acknowledge or answer within
+60 seconds of **receiving** the message. Run one command per message from
+the current lead seat. An acknowledgement is optional.
+
+```sh
+agent-orch thread-ledger thread reply <message-id> --ack --message "Checking the delivery log."
+agent-orch thread-ledger thread reply <message-id> --final --message "The delivery landed."
+```
+
+After transport authentication the daemon checks these conditions in order
+inside the publication transaction. Retries go through the same checks.
+
+| Refusal | Meaning |
+| --- | --- |
+| `thread_disabled` | The thread kind is off. |
+| `thread_lead_publish_off` | The mode is not `reply` or strict publication is off. |
+| `thread_reply_invalid` | Supply a string message ID, one state and nonempty text only. |
+| `thread_reply_not_delegated` | No admission gave this message to a lead. |
+| `thread_lead_unverified` | The verified seat and generation must currently lead the open thread. |
+| `thread_reply_returned` | The assistant has the duty again. The error includes the reason. |
+| `thread_reply_route_failed` | The route is no longer landed. |
+| `thread_reply_retagged` | The original thread must be the message's only live thread tag. |
+| `thread_reply_conflict`, `thread_reply_already_answered` | The key has different content or authorship, or a final preceded the attempted acknowledgement. |
+
+The daemon derives the keys `publish:<dispatch>:ack` and `publish:<dispatch>`.
+An identical retry by the same seat generation returns the original event
+and title without another timeline entry, preview update or push. A new
+reply records the lead and thread as a post does and inherits the message's
+tags. The first reply records the classified tag digest. Only a new final
+calls the reply push hook when one is configured.
+
+### Return a message to the assistant
+
+On each periodic check with the ledger available, unfinished landed
+messages return for the first applicable reason in this order.
+
+1. The thread kind is disabled (`kind_off`).
+2. The publication mode has left `reply` (`mode_off`).
+3. Strict publication is disabled (`strict_off`).
+4. The message's thread tag no longer matches (`retagged`).
+5. The thread is parked or finished (`thread_not_open`).
+6. The thread lacks a qualifying lead (`no_lead`).
+7. The lead has been silent for 300 seconds since **landing** (`lead_silent`).
+
+Acknowledging removes the silence deadline. Changing the lead transfers
+the right to finish. A queued copy, failed copy or change in first-reply
+enforcement does not by itself return a message. While the ledger is
+unavailable, held messages wait for recovery.
+
+A return is permanent. The daemon records it in `v2_thread_lead_returns`
+and queues one `thread_lead_return:<dispatch>` notice with the full text
+to the generation responsible for the route. The assistant's reply ends an
+undelivered notice. Read `returned` in `thread show` for unfinished returns.
+
+- With no acknowledgement, follow the notice's `pending-replies` command.
+  Complete any earlier pass first. If the oldest pending input was returned,
+  use the printed `classify:<dispatch>:returned` request ID. Classify with
+  enabled tags, then use the reply set for the first reply. When enforcement
+  is off, follow the direct commands in the notice.
+- After either writer acknowledges, send only the final, without a reply set
+  selector. Supply an enabled tag when tags are required. Find the dispatch
+  in the return notice after a lead acknowledgement or in `finals_open_passes`
+  after the assistant's own acknowledgement.
+
+A host transfer carries held routes without delivering the input again.
+Closing the assistant's seat without transferring custody fails the route and ends
+any undelivered return. The lead can still use `thread post` if enabled.
 
 ## Publish and correct tags
 
@@ -485,6 +698,35 @@ export the current managed desk rows in the previous JSON format so those
 edits remain effective. Before rolling forward again, clear the migration
 marker and the superseded managed desk table rows in the same maintenance
 transaction so the daemon migrates the restored preferences.
+
+### Roll back lead subscriptions
+
+Startup widens the subscription table once under
+`thread_subscriptions_table_v2`. It adds one default `thread_lead` row for
+`operator_message` with selector `any`, empty detail and immediate timing.
+The `thread` selector is reserved. The subscription commands expose the
+default in the list and leave the editable selectors unchanged.
+
+Set `thread.lead.publish.mode` to `post` to stop delegation and lead replies
+or `off` to stop posts too. Set `thread.delivery.lead.mode` to `off` to stop
+new copies. Before downgrading, let the running ledger return all unfinished
+landed delegations and verify that no held messages remain. For a binary
+rollback to the preceding release, wait until every lead copy and every
+return notice has landed or ended. An earlier worker cannot enforce the
+generation check for returns. Stop the daemon and hold exclusive writer
+custody. From the candidate's `services/chat-stream-v2` directory run the
+following command with the database path and a new private export path.
+
+```sh
+python3 -m deploy.packet.subscription_rows downgrade /path/to/sessions.db /path/to/lead-rows.json
+```
+
+The command checks for unsettled copies and return notices under the
+writer lock. If any remain it refuses before creating the export. Otherwise
+it exports the lead rows and restores the earlier limits in one transaction.
+It keeps the other rows and their order, cutoffs, lane pins, the first migration's saved values
+and all delivery history. Start the earlier daemon only after success.
+Starting the newer daemon again reinstalls one default lead row.
 
 ## Delivery shadow
 

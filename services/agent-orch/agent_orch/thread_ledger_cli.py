@@ -8,11 +8,11 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
     "request", "rows.list", "rows.set", "rows.remove",
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list",
-    "thread.lead.set", "thread.lead.clear",
+    "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
           "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
-          "blocked", "thread", "thread_id", "title", "request_id", "state", "full")
+          "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status")
 
 
 def _after_key(value):
@@ -72,6 +72,17 @@ def register(subparsers, handler):
         command.add_argument("thread_id")
         if action == "rename":
             command.add_argument("--title", required=True, help="One plain line")
+    reply = verb(threads, "reply", "Answer a delegated operator message", "thread.reply")
+    reply.add_argument("message_id")
+    state = reply.add_mutually_exclusive_group(required=True)
+    state.add_argument("--ack", dest="state", action="store_const", const="acknowledged")
+    state.add_argument("--final", dest="state", action="store_const", const="final")
+    reply.add_argument("--message", required=True)
+    post = verb(threads, "post", "Post to the assistant chat as this thread's lead", "thread.post")
+    post.add_argument("thread_id")
+    post.add_argument("--key", required=True, help="Retry key for this thread, 1 to 120 characters without whitespace")
+    post.add_argument("--message", required=True, help="Text to post")
+    post.add_argument("--status", action="store_true", default=None, help="Post a status line")
     leads = threads.add_parser("lead", help="Manage a thread's lead").add_subparsers(required=True)
     assign = verb(leads, "set", "Assign a seat at its current generation", "thread.lead.set")
     assign.add_argument("thread_id")

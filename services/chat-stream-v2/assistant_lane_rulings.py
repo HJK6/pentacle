@@ -20,7 +20,7 @@ import sqlite3
 import time
 import uuid
 
-UNANSWERED_AFTER_SECONDS = 300
+from thread_reply_duty import UNANSWERED_AFTER_SECONDS, landed_at, return_due
 IDLE_CHECK_SECONDS = 15.0
 from pathlib import Path
 from typing import Any
@@ -2095,13 +2095,8 @@ class AssistantLaneRulings:
                 inserted = []
                 for row in rows:
                     payload = json.loads(row["route_json"] or "{}")
-                    timings = payload.get("timings", {})
-                    stamp = timings.get("landed_at") or timings.get("delivery_recorded_at")
-                    try:
-                        landed = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
-                    except (AttributeError, TypeError, ValueError):
-                        continue
-                    if now - landed < UNANSWERED_AFTER_SECONDS:
+                    landed = landed_at(payload)
+                    if landed is None or now - landed < UNANSWERED_AFTER_SECONDS:
                         continue
                     if probe:
                         return True
@@ -2144,6 +2139,10 @@ class AssistantLaneRulings:
             await (self._mark_unanswered(periodic=True) if periodic else self._mark_unanswered())
         except Exception:
             log.exception("assistant unanswered-marker check failed; will retry")
+        try:
+            await return_due(self._composite())
+        except Exception:
+            log.exception("thread lead return check failed; will retry")
         try:
             await self._check_authority_loss()
         except Exception:

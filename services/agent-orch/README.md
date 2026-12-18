@@ -395,20 +395,29 @@ agent-orch send-file --upload-id <id> --to home:assistant --proactive
 
 ## Thread ledger
 
-Use repeatable `--tag goal:<epic-id>`, `--tag lane:<lane-id>` or
-`--tag none` with `assistant publish`, `send-file`, `send-image` and
-`send-design-link` when they publish into the assistant chat. The receipt
-returns the tags and unresolved targets. Ledger calls from a seat use its
-seat credential. An operator shell without a seat uses the operator credential.
+Use repeatable `--tag` options with `assistant publish`, `send-file`,
+`send-image` and `send-design-link` when they publish into the assistant
+chat. Choose an enabled target such as `goal:<epic-id>`, `lane:<lane-id>`
+or `thread:<thread-id>`. For `--tag none`, supply `--none-reason`.
+Ledger calls use the seat credential or, in an operator shell without a
+seat, the operator credential.
+
+Use `agent-orch thread-ledger thread show <thread-id>` to check the lead,
+message delivery and who owes a reply. A copy alone leaves the reply with
+the front desk. When enabled, the current lead can use `thread-ledger thread
+post` to start a message and `thread-ledger thread reply` to answer a
+delegated message in the assistant chat.
 
 `agent-orch thread-ledger timeline --lane <lane-id>` lists a lane's activity.
+Use `--thread <thread-id> --full` in place of `--lane` for a conversation.
 Page with `--after-key '<next_key>'`, copying `next_key` from the previous
-`--json` page; `--before <timestamp>` skips entries tied with that time.
-Use `thread-ledger tags` to read a subject's tag episodes and
-`thread-ledger tag add` or `tag remove` to correct them. See the
-[thread ledger guide](../../docs/thread-ledger.md) for settings, audit,
-rebuild and access. Use `agent-orch thread <child> --cursor <cursor>` for a
-child seat's chat history.
+`--json` page. The `--before <timestamp>` filter skips entries tied with that
+time. Use `thread-ledger tags` to read a subject's tag episodes and
+`thread-ledger tag add` or `tag remove` to correct them.
+The [thread ledger guide](../../docs/thread-ledger.md) covers commands,
+access, delivery and publication settings, audit and rebuild.
+Use `agent-orch thread <child> --cursor <cursor>` for a child seat's chat
+history.
 
 ## Saved question answers
 

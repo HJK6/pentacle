@@ -110,6 +110,18 @@ def audit(conn, since=None):
                 report(prediction["path"], "shadow_only", source, None, prediction=prediction)
     result["coverage"]["recorded"] = len(records)
 
+    # The direct operator observation is immutable. A copy has its own
+    # admission and follows the outbox's current generation through custody.
+    for item in conn.execute("""SELECT d.*,n.recipient_stream_id,
+            json_extract(n.metadata,'$.root_generation') AS generation
+        FROM v2_thread_lead_deliveries d LEFT JOIN v2_outbound_notices n USING(notice_id)
+        WHERE d.notice_id IS NOT NULL AND d.decided_at>=?""", (lower_bound,)):
+        source = ("operator_message", item["stream_id"], item["message_id"])
+        predictions[(source, item["notice_id"])] = [{
+            "path": "thread_lead", "rule": "thread_lead", "timing": "immediate",
+            "recipient": [item["recipient_stream_id"], item["generation"]],
+        }]
+
     # Retained pairs are grouped by actual path. Each batch member keeps the batch ID.
     actual_sql = """SELECT e.* FROM v2_thread_entries e WHERE e.subject_kind='delivery'
         AND e.subject_stream='' AND """ + boundary

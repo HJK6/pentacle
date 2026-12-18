@@ -196,6 +196,37 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread reply",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "reply",
+      "message-id",
+      "--final",
+      "--message",
+      "Answer"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread post",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "post",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--key",
+      "progress",
+      "--message",
+      "Progress"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread lead set",
     "argv": [
       "thread-ledger",

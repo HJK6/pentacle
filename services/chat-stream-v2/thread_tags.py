@@ -20,10 +20,12 @@ from _shared.work_goals import EPIC_ID, LANE_ID
 
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
+LEAD_PUBLISH_MODE = "thread.lead.publish.mode"
 # Turning this off drains frozen passes and restores compatibility for new input.
 ENFORCE = "thread.first_reply_enforcement"
 FILING = "thread.filing.enabled"
 DELIVERY_SHADOW = "thread.delivery.shadow.enabled"
+LEAD_MODE = "thread.delivery.lead.mode"
 REQUEST_DELIVERY = "thread.delivery.request.enabled"
 SUBSCRIPTION_DELIVERY = "thread.delivery.subscriptions.enabled"
 PARENT_REPORT_DELIVERY = "thread.delivery.parent_report.enabled"
@@ -44,8 +46,9 @@ CHECK_OFF_REASON = "fleet_check_off"
 CHECK_WITHDRAWN = (CHECK_OFF_REASON, "fleet_gap_released")
 CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
+    LEAD_PUBLISH_MODE: "off",
     REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
-    SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
+    LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
     **{name: "off" if field == "mode" else str(CHECK_KEYS[key]) for name, (key, field) in CHECK_SETTINGS.items()},
 }
@@ -195,6 +198,10 @@ def instant(value):
 def setting_value(name, value):
     if not isinstance(name, str) or name not in DEFAULTS or not isinstance(value, str):
         raise ValueError("thread_setting_invalid")
+    if name == LEAD_PUBLISH_MODE:
+        if value in {"off", "post", "reply"}:
+            return value
+        raise ValueError("thread_setting_invalid")
     if name == HEARTBEAT_IDLE:
         if re.fullmatch(r"[1-9][0-9]{0,3}", value) and int(value) <= 1440:
             return value
@@ -206,6 +213,8 @@ def setting_value(name, value):
         elif re.fullmatch(r"[1-9][0-9]{0,5}", value) and CHECK_INTERVAL_RANGE[0] <= int(value) <= CHECK_INTERVAL_RANGE[1]:
             return value
         raise ValueError("thread_setting_invalid")
+    if name == LEAD_MODE and value == "observe":
+        return value
     if name != KINDS:
         if value in {"on", "off"} or name == HEARTBEAT_MODE and value == "passive":
             return value

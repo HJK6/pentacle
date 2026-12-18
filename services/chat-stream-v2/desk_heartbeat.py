@@ -188,12 +188,13 @@ class DeskHeartbeat:
         if row is None:
             return None
         composite = self.server.assistant_composite
+        import thread_reply_duty
         candidates = []
         for route in conn.execute(
-            """SELECT dispatch_id,route_json FROM v2_assistant_composite_routes r
+            f"""SELECT dispatch_id,route_json FROM v2_assistant_composite_routes r
                WHERE stream_id=? AND routing_state='resolved' AND delivery_state='landed'
                  AND dispatch_id IS NOT NULL AND actor_stream_id LIKE 'operator:%'
-                 AND route_target=? AND route_target_generation=?
+                 AND route_target=? AND route_target_generation=? {thread_reply_duty.exclude_held(conn)}
                  AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
                                  WHERE p.stream_id=r.stream_id AND p.dispatch_id=r.dispatch_id)
                ORDER BY created_at,route_id""",

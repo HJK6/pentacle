@@ -125,7 +125,7 @@ def recipient_generation_key(kind: str) -> str | None:
     if kind in ACCOUNT_NOTICE_KINDS or kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS:
         return "recipient_generation"
     if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
-                "thread_delivery", "error_alert"}:
+                "thread_delivery", "thread_lead_return", "error_alert"}:
         return "root_generation"
     if kind == "spawn_delivery_failed":
         return "parent_generation"
@@ -153,7 +153,8 @@ _PRODUCER = ("producer_stream_id", "producer_session_generation")
 # Kinds a handoff never readdresses: an answer belongs to its asking generation
 # (notifications store owner of record); a cap reminder and a revoked screen
 # lease are about that seat itself.
-HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder", "screen_lease_revoked"})
+HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder", "screen_lease_revoked",
+                          "thread_lead_return"})
 # Delivery forwards these fences only when present (legacy rows lack them).
 _OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
 # Fences only the kind's registered guard checks; delivery forwards no wire field for them.
@@ -581,7 +582,8 @@ class OutboundNoticeQueue:
                 message["_tracking_input_token"] = TRACKING_INPUT_TOKEN
                 if metadata.get("goal_tracking"):
                     message["_tracking_goal_notice"] = True
-            if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription", "thread_delivery"}:
+            if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
+                        "thread_delivery", "thread_lead_return"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
                 message["_notification_answer_generation"] = metadata["root_generation"]

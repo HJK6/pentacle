@@ -466,6 +466,7 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
     # unchanged. The journal explains every exact-generation substitution.
     from work_owed import move_disposition_custody_conn
     from thread_leads import follow_seat
+    from thread_lead_delivery import may_move
     move_disposition_custody_conn(conn, sid, gen, target, tgen)
     follow_seat(conn, sid, gen, target, tgen)
     for key,gkey in (('bound_stream_id','bound_generation'),('visible_chat_stream_id','visible_chat_generation')):
@@ -507,7 +508,11 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
     # resolver/projection; watch facts use the exact transferred owner above.
     for notice in conn.execute('SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=? AND delivered_at IS NULL AND terminal_at IS NULL',(sid,)).fetchall():
         metadata=json.loads(notice['metadata'] or '{}')
+        if notice['kind']=='thread_lead_return':
+            # Return notices move only with a route carried below.
+            continue
         if metadata.get('owner_generation') not in (None,gen): continue
+        if not may_move(conn,notice,metadata,gen,target,tgen): continue
         for key in ('owner_generation','authority_generation','root_generation'):
             if metadata.get(key)==gen: metadata[key]=tgen
         if (metadata.get('producer_stream_id'),metadata.get('producer_session_generation')) == (sid,gen):
@@ -529,11 +534,12 @@ def _readdress(conn,notice,target,metadata):
 
 # Unclaimed and without attempt evidence: no claim, attempt, tell row (including a
 # pre-input receipt), pending managed proof or proof binding, even after a reset.
-_HANDOFF_CANDIDATES = """SELECT * FROM v2_outbound_notices n WHERE recipient_stream_id=?
+_UNATTEMPTED_NOTICES = """SELECT * FROM v2_outbound_notices n WHERE recipient_stream_id=?
     AND delivered_at IS NULL AND terminal_at IS NULL AND attempts=0 AND lease_owner IS NULL
     AND COALESCE(last_error,'')!='submission_proof_pending' AND proof_binding IS NULL
     AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=n.tell_id)
-    ORDER BY created_at,notice_id"""
+"""
+_HANDOFF_CANDIDATES = _UNATTEMPTED_NOTICES + ' ORDER BY created_at,notice_id'
 # Reserved digests an attachment carried: their receipt lives outside the row's tell.
 _ATTACHMENT_EVIDENCE = """SELECT a.value FROM v2_tell_deliveries t, json_each(CASE WHEN json_valid(t.reply)
         THEN t.reply ELSE '{}' END,'$.delivery.front_desk_attachment.batch_ids') a
@@ -600,12 +606,15 @@ def handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions=froze
     generations. Returns the moved notice ids.
     """
     from outbound_notices import notice_identity
+    from thread_lead_delivery import may_move
     candidates=conn.execute(_HANDOFF_CANDIDATES,(sid,)).fetchall()
     attached={row[0] for row in conn.execute(_ATTACHMENT_EVIDENCE)} if candidates else set()
     moved=[]
     for notice in candidates:
         metadata=json.loads(notice['metadata'] or '{}')
         if not _handoff_transferable(conn,notice,metadata,sid,gen,target,tgen,transferred_questions,attached):
+            continue
+        if not may_move(conn,notice,metadata,gen,target,tgen):
             continue
         if not _follow_producer(conn,notice,dict(metadata),(sid,gen),(target,tgen)):
             continue
@@ -654,10 +663,11 @@ def _carry_routes(conn,cid,sid,gen,target,tgen):
     Current target/generation are mutable custody; route_id, dispatch_id,
     input_identity, body digest and the original input are never rewritten.
     Each commit appends one `carry` entry so a chained transfer A->B->C repoints
-    the same rows again by construction. Delivery restarts at `intent`; the
-    driver redelivers after commit (at least once per commit).
+    the same rows again by construction. Delivery restarts at `intent`
+    except for a delegation, which keeps its original landing.
     """
     from assistant_composite import carry_direct_envelope
+    import thread_reply_duty
     composite=load(conn,cid)['composite']
     carried=[]
     for route in conn.execute(_UNANSWERED_ROUTES_SQL,(composite,sid,gen)).fetchall():
@@ -668,9 +678,18 @@ def _carry_routes(conn,cid,sid,gen,target,tgen):
                                                              predecessor=sid,predecessor_generation=gen)
         payload.setdefault('carry',[]).append({'command_id':cid,'from_stream_id':sid,'from_generation':gen,
             'prior_delivery_state':route['delivery_state'],'carried_at':stamp()})
+        delegated = thread_reply_duty.held(conn, composite, route['input_identity'])
+        if not delegated:
+            notice = conn.execute(_UNATTEMPTED_NOTICES + ' AND notice_id=?',
+                                  (sid, 'thread_lead_return:' + route['dispatch_id'])).fetchone()
+            if notice:
+                metadata = json.loads(notice['metadata'])
+                if metadata.get('root_generation') == gen:
+                    _readdress(conn, notice, target, dict(metadata, root_generation=tgen))
         conn.execute('''UPDATE v2_assistant_composite_routes SET route_target=?,route_target_generation=?,
-            delivery_state='intent',error_code=NULL,route_json=?,lease_owner=NULL,lease_until=NULL,updated_at=?
-            WHERE route_id=?''',(target,tgen,json.dumps(payload,sort_keys=True,separators=(',',':')),stamp(),route['route_id']))
+            delivery_state=?,error_code=NULL,route_json=?,lease_owner=NULL,lease_until=NULL,updated_at=?
+            WHERE route_id=?''',(target,tgen,'landed' if delegated else 'intent',
+                json.dumps(payload,sort_keys=True,separators=(',',':')),stamp(),route['route_id']))
         carried.append({'route_id':route['route_id'],'dispatch_id':route['dispatch_id'],
                         'prior_delivery_state':route['delivery_state']})
     if carried:

@@ -25,7 +25,11 @@ from thread_filing import (
 from _shared.specs_service import _resolve_specs_memory_root
 import thread_delivery_events as delivery
 import thread_peer_ingress as peer
+import thread_lead_publish
 import thread_leads
+import thread_lead_delivery
+import thread_reply_duty
+import thread_lead_reply
 import thread_registry
 import thread_request
 import thread_delivery_resolver as resolver
@@ -36,9 +40,9 @@ import thread_tags as tags
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
-           | thread_registry.ACTIONS)
+           | thread_registry.ACTIONS | {"thread.post", "thread.reply"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
-          | thread_request.WRITES | thread_registry.WRITES)
+          | thread_request.WRITES | thread_registry.WRITES | {"thread.post", "thread.reply"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get",
@@ -596,13 +600,14 @@ class ThreadLedger:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                def file_tags(decisions):
+                    with thread_lead_delivery.first_tags(conn, stream_id, classified=True, store=self.store):
+                        tags.file_classification(conn, stream_id, decisions, actor_stream_id, actor_generation)
+
                 result = _classify_conn(
                     conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
                     inputs=inputs, actor_stream_id=actor_stream_id, actor_generation=actor_generation,
-                    unavailable=defer_tag_filing)
-                if result["status"] == "committed" and not defer_tag_filing:
-                    tags.file_classification(conn, stream_id, result["pass"]["classification"],
-                                                    actor_stream_id, actor_generation)
+                    unavailable=defer_tag_filing, file_tags=file_tags)
                 result.update(_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing,
                                                   desk_binding=desk_binding))
                 conn.commit()
@@ -637,7 +642,8 @@ class ThreadLedger:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                result = _reconcile_deferred_tag_filing_conn(conn, stream_id)
+                with thread_lead_delivery.first_tags(conn, stream_id):
+                    result = _reconcile_deferred_tag_filing_conn(conn, stream_id)
                 conn.commit()
                 return result
             except BaseException:
@@ -651,7 +657,9 @@ class ThreadLedger:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
                 thread_registry.initialize(conn)
-                thread_subscription.initialize(conn)
+                thread_subscription.initialize(conn, lead_delivery=True)
+                thread_lead_delivery.initialize(conn)
+                thread_reply_duty.initialize(conn)
                 thread_request.initialize(conn)
                 # Item reminders resolve from these rows whether or not the shadow runs.
                 thread_subscription.add_defaults(conn, resolver.defaults(),
@@ -785,6 +793,10 @@ class ThreadLedger:
                 raise ValueError("thread_ledger_source_unavailable") from exc
 
         def operation(conn):
+            if action == "thread.reply":
+                return thread_lead_reply.reply(conn, self, args, auth)
+            if action == "thread.post":
+                return thread_lead_publish.post(conn, self.composite_stream, args, auth)
             role, actor, generation = self._authorize(conn, action, auth)
             if action in thread_registry.ACTIONS:
                 if role == "seat":
@@ -836,10 +848,11 @@ class ThreadLedger:
                     if collapses and require_reason and none_reason is None:
                         raise ValueError("thread_tag_none_reason_required")
                 sync = primary_subject and entry.subject[0] == "operator_message"
-                row = tags.apply_tag(conn, entry, target, action.split(".")[1],
-                                     origin="correction", actor=actor, generation=generation,
-                                     none_reason=none_reason,
-                                     before_change=sync_pending_correction_conn if sync else None)
+                with thread_lead_delivery.first_tags(conn, self.composite_stream):
+                    row = tags.apply_tag(conn, entry, target, action.split(".")[1],
+                                         origin="correction", actor=actor, generation=generation,
+                                         none_reason=none_reason,
+                                         before_change=sync_pending_correction_conn if sync else None)
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
@@ -964,9 +977,13 @@ class ThreadLedger:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result
             try:
-                return await self.write(mutate)
+                result = await self.write(mutate)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
+            if action in {"thread.post", "thread.reply"}:
+                await thread_lead_publish.fanout(self.composite, result)
+                return thread_lead_publish.receipt(result)
+            return result
         try:
             history = action in {"tags", "audit"} or (action == "timeline" and args.get("full") is True)
             result = await self.store.read_feature(operation, slow=history)

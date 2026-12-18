@@ -98,3 +98,40 @@ def restore(database, preimage):
         connection.executemany("INSERT INTO kv(k,v) VALUES (?,?)",
                                ((key, value) for key, value in raw.items() if value is not None))
         require(raw_preferences(connection) == raw, "raw subscription preference restoration did not match")
+
+
+def downgrade(database, export):
+    """Run with the daemon stopped. Keep delivery history for a later upgrade."""
+    import os
+    import thread_subscription_schema as schema
+
+    with preferences(database, write=True) as (path, connection):
+        require(connection.execute("SELECT 1 FROM v2_thread_filing_state WHERE source=?",
+                                   (schema.LEAD_MIGRATION,)).fetchone(), "lead rows are not installed")
+        require(not connection.execute("""SELECT 1 FROM v2_outbound_notices
+            WHERE (notice_id GLOB 'thread-lead:*' OR notice_id GLOB 'thread_lead_return:*')
+              AND delivered_at IS NULL AND terminal_at IS NULL
+            LIMIT 1""").fetchone(), "wait for outstanding lead copies and return notices to settle")
+        rows = [dict(row) for row in connection.execute(
+            "SELECT rowid,* FROM v2_thread_subscriptions WHERE role='thread_lead' ORDER BY rowid")]
+        with Path(export).open("x", encoding="utf-8") as output:
+            json.dump({"database": str(path), "rows": rows}, output, indent=2)
+            output.flush()
+            os.fsync(output.fileno())
+        connection.execute("DELETE FROM v2_thread_subscriptions WHERE role='thread_lead'")
+        schema.rebuild(connection, wide=False)
+        connection.execute("DELETE FROM v2_thread_filing_state WHERE source=?", (schema.LEAD_MIGRATION,))
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Restore subscription limits under offline writer custody.")
+    parser.add_argument("command", choices=["downgrade"])
+    parser.add_argument("database")
+    parser.add_argument("export")
+    args = parser.parse_args()
+    try:
+        downgrade(args.database, args.export)
+    except (Refusal, OSError, sqlite3.Error) as exc:
+        parser.error(str(exc))
