@@ -11,6 +11,8 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Follow lane changes across devices with the [lane updates feed](services/chat-stream-v2/docs/work-lanes.md#lane-updates-and-shared-seen-marks). Clients that opt into `work_lane_updates_v1` share seen marks and get goal estimates. Read the feed with `agent-orch work-lane updates --json`.
+
 - Draw the new web Lanes card as the phone draws lanes: a line of counts, a map of projects and lanes, lane cards grouped under their project, and a lane's page as one road of goals, with the phone's motion between levels. The card is 480 px wide and opens by itself on a window of 1108 px (1048 px with the rail on top). See [the lanes card](docs/web_work_lanes.md#the-lanes-card-in-the-new-web).
 - Show the latest observed tool category and its time on session rows as `last_tool_activity` (`read`, `search`, `edit`, `command` or `tool`). Mobile summary rows omit it. [Protocol changes within version 2](docs/chat_protocol.md#protocol-versions)
 - Restore a lost ruling authority even when its lead role's item is outside `in_progress` and the repo is at its work-in-progress cap; the replacement no longer fails `wip_cap_exceeded`, and one with no recorded spec starts unassigned instead of taking the front desk's specs. Every other lead spawn is still capped. See [automatic restore of the ruling authority](docs/assistant.md#automatic-restore-of-the-ruling-authority).

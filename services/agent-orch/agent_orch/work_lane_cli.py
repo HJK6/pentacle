@@ -251,6 +251,23 @@ def cmd_defer(args: argparse.Namespace) -> int:
         return 1
 
 
+def cmd_updates(args: argparse.Namespace) -> int:
+    selectors = {key: getattr(args, key) for key in ("lane_id", "goal_id", "before", "limit")
+                 if getattr(args, key) is not None}
+    try:
+        response = _call(args, {"type": "work_lanes.updates", **selectors})
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:
+        print(f"agent-orch work-lane updates: {exc}", file=sys.stderr)
+        return 1
+    if args.json or response.get("type") != "work_lanes.updates.ok":
+        return _finish(response)
+    for row in response["rows"]:
+        print(f"{row['ts']}  {row['lane_title']}  {row['text']}")
+    return 0
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     try:
         response = _call(args, {"type": "work_lanes.list", "include_done": bool(args.include_done),
@@ -465,6 +482,8 @@ def cmd_add_member(args: argparse.Namespace) -> int:
 
 def cmd_update(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {"kind": args.kind, "source_id": args.source_id, "summary": args.summary}
+    if args.goal_id is not None:
+        payload["goal_id"] = args.goal_id
     if args.grouped_source_ids:
         payload["grouped_source_ids"] = [s for s in args.grouped_source_ids.split(",") if s]
     return _operation(args, "update", payload)
@@ -620,6 +639,15 @@ def add_parser(subparsers: Any) -> None:
         common(p)
         return p
 
+    p = sub.add_parser("updates", help="read recent lane updates without marking them seen")
+    p.add_argument("lane_id", nargs="?")
+    p.add_argument("--goal-id")
+    p.add_argument("--limit", type=int)
+    p.add_argument("--before", type=int)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--timeout", type=float, default=30.0)
+    p.set_defaults(func=cmd_updates)
+
     p = sub.add_parser("list", help="open lanes in server order")
     p.add_argument("--include-done", action="store_true")
     p.add_argument("--limit", type=int, default=200)
@@ -698,5 +726,6 @@ def add_parser(subparsers: Any) -> None:
     p.add_argument("--kind", required=True, choices=("major_decision", "milestone"))
     p.add_argument("--source-id", required=True)
     p.add_argument("--summary", required=True)
+    p.add_argument("--goal-id", help="projected goal of this lane")
     p.add_argument("--grouped-source-ids", help="comma-separated folded milestone ids")
     p.set_defaults(func=cmd_update)

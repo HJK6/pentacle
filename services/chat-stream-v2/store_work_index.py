@@ -17,6 +17,7 @@ if SERVICES_ROOT not in sys.path:
 
 from _shared.work_observations import advance_observation, timestamp, unresolved_member
 from _shared.work_goals import advance_goals, detail_revision, goal_id
+import work_lane_updates
 
 DDL = (
     "CREATE TABLE IF NOT EXISTS v2_item_tracking_activation (singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
@@ -523,6 +524,10 @@ class WorkIndexStoreMixin:
                                       source_id=event_id, actor="daemon:index", generation=None,
                                       prior=lane["work_state"], nxt=lane["work_state"], expected=None,
                                       payload=transition, stamp=timestamp(now))
+                        if snapshot["assigned"].get(spec_id) == lane_id:
+                            # Only a fresh candidate produces a transition. Reuse its facts off the JSON path.
+                            facts = _candidate(scan, spec_id, None)["facts"]
+                            work_lane_updates.item_change(conn, event_id, lane_id, transition, facts, timestamp(now))
                 reconcile_dispositions_conn(conn, now)
                 conn.commit()
                 return {"changed": changes, "stale_scan": False}

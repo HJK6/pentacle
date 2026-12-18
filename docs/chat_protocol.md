@@ -30,6 +30,11 @@ remove its contract test, and add a CHANGELOG line in one PR.
 Changes within version 2 are additive. Old daemons omit these fields, and old
 clients may ignore them:
 
+- Offer `work_lane_updates_v1` alongside `work_lanes_v1` in hello. After
+  confirmation in the snapshot or RPC ready frame, use `work_lanes.updates`
+  for ordered pages and `work_lanes.updates.seen` for operator-only marks.
+  [Lane update fields, examples and visit rules](../services/chat-stream-v2/docs/work-lanes.md#lane-updates-and-shared-seen-marks)
+  apply to opted-in connections.
 - `session_generation` on `request_stream_events` success frames
   ([Event backfill](#event-backfill)), advertised by the snapshot capability
   `history_session_generation: true`.

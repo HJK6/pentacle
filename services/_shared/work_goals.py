@@ -49,23 +49,27 @@ def parse_goal_facts(text: str) -> dict:
         raise ValueError('work_goal_text_invalid')
     title.encode('utf-8')
     lane = metadata.get('lane_id')
+    section = _section(_without_fences(text), 'Goal') or ''
     # Legacy charters remain observations, without inventing a scoped goal.
     if lane is not None:
         if not isinstance(lane, str) or not LANE_ID.fullmatch(lane):
             raise ValueError('work_goal_lane_invalid')
-        if not (_section(_without_fences(text), 'Goal') or '').strip():
+        if not section.strip():
             raise ValueError('work_goal_done_condition_missing')
     rank = metadata.get('rank', 1000)
     if type(rank) is not int or not 0 <= rank <= MAX_COUNT:
         raise ValueError('work_goal_rank_invalid')
     from .checkpoint_policy import bounded_prose
-    goal = bounded_prose(_section(_without_fences(text), 'Goal'))
+    goal = bounded_prose(section)
     summary_prose = bounded_prose(summary)
     from .summary_prose import field_line
     result = {'epic_id': identity, 'title': title, 'lane_id': lane, 'rank': rank,
               '_detail': {'summary_text': summary_prose['text'], 'summary_text_truncated': summary_prose['truncated'],
                           'summary_line': field_line('goal_summary', summary),
                           'goal_text': goal['text'], 'goal_text_truncated': goal['truncated']}}
+    done = re.search(r'(?:\A|\n[ \t]*\n)[ \t]*Done when\b', section)
+    if done:
+        result['_done_when'] = ' '.join(section[done.start():].split())[:280]
     if ('parked_at' in metadata) != ('parked_reason' in metadata):
         raise ValueError('park date and reason must appear together')
     for field in ('target_date', 'parked_at'):
@@ -258,6 +262,21 @@ def goal_detail(members: list[dict], working: bool, moving_ids=None, waits=None)
             'progress_at': max(stamps) if stamps else None}
 
 
+def goal_eta(members, leads, now):
+    from datetime import datetime, timezone
+    stamps = [leads[m['spec_id']] for m in members
+              if m.get('status') == 'in_progress' and m['spec_id'] in leads]
+    if not stamps or not all(stamps):
+        return None
+    try:
+        instants = [_instant(stamp) for stamp in stamps]
+        if min(instants) < _instant(now):
+            return None
+        return datetime.fromtimestamp(max(instants), timezone.utc).isoformat().replace('+00:00', 'Z')
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        return None
+
+
 def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
     goals, seen, classes, views, waits_by_goal = [], set(), {}, {}, {}
     parked_goals = set()
@@ -277,14 +296,24 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
         waits_by_goal[wire_id] = goal_wait(owned, waits)
         if 'parked_at' in facts:
             parked_goals.add(wire_id)
+        detail = (goal_detail(owned, classes[wire_id] == 'w', moving_ids, waits)
+                  if all_goals or '_updates' in lane else {})
+        if '_updates' in lane:
+            if not all_goals:
+                detail = {key: detail[key] for key in ('moving', 'blocked', 'left_h')}
+            else:
+                detail['done_when'] = facts.get('_done_when')
+                detail['latest_update'] = lane['_goal_updates'][wire_id]
+            detail.update(waiting=(waits_by_goal[wire_id] or {}).get('items', 0),
+                          eta_at=goal_eta(owned, lane['_lead_etas'], lane['_now']))
         goals.append({'goal_id': wire_id, 'title': wire_title(facts['title']),
                       **goal_progress(owned, certain=record['quality'] == 'fresh' and lane.get('_work_index_available', False)),
                       'rank': facts['rank'],
                       **({'icon': facts['icon']} if 'icon' in facts else {}),
                       **({'target_date': facts['target_date']} if 'target_date' in facts else {}),
-                      **({'parked_at': facts['parked_at']} if all_goals and wire_id in parked_goals else {}),
+                      **({'parked_at': facts['parked_at']} if (all_goals or '_updates' in lane) and wire_id in parked_goals else {}),
                       **({'wait': waits_by_goal[wire_id]} if waits_by_goal[wire_id] else {}),
-                      **(goal_detail(owned, classes[wire_id] == 'w', moving_ids, waits) if all_goals else {})})
+                      **detail})
 
     def order(goal):
         return (goal['goal_id'] in parked_goals, goal['rank'], goal['goal_id'])

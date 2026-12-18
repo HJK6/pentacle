@@ -219,6 +219,12 @@ def test_fake_soak_failure_report_critical_and_dedupe(transports, tmp_path, monk
     stem = first["item"]
     calls_path = tmp_path / "calls.jsonl"
     first_calls = calls_path.read_text()
+    filing, = [args for mode, args in map(json.loads, first_calls.splitlines()) if mode == "publish"]
+    assert filing[filing.index("--done-when") + 1] == "The scheduled soak finishes without this failure."
+    start = filing.index("--remaining-h") + 1
+    assert filing[start:start + 3] == ["1", "2", "4"]
+    assert filing[filing.index("--title") + 1] == "The nightly soak finishes reliably"
+    assert filing[filing.index("--summary") + 1] == "The scheduled soak failed on 2026-11-15. The nightly receipt has the error and failing step."
     response, retried = transports("FAIL", primary="socket timeout 123 /tmp/run-a/file")
     assert response.returncode == 0 and retried == first
     assert calls_path.read_text() == first_calls
