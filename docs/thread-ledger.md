@@ -119,7 +119,7 @@ disabled, check `show` after reenabling and assign the successor explicitly.
 | `thread_lead_handoff_in_flight` | The successor's proved predecessor is still active at its original generation. |
 | `thread_lead_seat_busy` | This stream already holds another thread at some generation. |
 | `thread_lead_successor_conflict` | Handoff stopped because the successor holds another thread. The earlier seat keeps its lead. |
-| `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. |
+| `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit until you repair the record or turn off the `thread` kind, because the daemon cannot identify the seat it named. |
 | `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
 
 ## Publish and correct tags
