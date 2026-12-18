@@ -8,6 +8,11 @@ from typing import Any
 
 
 DEFAULT_WATCHDOG_SILENCE_S = 600.0
+# Spinner labels count whole seconds and each capture lands a little after it
+# was read, so one turn's derived start wanders by up to about a second. A
+# derived start that differs from the held one by more than this moves it; a
+# lower spinner time is a new turn whatever the difference.
+TURN_START_TOLERANCE_MS = 1500
 _WORKING_LABEL_DURATION_RE = re.compile(
     r"(?:(\d+)\s*h(?![a-z]))?\s*(?:(\d+)\s*m(?![a-z]))?\s*(\d+)\s*s(?![a-z])",
     re.I,
@@ -40,6 +45,8 @@ class StreamWorkingState:
     session_name: str = ""
     tokens_phase: str = "idle"
     turn_started_ms: int | None = None
+    #: The spinner seconds parsed from this turn's latest labelled sample.
+    turn_spinner_s: int | None = None
     last_observed_ms: int = 0
     last_emit_ms: int = 0
 
@@ -88,6 +95,11 @@ class WorkingStateTracker:
     def drop_stream(self, stream_id: str) -> bool:
         return self._streams.pop(stream_id, None) is not None
 
+    def turn_started_ms(self, stream_id: str) -> int | None:
+        """The start of the stream's current turn, or None when idle."""
+        state = self._streams.get(stream_id)
+        return None if state is None else state.turn_started_ms
+
     def observe(self, event: dict[str, Any], now_ms: int) -> dict[str, Any] | None:
         stream_id = str(event.get("stream_id") or "")
         if not stream_id:
@@ -98,6 +110,7 @@ class WorkingStateTracker:
         state.session_id = str(event.get("session_id") or state.session_id)
         state.session_name = str(event.get("session_name") or state.session_name)
         before = state.payload(now_ms)
+        started_before = state.turn_started_ms
         raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
         working = bool(raw.get("working"))
         state.tokens_phase = "down" if working else "idle"
@@ -106,13 +119,25 @@ class WorkingStateTracker:
             elapsed_s = parse_working_label_seconds(
                 raw.get("working_label") if isinstance(raw.get("working_label"), str) else None
             )
-            state.turn_started_ms = now_ms - elapsed_s * 1000 if elapsed_s is not None else (
-                state.turn_started_ms if state.turn_started_ms is not None else now_ms
-            )
+            reported = now_ms - elapsed_s * 1000 if elapsed_s is not None else None
+            # A spinner time lower than the previous sample's means a new turn
+            # began without an idle sample in between, however close the two
+            # derived starts are. Otherwise keep the held start across rounded
+            # samples of the same turn, and follow a larger disagreement.
+            rolled_back = (elapsed_s is not None and state.turn_spinner_s is not None
+                           and elapsed_s < state.turn_spinner_s)
+            if state.turn_started_ms is None:
+                state.turn_started_ms = now_ms if reported is None else reported
+            elif reported is not None and (
+                    rolled_back or abs(reported - state.turn_started_ms) > TURN_START_TOLERANCE_MS):
+                state.turn_started_ms = reported
+            if elapsed_s is not None:
+                state.turn_spinner_s = elapsed_s
         else:
             state.turn_started_ms = None
+            state.turn_spinner_s = None
         after = state.payload(now_ms)
-        if self._same_state(before, after):
+        if self._same_state(before, after) and state.turn_started_ms == started_before:
             return None
         state.last_emit_ms = now_ms
         return after
@@ -127,6 +152,7 @@ class WorkingStateTracker:
             ):
                 state.tokens_phase = "idle"
                 state.turn_started_ms = None
+                state.turn_spinner_s = None
                 payload = state.payload(now_ms)
                 payload["reason"] = "watchdog"
                 state.last_emit_ms = now_ms

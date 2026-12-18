@@ -338,6 +338,42 @@ work, owner or progress. Status summaries need correlated current evidence;
 when it is insufficient, the conversation backend requests authority review
 and the authority publishes its own response.
 
+### Composite working time
+
+A direct-primary composite shows Working, and its time, only for the bound
+front desk's current provider turn. The turn comes from presence's working
+tracker for the bound stream and generation, and only from captures that
+presence applies to that generation's current registry row. A turn starts at
+the spinner's reported start. It ends on idle, the tracker watchdog, the bound
+seat's close, or a binding change: an explicit rebind or clear, or a restore,
+recovery or host transfer that moves the stored binding. A spinner time lower
+than the previous sample's is a new turn, even with no idle sample between
+and however close the two derived starts are. Otherwise rounded samples of one
+turn keep one start, and a start that differs by more than 1.5 s moves.
+
+The tracker lives in daemon memory. After a daemon restart the composite reads
+idle until presence captures the bound seat again, and the startup binding
+load sends no frame of its own.
+
+Owed inputs do not hold or restart the clock. `pending_count`,
+`waiting_for_operator_count`, `oldest_pending_at` and the owed list keep their
+meaning. A pending input with an idle front desk shows no working time.
+
+`working.state` frames, hello snapshots and the composite session row carry
+`working_turn_started_ms`: epoch milliseconds, or `null` when idle. Summary
+rows keep an explicit `null`. A turn change updates the session row and sends
+the inventory at once, so the host's cached inventory does not seed an earlier
+turn. Clients time a turn from the latest frame's `elapsed_ms` and use the
+session row's start only until the first frame, so a freshly opened tab shows
+the time at once. A changed start restarts the client's smoothing.
+
+An absent field comes from an older daemon, or from a composite that is not
+direct-primary. Either computes `elapsed_ms` from the oldest pending input and
+sends it only when the activity changes. The web client does not read
+`oldest_pending_at` itself. It keeps counting from that `elapsed_ms` while the
+composite is working, past the 15 s expiry that ordinary sessions use, and
+hides the time when the composite goes idle.
+
 Agent peers may address the primary assistant composite by stable literal
 `assistant` or its configured name (`PENTACLE_ASSISTANT_PRIMARY_NAME`, default
 `assistant`), with

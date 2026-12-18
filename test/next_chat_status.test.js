@@ -49,6 +49,20 @@ edge('a running time counts from its first report and ignores heartbeat jitter, 
   assert.equal(workingClock().untilNextSecond(0), null, 'nothing running needs no wake');
 });
 
+edge('the assistant time restarts on each front-desk turn, even inside the smoothing tolerance', () => {
+  const {workingClock} = status;
+  const clock = workingClock();
+  const turn = start => ({stream_id:'fixture:c', session_kind:'assistant_composite', working:true,
+    working_turn_started_ms:start});
+  assert.equal(clock.elapsed(turn(88000), null, undefined, 12000, 100000), '12s');
+  assert.equal(clock.elapsed(turn(88000), null, undefined, 13400, 101000), '13s', 'one turn stays steady');
+  // Back to back, no idle between: 12 s then 1 s, then 1 s then 0 s.
+  assert.equal(clock.elapsed(turn(100500), null, undefined, 1000, 101500), '1s');
+  assert.equal(clock.elapsed(turn(102000), null, undefined, 0, 102000), '0s', 'an active 0 s still shows');
+  assert.equal(clock.elapsed(turn(102000), null, undefined, 1000, 103000), '1s');
+  assert.equal(clock.elapsed({...turn(null), working:false}, null, undefined, null, 103500), '', 'idle hides it');
+});
+
 edge('seen marks key by stream, survive temporary absence and reload, collapse identical messages and drop explicit closes', () => {
   const {createSeenMarks} = status;
   const a={stream_id:'f:a',last_kind:'ASSIST',last_text:'a'};

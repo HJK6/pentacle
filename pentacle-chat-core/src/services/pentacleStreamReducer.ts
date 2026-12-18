@@ -1984,15 +1984,26 @@ export function applyPentacleWorkingState(
     return state;
   }
   const assistantActivity = workingState.assistant_activity;
+  // A daemon that projects the front desk's turn sends its start (null when
+  // idle) on every composite frame, mobile summary frames included; then
+  // the turn, not the owed inputs, decides working.
+  const turnProjected = 'working_turn_started_ms' in workingState;
+  const turnStartedMs = workingState.working_turn_started_ms ?? null;
+  const composite = (session: PentacleSessionSummary) =>
+    session.stream_id === workingState.stream_id && session.session_kind === 'assistant_composite';
+  const withActivity = (session: PentacleSessionSummary) => {
+    if (!assistantActivity) return session;
+    const working = turnProjected ? turnStartedMs !== null : assistantActivity.pending_count > 0;
+    return { ...session, assistant_activity: assistantActivity, working,
+      working_label: working ? 'Waiting for reply'
+        : assistantActivity.waiting_for_operator_count > 0 ? 'Waiting for you' : undefined };
+  };
   return {
     ...state,
-    sessions: assistantActivity ? state.sessions.map(session =>
-      session.stream_id === workingState.stream_id && session.session_kind === 'assistant_composite'
-        ? { ...session, assistant_activity: assistantActivity,
-            working: assistantActivity.pending_count > 0,
-            working_label: assistantActivity.pending_count > 0 ? 'Waiting for reply'
-              : assistantActivity.waiting_for_operator_count > 0 ? 'Waiting for you' : undefined }
-        : session) : state.sessions,
+    sessions: assistantActivity || turnProjected ? state.sessions.map(session =>
+      !composite(session) ? session : turnProjected
+        ? { ...withActivity(session), working: turnStartedMs !== null, working_turn_started_ms: turnStartedMs }
+        : withActivity(session)) : state.sessions,
     workingStates: {
       ...state.workingStates,
       [workingState.stream_id]: workingState,
@@ -2036,6 +2047,7 @@ function sameWorkingStateData(a: WorkingStateData, b: WorkingStateData) {
     a.tokens_phase === b.tokens_phase &&
     a.shell_count_started === b.shell_count_started &&
     a.elapsed_ms === b.elapsed_ms &&
+    a.working_turn_started_ms === b.working_turn_started_ms &&
     sameWorkingTaskSummary(a.task_summary, b.task_summary) &&
     a.tasks.length === b.tasks.length &&
     a.tasks.every((task, index) => sameWorkingTaskData(task, b.tasks[index]))

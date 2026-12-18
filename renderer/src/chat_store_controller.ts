@@ -279,7 +279,7 @@ export class ChatStoreController {
   // seeded from a parsed label string. The anchor is cleared when the daemon
   // reports elapsed_ms 0 (turn idle) or the turn settles, so the timer resets
   // per turn automatically.
-  private workingElapsedAnchors: Record<string, { elapsedMs: number; receivedAt: number }> = {};
+  private workingElapsedAnchors: Record<string, { elapsedMs: number; receivedAt: number; turnStartedMs?: number }> = {};
   // Injectable monotonic-ish clock (tests override for deterministic
   // interpolation assertions). Production uses Date.now.
   private clock: () => number = () => Date.now();
@@ -510,11 +510,24 @@ export class ChatStoreController {
    * matches claude/codex's own reported time.
    */
   getWorkingElapsedMs(streamId: string, now: number = this.clock()): number | null {
-    const activity = this.state.workingStates?.[streamId]?.assistant_activity;
-    if (activity) return activity.oldest_pending_at && activity.pending_count > 0
-      ? Math.max(0, now - Date.parse(activity.oldest_pending_at)) : null;
+    const session = this.state.sessions.find(item => item.stream_id === streamId);
+    // The assistant's time is its front desk's current turn (null when idle),
+    // never its oldest owed input. Frames from this turn give a skew-free
+    // anchor; a fresh tab has only the session row's start until one arrives.
+    if (session?.session_kind === 'assistant_composite' && session.working_turn_started_ms !== undefined) {
+      const started = session.working_turn_started_ms;
+      if (typeof started !== 'number') return null;
+      const turnAnchor = this.workingElapsedAnchors[streamId];
+      return turnAnchor?.turnStartedMs === started
+        ? turnAnchor.elapsedMs + Math.max(0, now - turnAnchor.receivedAt) : Math.max(0, now - started);
+    }
     const anchor = this.workingElapsedAnchors[streamId];
     if (!anchor) return null;
+    // An older daemon sends a composite's elapsed only when its activity
+    // changes, so that anchor holds while the composite works and ends on idle.
+    if (session?.session_kind === 'assistant_composite') {
+      return session.working ? Math.max(0, anchor.elapsedMs + (now - anchor.receivedAt)) : null;
+    }
     // Stale anchor (daemon went silent) → defer to the legacy fallback rather
     // than free-running a value we can no longer trust.
     if (now - anchor.receivedAt > WORKING_ELAPSED_STALE_MS) return null;
@@ -522,9 +535,16 @@ export class ChatStoreController {
   }
 
   /** Set/clear the working-elapsed anchor from a daemon-reported elapsed_ms. */
-  private updateWorkingElapsedAnchor(streamId: string, elapsedMsRaw: unknown): void {
+  private updateWorkingElapsedAnchor(streamId: string, elapsedMsRaw: unknown, turnStartedMsRaw?: unknown): void {
     if (!streamId) return;
     const elapsedMs = Number(elapsedMsRaw);
+    // A projected turn is active even at 0 s; it ends only on an explicit null.
+    if (typeof turnStartedMsRaw === 'number' && Number.isFinite(turnStartedMsRaw) && Number.isFinite(elapsedMs)) {
+      this.workingElapsedAnchors[streamId] = {
+        elapsedMs: Math.max(0, elapsedMs), receivedAt: this.clock(), turnStartedMs: turnStartedMsRaw,
+      };
+      return;
+    }
     // elapsed_ms 0 / absent / non-finite == no active turn → clear the anchor so
     // getWorkingElapsedMs returns null (timer hidden / falls back, resets per
     // turn). A positive value re-anchors against the local receipt time.
@@ -1648,7 +1668,7 @@ export class ChatStoreController {
       const snapWorking = frame.working_states as Record<string, WorkingStateData> | undefined;
       if (snapWorking && typeof snapWorking === 'object') {
         for (const [sid, ws] of Object.entries(snapWorking)) {
-          this.updateWorkingElapsedAnchor(sid, (ws as { elapsed_ms?: unknown })?.elapsed_ms);
+          this.updateWorkingElapsedAnchor(sid, ws?.elapsed_ms, ws?.working_turn_started_ms);
         }
       }
       return this.state;
@@ -1814,7 +1834,7 @@ export class ChatStoreController {
       const wsStreamId = typeof frame.stream_id === 'string' ? (frame.stream_id as string) : '';
       if (wsStreamId) {
         // B2: anchor the daemon's authoritative per-turn elapsed for the timer.
-        this.updateWorkingElapsedAnchor(wsStreamId, frame.elapsed_ms);
+        this.updateWorkingElapsedAnchor(wsStreamId, frame.elapsed_ms, frame.working_turn_started_ms);
         this.armStaleTurnSettle(wsStreamId);
       }
       this.setState(applyPentacleWorkingState(this.state, frame as unknown as WorkingStateData));

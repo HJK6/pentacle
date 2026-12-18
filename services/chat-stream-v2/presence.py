@@ -170,6 +170,8 @@ class RemotePresence:
         self.broadcast = broadcast or _noop_broadcast
         self.inventory_emitter = inventory_emitter or InventoryEmitter(sessions, self.broadcast)
         self.tracker = tracker or WorkingStateTracker()
+        #: Called with the stream id after each tracker emit for that stream.
+        self.turn_listeners: list[Callable[[str], Awaitable[None]]] = []
         #: Rotating start index so the per-pass cap never starves the tail rows.
         self._offset = 0
         #: The last host observations are consumed by the durable reconciler.
@@ -1057,6 +1059,12 @@ class RemotePresence:
         if observer_source:
             frame["observer_source"] = observer_source
         await self._safe_broadcast(frame)
+        stream_id = str(payload.get("stream_id") or "")
+        for listener in self.turn_listeners:
+            try:
+                await listener(stream_id)
+            except Exception:  # noqa: BLE001 - a listener must not stop observation
+                log.exception("working turn listener failed stream=%s", stream_id)
 
     async def _flush_broadcasts(self) -> None:
         pending = self._pending_deaths
@@ -1108,6 +1116,19 @@ class RemotePresence:
             if self._tracker_generation.get(key[0]) == key:
                 self.tracker.drop_stream(key[0])
                 self._tracker_generation.pop(key[0], None)
+
+    def current_turn_started_ms(self, stream_id: str, generation: str) -> int | None:
+        """The tracked turn start for exactly this open generation, else None.
+
+        The tracker is keyed by stream id alone; the generation it last observed
+        and the registry row must both match, so a predecessor's observation
+        under a reused stream id never answers for its successor.
+        """
+        key = (stream_id, str(generation or ""))
+        if (not key[1] or self._tracker_generation.get(stream_id) != key
+                or self._preview_key(self.sessions.get(stream_id) or {}) != key):
+            return None
+        return self.tracker.turn_started_ms(stream_id)
 
     def _observer_source(self, stream_id: str) -> str:
         key = self._tracker_generation.get(stream_id)

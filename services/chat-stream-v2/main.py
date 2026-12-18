@@ -1207,6 +1207,10 @@ async def run(args: argparse.Namespace) -> int:
             inventory_emitter=inventory_emitter,
         )
         server.working_state_trackers.append(presence.tracker)
+        # A direct-primary composite's working time is its bound seat's turn.
+        for _composite in assistant_composites.values():
+            _composite.turn_observer = presence
+            presence.turn_listeners.append(_composite.bound_turn_observed)
     # Host and session liveness share one projection: every breaker flip emits
     # host.status and applies the same state to UI-visible inventory rows.
     host_status_change_lock = asyncio.Lock()

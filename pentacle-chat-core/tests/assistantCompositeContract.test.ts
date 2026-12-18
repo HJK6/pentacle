@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   applyPentacleEvent,
   applyPentacleSnapshotMessage,
+  applyPentacleWorkingState,
   initialPentacleStreamState,
   peekEventsForStream,
   recordOptimisticSendAcceptanceByRequestId,
@@ -13,6 +14,7 @@ import {
   type PentacleEvent,
   type PentacleSessionSummary,
   type PentacleStreamState,
+  type WorkingStateData,
 } from '../src/index.ts';
 
 const STREAM_ID = 'fixture-host:assistant';
@@ -137,4 +139,30 @@ test('optimistic composite input carries reply binding and accepted-send metadat
   assert.equal(acceptedSend?.accepted_sequence, 44);
   assert.equal(acceptedSend?.queue_sequence, 44);
   assert.equal(acceptedSend?.action_committed, true);
+});
+
+test('the front desk turn, not owed inputs, drives composite working and frame equality', () => {
+  const activity = { version: 1 as const, pending_count: 1, waiting_for_operator_count: 0,
+    oldest_pending_at: '2026-09-19T05:00:00.000Z', inputs: {}, has_more: false };
+  const frame = (started: number | null): WorkingStateData => ({
+    stream_id: STREAM_ID, timestamp: '2026-09-19T12:00:00.000Z', tokens_input: 0, tokens_output: 0,
+    tokens_cache_read: 0, tokens_cache_creation: 0, tokens_phase: started === null ? 'idle' : 'down',
+    shell_count_started: 0, tasks: [], task_summary: { total: 0, done: 0, in_progress: 0, open: 0 },
+    elapsed_ms: 0, working_turn_started_ms: started, assistant_activity: activity,
+  });
+  const session = (state: PentacleStreamState) => state.sessions.find(item => item.stream_id === STREAM_ID)!;
+  const start = { ...initialPentacleStreamState, sessions: [compositeSession()] } as PentacleStreamState;
+
+  const idle = applyPentacleWorkingState(start, frame(null));
+  assert.equal(session(idle).working, false, 'an owed input alone is not work');
+  assert.equal(session(idle).working_turn_started_ms, null);
+  assert.equal(session(idle).assistant_activity?.pending_count, 1);
+
+  const first = applyPentacleWorkingState(idle, frame(1_000));
+  assert.equal(session(first).working, true);
+  assert.equal(applyPentacleWorkingState(first, frame(1_000)), first, 'a repeated frame is redundant');
+  // Same elapsed_ms, a different turn: equality must not swallow the new start.
+  const next = applyPentacleWorkingState(first, frame(1_500));
+  assert.notEqual(next, first);
+  assert.equal(session(next).working_turn_started_ms, 1_500);
 });

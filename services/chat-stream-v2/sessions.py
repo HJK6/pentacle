@@ -88,6 +88,7 @@ LIVE_OVERLAY_FIELDS = frozenset({
     "observer_source", "host_status", "host_status_reason",
     "genuine_activity_at", "genuine_activity_generation", "watch_working_at",
     "operator_activity_at", "operator_activity_generation", "capture_generation", "capture_observed_at",
+    "working_turn_started_ms",
 })
 
 log = logging.getLogger("chat_streamd_v2.sessions")
@@ -767,6 +768,11 @@ class Sessions:
                 row["_agent_report_ts"] = report["ingested_at"]
         if emit := getattr(self._inventory_emitter, "emit_if_changed", None):
             await emit(immediate=True)
+
+    async def emit_inventory(self, *, immediate: bool = False) -> None:
+        """Offer the current inventory to the shared deduplicating emitter."""
+        if emit_if_changed := getattr(self._inventory_emitter, "emit_if_changed", None):
+            await emit_if_changed(immediate=immediate)
 
     def apply_live(self, stream_id: str, **overlay: Any) -> dict[str, Any] | None:
         row, turn_ended = self._apply_live(stream_id, overlay)
