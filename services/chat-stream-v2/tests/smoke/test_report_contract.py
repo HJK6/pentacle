@@ -164,13 +164,15 @@ def test_a1_fixtures(c):
     assert len(paths) >= 17
     for path in paths:
         doc = json.loads(path.read_text())
-        c.publish(doc)
-        assert json.loads(c.get()['asset']['body']) == doc
-        old = c.rpc('asset.get')
+        # These are independent reports, not revisions of the same section.
+        aid = path.name.split('.')[0]
+        c.publish(doc, asset_id=aid)
+        assert json.loads(c.get(asset_id=aid)['asset']['body']) == doc
+        old = c.rpc('asset.get', asset_id=aid)
         assert old['body_projected'] is True
         legacy = json.loads(validate_asset_payload('report', old['asset']['body']))
         assert legacy['schema_version'] == 1
-        assert legacy == fixture_doc(path.name.split('.')[0], 1)
+        assert legacy == fixture_doc(aid, 1)
         assert [b['id'] for s in legacy['sections'] for b in s['blocks']] == [
             b['id'] for b in doc.get('intro', []) + [b for s in doc['sections'] for b in s['blocks']]]
 
