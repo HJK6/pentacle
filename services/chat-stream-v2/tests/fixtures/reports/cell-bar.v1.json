@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "columns": [
+            "Seconds"
+          ],
+          "id": "rates",
+          "rows": [
+            [
+              [
+                "6"
+              ]
+            ],
+            [
+              []
+            ]
+          ],
+          "type": "table"
+        }
+      ],
+      "id": "pool",
+      "status": "reference",
+      "title": "Workers"
+    }
+  ],
+  "title": "Capacity"
+}

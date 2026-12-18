@@ -2186,9 +2186,20 @@ async def asset_get_once(
     config: Config, payload: dict[str, Any], *, timeout: float = 30.0
 ) -> dict[str, Any]:
     caller_stream_id, payload = _asset_caller_identity(payload)
+    payload.setdefault("report_schema", 2)
     payload.setdefault("request_id", f"asset-get-{uuid.uuid4()}")
     return await _one_shot_rpc(
         config, payload, prefix="asset.get", timeout=timeout, from_stream_id=caller_stream_id
+    )
+
+
+async def asset_review_once(
+    config: Config, payload: dict[str, Any], *, timeout: float = 30.0
+) -> dict[str, Any]:
+    caller_stream_id, payload = _asset_caller_identity(payload)
+    payload.setdefault("request_id", f"asset-review-{uuid.uuid4()}")
+    return await _one_shot_rpc(
+        config, payload, prefix=payload["type"], timeout=timeout, from_stream_id=caller_stream_id
     )
 
 

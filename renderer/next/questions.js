@@ -9,6 +9,7 @@ const { createQuestionLater } = require('./question_later');
 const { createQuestionPictures } = require('./question_pictures');
 const { mountTypedForm } = require('./question_typed');
 const { createQuestionReports } = require('./question_reports');
+const { mountAnswerBar } = require('./question_answer_bar');
 const cardModel = require('./question_card_model');
 const { icon } = require('./question_blocks');
 
@@ -741,7 +742,9 @@ function createQuestions(options = {}) {
     current.receiptExpiresAt = Date.now() + (Number.isFinite(options.receiptMs) ? options.receiptMs : RECEIPT_MS);
     answeredIds.add(item.id);
     if (current.timer) clearTimeout(current.timer);
-    leaveQuestion(item.id);
+    // An answer sent from Design's answer bar keeps Design open for the bar's receipt.
+    const inDesign = current.answeredIn === 'design' || current.answeredIn === 'design-card';
+    leaveQuestion(item.id, inDesign);
     if (item.specId) {
       if (promptConfirmed && record && hasStoredAnswer(record)) {
         const entry = { text: storedAnswerText(record, item.model), answeredAt: answerTimestamp(record), record };
@@ -764,7 +767,10 @@ function createQuestions(options = {}) {
       if (current.phase !== 'sent') return;
       current.phase = 'answered';
       current.timer = null;
+      // After the bar's receipt a Design this card opened closes with its question; one opened from Home or
+      // an address goes Home by itself.
       renderAll();
+      if (inDesign) releaseDesign(item.id);
       emit();
     }, Math.max(0, Number.isFinite(options.receiptMs) ? options.receiptMs : RECEIPT_MS));
     renderAll();
@@ -891,7 +897,6 @@ function createQuestions(options = {}) {
   // ---- what typed cards need around them: pictures, a design beside the card, dictation, Later
   const pictures = createQuestionPictures({ cc, document: doc });
   const localSnoozes = new Map();
-  let designOwner = null;
   let dictation = null;
   let dictationTried = false;
   let dictationFor = null;
@@ -900,24 +905,50 @@ function createQuestions(options = {}) {
     return !!shown && !!board && shown.project_id === board.project_id && shown.design_id === board.design_id;
   }
 
-  function designOpen(item, board, viewId) {
+  // `target` is the board, with the review's screens as `view_ids` when it opens as a set. Design keeps the
+  // card's question as the owner of what it shows (`showing().owner`) until it goes Home, to another board or
+  // to another set.
+  function designOpen(item, target, viewId) {
     if (!options.design?.open) return;
-    options.design.open({ ...board, ...(viewId ? { view_id: viewId } : {}) });
-    designOwner = { id: item.id, board };
+    options.design.open({ ...target, ...(viewId ? { view_id: viewId } : {}) }, { review: item.id });
   }
 
-  // Stepping the screens on the card moves a Design that shows this board to the same screen.
+  // Stepping the screens on the card moves Design to the same screen only while this question owns it,
+  // keeping its set and its owner; Design owned by another review, or by none, is left as it is.
   function designStep(item, board, viewId, stale) {
     if (stale || !options.design?.open) return;
-    if (sameBoard(options.design.showing?.(), board)) options.design.open({ ...board, view_id: viewId });
+    const shown = options.design.showing?.();
+    const owner = shown?.owner;
+    if (owner?.id !== item.id || !sameBoard(shown, board)) return;
+    options.design.open({ ...board, view_id: viewId, ...(shown.view_ids ? { view_ids: shown.view_ids } : {}) },
+      { review: item.id, origin: owner.origin, view_ids: owner.ids });
   }
 
-  // Design opened for a question closes with it, unless he has moved Design to another board.
+  // A picture click re-reads before it opens Design. Each click holds a token; leaving its question and any
+  // newer click take it back, and after the read the click opens Design only with its token still held, its
+  // question not answered or dismissed, and its Later state what it was at the click. Where the card is
+  // mounted (the Questions card, a lane, a spec page, the Later list) does not matter.
+  let designPick = null;
+  function pickDesign(item) {
+    designPick = { id: item.id, place: questionPlace(item.id) };
+    return designPick;
+  }
+  function pickStands(pick) {
+    return pick === designPick && pick.place !== null && questionPlace(pick.id) === pick.place;
+  }
+  // 'open' or 'later' while the question waits, null once it is answered, dismissed or gone.
+  function questionPlace(id) {
+    if (answeredIds.has(id) || ['sent', 'answered', 'closed'].includes(stateById.get(id)?.phase)) return null;
+    const snapshot = getSnapshot();
+    if (snapshot.snoozed.some(item => item.id === id)) return 'later';
+    return snapshot.list.some(item => item.id === id) ? 'open' : null;
+  }
+
+  // Design this question's card opened closes with it while Design still shows that board.
   function releaseDesign(onlyId) {
-    if (!designOwner || (onlyId && designOwner.id !== onlyId)) return;
-    const { board } = designOwner;
-    designOwner = null;
-    if (sameBoard(options.design?.showing?.(), board)) options.design.close?.();
+    const owner = options.design?.showing?.()?.owner;
+    if (owner?.origin !== 'card' || (onlyId && owner.id !== onlyId)) return;
+    options.design.close?.();
   }
 
   // The feedback box recording for a question; leaving that question throws the recording away.
@@ -926,9 +957,10 @@ function createQuestions(options = {}) {
 
   // Leaving a question (answered, sent to Later, another question, the list, the seat closed) closes
   // the Design opened for it and stops a recording made for it.
-  function leaveQuestion(onlyId) {
+  function leaveQuestion(onlyId, keepDesign = false) {
+    if (designPick && (!onlyId || designPick.id === onlyId)) designPick = null;
     forgetSecret(onlyId);
-    releaseDesign(onlyId);
+    if (!keepDesign) releaseDesign(onlyId);
     reports.release(onlyId);
     endDictation(onlyId);
   }
@@ -1001,16 +1033,65 @@ function createQuestions(options = {}) {
     onLost();
   }
 
-  async function refreshDesignCurrent(item) {
+  // The question as the page has it now, or the one given once it has left the list.
+  function latestItem(item) {
+    return getSnapshot().list.find(candidate => candidate.id === item.id) ?? item;
+  }
+
+  // The card's design flag read again from the daemon at the click. The page's notification store
+  // (`options.notificationStore`, as the entry passes it) takes the record as one more arrival, ordered
+  // against every delivery, and the card and the bar read the latest question from it; nothing is kept here.
+  // Without a store the read decides only this click. Resolves to the flag this click should use: the latest
+  // question's after the store took the read, the read's own without a store (null when the record has none),
+  // or undefined when nothing was read, so the latest question stands.
+  async function rereadDesign(item) {
     const id = durableQuestionNotificationId(item.notification);
-    if (!id || typeof cc.notificationList !== 'function') return;
+    if (!id || typeof cc.notificationList !== 'function') return undefined;
+    const store = options.notificationStore;
+    const startedAt = store?.readVersion();
     try {
       const reply = await cc.notificationList({ notification_ids: [id] });
       const record = Array.isArray(reply?.notifications) ? reply.notifications.find(candidate => durableQuestionNotificationId(candidate) === id) : null;
-      if (!record) return;
-      const value = record.question?.card?.design?.current;
-      stateFor(item.id).designCurrent = value === undefined ? null : value;
-    } catch (_) { /* the last known value stands */ }
+      if (!record) return undefined;
+      if (store) {
+        store.ingest([record], startedAt);
+        return latestItem(item).card?.design?.current ?? null;
+      }
+      return record.question?.card?.design?.current ?? null;
+    } catch (_) { return undefined; }
+  }
+
+  // ---- design reviews for Design: the open ones, for Home's row and to know a set's review, and their answer bar
+  function designReviews() {
+    return getSnapshot().list.filter(item => isWaiting(item) && item.card?.kind === 'review' && item.card.design && item.card.subkind !== 'report')
+      .map(item => ({
+        id: item.id, title: item.title, created_at: item.notification?.created_at,
+        project_id: item.card.design.project_id, design_id: item.card.design.design_id, screens: item.card.design.screens,
+      }));
+  }
+
+  // The bar is drawn for the question's one draft: it repaints with every place that draws the question.
+  function mountDesignAnswer(host, id, handlers = {}) {
+    const item = getSnapshot().list.find(candidate => candidate.id === id);
+    if (!item?.card?.design) return null;
+    stateFor(id).notification = item.notification;
+    // The bar reads the question as the card has it now: a later list can bring its date, its current flag
+    // or its source.
+    const latest = () => latestItem(item);
+    const bar = mountAnswerBar(typedApi, host, item, { ...handlers, latest, source: () => sourceLabel(latest().placement) });
+    const form = { __questionItem: item, __typed: { paint: () => bar.paint() } };
+    const forms = formsById.get(id) || new Set();
+    forms.add(form);
+    formsById.set(id, forms);
+    return {
+      id, paint: bar.paint, holding: bar.holding,
+      destroy() {
+        const held = formsById.get(id);
+        held?.delete(form);
+        if (held && !held.size) formsById.delete(id);
+        bar.destroy();
+      },
+    };
   }
 
   function getDictation() {
@@ -1034,10 +1115,14 @@ function createQuestions(options = {}) {
     stateFor,
     syncForms,
     send,
+    reconcile: reconcileAfterUncertain,
     registerForm,
     designOpen,
     designStep,
-    refreshDesignCurrent,
+    rereadDesign,
+    pickDesign,
+    pickStands,
+    latest: latestItem,
     dictation: getDictation,
     claimDictation,
     releaseDictation,
@@ -1564,10 +1649,15 @@ function createQuestions(options = {}) {
   }
 
   function update(next = {}) {
+    const owner = options.design?.showing?.()?.owner;
+    const wasLater = owner && questionPlace(owner.id) === 'later';
     if (Object.prototype.hasOwnProperty.call(next, 'inventory')) { data.inventory = next.inventory; dataOverrides.add('inventory'); }
     if (Object.prototype.hasOwnProperty.call(next, 'notifications')) { data.notifications = next.notifications; dataOverrides.add('notifications'); }
     if (Object.prototype.hasOwnProperty.call(next, 'sessions')) { data.sessions = next.sessions; dataOverrides.add('sessions'); }
     refresh();
+    // Sent to Later elsewhere: a Design its card opened closes, as a Later from the card closes it. A card
+    // already in Later when it opened Design keeps it.
+    if (owner?.origin === 'card' && !wasLater && questionPlace(owner.id) === 'later') leaveQuestion(owner.id);
     return getSnapshot();
   }
 
@@ -1604,6 +1694,7 @@ function createQuestions(options = {}) {
 
   return {
     update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose,
+    designReviews, mountDesignAnswer, picture: (blob, title, className) => pictures.frame(blob, title, className),
     assetFrame, reportClosed, captureFocus: captureEditableFocus, restoreFocus: restoreEditableFocus,
   };
 }

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.pentacle.design-library-prune</string>
+  <key>WorkingDirectory</key><string>__PENTACLE_ROOT__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>__PENTACLE_USER_HOME__</string>
+    <key>PATH</key><string>__PENTACLE_USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PENTACLE_DESIGN_LIBRARY_ROOT</key><string>__DESIGN_LIBRARY_ROOT__</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>[ "$(/bin/date -u +%H)" = 09 ] || exit 0
+exec node scripts/design-library.cjs prune --all-projects --apply yes</string>
+  </array>
+  <!-- launchd uses local time. On a Central time writer only one of these
+       fires during 09 UTC, including on daylight saving transition days. -->
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer></dict>
+  </array>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>__PENTACLE_USER_HOME__/Library/Logs/design-library-prune.log</string>
+  <key>StandardErrorPath</key><string>__PENTACLE_USER_HOME__/Library/Logs/design-library-prune.log</string>
+</dict>
+</plist>

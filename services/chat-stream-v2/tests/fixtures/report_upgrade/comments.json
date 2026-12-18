@@ -1,0 +1,42 @@
+[
+  {
+    "anchored": true,
+    "asset_id": "plan",
+    "author": "operator",
+    "block_id": "p",
+    "body": "phone",
+    "comment_id": "e508b95e-b666-4e1f-9ddc-dcf5c4d61e7a",
+    "created_at": "2026-12-18T07:24:05.675422Z",
+    "excerpt": "Review west",
+    "host": "fixture",
+    "parent_comment_id": null,
+    "resolution_note": null,
+    "resolved": false,
+    "resolved_at": null,
+    "resolved_by": null,
+    "run_index": null,
+    "section_id": "intro",
+    "session_name": "v2-test",
+    "updated_at": "2026-12-18T07:24:05.675422Z"
+  },
+  {
+    "anchored": true,
+    "asset_id": "plan",
+    "author": "operator",
+    "block_id": "p",
+    "body": "phone",
+    "comment_id": "cec72167-f60f-400b-bc63-63f32483abf4",
+    "created_at": "2026-12-18T07:24:05.677399Z",
+    "excerpt": "Review west",
+    "host": "fixture",
+    "parent_comment_id": null,
+    "resolution_note": null,
+    "resolved": false,
+    "resolved_at": null,
+    "resolved_by": null,
+    "run_index": null,
+    "section_id": "intro",
+    "session_name": "v2-test",
+    "updated_at": "2026-12-18T07:24:05.677399Z"
+  }
+]

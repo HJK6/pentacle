@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "columns": [
+            "Measure",
+            "Value",
+            "Change"
+          ],
+          "id": "totals",
+          "rows": [
+            [
+              [
+                "Jobs"
+              ],
+              [
+                "42"
+              ],
+              [
+                "+2"
+              ]
+            ]
+          ],
+          "type": "table"
+        }
+      ],
+      "id": "intro",
+      "status": "reference",
+      "title": "Overview"
+    },
+    {
+      "blocks": [
+        {
+          "columns": [
+            "Queue",
+            "Median"
+          ],
+          "id": "trend",
+          "rows": [
+            [
+              [
+                "Mon"
+              ],
+              [
+                "3"
+              ]
+            ],
+            [
+              [
+                "Tue"
+              ],
+              [
+                "6"
+              ]
+            ]
+          ],
+          "type": "table"
+        },
+        {
+          "columns": [
+            "Load",
+            "Value"
+          ],
+          "id": "load",
+          "rows": [
+            [
+              [
+                "Build"
+              ],
+              [
+                "12"
+              ]
+            ]
+          ],
+          "type": "table"
+        },
+        {
+          "columns": [
+            "Mix",
+            "Value"
+          ],
+          "id": "mix",
+          "rows": [
+            [
+              [
+                "Build"
+              ],
+              [
+                "12"
+              ]
+            ],
+            [
+              [
+                "Test"
+              ],
+              [
+                "30"
+              ]
+            ]
+          ],
+          "type": "table"
+        },
+        {
+          "id": "limit",
+          "runs": [
+            "Workers 4 → 6"
+          ],
+          "type": "para"
+        },
+        {
+          "columns": [
+            "Item",
+            "Value"
+          ],
+          "id": "notes",
+          "rows": [
+            [
+              [
+                "Owner"
+              ],
+              [
+                "Build team"
+              ]
+            ]
+          ],
+          "type": "table"
+        },
+        {
+          "columns": [
+            "Pool",
+            "Jobs",
+            "Seconds",
+            "State"
+          ],
+          "id": "rates",
+          "rows": [
+            [
+              [
+                "East"
+              ],
+              [
+                "42"
+              ],
+              [
+                "6"
+              ],
+              [
+                "Busy"
+              ]
+            ],
+            [
+              [
+                "West"
+              ],
+              [],
+              [],
+              []
+            ]
+          ],
+          "type": "table"
+        }
+      ],
+      "id": "pool",
+      "status": "reference",
+      "title": "Workers"
+    }
+  ],
+  "title": "Capacity"
+}

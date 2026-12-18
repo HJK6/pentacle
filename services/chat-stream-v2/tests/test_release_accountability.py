@@ -42,6 +42,8 @@ def _grant(spec, kind, principal="operator"):
 
 def test_handoff_keeps_independently_granted_release_attendance(tmp_path, monkeypatch):
     """The 2026-12-16 incident: five bindings handed over, one attended."""
+    from work_attendance import release_ids
+
     async def run():
         store = Store(":memory:"); store.start()
         try:
@@ -58,6 +60,10 @@ def test_handoff_keeps_independently_granted_release_attendance(tmp_path, monkey
             row = await store.fetch_session("alpha", "new")
             # four held grants carry; the context-only tag does not
             assert attendance_ids(row) == set(IDS[:4])
+            context = next(g for g in row["spec_binding_provenance"] if g["spec_id"] == IDS[4])
+            assert context["provenance"] == "handoff_inherited"
+            assert context["granting_principal"] == "alpha:old"
+            assert IDS[4] not in release_ids(row)
             assert row["assigned_spec_id"] == IDS[0]
         finally:
             store.stop()

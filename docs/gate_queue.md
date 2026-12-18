@@ -197,6 +197,72 @@ reserved command appears as a `runner_process` check failure. The nightly soak
 uses its existing admission path and takes priority once its scheduled
 launcher starts.
 
+## Automatic placement on a fleet issuer
+
+Configure the verified launcher on the daemon host once. Set
+`PENTACLE_GATE_ROUTING` to an absolute path outside the checkout containing
+private JSON like this example. Use the issuing machine's exact
+`socket.gethostname()`, a peer name from its machine registry, and the
+peer's Python installation or virtual environment with Python 3.13.
+The registry and launcher must agree on the peer's name and SSH destination.
+
+```json
+{
+  "issuer": "buildbox.local",
+  "peer": "peerbox",
+  "venv": "/opt/gate-python",
+  "tool_bin": ".local/opt/node22/bin",
+  "host_paths": ["native/", "test/local_service.test.js"],
+  "expect_seconds": {
+    "v2-merge": 1200, "v2-merge-capacity": 1200, "v2-merge-ci": 1200,
+    "v2-contract": 300, "v2-smoke": 600, "v2-unit": 1000,
+    "v2-unit-ci-shard": 600, "v2-pytest": 180, "v2-quarantined": 120,
+    "cli-pytest": 900, "shared-pytest": 300, "npm-test": 900
+  }
+}
+```
+
+Use `gate_env.py queue` as above or invoke `gate_env.py run` directly.
+On the configured issuer every target in the example takes the queue path
+without a host flag. Each target uses its own profile name, including aliases.
+The optional `tools/git-hooks/pre-push` uses the same path for its merge,
+applicable CLI and shared steps. It runs each suite sequentially and keeps
+all cases blocking. The separate public push guard is unchanged.
+
+Supply `--spec` or set `spec` in a private **per-seat** copy to match the
+current assignment, including for the optional hook. Explicit
+`--expect-seconds` overrides the corresponding estimate. Use a clean
+committed checkout. An incomplete request, dirty source, unavailable peer
+observation or unsupported profile stops the request. Run focused
+uncommitted work on the worker itself. Do not nest this launcher under
+`agent-orch gate run`. Unconfigured installations, peer children and
+prepare-only requests retain their existing behavior.
+
+The web gate, browser-backed web selections and matches against
+`host_paths` stay on the issuer. Entries name repository-relative files
+or directory prefixes. Include the local dependencies for live services,
+pinned daemons, signing, simulators, native tooling, publisher jobs and
+host volumes. The launcher checks changed paths against the frozen base,
+selected tests and expanded npm patterns. A single host dependency keeps
+the entire invocation together. An explicitly passed CLI instruction
+snapshot needs an identical read-only copy at `instruction_root` on the
+worker. The launcher compares the manifest digest and the worker verifies
+every file. No ambient environment is copied.
+
+Qualify each profile, its platform coverage and the peer toolchain before
+enabling fleet-wide placement. Keep the daemon's existing per-profile
+allowlist, release approval and scheduled job controls. For an outage,
+inspect peer status, cancel affected requests, wait for cleanup, and
+restore the previous issuer settings and registry under the normal
+release procedure. Recheck both queues. No request retries on a different
+host automatically.
+
+The prelease receipt includes the placement. A remote run keeps original
+events and logs on the peer under the lease ID. Redacted exports under
+`EVIDENCE/hold-…/` include the byte-exact manifest with runner hostname,
+target, commit, tree, request digest and attempt verification. Use peer
+inspection and the queue record for original evidence and cleanup.
+
 ## Peer runners
 
 The same queue and store can lease a configured peer as a runner. The run host

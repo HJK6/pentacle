@@ -4,12 +4,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const library = require('../lib/design_library.cjs');
+const { reviewSnapshot } = require('../lib/design_retention.cjs');
 
 function parse(argv) {
   const [command, ...flags] = argv, options = {};
-  for (let i = 0; i < flags.length; i += 2) {
+  for (let i = 0; i < flags.length;) {
+    if (flags[i] === '--all-projects' && command === 'prune') {
+      options['all-projects'] = true;
+      i++;
+      continue;
+    }
     if (!/^--[a-z-]+$/.test(flags[i]) || !flags[i + 1] || flags[i + 1].startsWith('--')) throw new Error('expected --name value');
     options[flags[i].slice(2)] = flags[i + 1];
+    i += 2;
   }
   return { command, options };
 }
@@ -22,6 +29,13 @@ async function thumbnails(dir, retained, hooks) {
 }
 async function run(argv, hooks = {}) {
   const { command, options: o } = parse(argv);
+  if (o['ignore-reviews'] !== undefined && (command !== 'prune' || o['all-projects'] || o['ignore-reviews'] !== 'yes')) {
+    throw new Error('--ignore-reviews yes requires prune with a single project');
+  }
+  const keep = o.keep === undefined ? 3 : o.keep === 'all' ? 'all' : Number(o.keep);
+  if (['publish', 'prune'].includes(command) && keep !== 'all' && (!Number.isInteger(keep) || keep < 2)) {
+    throw new Error('--keep must be "all" or a whole number of at least 2');
+  }
   if (!o.library && ['publish', 'record', 'verify', 'rollback', 'link-preview', 'board-screens', 'export', 'prune'].includes(command)) o.library = process.env.PENTACLE_DESIGN_LIBRARY_ROOT || path.join(os.homedir(), 'agent-workspace', 'design-library');
   const need = key => { if (!o[key]) throw new Error(`--${key} is required`); return path.resolve(o[key]); };
   if (command === 'import') {
@@ -108,8 +122,6 @@ async function run(argv, hooks = {}) {
     return { verified: true, project_id: r.manifest.project_id, revision_id: r.manifest.revision_id, files: r.manifest.files.length };
   }
   if (command === 'publish') {
-    const keep = o.keep === undefined ? 3 : o.keep === 'all' ? null : Number(o.keep);
-    if (keep !== null && (!Number.isInteger(keep) || keep < 2)) throw new Error('--keep must be "all" or a whole number of at least 2');
     const root = need('library'), recorder = require('../lib/design_record.cjs'), thumbnailer = require('../lib/design_thumbnail.cjs');
     const timings = {}; let lap = Date.now();
     const phase = name => { const now = Date.now(); timings[name] = now - lap; lap = now; };
@@ -146,13 +158,14 @@ async function run(argv, hooks = {}) {
     phase('install');
     const generated = recorded.views.map(view => view.generated).filter(Boolean);
     const outcome = { ...result, counts: { captured: generated.filter(g => !g.reused_from).length, reused: generated.filter(g => g.reused_from).length }, thumbnails: thumbnailCounts };
-    if (result.current && !result.reused && !result.incomplete && keep !== null) {
+    if (result.current && !result.reused && !result.incomplete) {
       // Pruning follows only a selection this process has just read back verified.
       try {
         if (library.createLibraryReader(root).selected(project).manifest?.revision_id !== result.revision_id) throw new Error('the new selection did not verify');
-        const pruned = library.pruneProject({ library: root, project, keep, apply: true });
-        outcome.pruned = { removed: pruned.remove.map(r => r.revision_id), bytes: pruned.bytes };
+        const pruned = library.pruneProject({ library: root, project, keep, apply: true, readQuestions: hooks.readQuestions });
+        outcome.pruned = pruned.refused ? { refused: pruned.refused } : { removed: pruned.remove.map(r => r.revision_id), bytes: pruned.bytes };
       } catch (error) { outcome.pruned = { refused: error.message }; }
+      if (keep === 'all' || keep > 3) outcome.pruned.keep_lowered = true;
       phase('prune');
     }
     return { ...outcome, timings_ms: timings };
@@ -163,12 +176,23 @@ async function run(argv, hooks = {}) {
   }
   if (command === 'reindex') return { drop: need('drop'), files: library.reindexDrop(need('drop')) };
   if (command === 'prune') {
-    if (!o.project) throw new Error('--project is required');
+    if (!!o.project === !!o['all-projects']) throw new Error('choose --project or --all-projects');
     if (o.apply !== undefined && o.apply !== 'yes') throw new Error('--apply takes only yes');
-    return library.pruneProject({ library: need('library'), project: o.project, keep: o.keep === undefined ? 3 : Number(o.keep), apply: o.apply === 'yes' });
+    const root = need('library');
+    const snapshot = o['ignore-reviews'] ? reviewSnapshot(() => []) : reviewSnapshot(hooks.readQuestions);
+    const prune = project => library.pruneProject({ library: root, project, keep, apply: o.apply === 'yes', snapshot });
+    if (o.project) return prune(o.project);
+    const projects = fs.readdirSync(library.contained(root, 'projects')).filter(id => library.ID.test(id)).sort();
+    const at = new Date().toISOString();
+    return projects.map(project => {
+      try { return { at, ...prune(project) }; }
+      catch (error) { return { at, project_id: project, refused: error.message, applied: false }; }
+    });
   }
   if (command === 'rollback') return library.rollback({ library: need('library'), project: o.project, revision: o.revision });
   throw new Error('usage: design-library.cjs import|board|prepare|record|verify|publish|export|reindex|prune|rollback|link-preview --name value; see docs/design-library.md');
 }
-if (require.main === module) run(process.argv.slice(2)).then(result => console.log(JSON.stringify(result))).catch(error => { console.error(error.message); process.exitCode = 1; });
+if (require.main === module) run(process.argv.slice(2)).then(result => {
+  for (const line of Array.isArray(result) ? result : [result]) console.log(JSON.stringify(line));
+}).catch(error => { console.error(error.message); process.exitCode = 1; });
 module.exports = { parse, run };
