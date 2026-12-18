@@ -918,13 +918,16 @@ class SpecsSubsystem:
                     continue
                 if not stat.S_ISDIR(before.st_mode):
                     continue
-                directories[status_dir] = (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+                fingerprint = (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+                members = set()
+                directories[status_dir] = (fingerprint, members)
                 if manifest is not None:
                     manifest[status_dir] = ()
                 with _bounded_directory(status_dir) as status_fd:
                     for child in status_dir.iterdir():
                         if _is_spec_sync_conflict(child) or child.is_symlink() or not child.is_dir():
                             continue
+                        members.add(child.name)
                         path = child / "spec.md"
                         try:
                             with _bounded_directory(child, parent_fd=status_fd) as directory:
@@ -982,10 +985,19 @@ class SpecsSubsystem:
                             identity = (str(front.get("id") or path.parent.name), bool(front.get("id")))
                             if identity != identities[path.parent]:
                                 raise SpecResolutionUnavailable("spec_identity_changed")
-            for path, fingerprint in directories.items():
+            # Directory timestamps can repeat across a mkdir. Recheck actual
+            # membership, including empty buckets and newly created statuses.
+            if strict and set(self._work_dirs(statuses=[])).difference(directories):
+                raise SpecResolutionUnavailable("spec_identity_changed")
+            for path, (fingerprint, members) in directories.items():
                 value = path.lstat()
                 if (value.st_dev, value.st_ino, value.st_mtime_ns, value.st_ctime_ns) != fingerprint:
                     raise SpecResolutionUnavailable("spec_identity_changed")
+                with _bounded_directory(path) as fd, os.scandir(fd) as entries:
+                    current = {entry.name for entry in entries
+                               if entry.is_dir(follow_symlinks=False) and not _is_spec_sync_conflict(path / entry.name)}
+                    if current != members:
+                        raise SpecResolutionUnavailable("spec_identity_changed")
             if probe:
                 return
             index = _IdentityIndex(folders, identities)
