@@ -139,16 +139,28 @@ def test_parent_wire_sanitizer_does_not_relabel_sidechain():
 
 def test_satellite_restart_marks_prior_capture_unknown(tmp_path, monkeypatch):
     import asyncio
+    import threading
     from satellite import Satellite, SatelliteConfig
     from usage_child_reader import ChildCoverageFile
     monkeypatch.setenv('HOME', str(tmp_path))
     marker = ChildCoverageFile()
     marker.write(activated_at='2026-01-01T00:00:00Z', status='active_unknown')
+
+    # The session writes coverage on a background thread. Signal only after the real write.
+    written = threading.Event()
+    write = ChildCoverageFile.write
+
+    def record_write(self, **fields):
+        write(self, **fields)
+        written.set()
+
+    monkeypatch.setattr(ChildCoverageFile, 'write', record_write)
+
     async def run():
         sat = Satellite(SatelliteConfig(host='lab', checkout=str(tmp_path), disabled=True, first_delay_s=30))
         task = asyncio.create_task(sat._session(None))
         try:
-            await asyncio.sleep(0)
+            assert await asyncio.to_thread(written.wait, 5), 'child coverage write did not finish'
             assert json.loads(Path(marker.path).read_text())['status'] == 'unknown'
         finally:
             task.cancel()
