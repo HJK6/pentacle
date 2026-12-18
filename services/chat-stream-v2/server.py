@@ -1121,6 +1121,8 @@ class Server:
             "work.lane.state": self._on_work_lane_state,
             "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
+            "work_lanes.updates": self._on_work_lane_updates,
+            "work_lanes.updates.seen": self._on_work_lane_updates,
             "work_lanes.list": self._on_work_lanes_list,
             "work_lanes.show": self._on_work_lanes_show,
             "work_lanes.adopt_preview": self._on_work_lanes_adopt_preview,
@@ -2141,6 +2143,11 @@ class Server:
         for websocket in tuple(recipients):
             if websocket in self._client_system_producers:
                 continue
+            if frame_type == "work_lanes.inventory" and self.work_lanes is not None:
+                if websocket in self._client_dot_connections or websocket in self._client_scoped_connections:
+                    continue
+                if (websocket in self.work_lanes.update_clients) != ("updates_new" in frame):
+                    continue
             if not self._is_loopback_client(websocket) and not self._operator_authenticated(websocket):
                 auth = await self._auth_context(websocket, {})
                 if not auth.get("token_verified"):
@@ -2234,6 +2241,8 @@ class Server:
         self._client_snapshot_requested.pop(websocket, None)
         self._client_assistant_composite_v1.pop(websocket, None)
         self._client_work_lanes_v1.pop(websocket, None)
+        if self.work_lanes is not None:
+            self.work_lanes.update_clients.discard(websocket)
         self._client_last_sent_digest.pop(websocket, None)
         self._client_inflight_coalescible.pop(websocket, None)
         self._host_stats_clients.discard(websocket)
@@ -2773,6 +2782,9 @@ class Server:
             if code:
                 self._diag_auth_failure(websocket, code)
                 return [self._auth_error_frame(verb, request_id, code)]
+            if verb == "work_lanes.updates.seen" and (
+                    websocket in self._client_scoped_connections or websocket in self._client_dot_connections):
+                return [self._auth_error_frame(verb, request_id, "work_lanes_unauthorized")]
             # External scoped ("Dot") connection enforcement. Keyed on the STICKY
             # connection marker (not the per-RPC dot_principal flag) and run for
             # EVERY verb incl. base-exempt ping/hello and even loopback — so a
@@ -2815,9 +2827,13 @@ class Server:
                     )
                     if not readable:
                         return [self._auth_error_frame(verb, request_id, "blob_forbidden")]
+            if verb in {"work_lanes.show", "work_lanes.list"} and self.work_lanes is not None and (
+                    websocket in self.work_lanes.update_clients):
+                dispatch_msg["_client_websocket"] = websocket
             if verb in {
                 "hello", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
                 "work.item.seats", "work.lane.state",
+                "work_lanes.updates", "work_lanes.updates.seen",
                 # Upload verbs carry the owning connection so an interrupted
                 # upload can be torn down when that connection closes.
                 "upload_blob_init", "upload_blob_chunk",
@@ -2850,8 +2866,10 @@ class Server:
                 actor_reset = host_transfer.actor_context.set(actor)
             # event.push takes no seat lock: it is a satellite verb, and its mirror reads run on the feature reader.
             # await_spawn can park at boot or on a read without blocking the actor's sends.
+            unlocked_read = verb in self.lock_free_reads or (
+                verb in {"work_lanes.show", "work_lanes.list", "list_sessions"} and self._lane_updates_enabled(dispatch_msg))
             if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
-                                                        'event.push','await_spawn'} and verb not in self.lock_free_reads:
+                                                        'event.push','await_spawn'} and not unlocked_read:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
@@ -2871,7 +2889,7 @@ class Server:
                     )
                 else:
                     reply = await handler(dispatch_msg)
-                if actor_reset is not None and (verb == "await_spawn" or verb in self.lock_free_reads):
+                if actor_reset is not None and (verb == "await_spawn" or unlocked_read):
                     # The unlocked read may outlive the caller's authority.
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
@@ -3668,6 +3686,9 @@ class Server:
         subscribed = subscribe.get("capabilities") if isinstance(subscribe.get("capabilities"), dict) else {}
         return bool(capabilities.get("work_lanes_v1") or subscribed.get("work_lanes_v1"))
 
+    def _lane_updates_enabled(self, msg):
+        return self.work_lanes is not None and msg.get("_client_websocket") in self.work_lanes.update_clients
+
     def _work_lanes_capable_for_message(self, msg: dict[str, Any]) -> bool:
         """Lane data only for non-scoped, non-Dot clients that negotiated work_lanes_v1."""
         if self.work_lanes is None:
@@ -4123,6 +4144,13 @@ class Server:
             self._client_snapshot_requested[websocket] = snapshot_requested
             self._client_assistant_composite_v1[websocket] = self._client_wants_assistant_composite(msg)
             self._client_work_lanes_v1[websocket] = self._client_wants_work_lanes(msg)
+            if self.work_lanes is not None:
+                caps = msg.get("capabilities")
+                if (self._work_lanes_capable_for_message(msg) and isinstance(caps, dict)
+                        and caps.get("work_lane_updates_v1") is True):
+                    self.work_lanes.update_clients.add(websocket)
+                else:
+                    self.work_lanes.update_clients.discard(websocket)
             self._diag_admitted(websocket, msg, events_mode, snapshot_requested)
             # v1 (parent ruling f4e6c3cf): a Dot connection's hello discloses no
             # fleet data, whatever it subscribed to. Return exactly
@@ -4162,6 +4190,8 @@ class Server:
             }]
             if self._any_composite_enabled():
                 frames[0]["capabilities"] = {"assistant_composite_v1": True}
+            if self._lane_updates_enabled(msg):
+                frames[0].setdefault("capabilities", {}).update(work_lanes_v1=True, work_lane_updates_v1=True)
             if str(subscribe.get("mode") or "").lower() != "rpc" and "hosts.stats" not in exclude_event_types:
                 frames.append(self.hosts_stats_frame())
             return frames
@@ -4230,6 +4260,7 @@ class Server:
                 ) else {}),
                 **({"assistant_composite_v1": True} if self._any_composite_enabled() else {}),
                 **({"work_lanes_v1": True} if self.work_lanes is not None else {}),
+                **({"work_lane_updates_v1": True} if self._lane_updates_enabled(msg) else {}),
             },
             "error_reporting_credential_id": (msg.get("_auth_context") or {}).get("credential_id") if self.error_alerts is not None and self._operator_authenticated(websocket) and not (msg.get("_auth_context") or {}).get("token_verified") else None,
             "sessions": snapshot_sessions,
@@ -4280,10 +4311,12 @@ class Server:
         hello: dict[str, Any] = {"type": "hello"}
         if self._any_composite_enabled():
             hello["capabilities"] = {"assistant_composite_v1": True}
+        if self._lane_updates_enabled(msg):
+            hello.setdefault("capabilities", {}).update(work_lanes_v1=True, work_lane_updates_v1=True)
         if self._work_lanes_capable_for_message(msg):
             # The hello bootstrap carries the same projection as the push frame;
             # on a busy advisory reader the next frame is sent even if unchanged.
-            try: snapshot["work_lanes"] = await self.work_lanes.current(read=True)
+            try: snapshot["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
             except StoreReadBusy: self.work_lanes.force_emit()
         hello["hostedDashboardPolicy"] = hosted_dashboard_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
@@ -4347,7 +4380,7 @@ class Server:
             active = [self._dot_project_session(row) for row in active]
         reply: dict[str, Any] = {"type": "list_sessions.ok", "active": active}
         if self._work_lanes_capable_for_message(msg):
-            try: reply["work_lanes"] = await self.work_lanes.current(read=True)
+            try: reply["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
             except StoreReadBusy: self.work_lanes.force_emit()
         return reply
 
@@ -5429,6 +5462,7 @@ class Server:
                 "capabilities": {
                     "assistant_composite_v1": self._client_assistant_composite_v1.get(websocket, False),
                     "work_lanes_v1": self._client_work_lanes_v1.get(websocket, False),
+                    "work_lane_updates_v1": self.work_lanes is not None and websocket in self.work_lanes.update_clients,
                 },
             }, refresh=True)
             await self._send_direct(websocket, [frame for frame in frames if frame.get("type") == "snapshot"])
@@ -5817,6 +5851,18 @@ class Server:
         root = reader() if callable(reader) else None
         return {"type": "work.owed.ok", "owed_dispositions": await self.store.work_owed(now=time.time(), root_binding=root)}
 
+    async def _on_work_lane_updates(self, msg):
+        self._work_lanes_reader(msg)
+        if not self._lane_updates_enabled(msg):
+            raise VerbError("work_lanes_unauthorized", "lane updates require a negotiated session")
+        auth = msg["_auth_context"]
+        ws = msg["_client_websocket"]
+        if msg["type"] == "work_lanes.updates.seen" and (
+                not self._operator_authenticated(ws) or not auth.get("operator_authenticated")
+                or auth.get("token_verified") or ws in self._client_authenticated_streams):
+            raise VerbError("work_lanes_unauthorized", "only the operator can mark updates seen")
+        return await self.work_lanes.feed(msg)
+
     async def _on_work_lanes_list(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
         limit = msg.get("limit", 200)
@@ -5829,7 +5875,8 @@ class Server:
         if before_lane_id is not None and not isinstance(before_lane_id, str):
             raise VerbError("work_lanes_list_invalid", "before_lane_id must be a string")
         try: return await self.work_lanes.list(include_done=bool(msg.get("include_done")), limit=limit,
-                                               before_updated_at=before, before_lane_id=before_lane_id)
+                                               before_updated_at=before, before_lane_id=before_lane_id,
+                                               with_updates=self._lane_updates_enabled(msg))
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lanes are busy; retry", retryable=True, action_committed=False) from None
 
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -5839,7 +5886,8 @@ class Server:
         after, event_after = msg.get("changed_after"), msg.get("events_after")
         known = (isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
                  and after in self._lane_detail_history.get(lane_id, {}))
-        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if known else None) if lane_id else None
+        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if known else None,
+                                                   with_updates=self._lane_updates_enabled(msg)) if lane_id else None
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
         if shown is None or shown["_projection_row"] is None:
             self._lane_detail_history.pop(lane_id, None)

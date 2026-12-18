@@ -25,6 +25,86 @@ export const WORK_LANE_UPDATE_KINDS: readonly WorkLaneUpdateKind[] = [
   'major_decision', 'lane_started', 'lane_completed', 'lane_blocked', 'lane_unblocked', 'milestone',
 ];
 
+const UPDATE_MARKS = {
+  item_done: 'done', item_unblocked: 'done', milestone: 'done', lane_started: 'done',
+  lane_completed: 'done', lane_unblocked: 'done', item_blocked: 'blocked', lane_blocked: 'blocked',
+  item_waiting: 'waiting', major_decision: 'decision',
+} as const;
+
+export type WorkLaneFeedKind = keyof typeof UPDATE_MARKS;
+export const workLaneUpdateMark = (kind: WorkLaneFeedKind) => UPDATE_MARKS[kind];
+export type WorkLaneFeedRow = {
+  seq: number; update_id: string; lane_id: string; lane_title: string;
+  goal_id: string | null; goal_title: string | null; spec_id: string | null;
+  kind: WorkLaneFeedKind; text: string; ts: string; until: string | null; seen_mark: number | null;
+};
+type WorkLaneUpdateSummary = { latest_update?: WorkLaneFeedRow | null; updates_new?: number };
+export type WorkLaneUpdatesRequest = { request_id?: string } & (
+  | { type: 'work_lanes.updates'; lane_id?: string; goal_id?: string; kinds?: WorkLaneFeedKind[];
+      limit?: number; before?: number }
+  | { type: 'work_lanes.updates.seen'; update_ids: string[]; scope?: never; through?: never }
+  | { type: 'work_lanes.updates.seen'; scope: string; through: number; update_ids?: never }
+);
+export type WorkLaneUpdatesReply = { request_id?: string } & (
+  | { type: 'work_lanes.updates.ok'; rows: WorkLaneFeedRow[]; next: number | null; head: number; new_total: number }
+  | { type: 'work_lanes.updates.seen.ok'; mark: number; marked: number }
+  | { type: 'work_lanes.updates.error' | 'work_lanes.updates.seen.error'; error_code: string; error?: string }
+);
+
+const ordinal = (n: unknown, min = 1): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= min;
+const feedKind = (k: unknown): k is WorkLaneFeedKind =>
+  typeof k === 'string' && Object.prototype.hasOwnProperty.call(UPDATE_MARKS, k);
+
+export function parseWorkLaneFeedRow(row: unknown): WorkLaneFeedRow | null {
+  if (!isRec(row) || !ordinal(row.seq) || !feedKind(row.kind) || !nonEmpty(row.update_id)
+    || !nonEmpty(row.lane_id) || !nonEmpty(row.lane_title) || !nonEmpty(row.text) || !nonEmpty(row.ts)
+    || (row.goal_id !== null && !goalId(row.goal_id)) || (row.goal_title !== null && !nonEmpty(row.goal_title))
+    || (row.spec_id !== null && !nonEmpty(row.spec_id)) || (row.until !== null && !calendarDate(row.until))
+    || (row.seen_mark !== null && !ordinal(row.seen_mark))) return null;
+  return row as WorkLaneFeedRow;
+}
+
+export function parseWorkLaneUpdatesRequest(raw: unknown): WorkLaneUpdatesRequest | null {
+  if (!isRec(raw) || ('request_id' in raw && !nonEmpty(raw.request_id))) return null;
+  if (raw.type === 'work_lanes.updates') {
+    if (('lane_id' in raw && !nonEmpty(raw.lane_id)) || ('goal_id' in raw && (!raw.lane_id || !goalId(raw.goal_id)))
+      || ('limit' in raw && (!ordinal(raw.limit) || raw.limit > 50)) || ('before' in raw && !ordinal(raw.before))
+      || ('kinds' in raw && (!Array.isArray(raw.kinds) || raw.kinds.length > 10 || !raw.kinds.every(feedKind)))) return null;
+  } else if (raw.type === 'work_lanes.updates.seen') {
+    if ('update_ids' in raw) {
+      if ('scope' in raw || 'through' in raw || !Array.isArray(raw.update_ids)
+        || !raw.update_ids.length || raw.update_ids.length > 100 || !raw.update_ids.every(nonEmpty)) return null;
+    } else if (!nonEmpty(raw.scope) || !ordinal(raw.through, 0)) return null;
+  } else return null;
+  return raw as WorkLaneUpdatesRequest;
+}
+
+export function parseWorkLaneUpdatesReply(raw: unknown): WorkLaneUpdatesReply | null {
+  if (!isRec(raw) || ('request_id' in raw && !nonEmpty(raw.request_id))) return null;
+  switch (raw.type) {
+    case 'work_lanes.updates.ok':
+      if (!Array.isArray(raw.rows) || !raw.rows.every(parseWorkLaneFeedRow) || !ordinal(raw.head, 0)
+        || !ordinal(raw.new_total, 0) || (raw.next !== null && !ordinal(raw.next))) return null;
+      break;
+    case 'work_lanes.updates.seen.ok':
+      if (!ordinal(raw.mark) || !ordinal(raw.marked, 0)) return null;
+      break;
+    case 'work_lanes.updates.error':
+    case 'work_lanes.updates.seen.error':
+      if (!nonEmpty(raw.error_code) || ('error' in raw && !str(raw.error))) return null;
+      break;
+    default: return null;
+  }
+  return raw as WorkLaneUpdatesReply;
+}
+
+function updateSummary(raw: Rec): WorkLaneUpdateSummary {
+  return {
+    ...('latest_update' in raw ? { latest_update: parseWorkLaneFeedRow(raw.latest_update) } : {}),
+    ...(ordinal(raw.updates_new, 0) ? { updates_new: raw.updates_new } : {}),
+  };
+}
+
 export type WorkLaneLead = {
   stream_id: string;
   generation: string | null;
@@ -67,6 +147,9 @@ export type WorkLaneExpectedWait = {
   until: string; reason: string; by: string | null; registered_at: string | null; ended_reason?: string | null;
 };
 export type WorkLaneGoalDetail = {
+  latest_update?: WorkLaneFeedRow | null;
+  done_when?: string | null;
+  eta_at?: string | null;
   moving?: number; blocked?: number; working?: boolean;
   /** Blocked members whose expected wait is valid; `blocked` stays the raw count. */
   waiting?: number;
@@ -190,7 +273,7 @@ export type WorkIndexStatus = {
   error: string | null;
 };
 
-export type WorkLane = {
+export type WorkLane = WorkLaneUpdateSummary & {
   /** Daemon activity, with unknown future words preserved. */
   activity?: string | null;
   /** Current external packets on effective members; absent when there are none. */
@@ -242,7 +325,7 @@ export type WorkLanesCounts = { open: number; active: number; paused: number; bl
 
 export type WorkProject = { project_id: string; title: string; icon: LaneIconKey; version: number | null; lanes: string[] };
 
-export type WorkLanesInventory = {
+export type WorkLanesInventory = WorkLaneUpdateSummary & {
   projects: WorkProject[];
   lanes: WorkLane[];
   counts: WorkLanesCounts;
@@ -383,6 +466,9 @@ function normalizeExpectedWait(raw: unknown): WorkLaneExpectedWait | null {
 function normalizeGoalDetail(raw: Rec): WorkLaneGoalDetail {
   const moving = count(raw.moving), blocked = count(raw.blocked), waiting = count(raw.waiting), wait = normalizeWait(raw.wait);
   return {
+    ...('latest_update' in raw ? { latest_update: parseWorkLaneFeedRow(raw.latest_update) } : {}),
+    ...('done_when' in raw ? { done_when: str(raw.done_when) } : {}),
+    ...('eta_at' in raw ? { eta_at: str(raw.eta_at) } : {}),
     ...(moving !== null ? { moving } : {}), ...(blocked !== null ? { blocked } : {}),
     ...(waiting !== null ? { waiting } : {}), ...(wait ? { wait } : {}),
     ...(typeof raw.working === 'boolean' ? { working: raw.working } : {}),
@@ -589,7 +675,7 @@ function normalizeLane(raw: unknown): WorkLane | null {
     : Array.isArray(raw.goal_counts) && raw.goal_counts.length === 4 ? raw.goal_counts.map(count) : null;
   const waiting = normalizeWait(raw.waiting);
   return {
-    lane_id: laneId,
+    lane_id: laneId, ...updateSummary(raw),
     ...(nonEmpty(raw.project_id) ? { project_id: nonEmpty(raw.project_id)! } : {}),
     ...(normalizeExternal(raw.external) ? { external: normalizeExternal(raw.external)! } : {}),
     ...('activity' in raw ? { activity: str(raw.activity) } : {}),
@@ -661,7 +747,7 @@ export function normalizeWorkLanesInventory(frame: unknown): WorkLanesInventory 
     projects.push({ project_id: id, title, icon: raw.icon as LaneIconKey, version: finite(raw.version),
       lanes: Array.isArray(raw.lanes) ? raw.lanes.filter((id): id is string => typeof id === 'string') : [] });
   }
-  return { projects, lanes, counts, truncated: frame.truncated === true, generated_at: str(frame.generated_at), work_index: normalizeWorkIndex(frame.work_index) };
+  return { ...updateSummary(frame), projects, lanes, counts, truncated: frame.truncated === true, generated_at: str(frame.generated_at), work_index: normalizeWorkIndex(frame.work_index) };
 }
 
 /**

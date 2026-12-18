@@ -38,14 +38,14 @@ Paging uses the compound key (`updated_at`, `lane_id`), descending, so lanes wit
 
 ## Lane updates
 
-Each update is a composite `chat.event` with `publish_kind:"lane_update"` and `message_id:"publication:"+update_id`, where `update_id = "lane-update:<lane_id>:<source_id>"`. `text` is the summary, so older clients render it as prose.
+Each lane-level update is a composite `chat.event` with `publish_kind:"lane_update"` and `message_id:"publication:"+update_id`, where `update_id = "lane-update:<lane_id>:<source_id>"`. `text` is the summary, so older clients render it as prose.
 
 `raw.lane_update` is `{update_id, lane_id, kind, summary, source{type, id, grouped_ids?}, state, prior_state, owner_kind, title, ts}`, where:
 
 - `kind` is one of `major_decision`, `lane_started`, `lane_completed`, `lane_blocked`, `lane_unblocked`, `milestone`.
 - `source.type` is one of `transition`, `decision`, `milestone`, `adoption`.
 
-Updates arrive both live (as a `chat.event` broadcast) and through history (`request_stream_events` on the composite). Deduplicate by `message_id`.
+Lane-level updates arrive both live (as a `chat.event` broadcast) and through history (`request_stream_events` on the composite). Deduplicate by `message_id`. For item updates and shared seen marks, see [the feed](#lane-updates-and-shared-seen-marks).
 
 ## Lane lifecycle and authority
 
@@ -327,6 +327,89 @@ AC counts, estimate (including its `as_of`), exemption, status text or next acti
 `item:<lane_id>:<spec_id>:<obs_rev>`; baseline observations emit nothing.
 A→B→A→B yields revisions 2, 3, 4; restart, stale reads and repeated sweeps emit
 nothing. Item changes remain lane history and never publish chat updates.
+
+### Lane updates and shared seen marks
+
+Send both capabilities in the initial hello. The daemon confirms
+`work_lane_updates_v1` in the hello and snapshot, or in `ready` for an RPC
+connection. Wait for confirmation before sending either request. Connections
+without the opt-in keep the original snapshot, inventory pushes, list, show,
+delta and reconnect frames. Scoped and Dot clients cannot use the feed.
+
+```json
+{"type":"hello","capabilities":{"work_lanes_v1":true,"work_lane_updates_v1":true}}
+{"type":"work_lanes.updates","request_id":"page-1","lane_id":"wl-example","kinds":["item_done"],"limit":30}
+{"type":"work_lanes.updates.ok","request_id":"page-1","head":43,"new_total":2,"next":null,"rows":[{"seq":42,"update_id":"item:wl-example:spec_demo__bridge:2","lane_id":"wl-example","lane_title":"Crossing","goal_id":"g_1234567890abcdef12345678","goal_title":"Open the bridge","spec_id":"spec_demo__bridge","kind":"item_done","text":"Traffic crosses the bridge.","ts":"2027-01-15T08:00:01.000Z","until":null,"seen_mark":null}]}
+```
+
+The optional selectors are `lane_id`, projected `goal_id` (requires a lane),
+`kinds` (up to ten kinds), exclusive `before` (positive sequence number), and
+`limit` (1–50, default 30). Omit the lane to include every lane, even a parked,
+paused, completed or off-screen lane. Read newest first. Pass `next` as
+`before` for the next page until it is null. The newest sequence `head` (zero
+when empty) and unseen count `new_total` cover the whole lane or all lanes,
+regardless of filters and page. Titles are current. A missing goal has a null
+title. The original goal id stays with the row after a move.
+
+The CLI read never marks anything seen. Use
+`agent-orch work-lane updates [LANE] [--goal-id ID] [--limit N] [--before SEQ] --json`.
+A front desk `work-lane update` accepts `--goal-id` for a goal belonging to
+that lane. The six publication kinds are `lane_started`, `lane_completed`,
+`lane_blocked`, `lane_unblocked`, `major_decision` and `milestone`. Their chat
+cards keep the existing text limit of 280 characters and the existing format.
+
+The additive table `v2_work_lane_updates` starts empty. The same transaction
+as the source change assigns an increasing integer `seq` and a unique
+`update_id` from the event or wait registration. It stores the fields shown
+above except the two titles, plus a `superseded` flag. Keep this table and
+the `work_lane_updates.mark` counter in `kv` together on restore. Historical
+events are never backfilled. Counts and latest rows are read from the table,
+so there is no separate index to rebuild.
+
+An observed stage change for an item with a lane goal can produce one row.
+Completion uses the Status line or title (`item_done`). Becoming blocked uses
+the Blockers line or the title followed by “is blocked” (`item_blocked`).
+Leaving blocked for a nonterminal stage gives `item_unblocked`. First
+observations, unchanged stages and deprecation are silent. A new expected
+wait creates `item_waiting` with the plain reason or the title followed by
+“is waiting”, and the UTC review date in `until`. It supersedes the item's
+newest row if that row was a block. Superseded rows disappear from pages,
+counts and latest rows. Renewal only changes the date. A renewal of a wait
+from before migration, clearing and expiry create no row. Item text is cut
+at a word boundary with an ellipsis to fit 160 characters. Item rows never
+create chat cards or appear in legacy lane updates.
+
+Only an authenticated operator without a verified seat identity can mark
+rows. On the home screen send the ids actually seen (1–100, unknown ids are
+ignored). On opening a list send its lane id or `all` and the first page's
+`head` as inclusive `through`. A higher value stops at the current head.
+
+```json
+{"type":"work_lanes.updates.seen","request_id":"home","update_ids":["item:wl-example:spec_demo__bridge:2"]}
+{"type":"work_lanes.updates.seen.ok","request_id":"home","mark":7,"marked":1}
+{"type":"work_lanes.updates.seen","request_id":"visit","scope":"all","through":43}
+{"type":"work_lanes.updates.seen.ok","request_id":"visit","mark":8,"marked":1}
+```
+
+Every accepted transaction gets a fresh mark, including a replay that changes
+zero rows. Only unseen rows take that mark. Keep the visit's mark across all
+pages and show a dot for a null or matching `seen_mark`. The transaction
+defines visit membership. A different session that marked a row first keeps
+its own mark on that row. Later arrivals stay unseen. The daemon pushes the
+new inventory to opted-in clients only when at least one mark changed.
+Invalid selectors, mixed mark forms and a foreign decision goal yield
+`work_lanes_invalid`. Unauthorized marks yield `work_lanes_unauthorized`.
+
+Inventory and list include `updates_new` and `latest_update` globally and per
+lane. The show projection and delta carry the lane values. A latest update
+has the same fields as a page row, or is null. Goal previews and show goals
+carry `left_h` (null for incomplete estimates), `moving`, `blocked`, `waiting`
+and `eta_at`. Only parked previews include `parked_at`. ETA is the latest UTC
+ETA among all in-progress members with a lead, even beyond the first page.
+It is null if there are none or any such ETA is missing or past. Show goals
+also include `latest_update` and `done_when`, the Goal section from the
+paragraph starting “Done when” through the end of that section, limited to
+280 characters or null when absent. Inventory goal previews omit both.
 
 ### Release preparation and rollback
 
@@ -752,7 +835,13 @@ Existing `status_text`/`next_action_text` keep their raw values. `status_line`/`
 
 Spec `goal_text` is detail-only, normalized paragraph prose capped at 2000 code points, with `goal_text_truncated` and `goal_source` (`spec_id,revision`). A goal-filtered page adds one `projection.selected_goal` containing its summary/Goal prose (`summary_text`, `goal_text`, corresponding truncated flags and `source` canonical epic/revision), also capped at 2000 code points each. Goal previews carry no new prose. Detail-only `visibility_counts` on the lane and selected goal count distinct items over the full membership: unfinished, working, blocked, needs_answer and checkpoint_deficient. Unknown counts are null; `complete` discloses source/presence/questions availability. Counts never derive from capped seat/member arrays.
 
-Inventory budgets are unchanged: at most 800 added bytes per member over the existing pre-fields baseline, 2624 bytes per lane goal envelope, 327680 bytes at 16x8 and 1310720 at 64x8. No new checkpoint/prose metadata appears in inventory. A detail member adds at most 49152 encoded JSON bytes and selected-goal additions at most 65536; actual paginated responses remain at most 4194304 bytes with at most 32 members. New detail fields appear once in top-level `members`; `projection.members` retains its legacy fields for the same page. Normalizers preserve optional/retired policy fields; no duplicate checkpoint object or lane/goal narrative is created.
+For clients without `work_lane_updates_v1`, inventory budgets are unchanged. The limits are at most 800 added bytes per member over the existing pre-fields baseline, 2624 bytes per lane goal envelope, 327680 bytes at 16x8 and 1310720 at 64x8. No new checkpoint/prose metadata appears in inventory. A detail member adds at most 49152 encoded JSON bytes and selected-goal additions at most 65536; actual paginated responses remain at most 4194304 bytes with at most 32 members. New detail fields appear once in top-level `members`; `projection.members` retains its legacy fields for the same page. Normalizers preserve optional/retired policy fields; no duplicate checkpoint object or lane/goal narrative is created.
+
+For negotiated `work_lane_updates_v1` inventory, the correlated frame limits
+are **447 KiB at 16×8** and **1778 KiB at 64×8**. The measured frames with
+the narrower previews were 365730 and 1456098 bytes. Each budget includes
+25% headroom rounded up to a whole KiB. The 4 MiB transport ceiling remains
+separate. See [lane updates](#lane-updates-and-shared-seen-marks).
 
 A NEW open assigned execution lead's `implementation_ready` assertion requires a valid current coherently read checkpoint in addition to existing verified-QA requirements. Invalid/unverifiable source returns `work_checkpoint_invalid`/`work_checkpoint_unverifiable` and field repairs before the readiness row is stored. Ordinary progress/error/recovery/QA reports remain usable. Accepted report replay retains its original policy/source snapshot and payload identity even after source deletion or policy change; new assertions use current policy. These checks certify the recorded snapshot, never shipment or arbitrary prose truth.
 

@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+import work_lane_updates
 from work_lane_progress import lane_state, lane_progress, seat_live, seat_working, working_spec_ids, member_status_behind
 from store_work_index import member_ids
 from store import StoreReadBusy
@@ -263,6 +264,8 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
             else:
                 waiting["activity"] = activity
     progress = lane_progress(lane, now_iso=now_iso, index_available=index_available, all_members=all_members)
+    if "_updates" in lane:
+        lane.update(_lead_etas={}, _now=now_iso)
     detail_keys = detail_member_keys()
     if sessions_by_stream is not None and lane.get("_attendance_desk", None) is not False:
         from work_attendance import item_lead_live
@@ -272,6 +275,12 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
             (m.get("status") == "analysis" and by_spec.get(m["spec_id"])) or
             (m.get("status") == "in_progress" and any(item_lead_live(row)
                 for _, row in by_spec.get(m["spec_id"], ())))}
+        if "_updates" in lane:
+            for spec in lane["_moving_specs"]:
+                leads = sorted((pair for pair in by_spec[spec] if item_lead_live(pair[1])),
+                               key=lambda pair: (_ROLE_ORDER.get(pair[1].get("role"), 9), pair[0]))
+                if leads:
+                    lane["_lead_etas"][spec] = _status_card(leads[0][1].get("status_card"))["eta_at"]
         # Preserve the installed client's needs-you gate even when every
         # question-bearing member falls beyond its eight-row inventory preview.
         if not all_members and not any((questions_by_spec or {}).get(m["spec_id"], {}).get("count")
@@ -324,6 +333,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
                          "kind": lane.get("_chat_kind") or "session",
                          "available": lane.get("_chat_available") or "unavailable"},
         "last_update": lane.get("_last_update"),
+        **lane.get("_updates", {}),
         "progress_at": max((m["_progress_at"] for m in lane.get("_members") or [] if m.get("_progress_at")), default=None),
         "state_at": lane.get("_state_at"),
         **progress, **project_goals(lane, all_goals=all_members),
@@ -550,11 +560,14 @@ class WorkLanesInventory:
         self._last_pass = float("-inf")
         self._last_sweep = float("-inf")
         self._index_dirty = specs is not None
+        self.update_clients = set()
         self._last_signature: str | None = None
+        self._updates_signature = None
         self._lock = asyncio.Lock()
         self._force_emit = False
         self._dirty = False
         self._emit_dirty = False
+        self._updates_dirty = False
         self._input_signature: str | None = None
         # Reconcile passes started and finished; waiters wait for a pass, not for emit work.
         self._reconciles_started = 0
@@ -610,6 +623,12 @@ class WorkLanesInventory:
         self._emit_dirty = True
         self._start_drain()
 
+    def request_updates(self):
+        # Wait registration may hold a seat lock. Use the existing unlocked drain.
+        if self.update_clients:
+            self._updates_dirty = True
+            self._start_drain()
+
     def force_emit(self) -> None:
         """Send the next frame even if unchanged, for a reply that left out work_lanes."""
         self._force_emit = True
@@ -645,15 +664,21 @@ class WorkLanesInventory:
             self._task = asyncio.create_task(self._drain(), context=context)
 
     async def _drain(self) -> None:
-        while (self._running or self.specs is None) and (self._dirty or self._emit_dirty):
+        while (self._running or self.specs is None) and (self._dirty or self._emit_dirty or self._updates_dirty):
             wait = self._last_pass + self.refresh_min_s - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
                 continue
+            updates_only = self._updates_dirty and not (self._dirty or self._emit_dirty)
+            self._updates_dirty = False
             reconcile, self._dirty, self._emit_dirty = self._dirty, False, False
             self._last_pass = time.monotonic()
             reconciled = False
             try:
+                if updates_only:
+                    async with self._lock:
+                        await self._push_updates()
+                    continue
                 if not reconcile:
                     await self.emit_if_changed()
                     continue
@@ -796,23 +821,43 @@ class WorkLanesInventory:
             log.exception("work lanes question attribution unavailable")
             return None
 
-    async def _source_snapshot(self, *, include_done=False, read=False):
+    async def feed(self, msg):
+        if msg["type"] == "work_lanes.updates":
+            return await self.store.read_feature(lambda conn: work_lane_updates.page(conn, msg))
+        result = await self.store._external_work_txn(lambda conn: work_lane_updates.mark(conn, msg))
+        if result["marked"]:
+            await self.updates_changed()
+        return result
+
+    async def updates_changed(self):
+        # The write has committed. A failed inventory read must not lose its reply.
+        try:
+            async with self._lock:
+                await self._push_updates()
+        except Exception:
+            log.exception("lane update push failed, retrying on the next pass")
+            self.request_emit()
+
+    async def _source_snapshot(self, *, include_done=False, read=False, with_updates=False):
+        if with_updates:
+            return await self.store.work_lane_snapshot(include_done=include_done, read=read, with_updates=True)
         snapshot = getattr(self.store, "work_lane_snapshot", None)
         if snapshot is not None:
             return await snapshot(include_done=include_done, read=read)
         # Compatibility for consumers implementing the older Store protocol.
         return await self.store.work_lane_rows(include_done=include_done), await self.store.work_index_status()
 
-    async def current(self, *, read=False) -> dict[str, Any]:
-        rows, work_index = await self._source_snapshot(read=read)
-        return build_frame(rows, session_presence(self.sessions),
-                           work_index=work_index,
-                           worked_by_spec=self.worked.values,
-                           questions_by_spec=await self.questions_by_spec())
+    async def current(self, *, read=False, with_updates=False) -> dict[str, Any]:
+        rows, work_index, *extra = await self._source_snapshot(read=read, with_updates=with_updates)
+        frame = build_frame(rows, session_presence(self.sessions), work_index=work_index,
+                            worked_by_spec=self.worked.values, questions_by_spec=await self.questions_by_spec())
+        if extra:
+            frame.update(extra[0])
+        return frame
 
     async def list(self, *, include_done: bool = False, limit: int = 200,
                    before_updated_at: str | None = None, before_lane_id: str | None = None,
-                   members: bool = False) -> dict[str, Any]:
+                   members: bool = False, with_updates=False) -> dict[str, Any]:
         """Page by the compound key (updated_at, lane_id) descending, so ties never drop lanes."""
         key = lambda lane: (str(lane.get("updated_at") or ""), lane["lane_id"])  # noqa: E731
         def select_rows(rows):
@@ -821,7 +866,8 @@ class WorkLanesInventory:
                 cursor = (before_updated_at, before_lane_id or "\uffff")
                 ordered = [row for row in ordered if key(row) < cursor]
             return ordered[:limit]
-        rows, work_index = await self._source_snapshot(include_done=include_done, read=True)
+        rows, work_index, *extra = await self._source_snapshot(include_done=include_done, read=True,
+                                                              with_updates=with_updates)
         lanes = project_lanes(rows, session_presence(self.sessions),
                               worked_by_spec=self.worked.values,
                               questions_by_spec=await self.questions_by_spec())
@@ -834,14 +880,39 @@ class WorkLanesInventory:
         return {"type": "work_lanes.list.ok", "include_done": include_done, "lanes": server_order(page),
                 "next_before_updated_at": str(last.get("updated_at") or "") if last else None,
                 "next_before_lane_id": last["lane_id"] if last else None,
-                "work_index": work_index}
+                "work_index": work_index, **(extra[0] if extra else {})}
+
+    async def _push_updates(self, force=False, frame=None):
+        if not self.update_clients:
+            return False
+        if frame is None:
+            frame = await self.current(read=True, with_updates=True)
+        signature = frame_signature(json.loads(json.dumps(frame, default=str)))
+        if signature == self._updates_signature and not force:
+            return False
+        await self.broadcast(frame)
+        self._updates_signature = signature
+        return True
 
     async def emit_if_changed(self) -> bool:
         async with self._lock:
-            frame = await self.current(read=True)
+            # Both projections share one database snapshot, presence map and question read.
+            updates = None
+            if self.update_clients:
+                rows, index, extra = await self._source_snapshot(read=True, with_updates=True)
+                inputs = dict(presence_by_stream=session_presence(self.sessions), work_index=index,
+                              worked_by_spec=self.worked.values, questions_by_spec=await self.questions_by_spec())
+                updates = {**build_frame(rows, **inputs), **extra}
+                for row in rows:
+                    row.pop("_updates", None)
+                frame = build_frame(rows, **inputs)
+            else:
+                frame = await self.current(read=True)
             signature = frame_signature(json.loads(json.dumps(frame, default=str)))
-            if signature == self._last_signature and not self._force_emit:
-                return False
+            force = self._force_emit
+            if signature == self._last_signature and not force:
+                return await self._push_updates(frame=updates)
             self._last_signature, self._force_emit = signature, False
             await self.broadcast(frame)
+            await self._push_updates(force, updates)
             return True
