@@ -1,0 +1,98 @@
+"""Thread leads are derived from immutable events, including after a custody move."""
+
+from store_assistant_binding import _seat_conn
+from store_host_transfer import authority_state
+import thread_tags as tags
+
+
+class ThreadLeadError(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+# Only a set that is still the last binding decision counts. Keep broken
+# records visible even in a reverse lookup, where the seat cannot be known.
+_CURRENT = """SELECT t.thread_id, l.lead_stream_id, l.lead_generation
+    FROM v2_threads t JOIN v2_thread_events e ON e.sequence=(
+        SELECT sequence FROM v2_thread_events WHERE thread_id=t.thread_id
+        AND operation IN ('lead_set','lead_cleared','parked','finished')
+        ORDER BY sequence DESC LIMIT 1)
+    LEFT JOIN v2_thread_lead_events l ON l.sequence=e.sequence
+    WHERE e.operation='lead_set'"""
+
+
+def _binding(row):
+    if not row["lead_stream_id"] or not row["lead_generation"]:
+        raise ThreadLeadError("thread_lead_record_incomplete")
+    return {"stream_id": row["lead_stream_id"], "generation": row["lead_generation"]}
+
+
+def current_lead(conn, thread_id):
+    row = conn.execute(_CURRENT + " AND t.thread_id=?", (thread_id,)).fetchone()
+    return _binding(row) if row else None
+
+
+def lead_thread_of(conn, stream_id):
+    # A seat is reserved across generation changes until its lead ends.
+    found = None
+    for row in conn.execute(_CURRENT):
+        if _binding(row)["stream_id"] == stream_id:
+            found = row["thread_id"]
+    return found
+
+
+def seat_active(conn, stream_id, generation):
+    seat = _seat_conn(conn, stream_id)
+    return (seat is not None and seat["status"] == "open" and seat["closed_at"] is None
+            and generation is not None and seat["session_generation"] == generation
+            and authority_state(conn, stream_id, generation) is None)
+
+
+def qualifies(conn, thread_id):
+    lead = current_lead(conn, thread_id)
+    return lead is not None and seat_active(conn, **lead)
+
+
+def lead_may_read(conn, actor, generation, thread_id):
+    return (current_lead(conn, thread_id) == {"stream_id": actor, "generation": generation}
+            and seat_active(conn, actor, generation))
+
+
+def handoff_in_flight(conn, stream_id, generation):
+    proof = conn.execute("""SELECT predecessor_stream_id, predecessor_generation
+        FROM v2_assistant_direct_handoff_proofs
+        WHERE successor_stream_id=? AND successor_generation=?""", (stream_id, generation)).fetchone()
+    return proof is not None and seat_active(conn, *proof)
+
+
+def _write(conn, thread_id, operation, stream_id, generation, previous, actor, actor_generation):
+    sequence = conn.execute("""INSERT INTO v2_thread_events
+        (thread_id,operation,actor,actor_generation,created_at) VALUES (?,?,?,?,?)""",
+        (thread_id, operation, actor, actor_generation, tags.timestamp())).lastrowid
+    conn.execute("""INSERT INTO v2_thread_lead_events
+        (sequence,lead_stream_id,lead_generation,previous_stream_id,previous_generation)
+        VALUES (?,?,?,?,?)""", (sequence, stream_id, generation,
+                              previous and previous["stream_id"], previous and previous["generation"]))
+    tags.ensure_entry(conn, tags.resolve(conn, "thread_event", str(sequence)))
+    return sequence
+
+
+def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, actor_generation):
+    return _write(conn, thread_id, "lead_set", stream_id, generation, previous, actor, actor_generation)
+
+
+def write_lead_clear(conn, thread_id, previous, actor, actor_generation):
+    return _write(conn, thread_id, "lead_cleared", None, None, previous, actor, actor_generation)
+
+
+def follow_seat(conn, from_sid, from_gen, to_sid, to_gen):
+    if "thread" not in tags.routing_kinds(conn):
+        return None
+    thread_id = lead_thread_of(conn, from_sid)
+    if thread_id is None:
+        return None
+    previous = current_lead(conn, thread_id)
+    if previous["generation"] != from_gen:
+        return None
+    return write_lead_set(conn, thread_id, to_sid, to_gen, previous, "daemon", None)

@@ -26,6 +26,11 @@ def initialize(conn):
         CHECK((title IS NOT NULL) = (operation IN ('opened','renamed'))))""")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_events_thread
         ON v2_thread_events(thread_id,sequence)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_lead_events (
+        sequence INTEGER PRIMARY KEY REFERENCES v2_thread_events(sequence),
+        lead_stream_id TEXT, lead_generation TEXT, previous_stream_id TEXT, previous_generation TEXT,
+        CHECK((lead_stream_id IS NULL) = (lead_generation IS NULL)),
+        CHECK((previous_stream_id IS NULL) = (previous_generation IS NULL)))""")
 
 
 def require_enabled(conn):
@@ -34,12 +39,23 @@ def require_enabled(conn):
 
 
 def resolve(conn, identity):
-    row = conn.execute("SELECT * FROM v2_thread_events WHERE sequence=?", (identity,)).fetchone()
+    row = conn.execute("""SELECT e.*, l.lead_stream_id, l.lead_generation,
+        l.previous_stream_id, l.previous_generation FROM v2_thread_events e
+        LEFT JOIN v2_thread_lead_events l USING(sequence) WHERE e.sequence=?""", (identity,)).fetchone()
     if row is None:
         return None
     pointer = {key: row[key] for key in ("thread_id", "sequence", "actor_generation")}
+    text = row["title"] or ""
+    if row["operation"] in ("lead_set", "lead_cleared"):
+        text = "lead record incomplete"
+        if row["operation"] == "lead_set" and row["lead_stream_id"] and row["lead_generation"]:
+            text = f"{row['lead_stream_id']} @ {row['lead_generation']}"
+            if row["previous_stream_id"]:
+                text += f" replaces {row['previous_stream_id']} @ {row['previous_generation']}"
+        elif row["operation"] == "lead_cleared" and row["previous_stream_id"]:
+            text = f"{row['previous_stream_id']} @ {row['previous_generation']}"
     return tags.Entry(("thread_event", "", str(row["sequence"])), "thread_event", row["created_at"],
-                      row["actor"], row["title"] or "", pointer, detail=row["operation"])
+                      row["actor"], text, pointer, detail=row["operation"])
 
 
 # A newer writer may have added other events. Keep them on the timeline
