@@ -523,6 +523,11 @@ export class ChatStoreController {
     }
     const anchor = this.workingElapsedAnchors[streamId];
     if (!anchor) return null;
+    // An older daemon sends a composite's elapsed only when its activity
+    // changes, so that anchor holds while the composite works and ends on idle.
+    if (session?.session_kind === 'assistant_composite') {
+      return session.working ? Math.max(0, anchor.elapsedMs + (now - anchor.receivedAt)) : null;
+    }
     // Stale anchor (daemon went silent) → defer to the legacy fallback rather
     // than free-running a value we can no longer trust.
     if (now - anchor.receivedAt > WORKING_ELAPSED_STALE_MS) return null;

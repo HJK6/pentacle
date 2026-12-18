@@ -188,7 +188,7 @@ class _Rows:
         row.update(overlay)
         return dict(row)
 
-    async def emit_inventory(self):
+    async def emit_inventory(self, *, immediate=False):
         self.inventory_emits = getattr(self, "inventory_emits", 0) + 1
 
 
@@ -244,6 +244,14 @@ async def _observe_front_desk(presence, label, *, generation=FRONT_DESK_GENERATI
         presence.sessions.get(FRONT_DESK) or _front_desk_row(generation), key, state,
         pane="pane", preview="preview",
         live={"working": working, "working_label": label or ""},
+    )
+
+
+async def _capture_front_desk(presence, label, *, generation=FRONT_DESK_GENERATION):
+    """Deliver one pane capture through presence's generation-checked apply."""
+    live = {"working": bool(label), "working_label": label or ""}
+    await presence._apply_results(
+        [((FRONT_DESK, generation), "pane", "preview", live, "idle")], captured_at=0.0, cache=False,
     )
 
 
@@ -459,6 +467,11 @@ def test_legacy_rows_and_other_composites_stay_sparse_and_unchanged(monkeypatch)
         ("Determining… (12s · thinking)", 0.5, "Determining… (1s · thinking)", 1_000),
         # A 1 s turn, then a new one at 0 s, inside the web's smoothing window.
         ("Determining… (1s · thinking)", 1.6, "Determining… (0s · thinking)", 0),
+        # A lower spinner time is a new turn even when the derived starts sit
+        # within the jitter tolerance of each other.
+        ("Determining… (1s · thinking)", 0.5, "Determining… (0s · thinking)", 0),
+        ("Determining… (1s · thinking)", 0.25, "Determining… (0s · thinking)", 0),
+        ("Determining… (1s · thinking)", 0.0, "Determining… (0s · thinking)", 0),
     ],
 )
 def test_back_to_back_turns_reset_without_an_idle_sample(monkeypatch, first, gap_s, second, elapsed):
@@ -467,19 +480,28 @@ def test_back_to_back_turns_reset_without_an_idle_sample(monkeypatch, first, gap
         _listen(composite, presence)
         try:
             await composite.refresh_activity()
-            await _observe_front_desk(presence, first)
+            await _capture_front_desk(presence, first)
             before = _composite_frames(frames)[-1]["working_turn_started_ms"]
+            published = len(_composite_frames(frames))
             clock["s"] += gap_s
-            await _observe_front_desk(presence, second)
+            await _capture_front_desk(presence, second)
 
-            live = _composite_frames(frames)[-1]
+            [live] = _composite_frames(frames)[published:]
+            started = int(clock["s"] * 1000) - elapsed
             assert live["working_turn_started_ms"] != before
-            assert live["working_turn_started_ms"] == int(clock["s"] * 1000) - elapsed
+            assert live["working_turn_started_ms"] == started
             assert live["elapsed_ms"] == elapsed
             # An active turn at 0 s is still working, unlike idle.
             assert live["tokens_phase"] == "down"
             session = server._project_assistant_composite_session(rows.get(COMPOSITE))
             assert session["working"] is True
+            # The next samples of the new turn keep its start.
+            for seconds in (elapsed // 1000 + 1, elapsed // 1000 + 2):
+                clock["s"] += 1
+                await _capture_front_desk(presence, f"Determining… ({seconds}s · thinking)")
+                payload = composite.working_payload()
+                assert payload["working_turn_started_ms"] == started
+                assert payload["elapsed_ms"] == int(clock["s"] * 1000) - started
         finally:
             store.stop()
 
@@ -580,17 +602,18 @@ def test_rebind_and_close_reset_the_turn_with_counts_unchanged(monkeypatch):
             assert live["working_turn_started_ms"] == int(clock["s"] * 1000) - 3_000
             assert live["elapsed_ms"] == 3_000
 
-            # A delayed capture from the predecessor generation cannot drive it.
+            # A delayed capture from the predecessor generation, applied as
+            # presence applies every capture, neither drives nor erases it.
+            successor_start = live["working_turn_started_ms"]
             published = len(_composite_frames(frames))
             clock["s"] += 1
-            await _observe_front_desk(presence, "Determining… (40s · thinking)")
-            assert all(frame["working_turn_started_ms"] != int(clock["s"] * 1000) - 40_000
-                       for frame in _composite_frames(frames)[published:])
-            assert composite.working_payload()["working_turn_started_ms"] is None
+            await _capture_front_desk(presence, "Determining… (40s · thinking)")
+            assert _composite_frames(frames)[published:] == []
+            assert presence.tracker.turn_started_ms(FRONT_DESK) == successor_start
+            assert composite.working_payload()["working_turn_started_ms"] == successor_start
+            assert composite.working_payload()["elapsed_ms"] == 4_000
 
             # The successor closes while its turn is still tracked.
-            await _observe_front_desk(presence, "Determining… (5s · thinking)", generation=successor)
-            assert composite.working_payload()["working_turn_started_ms"] is not None
             published = len(_composite_frames(frames))
             await composite.target_closed(FRONT_DESK, successor)
             [closed] = _composite_frames(frames)[published:]
@@ -599,6 +622,25 @@ def test_rebind_and_close_reset_the_turn_with_counts_unchanged(monkeypatch):
             clock["s"] += 1
             await _observe_front_desk(presence, "Determining… (6s · thinking)", generation=successor)
             assert composite.working_payload()["working_turn_started_ms"] is None
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_turn_read_needs_the_tracked_and_registered_generation(monkeypatch):
+    async def run():
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        try:
+            await _capture_front_desk(presence, "Determining… (12s · thinking)")
+            start = int(NOW_S * 1000) - 12_000
+            assert presence.current_turn_started_ms(FRONT_DESK, FRONT_DESK_GENERATION) == start
+            assert presence.current_turn_started_ms(FRONT_DESK, "front-desk-gen-2") is None
+            assert presence.current_turn_started_ms(FRONT_DESK, "") is None
+            # The registry moved to a successor the tracker has not observed yet.
+            rows.rows[FRONT_DESK] = _front_desk_row("front-desk-gen-2")
+            assert presence.current_turn_started_ms(FRONT_DESK, FRONT_DESK_GENERATION) is None
+            assert presence.current_turn_started_ms(FRONT_DESK, "front-desk-gen-2") is None
         finally:
             store.stop()
 
@@ -623,6 +665,87 @@ def test_clearing_the_binding_emits_idle(monkeypatch):
                                    actor_stream_id="hosta:lead")
             live = _composite_frames(frames)[-1]
             assert live["working_turn_started_ms"] is None and live["tokens_phase"] == "idle"
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_turn_change_reaches_the_cached_inventory_before_the_delayed_flush(monkeypatch):
+    async def run():
+        from inventory import InventoryEmitter
+        from sessions import Sessions
+
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        # main.run() shares one emitter between the registry and presence.
+        emitter = InventoryEmitter(rows, composite.broadcast)
+        rows._inventory_emitter = presence.inventory_emitter = emitter
+        monkeypatch.setattr(_Rows, "emit_inventory", Sessions.emit_inventory)
+        emitter.prime()
+        _listen(composite, presence)
+        try:
+            await composite.refresh_activity()
+            await _capture_front_desk(presence, "Determining… (12s · thinking)")
+            clock["s"] += 0.5
+            await _capture_front_desk(presence, "Determining… (1s · thinking)")
+
+            started = int(clock["s"] * 1000) - 1_000
+            assert _composite_frames(frames)[-1]["working_turn_started_ms"] == started
+            # The host caches the latest inventory; a tab opened now seeds from it.
+            inventory = [frame for frame in frames if frame.get("type") == "session.inventory"][-1]
+            [cached] = [row for row in inventory["sessions"] if row["stream_id"] == COMPOSITE]
+            assert cached["working_turn_started_ms"] == started
+        finally:
+            if emitter._flush_task is not None:
+                emitter._flush_task.cancel()
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_a_loaded_binding_change_publishes_the_successor_turn(monkeypatch):
+    async def run():
+        from dataclasses import replace
+
+        store, rows, frames, composite, presence, server, clock = await _composite_fixture(monkeypatch)
+        _listen(composite, presence)
+        successor = "front-desk-gen-2"
+        stored = {"stream_id": FRONT_DESK, "generation": FRONT_DESK_GENERATION, "revision": 1}
+
+        async def get_assistant_binding(**_kwargs):
+            return dict(stored)
+
+        monkeypatch.setattr(store, "get_assistant_binding", get_assistant_binding)
+        try:
+            await composite.refresh_activity()
+            # Startup loads a stored binding that differs from the environment's,
+            # before any client can hold a turn; it publishes nothing.
+            composite.env_config = composite.config = replace(
+                composite.config, direct_primary_generation="front-desk-gen-0")
+            published = len(_composite_frames(frames))
+            await composite.load_binding()
+            assert _composite_frames(frames)[published:] == []
+            await _capture_front_desk(presence, "Determining… (1s · thinking)")
+            counts = composite.activity_snapshot()
+
+            # Restore or recovery moves the binding to a successor that presence
+            # already observed mid-turn; the counts do not change.
+            rows.rows[FRONT_DESK] = _front_desk_row(successor)
+            clock["s"] += 1
+            await _capture_front_desk(presence, "Determining… (12s · thinking)", generation=successor)
+            stored.update(generation=successor, revision=2)
+            published = len(_composite_frames(frames))
+            await composite.load_binding()
+
+            [live] = _composite_frames(frames)[published:]
+            started = int(clock["s"] * 1000) - 12_000
+            assert live["working_turn_started_ms"] == started
+            assert live["elapsed_ms"] == 12_000 and live["tokens_phase"] == "down"
+            assert live["assistant_activity"] == counts
+            assert rows.rows[COMPOSITE]["working_turn_started_ms"] == started
+            # Loading the same binding again is no change and sends nothing.
+            await composite.load_binding()
+            assert len(_composite_frames(frames)) == published + 1
         finally:
             store.stop()
 

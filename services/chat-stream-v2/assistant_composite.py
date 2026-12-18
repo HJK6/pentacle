@@ -429,6 +429,7 @@ class AssistantComposite:
         self.turn_observer: Any = None
         self._published_turn: tuple[bool, int | None] | None = None
         self._closed_binding: tuple[str, str] | None = None
+        self._binding_loaded = False
 
     @property
     def enabled(self) -> bool:
@@ -458,6 +459,7 @@ class AssistantComposite:
         binding = await self.store.get_assistant_binding(
             env_binding=self._env_binding(), name=self.env_config.name,
         )
+        bound_before = (self.config.direct_primary_stream_id, self.config.direct_primary_generation)
         self._apply_binding(binding)
         guidelines = getattr(self, "guidelines", None)
         guideline_binding = (binding.get("stream_id"), binding.get("generation"))
@@ -467,6 +469,13 @@ class AssistantComposite:
         helpers = await self.store.get('assistant.transfer.helpers.' + self.env_config.name)
         if helpers:
             self.config = replace(self.config, **json.loads(helpers))
+        # Restore, recovery and host transfer move the binding through the
+        # store. The startup load precedes any client, and a rebind already
+        # published its own change.
+        if self._binding_loaded and bound_before != (
+                self.config.direct_primary_stream_id, self.config.direct_primary_generation):
+            await self.publish_turn(force=True)
+        self._binding_loaded = True
         return binding
 
     async def binding(self) -> dict[str, Any]:
@@ -811,7 +820,8 @@ class AssistantComposite:
         """Send the composite's turn when it changed, or on a binding change.
 
         The session row carries the start too, so a client seeded from a cached
-        inventory shows the current turn before its first live frame.
+        inventory shows the current turn before its first live frame. It
+        changes only at turn boundaries, so it skips the inventory throttle.
         """
         turn = self.bound_turn()
         if not self.enabled or not turn[0] or (turn == self._published_turn and not force):
@@ -819,7 +829,7 @@ class AssistantComposite:
         self._published_turn = turn
         if self.sessions is not None and self.sessions.apply_live(
                 self.config.stream_id, working_turn_started_ms=turn[1]) is not None:
-            await self.sessions.emit_inventory()
+            await self.sessions.emit_inventory(immediate=True)
         if self.broadcast is not None:
             await self.broadcast({"type": "working.state", **self.working_payload()})
 

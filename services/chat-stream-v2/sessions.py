@@ -769,10 +769,10 @@ class Sessions:
         if emit := getattr(self._inventory_emitter, "emit_if_changed", None):
             await emit(immediate=True)
 
-    async def emit_inventory(self) -> None:
+    async def emit_inventory(self, *, immediate: bool = False) -> None:
         """Offer the current inventory to the shared deduplicating emitter."""
         if emit_if_changed := getattr(self._inventory_emitter, "emit_if_changed", None):
-            await emit_if_changed()
+            await emit_if_changed(immediate=immediate)
 
     def apply_live(self, stream_id: str, **overlay: Any) -> dict[str, Any] | None:
         row, turn_ended = self._apply_live(stream_id, overlay)

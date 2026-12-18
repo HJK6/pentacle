@@ -108,3 +108,31 @@ test('an older daemon without the turn start keeps its reported elapsed and no o
   assert.equal(row(store).working, true, 'legacy pending count still drives working');
   assert.equal(store.getWorkingElapsedMs(COMPOSITE, NOW + 1_000), 5_000);
 });
+
+test('an older daemon\'s composite keeps its time while working, past the ordinary expiry, until idle', () => {
+  const { store, at } = controller({ working: true, assistant_activity: activity() });
+  // That daemon sends the composite's elapsed only when its activity changes.
+  const { working_turn_started_ms: _absent, ...legacy } = frame(null, 25_200_000, { tokens_phase: 'down' });
+  store.applyFrame(legacy);
+  for (const offset of [0, 15_000, 15_001, 60_000]) {
+    at(NOW + offset);
+    assert.equal(row(store).working, true);
+    assert.equal(store.getWorkingElapsedMs(COMPOSITE, NOW + offset), 25_200_000 + offset);
+  }
+  const { working_turn_started_ms: _gone, ...idle } = frame(null, 0, { assistant_activity: activity(0) });
+  store.applyFrame(idle);
+  assert.equal(row(store).working, false);
+  assert.equal(store.getWorkingElapsedMs(COMPOSITE, NOW + 61_000), null);
+});
+
+test('an ordinary session\'s working time still expires without a fresh frame', () => {
+  const store = new ChatStoreController();
+  store.setClockForTests(() => NOW);
+  store.applyFrame({ type: 'snapshot', events: [], sessions: [{ stream_id: 'hosta:worker', host: 'hosta',
+    session_name: 'worker', provider: 'claude', session_generation: 'worker-generation', working: true }] });
+  const { working_turn_started_ms: _absent, assistant_activity: _none, ...ordinary } =
+    frame(null, 4_000, { tokens_phase: 'down', stream_id: 'hosta:worker' });
+  store.applyFrame(ordinary);
+  assert.equal(store.getWorkingElapsedMs('hosta:worker', NOW + 15_000), 19_000);
+  assert.equal(store.getWorkingElapsedMs('hosta:worker', NOW + 15_001), null);
+});
