@@ -17,6 +17,7 @@ if SERVICES_ROOT not in sys.path:
 
 from _shared.work_observations import advance_observation, timestamp, unresolved_member
 from _shared.work_goals import advance_goals, detail_revision, goal_id
+import work_lane_slices
 import work_lane_updates
 
 DDL = (
@@ -57,6 +58,7 @@ EMPTY_STATE = {"available": False, "root_configured": False, "snapshot_at": None
 def ensure_work_index_schema(conn) -> None:
     for statement in DDL:
         conn.execute(statement)
+    work_lane_slices.ensure_schema(conn)
     from work_expected_waits import ensure_schema
     ensure_schema(conn)
     for name, statement in OBSERVATION_INDEX_DDL:
@@ -232,6 +234,21 @@ def enrich_goals_conn(conn, lane: dict, snapshot: dict | None = None) -> None:
 
 
 
+def save_index_conn(conn, state, *, goals_changed=False):
+    """One transaction for every index writer, including boot and disposition updates."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    if goals_changed:
+        work_lane_slices.reconcile(conn, state)
+    conn.execute("INSERT INTO v2_work_slice_writer VALUES (1)")
+    try:
+        conn.execute("INSERT INTO v2_work_index_state(singleton,state_json) VALUES (1,?) "
+                     "ON CONFLICT(singleton) DO UPDATE SET state_json=excluded.state_json",
+                     (json.dumps(state, separators=(",", ":")),))
+    finally:
+        conn.execute("DELETE FROM v2_work_slice_writer")
+
+
 def _state_conn(conn) -> dict:
     row = conn.execute("SELECT state_json FROM v2_work_index_state WHERE singleton=1").fetchone()
     return json.loads(row[0]) if row else dict(EMPTY_STATE)
@@ -395,9 +412,7 @@ class WorkIndexStoreMixin:
         def mark(conn):
             state = _state_conn(conn)
             state.update(available=False, error="work_index_unavailable")
-            conn.execute("INSERT INTO v2_work_index_state(singleton,state_json) VALUES (1,?) "
-                         "ON CONFLICT(singleton) DO UPDATE SET state_json=excluded.state_json",
-                         (json.dumps(state, separators=(",", ":")),))
+            save_index_conn(conn, state)
             conn.commit()
         await self.submit(mark)
 
@@ -485,9 +500,7 @@ class WorkIndexStoreMixin:
                     state["snapshot_at"] = timestamp(now)
                 if sweep:
                     state["last_sweep_at"] = timestamp(now)
-                conn.execute("INSERT INTO v2_work_index_state(singleton,state_json) VALUES (1,?) "
-                             "ON CONFLICT(singleton) DO UPDATE SET state_json=excluded.state_json",
-                             (json.dumps(state, separators=(",", ":")),))
+                save_index_conn(conn, state, goals_changed=True)
                 snapshot = effective_membership_ids_conn(conn)
                 # Keep a diagnostic until the arrival leaves or the desk reopens.
                 arrivals = {}
@@ -502,8 +515,7 @@ class WorkIndexStoreMixin:
                         arrivals[lid] = sorted(retained)
                 if arrivals != state.get("closed_arrivals", {}):
                     state["closed_arrivals"] = arrivals
-                    conn.execute("UPDATE v2_work_index_state SET state_json=? WHERE singleton=1",
-                                 (json.dumps(state, separators=(",", ":")),))
+                    save_index_conn(conn, state)
                 # Source-derived replacement is the same completion boundary as
                 # explicit set_members, even if the replacement is all terminal.
                 for lane in lanes:

@@ -414,6 +414,51 @@ def _operation(args: argparse.Namespace, operation: str, payload: dict[str, Any]
         return 1
 
 
+def cmd_slice_edit(args: argparse.Namespace) -> int:
+    payload = {"action": args.slice_action}
+    for key in ("slice_id", "name", "goal_id"):
+        if hasattr(args, key):
+            payload[key] = getattr(args, key)
+    return _operation(args, "slice", payload)
+
+
+def cmd_slices(args: argparse.Namespace) -> int:
+    try:
+        response = _call(args, {"type": "work_lanes.show", "lane_id": args.lane_id, "with_slices": True})
+        if response.get("type") != "work_lanes.show.ok":
+            return _finish(response)
+        if "slices" not in response or "slice_links" not in response:
+            raise ValueError("daemon does not support lane slices")
+        projection = response["projection"]
+        goals = projection["goals"]
+        if len(goals) != projection["goals_total"]:
+            raise ValueError("incomplete lane detail")
+        direct = []
+        slices = [dict(record, goals=[]) for record in response["slices"]]
+        by_id = {record["slice_id"]: record["goals"] for record in slices}
+        for goal in goals:
+            sid = response["slice_links"].get(goal["goal_id"])
+            (direct if sid is None else by_id[sid]).append(goal)
+        version = response["lane"]["version"]
+        if args.json:
+            return _finish({"type": "work_lanes.slices.ok", "lane_id": args.lane_id, "version": version,
+                            "direct": direct, "slices": slices})
+        print(f"{args.lane_id}  v{version}")
+        def show(label, group):
+            print(f"  {label} ({len(group)})")
+            for goal in group:
+                print(f"    {goal['goal_id']}  {goal['title']}")
+        show("Direct", direct)
+        for record in slices:
+            show(f"{record['name']}  {record['slice_id']}", record["goals"])
+        return 0
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"agent-orch work-lane slices: {exc}", file=sys.stderr)
+        return 1
+
+
 def cmd_set_state(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {"to": args.to}
     if getattr(args, "parked", False):
@@ -691,6 +736,27 @@ def add_parser(subparsers: Any) -> None:
     p.add_argument("--json", action="store_true")
     common(p)
     p.set_defaults(func=cmd_lane_id)
+
+    p = sub.add_parser("slices", help="list direct goals and named slices, including empty groups")
+    p.add_argument("lane_id")
+    p.add_argument("--json", action="store_true")
+    common(p)
+    p.set_defaults(func=cmd_slices)
+
+    for action in ("create", "rename", "remove"):
+        p = mutator("slice-" + action, f"FD: {action} a lane slice")
+        if action != "create":
+            p.add_argument("slice_id")
+        if action != "remove":
+            p.add_argument("name")
+        p.set_defaults(func=cmd_slice_edit, slice_action=action)
+
+    p = mutator("set-slice", "FD: place one goal in a slice or directly on the lane")
+    p.add_argument("goal_id")
+    target = p.add_mutually_exclusive_group(required=True)
+    target.add_argument("--slice-id")
+    target.add_argument("--clear", action="store_true")
+    p.set_defaults(func=cmd_slice_edit, slice_action="set")
 
     p = mutator("set-state", "FD: set active|paused|blocked|done")
     p.add_argument("--to", required=True, choices=("active", "paused", "blocked", "done"))

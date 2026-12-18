@@ -416,6 +416,7 @@ class AssistantComposite:
         self.input_death_proof: Callable[..., Awaitable[Any]] | None = None
         self.ruling_hook: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
         self.work_lanes_changed: Callable[[], Awaitable[Any]] | None = None
+        self.work_lane_metadata_changed: Callable[[], None] | None = None
         #: Optional async hook invoked once per committed user-facing reply
         #: (prose/final).  Wired by main for the Cosmo push audience; a no-op for
         #: assistants with no scoped push subscribers.
@@ -2336,7 +2337,11 @@ class AssistantComposite:
                     from ingest import report_broadcast_failure
                     await report_broadcast_failure(self.broadcast, [published], "work_lane")
                     raise
-            if self.work_lanes_changed is not None:
+            if operation == "slice":
+                # The version changed, but tagging must not start lifecycle reconciliation.
+                if self.work_lane_metadata_changed is not None:
+                    self.work_lane_metadata_changed()
+            elif self.work_lanes_changed is not None:
                 await self.work_lanes_changed()
         return {"type": "assistant.operation.ok", "operation": "work_lane." + operation,
                 "request_id": request_id, **result}

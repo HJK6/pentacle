@@ -1104,6 +1104,7 @@ async def run(args: argparse.Namespace) -> int:
         work_lanes.refresh()
     for _composite in assistant_composites.values():
         _composite.work_lanes_changed = _work_lanes_changed
+        _composite.work_lane_metadata_changed = work_lanes.request_emit
     notify.consent_snapshot = server._consent_notifications_for_msg
     spawnctl.consent_notify = notify
     server.handlers.update(notify.wire_handlers())

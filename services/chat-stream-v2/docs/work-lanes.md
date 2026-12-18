@@ -1169,6 +1169,92 @@ lead then closes, or detaches from the item if it has continuing work. An
 unavailable check is recorded in the receipt and the hourly notices cover any
 remaining seats.
 
+## Lane slices
+
+A slice groups named goals in one lane. It has a stable opaque ID, a lane ID
+and a name. A direct goal has no slice link. Only goals can join a slice.
+Work items keep their existing source assignments. Use one short subject per
+name, such as Chat or Stabilization. A name may contain 1–120 characters
+after trimming. Line breaks, controls and format characters are invalid.
+Names must be unique within a lane after trimming and Unicode case folding.
+
+### Read and edit
+
+Use the normal lane reader credentials. Set
+`PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID` or pass `--composite-stream-id`.
+Read the version and goal IDs from the lane before editing. Only the bound
+front desk can edit slices on an open lane, including a paused or parked lane.
+For example, with `LANE` set to its ID and `GOAL` set to a goal ID in that lane,
+the following sequence starts at version 7. Substitute the current version
+at each step and use a fresh request ID for each new edit.
+
+```sh
+agent-orch work-lane slices "$LANE"
+agent-orch work-lane slices "$LANE" --json
+agent-orch work-lane slice-create "$LANE" Chat --expected-version 7 --request-id group-1
+# Set SLICE to event.payload.slice_id from the creation receipt.
+agent-orch work-lane set-slice "$LANE" "$GOAL" --slice-id "$SLICE" --expected-version 8 --request-id group-2
+agent-orch work-lane slice-rename "$LANE" "$SLICE" Messages --expected-version 9 --request-id group-3
+agent-orch work-lane set-slice "$LANE" "$GOAL" --clear --expected-version 10 --request-id group-4
+agent-orch work-lane slice-remove "$LANE" "$SLICE" --expected-version 11 --request-id group-5
+agent-orch work-lane slices "$LANE" --json
+```
+
+Setting another slice transfers the goal in one edit. Rename preserves the ID.
+Removing a populated slice makes all its goals direct in one transaction.
+Reusing the name creates a new empty slice. Each edit increments the lane version
+and records a receipt without changing progress, freshness, status or work history.
+On a lost reply, retry the identical command from the same front desk generation.
+A replay returns the original event and current lane. Changed reuse fails with
+`work_lane_idempotency_conflict`. On `assistant_lane_version_conflict`, read
+the lane again before choosing a new request ID and version.
+
+The CLI uses one fresh `work_lanes.show` with `with_slices: true`. This full
+detail request takes no delta, event or member cursor or goal filter. It adds
+`slices` (records with `slice_id`, `lane_id`, `name`) and `slice_links` (goal
+ID to slice ID) to the ordinary response. Member paging and the eight-goal
+inventory preview do not limit this read. Grouped CLI JSON has `lane_id`,
+`version`, `direct` and `slices`. Each slice includes its `goals`, possibly empty.
+Groups sort by folded name. Goals retain full detail order and fields including
+parking and waits. Older daemons lack the extension. Use `work-lane show` for
+ordinary detail until both components are upgraded.
+
+Edits use `assistant.operation` with operation `work_lane.slice`, the lane ID,
+expected lane version, request ID and no dispatch. Payloads use `action` with
+one of `create` (name), `rename` (slice_id and name), `remove` (slice_id) or
+`set` (goal_id and slice_id, null to clear). The writer checks the full goal
+index at commit. Ambiguous, missing, stale or foreign goals cannot be assigned.
+A transient source failure preserves existing links. A confirmed departure
+or deletion removes the link even if the goal later returns. Completing work
+leaves its charter and grouping intact.
+
+### Upgrade and rollback
+
+Upgrade the daemon before the CLI. Startup adds slice, link and receipt tables
+and index write guards. Existing lanes start with every goal direct. No source
+edits or data import are required. Verify ordinary detail and grouped reads.
+
+For a planned downgrade, stop writers, take a consistent database backup and
+keep both binaries. With `DB` pointing to the existing stopped database,
+mark retained links unverified before switching to the previous daemon and CLI.
+
+```sh
+sqlite3 -bail "$DB" 'BEGIN IMMEDIATE; UPDATE v2_work_slice_links SET verified=0; COMMIT;'
+sqlite3 -readonly "$DB" 'SELECT count(*) FROM v2_work_slice_links WHERE verified=1;'
+```
+
+Verify a zero count. Leave the additive tables and triggers in place.
+An older writer updating the index also invalidates retained links, even if
+the final snapshot looks identical. After re-upgrade those goals appear direct.
+A scan or restart cannot restore the links. Review the previous assignments
+with the read-only query below, check current placement with `work-lane slices`,
+then issue a fresh `set-slice` with the current version for each confirmed
+assignment. Use `--clear` to discard a retained assignment.
+
+```sh
+sqlite3 -readonly "$DB" 'SELECT lane_id,goal_id,slice_id FROM v2_work_slice_links WHERE verified=0;'
+```
+
 ## Projects
 
 Projects are optional, versioned records owned by an assistant. Each has a stable

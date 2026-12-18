@@ -1898,6 +1898,93 @@
     "not_applicable": null
   },
   {
+    "command": "work-lane slices",
+    "argv": [
+      "work-lane",
+      "slices",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slices",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane slice-create",
+    "argv": [
+      "work-lane",
+      "slice-create",
+      "fixture",
+      "Chat",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slice_edit",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane slice-rename",
+    "argv": [
+      "work-lane",
+      "slice-rename",
+      "fixture",
+      "sl-demo",
+      "Chat",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slice_edit",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane slice-remove",
+    "argv": [
+      "work-lane",
+      "slice-remove",
+      "fixture",
+      "sl-demo",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slice_edit",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane set-slice",
+    "argv": [
+      "work-lane",
+      "set-slice",
+      "fixture",
+      "g-demo",
+      "--clear",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_slice_edit",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "work-lane adopt",
     "argv": [
       "work-lane",

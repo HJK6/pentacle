@@ -438,6 +438,8 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
                                               if m["spec_id"] in explicit_positions},
                 "detail_revision": projected.get("detail_revision"),
                 "work_index": shown["_work_index"]}
+    if "slices" in shown:
+        response.update(slices=shown["slices"], slice_links=shown["slice_links"])
     # Use the actual normal response encoding's conservative ASCII size too:
     # either encoding must fit the transport ceiling, never truncate goals.
     if not _all_members and len(json.dumps(response).encode("utf-8")) > 4 * 1024 * 1024:
