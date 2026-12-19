@@ -216,6 +216,23 @@ def test_real_isolated_tmux_enter_finishes_before_recovery_barrier(tmp_path):
         subprocess.run([tmux, "-L", socket, "kill-server"], capture_output=True)
 
 
+def test_unlinked_witness_does_not_imply_original_holder_is_gone(tmp_path):
+    claim = {"stream_id": "localhost:lead", "request_id": "unlinked-inode"}
+    name = hashlib.sha256((claim["stream_id"] + "\0" + claim["request_id"]).encode()).hexdigest()
+    path = tmp_path / "thread-public-transport-locks" / name
+
+    async def prove():
+        async with local_barrier(tmp_path / "sessions.db", claim) as original:
+            before = os.fstat(original)
+            path.unlink()
+            assert os.fstat(original).st_nlink == 0
+            async with local_barrier(tmp_path / "sessions.db", claim) as replacement:
+                after = os.fstat(replacement)
+                assert (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+
+    asyncio.run(prove())
+
+
 def test_queued_tmux_input_does_not_arrive_after_guarded_client_dies(tmp_path):
     """The receiver, not terminal echo, decides whether Enter arrived."""
     import shlex

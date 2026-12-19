@@ -570,6 +570,7 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
     import sqlite3
     from pathlib import Path
     import thread_tags as tags
+    from test_assistant_composite_addressing import SENDER
 
     async def journey(h):
         ledger, _ = await prepare(h)
@@ -595,6 +596,11 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
         with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
             await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
         assert h.inputs_at(SEAT_B) == 0
+        other = (await command(h, "open", caller=desk, title="Other ordinary"))["thread_id"]
+        other_view = await command(h, "lead.set", other, stream=SENDER)
+        other_args = {"thread_id": other, "request_id": "other-thread", "expected_lead": other_view["lead"], "input": "Separate input"}
+        await ledger.request("thread.append", other_args, OPERATOR)
+        assert h.inputs_at(SENDER) == 1
         backup.rename(lock)
         await ledger.initialize()
         await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
