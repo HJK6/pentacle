@@ -95,6 +95,11 @@ def admit(conn, stream_id, message_id, thread_id, now, *, classified=False, stor
     lead = leads.current_lead(conn, thread_id)
     if lead is None:
         return record("no_lead")
+    # A native final must only answer its own private turn. Desk follow-ups
+    # retain their single tagged publication without inserting another input.
+    from thread_direct import audience
+    if audience(conn, thread_id):
+        return record("private_lead")
     if not leads.seat_active(conn, **lead):
         return record("lead_not_live")
     if _member_finalized_conn(conn, stream_id, message_id):

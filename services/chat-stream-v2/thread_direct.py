@@ -171,16 +171,22 @@ def _answer(conn, turn, attempt, actor):
     return min((row for row in (hot, cold) if row is not None), key=lambda row: row["event_id"], default=None)
 
 
-def pending(conn, thread_id):
-    """Safe lifecycle guard. An unlaunched, unproved or unanswered input is pending."""
+def activity(conn, thread_id):
+    """Use the same observed answers for reply custody and version checks before filing."""
     actor = audience(conn, thread_id)
     if actor is None:
-        return False
+        return
     for turn in _turns(conn, thread_id):
-        attempts = _attempts(conn, turn["turn_id"])
-        if turn["reply_event_id"] is None and (not attempts or _answer(conn, turn, attempts[-1], actor) is None):
-            return True
-    return False
+        event_id = turn["reply_event_id"]
+        if event_id is None:
+            attempts = _attempts(conn, turn["turn_id"])
+            if attempts and (answer := _answer(conn, turn, attempts[-1], actor)) is not None:
+                event_id = answer["event_id"]
+        yield turn["turn_id"], event_id
+
+
+def pending(conn, thread_id):
+    return any(event_id is None for _, event_id in activity(conn, thread_id))
 
 
 def settle(conn, thread_id):
@@ -211,6 +217,12 @@ def _show(conn, ledger, thread_id, actor):
         view["turns"].extend(linked["turns"])
         view["questions"].extend(linked["questions"])
         view["pending"] |= linked["pending"]
+    if view["questions"]:
+        import thread_organization as organization
+        contexts = organization.question_context(conn, thread_id, ledger.questions_path)["questions"]
+        for question in view["questions"]:
+            if question["question_id"] in contexts:
+                question["context"] = contexts[question["question_id"]]
     return view
 
 
@@ -298,7 +310,7 @@ def _reserve_start(conn, ledger, args, actor, body):
     launch = {**launch, "host": host}
     start_key = "direct-" + uuid.uuid4().hex
     opened = registry.request(conn, ledger.composite_stream, "thread.open",
-                              {"title": PRIVATE_TITLE, "request_id": start_key}, actor, None)
+                              {"title": PRIVATE_TITLE, "request_id": "open-" + uuid.uuid4().hex}, actor, None)
     thread_id = opened["thread_id"]
     conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?,?,?,?,?)",
                  (thread_id, key, actor, digest, json.dumps(launch, sort_keys=True)))
@@ -381,11 +393,7 @@ def _reserve_recovery(conn, ledger, args, actor):
         _same_binding(expected, current)
         # The old ask remains reachable through its notification. An open
         # question needs resolution/expiry before discarding its active owner.
-        if ledger.questions_path is not None and current:
-            with tags.open_questions(ledger.questions_path) as db:
-                if db.execute(f"SELECT 1 FROM {tags.QUESTION_TABLE} WHERE producer_stream_id=? AND state='open'",
-                              (current["stream_id"],)).fetchone():
-                    raise ValueError("thread_direct_question_pending")
+        registry.require_no_pending_questions(ledger.questions_path, current, "thread_direct_question_pending")
         latest = _new_attempt(conn, turn["turn_id"], launch=json.loads(direct["launch_json"]), previous=current)
     elif _binding(latest) != current:
         raise ValueError("thread_direct_stale_lead")

@@ -57,7 +57,7 @@ def test_private_reply_blocks_cleanup_and_generic_reassignment(tmp_path, monkeyp
     _run(tmp_path, body, front_desk=True)
 
 
-async def desk_exchange(h, tid):
+async def desk_exchange(h, tid, *, classify=False):
     async def landed(route):
         return {"delivery": "landed"}
 
@@ -71,6 +71,12 @@ async def desk_exchange(h, tid):
             if row and row["delivery_state"] == "landed":
                 break
             await asyncio.sleep(0.01)
+    if classify:
+        await h.composite.classify({
+            "request_id": "classify-file", "dispatch_id": row["dispatch_id"],
+            "_auth_context": dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A]),
+            "inputs": {"file": {"tags": ["thread:" + tid]}},
+        }, actor_stream_id=SEAT_A)
     message = dict(type="assistant.publish", request_id="publish:" + row["dispatch_id"], composite_stream_id=stream,
                    dispatch_id=row["dispatch_id"], reply_to_message_id="file", publish_kind="prose",
                    response_state="final", message="Filed", tags=["thread:" + tid],

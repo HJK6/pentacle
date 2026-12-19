@@ -96,35 +96,53 @@ def thread_source_ids(conn, thread_id):
     return [survivor, *(row[0] for row in rows if canonical_thread_id(conn, row[0]) == survivor)]
 
 
-def revision(conn, thread_id):
+def require_no_pending_questions(path, lead, error="thread_question_pending"):
+    if lead and path:
+        with tags.open_questions(path) as db:
+            if db.execute("""SELECT 1 FROM agent_questions WHERE producer_stream_id=?
+                    AND state IN ('open','answered') LIMIT 1""", (lead["stream_id"],)).fetchone():
+                raise ValueError(error)
+
+
+def revision(conn, thread_id, questions_path=None):
     """Opaque version of the registry history and its current source memberships."""
-    identities = json.dumps(thread_source_ids(conn, thread_id))
+    sources = thread_source_ids(conn, thread_id)
+    identities = json.dumps(sources)
     events = [row[0] for row in conn.execute("""SELECT e.sequence FROM v2_thread_events e
         LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
         WHERE e.thread_id IN (SELECT value FROM json_each(?))
         OR d.survivor_id IN (SELECT value FROM json_each(?)) ORDER BY e.sequence""", (identities, identities))]
     memberships = [tuple(row) for row in conn.execute("""SELECT id,retired_at FROM v2_thread_tags
         WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) ORDER BY id""", (identities,))]
-    from thread_direct import audience
+    from thread_direct import activity
     version = [thread_id, events, memberships]
-    if audience(conn, thread_id) is not None:
-        # A reservation precedes native filing and must also invalidate an old decision.
-        version.extend(tuple(row) for row in conn.execute("""SELECT turn_id,reply_event_id FROM
-            v2_thread_direct_turns WHERE thread_id IN (SELECT value FROM json_each(?)) ORDER BY turn_id""",
-            (identities,)))
+    for identity in sources:
+        version.extend(activity(conn, identity))
+    if questions_path:
+        # A producer can ask before the ledger filing pass links its question.
+        producers = [lead["stream_id"] for key in sources if (lead := leads.current_lead(conn, key))]
+        linked = [r[0] for r in conn.execute("""SELECT subject_id FROM v2_thread_tags
+                WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?))
+                AND subject_kind='question' AND retired_at IS NULL""", (identities,))]
+        if producers or linked:
+            with tags.open_questions(questions_path) as db:
+                version.extend(tuple(row) for row in db.execute("""SELECT question_id,state,answered_at
+                    FROM agent_questions WHERE producer_stream_id IN (SELECT value FROM json_each(?))
+                    OR question_id IN (SELECT value FROM json_each(?)) ORDER BY question_id""",
+                    (json.dumps(producers), json.dumps(linked))))
     return hashlib.sha256(json.dumps(version).encode()).hexdigest()
 
 
-def _projection(conn, row):
+def _projection(conn, row, questions_path=None):
     identity = row["thread_id"]
     canonical = canonical_thread_id(conn, identity)
     return dict(row) | lifecycle.projection(conn, identity) | {
-        "revision": revision(conn, identity), "canonical_thread_id": canonical,
+        "revision": revision(conn, identity, questions_path), "canonical_thread_id": canonical,
         "merged_into": canonical if canonical != identity else None,
     }
 
 
-def _show(conn, stream, identity, *, allow_unregistered=False):
+def _show(conn, stream, identity, *, allow_unregistered=False, questions_path=None):
     if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
         raise ValueError("thread_id_invalid")
     from thread_lead_delivery import describe, latest
@@ -138,7 +156,7 @@ def _show(conn, stream, identity, *, allow_unregistered=False):
         raise ValueError("thread_not_found")
     lead = leads.current_lead(conn, identity)
     qualifies = lead is not None and leads.seat_active(conn, **lead)
-    projection = _projection(conn, row)
+    projection = _projection(conn, row, questions_path)
     text = _line(projection) + "\nLead "
     if lead:
         status = "qualifies" if qualifies else "does not qualify"
@@ -201,7 +219,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
         state = args.get("state")
         if state is not None and state not in ("open", "parked", "finished"):
             raise ValueError("thread_state_invalid")
-        rows = [_projection(conn, row) for row in conn.execute(CURRENT + " ORDER BY t.rowid DESC", (stream,))
+        rows = [_projection(conn, row, questions_path) for row in conn.execute(CURRENT + " ORDER BY t.rowid DESC", (stream,))
                 if state is None or row["state"] == state]
         from thread_direct import audience
         rows = [shared_view(row) if audience(conn, row["thread_id"]) not in (None, actor) else row for row in rows]
@@ -217,14 +235,16 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
             previous = conn.execute("SELECT thread_id FROM v2_threads WHERE stream_id=? AND request_id=?",
                                     (stream, request_id)).fetchone()
             if previous:
-                return _show(conn, stream, previous[0])
+                return request(conn, stream, "thread.show", {"thread_id": previous[0]}, actor, generation,
+                               questions_path=questions_path)
         identity = "thr-" + uuid.uuid4().hex
         conn.execute("INSERT INTO v2_threads(thread_id,stream_id,request_id) VALUES (?,?,?)",
                      (identity, stream, request_id))
         operation = "opened"
     else:
         identity = args.get("thread_id")
-        current = _show(conn, stream, identity, allow_unregistered=action == "thread.show")
+        current = _show(conn, stream, identity, allow_unregistered=action == "thread.show",
+                        questions_path=questions_path)
         from thread_direct import audience
         owner = audience(conn, identity)
         if action == "thread.show":
@@ -239,12 +259,12 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
             raise ValueError("thread_merged")
         if action == "thread.lead.set":
             _set_lead(conn, current, args.get("stream"), actor, generation, front_desk)
-            return _show(conn, stream, identity)
+            return _show(conn, stream, identity, questions_path=questions_path)
         if action == "thread.lead.clear":
             if current["lead"] is None:
                 return current
             leads.write_lead_clear(conn, identity, current["lead"], actor, generation)
-            return _show(conn, stream, identity)
+            return _show(conn, stream, identity, questions_path=questions_path)
         if action == "thread.rename":
             title = _title(args.get("title"))
             if title == current["title"]:
@@ -261,4 +281,4 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
         (thread_id,operation,title,actor,actor_generation,created_at) VALUES (?,?,?,?,?,?)""",
         (identity, operation, title, actor, generation, tags.timestamp()))
     tags.ensure_entry(conn, resolve(conn, event.lastrowid))
-    return _show(conn, stream, identity)
+    return _show(conn, stream, identity, questions_path=questions_path)

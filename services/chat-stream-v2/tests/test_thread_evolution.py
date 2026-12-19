@@ -37,10 +37,13 @@ def test_new_question_while_retiring_keeps_its_lead(tmp_path):
             task = asyncio.create_task(decide(h, "retire", h.thread, "first"))
             await asyncio.wait_for(requested.wait(), 2)
             seed_question(db, "q-competing", producer=h.lead["stream_id"])
-        with pytest.raises(ValueError, match="thread_question_pending"):
+        with pytest.raises(ValueError, match="thread_revision_conflict"):
             await task
-        assert await command(h, "show", h.thread) == initial
-        set_stored_answer(db, "q-competing", {"text": "Proceed"})
+        now = await command(h, "show", h.thread)
+        assert now["revision"] != initial["revision"] and now["lead"] == initial["lead"]
+        with pytest.raises(ValueError, match="thread_question_pending"):
+            await decide(h, "retire", h.thread, "still-open")
+        set_stored_answer(db, "q-competing", {"text": "Proceed"}, state="consumed")
         retired = await decide(h, "retire", h.thread, "second")
         assert retired["state"] == "finished" and retired["lead"] is None
     run_with_questions(tmp_path, body)

@@ -110,6 +110,16 @@ def _find_subject(conn, args, role, actor, *, correcting=False, questions_path=N
         try:
             with tags.open_questions(questions_path) as db:
                 entry = tags.resolve(conn, kind, key, stream, question_db=db)
+                if entry and correcting:
+                    producer = tags.question_row(db, key)["producer_stream_id"]
+                    origin = thread_direct.membership(conn, producer)
+                    if origin or thread_direct.reserved_name(producer):
+                        if not origin or thread_direct.audience(conn, origin) != actor:
+                            raise ValueError("thread_direct_unauthorized")
+                        tag = args.get("tag")
+                        if (isinstance(tag, str) and tag.startswith("thread:")
+                                and thread_direct.audience(conn, tag.removeprefix("thread:")) != actor):
+                            raise ValueError("thread_direct_unauthorized")
         except (sqlite3.Error, OSError) as exc:
             raise ValueError("thread_ledger_source_unavailable") from exc
     elif kind == "spec_change" and correcting:
@@ -844,20 +854,17 @@ class ThreadLedger:
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  front_desk=desk,
-                                                 questions_path=self.questions_path if role == "desk" else None)
+                                                 questions_path=self.questions_path)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
-                    if lead and self.questions_path:
-                        with tags.open_questions(self.questions_path) as db:
-                            if db.execute("""SELECT 1 FROM agent_questions WHERE producer_stream_id=?
-                                    AND state='open' LIMIT 1""", (lead["stream_id"],)).fetchone():
-                                raise ValueError("thread_question_pending")
+                    thread_registry.require_no_pending_questions(self.questions_path, lead)
                 if action in ("thread.show", "thread.list") and args.get("include_context") is True:
                     for item in result.get("threads", [result]):
                         item["filing"] = organization.filing(conn, item["thread_id"])
-                        if role == "operator" and action == "thread.show":
-                            item["question_context"] = organization.question_context(conn, item["thread_id"])
-                            item["waiting_for_operator"] = organization.waiting(
-                                conn, item["thread_id"], self.questions_path)
+                        if (role == "operator" and action == "thread.show"
+                                and thread_direct.audience(conn, item["thread_id"]) in (None, actor)):
+                            context = organization.question_context(conn, item["thread_id"], self.questions_path)
+                            item["question_context"] = context["questions"]
+                            item["waiting_for_operator"] = context["waiting"]
                 return result
             if action in thread_subscription.ACTIONS:
                 return thread_subscription.request(conn, self.composite, action, args, actor=actor)
@@ -911,7 +918,8 @@ class ThreadLedger:
                 if "context" in args:
                     if action != "tag.add":
                         raise ValueError("thread_question_context_invalid")
-                    organization.link_context(conn, row, args["context"], self.composite_stream, self.questions_path)
+                    organization.link_context(conn, row, args["context"], self.composite_stream,
+                                              self.questions_path, actor=actor)
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")

@@ -141,7 +141,7 @@ def transition_guard(conn, stream, thread_id, action, args, actor, generation, q
     if not governed(conn, thread_id, action, args):
         return False
     require_authority(conn, stream, action, args, actor, generation, questions_path)
-    if args.get("expected_revision") != revision(conn, thread_id):
+    if args.get("expected_revision") != revision(conn, thread_id, questions_path):
         raise ValueError("thread_revision_conflict")
     if action in {"thread.park", "thread.defer", "thread.finish", "thread.retire", "thread.merge",
                   "thread.lead.clear", "thread.lead.set"}:
@@ -216,7 +216,7 @@ def _return(conn, stream, thread_id, args):
             "observed_event_sequence": observed_sequence}
 
 
-def _merge_plan(conn, stream, identity, survivor):
+def _merge_plan(conn, stream, identity, survivor, questions_path):
     from thread_registry import canonical_thread_id, thread_source_ids, revision, CURRENT
 
     if not isinstance(survivor, str) or survivor == identity:
@@ -245,7 +245,7 @@ def _merge_plan(conn, stream, identity, survivor):
         FROM v2_thread_tags WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL
         ORDER BY subject_kind,subject_stream,subject_id""", (identity,))]
     return {"thread_id": identity, "survivor_id": survivor, "source_state": source["state"],
-            "expected_revision": revision(conn, identity), "expected_survivor_revision": revision(conn, survivor),
+            "expected_revision": revision(conn, identity, questions_path), "expected_survivor_revision": revision(conn, survivor, questions_path),
             "links": links, "released_lead": leads.current_lead(conn, identity)}
 
 
@@ -254,11 +254,11 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
 
     identity = current["thread_id"]
     if action == PREVIEW:
-        return _merge_plan(conn, stream, identity, args.get("survivor_id"))
+        return _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path)
     if generation is not None and isinstance(args.get("ruling_id"), str):
         args = dict(args, request_id="ruling:" + args["ruling_id"])
     if replay(conn, identity, action, args, actor, generation):
-        return _show(conn, stream, identity)
+        return _show(conn, stream, identity, questions_path=questions_path)
     from thread_registry import require_evolution
     require_evolution(conn)
     transition_guard(conn, stream, identity, action, args, actor, generation, questions_path)
@@ -290,7 +290,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
                 raise ValueError("thread_successor_invalid")
             decision["successor_id"] = successor
     elif action == "thread.merge":
-        plan = _merge_plan(conn, stream, identity, args.get("survivor_id"))
+        plan = _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path)
         survivor = plan["survivor_id"]
         if args.get("expected_survivor_revision") != plan["expected_survivor_revision"]:
             raise ValueError("thread_revision_conflict")
@@ -301,7 +301,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
         survivor = canonical_thread_id(conn, identity)
         if survivor == identity or args.get("survivor_id", survivor) != survivor:
             raise ValueError("thread_merge_invalid")
-        if args.get("expected_survivor_revision") != revision(conn, survivor):
+        if args.get("expected_survivor_revision") != revision(conn, survivor, questions_path):
             raise ValueError("thread_revision_conflict")
         merge = details(conn, _latest_state(conn, identity)["sequence"])
         decision.update(survivor_id=survivor, expected_survivor_revision=args["expected_survivor_revision"])
@@ -309,7 +309,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     elif action not in TRANSITIONS:
         raise ValueError("thread_action_invalid")
     _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
-    return _show(conn, stream, identity)
+    return _show(conn, stream, identity, questions_path=questions_path)
 
 
 def pending_returns(conn, stream):
