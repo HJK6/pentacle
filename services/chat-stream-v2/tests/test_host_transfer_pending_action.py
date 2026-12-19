@@ -53,9 +53,9 @@ async def pending(tmp_path, **changes):
     panes = CountingPanes()
     async with fixture(tmp_path, authority=True, questions=True, tmux=panes) as bundle:
         store, server, composite, gateway, *_ = bundle
-        specs = RouteProbeSpecs.rooted(tmp_path, SPEC)
+        specs = RouteProbeSpecs.rooted(tmp_path, SPEC, guards.SPEC)
         guard = wire(server, panes, specs)
-        await link_specs(store, SPEC)
+        await link_specs(store, SPEC, guards.SPEC)
         source = OLD, (await store.fetch_session("node-a", "old"))["session_generation"]
         assert (await server.notify.prompt(_ask("pending", producer=OLD)))["type"] == "prompt.ask.ok"
         assert await attempt(server, source, **changes) == "question_pending"
@@ -264,6 +264,103 @@ async def schedule(server, guard, actor, qid, **fields):
     return reply["schedule"]["schedule_id"]
 
 
+async def permit_schedule(server, owner, digest):
+    text = "Please proceed with the requested build."
+    message = await guards.seed_operator_message(server.store, text, to_stream_id=owner[0])
+    actor = dict(stream_id=owner[0], generation=owner[1])
+    answer = await guards.relay_answer(server.notify, "scheduled", text=text, source=message, **actor)
+    assert answer["type"] == "prompt.answer.ok", answer
+    permit = await guards.disposition(server.notify, "scheduled", source=message, action_sha256=digest,
+                                      decision="permit", **actor)
+    assert permit["type"] == "prompt.disposition.ok", permit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["parent", "handoff_source", "verb", "actor_kind", "unchanged"])
+async def test_schedule_transfer_dispatch(tmp_path, monkeypatch, request, case):
+    async with pending(tmp_path) as (server, guard, row, source, target, panes, _):
+        store, notify, ctl = server.store, server.notify, server.spawnctl
+        await guards.seed_question(notify, question_id="scheduled", producer=source[0], generation=source[1])
+        fields = {"parent_stream_id": source[0]} if case == "parent" else {}
+        if case == "handoff_source":
+            fields["handoff_from_stream_id"] = source[0]
+        sid = await schedule(server, guard, source, "scheduled", target_host="node-a", **fields)
+        original = await guards.schedule_row(store, sid)
+        if case in ("verb", "actor_kind"):
+            value = "schedule.run" if case == "verb" else "service"
+            await change_row(server,
+                f"UPDATE v2_operation_receipts SET {case}=? WHERE request_id=? AND phase='row_committed'",
+                (value, original["request_id"]))
+
+        scheduler = guards.WindowSchedule(store, server.sessions, guards.FakeComms(), ctl, local_host="node-a")
+        scheduler.question_guard = guard
+        scheduler.mark_store_ready()
+        dispatches = []
+        spawn = ctl.spawn
+
+        async def observe(msg, host):
+            auth = msg["_auth_context"]
+            dispatches.append((auth["stream_id"], auth["session_generation"]))
+            return await spawn(msg, host)
+
+        async def inert_launch(msg, host, name):
+            return "run", {}, {}
+
+        monkeypatch.setattr(ctl, "spawn", observe)
+        monkeypatch.setattr(ctl, "_resolve_launch", inert_launch)
+        receipt = await scheduler._get_receipt(original["request_id"], "row_committed")
+        before = await binding(guard, "scheduled")
+        direct = await binding(guard)
+        prepared = await server.host_transfer.read(row["command_id"])
+        refused = None
+        try:
+            await server.host_transfer.commit(row)
+        except journal.TransferError as exc:
+            refused = exc.code
+        await notify.project_host_transfer()
+        if refused is not None:
+            assert await server.host_transfer.read(row["command_id"]) == prepared
+            assert await guards.schedule_row(store, sid) == original
+            assert await scheduler._get_receipt(original["request_id"], "row_committed") == receipt
+            assert await binding(guard, "scheduled") == before
+            assert await binding(guard) == direct
+            assert await store.transfer_authority_state(*source) is None
+            assert await store.transfer_authority_state(*target) == "prepared"
+            question = await guards.question_state(notify, "scheduled")
+            assert (question["producer_stream_id"], question["producer_session_generation"]) == source
+        else:
+            # Exercise actual dispatch even if an invalid move was accepted.
+            assert_moved(before, await binding(guard, "scheduled"), target)
+            await permit_schedule(server, target, before["action_sha256"])
+
+        result = await scheduler._fire_schedule(sid)
+        await asyncio.gather(*ctl._background_spawns)
+        child = await store.fetch_session("node-a", panes.starts[0]) if panes.starts else None
+        observed = dict(refused=refused, dispatches=len(dispatches), starts=len(panes.starts),
+                        successor_generation=dispatches == [target], result=result["type"],
+                        generation_missing=bool(dispatches and dispatches[0][1] is None),
+                        rollback_verified=refused is not None,
+                        approved_parent=before["action"].get("parent_stream_id"),
+                        actual_parent=child and child["parent_stream_id"],
+                        approved_handoff=before["action"].get("handoff_from_stream_id"),
+                        actual_handoff=child and child["handoff_from_stream_id"])
+        request.node.user_properties.extend(observed.items())
+        if case == "unchanged":
+            assert refused is None and result["type"] == "schedule.run.ok", result
+            with pytest.raises(VerbError) as repeated:
+                await scheduler._fire_schedule(sid)
+            assert repeated.value.code == "invalid_transition"
+            assert dispatches == [target] and len(panes.starts) == 1
+            assert child and child["parent_stream_id"] == before["action"].get("parent_stream_id")
+            assert await guards.dispatch_count(store, sid) == 1
+        else:
+            assert refused == "transfer_schedule_custody_unknown", observed
+            assert result["type"] == "schedule.run.deferred"
+            assert result["error_code"] == "question_pending"
+            assert dispatches == panes.starts == []
+            assert await guards.dispatch_count(store, sid) == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["pending", "retry_pending"])
 async def test_late_schedule_moves_only_with_its_own_row_once(tmp_path, monkeypatch, state):
@@ -312,7 +409,7 @@ async def test_late_schedule_moves_only_with_its_own_row_once(tmp_path, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [
-    "rollback", "missing_question", "schedule_generation", "receipt", "receipt_target", "parent_only",
+    "rollback", "missing_question", "schedule_generation", "receipt", "receipt_target", "parent_only", "permitted_parent",
 ])
 async def test_failed_commit_keeps_both_bindings_and_schedule(tmp_path, monkeypatch, failure):
     async with pending(tmp_path) as (server, guard, row, source, target, panes, _):
@@ -321,7 +418,8 @@ async def test_failed_commit_keeps_both_bindings_and_schedule(tmp_path, monkeypa
         if failure == "parent_only":
             owner = NEW, (await store.fetch_session("node-b", "new"))["session_generation"]
         await guards.seed_question(notify, question_id="scheduled", producer=owner[0], generation=owner[1])
-        sid = await schedule(server, guard, owner, "scheduled", parent_stream_id=OLD)
+        fields = {"parent_stream_id": OLD} if failure in ("parent_only", "permitted_parent") else {}
+        sid = await schedule(server, guard, owner, "scheduled", **fields)
         original = await guards.schedule_row(store, sid)
         expected = "transfer_schedule_custody_unknown"
         if failure == "rollback":
@@ -336,6 +434,10 @@ async def test_failed_commit_keeps_both_bindings_and_schedule(tmp_path, monkeypa
 
             monkeypatch.setattr(journal, "save", interrupted)
             expected = "interrupted"
+        elif failure == "permitted_parent":
+            digest = (await binding(guard, "scheduled"))["action_sha256"]
+            await permit_schedule(server, source, digest)
+            assert (await binding(guard, "scheduled"))["decision"]["decision"] == "permit"
         elif failure == "missing_question":
             monkeypatch.setattr(server, "notify", None)
             expected = "transfer_question_custody_unknown"

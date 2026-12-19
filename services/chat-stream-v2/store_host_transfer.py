@@ -479,7 +479,7 @@ def _move_guarded_starts(conn, parts, questions, moved_schedules):
             moved = moved_schedules.get(schedule_id)
             if moved is None:
                 continue
-            if moved != (*owner, schedule_id):
+            if moved != owner:
                 raise TransferError('transfer_schedule_custody_unknown')
         if owner not in targets:
             continue
@@ -489,6 +489,26 @@ def _move_guarded_starts(conn, parts, questions, moved_schedules):
             raise TransferError('transfer_question_custody_unknown')
         if eligible:
             guard.transfer_binding_tx(conn, key, binding, *owner, *targets[owner], at)
+
+
+def _check_guarded_schedule(conn, schedule, receipt, fields):
+    """A transfer can change custody, never the lineage authorized for dispatch."""
+    import question_guard as guard
+
+    schedule_id = schedule['schedule_id']
+    binding = guard._load(conn, guard.SCHEDULE_PREFIX + schedule_id)
+    if binding is None:
+        return
+    # Match WindowSchedule._fire_schedule's proof of a seat-created one-shot.
+    if (receipt['surface'] != 'schedule' or receipt['verb'] != 'schedule.insert'
+            or receipt['actor_kind'] != 'seat' or receipt['target_id'] != schedule_id):
+        raise TransferError('transfer_schedule_custody_unknown')
+    # Check the resulting row even if a permit won the race with commit.
+    action = binding.get('action')
+    if (not isinstance(action, dict) or guard.action_digest(action) != binding.get('action_sha256')
+            or any(fields.get(k, schedule[k]) != action.get(k)
+                   for k in ('parent_stream_id', 'handoff_from_stream_id'))):
+        raise TransferError('transfer_schedule_custody_unknown')
 
 
 def _move_custody(conn,cid,sid,gen,target,tgen):
@@ -506,14 +526,20 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
     moved_schedules = {}
     for schedule in conn.execute('''SELECT * FROM v2_schedules WHERE state IN ('pending','retry_pending')
             AND (owner_stream_id=? OR parent_stream_id=? OR handoff_from_stream_id=?)''',(sid,sid,sid)).fetchall():
-        receipt=conn.execute("SELECT actor_id,measured_state_json,target_id FROM v2_operation_receipts WHERE request_id=? AND phase='row_committed'",(schedule['request_id'],)).fetchone()
-        original_gen=json.loads(receipt['measured_state_json']).get('owner_session_generation') if receipt else None
-        if not receipt or not original_gen or successor(conn,receipt['actor_id'],original_gen)!=(sid,gen):
+        receipt = conn.execute("""SELECT actor_id,measured_state_json,target_id,surface,verb,actor_kind
+            FROM v2_operation_receipts WHERE request_id=? AND phase='row_committed'""",
+            (schedule['request_id'],)).fetchone()
+        measured = json.loads(receipt['measured_state_json']) if receipt else None
+        original_gen = measured.get('owner_session_generation') if isinstance(measured, dict) else None
+        if (not isinstance(original_gen, str) or not original_gen
+                or successor(conn, receipt['actor_id'], original_gen) != (sid, gen)):
             raise TransferError('transfer_schedule_custody_unknown')
+        fields = {k: target for k in ('owner_stream_id', 'parent_stream_id', 'handoff_from_stream_id')
+                  if schedule[k] == sid}
+        _check_guarded_schedule(conn, schedule, receipt, fields)
         if schedule['owner_stream_id'] == sid:
             # A changed parent alone does not transfer a schedule's guard.
-            moved_schedules[schedule['schedule_id']] = (sid, gen, receipt['target_id'])
-        fields={k:target for k in ('owner_stream_id','parent_stream_id','handoff_from_stream_id') if schedule[k]==sid}
+            moved_schedules[schedule['schedule_id']] = (sid, gen)
         conn.execute('UPDATE v2_schedules SET '+','.join(k+'=?' for k in fields)+',updated_at=? WHERE schedule_id=?',
                      (*fields.values(),stamp(),schedule['schedule_id']))
     for table in ('v2_watch_wake','v2_watch_facts','v2_watch_cancellations'):
