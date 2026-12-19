@@ -643,3 +643,39 @@ async def test_guarded_spawn_binds_intent_even_when_both_classes_resolve_identic
         assert (await ctl.spawn(job, HOST))["replayed"] and pane.created == 1
     finally:
         await notify.stop()
+
+
+@pytest.mark.asyncio
+async def test_settings_reads_use_feature_snapshot_and_edits_use_writer(instance, monkeypatch):
+    from types import SimpleNamespace
+    from main import assemble_server
+
+    ctl, pane = instance
+    server = assemble_server(store=ctl.store, sessions=ctl.sessions, spawnctl=ctl)
+    registry = SimpleNamespace(credentials={"fixture": {"active": True}})
+    server.operator_credential_registry = SimpleNamespace(load=lambda: registry)
+
+    async def request(action, **fields):
+        return await server._on_model_routing(dict(type="model_routing", action=action, _auth_context=OP, **fields))
+
+    async def unexpected_writer(*args, **kwargs):
+        pytest.fail("Settings read queued behind a writer")
+
+    fields = dict(policy=draft(), mode="enforce")
+    preview = await request("preview", **fields)
+    with pytest.raises(VerbError) as denied:
+        await request("publish", **fields, expected_revision=0, request_id="unconfirmed",
+                      reason="Test rejected write", confirm_policy="unconfirmed")
+    assert denied.value.code == "routing_confirmation_required"
+    published = await request("publish", **fields, expected_revision=0, request_id="confirmed",
+                              reason="Test writer", confirm_policy=preview["confirm_policy"])
+    assert published["revision"] == 1
+    launched = await ctl.spawn(WIRE, HOST)
+    decision = launched["model_routing"]
+    with monkeypatch.context() as patch:
+        patch.setattr(ctl.store, "submit", unexpected_writer)
+        assert (await request("get"))["revision"] == 1
+        assert (await request("preview", **fields))["revision"] == 1
+        assert (await request("history"))["history"][0]["revision"] == 1
+        assert (await request("decision", decision_id=decision["decision_id"]))["decision"] == decision
+    assert pane.created == 1

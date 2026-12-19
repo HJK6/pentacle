@@ -479,9 +479,8 @@ class Ledger:
             return False
         if any(str(row.get(field) or "").lower() == "qa" for field in ("role", "phase")):
             return True
-        from model_routing_qa import has_review
-        return bool(row.get("session_generation") and await self.store.submit(
-            lambda conn: has_review(conn, stream_id, row["session_generation"])))
+        generation = row.get("session_generation")
+        return bool(generation and await self.store.model_routing.has_review(stream_id, generation))
 
     @staticmethod
     def _routing_refusal(

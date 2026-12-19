@@ -233,7 +233,9 @@ async def prepare(ctl, msg, host, *, schedule=False, binding=None, front_desk=Fa
     options = dict(host=host, spec_id=effective_assignment(binding or msg), schedule=schedule, front_desk=front_desk)
     identifier = uuid.uuid4().hex
 
-    def read(conn):
+    # Admission can persist a refusal and must see ordered assignment and
+    # approval writes. Use the same cancellable spec writer as QA admission.
+    def prepare_decision(conn):
         active = db.current(conn)
         mode, revision = active["mode"], active["revision"]
         manual_local = (msg.get("provider") in ("cursor", "gemini") and host == ctl.sessions.local_host
@@ -265,7 +267,7 @@ async def prepare(ctl, msg, host, *, schedule=False, binding=None, front_desk=Fa
             raise error from None
         return {**routed, "_routing_wire": msg, "_routing_options": options}
 
-    return await ctl.store.submit(read)
+    return await ctl.store._submit_spec_commit(prepare_decision)
 
 
 def _check(conn, msg, row, *, consume=False, delivery=False):
@@ -326,7 +328,7 @@ async def refused(ctl, msg, exc):
                 previous = json.loads(prior[0])
                 if previous["outcome"] != "accepted":
                     db.update(conn, {**previous, **failure})
-    await ctl.store.submit(record)
+    await ctl.store._submit_spec_commit(record)
     return failure
 
 
@@ -355,7 +357,7 @@ async def effect(ctl, msg, row, *, delivery=False):
                     raise VerbError("routing_decision_used", "Reconcile the prior launch before retrying")
                 stored["outcome"] = "delivering" if delivery else "dispatched"
                 db.update(conn, stored)
-    await ctl.store.submit(authorize)
+    await ctl.store._submit_spec_commit(authorize)
 
 
 async def accepted(ctl, msg, row):
@@ -381,7 +383,7 @@ async def accepted(ctl, msg, row):
             except QaError as exc:
                 raise _translated(exc) from None
             return stored if receipt else None
-    return await ctl.store.submit(record)
+    return await ctl.store._submit_spec_commit(record)
 
 
 def check_reviewer(conn, msg, row, actor, *, repair=False):

@@ -105,6 +105,7 @@ from store_routing import (
     ROUTING_INTEGRITY_AUDIT_DDL,
     ROUTING_INTEGRITY_DDL,
     ROUTING_INTEGRITY_NOTICE_DDL,
+    ModelRoutingHooks,
     _RoutingStoreMixin,
     _end_return_notices_conn,
     _routing_iso_now,
@@ -3825,8 +3826,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute("ALTER TABLE sessions ADD COLUMN account_binding TEXT")
             import account_store
             account_store.migrate(conn)
-            import model_routing_store
-            model_routing_store.install(conn)
             if "assigned_spec_id" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
                 conn.execute("ALTER TABLE sessions ADD COLUMN assigned_spec_id TEXT")
             # Append after existing session columns so an older archive stays a prefix.
@@ -3874,11 +3873,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             prepare_history_schema(conn, fresh=fresh_history, archive_path=history_path)
             if self._daemon_start:
                 self._invalidate_satellite_runtime(conn)
-            import model_routing_qa
-            import model_routing_schedule
-            model_routing_qa.install(conn)
-            model_routing_schedule.install(conn)
-            model_routing_qa.snapshot_legacy(conn)
+            self.model_routing = ModelRoutingHooks(self, conn)
             self.schedule_schema_health = "ok"
             conn.commit()
             migrate_route_batch_archive(conn)
@@ -8169,11 +8164,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if qa_attestation_mode == "enforce" and validation and validation["state"] == "unverified":
                 raise QAAttestationUnverified(validation)
             stored_fields["qa_attestation_validation"] = validation
-            from model_routing_qa import validate_verdict
             from store_qa import QaError
             try:
-                validate_verdict(conn, usage_row, stored_fields,
-                                 authenticated_generation=(status_context or {}).get("authenticated_generation"))
+                self.model_routing.validate_verdict(
+                    conn, usage_row, stored_fields,
+                    authenticated_generation=(status_context or {}).get("authenticated_generation"))
             except QaError as exc:
                 from sessions import VerbError
                 raise VerbError(exc.code, str(exc), **exc.extra) from None

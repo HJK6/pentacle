@@ -137,6 +137,7 @@ GROUPS = (
 )
 #: Reported apart from `groups`, so `feature_total` keeps its earlier sum.
 FEATURE_GROUPS = (
+    ("model_routing", ("ModelRoutingHooks.",)),
     ("thread_ledger", ("ThreadLedger",)),
     ("desk_heartbeat", ("DeskHeartbeat.",)),
     ("retro_guidance", ("RetroGuidance.",)),

@@ -4531,9 +4531,7 @@ class Server:
         return await qa_dispatch.issue(self.store, msg)
 
     async def _on_model_routing(self, msg: dict[str, Any]) -> dict[str, Any]:
-        import model_routing_rpc
-        await model_routing_rpc.verify_operator(msg.get("_auth_context") or {}, self.operator_credential_registry)
-        return await self.store.submit(lambda conn: model_routing_rpc.dispatch(conn, msg))
+        return await self.store.model_routing.settings(msg, self.operator_credential_registry)
 
     async def _on_spawn(self, msg: dict[str, Any]) -> dict[str, Any]:
         from provider_accounts import AccountError, reject_overrides
@@ -5837,8 +5835,7 @@ class Server:
                 and isinstance(review.get("reviewed_scope"), str) and review["reviewed_scope"].strip()
                 and re.fullmatch(r"[a-f0-9]{64}", str(review.get("gate_evidence_digest") or ""))
                 and type(review.get("commission_msg_id")) is int and review["commission_msg_id"] >= 0):
-            from model_routing_qa import bound_report
-            bound = await self.store.submit(lambda conn: bound_report(conn, report, review))
+            bound = await self.store.model_routing.bound_report(report, review)
             if not bound and review.get("candidate_identity") != report["target_sha"]:
                 return response
             # A self-described role or commission number is not a commission.

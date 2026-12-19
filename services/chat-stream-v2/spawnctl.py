@@ -2250,7 +2250,7 @@ class SpawnCtl:
             tmux_transport.assert_injectable(brief, "brief")
         # Reject retired explicit requests before consulting Settings, as immediate spawn does.
         self._check_fresh_model(msg, host)
-        import model_routing
+        model_routing = self.store.model_routing.launch
         binding = await self._resolve_spec_binding(msg, host, admission_name)
         msg = await model_routing.prepare(self, msg, host, schedule=True, binding=binding)
         self._check_fresh_model(msg, host)
@@ -2671,7 +2671,7 @@ class SpawnCtl:
                 host, request_id, recorded["kind"], prior, idempotency_key,
             )
 
-        import model_routing
+        model_routing = self.store.model_routing.launch
         # Exact retries retain their admitted tuple even across policy edits.
         # Caller and explicit account authority have already been checked.
         routed = "routing" in msg or msg.get("handoff")
@@ -3746,7 +3746,7 @@ class SpawnCtl:
                 owner_instance_id=self.instance_id, attempt_id=creation_attempt,
             ):
                 raise VerbError("spawn_fence_lost", "remote creation issuance lost request ownership")
-        import model_routing
+        model_routing = self.store.model_routing.launch
         routing_row = {**open_flds, "stream_id": f"{host}:{name}"}
         await model_routing.effect(self, msg, routing_row)
         creation_succeeded = False

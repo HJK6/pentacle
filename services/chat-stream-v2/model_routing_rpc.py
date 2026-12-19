@@ -1,4 +1,4 @@
-"""Authenticated Model routing Settings operations on the daemon Store writer."""
+"""Authenticated model routing Settings queries and edits."""
 from __future__ import annotations
 
 import asyncio
@@ -206,8 +206,15 @@ def _dispatch(conn, msg, cat):
     return result
 
 
+def read_only(msg):
+    return msg.get("action") in ("get", "history", "decision", "preview")
+
+
 def dispatch(conn, msg):
     try:
+        if read_only(msg):
+            # The Store feature reader already owns a consistent read snapshot.
+            return {"type": "model_routing.ok", **_dispatch(conn, msg, catalog())}
         with transaction(conn):
             return {"type": "model_routing.ok", **_dispatch(conn, msg, catalog())}
     except (policy.RoutingError, QaError) as exc:
