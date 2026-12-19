@@ -5,6 +5,11 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
+
+# The microphone service and launcher use the same checked-out policy.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "services"))
+from _shared.spawn_profiles import canonical_model
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -13,10 +18,8 @@ ASSISTANT_NAME = os.environ.get('MIC_ASSISTANT_NAME', '').strip() or 'Zephyr'
 
 PROMPT_VERSION = 'voice-actions-v5-option-grounding'
 MODEL = 'qwen3:8b'
-MODELS = {'astra': ('codex', 'gpt-6.3-astra'), 'sol': ('codex', 'gpt-6.2-sol'),
-          'terra': ('codex', 'gpt-6.1-terra'), 'luna': ('codex', 'gpt-6-luna'),
-          'opus': ('claude', 'claude-opus-4-8'), 'sonnet': ('claude', 'claude-sonnet-5'),
-          'fable': ('claude', 'claude-fable-5-2')}
+MODELS = {'astra': 'codex', 'sol': 'codex', 'terra': 'codex', 'luna': 'codex',
+          'opus': 'claude', 'sonnet': 'claude', 'fable': 'claude'}
 # Operator-selected voice defaults: triforce-memory/docs/config/agent_orchestration.md
 # Explicit model guidance for local voice actions.
 # These explicit tuples do not change the daemon's provider-wide fallback.
@@ -233,7 +236,8 @@ def spawn_decision(spawn):
     if missing:
         names = ' and '.join(missing)
         return dict(route='clarify', reply=f'Which {names} should I use?', spawn=spawn)
-    provider, model = MODELS[fields['model']]
+    provider = MODELS[fields['model']]
+    model = canonical_model(provider, fields['model'])
     return dict(route='spawn_agent', task=fields['task'], host=fields['host'], provider=provider,
                 model=model, effort=fields['effort'] or MODEL_EFFORTS[fields['model']],
                 effort_source='explicit' if fields['effort'] else 'model_guidance_default', sources=spawn['sources'])

@@ -1,0 +1,37 @@
+'use strict';
+
+// Host profiles are projected by the server from the same policy used by CLI.
+function hostProfile(catalog, host, profile, provider) {
+  return catalog?.host_profiles?.[host]?.[profile]?.[provider]
+    || catalog?.profiles?.[profile]?.[provider] || null;
+}
+
+function buildSpawnRequest({ catalog, host, provider, model, effort, explicit = false, profile = 'desktop_manual', ...rest }) {
+  const defaults = hostProfile(catalog, host, profile, provider);
+  const chosenModel = model || defaults?.[0];
+  const chosenEffort = effort || defaults?.[1];
+  if (!chosenModel || !chosenEffort) throw new Error('Spawn defaults unavailable');
+  return { hostId: host, provider, model: chosenModel, effort: chosenEffort,
+    spawnProfile: profile, catalogVersion: catalog.catalog_version,
+    resolutionSource: explicit ? 'explicit_override' : 'profile_default', ...rest };
+}
+
+function createSpawnIntentKeeper(mint = () => `spawn:${globalThis.crypto.randomUUID()}`) {
+  let held = null;
+  return {
+    claim(request) {
+      const signature = JSON.stringify(request);
+      if (held && held.signature !== signature) throw new Error('Resolve the previous uncertain start before changing its selection');
+      if (!held) held = { signature, key: mint() };
+      return held.key;
+    },
+    settle(outcome) { if (outcome !== 'ambiguous') held = null; },
+  };
+}
+
+function classifySpawnFailure(error) {
+  const code = error?.code || error?.error_code || error?.errorCode;
+  return !code || ['spawn_indeterminate', 'idempotency_in_flight_timeout', 'disconnected', 'timeout', 'unknown_outcome'].includes(code)
+    ? 'ambiguous' : 'rejected';
+}
+module.exports = { hostProfile, buildSpawnRequest, createSpawnIntentKeeper, classifySpawnFailure };

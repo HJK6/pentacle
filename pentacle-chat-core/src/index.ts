@@ -53,3 +53,6 @@ export type { LaneViewDefaultGoal, LaneViewExternal, LaneViewGoal, LaneViewGoalS
 
 export { buildDesignPath, parseDashboardLinkEvent } from './services/dashboardLinks';
 export type { DashboardLink, DesignPresentation, DesignTarget } from './services/dashboardLinks';
+
+export { hostProfile, buildSpawnRequest, createSpawnIntentKeeper, classifySpawnFailure } from './services/spawnIntent.cjs';
+export type { SpawnCatalog, SpawnRequest } from './services/spawnIntent.cjs';

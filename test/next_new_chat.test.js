@@ -213,7 +213,7 @@ test('current-web availability and account filters drive provider, model, effort
     ],
     localHostId: 'fixture-host-a',
     accountLabels: { codex: { 'alternate-fixture': 'Fixture alternate' } },
-    spawn: async request => { requests.push(request); return { ok: false, error: 'fixture-only refusal' }; },
+    spawn: async request => { requests.push(request); return { ok: false, code: 'fixture_refused', error: 'fixture-only refusal' }; },
   });
 
   assert.deepEqual(form.getChoices().providers, [
@@ -235,9 +235,10 @@ test('current-web availability and account filters drive provider, model, effort
 
   await form.start();
   assert.equal(Object.hasOwn(requests[0], 'account'), false, 'the host default is not sent as an explicit override');
-  assert.deepEqual(requests[0], {
-    hostId: 'fixture-host-a', provider: 'codex', model: 'codex-visible', effort: 'high',
-    spawnProfile: 'desktop_manual', catalogVersion: 'fixture-availability-v1', resolutionSource: 'profile_default',
+  assert.match(requests[0].idempotencyKey, /^spawn:/);
+  assert.deepEqual({ ...requests[0], idempotencyKey: undefined }, {
+    idempotencyKey: undefined, hostId: 'fixture-host-a', provider: 'codex', model: 'codex-visible', effort: 'high',
+    spawnProfile: 'desktop_manual', catalogVersion: 'fixture-availability-v1', resolutionSource: 'explicit_override',
   });
 
   form.select('account', 'alternate-fixture');
@@ -284,15 +285,16 @@ test('start sends one exact desktop spawn request and records the stream before 
   chooseClaude(form);
 
   const result = await form.start();
-  assert.deepEqual(request, {
-    hostId: 'host-a',
+  assert.match(request.idempotencyKey, /^spawn:/);
+  assert.deepEqual({ ...request, idempotencyKey: undefined }, {
+    idempotencyKey: undefined, hostId: 'host-a',
     provider: 'claude',
     model: 'claude-default',
     effort: 'medium',
     account: 'ours',
     spawnProfile: 'desktop_manual',
     catalogVersion: 'fixture-catalog-v7',
-    resolutionSource: 'profile_default',
+    resolutionSource: 'explicit_override',
   });
   assert.deepEqual(events, ['admitted:host-a:spawn-1', 'started:host-a:spawn-1:ready']);
   assert.equal(result.phase, 'started');

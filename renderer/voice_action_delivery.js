@@ -1,5 +1,7 @@
 'use strict';
 
+const { buildSpawnRequest } = require('../pentacle-chat-core/src/services/spawnIntent.cjs');
+
 // A local service may propose a typed action; the enrolled client retains the
 // normal daemon catalog, authentication and idempotent spawn admission path.
 function prepareVoiceSpawn(capture, response) {
@@ -21,11 +23,10 @@ function prepareVoiceSpawn(capture, response) {
   if (!catalog?.catalog_version || !model?.efforts?.includes(effort)) {
     throw new Error('Requested voice spawn configuration is unavailable');
   }
+  const { hostId, ...request } = buildSpawnRequest({ catalog, host: action.host, provider: action.provider, model: action.model, effort, explicit: true });
   return {
-    host: action.host, provider: action.provider, model: action.model, effort,
+    ...request, host: hostId,
     ...(Object.hasOwn(action, 'account') ? { account: action.account } : {}),
-    spawnProfile: 'desktop_manual', catalogVersion: catalog.catalog_version,
-    resolutionSource: 'explicit_override',
     objective: Array.from(action.task.trim() || `Voice-opened ${action.model} agent`).slice(0, 120).join(''),
     initialPrompt: action.task.trim() ? `Operator voice request:\n${action.task.trim()}` : '',
     idempotencyKey: `voice:${capture.id}`,

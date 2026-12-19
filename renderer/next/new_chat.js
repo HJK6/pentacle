@@ -1,5 +1,7 @@
 'use strict';
 
+const { hostProfile, buildSpawnRequest, createSpawnIntentKeeper, classifySpawnFailure } = require('../../pentacle-chat-core/src/services/spawnIntent.cjs');
+
 
 const ACCOUNT_PROVIDERS = new Set(['claude', 'codex']);
 const SPAWN_PROFILE = 'desktop_manual';
@@ -116,6 +118,7 @@ function createNewChatForm(options = {}) {
     session: null,
   };
 
+  const intent = createSpawnIntentKeeper();
   let latestSessions = [];
   let admitted = false;
   let listedAfterAdmission = false;
@@ -178,7 +181,7 @@ function createNewChatForm(options = {}) {
   }
 
   function usualEffort(provider, model) {
-    const profile = profileFor(catalog, provider);
+    const profile = hostProfile(catalog, state.machine, SPAWN_PROFILE, provider);
     const efforts = effortsFor(provider, model);
     if (!efforts.length) return null;
     const providerEffort = profile?.[1];
@@ -278,18 +281,8 @@ function createNewChatForm(options = {}) {
   }
 
   function spawnRequest() {
-    const profile = profileFor(catalog, state.provider);
-    const request = {
-      hostId: state.machine,
-      provider: state.provider,
-      model: state.model,
-      effort: state.effort,
-      spawnProfile: SPAWN_PROFILE,
-      catalogVersion: catalog.catalog_version,
-      resolutionSource: state.model === profile?.[0] && state.effort === profile?.[1]
-        ? 'profile_default'
-        : 'explicit_override',
-    };
+    const request = buildSpawnRequest({ catalog, host: state.machine, provider: state.provider,
+      model: state.model, effort: state.effort, explicit: true });
     if (state.account && (state.account !== savedDefaultAlias() || poolIneligible(state.account))) {
       request.account = state.account;
     }
@@ -361,6 +354,8 @@ function createNewChatForm(options = {}) {
   async function start() {
     if (state.phase === 'waiting' || state.phase === 'started' || !canStart()) return getState();
     const request = spawnRequest();
+    try { request.idempotencyKey = intent.claim(request); }
+    catch (error) { restoreForm(error.message); return getState(); }
     const { spawn } = options;
     state.phase = 'waiting';
     state.error = '';
@@ -375,15 +370,18 @@ function createNewChatForm(options = {}) {
       if (typeof spawn !== 'function') throw new Error('Chat spawning is unavailable');
       reply = await spawn(request);
     } catch (error) {
+      intent.settle(classifySpawnFailure(error));
       restoreForm(error?.message || String(error));
       return getState();
     }
 
     if (!reply?.ok) {
+      intent.settle(classifySpawnFailure(reply));
       restoreForm(reply?.error || DEFAULT_FAILURE);
       return getState();
     }
 
+    intent.settle('succeeded');
     admitted = true;
     state.streamId = responseStreamId(reply);
     if (state.streamId && !state.admittedStreamIds.includes(state.streamId)) {

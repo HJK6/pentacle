@@ -40,3 +40,10 @@ sequence and stable identity breaking ties. Arrival/backfill sequence never wins
 over a different timestamp, and tool results keep their own time. The visible
 window is selected chronologically; retained pending sends stay visible in their
 chronological position. Ingestion cursors and message identity are unchanged.
+
+The spawn intent helpers project the server's host-specific profile, build a
+request with explicit choice provenance, and retain an idempotency key while a
+response is uncertain. A changed request cannot reuse an unresolved intent.
+The caller owns the keeper's lifetime and must retain it across any remount or
+reconnect that represents the same intent; a new keeper represents a new start.
+The daemon remains responsible for durable reservation and replay.
