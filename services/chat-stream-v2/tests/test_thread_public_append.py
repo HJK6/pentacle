@@ -48,7 +48,7 @@ def test_reservation_is_immutable_and_rejects_stale_lead(tmp_path):
         original = await h.store.submit(lambda conn: reserve(conn, args))
         assert not original["reconcile_only"]
         replay = await h.store.submit(lambda conn: reserve(conn, args))
-        assert replay["request_id"] == original["request_id"] and replay["reconcile_only"]
+        assert replay["request_id"] == original["request_id"] and not replay["reconcile_only"]
         assert replay["state"] == "unresolved"
         with pytest.raises(ValueError, match="thread_public_append_request_conflict"):
             await h.store.submit(lambda conn: reserve(conn, {**args, "input": "Changed"}))
@@ -56,7 +56,7 @@ def test_reservation_is_immutable_and_rejects_stale_lead(tmp_path):
             await h.store.submit(lambda conn: reserve(conn, {**args, "expected_lead": None}))
         with pytest.raises(ValueError, match="thread_direct_unauthorized"):
             await h.store.submit(lambda conn: thread_public_append.reserve(conn, ledger, args, {}, is_standing=lambda _c, _i: False))
-        assert (await h.store.submit(lambda conn: thread_public_append.reserve(conn, ledger, args, OPERATOR)))["reconcile_only"]
+        assert not (await h.store.submit(lambda conn: thread_public_append.reserve(conn, ledger, args, OPERATOR)))["reconcile_only"]
         with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
             await h.store.submit(lambda conn: thread_public_append.reserve(
                 conn, ledger, args, OPERATOR, is_standing=lambda _c, _i: True))
@@ -197,7 +197,9 @@ def test_one_input_and_final_are_filed_in_same_existing_thread(tmp_path, monkeyp
         assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_reply")] == [str(final_id)]
         assert not await timeline(h, other, kind="direct_message")
         assert not await timeline(h, other, kind="direct_reply")
-        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+        replay = await ledger.request("thread.append", args, OPERATOR)
+        assert replay["state"] == "landed"
+        assert replay["reply"] == {"event_id": final_id, "stream_id": SEAT_B, "source_missing": False}
         assert h.inputs_at(SEAT_B) == 1
         await ledger.request("rebuild", {}, OPERATOR)
         assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_message")] == ["exchange-one"]
@@ -234,6 +236,181 @@ def test_final_before_landed_receipt_is_filed_once(tmp_path, monkeypatch):
         await filing.tick()
         assert h.inputs_at(SEAT_B) == 1
         assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_reply")] == [str(final_ids[0])]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_changed_input_tags_cannot_redirect_final(tmp_path, monkeypatch):
+    from test_thread_direct import install_transcript, native_event
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        other = (await command(h, "open", caller=desk, title="Control"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "mutable-tags", "expected_lead": view["lead"], "input": "Follow up"}
+        await ledger.request("thread.append", args, OPERATOR)
+        await filing.tick()
+        tag = {"subject": "direct_message:mutable-tags", "stream": SEAT_B, "tag": "thread:" + other}
+        await ledger.request("tag.add", tag, OPERATOR)
+        final = await native_event(h, SEAT_B, "Answer", "assistant", "corrected-answer")
+        await filing.tick()
+        assert not await timeline(h, identity, kind="direct_reply")
+        assert not await timeline(h, other, kind="direct_reply")
+        await ledger.request("tag.remove", tag, OPERATOR)
+        await filing.tick()
+        assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_reply")] == [str(final)]
+        assert not await timeline(h, other, kind="direct_reply")
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_temporarily_unavailable_audience_retries_filing_without_new_receipt(tmp_path, monkeypatch):
+    from test_thread_direct import install_transcript, native_event
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "deferred-filing", "expected_lead": view["lead"], "input": "Follow up"}
+        await ledger.request("thread.append", args, OPERATOR)
+        final = await native_event(h, SEAT_B, "Answer", "assistant", "deferred-answer")
+        ledger.public_append_standing_checker = lambda _c, _i: None
+        await filing.tick()
+        assert not await timeline(h, identity, kind="direct_message")
+        ledger.public_append_standing_checker = lambda _c, _i: False
+        await filing.tick()
+        assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_message")] == ["deferred-filing"]
+        assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_reply")] == [str(final)]
+        assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_crash_before_native_claim_can_resume_same_reservation_once(tmp_path, monkeypatch):
+    import asyncio
+    from test_thread_direct import install_transcript
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        install_transcript(h, monkeypatch)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "crash-before-claim", "expected_lead": view["lead"], "input": "Follow up"}
+        send = h.comms.send
+
+        async def fail_before_claim(_msg):
+            raise ConnectionError("disconnected before native claim")
+
+        monkeypatch.setattr(h.comms, "send", fail_before_claim)
+        with pytest.raises(ConnectionError, match="before native claim"):
+            await ledger.request("thread.append", args, OPERATOR)
+        assert h.inputs_at(SEAT_B) == 0
+        assert await h.store.get_send_receipt(SEAT_B, args["request_id"]) is None
+        monkeypatch.setattr(h.comms, "send", send)
+        first, second = await asyncio.gather(ledger.request("thread.append", args, OPERATOR),
+                                             ledger.request("thread.append", args, OPERATOR))
+        assert first["state"] == second["state"] == "landed"
+        assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_filing_pause_between_send_check_and_input_prevents_delivery(tmp_path, monkeypatch):
+    import thread_public_append
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "race-pause", "expected_lead": view["lead"], "input": "Follow up"}
+        checked = {"value": False, "paused": False}
+        allowed = thread_public_append.delivery_allowed
+        read = h.store.read_feature
+
+        def note_allowed(conn, instance, claim):
+            result = allowed(conn, instance, claim)
+            checked["value"] = result
+            return result
+
+        async def pause_after_check(fn, *args, **kwargs):
+            result = await read(fn, *args, **kwargs)
+            if checked["value"] and not checked["paused"]:
+                checked["paused"] = True
+                await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+            return result
+
+        monkeypatch.setattr(thread_public_append, "delivery_allowed", note_allowed)
+        monkeypatch.setattr(h.store, "read_feature", pause_after_check)
+        await ledger.request("thread.append", args, OPERATOR)
+        assert checked["paused"]
+        assert h.inputs_at(SEAT_B) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_send_fence_releases_writers_after_success(tmp_path):
+    import sqlite3
+    import thread_public_append
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "fence-life", "expected_lead": view["lead"], "input": "Follow up"}
+        def reserve(conn):
+            with conn:
+                thread_public_append.reserve(conn, ledger, args, OPERATOR)
+        await h.store.submit(reserve)
+        claim = {"thread_id": identity, "request_id": args["request_id"], **view["lead"]}
+        async with h.comms._public_input_fence(claim):
+            with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
+                await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+            with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
+                await command(h, "rename", identity, title="Changed")
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        assert await ledger.store.read_feature(lambda c: tags.setting(c, tags.FILING)) == "off"
+        assert (await command(h, "rename", identity, title="Changed"))["title"] == "Changed"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_crash_holding_fence_recovers_without_stranding_or_double_input(tmp_path, monkeypatch):
+    import asyncio
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "crash-in-fence", "expected_lead": view["lead"], "input": "Follow up"}
+        send = h.comms._attempt_send_delivery
+
+        async def crash(_plan):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(h.comms, "_attempt_send_delivery", crash)
+        with pytest.raises(asyncio.CancelledError):
+            await ledger.request("thread.append", args, OPERATOR)
+        monkeypatch.setattr(h.comms, "_attempt_send_delivery", send)
+        # Reinitialization models the new daemon owner after the old sender is
+        # gone; it must reconcile any possible input before releasing a fence.
+        await ledger.initialize()
+        await ledger.request("thread.append", args, OPERATOR)
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        assert h.inputs_at(SEAT_B) <= 1
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_public_send_fences WHERE request_id=?", (args["request_id"],)).fetchone()[0]) == 0
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -338,7 +515,7 @@ def test_origin_insert_failure_rolls_back_thread_creation(tmp_path):
 def test_legacy_verifier_requires_backed_unshared_public_sources():
     import json
     import sqlite3
-    from thread_public_origin_backfill import verify
+    from thread_public_origin_backfill import apply_verified, verify
 
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
@@ -347,6 +524,7 @@ def test_legacy_verifier_requires_backed_unshared_public_sources():
         CREATE TABLE v2_thread_events(sequence INTEGER,thread_id TEXT,operation TEXT,actor TEXT,actor_generation TEXT,created_at TEXT);
         CREATE TABLE v2_thread_lifecycle_events(sequence INTEGER,survivor_id TEXT);
         CREATE TABLE v2_thread_direct_starts(thread_id TEXT,operator TEXT);
+        CREATE TABLE v2_thread_public_origins(thread_id TEXT,stream_id TEXT,actor TEXT,actor_generation TEXT,opening_sequence INTEGER);
         CREATE TABLE v2_thread_tags(subject_kind TEXT,subject_stream TEXT,subject_id TEXT,target_kind TEXT,target_id TEXT);
         CREATE TABLE v2_thread_entries(subject_kind TEXT,subject_stream TEXT,subject_id TEXT,source_missing INTEGER);
         CREATE TABLE v2_assistant_composite_routes(stream_id TEXT,input_identity TEXT,operator_origin TEXT,actor_stream_id TEXT,route_json TEXT);
@@ -371,8 +549,21 @@ def test_legacy_verifier_requires_backed_unshared_public_sources():
     conn.execute("DELETE FROM v2_thread_tags")
     with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
         verify(conn, "bart:assistant", "bart", "thr-one")
+    with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
+        apply_verified(conn, "bart:assistant", "bart", ["thr-one"],
+                       preimage_verified=lambda _c: True, pre_standing_verified=lambda _c: True)
+    assert conn.execute("SELECT count(*) FROM v2_thread_public_origins").fetchone()[0] == 0
     conn.rollback()
     assert verify(conn, "bart:assistant", "bart", "thr-one")["sequence"] == 1
+    conn.execute("BEGIN IMMEDIATE")
+    with pytest.raises(ValueError, match="thread_origin_backfill_unavailable"):
+        apply_verified(conn, "bart:assistant", "bart", ["thr-one"],
+                       preimage_verified=lambda _c: False, pre_standing_verified=lambda _c: True)
+    assert apply_verified(conn, "bart:assistant", "bart", ["thr-one"],
+                          preimage_verified=lambda _c: True, pre_standing_verified=lambda _c: True) == 1
+    assert conn.execute("SELECT count(*) FROM v2_thread_public_origins").fetchone()[0] == 1
+    conn.rollback()
+    assert conn.execute("SELECT count(*) FROM v2_thread_public_origins").fetchone()[0] == 0
     conn.execute("UPDATE v2_assistant_composite_routes SET operator_origin='unknown'")
     with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
         verify(conn, "bart:assistant", "bart", "thr-one")

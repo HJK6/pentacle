@@ -119,3 +119,26 @@ def verify(conn, stream, binding_name, identity):
     except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         raise denied from exc
     return dict(openings[0])
+
+
+def apply_verified(conn, stream, binding_name, identities, *, preimage_verified, pre_standing_verified):
+    """Recheck every selected identity inside a release-owned write transaction.
+
+    The caller must independently verify a reversible preimage and the
+    pre-standing release boundary. Neither condition is inferred from a
+    missing table. This helper is not a wire verb or deployment operation.
+    """
+    import thread_public_append
+
+    if (not conn.in_transaction or not callable(preimage_verified) or not callable(pre_standing_verified)
+            or preimage_verified(conn) is not True or pre_standing_verified(conn) is not True
+            or not isinstance(identities, list) or not identities
+            or any(not isinstance(identity, str) or not identity for identity in identities)
+            or len(set(identities)) != len(identities)):
+        raise ValueError("thread_origin_backfill_unavailable")
+    proven = [(identity, verify(conn, stream, binding_name, identity)) for identity in identities]
+    for identity, opening in proven:
+        if conn.execute("SELECT 1 FROM v2_thread_public_origins WHERE thread_id=?", (identity,)).fetchone():
+            raise ValueError("thread_origin_backfill_conflict")
+        thread_public_append.record_public_open(conn, stream, identity, opening["actor"], opening["actor_generation"])
+    return len(proven)

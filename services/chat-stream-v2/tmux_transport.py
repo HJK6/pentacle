@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -239,13 +240,22 @@ class Tmux:
         proc = None
         try:
             argv = self._argv(args)
+            from thread_public_transport import ACTIVE_FD
+            public_fd = ACTIVE_FD.get()
+            options = spawn_options(argv)
+            if public_fd is not None:
+                if self.ssh_target is not None:
+                    raise VerbError("thread_public_append_remote_deferred", "Public thread input is local only")
+                guard = str(Path(__file__).with_name("thread_public_send_guard.py"))
+                argv = [sys.executable, guard, str(public_fd), str(max(0.1, timeout - 1.0)), *argv]
+                options = {**spawn_options(argv), "close_fds": True, "pass_fds": (public_fd,)}
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 # Remote calls run ssh, whose environment never reaches the peer's tmux.
                 env=_local_tmux_env() if self.ssh_target is None else None,
-                **spawn_options(argv),
+                **options,
             )
             out, _ = await asyncio.wait_for(proc.communicate(stdin), timeout=timeout)
         except asyncio.TimeoutError as exc:

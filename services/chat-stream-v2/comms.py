@@ -461,6 +461,38 @@ class Comms:
         """Return the Comms-owned lock for one resolved ``host:session``."""
         return self._pane_input_locks.setdefault(target, asyncio.Lock())
 
+    @asynccontextmanager
+    async def _public_input_fence(self, claim):
+        if claim is None:
+            yield
+            return
+        from thread_public_append import acquire_send_fence, delivery_allowed, release_send_fence
+        from thread_public_transport import local_barrier
+        ledger = getattr(self, "thread_public_ledger", None)
+        if ledger is None or not await self.store.read_feature(lambda conn: delivery_allowed(conn, ledger, claim)):
+            raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
+
+        def acquire(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return acquire_send_fence(conn, ledger, claim)
+
+        async with local_barrier(self.store.path, claim):
+            if not await self.store.submit(acquire):
+                raise VerbError("thread_public_append_stale_lead", "Thread input changed before submission", phase="not_started")
+            try:
+                yield
+            except BaseException:
+                # A guarded child may still be exiting. Recovery waits for the
+                # inherited OS lock before clearing the durable DB fence.
+                raise
+            else:
+                def release(conn):
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        release_send_fence(conn, claim)
+                await asyncio.shield(self.store.submit(release, settle_on_cancel=True))
+
     async def submit_context_compact(
         self, stream_id: str, command: str, *, expected_generation: str,
         before_input: Any, allow_busy: bool = False,
@@ -2578,7 +2610,7 @@ class Comms:
             binding_gate = (self.store.front_desk_fence()
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
-            async with binding_gate, lifecycle, self._pane_input_lock(target):
+            async with binding_gate, lifecycle, self._pane_input_lock(target), self._public_input_fence(public):
                 if public is not None:
                     from thread_public_append import delivery_allowed
                     ledger = getattr(self, "thread_public_ledger", None)
