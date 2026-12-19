@@ -32,6 +32,7 @@ import thread_reply_duty
 import thread_lead_reply
 import thread_registry
 import thread_direct
+import thread_public_append
 import thread_direct_answers
 import thread_organization as organization
 import thread_request
@@ -697,6 +698,7 @@ class ThreadLedger:
                 tags.initialize(conn)
                 thread_registry.initialize(conn)
                 thread_direct.initialize(conn)
+                thread_public_append.initialize(conn)
                 organization.initialize(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
@@ -871,9 +873,16 @@ class ThreadLedger:
                 if releasing and isinstance(identity, str) and thread_leads.current_lead(conn, identity) != lead:
                     raise ValueError("thread_revision_conflict")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
+                previous_open = None
+                if action == "thread.open" and isinstance(args.get("request_id"), str):
+                    previous_open = conn.execute("SELECT thread_id FROM v2_threads WHERE stream_id=? AND request_id=?",
+                                                 (self.composite_stream, args["request_id"])).fetchone()
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  front_desk=desk,
                                                  questions_path=self.questions_path)
+                if action == "thread.open" and role == "desk" and previous_open is None:
+                    thread_public_append.record_public_open(conn, self.composite_stream,
+                                                            result["thread_id"], actor, generation)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
                     if thread_direct_answers.pending(conn, self.questions_path, lead):
                         raise ValueError("thread_question_pending")
