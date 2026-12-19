@@ -14,6 +14,27 @@ from store_watch_wake import coalesce_notice_conn
 log = logging.getLogger(__name__)
 KINDS_KEY = "assistant.authority.session_kinds"
 SHAPE_KEY = "assistant.authority.session_shape"
+HARD_DENIAL = "admission_denied:"
+ADMISSION_CODES = frozenset({
+    "account_policy_insecure", "account_feature_off", "account_control_unauthorized",
+    "account_unconfigured", "account_disabled", "account_unavailable",
+    "account_default_unavailable", "account_default_unconfigured", "account_default_stale",
+    "account_login_generation_stale", "account_generation_unknown", "account_binding_unverified",
+    "account_launch_binding_mismatch", "account_repin_reconciliation_required",
+    "account_pool_blocked", "account_pool_cap_reached", "account_pool_meter_unavailable",
+    "account_pool_override_stale", "pool_at_cap", "pool_blocked", "pool_usage_unknown",
+    "provider_cli_pin_unavailable", "provider_cli_pin_mismatch", "provider_cli_pin_stale",
+    "provider_cli_cell_parked", "provider_cli_verification_unavailable",
+})
+
+
+def admission_denial(code):
+    """Recognize admission refusals without treating transport failures as denials."""
+    return isinstance(code, str) and (
+        code.startswith("routing_") or code in ADMISSION_CODES
+    )
+
+
 DDL = """
 CREATE TABLE IF NOT EXISTS v2_advisor_sessions (
     ruling_request_id TEXT NOT NULL,
@@ -108,14 +129,29 @@ class AdvisorSessions:
         return identity, RULES + "\n" + text + "\n[Thread record]\n" + await self.thread(request) + "\n" + packet
 
     async def _spawn(self, record):
+        from sessions import VerbError
         payload = json.loads(record["payload"])
         try:
-            await self.server.spawnctl.spawn(payload, self.server.local_host)
+            result = await self.server.spawnctl.spawn(payload, self.server.local_host)
+            code = result.get("error_code") if isinstance(result, dict) else None
+            if admission_denial(code):
+                await self._mark_denial(record, code)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, VerbError) and admission_denial(exc.code):
+                await self._mark_denial(record, exc.code)
+                return
             # The spawn journal, not a lost RPC response, decides failure.
             log.exception("advisor spawn needs reconciliation request=%s", record["ruling_request_id"])
+
+    async def _mark_denial(self, record, code):
+        def mark(c):
+            with c:
+                c.execute("UPDATE v2_advisor_sessions SET end_reason=?,failed=1 "
+                          "WHERE ruling_request_id=? AND attempt=? AND ended_at IS NULL AND end_reason IS NULL",
+                          (HARD_DENIAL + code, record["ruling_request_id"], record["attempt"]))
+        await self.store.submit(mark)
 
     async def _start(self, request, attempt):
         from assistant_lane_rulings import _canonical
@@ -138,6 +174,8 @@ class AdvisorSessions:
                 raise ValueError("advisor_session_shape_missing")
         except ValueError as exc:
             error = str(exc)
+            if error == "advisor_service_complexity_required":
+                error = HARD_DENIAL + error
         composite = self.rulings._composite()
         payload = {"type": "spawn", "request_id": key, "idempotency_key": key,
                    "_auth_context": {"service_authenticated": True, "service_actor": SERVICE_ACTOR},
@@ -178,9 +216,12 @@ class AdvisorSessions:
         key = f"advisor-session:{rid}:{attempt}"
         def mark(c):
             with c:
-                c.execute("UPDATE v2_advisor_sessions SET end_reason=?,failed=? "
+                c.execute("UPDATE v2_advisor_sessions SET "
+                          "failed=CASE WHEN substr(end_reason,1,?)=? THEN 1 ELSE ? END, "
+                          "end_reason=CASE WHEN substr(end_reason,1,?)=? THEN end_reason ELSE ? END "
                           "WHERE ruling_request_id=? AND attempt=? AND ended_at IS NULL",
-                          (reason, int(failed), rid, attempt))
+                          (len(HARD_DENIAL), HARD_DENIAL, int(failed), len(HARD_DENIAL), HARD_DENIAL,
+                           reason, rid, attempt))
         await self.store.submit(mark)
         task = self.tasks.pop(key, None)
         if task and not task.done():
@@ -258,7 +299,9 @@ class AdvisorSessions:
                               "WHERE ruling_request_id=? AND attempt=? AND ready_at IS NULL", (now, rid, attempt))
             await self.store.submit(ready)
         elif any(o.get("state") in {"failed", "cancelled"} for o in outcomes) and not reservations:
-            await self.finish(record, "spawn_refused", failed=True)
+            denial = next((o.get("error_code") for o in outcomes
+                           if o.get("state") == "failed" and admission_denial(o.get("error_code"))), None)
+            await self.finish(record, HARD_DENIAL + denial if denial else "spawn_refused", failed=True)
         elif not outcomes and not reservations and not seat:
             task = self.tasks.get(key)
             if task is None:
@@ -271,7 +314,7 @@ class AdvisorSessions:
         rid = request["ruling_request_id"]
         composite = self.rulings._composite()
         attempts = await self.store.submit(lambda c: [dict(r) for r in c.execute(
-            "SELECT attempt,stream_id,end_reason FROM v2_advisor_sessions WHERE ruling_request_id=? AND failed=1 ORDER BY attempt LIMIT 2", (rid,))])
+            "SELECT attempt,stream_id,end_reason FROM v2_advisor_sessions WHERE ruling_request_id=? AND failed=1 ORDER BY attempt DESC LIMIT 2", (rid,))])
         recipients = {(request["requester_stream_id"], request["requester_generation"]),
                       (composite.config.direct_primary_stream_id, composite.config.direct_primary_generation)}
         for stream, generation in recipients:
@@ -338,6 +381,11 @@ class AdvisorSessions:
                     history = await self.store.submit(lambda c: [dict(r) for r in c.execute(
                         "SELECT * FROM v2_advisor_sessions WHERE ruling_request_id=? ORDER BY attempt", (rid,))])
                     failures = [r for r in history if r["failed"]]
+                    if any((r["end_reason"] or "").startswith(HARD_DENIAL) for r in failures):
+                        await self.failed_notice(row)
+                        if not row["covered"]:
+                            await self.rulings._expire(rid, "authority_unavailable")
+                        continue
                     if not row["covered"] and (row["deadline"] <= now or failures and (len(failures) >= 2 or row["deadline"] - now < 300)):
                         await self.rulings._expire(rid, "deadline" if row["deadline"] <= now else "authority_unavailable")
                         continue
