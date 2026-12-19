@@ -127,7 +127,7 @@ def _handoff(conn, msg, caller, privileged):
     commission = None
     assignment = None
     if saved:
-        previous = saved["routing"]
+        previous = {**saved["routing"], "complexity": saved["_routing_qa_handoff"]["minimum"]}
         assignment = previous.get("assignment")
         if any(k in msg and msg[k] != saved[k] for k in (*qa_dispatch.FIELDS, "phase")):
             raise VerbError("routing_qa_handoff_conflict", "Keep the same open review")

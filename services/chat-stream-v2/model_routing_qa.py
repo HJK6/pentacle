@@ -379,19 +379,19 @@ def _latest(conn, sid, gen, *, scope=None):
         ORDER BY c.created_at DESC,c.msg_id DESC LIMIT 1""", values).fetchone()
 
 
-def _saved_assignment(conn, review):
+def _review_decision(conn, review):
     if not review or not review["decision_id"]:
-        return None
+        return {}
     record = conn.execute("SELECT receipt FROM routing_decisions WHERE decision_id=?",
                           (review["decision_id"],)).fetchone()
     if not record:
         raise QaError("qa_commission_stale", "missing routing decision for this review")
-    return json.loads(record[0]).get("assignment")
+    return json.loads(record[0])
 
 
 def repair_assignment(conn, target, origin):
     scope = tuple(origin[k] for k in ("spec_id", "surface", "cycle", "work_phase"))
-    return _saved_assignment(conn, _latest(conn, *_identity(target), scope=scope))
+    return _review_decision(conn, _latest(conn, *_identity(target), scope=scope)).get("assignment")
 
 
 def handoff_intent(conn, source):
@@ -408,10 +408,19 @@ def handoff_intent(conn, source):
         raise QaError("qa_handoff_ambiguous", "multiple outstanding review commissions need explicit replacement")
     saved = outstanding[0]
     producers = json.loads(saved["producers"])
-    assignment = _saved_assignment(conn, saved)
+    # The commission stores the declaration used for grant matching. Its
+    # exact decision, not a generic session launch, carries the effective floor.
+    decision = _review_decision(conn, saved)
+    assignment = decision.get("assignment")
+    minimum = decision.get("complexity")
+    if not saved["decision_id"] and "assignment_rules" not in (current(conn).get("policy") or {}):
+        minimum = saved["complexity"]
+    if minimum not in CLASSES:
+        raise QaError("qa_commission_stale", "missing effective complexity for this review")
     return {
         "qa_spec_id": saved["spec_id"], "qa_surface": saved["surface"], "qa_cycle": saved["cycle"],
-        "phase": saved["phase"] or "qa", "_routing_qa_handoff": {"stream_id": sid, "generation": gen},
+        "phase": saved["phase"] or "qa",
+        "_routing_qa_handoff": {"stream_id": sid, "generation": gen, "minimum": minimum},
         "routing": {"version": 1, "complexity": saved["complexity"], "risk": saved["risk"],
                     "candidate": saved["candidate"], "producers": producers,
                     **({"assignment": assignment} if assignment else {})},

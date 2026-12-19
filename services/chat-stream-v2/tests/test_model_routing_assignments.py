@@ -130,7 +130,7 @@ def fake_account(monkeypatch, ctl, alias="example"):
     monkeypatch.setattr(ctl, "_resolve_launch", bound)
 
 
-async def cli_handoff(monkeypatch, tmp_path, ctl, auth, level):
+async def cli_handoff(monkeypatch, tmp_path, ctl, auth, level, *, key="next"):
     from agent_orch import cli, config
     source = auth["stream_id"]
     captured = []
@@ -157,7 +157,7 @@ async def cli_handoff(monkeypatch, tmp_path, ctl, auth, level):
     monkeypatch.setattr(cli, "load_config", lambda: config.Config("ws://unused", "", HOST, tmp_path))
     monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _: source)
     monkeypatch.setattr(cli, "spawn_once", capture)
-    args = ["spawn", "--handoff", "--complexity", level, "--idempotency-key", "next",
+    args = ["spawn", "--handoff", "--complexity", level, "--idempotency-key", key,
             "--initial-prompt", "Continue this assignment."]
     assert await asyncio.to_thread(cli.main, args) == 0
     return dict(captured[0], _auth_context=auth, caller_stream_id=source,
@@ -416,3 +416,61 @@ async def test_handoff_preserves_elevated_work_and_requires_new_grant(instance, 
     assert pane.created == 1
     route = (await ctl.spawn(wire, HOST))["model_routing"]
     assert (route["risk"], route["complexity"], route["model"]) == ("elevated", "high", "gpt-6.2-sol")
+
+
+@pytest.mark.asyncio
+async def test_review_floor_survives_repeated_cli_handoffs(instance, monkeypatch, tmp_path):
+    ctl, pane = instance
+    lead, spec = await seat(ctl)
+    await enable(ctl, approved())
+    fake_account(monkeypatch, ctl)
+    producer = await ctl.spawn(dict(WIRE, spec_id=spec, routing=dict(version=1, complexity="routine")), HOST)
+    author = dict(stream_id=producer["stream_id"], generation=producer["session"]["session_generation"])
+    candidate = "a"*40
+
+    async def grant(actor, key, declared):
+        await call(ctl, "approve", stream_id=actor["stream_id"], generation=actor["session_generation"],
+                   spec_id=spec, host=HOST, spawn_key=key, role="qa", provider="codex",
+                   model="gpt-6.2-sol", effort="medium", complexity=declared,
+                   surface="implementation", cycle=1, candidate=candidate, expires_at=time.time()+120,
+                   reason="Scoped review", authority_ref="decision", expected_revision=1,
+                   request_id=f"approve-{key}")
+
+    await grant(lead, "review", "high")
+    review = dict(WIRE, role="qa", phase="qa", spec_id=spec, session_name="reviewer", request_id="review",
+                  idempotency_key="review", qa_spec_id=spec, qa_surface="implementation", qa_cycle=1,
+                  parent_stream_id=lead["stream_id"], _auth_context=lead,
+                  routing=dict(version=1, complexity="high", candidate=candidate, producers=[author]))
+    current = await ctl.spawn(review, HOST)
+    assert current["model_routing"]["complexity"] == "high"
+    for index, key in enumerate(("next", "following", "last")):
+        actor = dict(token_verified=True, stream_id=current["stream_id"],
+                     session_generation=current["session"]["session_generation"])
+        msg = await cli_handoff(monkeypatch, tmp_path, ctl, actor, "routine", key=key)
+        with pytest.raises(VerbError) as denied:
+            await ctl.spawn(msg, HOST)
+        assert denied.value.code == "routing_desk_approval_required"
+        assert pane.created == 2 + index
+        await grant(actor, key, "routine")
+        current = await ctl.spawn(msg, HOST)
+        rec = current["model_routing"]
+        assert (rec["candidate"], rec["surface"], rec["cycle"]) == (candidate, "implementation", 1)
+        assert (rec["declared_complexity"], rec["complexity"]) == ("routine", "high")
+        assert (rec["model"], rec["effort"]) == ("gpt-6.2-sol", "medium")
+
+    # A broken link must never make the last routine declaration authoritative.
+    from model_routing_qa import REVIEWS
+
+    def unlink(conn):
+        with conn:
+            return conn.execute(f"UPDATE {REVIEWS} SET decision_id=NULL WHERE reviewer=? AND generation=?",
+                                (current["stream_id"], current["session"]["session_generation"])).rowcount
+
+    assert await ctl.store.submit(unlink) == 1
+    actor = dict(token_verified=True, stream_id=current["stream_id"],
+                 session_generation=current["session"]["session_generation"])
+    missing = await cli_handoff(monkeypatch, tmp_path, ctl, actor, "routine", key="missing")
+    with pytest.raises(VerbError) as denied:
+        await ctl.spawn(missing, HOST)
+    assert denied.value.code == "qa_commission_stale"
+    assert pane.created == 5
