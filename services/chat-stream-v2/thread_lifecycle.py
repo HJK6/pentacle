@@ -1,6 +1,7 @@
 """Decisions attached to the registry's immutable state events."""
 
 from datetime import datetime, timezone
+import hashlib
 import json
 
 import thread_tags as tags
@@ -67,9 +68,45 @@ def managed(conn, thread_id):
         OR d.survivor_id=? LIMIT 1""", (thread_id, thread_id)).fetchone() is not None
 
 
-def require_authority(conn, stream, thread_id, action, args, actor, generation):
-    if generation is not None or not isinstance(actor, str) or not actor.startswith("operator:"):
-        raise ValueError("thread_cleanup_unauthorized")
+def proposal(conn, stream, action, args):
+    """The desk cannot substitute a different action, target or reason after an answer."""
+    from thread_registry import CURRENT
+    identity, qid = args.get("thread_id"), args.get("ruling_id")
+    if action not in ACTIONS | LEGACY or not isinstance(identity, str) or not isinstance(qid, str) or not qid:
+        raise ValueError("thread_proposal_invalid")
+    thread = conn.execute(CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
+    if not thread:
+        raise ValueError("thread_not_found")
+    frozen = _request_json(action, dict(args, request_id=qid))
+    values = json.loads(frozen)
+    body = [f"{thread['title']} ({identity})"]
+    for key in ("reason", "evidence", "due_at", "return_event", "survivor_id", "successor_id"):
+        if key in values:
+            body.append(key.replace("_", " ").capitalize() + " – " + str(values[key]))
+    return {"question_id": qid, "dedup_key": "thread-decision-" + hashlib.sha256(frozen.encode()).hexdigest(),
+            "title": action.removeprefix("thread.").replace(".", " ").capitalize() + " this thread?",
+            "body": "\n\n".join(body), "response_mode": "single_choice",
+            "options": [{"label": "Approve", "value": "approve"}, {"label": "Decline", "value": "decline"}]}
+
+
+def require_authority(conn, stream, action, args, actor, generation, questions_path):
+    if generation is None and isinstance(actor, str) and actor.startswith("operator:"):
+        return
+    denied = ValueError("thread_cleanup_unauthorized")
+    if not questions_path or not isinstance(args.get("ruling_id"), str):
+        raise denied
+    expected = proposal(conn, stream, action, args)
+    with tags.open_questions(questions_path) as db:
+        row = tags.question_row(db, expected["question_id"])
+    if not row or row["state"] not in ("answered", "consumed") or row["producer_stream_id"] != actor:
+        raise denied
+    envelope, answer = json.loads(row["envelope"]), json.loads(row["answer"] or "null")
+    if (envelope.get("producer_session_generation") != generation
+            or any(envelope.get(k) != v for k, v in expected.items())
+            or not isinstance(answer, dict) or answer.get("actor_class") != "direct_operator"
+            or answer.get("actor_verified") is not True or answer.get("selections") != ["approve"]
+            or answer.get("custom_text") or answer.get("note")):
+        raise denied
 
 
 def check_pending(conn, stream, thread_id):
@@ -85,13 +122,13 @@ def governed(conn, thread_id, action, args):
         key in args for key in ("expected_revision", "reason", "evidence", "due_at", "return_event"))
 
 
-def transition_guard(conn, stream, thread_id, action, args, actor, generation):
+def transition_guard(conn, stream, thread_id, action, args, actor, generation, questions_path):
     """Shared commit-time guard. Legacy unmanaged actions retain their old contract."""
     from thread_registry import revision
 
     if not governed(conn, thread_id, action, args):
         return False
-    require_authority(conn, stream, thread_id, action, args, actor, generation)
+    require_authority(conn, stream, action, args, actor, generation, questions_path)
     if args.get("expected_revision") != revision(conn, thread_id):
         raise ValueError("thread_revision_conflict")
     if action in {"thread.park", "thread.defer", "thread.finish", "thread.retire", "thread.merge",
@@ -195,17 +232,19 @@ def _merge_plan(conn, stream, identity, survivor):
             "links": links, "released_lead": leads.current_lead(conn, identity)}
 
 
-def request(conn, stream, action, args, actor, generation, current):
+def request(conn, stream, action, args, actor, generation, current, *, questions_path=None):
     from thread_registry import _show, canonical_thread_id, revision
 
     identity = current["thread_id"]
     if action == PREVIEW:
         return _merge_plan(conn, stream, identity, args.get("survivor_id"))
+    if generation is not None and isinstance(args.get("ruling_id"), str):
+        args = dict(args, request_id="ruling:" + args["ruling_id"])
     if replay(conn, identity, action, args, actor, generation):
         return _show(conn, stream, identity)
     from thread_registry import require_evolution
     require_evolution(conn)
-    transition_guard(conn, stream, identity, action, args, actor, generation)
+    transition_guard(conn, stream, identity, action, args, actor, generation, questions_path)
     _text(args.get("request_id"), "thread_request_id_invalid")
     if canonical_thread_id(conn, identity) != identity and action != "thread.merge.undo":
         raise ValueError("thread_merged")

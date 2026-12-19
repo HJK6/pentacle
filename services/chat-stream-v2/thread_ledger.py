@@ -41,7 +41,7 @@ import thread_tags as tags
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
-           | thread_registry.ACTIONS | {"thread.file", "thread.review", "thread.post", "thread.reply"})
+           | thread_registry.ACTIONS | {"thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | {"thread.file", "thread.post", "thread.reply"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
@@ -822,6 +822,11 @@ class ThreadLedger:
             if action == "thread.post":
                 return thread_lead_publish.post(conn, self.composite_stream, args, auth)
             role, actor, generation = self._authorize(conn, action, auth)
+            if action == "thread.proposal":
+                if role != "desk":
+                    raise ValueError(UNAUTHORIZED)
+                question = thread_registry.lifecycle.proposal(conn, self.composite_stream, args.get("action"), args)
+                return {"question": question}
             if action == "thread.file":
                 return organization.file_thread(conn, self.composite_stream, args, actor, generation)
             if action == "thread.review":
@@ -833,7 +838,8 @@ class ThreadLedger:
                     raise ValueError("thread_revision_conflict")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
-                                                 front_desk=desk)
+                                                 front_desk=desk,
+                                                 questions_path=self.questions_path if role == "desk" else None)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
                     if lead and self.questions_path:
                         with tags.open_questions(self.questions_path) as db:

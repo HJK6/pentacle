@@ -92,3 +92,30 @@ def test_due_reopens_once_with_new_writes_disabled(tmp_path):
         assert not (await command(h, "review"))["due_returns"]
         assert [e["detail"] for e in await timeline(h, tid)] == ["reopened", "parked", "opened"]
     run(tmp_path, body)
+
+
+def test_desk_ruling_binds_the_exact_decision_and_cannot_be_reused(tmp_path):
+    from test_assistant_owed import ROOT, auth
+
+    async def body(h, db):
+        await configure(h)
+        await enable_evolution(h)
+        tid = await opened(h, "Composer")
+        revision = (await command(h, "show", tid))["revision"]
+        args = dict(thread_id=tid, reason="Replaced", expected_revision=revision, ruling_id="q-ruling")
+        proposal = await h.ledger.request("thread.proposal", dict(args, action="thread.retire"), auth(h))
+        db.create_agent_question(envelope={**proposal["question"], "producer_stream_id": ROOT,
+                                           "producer_session_generation": h.generation})
+        async def apply(**overrides):
+            return await h.ledger.request("thread.retire", {**args, **overrides}, auth(h))
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await apply()
+        answer = {"actor_class": "direct_operator", "actor_verified": True, "selections": ["approve"]}
+        set_stored_answer(db, "q-ruling", answer)
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await apply(reason="Changed")
+        retired = await apply(request_id="attempt1")
+        assert retired["state"] == "finished"
+        assert (await apply(request_id="attempt2")) == retired
+        assert len(await timeline(h, tid)) == 2
+    run_with_questions(tmp_path, body)
