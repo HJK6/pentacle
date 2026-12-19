@@ -2248,6 +2248,8 @@ class SpawnCtl:
         brief = await self._brief_from_message(msg)
         if brief:
             tmux_transport.assert_injectable(brief, "brief")
+        # Reject retired explicit requests before consulting Settings, as immediate spawn does.
+        self._check_fresh_model(msg, host)
         import model_routing
         binding = await self._resolve_spec_binding(msg, host, admission_name)
         msg = await model_routing.prepare(self, msg, host, schedule=True, binding=binding)
