@@ -379,6 +379,21 @@ def _latest(conn, sid, gen, *, scope=None):
         ORDER BY c.created_at DESC,c.msg_id DESC LIMIT 1""", values).fetchone()
 
 
+def _saved_assignment(conn, review):
+    if not review or not review["decision_id"]:
+        return None
+    record = conn.execute("SELECT receipt FROM routing_decisions WHERE decision_id=?",
+                          (review["decision_id"],)).fetchone()
+    if not record:
+        raise QaError("qa_commission_stale", "missing routing decision for this review")
+    return json.loads(record[0]).get("assignment")
+
+
+def repair_assignment(conn, target, origin):
+    scope = tuple(origin[k] for k in ("spec_id", "surface", "cycle", "work_phase"))
+    return _saved_assignment(conn, _latest(conn, *_identity(target), scope=scope))
+
+
 def handoff_intent(conn, source):
     """The verified predecessor supplies its outstanding scope and saved intent."""
     sid, gen = _identity(source)
@@ -393,11 +408,13 @@ def handoff_intent(conn, source):
         raise QaError("qa_handoff_ambiguous", "multiple outstanding review commissions need explicit replacement")
     saved = outstanding[0]
     producers = json.loads(saved["producers"])
+    assignment = _saved_assignment(conn, saved)
     return {
         "qa_spec_id": saved["spec_id"], "qa_surface": saved["surface"], "qa_cycle": saved["cycle"],
         "phase": saved["phase"] or "qa", "_routing_qa_handoff": {"stream_id": sid, "generation": gen},
         "routing": {"version": 1, "complexity": saved["complexity"], "risk": saved["risk"],
-                    "candidate": saved["candidate"], "producers": producers},
+                    "candidate": saved["candidate"], "producers": producers,
+                    **({"assignment": assignment} if assignment else {})},
     }
 
 
@@ -499,7 +516,11 @@ def start_review(conn, target, msg, actor, msg_id, *, policy_check=None, continu
     _assert_reviewer_tuple(row, target)
     independent(conn, target, provenance, predecessor=msg.get("_routing_qa_handoff"))
     if policy_check is not None:
-        policy_check(conn, msg, target, actor, repair=bool(row["repair"]))
+        decision = policy_check(conn, msg, target, actor, repair=bool(row["repair"]),
+                                **({"continuing": True} if continuing else {}))
+        if not continuing and decision and decision.get("approval_id"):
+            from model_routing_store import consume
+            consume(conn, decision["approval_id"], decision["decision_id"])
     if continuing:
         return
     conn.execute(f"UPDATE {REVIEWS} SET started=1 WHERE reviewer=? AND generation=? AND msg_id=?",

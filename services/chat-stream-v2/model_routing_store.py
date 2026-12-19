@@ -84,12 +84,15 @@ def scope(request):
     phase = request.get("phase") or ("qa" if fields["role"] == "qa" else None)
     if phase:
         fields["phase"] = phase
+    for key in ("assignment", "complexity", "surface", "cycle", "candidate"):
+        if request.get(key) is not None:
+            fields[key] = request[key]
     return digest(fields)
 
 
-def approval(conn, key, now):
+def approval(conn, key, now, *, continuing=None):
     row = conn.execute("SELECT approved FROM routing_approvals WHERE scope=? "
-                       "AND expires>? AND used_by IS NULL", (key, now)).fetchone()
+                       "AND expires>? AND (used_by IS NULL OR used_by=?)", (key, now, continuing)).fetchone()
     return json.loads(row[0]) if row else None
 
 

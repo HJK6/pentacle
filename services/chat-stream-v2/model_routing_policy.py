@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from itertools import product
 from math import isfinite
@@ -15,7 +16,9 @@ ROLES = (
 COMPLEXITIES = ("routine", "medium", "high", "very_high")
 PHASES = ("spec", "qa")
 QA_MODES = ("off", "prefer", "require")
-DIMENSIONS = ("complexity", "phase", "requester_provider", "requester_model")
+DIMENSIONS = ("complexity", "phase", "requester_provider", "requester_model", "assignment")
+ASSIGNMENTS = {"planner": "ux_design", "evaluator": "ux_design", "qa": "important_review",
+               "coordinator": "alternate_coordinator", "advisor": "difficult_lane"}
 GRANT_STATUSES = ("enabled", "desk_required", "forbidden")
 TUPLE_FIELDS = ("provider", "model", "effort")
 NO_ROUTE_CODES = {
@@ -131,6 +134,8 @@ def _validate_exceptions(rules, role, providers, catalog, field):
         dimension, match = rule["dimension"], rule["match"]
         if dimension not in DIMENSIONS:
             _invalid(field, "unknown exception dimension")
+        if dimension == "assignment" and (role not in ASSIGNMENTS or match != ASSIGNMENTS[role]):
+            _invalid(field, "choose a supported assignment for this role")
         if dimension == "complexity" and match not in COMPLEXITIES:
             _invalid(field, "unknown complexity")
         if dimension == "phase" and (role != "qa" or match not in PHASES):
@@ -155,12 +160,12 @@ def _validate_exceptions(rules, role, providers, catalog, field):
     return indexed
 
 
-def _preferences(policy, row, rules, complexity, phase, requester):
+def _preferences(policy, row, rules, complexity, phase, requester, assignment=None):
     preferred = row.get("preferred_provider") or policy["preferred_provider"]
     preference_source = "role" if row.get("preferred_provider") else "fleet"
     choices = row["choices"].copy()
     pair_sources = dict.fromkeys(choices, "role")
-    for dimension, match in zip(DIMENSIONS, (complexity, phase, requester[0], requester)):
+    for dimension, match in zip(DIMENSIONS, (complexity, phase, requester[0], requester, assignment)):
         rule = rules.get((dimension, match))
         if rule is None:
             continue
@@ -188,13 +193,18 @@ def _validate_row(policy, role, row, catalog):
     _validate_grants(row["grants"], providers, catalog, f"{field}.grants")
     rules = _validate_exceptions(row.get("exceptions", []), role, providers, catalog, f"{field}.exceptions")
 
+    assignment = ASSIGNMENTS.get(role)
+    has_assignment = ("assignment", assignment) in rules
+    if has_assignment != (assignment is not None and "assignment_rules" in policy):
+        _invalid(field, "assignment rules require the matching role exception")
     # Requester-model rules only overlap requester-provider rules for the same
     # provider. Check those reachable combinations, including no requester.
     requesters = [(None, None), *((provider, None) for provider in PROVIDERS)]
     requesters.extend(match for dimension, match in rules if dimension == "requester_model")
     phases = (None, *PHASES) if role == "qa" else (None,)
-    for complexity, phase, requester in product(COMPLEXITIES, phases, requesters):
-        preferred, choices, _, _ = _preferences(policy, row, rules, complexity, phase, requester)
+    assignments = (None, assignment) if has_assignment else (None,)
+    for complexity, phase, requester, case in product(COMPLEXITIES, phases, requesters, assignments):
+        preferred, choices, _, _ = _preferences(policy, row, rules, complexity, phase, requester, case)
         pair = choices.get(preferred)
         if pair is None or _grant_status(row["grants"], preferred, pair) == "forbidden":
             _invalid(field, "each effective preference requires a complete pair and an exact base grant")
@@ -238,7 +248,7 @@ def validate_policy(policy: dict, catalog: dict) -> dict:
     _object(
         policy, "policy",
         required=("version", "providers", "preferred_provider", "qa_mode", "elevated_minimum", "roles"),
-        optional=("spec_minimums", "restrictions"),
+        optional=("spec_minimums", "restrictions", "assignment_rules"),
     )
     if type(policy["version"]) is not int or policy["version"] != 1:
         _invalid("version", "supported version is 1")
@@ -253,6 +263,15 @@ def validate_policy(policy: dict, catalog: dict) -> dict:
         _invalid("qa_mode", "choose off, prefer or require")
     if policy["elevated_minimum"] not in COMPLEXITIES:
         _invalid("elevated_minimum", "choose routine, medium, high or very_high")
+    if "assignment_rules" in policy:
+        config = _object(policy["assignment_rules"], "assignment_rules",
+                         required=("source_digest", "preservation", "difficult_lanes", "account"))
+        lanes = config["difficult_lanes"]
+        if (not _text(config["source_digest"]) or not re.fullmatch("[0-9a-f]{64}", config["source_digest"])
+                or type(config["preservation"]) is not bool or not _text(config["account"])
+                or not isinstance(lanes, list) or not all(_text(lane) for lane in lanes)
+                or len(set(lanes)) != len(lanes)):
+            _invalid("assignment_rules", "provide a digest, preservation flag, unique lane IDs and account")
     roles = _object(policy["roles"], "roles", required=ROLES)
     for role in ROLES:
         _validate_row(policy, role, roles[role], catalog)
@@ -310,6 +329,54 @@ def _context_inputs(policy, context):
     return role, complexity, phase, origins, reasons
 
 
+def assignment_case(policy, context):
+    """Classify only verified assignment facts. A simulated preview confers no authority."""
+    if "assignment" not in context:
+        return None
+    role = context["role"]
+    facts = context["assignment"]
+    config = policy.get("assignment_rules")
+    if config and isinstance(facts, dict):
+        if role in ("planner", "evaluator") and facts == {"purpose": "ux_design"}:
+            return "ux_design"
+        if role == "qa" and context.get("phase") in PHASES and facts.keys() == {"impact"} and facts["impact"] in (*PHASES, "change"):
+            phase = "qa" if facts["impact"] == "change" else facts["impact"]
+            return "important_review" if phase == context.get("phase") else None
+        if role == "advisor" and facts.keys() == {"lane_id"} and _text(facts["lane_id"]):
+            return "difficult_lane" if facts["lane_id"] in config["difficult_lanes"] else None
+        if (role == "coordinator" and facts.keys() == {"nexus_name", "unavailable_ref"}
+                and all(_text(v) for v in facts.values())):
+            return "alternate_coordinator"
+    _context_error("assignment", "use an exact verified assignment for this role")
+
+
+def _assignment_limits(policy, context, complexity, provider, pair, preferred, choices, explicit):
+    """Apply hard work limits after floors, overrides and reviewer retention."""
+    config = policy.get("assignment_rules")
+    if not config:
+        return
+    role = context["role"]
+    model, effort = pair["model"], pair["effort"]
+    case = assignment_case(policy, context)
+    allowed = provider == preferred and pair == choices.get(preferred)
+    if role == "worker" and complexity == "very_high":
+        allowed = False
+    if role == "lead" and complexity == "routine" and model == "gpt-6.1-terra" and effort == "xhigh":
+        allowed = True
+    if model.startswith(("gpt-6-luna", "claude-sonnet")):
+        allowed = (role in ("worker", "qa") and complexity == "routine" and allowed
+                   and (provider != "claude" or not config["preservation"]))
+    if role == "qa" and complexity == "very_high":
+        allowed = (explicit and effort == "high" and (
+            (provider == "codex" and model == "gpt-6.3-astra") or
+            (provider == "claude" and model == "claude-opus-5-5" and case == "important_review")))
+    if config["preservation"] and provider == "claude" and not (
+            case in ("ux_design", "important_review") or role == "coordinator"):
+        allowed = False
+    if not allowed:
+        raise RoutingError("routing_model_forbidden", "Choose a model permitted for this assignment and effective class.")
+
+
 def _applicable_restrictions(policy, context):
     for rule in policy.get("restrictions", []):
         if any(key in rule and context.get(key) != rule[key]
@@ -352,7 +419,9 @@ def _eligible(policy, context, catalog, restrictions, provider, pair, approved_t
     statuses = {_grant_status(grant, provider, pair) for grant in grants}
     if "forbidden" in statuses:
         raise RoutingError("routing_model_forbidden", "The current role and scope need an exact grant for the selected model and effort.")
-    desk_required = "desk_required" in statuses
+    frontier = ("assignment_rules" in policy and context["role"] == "qa"
+                and pair["model"] == "claude-opus-5-5" and pair["effort"] == "high")
+    desk_required = frontier or "desk_required" in statuses
     if desk_required and approved_tuple != {"provider": provider, **pair}:
         raise RoutingError("routing_desk_approval_required", "Request desk approval for this exact routing decision.")
     return desk_required
@@ -426,7 +495,7 @@ def resolve(policy: dict, context: dict, catalog: dict) -> dict:
     rules = {_exception_key(rule): rule for rule in row.get("exceptions", [])}
     requester = context.get("caller_provider"), context.get("caller_model")
     preferred, choices, provider_source, pair_sources = _preferences(
-        policy, row, rules, complexity, phase, requester,
+        policy, row, rules, complexity, phase, requester, assignment_case(policy, context),
     )
     provider = override.get("provider", preferred)
     qa_mode = policy["qa_mode"] if role == "qa" else "off"
@@ -466,6 +535,8 @@ def resolve(policy: dict, context: dict, catalog: dict) -> dict:
         raise RoutingError("routing_model_forbidden", "Choose a provider enabled by the routing policy.")
     pair = _pair(choices, provider, override)
     explicit_pair = "model" in override or "effort" in override
+    _assignment_limits(policy, context, complexity, provider, pair, preferred, choices,
+                       all(key in override for key in TUPLE_FIELDS))
     desk_required = _eligible(
         policy, context, catalog, restrictions, provider, pair, approval, explicit_pair=explicit_pair,
     )
@@ -488,6 +559,14 @@ def check_retained(policy: dict, context: dict, catalog: dict, *, provider: str,
         )
     restrictions = tuple(_applicable_restrictions(policy, context))
     pair = {"model": model, "effort": effort}
-    desk_required = _eligible(policy, context, catalog, restrictions, provider, pair, None)
+    if "assignment_rules" in policy:
+        row = policy["roles"][role]
+        rules = {_exception_key(rule): rule for rule in row.get("exceptions", [])}
+        preferred, choices, _, _ = _preferences(
+            policy, row, rules, complexity, context.get("phase"),
+            (context.get("caller_provider"), context.get("caller_model")), assignment_case(policy, context))
+        _assignment_limits(policy, context, complexity, provider, pair, preferred, choices, True)
+    approval = _approved_tuple(context) if "assignment_rules" in policy else None
+    desk_required = _eligible(policy, context, catalog, restrictions, provider, pair, approval)
     reasons.append("Retained the verified reviewer tuple for the same open repair cycle.")
     return _outcome(provider, pair, complexity, reasons, qa_mode, False, desk_required, "retained", "retained")

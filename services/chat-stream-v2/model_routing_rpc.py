@@ -95,6 +95,47 @@ def _preview(snapshot, context, cat):
         return dict(decision_id=identifier, error_code=exc.code, error=str(exc))
 
 
+def verify_assignment(conn, policy_data, context, *, authorized):
+    """Verify assignment authority and live lane membership before routing."""
+    if "assignment" not in context:
+        return
+    if not authorized or not isinstance(context.get("spec_id"), str) or not context["spec_id"].strip():
+        raise VerbError("routing_assignment_forbidden", "Bind this assignment to authorized work")
+    policy.assignment_case(policy_data, context)
+    facts = context["assignment"]
+    for value in facts.values():
+        audit_text(value)
+    if "lane_id" in facts:
+        from store_work_index import effective_member_ids
+        lane = conn.execute("SELECT * FROM v2_assistant_composite_lanes WHERE lane_id=? "
+                            "AND work_state='active'", (facts["lane_id"],)).fetchone()
+        if not lane or context["spec_id"] not in effective_member_ids(conn, dict(lane)):
+            raise VerbError("routing_assignment_stale", "Refresh the dedicated advisor lane and work")
+
+
+def _authenticated_case(conn, supplied, caller, admin, snapshot):
+    case = {k: v for k, v in supplied.items()
+            if k in ("host", "role", "phase", "spec_id", "complexity", "risk", "override", "assignment")}
+    case.update(caller_stream_id=caller.get("stream_id"), caller_generation=caller.get("session_generation"),
+                caller_provider=caller.get("provider"), caller_model=caller.get("effective_model"),
+                authorized_override=admin)
+    if "assignment" in case and case.get("role") not in policy.ROLES:
+        raise VerbError("routing_role_unknown", "Provide the assigned role")
+    verify_assignment(conn, snapshot["policy"], case, authorized=admin)
+    if case.get("role") == "qa" and "assignment_rules" in snapshot["policy"]:
+        import model_routing_qa as qa
+        phase = case.get("phase") or "qa"
+        message = dict(qa_spec_id=case.get("spec_id"), qa_surface=supplied.get("surface"),
+                       qa_cycle=supplied.get("cycle"), phase=phase,
+                       routing={k: supplied.get(k) for k in ("candidate", "producers")})
+        if caller["kind"] == "operator":
+            message["_auth_context"] = {"operator_authenticated": True}
+        origin = qa.origin(conn, message, caller)
+        case.update(phase=phase, producer_providers=origin["producer_providers"],
+                    producer_complexity=origin["producer_complexity"])
+    return case
+
+
 def _approve(conn, msg, active, who, reason, cat):
     fields = ("stream_id", "generation", "host", "spec_id", "role", "spawn_key", "provider", "model", "effort")
     if not all(isinstance(msg.get(k), str) and msg[k].strip() == msg[k] and msg[k] for k in fields):
@@ -108,8 +149,21 @@ def _approve(conn, msg, active, who, reason, cat):
     context = dict(role=msg["role"], spec_id=msg["spec_id"], caller_stream_id=msg["stream_id"],
                    caller_generation=msg["generation"], now=now, host=msg["host"],
                    phase=msg.get("phase") or ("qa" if msg["role"] == "qa" else None))
-    if not active["policy"] or not policy.requires_approval(
-            policy.validate_policy(active["policy"], cat), context, cat, approved):
+    if active["policy"] and "assignment_rules" in active["policy"]:
+        if msg["role"] not in policy.ROLES:
+            raise VerbError("routing_approval_invalid", "Choose a governed role")
+        if msg.get("complexity") not in policy.COMPLEXITIES:
+            raise VerbError("routing_approval_invalid", "Bind the approval to the requested complexity")
+        if msg["role"] == "qa" and (not all(isinstance(msg.get(k), str) and msg[k] for k in ("surface", "candidate"))
+                                    or type(msg.get("cycle")) is not int or msg["cycle"] < 1):
+            raise VerbError("routing_approval_invalid", "Bind the exact review surface, cycle and candidate")
+        if "assignment" in msg:
+            context["assignment"] = msg["assignment"]
+            verify_assignment(conn, active["policy"], context, authorized=True)
+    elif any(k in msg for k in ("assignment", "complexity", "surface", "cycle", "candidate")):
+        raise VerbError("routing_approval_invalid", "Use assignment fields only with assignment rules")
+    if not active["policy"] or not (policy.requires_approval(
+            policy.validate_policy(active["policy"], cat), context, cat, approved) or "assignment" in context):
         raise VerbError("routing_approval_denied", "Only exact desk-required grants can be approved")
     key = db.scope(msg)
     if not conn.execute(
@@ -149,19 +203,16 @@ def _dispatch(conn, msg, cat):
         cases = msg.get("cases", [])
         if not isinstance(cases, list) or len(cases) > 256 or not all(isinstance(c, dict) for c in cases):
             raise VerbError("routing_cases_invalid", "Provide up to 256 context objects")
+        after = _snapshot(conn, msg, active, cat)
         if msg.get("use_requester") is True:
             if len(cases) != 1:
                 raise VerbError("routing_cases_invalid", "Provide one request for an authenticated preview")
             if caller.get("routing_integrity") == "mismatch":
                 raise VerbError("routing_actor_mismatch", "Repair the caller's launch identity")
-            case = {k: v for k, v in cases[0].items()
-                    if k in ("host", "role", "phase", "spec_id", "complexity", "risk", "override")}
-            case.update(caller_stream_id=caller.get("stream_id"), caller_generation=caller.get("session_generation"),
-                        caller_provider=caller.get("provider"), caller_model=caller.get("effective_model"),
-                        authorized_override=admin)
-            cases = [case]
-        after = _snapshot(conn, msg, active, cat)
+            cases = [_authenticated_case(conn, cases[0], caller, admin, after)]
+        source = after["policy"].get("assignment_rules", {}).get("source_digest")
         return dict(revision=active["revision"], proposed=after,
+                    **({"confirm_source": source} if source else {}),
                     confirm_policy=db.digest([active["revision"], after]),
                     results=[dict(current=_preview(active, case, cat),
                                   proposed=_preview(after, case, cat)) for case in cases])
@@ -194,7 +245,9 @@ def _dispatch(conn, msg, cat):
             raise VerbError("routing_invalid_snapshot", "Publish a complete snapshot or select a prior revision")
         after = _snapshot(conn, msg, active, cat)
         if "enforce" in (active["mode"], after["mode"]):
-            if not direct(auth) or msg.get("confirm_policy") != db.digest([active["revision"], after]):
+            source = after["policy"].get("assignment_rules", {}).get("source_digest")
+            if (not direct(auth) or msg.get("confirm_policy") != db.digest([active["revision"], after])
+                    or (source and msg.get("confirm_source") != source)):
                 raise VerbError("routing_confirmation_required", "Operator must confirm the exact preview")
         if after["mode"] == "enforce":
             import model_routing_qa

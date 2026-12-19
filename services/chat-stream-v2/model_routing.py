@@ -20,7 +20,7 @@ from store_specs import effective_assignment, session_row_conn
 PAIR = ("provider", "model", "effort")
 TUPLE_FIELDS = {*PAIR, "schema", "spawn_profile", "catalog_version", "resolution_source",
                 "requested_provider", "requested_model", "requested_effort"}
-INTENT = {"version", "complexity", "work_function", "risk", "expected_revision", "override", "candidate", "producers"}
+INTENT = {"version", "complexity", "work_function", "risk", "expected_revision", "override", "candidate", "producers", "assignment"}
 WORK = ("role", "phase", "parent_stream_id", "spec_id", "spec_ids", "assigned_spec_id",
         "handoff", "handoff_from_stream_id", "resume_session_id", *qa_dispatch.FIELDS)
 
@@ -70,6 +70,8 @@ def _context(conn, msg, intent, host, spec, role, caller, can_override):
                    caller_stream_id=caller.get("stream_id"), caller_generation=caller.get("session_generation"),
                    caller_provider=caller.get("provider"), caller_model=caller.get("effective_model"),
                    override=intent.get("override"), authorized_override=can_override, now=time.time())
+    if "assignment" in intent:
+        context["assignment"] = intent["assignment"]
     if role == "qa":
         context["phase"] = msg.get("phase") or "qa"
         origin = qa.origin(conn, msg, caller)
@@ -97,6 +99,10 @@ def _decision(active, context, origin, identifier, *, retained=None):
         "caller_provider", "caller_model", "risk")}
     receipt.update({k: origin[k] for k in (
         "producers", "candidate", "producer_providers", "surface", "cycle") if k in origin})
+    if "assignment_rules" in active["policy"]:
+        receipt["source_digest"] = active["policy"]["assignment_rules"]["source_digest"]
+        if "assignment" in context:
+            receipt["assignment"] = context["assignment"]
     if context.get("override"):
         receipt["exception"] = {k: rpc.audit_text(context["override"][k]) for k in ("reason", "authority_ref")}
     return dict(receipt, **outcome, declared_complexity=context["complexity"], revision=active["revision"],
@@ -115,7 +121,9 @@ def _handoff(conn, msg, caller, privileged):
     prior = db.for_session(conn, source_id, source["session_generation"])
     saved = qa.handoff_intent(conn, source)
     commission = None
+    assignment = None
     if saved:
+        assignment = saved["routing"].get("assignment")
         if any(k in msg and msg[k] != saved[k] for k in (*qa_dispatch.FIELDS, "phase")):
             raise VerbError("routing_qa_handoff_conflict", "Keep the same open review")
         supplied = msg.get("routing", {})
@@ -126,12 +134,59 @@ def _handoff(conn, msg, caller, privileged):
     elif prior and prior.get("declared_complexity"):
         if "routing" not in msg:
             msg = {**msg, "routing": {"version": 1, "complexity": prior["declared_complexity"], "risk": prior["risk"]}}
+        if prior.get("outcome") == "accepted":
+            assignment = prior.get("assignment")
+            if assignment and prior["role"] != "qa":
+                if (msg.get("role", source.get("role")) != source.get("role")
+                        or prior["spec_id"] != effective_assignment(source)):
+                    raise VerbError("routing_assignment_stale", "Keep the verified predecessor assignment")
         # A verified work function outlives its first worker generation. Never
         # derive this authority from a claimed role or a simulated decision.
         if prior.get("outcome") == "accepted" and prior["role"] in ("advisor", "solver"):
             commission = prior
+    if assignment:
+        supplied = msg.get("routing")
+        if not isinstance(supplied, dict) or supplied.get("assignment", assignment) != assignment:
+            raise VerbError("routing_assignment_stale", "Keep the predecessor assignment")
+        msg = {**msg, "routing": {**supplied, "assignment": assignment}}
     predecessor = {"stream_id": source_id, "generation": source["session_generation"]}
-    return {**msg, "_routing_qa_predecessor": predecessor}, source, commission
+    return {**msg, "_routing_qa_predecessor": predecessor}, source, commission, assignment
+
+
+def _authorize(conn, settings, context, origin, key, *, privileged, inherited=False, approved=None,
+               continuing=None):
+    fields = dict(stream_id=context["caller_stream_id"], generation=context["caller_generation"],
+                  role=context["role"], host=context["host"], spec_id=context["spec_id"], spawn_key=key,
+                  phase=context["phase"], expected_revision=settings["revision"])
+    governed = "assignment_rules" in settings["policy"]
+    if governed:
+        fields.update(assignment=context.get("assignment"), complexity=context["complexity"])
+        if context["role"] == "qa":
+            fields.update({k: origin[k] for k in ("surface", "cycle", "candidate")})
+    scope = db.scope(fields)
+    grant = approved or db.approval(conn, scope, time.time(), continuing=continuing)
+    if grant:
+        context["approved_tuple"] = grant
+    rpc.verify_assignment(conn, settings["policy"], context, authorized=privileged or inherited or bool(grant))
+    if governed and grant and isinstance(context.get("override"), dict):
+        # An exact desk grant can authorize a frontier choice without delegating other overrides.
+        if (context["role"] == "qa" and all(context["override"].get(k) == grant[k] for k in PAIR)
+                and grant["effort"] == "high"):
+            context["authorized_override"] = True
+    return scope
+
+
+def _bind_grant(receipt, context, scope):
+    if receipt["desk_approval_required"] or ("assignment" in context and "approved_tuple" in context):
+        if any(context["approved_tuple"][k] != receipt[k] for k in PAIR):
+            raise VerbError("routing_approval_denied", "Refresh the exact assignment grant")
+        receipt["approval_id"] = scope
+
+
+def _check_account(settings, row):
+    rules = settings["policy"].get("assignment_rules")
+    if rules and (row.get("account_binding") or {}).get("alias") != rules["account"]:
+        raise VerbError("routing_account_forbidden", "The resolved account does not match the approved policy")
 
 
 def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approved=None):
@@ -170,9 +225,9 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
         raise VerbError("routing_command_forbidden", "Use the managed provider launcher")
     if wire.get("coordination_only") is not None:
         qa.check_coordination(conn, wire, caller)
-    msg, source, commission = wire, None, None
+    msg, source, commission, inherited = wire, None, None, None
     if wire.get("handoff"):
-        msg, source, commission = _handoff(conn, wire, caller, privileged)
+        msg, source, commission, inherited = _handoff(conn, wire, caller, privileged)
     role = _role(msg, source, options.get("front_desk"))
     manual = manual_request(wire)
     if "routing" in msg:
@@ -201,17 +256,18 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
             raise VerbError("routing_function_forbidden", "Only a verified lead or desk may commission this function")
         role = function
     context, origin = _context(conn, msg, intent, host, options.get("spec_id"), role, caller, can_override)
-    scope = db.scope(dict(stream_id=context["caller_stream_id"], generation=context["caller_generation"],
-                          role=role, host=host, spec_id=context["spec_id"], spawn_key=key, phase=context["phase"],
-                          expected_revision=settings["revision"]))
-    grant = approved or db.approval(conn, scope, time.time())
-    if grant:
-        context["approved_tuple"] = grant
+    if inherited and not msg.get("_routing_qa_handoff") and context["spec_id"] != effective_assignment(source):
+        raise VerbError("routing_assignment_stale", "Keep the verified predecessor work")
+    scope = _authorize(conn, settings, context, origin, key, approved=approved, inherited=bool(inherited),
+                       privileged=rpc.is_desk(conn, caller) or (rpc.direct(auth) and not dispatch))
+    if (role == "coordinator" and context.get("assignment") and not inherited
+            and msg.get("session_name") and context["assignment"]["nexus_name"] != msg["session_name"]):
+        raise VerbError("routing_assignment_stale", "Commission the named coordinator separately")
     receipt = _decision(settings, context, origin, identifier)
-    if receipt["desk_approval_required"]:
-        receipt["approval_id"] = scope
+    _bind_grant(receipt, context, scope)
     if context.get("override"):
-        receipt["exception"]["actor"] = ("bound_desk" if desk or dispatch else "operator")
+        receipt["exception"]["actor"] = ("bound_desk" if desk or dispatch else
+                                          "operator" if rpc.direct(auth) else "scoped_grant")
     if source:
         receipt["predecessor"] = msg["_routing_qa_predecessor"]
     chosen = {k: receipt[k] for k in PAIR}
@@ -279,6 +335,7 @@ def _check(conn, msg, row, *, consume=False, delivery=False):
     current = db.current(conn)
     if current["revision"] != receipt["revision"] or current["mode"] != "enforce":
         raise VerbError("routing_revision_conflict", "Policy changed before launch. Refresh the request")
+    _check_account(current, row)
     chosen = {k: receipt[k] for k in PAIR}
     approved = chosen if delivery and receipt.get("approval_id") else None
     try:
@@ -386,7 +443,7 @@ async def accepted(ctl, msg, row):
     return await ctl.store._submit_spec_commit(record)
 
 
-def check_reviewer(conn, msg, row, actor, *, repair=False):
+def check_reviewer(conn, msg, row, actor, *, repair=False, continuing=False):
     active = db.current(conn)
     if active["mode"] != "enforce":
         return None
@@ -399,7 +456,16 @@ def check_reviewer(conn, msg, row, actor, *, repair=False):
         identifier = db.digest(["review", msg.get("request_id"), msg.get("msg_id", 0),
                                 row["stream_id"], row["session_generation"], active["revision"],
                                 origin["candidate"], origin["owner"], origin["owner_generation"]])
+        inherited = qa.repair_assignment(conn, row, origin) if repair else None
+        if inherited:
+            if context.get("assignment", inherited) != inherited:
+                raise VerbError("routing_assignment_stale", "Keep the verified review assignment")
+            context["assignment"] = inherited
+        scope = _authorize(conn, active, context, origin, msg.get("request_id"), inherited=bool(inherited),
+                           privileged=context["authorized_override"], continuing=identifier if continuing else None)
+        _check_account(active, row)
         receipt = _decision(active, context, origin, identifier, retained=_tuple(row) if repair else None)
+        _bind_grant(receipt, context, scope)
         if row.get("routing_integrity") == "mismatch" or _tuple(row) != {k: receipt[k] for k in PAIR}:
             raise VerbError("routing_reviewer_mismatch", "Commission an eligible independent reviewer")
         binding = row.get("account_binding") or {}

@@ -23,7 +23,7 @@ seats retain their existing identity.
 
 | Object | Required fields | Optional fields |
 |---|---|---|
-| Policy | `version: 1`, `providers: Provider[]`, `preferred_provider: Provider`, `qa_mode: QAMode`, `elevated_minimum: Complexity`, `roles: { Role: RoleRow }` | `spec_minimums: { SpecID: Complexity }`, `restrictions: Restriction[]` |
+| Policy | `version: 1`, `providers: Provider[]`, `preferred_provider: Provider`, `qa_mode: QAMode`, `elevated_minimum: Complexity`, `roles: { Role: RoleRow }` | `spec_minimums: { SpecID: Complexity }`, `restrictions: Restriction[]`, `assignment_rules` |
 | RoleRow | `choices: { Provider: Pair }`, `grants: Grants` | `preferred_provider: Provider or null`, `exceptions: Exception[]` |
 | Pair | `model: ModelID`, `effort: Effort` | |
 | Exception | `dimension: Dimension`, `match: Match` | `preferred_provider: Provider`, `choices: { Provider: Pair }` |
@@ -43,10 +43,26 @@ seats retain their existing identity.
 | `phase` | A Phase value, on the `qa` row only |
 | `requester_provider` | A Provider value |
 | `requester_model` | `{"provider": Provider, "model": ModelID}` for the exact verified requester tuple |
+| `assignment` | A verified design purpose, review mark, dedicated lane or separate coordinator commission |
 
 - An exception must set a preference, a nonempty choices map, or both. It can replace the complete pair of an existing provider or add a complete pair. Duplicate dimension and match keys within a role are invalid. The preferred provider and its pair must resolve across all matching combinations. The exact catalog determines valid model IDs and efforts. Aliases, unknown fields, and coerced values are rejected.
 - Spec IDs, stream IDs and generation identifiers are nonempty strings without surrounding whitespace. `expires_at` is a finite nonnegative Unix time in seconds. A restriction must include at least one of `providers` or `grants`. Presence of a restriction's provider list or grants map makes that field an allowlist. Empty lists/maps deny all. Caller stream and generation must be specified together. The `qa` phase is valid only for the QA role. Restriction scopes are unique by role, phase, spec and stream. A stream scope pins one generation. All matching restrictions intersect with base grants. A matching expired restriction refuses the affected request until the snapshot is updated. A restriction with a pinned stream and a different generation refuses requests in that stream within the other scope fields.
 - Missing grants deny. A forbidden grant denies the model regardless of effort. Non-forbidden grants use nonempty exact effort lists. A forbidden grant may use an empty effort list. Desk approval cannot bypass a forbidden grant, a missing effort, or a scope restriction. Model availability is validated against the fleet catalog at publication and against the current catalog and destination map at resolution.
+
+## Assignment rules
+
+The optional `assignment_rules` object contains a lowercase SHA-256 `source_digest` for the reviewed rules, a boolean `preservation`, a list of unique `difficult_lanes` IDs and the permitted `account` alias. Confirm both the preview's `confirm_source` and revision-bound `confirm_policy` when enforcing this snapshot. The source digest identifies the human decision. The policy digest covers the entire configuration. Existing policies without this extension retain their original interface.
+
+Supply one `routing.assignment` object on the commission. The operator or current desk can classify work. A seat requires an exact grant or a recorded predecessor assignment. Simulated preview cases cannot commission work.
+
+| Verified assignment | Exception and effect |
+|---|---|
+| Planner or evaluator with `{"purpose":"ux_design"}` | `ux_design` follows the design assignment through handoff. Implementation under the same spec uses the worker row. |
+| QA with `{"impact":"spec"}`, `{"impact":"qa"}` or `{"impact":"change"}` | `important_review` applies only to the selected phase. A whole-change mark selects final QA. Risk and producer floors apply independently. Frontier review requires explicit selection and a matching grant. |
+| Dedicated advisor with `{"lane_id":"example-lane"}` | `difficult_lane` applies only to named difficult lanes. Recheck active lane membership at effect. The standing service uses its own class. |
+| Coordinator with `{"nexus_name":"example","unavailable_ref":"decision-id"}` | `alternate_coordinator` needs a separate named grant attesting provider unavailability. Stop the original request on refusal. |
+
+An approval binds the caller generation, work, role, destination, revision, request key, complexity, assignment and exact tuple. For QA include the surface, cycle and candidate. Use the send request ID as the key when assigning an existing reviewer. A new repair needs a fresh restricted grant. Same-provider eligibility leaves all identity and lineage checks in force. The daemon checks the actual account before launch and existing reviewer input. See the synthetic policy in `services/chat-stream-v2/tests/fixtures/model_routing_approved.json`.
 
 ## Pure Python interface
 
