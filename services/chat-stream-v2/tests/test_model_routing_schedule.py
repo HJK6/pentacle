@@ -14,10 +14,11 @@ from store import Store
 from window_schedule import WindowSchedule, due_schedules
 
 from test_recurring_schedule import force_next, iso, occurrence_rows, operator_message
-from test_window_schedule_contract import SPEC, future_time, harness, message, run
+from test_window_schedule_contract import SPEC, FakeSessions, future_time, harness, message, run
 
 
-ACTOR = "hosta:requester"
+HOST = FakeSessions().local_host
+ACTOR = f"{HOST}:requester"
 GENERATION = "owner-initial"
 INTENT = {"version": 1, "complexity": "medium"}
 ROUTE_A = {"provider": "codex", "model": "model-a", "effort": "medium"}
@@ -71,7 +72,7 @@ def publish(store, revision, route):
 
 def seed_owner(store, generation=GENERATION):
     return run(store.open_session(
-        "hosta", "requester", session_generation=generation, role="worker",
+        HOST, "requester", session_generation=generation, role="worker",
         provider="codex", effective_model="model-a", effective_effort="medium",
         spec_id=SPEC, spec_binding_provenance=[{
             "spec_id": SPEC, "provenance": "spawn_explicit",
@@ -150,7 +151,7 @@ def test_one_shot_resolves_at_fire_and_replays_exact_receipt_after_change(journe
 def test_recurring_reselects_for_every_occurrence_and_carries_typed_qa(journey):
     store, spawn, surface = journey
     intent = {**INTENT, "candidate": "3" * 40,
-              "producers": [{"stream_id": "hosta:producer", "generation": "author-fixture"}]}
+              "producers": [{"stream_id": f"{HOST}:producer", "generation": "author-fixture"}]}
     created = run(surface.recurring_create(recurring(
         routing=intent, role="qa", phase="qa", qa_spec_id=SPEC, qa_surface="fixture", qa_cycle=2,
     )))["recurring"]
@@ -296,7 +297,7 @@ def test_sealed_dispatch_reconciles_original_delivery_after_restart(journey):
     restarted_store.start()
     try:
         run(install_schema(restarted_store))
-        restarted = WindowSchedule(restarted_store, surface.sessions, surface.comms, spawn, local_host="hosta")
+        restarted = WindowSchedule(restarted_store, surface.sessions, surface.comms, spawn, local_host=surface.sessions.local_host)
         restarted.mark_store_ready()
         run(restarted.recover())
         replay = run(restarted.schedule_run(dispatch))
