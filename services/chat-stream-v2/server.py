@@ -1039,6 +1039,8 @@ class Server:
         #: connection-local map only after an auth-v2 proof checks against the
         #: existing operator credential registry.
         self.operator_credential_registry = operator_auth.OperatorCredentialRegistry()
+        if hasattr(self.spawnctl, "routing_operator_registry"):
+            self.spawnctl.routing_operator_registry = lambda: self.operator_credential_registry
         self._consent_expiry_task: asyncio.Task | None = None
         self._operator_challenges: dict[Any, tuple[str, float]] = {}
         self._connection_trust: dict[Any, operator_auth.ConnectionTrust] = {}
@@ -4530,6 +4532,7 @@ class Server:
 
     async def _on_model_routing(self, msg: dict[str, Any]) -> dict[str, Any]:
         import model_routing_rpc
+        await model_routing_rpc.verify_operator(msg.get("_auth_context") or {}, self.operator_credential_registry)
         return await self.store.submit(lambda conn: model_routing_rpc.dispatch(conn, msg))
 
     async def _on_spawn(self, msg: dict[str, Any]) -> dict[str, Any]:

@@ -175,7 +175,12 @@ def _preferences(policy, row, rules, complexity, phase, requester):
 
 def _validate_row(policy, role, row, catalog):
     field = f"roles.{role}"
-    _object(row, field, required=("choices", "grants"), optional=("preferred_provider", "exceptions"))
+    optional = ("preferred_provider", "exceptions")
+    if role == "advisor":
+        optional += ("service_complexity",)
+    _object(row, field, required=("choices", "grants"), optional=optional)
+    if "service_complexity" in row and row["service_complexity"] not in COMPLEXITIES:
+        _invalid(field, "choose a valid internal advisor complexity")
     providers = policy["providers"]
     if row.get("preferred_provider") is not None and row["preferred_provider"] not in providers:
         _invalid(field, "choose an enabled preferred provider or inherit the fleet preference")

@@ -15,7 +15,7 @@ from store_qa import QaError, _adjudicatable
 from test_qa_dispatch_counter import LEAD, META, SHA, SPEC, send_msg, state
 from uiverbs import UIVerbs
 
-OPERATOR = {"operator_authenticated": True}
+OPERATOR = {"operator_authenticated": True, "credential_id": "fixture", "operator_principal": "operator:fixture"}
 
 
 class Catalog:

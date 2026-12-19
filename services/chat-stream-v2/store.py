@@ -3825,6 +3825,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute("ALTER TABLE sessions ADD COLUMN account_binding TEXT")
             import account_store
             account_store.migrate(conn)
+            import model_routing_store
+            model_routing_store.install(conn)
             if "assigned_spec_id" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
                 conn.execute("ALTER TABLE sessions ADD COLUMN assigned_spec_id TEXT")
             # Append after existing session columns so an older archive stays a prefix.
@@ -3872,10 +3874,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             prepare_history_schema(conn, fresh=fresh_history, archive_path=history_path)
             if self._daemon_start:
                 self._invalidate_satellite_runtime(conn)
-            import model_routing_store
             import model_routing_qa
             import model_routing_schedule
-            model_routing_store.install(conn)
             model_routing_qa.install(conn)
             model_routing_schedule.install(conn)
             model_routing_qa.snapshot_legacy(conn)

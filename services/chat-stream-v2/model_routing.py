@@ -20,7 +20,7 @@ from store_specs import effective_assignment, session_row_conn
 PAIR = ("provider", "model", "effort")
 TUPLE_FIELDS = {*PAIR, "schema", "spawn_profile", "catalog_version", "resolution_source",
                 "requested_provider", "requested_model", "requested_effort"}
-INTENT = {"version", "complexity", "risk", "expected_revision", "override", "candidate", "producers"}
+INTENT = {"version", "complexity", "work_function", "risk", "expected_revision", "override", "candidate", "producers"}
 WORK = ("role", "phase", "parent_stream_id", "spec_id", "spec_ids", "assigned_spec_id",
         "handoff", "handoff_from_stream_id", "resume_session_id", *qa_dispatch.FIELDS)
 
@@ -142,6 +142,17 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
     elif schedule and wire.get("_routing_schedule_owner"):
         owner = wire["_routing_schedule_owner"]
         caller = schedules._current_seat(conn, owner) if owner["kind"] == "seat" else owner
+    if wire.get("_advisor_session") is True:
+        # The durable request binds its owner independently of the service actor.
+        request = conn.execute(
+            "SELECT r.requester_stream_id,r.requester_generation FROM v2_advisor_sessions a "
+            "JOIN v2_assistant_lane_rulings r USING(ruling_request_id) "
+            "WHERE a.stream_id=? AND a.generation=? AND a.ended_at IS NULL AND r.state='pending' "
+            "AND a.stream_id=r.authority_stream_id AND a.generation=r.authority_generation",
+            (f"{host}:{wire.get('session_name')}", wire.get("_session_generation"))).fetchone()
+        if not request:
+            raise VerbError("routing_actor_stale", "Refresh the advisor commission")
+        caller = rpc.actor(conn, dict(stream_id=request[0], session_generation=request[1], token_verified=True))
     if caller.get("routing_integrity") == "mismatch":
         raise VerbError("routing_actor_mismatch", "Repair the caller's launch identity")
     if wire.get("command"):
@@ -161,6 +172,14 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
         intent = {"version": 1, "complexity": "medium"}
     else:
         raise VerbError("routing_intent_required", "Supply the work complexity with the upgraded client")
+    if "work_function" in intent:
+        function = intent["work_function"]
+        assigned = options.get("spec_id")
+        lead = caller.get("role") == "lead" and assigned and effective_assignment(caller) == assigned
+        if (role != "worker" or function not in ("advisor", "solver")
+                or not (lead or rpc.is_desk(conn, caller) or rpc.direct(auth))):
+            raise VerbError("routing_function_forbidden", "Only a verified lead or desk may commission this function")
+        role = function
     context, origin = _context(conn, msg, intent, host, options.get("spec_id"), role, caller, can_override)
     scope = db.scope(dict(stream_id=context["caller_stream_id"], generation=context["caller_generation"],
                           role=role, host=host, spec_id=context["spec_id"], spawn_key=key,
@@ -171,6 +190,8 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
     receipt = _decision(settings, context, origin, identifier)
     if receipt["desk_approval_required"]:
         receipt["approval_id"] = scope
+    if context.get("override"):
+        receipt["exception"]["actor"] = ("bound_desk" if desk or dispatch else "operator")
     if source:
         receipt["predecessor"] = msg["_routing_qa_predecessor"]
     chosen = {k: receipt[k] for k in PAIR}
@@ -197,6 +218,8 @@ async def prepare(ctl, msg, host, *, schedule=False, binding=None, front_desk=Fa
         mode, revision = active["mode"], active["revision"]
         manual_local = (msg.get("provider") in ("cursor", "gemini") and host == ctl.sessions.local_host
                         and rpc.direct(msg.get("_auth_context") or {}) and not any(msg.get(k) for k in WORK))
+        if manual_local and msg.get("command") and mode == "enforce":
+            raise VerbError("routing_command_forbidden", "Use the standalone provider launcher")
         if continuity or manual_local:
             if "routing" in msg:
                 raise VerbError("routing_continuity_conflict", "Retain the original launch identity")
@@ -266,11 +289,42 @@ def admission(msg, row, previous):
     return commit
 
 
+async def refused(ctl, msg, exc):
+    receipt = msg.get("_model_routing")
+    if not receipt or receipt["outcome"] == "comparison":
+        return None
+    failure = dict(receipt, outcome="refused", error_code=exc.code)
+    exc.extra.update(decision_id=receipt["decision_id"], revision=receipt["revision"])
+
+    def record(conn):
+        with transaction(conn):
+            prior = conn.execute("SELECT receipt FROM routing_decisions WHERE decision_id=?",
+                                 (receipt["decision_id"],)).fetchone()
+            if not prior:
+                db.record(conn, failure)
+            else:
+                previous = json.loads(prior[0])
+                if previous["outcome"] != "accepted":
+                    db.update(conn, {**previous, **failure})
+    await ctl.store.submit(record)
+    return failure
+
+
 async def effect(ctl, msg, row, *, delivery=False):
+    if msg.get("_model_routing") and msg["_model_routing"]["outcome"] != "comparison":
+        verifier = getattr(ctl, "routing_operator_registry", None)
+        if verifier:
+            await rpc.verify_operator(msg.get("_auth_context") or {}, verifier())
     def authorize(conn):
         with transaction(conn):
-            _check(conn, msg, row, consume=not delivery, delivery=delivery)
             receipt = msg.get("_model_routing")
+            observed = row
+            if delivery and receipt and receipt["outcome"] != "comparison":
+                observed = session_row_conn(conn, *row["stream_id"].split(":", 1))
+                if (not observed or observed.get("status") != "open"
+                        or observed["session_generation"] != row["session_generation"]):
+                    raise VerbError("routing_generation_stale", "Refresh the launch generation")
+            _check(conn, msg, observed, consume=not delivery, delivery=delivery)
             if not receipt:
                 return
             stored = db.for_session(conn, row["stream_id"], row["session_generation"])
@@ -290,7 +344,8 @@ async def accepted(ctl, msg, row):
             receipt = msg.get("_model_routing")
             if receipt:
                 latest = session_row_conn(conn, *row["stream_id"].split(":", 1))
-                if not latest or latest.get("session_generation") != row["session_generation"]:
+                if (not latest or latest["status"] != "open"
+                        or latest.get("session_generation") != row["session_generation"]):
                     raise VerbError("routing_generation_stale", "Refresh the launch generation")
                 if receipt["outcome"] != "comparison":
                     _check(conn, msg, latest, delivery=True)
@@ -315,6 +370,8 @@ def check_reviewer(conn, msg, row, actor, *, repair=False):
         return None
     try:
         intent = _intent(msg.get("routing"), active)
+        if "work_function" in intent:
+            raise VerbError("routing_role_conflict", "Use a typed review without another work function")
         context, origin = _context(conn, msg, intent, row["host"], msg.get("qa_spec_id"), "qa", actor,
                                    rpc.is_desk(conn, actor) or rpc.direct(msg.get("_auth_context") or {}))
         identifier = db.digest([msg.get("request_id"), row["stream_id"], row["session_generation"],

@@ -147,6 +147,10 @@ def snapshot_conn(conn, row: dict[str, Any]) -> dict[str, Any]:
         'attribution': {'mode': 'exclusive_primary' if specs else 'unattributed', 'spec_id': specs[0] if specs else None},
         'handoff_from_stream_id': row.get('handoff_from_stream_id'),
     }
+    routing = conn.execute("SELECT decision_id, revision FROM routing_decisions "
+                           "WHERE stream_id=? AND generation=?", (stream_id, generation)).fetchone()
+    if routing:
+        result.update(model_routing_decision_id=routing[0], model_routing_revision=routing[1])
     account = row.get('account_binding')
     if account is None:
         historical = conn.execute('SELECT r.data FROM v2_account_session_bindings r '

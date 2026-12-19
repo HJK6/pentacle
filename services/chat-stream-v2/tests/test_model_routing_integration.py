@@ -162,7 +162,10 @@ async def seat(ctl):
                 CANONICAL_SPEC_ID)
     ctl.store.set_spec_identity_resolver(ctl.specs.canonical_spec_identity)
     row = await ctl.sessions.open(HOST, "lead", role="lead", provider="codex", spec_id=CANONICAL_SPEC_ID,
-                                  spec_ids=[CANONICAL_SPEC_ID], bootstrap_state="ready")
+                                  spec_ids=[CANONICAL_SPEC_ID], bootstrap_state="ready",
+                                  spec_binding_provenance=[dict(spec_id=CANONICAL_SPEC_ID,
+                                      provenance="spawn_explicit", granting_principal="operator:fixture",
+                                      granted_at="2026-12-01T00:00:00Z")])
     return dict(token_verified=True, stream_id=f"{HOST}:lead", session_generation=row["session_generation"]), CANONICAL_SPEC_ID
 
 
@@ -261,3 +264,167 @@ async def test_policy_persists_across_restart(tmp_path):
         assert len((await call(ctl, "history"))["history"]) == 1
     finally:
         ctl.store.stop()
+
+
+@pytest.mark.asyncio
+async def test_real_qa_send_rechecks_the_actual_producer_set():
+    from tests.test_model_routing_qa import state, assign, intent, reviewer_tuple, send_msg
+    store, sessions, pane, comms, _, _ = await state()
+    try:
+        ctl = comms.spawnctl
+        settings = dict(draft(), qa_mode="require", preferred_provider="codex")
+        await publish(ctl, settings)
+        owner = await assign(store, sessions, comms, "builder", provider="codex")
+        extra = await assign(store, sessions, comms, "omitted", provider="codex")
+        pair = settings["roles"]["qa"]["choices"]["claude"]
+        await reviewer_tuple(store, "qa1", **pair)
+        result = await comms.send(send_msg("qa1", routing=intent(owner)))
+        decision = await call(ctl, "decision", decision_id=result["model_routing"]["decision_id"])
+        assert decision["decision"]["provider"] == "claude"
+        assert {p["stream_id"] for p in decision["decision"]["producers"]} == {
+            owner["stream_id"], extra["stream_id"]}
+        assert len(pane.pastes) == 1
+        await assign(store, sessions, comms, "second-provider", provider="claude")
+        await reviewer_tuple(store, "qa2", **pair)
+        with pytest.raises(VerbError) as err:
+            await comms.send(send_msg("qa2", routing=intent(owner, candidate="d"*40)))
+        assert err.value.code == "routing_qa_separation_required"
+        assert len(pane.pastes) == 1
+    finally:
+        store.stop()
+
+
+@pytest.mark.asyncio
+async def test_real_schedule_resolves_again_at_fire(instance, monkeypatch):
+    import uuid
+    from tests.test_window_schedule_contract import FakeComms, future_time
+    from window_schedule import WindowSchedule
+
+    ctl, pane = instance
+    await publish(ctl, draft())
+    auth, spec = await seat(ctl)
+    surface = WindowSchedule(ctl.store, ctl.sessions, FakeComms(), ctl, local_host=HOST)
+    surface.mark_store_ready()
+    # Simulate the provider's boot screen at the actual tmux boundary.
+    async def capture(name):
+        return "Claude Code\n❯ \n⏵⏵ bypass permissions"
+    monkeypatch.setattr(pane, "capture", capture)
+
+    def request(verb, **fields):
+        return dict(type=verb, request_id=str(uuid.uuid4()), _auth_context=auth,
+                    from_stream_id=auth["stream_id"], **fields)
+
+    result = await surface.schedule_insert(request(
+        "schedule.insert", spec_id=spec, role="worker", objective="Run a scheduled fixture",
+        fires_at_utc=future_time(), routing=WIRE["routing"]))
+    assert result["schedule"]["effort"] == "medium"
+    await publish(ctl, draft("high"), 1)
+    dispatch = request("schedule.run", schedule_id=result["schedule"]["schedule_id"])
+    fired = await asyncio.wait_for(surface.schedule_run(dispatch), 6)
+    assert fired["spawn"].get("type") == "spawn.ok", fired["spawn"]
+    assert fired["spawn"]["model_routing"]["effort"] == "high"
+    assert await surface.schedule_run(dispatch) == fired
+    assert pane.created == 1
+
+
+@pytest.mark.asyncio
+async def test_internal_advisor_has_explicit_service_class_and_verified_requester(monkeypatch):
+    from types import SimpleNamespace
+    from test_advisor_sessions import session_rig, ROOT
+
+    async with session_rig(monkeypatch) as h:
+        settings = draft()
+        settings["roles"]["advisor"]["service_complexity"] = "high"
+        ctl = SimpleNamespace(store=h.store, sessions=h.server.sessions)
+        await publish(ctl, settings)
+        decisions = []
+
+        async def inspect(msg, host):
+            assert not set(msg).intersection({"provider", "model", "effort", "account"})
+            selected = await model_routing.prepare(ctl, msg, host)
+            decisions.append(selected["_model_routing"])
+
+        h.server.spawnctl.spawn = inspect
+        await h.request("advisor-request")
+        await h.tick()
+        [decision] = decisions
+        assert decision["role"] == "advisor" and decision["complexity"] == "high"
+        assert decision["caller_stream_id"] == ROOT
+
+
+@pytest.mark.asyncio
+async def test_ordinary_handoff_uses_new_policy_and_forgets_launch_exception(instance):
+    ctl, pane = instance
+    await publish(ctl, draft())
+    override = dict(effort="high", reason="First turn only", authority_ref="fixture-one")
+    first = await ctl.spawn(dict(WIRE, routing=dict(WIRE["routing"], override=override)), HOST)
+    session = first["session"]
+    usage = (await ctl.store.fetch_session(HOST, "governed"))["usage"]
+    assert usage["model_routing_decision_id"] == first["model_routing"]["decision_id"]
+    assert usage["model_routing_revision"] == 1
+    await publish(ctl, dict(draft(), preferred_provider="codex"), 1)
+    auth = dict(token_verified=True, stream_id=first["stream_id"], session_generation=session["session_generation"])
+    msg = dict(handoff=True, handoff_from_stream_id=first["stream_id"], _auth_context=auth)
+    selected = await model_routing.prepare(ctl, msg, HOST)
+    assert selected["provider"] == "codex" and selected["effort"] == "medium"
+    assert "account" not in selected and "override" not in selected["routing"]
+    assert pane.created == 1
+
+
+@pytest.mark.asyncio
+async def test_work_function_is_a_verified_commission_not_a_lifecycle_role(instance):
+    ctl, pane = instance
+    await publish(ctl, draft())
+    auth, spec = await seat(ctl)
+    intent = dict(WIRE["routing"], work_function="solver")
+    job = dict(WIRE, routing=intent, _auth_context=auth, spec_id=spec, parent_stream_id=auth["stream_id"])
+    reply = await ctl.spawn(job, HOST)
+    assert reply["session"]["role"] == "worker" and reply["model_routing"]["role"] == "solver"
+    worker = dict(token_verified=True, stream_id=reply["stream_id"],
+                  session_generation=reply["session"]["session_generation"])
+    with pytest.raises(VerbError) as err:
+        await model_routing.prepare(ctl, dict(job, _auth_context=worker), HOST)
+    assert err.value.code == "routing_function_forbidden"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["tuple", "revocation", "catalog"])
+async def test_changed_launch_evidence_refuses_before_process(instance, monkeypatch, change):
+    from types import SimpleNamespace
+    ctl, pane = instance
+    await publish(ctl, draft())
+    original = ctl._resolve_launch
+
+    async def intervene(*args):
+        result = await original(*args)
+        if change == "tuple":
+            result[1]["actual_launch_tuple"]["effort"] = "high"
+        if change == "catalog":
+            stale = catalog()
+            stale["available_models"]["claude"] = {}
+            monkeypatch.setattr(model_routing, "catalog", lambda: stale)
+        if change == "revocation":
+            ctl.routing_operator_registry = lambda: SimpleNamespace(load=lambda: SimpleNamespace(credentials={}))
+        return result
+
+    monkeypatch.setattr(ctl, "_resolve_launch", intervene)
+    with pytest.raises(VerbError) as err:
+        await ctl.spawn(WIRE, HOST)
+    assert err.value.code == {"tuple": "routing_identity_mismatch", "revocation": "routing_operator_stale",
+                              "catalog": "routing_model_unavailable"}[change]
+    actual = await call(ctl, "decision", decision_id=err.value.extra["decision_id"])
+    assert actual["decision"]["outcome"] == "refused"
+    assert actual["decision"]["error_code"] == err.value.code
+    assert not pane.created
+
+
+@pytest.mark.asyncio
+async def test_compare_records_difference_without_changing_legacy_tuple(instance):
+    ctl, pane = instance
+    await publish(ctl, draft("high"), mode="compare")
+    legacy = {k: v for k, v in WIRE.items() if k not in ("routing", "role")}
+    pair = draft()["roles"]["worker"]["choices"]["claude"]
+    response = await ctl.spawn(dict(legacy, provider="claude", **pair), HOST)
+    receipt = response["model_routing"]
+    assert receipt["outcome"] == "comparison" and receipt["effort"] == "high"
+    assert receipt["actual"]["effort"] == "medium" and pane.created == 1

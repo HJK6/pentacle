@@ -465,6 +465,7 @@ class SpawnCtl:
         #: A disconnected requester must not cancel the daemon's spawn
         #: obligation. The task remains owned here until it records a terminal
         #: delivered/failed outcome and cleans up any pane it created.
+        self.routing_operator_registry = None
         self._background_spawns: set[asyncio.Task[Any]] = set()
         # Spawn tasks between persisting the pre-paste watermark and the paste.
         self._delivery_critical: set[asyncio.Task[Any] | None] = set()
@@ -2698,6 +2699,13 @@ class SpawnCtl:
         launch_context = tmux_transport._ACTIVE_LAUNCH_TMUX.set(tmux)
         try:
             command, resolution, open_overrides = await self._resolve_launch(launch_msg, host, name)
+            selected = msg.get("_model_routing")
+            if selected and selected["outcome"] == "selected" and any(
+                    (resolution.get("actual_launch_tuple") or {}).get(k) != selected[k] for k in model_routing.PAIR):
+                raise VerbError("routing_identity_mismatch", "Launch command differs from the selected tuple")
+        except VerbError as exc:
+            await model_routing.refused(self, msg, exc)
+            raise
         finally:
             tmux_transport._ACTIVE_LAUNCH_TMUX.reset(launch_context)
         admission_provider = str(open_overrides.get("provider")
@@ -3098,6 +3106,12 @@ class SpawnCtl:
                 if isinstance(exc, SpecInputsUnavailable):
                     exc = VerbError("spec_source_changed", "source lifecycle or spec binding changed")
                 reason = getattr(exc, "code", None) or "spawn_failed"
+                if isinstance(exc, VerbError) and msg.get("_model_routing"):
+                    try:
+                        if refused := await model_routing.refused(self, msg, exc):
+                            delivery_receipt["model_routing"] = refused
+                    except Exception:
+                        log.exception("Cannot record routing refusal on %s:%s", host, name)
                 if await self.store.spawn_cancelled(host, name, request_id):
                     keep_reservation = intent_recorded
                     if not created[0] and not creation_uncertain[0]:
@@ -4366,7 +4380,8 @@ class SpawnCtl:
         return resolved
 
     async def _retain_handoff_account(self, msg):
-        if "account" in msg or not msg.get("handoff"):
+        if ("account" in msg or not msg.get("handoff")
+                or (msg.get("_model_routing") or {}).get("outcome") == "selected"):
             return msg
         source_id = str(msg.get("handoff_from_stream_id") or "")
         source = await self.store.fetch_session(*source_id.split(":", 1)) if ":" in source_id else None

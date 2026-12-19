@@ -1,6 +1,7 @@
 """Authenticated Model routing Settings operations on the daemon Store writer."""
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import time
@@ -20,6 +21,17 @@ from store_qa import QaError
 def direct(auth):
     return (operator(auth) and not any(auth.get(k) for k in (
         "scoped_principal", "token_verified", "stream_id", "service_authenticated", "dot_principal")))
+
+
+async def verify_operator(auth, registry):
+    if not direct(auth):
+        return
+    try:
+        credential = (await asyncio.to_thread(registry.load)).credentials.get(auth["credential_id"])
+    except Exception:
+        credential = None
+    if not credential or credential.get("revoked_at") or credential.get("scope"):
+        raise VerbError("routing_operator_stale", "Reconnect with a current direct operator credential")
 
 
 def is_desk(conn, row):
@@ -116,10 +128,13 @@ def _dispatch(conn, msg, cat):
     active = db.current(conn)
     action = msg.get("action")
     if action == "get":
-        return dict(active, catalog=cat, can_write=admin)
+        public = {k: cat[k] for k in ("catalog_version", "models", "available_models") if k in cat}
+        return dict(active, catalog=public, can_write=admin, can_confirm=direct(auth))
     if action == "history":
         return dict(history=db.history(conn))
     if action == "decision":
+        if not isinstance(msg.get("decision_id"), str):
+            raise VerbError("routing_decision_unknown", "Provide a decision ID")
         row = conn.execute("SELECT receipt FROM routing_decisions WHERE decision_id=?",
                            (msg.get("decision_id"),)).fetchone()
         if row:

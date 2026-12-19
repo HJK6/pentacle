@@ -376,3 +376,21 @@ def test_legacy_attestation_requires_explicit_evidence(calls):
     assert request["action"] == "qa_attest_legacy" and request["expected_revision"] == 1
     assert request["routing"] == dict(version=1, candidate=CANDIDATE,
                                       producers=[dict(stream_id="node-a:builder", generation="g1")])
+
+
+def test_work_function_is_separate_from_the_seat_role(calls):
+    assert cli.main(["spawn", *WORK, "--work-function", "solver", "--objective", "Check the approach"]) == 0
+    [request] = calls
+    assert request["role"] == "worker" and request["routing"]["work_function"] == "solver"
+
+
+def test_typed_artifact_digest_is_distinct_from_git_commit():
+    args = cli.build_parser().parse_args([
+        "report", "--msg-id", "0", "--status", "done",
+        "--result", json.dumps(dict(summary="Examined fixture", findings=[], no_findings=True, next_action="file")),
+        "--qa-verdict", "accept", "--target-sha", "a"*40, "--qa-candidate-identity", "b"*64,
+        "--qa-reviewed-scope", "fixture", "--qa-gate-evidence-digest", "c"*64, "--qa-commission-msg-id", "0",
+    ])
+    payload, _ = cli._report_payload_from_args(args)
+    assert payload["target_sha"] == "a"*40
+    assert payload["extras"]["qa_review"]["candidate_identity"] == "b"*64

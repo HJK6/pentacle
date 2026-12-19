@@ -691,6 +691,10 @@ agent-orch schedule recurring add --name 'Daily check' --every daily --at-time 0
 agent-orch schedule recurring set RULE_ID --complexity medium
 ```
 
+An assigned lead, bound desk or direct operator may use `--work-function advisor`
+or `--work-function solver` for a general worker. This selects the work's
+routing row and leaves the worker's lifecycle role unchanged.
+
 For a typed review, supply the scope flags, the candidate's 40- or 64-digit
 hex digest, and one `--producer STREAM@GENERATION` per contributor. Use the
 same attestation for a fresh QA spawn or an assignment to a canonical
@@ -706,6 +710,15 @@ agent-orch send node-b:reviewer 7 'Review this candidate.' --complexity medium \
   --qa-spec-id spec_example__work --qa-surface implementation --qa-cycle 1 \
   --review-candidate "$candidate" --producer node-a:builder@generation-1
 ```
+
+On a verdict, `--qa-commission-msg-id` identifies the exact commission.
+Use `--target-sha` for the Git commit and `--qa-candidate-identity` when the
+submitted artifact has a separate SHA-256 digest. To confirm a recovered
+candidate before enforcement, its verified work owner or desk can use
+`model-routing qa-attest-legacy` with the same QA scope, phase, candidate
+and producers plus `--expected-revision`, `--reason` and `--evidence-ref`.
+Use a retained report ID or evidence SHA-256. Missing or unverifiable
+contributors keep the work ineligible for review.
 
 An explicit `--provider`, `--model` or `--effort` on a routed request requires
 `--model-reason` and `--model-authority-ref`. Use exact model IDs and name the

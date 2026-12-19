@@ -77,6 +77,8 @@ def _producer(value: str) -> tuple[str, str]:
 
 def add_intent_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--complexity", choices=COMPLEXITIES, help="Use daemon model routing for this work.")
+    parser.add_argument("--work-function", choices=("advisor", "solver"),
+                        help="Commission this work function without granting a new seat role.")
     parser.add_argument("--risk", choices=RISKS, help="Declared routing risk (default normal).")
     parser.add_argument("--routing-revision", type=_revision, metavar="N", help="Require this routing policy revision.")
     parser.add_argument("--model-reason", type=nonblank, help="Reason for an explicit routing override.")
@@ -91,6 +93,7 @@ def intent(args: argparse.Namespace, *, qa_send: bool = False) -> dict[str, obje
     """Build a wire intent from explicit arguments, or retain the legacy path."""
     complexity = getattr(args, "complexity", None)
     risk = getattr(args, "risk", None)
+    function = getattr(args, "work_function", None)
     revision = getattr(args, "routing_revision", None)
     reason = getattr(args, "model_reason", None)
     authority = getattr(args, "model_authority_ref", None)
@@ -99,7 +102,7 @@ def intent(args: argparse.Namespace, *, qa_send: bool = False) -> dict[str, obje
     model_fields = {key: getattr(args, key) for key in ("provider", "model", "effort")
                     if getattr(args, key, None) is not None}
     if complexity is None:
-        if any(value is not None for value in (risk, revision, reason, authority, candidate, producers)) or (
+        if any(value is not None for value in (risk, function, revision, reason, authority, candidate, producers)) or (
             getattr(args, "dry_run", False) or (qa_send and model_fields)
         ):
             raise ValueError(f"routing flags require --complexity ({', '.join(COMPLEXITIES)})")
@@ -108,6 +111,10 @@ def intent(args: argparse.Namespace, *, qa_send: bool = False) -> dict[str, obje
         raise ValueError("--resume preserves its recorded model identity and cannot use --complexity")
 
     routing: dict[str, object] = {"version": 1, "complexity": complexity}
+    if function is not None:
+        if qa_send or getattr(args, "role", None) not in (None, "worker"):
+            raise ValueError("work functions require a general worker")
+        routing["work_function"] = function
     if risk is not None:
         routing["risk"] = risk
     if revision is not None:
@@ -174,7 +181,7 @@ def preview_intent(config, args: argparse.Namespace, routing: dict, *, host: str
     qa_spec = getattr(args, "qa_spec_id", None)
     spec_ids = getattr(args, "spec_id", None) or []
     role = "qa" if qa_spec else (getattr(args, "role", None) or "worker")
-    role = {"nexus": "coordinator"}.get(role, role)
+    role = routing.get("work_function") or {"nexus": "coordinator"}.get(role, role)
     case = {"host": host, "role": role, "complexity": routing["complexity"]}
     for key, value in (
         ("phase", getattr(args, "phase", None)),

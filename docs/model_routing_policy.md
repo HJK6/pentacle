@@ -2,6 +2,23 @@
 
 The policy is a complete JSON snapshot. The daemon stores the revision and mode outside the policy. The example and catalog fixtures are synthetic.
 
+## Deployment and authority
+
+A fresh store has revision zero, mode `off` and no seed. Use `preview` to
+simulate a draft without creating a session or spending an approval. In
+`compare` the daemon records differences on legacy launches and retains
+their original launch behavior. Intent-only requests require `enforce`.
+Inspect the complete proposed snapshot and the current revision before
+changing enforcement. A direct operator confirms the digest for that exact
+pair. Every publication and rollback creates a new revision.
+
+The operator or bound desk can manage comparisons and approve an exact
+one-use restricted launch. A seat token, role, or reason alone cannot grant
+an exception. The stored model approval does not affect account selection,
+provider limits, or eligibility. Restore an earlier compatible snapshot
+with `rollback` after previewing it against the current catalog. Running
+seats retain their existing identity.
+
 ## Policy schema
 
 | Object | Required fields | Optional fields |
@@ -16,6 +33,7 @@ The policy is a complete JSON snapshot. The daemon stores the revision and mode 
 
 - `Provider` is `claude` or `codex`. The nonempty unique policy provider list is the fleet allowlist and tie order. A role inherits the fleet preference if its preference is absent or null.
 - `Role` is `worker`, `lead`, `planner`, `qa`, `evaluator`, `coordinator`, `advisor`, `solver`, or `front_desk`. Each appears exactly once. A role's nonempty choices map may omit a fleet provider for which it has no configured pair. A preference must resolve to a configured pair with a base grant of `enabled` or `desk_required` for that exact effort.
+- The advisor row alone accepts optional `service_complexity`. Automated advisor sessions require that explicit class under enforcement. The service rechecks its durable commissioning generation. The legacy advisor model and account template stays inactive for governed launches.
 - `Complexity` is `routine`, `medium`, `high`, or `very_high` in ascending order. `Phase` is `spec` or `qa`. `QAMode` is `off`, `prefer`, or `require`.
 - `Dimension` takes these values in order of increasing priority.
 

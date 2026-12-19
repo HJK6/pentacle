@@ -62,13 +62,7 @@ def install(conn):
 
 
 def current(conn):
-    # Standalone Store fixtures at the pre-integration base retain legacy mode.
-    try:
-        from model_routing_store import current as routing_current
-    except ModuleNotFoundError as exc:
-        if exc.name != "model_routing_store":
-            raise
-        return {"mode": "off", "revision": 0, "policy": None}
+    from model_routing_store import current as routing_current
     return routing_current(conn)
 
 
@@ -120,8 +114,8 @@ def _desk(conn, actor):
 
 
 def _operator(msg):
-    auth = msg.get("_auth_context") or {}
-    return bool(auth.get("operator_authenticated") and not auth.get("token_verified"))
+    from model_routing_rpc import direct
+    return direct(msg.get("_auth_context") or {})
 
 
 def check_coordination(conn, msg, actor):

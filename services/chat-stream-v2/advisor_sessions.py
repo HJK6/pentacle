@@ -120,7 +120,10 @@ class AdvisorSessions:
     async def _start(self, request, attempt):
         from assistant_lane_rulings import _canonical
         now = time.time()
-        shape = await self.store.submit(lambda c: json_record(c, SHAPE_KEY, {}))
+        from model_routing_store import current
+        settings, shape = await self.store.submit(lambda c: (current(c), json_record(c, SHAPE_KEY, {})))
+        governed = settings["mode"] == "enforce"
+        complexity = (settings["policy"]["roles"]["advisor"].get("service_complexity") if governed else None)
         generation = uuid.uuid4().hex
         name = "advisor-" + uuid.uuid4().hex[:16]
         stream = self.server.local_host + ":" + name
@@ -129,7 +132,9 @@ class AdvisorSessions:
         error = None
         try:
             identity, brief = await self.brief(request)
-            if not shape.get("provider") or not shape.get("model") or not shape.get("effort"):
+            if governed and not complexity:
+                raise ValueError("advisor_service_complexity_required")
+            if not governed and not (shape.get("provider") and shape.get("model") and shape.get("effort")):
                 raise ValueError("advisor_session_shape_missing")
         except ValueError as exc:
             error = str(exc)
@@ -144,7 +149,11 @@ class AdvisorSessions:
                    "parent_stream_id": composite.config.direct_primary_stream_id,
                    "initial_prompt": brief, "self_close_on_completion": False,
                    "objective": "Answer one advisor request"}
-        if shape.get("account"):
+        if governed:
+            for field in ("provider", "model", "effort"):
+                payload.pop(field)
+            payload["routing"] = dict(version=1, complexity=complexity, expected_revision=settings["revision"])
+        elif shape.get("account"):
             payload["account"] = shape["account"]
         record = dict(ruling_request_id=request["ruling_request_id"], attempt=attempt, stream_id=stream,
                       generation=generation, guidelines_identity=identity, started_at=now, ready_at=None,
