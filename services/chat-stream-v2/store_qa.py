@@ -93,6 +93,9 @@ class _SpecLookup:
 
 
 def initialize(conn):
+    from model_routing_qa import install
+
+    install(conn)
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_qa_surfaces (
         spec_id TEXT NOT NULL, surface TEXT NOT NULL, cycle INTEGER NOT NULL CHECK(cycle > 0),
         PRIMARY KEY(spec_id,surface))""")
@@ -213,7 +216,7 @@ def _pending_rejects(conn, spec, surface, cycle):
             (commission["reviewer"], commission["generation"]),
         )
         for report in reports:
-            if not _adjudicatable(report):
+            if not _adjudicatable(conn, report):
                 continue
             resolved, _ = _commission_for_report(conn, report)
             if resolved is not None and tuple(
@@ -445,16 +448,18 @@ def _owns_diagnosis(conn, row, spec, surface, cycle):
     )
 
 
-def _adjudicatable(report):
+def _adjudicatable(conn, report):
     """Whether a durable reject carries the existing typed review evidence."""
     if not report or report["status"] != "done" or report["qa_verdict"] != "reject":
         return False
     evidence = json.loads(report["extras"] or "{}").get("qa_review", {})
+    from model_routing_qa import bound_report
+
     return not (
         not isinstance(evidence, dict)
         or not isinstance(evidence.get("reviewed_scope"), str)
         or not evidence["reviewed_scope"].strip()
-        or evidence.get("candidate_identity") != report["target_sha"]
+        or (evidence.get("candidate_identity") != report["target_sha"] and not bound_report(conn, report, evidence))
         or re.fullmatch(
             r"[a-f0-9]{64}", str(evidence.get("gate_evidence_digest") or "")
         ) is None
@@ -665,8 +670,10 @@ class QaStoreMixin:
         existing_reviewer=False,
         prepare_only=False,
         phase=None,
+        routing_message=None,
     ):
         scope, target_specs = copy.deepcopy(scope), copy.deepcopy(target_specs)
+        routing_message = copy.deepcopy(routing_message or {})
         if type(msg_id) is not int or msg_id < 0:
             raise QaError("qa_invalid_request", "msg_id must be a nonnegative integer")
         if existing_reviewer:
@@ -695,12 +702,17 @@ class QaStoreMixin:
             return identities.get(value) or ""
 
         def op(conn, *, transaction=True, validate_only=False):
+            import model_routing_qa as routing_qa
+            from sessions import VerbError
+
+            audit = None
             if transaction:
                 conn.execute("BEGIN IMMEDIATE")
             try:
                 owner = _session(conn, actor) if actor else {}
                 if actor and (not owner or owner.get("status") != "open" or owner.get("session_generation") != actor_generation):
                     raise QaError("qa_unauthorized", "caller lifecycle is not open and verified")
+                target = {"stream_id": reviewer, "session_generation": generation, "phase": phase}
                 reviewer_specs = target_specs
                 reviewer_phase = phase
                 if existing_reviewer:
@@ -749,15 +761,75 @@ class QaStoreMixin:
                 else:
                     surface = _unnamed_surface(conn, spec) if spec else ""
                 cycle = _current(conn, spec, surface) if spec or surface else 1
+                state = routing_qa.current(conn)
+                governed = state["mode"] == "enforce"
+                governed_prior = routing_qa.review(conn, reviewer, generation, msg_id) if prior else None
+                review_msg = {**routing_message, "phase": reviewer_phase}
+                if existing_reviewer and (governed or governed_prior or "routing" in routing_message):
+                    audit = dict(revision=state["revision"], role="qa", spec_id=spec, surface=surface,
+                                 cycle=cycle, stream_id=reviewer, generation=generation, msg_id=msg_id,
+                                 actual=dict(provider=target.get("provider"), model=target.get("effective_model"),
+                                             effort=target.get("effective_effort")),
+                                 caller_stream_id=actor or None, caller_generation=actor_generation or None)
+                    # An already admitted, candidate-bound retry remains readable
+                    # after rollback. Never interpret new intent as a legacy send.
+                    if not governed and not governed_prior and "routing" in routing_message:
+                        raise QaError("routing_inactive", "Use preview until model routing is enabled")
+                request_payload_hash = payload_hash
+                if governed or governed_prior:
+                    declared_phase = routing_message.get("phase")
+                    if declared_phase and reviewer_phase and declared_phase != reviewer_phase:
+                        raise QaError("qa_invalid_phase", "QA phase conflicts with the target session phase")
+                    review_msg["phase"] = reviewer_phase = reviewer_phase or declared_phase or "qa"
+                    # Include original declared intent. Policy revision, actor context,
+                    # eventual route and transport request ID do not change a replay.
+                    import hashlib
+                    intent = json.dumps([
+                        payload_hash, review_msg.get("qa_cycle"), review_msg.get("routing"),
+                        review_msg.get("phase"), bool(review_msg.get("urgent")),
+                    ], sort_keys=True, separators=(",", ":"))
+                    request_payload_hash = hashlib.sha256(intent.encode()).hexdigest()
                 if not check_only:
                     if prior:
-                        expected = (actor, actor_generation, spec, surface, payload_hash)
+                        expected = (
+                            actor, actor_generation, spec, surface, request_payload_hash,
+                        )
+                        if governed_prior and routing_qa._operator(review_msg):
+                            expected = ("operator", "operator", spec, surface, request_payload_hash)
                         actual = tuple(prior[k] for k in ("coordinator", "coordinator_generation", "spec_id", "surface", "payload_hash"))
                         if expected != actual:
                             raise QaError("qa_commission_conflict", "review commission cannot be rebound")
+                        if governed and not governed_prior:
+                            raise QaError("qa_commission_legacy", "legacy commission requires a new candidate-bound message ID")
                         if transaction:
                             conn.commit()
-                        return dict(prior)
+                        result = dict(prior)
+                        if governed_prior:
+                            result.update(governed=True, duplicate=True, request_id=governed_prior["request_id"],
+                                          receipt_id=governed_prior["receipt_id"],
+                                          decision_id=governed_prior["decision_id"], revision=governed_prior["revision"],
+                                          phase=reviewer_phase, started=bool(governed_prior["started"]))
+                        return result
+                coordinator, coordinator_generation = actor, actor_generation
+                decision = {}
+                if governed:
+                    if not spec or canonical(review_msg.get("qa_spec_id")) != spec:
+                        raise QaError("qa_spec_mismatch", "the review spec must match the verified target scope")
+                    provenance = routing_qa.origin(conn, review_msg, owner)
+                    if audit:
+                        audit.update(candidate=provenance["candidate"], producers=provenance["producers"],
+                                     producer_providers=provenance["producer_providers"], phase=reviewer_phase)
+                    if (provenance["spec_id"], provenance["surface"], provenance["cycle"]) != (spec, surface, cycle):
+                        raise QaError("qa_spec_mismatch", "the admitted QA scope differs from the producer scope")
+                    routing_qa.independent(conn, target, provenance, predecessor=review_msg.get("_routing_qa_handoff"))
+                    coordinator, coordinator_generation = provenance["owner"], provenance["owner_generation"]
+                    repair = False
+                    if existing_reviewer:
+                        from model_routing import check_reviewer
+
+                        repair = routing_qa.repair_eligible(conn, reviewer, generation, provenance)
+                        decision = check_reviewer(conn, review_msg, target, owner, repair=repair) or {}
+                        review_msg["_model_routing"] = decision
                 if spec or surface:
                     _check_cycle(conn, spec, surface, cycle, limits=True)
                 if not check_only and not validate_only:
@@ -768,16 +840,33 @@ class QaStoreMixin:
                         "INSERT INTO v2_qa_commissions "
                         "(reviewer,generation,msg_id,coordinator,coordinator_generation,spec_id,surface,cycle,payload_hash,created_at,phase) "
                         "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (reviewer, generation, msg_id, actor, actor_generation, spec, surface,
-                         cycle, payload_hash, time.time(), reviewer_phase),
+                        (reviewer, generation, msg_id, coordinator, coordinator_generation, spec, surface,
+                         cycle, request_payload_hash, time.time(), reviewer_phase),
                     )
+                    if governed:
+                        routing_qa.admit_review(conn, review_msg, target, provenance, msg_id,
+                                                revision=state["revision"], repair=repair)
                 if transaction:
                     conn.commit()
-                return {"spec_id": spec, "surface": surface, "cycle": cycle,
-                        "coordinator_generation": actor_generation, "generation": generation}
-            except BaseException:
+                result = {"spec_id": spec, "surface": surface, "cycle": cycle,
+                          "coordinator_generation": coordinator_generation, "generation": generation}
+                if governed:
+                    result.update(governed=True, coordinator=coordinator, msg_id=msg_id,
+                                  phase=reviewer_phase, request_id=review_msg.get("request_id"),
+                                  decision_id=decision.get("decision_id"), revision=state["revision"])
+                return result
+            except BaseException as exc:
                 if transaction:
                     conn.rollback()
+                    if audit and isinstance(exc, (QaError, VerbError)) and not (validate_only or check_only):
+                        # Keep the refusal, never any partially admitted commission.
+                        import uuid
+                        import model_routing_store as decisions
+                        failure = dict(audit, decision_id=uuid.uuid4().hex, outcome="refused", error_code=exc.code)
+                        conn.execute("BEGIN IMMEDIATE")
+                        decisions.record(conn, failure)
+                        conn.commit()
+                        exc.extra.update(decision_id=failure["decision_id"], revision=state["revision"])
                 raise
 
         if prepare_only:
@@ -849,7 +938,7 @@ class QaStoreMixin:
                         report = conn.execute(
                             "SELECT * FROM v2_reports WHERE report_id=?", (report_id,)
                         ).fetchone()
-                        if not _adjudicatable(report):
+                        if not _adjudicatable(conn, report):
                             if (
                                 not report
                                 or report["status"] != "done"

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "providers": ["codex"],
+  "preferred_provider": "codex",
+  "qa_mode": "off",
+  "elevated_minimum": "high",
+  "roles": {
+    "worker": {"choices": {"codex": {"model": "example-model", "effort": "medium"}}, "grants": {"codex": {"example-model": {"status": "enabled", "efforts": ["medium"]}}}},
+    "lead": {"choices": {"codex": {"model": "example-model", "effort": "medium"}}, "grants": {"codex": {"example-model": {"status": "enabled", "efforts": ["medium"]}}}},
+    "planner": {"choices": {"codex": {"model": "example-model", "effort": "medium"}}, "grants": {"codex": {"example-model": {"status": "enabled", "efforts": ["medium"]}}}},
+    "qa": {"choices": {"codex": {"model": "example-model", "effort": "medium"}}, "grants": {"codex": {"example-model": {"status": "enabled", "efforts": ["medium"]}}}},
+    "evaluator": {"choices": {"codex": {"model": "example-model", "effort": "medium"}}, "grants": {"codex": {"example-model": {"status": "enabled", "efforts": ["medium"]}}}},
+    "coordinator": {"choices": {"codex": {"model": "example-model", "effort": "medium"}}, "grants": {"codex": {"example-model": {"status": "enabled", "efforts": ["medium"]}}}},
+    "advisor": {"choices": {"codex": {"model": "example-model", "effort": "medium"}}, "grants": {"codex": {"example-model": {"status": "enabled", "efforts": ["medium"]}}}},
+    "solver": {"choices": {"codex": {"model": "example-model", "effort": "medium"}}, "grants": {"codex": {"example-model": {"status": "enabled", "efforts": ["medium"]}}}},
+    "front_desk": {"choices": {"codex": {"model": "example-model", "effort": "medium"}}, "grants": {"codex": {"example-model": {"status": "enabled", "efforts": ["medium"]}}}}
+  }
+}

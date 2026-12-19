@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -94,6 +95,8 @@ from .wsclient import (
     send_image_once,
     upload_prompt_blob_once,
 )
+
+from . import model_routing_cli
 
 import _shared
 from _shared.session_projection import public_session_reply as _public_session_reply
@@ -435,6 +438,7 @@ def _initial_prompt_payload(
     config,
     *,
     baseline_content: str | None = None,
+    known_blob_sha: str | None = None,
 ) -> tuple[dict[str, object], int]:
     text = getattr(args, "initial_prompt", None)
     if text is None and getattr(args, "initial_prompt_file", None) is not None:
@@ -459,6 +463,8 @@ def _initial_prompt_payload(
     data = text.encode("utf-8")
     if len(data) <= INITIAL_PROMPT_INLINE_CAP_BYTES:
         return {"initial_prompt": text, **metadata}, len(data)
+    if known_blob_sha and hashlib.sha256(data).hexdigest() == known_blob_sha:
+        return {"initial_prompt_blob_sha": known_blob_sha, **metadata}, len(data)
     upload = asyncio.run(upload_prompt_blob_once(config, data, timeout=float(getattr(args, "timeout", None) or 30.0)))
     if upload.get("type") != "upload_prompt_blob.ok":
         raise RuntimeError(str(upload.get("error_code") or upload.get("type") or "upload_prompt_blob_failed"))
@@ -470,15 +476,17 @@ def _capture_initial_prompt(
     config,
     *,
     baseline_content: str | None = None,
+    known_blob_sha: str | None = None,
 ) -> tuple[dict[str, object] | None, int]:
     """Capture a prompt and render the established CLI failure envelope."""
     try:
-        if baseline_content is None:
+        if baseline_content is None and known_blob_sha is None:
             payload, _size = _initial_prompt_payload(args, config)
         else:
-            payload, _size = _initial_prompt_payload(
-                args, config, baseline_content=baseline_content,
-            )
+            prompt_options = {"baseline_content": baseline_content}
+            if known_blob_sha is not None:
+                prompt_options["known_blob_sha"] = known_blob_sha
+            payload, _size = _initial_prompt_payload(args, config, **prompt_options)
         return payload, 0
     except FileNotFoundError as exc:
         code = "initial_prompt_file_not_found"
@@ -895,6 +903,11 @@ def _recurring_schedule_fields(args: argparse.Namespace) -> dict[str, object]:
 
 def schedule_recurring_add(args: argparse.Namespace) -> int:
     from _shared.spawn_objective import resolve_objective
+    try:
+        routing = model_routing_cli.intent(args)
+    except ValueError as exc:
+        print(f"agent-orch schedule recurring add: {exc}", file=sys.stderr)
+        return 2
     config = load_config()
     host = args.host or config.host_id
     parent = args.parent or "assistant"
@@ -908,17 +921,29 @@ def schedule_recurring_add(args: argparse.Namespace) -> int:
     if args.every == "weekly" and not args.days:
         print("agent-orch schedule recurring add: validation failed: weekly requires --days", file=sys.stderr)
         return 2
-    try:
-        resolved_spawn = resolve_fresh_spawn(provider=args.provider, model=args.model, effort=args.effort, host=host)
-    except SpawnProfileError as exc:
-        print(f"agent-orch schedule recurring add: validation failed: {exc.code}: {exc}", file=sys.stderr)
-        return 2
-    if args.model is None:
-        print(
-            "agent-orch schedule recurring add: WARNING: no --model given; using the "
-            f"{resolved_spawn['provider']} default {resolved_spawn['model']}/{resolved_spawn['effort']}.",
-            file=sys.stderr,
-        )
+    if routing is not None:
+        if getattr(args, "dry_run", False):
+            return model_routing_cli.preview_intent(config, args, routing, host=host)
+        spawn_fields = {"routing": routing}
+    else:
+        if not args.provider:
+            print("agent-orch schedule recurring add: --provider is required without --complexity", file=sys.stderr)
+            return 2
+        try:
+            resolved_spawn = resolve_fresh_spawn(provider=args.provider, model=args.model, effort=args.effort, host=host)
+        except SpawnProfileError as exc:
+            print(f"agent-orch schedule recurring add: validation failed: {exc.code}: {exc}", file=sys.stderr)
+            return 2
+        if args.model is None:
+            print(
+                "agent-orch schedule recurring add: WARNING: no --model given; using the "
+                f"{resolved_spawn['provider']} default {resolved_spawn['model']}/{resolved_spawn['effort']}.",
+                file=sys.stderr,
+            )
+        spawn_fields = {
+            **resolved_spawn,
+            "requested_provider": args.provider, "requested_model": args.model, "requested_effort": args.effort,
+        }
     prompt_payload, prompt_exit = _capture_initial_prompt(args, config)
     if prompt_payload is None:
         return prompt_exit
@@ -929,10 +954,10 @@ def schedule_recurring_add(args: argparse.Namespace) -> int:
     payload: dict[str, object] = {
         "type": "schedule.recurring.create",
         "objective": args.objective, "objective_supported": True,
-        "provider": resolved_spawn["provider"], "target_host": host,
+        "target_host": host,
         "role": args.role, "phase": args.phase, "visibility": visibility, "parent": parent,
-        **resolved_spawn,
-        "requested_provider": args.provider, "requested_model": args.model, "requested_effort": args.effort,
+        **spawn_fields,
+        **_qa_request_fields(args),
         **_recurring_schedule_fields(args),
         **prompt_payload,
     }
@@ -981,12 +1006,21 @@ def schedule_recurring_get(args: argparse.Namespace) -> int:
 
 
 def schedule_recurring_set(args: argparse.Namespace) -> int:
+    try:
+        routing = model_routing_cli.intent(args)
+    except ValueError as exc:
+        print(f"agent-orch schedule recurring set: {exc}", file=sys.stderr)
+        return 2
+    if routing is not None and getattr(args, "dry_run", False):
+        config = load_config()
+        return model_routing_cli.preview_intent(config, args, routing, host=args.host or config.host_id)
     payload: dict[str, object] = {
         "type": "schedule.recurring.update", "recurring_id": args.recurring_id,
+        **_qa_request_fields(args),
         **_recurring_schedule_fields(args),
     }
     for attr, key in (
-        ("provider", "provider"), ("model", "model"), ("effort", "effort"), ("host", "target_host"),
+        ("host", "target_host"),
         ("role", "role"), ("phase", "phase"), ("visibility", "visibility"), ("parent", "parent"),
         ("objective", "objective"),
         ("account", "account"), ("reason", "reason"),
@@ -994,6 +1028,13 @@ def schedule_recurring_set(args: argparse.Namespace) -> int:
         value = getattr(args, attr, None)
         if value is not None:
             payload[key] = value
+    if routing is not None:
+        payload["routing"] = routing
+    else:
+        for key in ("provider", "model", "effort"):
+            value = getattr(args, key, None)
+            if value is not None:
+                payload[key] = value
     spec_ids = list(args.spec_id or [])
     if spec_ids:
         payload["spec_ids"] = spec_ids
@@ -1020,9 +1061,10 @@ schedule_recurring_run = _schedule_recurring_simple("run", "run")
 schedule_recurring_rm = _schedule_recurring_simple("delete", "rm")
 
 
-def _handoff_request_path(config, source_stream_id: str) -> Path:
+def _handoff_request_path(config, source_stream_id: str, *, routed: bool = False) -> Path:
     digest = hashlib.sha256(source_stream_id.encode("utf-8")).hexdigest()[:32]
-    return Path(config.runtime_dir).expanduser() / "handoff-requests" / f"{digest}.json"
+    filename = f"routed-{digest}.json" if routed else f"{digest}.json"
+    return Path(config.runtime_dir).expanduser() / "handoff-requests" / filename
 
 
 # Invocation fields that never change what a handoff asks for.
@@ -1050,21 +1092,22 @@ def _store_handoff_request(config, source_stream_id: str, payload: dict[str, obj
 
 
 def _write_handoff_entry(config, source_stream_id: str, entry: dict[str, object]) -> None:
-    path = _handoff_request_path(config, source_stream_id)
+    path = _handoff_request_path(config, source_stream_id, routed="routing" in entry["payload"])
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            json.dump(entry, handle)
-        os.replace(tmp, path)
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix="handoff-") as staging:
+            tmp = Path(staging) / "request.json"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                json.dump(entry, handle)
+            os.replace(tmp, path)
     except OSError as exc:
         print(f"agent-orch spawn: handoff request not cached: {exc}", file=sys.stderr)
 
 
-def _stored_handoff_entry(config, source_stream_id: str) -> dict[str, object] | None:
+def _stored_handoff_entry(config, source_stream_id: str, *, routed: bool = False) -> dict[str, object] | None:
     try:
-        data = json.loads(_handoff_request_path(config, source_stream_id).read_text())
+        data = json.loads(_handoff_request_path(config, source_stream_id, routed=routed).read_text())
     except (OSError, ValueError):
         return None
     payload = data.get("payload") if isinstance(data, dict) else None
@@ -1075,8 +1118,9 @@ def _stored_handoff_entry(config, source_stream_id: str) -> dict[str, object] | 
     return data
 
 
-def _stored_handoff_request(config, source_stream_id: str, explicit_key: str | None) -> dict[str, object] | None:
-    entry = _stored_handoff_entry(config, source_stream_id)
+def _stored_handoff_request(config, source_stream_id: str, explicit_key: str | None,
+                            *, routed: bool = False) -> dict[str, object] | None:
+    entry = _stored_handoff_entry(config, source_stream_id, routed=routed)
     payload = entry["payload"] if entry else None
     if payload is None or (explicit_key and payload.get("idempotency_key") != explicit_key):
         return None
@@ -1159,6 +1203,13 @@ def _derive_default_idempotency_key(
     content-addressed blob sha -- both deterministic for a given brief -- so the
     brief participates in the key without re-reading the file.
     """
+    if "routing" in payload:
+        # Routing depends on the full intent, QA attestation and destination.
+        # Keep all stable inputs for routed launches and leave old keys stable.
+        canonical = {key: value for key, value in payload.items() if key != "request_id"}
+        return hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()[:32]
     spec_ids = payload.get("spec_ids") or (
         [payload["spec_id"]] if payload.get("spec_id") else []
     )
@@ -1190,6 +1241,11 @@ def _derive_default_idempotency_key(
 def spawn(args: argparse.Namespace) -> int:
     """Spawn directly through chat_streamd."""
     from _shared.spawn_objective import resolve_objective
+    try:
+        routing = model_routing_cli.intent(args)
+    except ValueError as exc:
+        print(f"agent-orch spawn: validation failed: {exc}", file=sys.stderr)
+        return 2
     # The daemon derives an omitted objective from the brief.
     objective = getattr(args, "objective", None)
     config = load_config()
@@ -1292,15 +1348,17 @@ def spawn(args: argparse.Namespace) -> int:
         "requested_model": model,
         "requested_effort": effort,
     }
-    if not handoff and not provider:
-        print("agent-orch spawn: validation failed: --provider is required unless --handoff is used", file=sys.stderr)
+    if routing is None and not handoff and not provider:
+        print("agent-orch spawn: validation failed: --provider is required unless --handoff or --complexity is used", file=sys.stderr)
         return 2
     if model is not None and provider is not None and provider not in {"claude", "codex", "gemini", "cursor"}:
         print("agent-orch spawn: validation failed: --model requires --provider claude, codex, gemini or cursor", file=sys.stderr)
         return 2
+    explicit_key = getattr(args, "idempotency_key", None)
+    explicit_request_id = getattr(args, "request_id", None)
     stored_entry = (
         _stored_handoff_entry(config, handoff_from_stream_id)
-        if handoff and handoff_from_stream_id and not scheduled else None
+        if handoff and handoff_from_stream_id and routing is None and not scheduled else None
     )
     stored_handoff = None
     changed_from_key = None
@@ -1323,7 +1381,10 @@ def spawn(args: argparse.Namespace) -> int:
             # A different request is sent under its own key. The daemon admits
             # it only while no earlier attempt claimed this source generation.
             changed_from_key = stored_key
-    if stored_handoff is not None:
+    if routing is not None and handoff_from_stream_id and not scheduled and not getattr(args, "dry_run", False):
+        stored_handoff = _stored_handoff_request(
+            config, handoff_from_stream_id, explicit_key or explicit_request_id, routed=True)
+    if stored_handoff is not None and routing is None:
         # Retry of this seat's own handoff: resend the exact stored request. A
         # retired source cannot read the fleet, and needs only its receipt.
         payload = {**stored_handoff, "request_id": getattr(args, "request_id", None) or f"spawn-{uuid.uuid4()}"}
@@ -1343,7 +1404,22 @@ def spawn(args: argparse.Namespace) -> int:
         _print_response(_public_session_reply(response))
         return 0 if response.get("type") == "spawn.ok" and response.get("ok") is not False else 1
     try:
-        if handoff:
+        if routing is not None:
+            if handoff and not handoff_from_stream_id:
+                raise SpawnProfileError("handoff_source_unknown", "retiring stream id is unavailable")
+            if getattr(args, "dry_run", False):
+                if scheduled:
+                    try:
+                        _resolve_schedule_fire_time(args)
+                    except ValueError as exc:
+                        print(f"agent-orch spawn: validation failed: {exc}", file=sys.stderr)
+                        return 2
+                return model_routing_cli.preview_intent(
+                    config, args, routing, host=host, handoff_from=handoff_from_stream_id)
+            resolved_spawn = {"routing": routing}
+            if not handoff and args.role == "nexus" and "nexus_name" in routing.get("assignment", {}):
+                resolved_spawn["session_name"] = routing["assignment"]["nexus_name"]
+        elif handoff:
             if not handoff_from_stream_id:
                 raise SpawnProfileError("handoff_source_unknown", "retiring stream id is unavailable")
             source_row = _handoff_source_row(
@@ -1396,7 +1472,7 @@ def spawn(args: argparse.Namespace) -> int:
         print(f"agent-orch spawn: handoff lookup failed: {exc}", file=sys.stderr)
         return 5
     requested_role = getattr(args, "role", None)
-    resolved_role = resolved_spawn.get("role") if handoff else requested_role
+    resolved_role = resolved_spawn.get("role") if handoff and routing is None else requested_role
     role_source = None
     loaded_baseline = None
     if resolved_role is not None:
@@ -1428,7 +1504,6 @@ def spawn(args: argparse.Namespace) -> int:
             "no_watch": bool(getattr(args, "no_watch", False)),
             "request_id": getattr(args, "request_id", None) or str(uuid.uuid4()),
             "fires_at_utc": fires_at_utc,
-            "provider": resolved_spawn["provider"],
             "target_host": host,
             "role": resolved_role,
             "visibility": visibility,
@@ -1442,11 +1517,13 @@ def spawn(args: argparse.Namespace) -> int:
         payload.update(_question_guard_fields(args))
         # Presence is part of the audit truth: JSON null means the caller omitted
         # that override, while the resolved tuple below records what will launch.
-        payload.update(requested_spawn_tuple)
+        if routing is None:
+            payload.update(requested_spawn_tuple)
         if handoff_from_stream_id is not None:
             payload["handoff_from_stream_id"] = handoff_from_stream_id
-        if not handoff:
+        if not handoff or routing is not None:
             payload["phase"] = args.phase
+        if not handoff:
             if parent is not None:
                 payload["parent_stream_id"] = parent
             if getattr(args, "reparent_children", None) is False:
@@ -1495,9 +1572,15 @@ def spawn(args: argparse.Namespace) -> int:
             )
         _print_response(_public_session_reply(response))
         return 0 if _schedule_ok(response) else 1
-    initial_prompt_payload, prompt_exit = _capture_initial_prompt(
-        args, config, baseline_content=baseline_content,
-    )
+    prompt_options = {"baseline_content": baseline_content}
+    if routing is not None and stored_handoff is not None:
+        # A retired source can replay a receipt but cannot upload a new brief.
+        # Reuse only the content-addressed blob, then build the current intent
+        # so the daemon can reject changed inputs under the original key.
+        cached_sha = stored_handoff.get("initial_prompt_blob_sha")
+        if isinstance(cached_sha, str):
+            prompt_options["known_blob_sha"] = cached_sha
+    initial_prompt_payload, prompt_exit = _capture_initial_prompt(args, config, **prompt_options)
     if initial_prompt_payload is None:
         return prompt_exit
     payload: dict[str, object] = {
@@ -1506,7 +1589,6 @@ def spawn(args: argparse.Namespace) -> int:
         "objective": objective,
         "objective_supported": True,
         "no_watch": bool(getattr(args, "no_watch", False)),
-        "provider": resolved_spawn["provider"],
         "host": host,
         "role": resolved_role,
         "phase": args.phase,
@@ -1560,7 +1642,6 @@ def spawn(args: argparse.Namespace) -> int:
     )
     if resolved_self_close is not None:
         payload["self_close_on_completion"] = resolved_self_close
-    explicit_request_id = getattr(args, "request_id", None)
     payload["request_id"] = explicit_request_id or f"spawn-{uuid.uuid4()}"
     # Idempotency key precedence (the retry-dedup contract):
     #   1. explicit --idempotency-key wins;
@@ -1569,7 +1650,6 @@ def spawn(args: argparse.Namespace) -> int:
     #      volatile per-attempt request_id), so a cross-process retry of the same
     #      logical spawn carries the same key and the daemon returns the existing
     #      seat instead of minting a duplicate.
-    explicit_key = getattr(args, "idempotency_key", None)
     if explicit_key:
         payload["idempotency_key"] = explicit_key
     elif explicit_request_id:
@@ -1590,8 +1670,12 @@ def spawn(args: argparse.Namespace) -> int:
     # `spawn cancel <key>`.
     print(f"spawn key: {payload['idempotency_key']}", file=sys.stderr)
     if handoff and handoff_from_stream_id:
-        _store_handoff_request(config, handoff_from_stream_id, payload, handoff_intent)
-        written_entry = _stored_handoff_entry(config, handoff_from_stream_id)
+        if routing is None:
+            _store_handoff_request(config, handoff_from_stream_id, payload, handoff_intent)
+            written_entry = _stored_handoff_entry(config, handoff_from_stream_id)
+        elif (payload.get("initial_prompt_blob_sha")
+              and (stored_handoff or {}).get("idempotency_key") != payload["idempotency_key"]):
+            _store_handoff_request(config, handoff_from_stream_id, payload)
     try:
         response = asyncio.run(spawn_once(
             config,
@@ -1756,10 +1840,20 @@ def spawn_unfreeze(args: argparse.Namespace) -> int:
 
 
 def send(args: argparse.Namespace) -> int:
+    try:
+        routing = model_routing_cli.intent(args, qa_send=True)
+    except ValueError as exc:
+        print(f"agent-orch send: validation failed: {exc}", file=sys.stderr)
+        return 2
     alias = args.stream_id in ("assistant", ASSISTANT_ALIAS)
+    if routing is not None and alias:
+        print("agent-orch send: routed QA requires the reviewer's canonical stream ID", file=sys.stderr)
+        return 2
     if not alias and not _require_stream_id("send", args.stream_id):
         return 2
     config = load_config()
+    if routing is not None and getattr(args, "dry_run", False):
+        return model_routing_cli.preview_intent(config, args, routing, host=args.stream_id.split(":", 1)[0])
     from_stream_id = discover_leader_stream_id_short(config)
     if not from_stream_id:
         print("agent-orch send: validation failed: stream_id_unknown", file=sys.stderr)
@@ -1795,6 +1889,13 @@ def send(args: argparse.Namespace) -> int:
         "retry": bool(args.retry),
         "inbox": inbox_payload,
     }
+    if routing is not None:
+        request["routing"] = routing
+        logical_request = {key: value for key, value in request.items() if key != "retry"}
+        digest = hashlib.sha256(json.dumps(logical_request, sort_keys=True, separators=(",", ":")).encode())
+        request["request_id"] = f"send-qa-{digest.hexdigest()[:32]}"
+    if getattr(args, "request_id", None) is not None:
+        request["request_id"] = args.request_id
     timeout = float(getattr(args, "timeout", 30.0) or 30.0)
     try:
         response = asyncio.run(send_once(config, request, timeout=timeout))
@@ -4679,7 +4780,9 @@ def _merge_report_structured_flags(payload: dict[str, object], args: argparse.Na
     reviewed_scope = getattr(args, "qa_reviewed_scope", None)
     gate_evidence_digest = getattr(args, "qa_gate_evidence_digest", None)
     commission_msg_id = getattr(args, "qa_commission_msg_id", None)
-    qa_review_requested = reviewed_scope is not None or gate_evidence_digest is not None or commission_msg_id is not None
+    candidate = getattr(args, "qa_candidate_identity", None)
+    qa_review_requested = any(v is not None for v in (
+        reviewed_scope, gate_evidence_digest, commission_msg_id, candidate))
     attestation_stream_id = getattr(args, "qa_attestation_stream_id", None)
     attestation_report_id = getattr(args, "qa_attestation_report_id", None)
     violations: list[dict[str, object]] = []
@@ -4710,6 +4813,14 @@ def _merge_report_structured_flags(payload: dict[str, object], args: argparse.Na
             "detail": "--target-sha conflicts with target_sha in --result or --result-file",
         })
     if qa_review_requested:
+        if candidate is not None and (
+                not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", candidate)
+                or commission_msg_id is None
+                or (len(candidate) == 40 and candidate.lower() != str(target_sha).lower())):
+            violations.append({
+                "field": "qa_review.candidate_identity", "code": "invalid_value",
+                "detail": "Supply the target SHA or a 64-hex candidate digest and --qa-commission-msg-id",
+            })
         if commission_msg_id is not None and (type(commission_msg_id) is not int or commission_msg_id < 0):
             violations.append({
                 "field": "qa_review.commission_msg_id", "code": "invalid_value",
@@ -4767,7 +4878,7 @@ def _merge_report_structured_flags(payload: dict[str, object], args: argparse.Na
         payload["extras"] = {
             **(payload.get("extras") or {}),
             "qa_review": {
-                "candidate_identity": target_sha,
+                "candidate_identity": candidate or target_sha,
                 "reviewed_scope": reviewed_scope,
                 "gate_evidence_digest": gate_evidence_digest,
                 **({"commission_msg_id": commission_msg_id} if commission_msg_id is not None else {}),
@@ -6344,12 +6455,13 @@ def build_parser() -> argparse.ArgumentParser:
                               help="The option value whose choice permits this start.")
     spawn_parser.add_argument("--confirm-token", dest="question_confirm_token",
                               help="A unique chat reply that maps to --permit-option.")
-    spawn_parser.add_argument("--provider", help="Required except for --handoff, which inherits the retiring stream provider.")
+    spawn_parser.add_argument("--provider", help="Legacy provider (optional for --handoff), or an authorized routing override.")
     spawn_parser.add_argument(
         "--model",
         help="Per-spawn model override. Supports claude aliases and codex model ids.",
     )
     spawn_parser.add_argument("--effort", help="Per-spawn reasoning effort for Claude or Codex; defaults are resolved by the agent_orch profile.")
+    model_routing_cli.add_intent_flags(spawn_parser)
     spawn_parser.add_argument("--host")
     spawn_parser.add_argument("--qa-spec-id", type=_spec_id_arg)
     spawn_parser.add_argument("--qa-surface", help="Stable QA acceptance surface slug")
@@ -6591,7 +6703,7 @@ def build_parser() -> argparse.ArgumentParser:
                             help="24-hour wall time in the rule's zone")
         parser.add_argument("--tz", help="IANA zone (default America/Chicago)")
         parser.add_argument("--days", help="weekly only: comma list, e.g. mon,wed")
-        parser.add_argument("--provider", required=creating)
+        parser.add_argument("--provider", help="Legacy provider, or an authorized routing override.")
         parser.add_argument("--account", help="named provider account retained until fire")
         parser.add_argument("--model", help=None if creating else (
             "on another creator's rule (bound front desk only): accepted only when the new "
@@ -6600,6 +6712,10 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--host")
         parser.add_argument("--role")
         parser.add_argument("--phase")
+        parser.add_argument("--qa-spec-id", type=_spec_id_arg)
+        parser.add_argument("--qa-surface")
+        parser.add_argument("--qa-cycle", type=int)
+        model_routing_cli.add_intent_flags(parser)
         parser.add_argument("--visibility", choices=["default", "nested", "hidden"])
         parser.add_argument("--parent", help="assistant (default, resolved at fire time), none, or a stream id")
         parser.add_argument("--spec-id", type=_spec_id_arg, action="append", required=creating)
@@ -6677,9 +6793,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Retry the same msg_id after a previous not_landed or transport failure. "
-            "Each invocation, --retry included, sends a new request id, and msg_id alone "
-            "does not deduplicate, so a repeat can deliver again; reconcile an uncertain "
-            "result with its reconcile_command instead."
+            "Routed QA uses a stable request ID for the same commission. Legacy sends use a "
+            "new request ID unless --request-id is set. Reconcile uncertain results using "
+            "the reconcile_command."
         ),
     )
     send_parser.add_argument(
@@ -6693,6 +6809,12 @@ def build_parser() -> argparse.ArgumentParser:
     send_parser.add_argument("--qa-spec-id", type=_spec_id_arg)
     send_parser.add_argument("--qa-surface", help="Stable QA acceptance surface slug")
     send_parser.add_argument("--qa-cycle", type=int, help="Current diagnosis epoch; same-scope repair stays in this cycle, and only spec-issue diagnose advances it")
+    send_parser.add_argument("--request-id", type=model_routing_cli.nonblank,
+                             help="Reuse this ID to retry the same send.")
+    send_parser.add_argument("--provider", help="Authorized QA routing override.")
+    send_parser.add_argument("--model", help="Exact model for an authorized QA routing override.")
+    send_parser.add_argument("--effort", help="Effort for an authorized QA routing override.")
+    model_routing_cli.add_intent_flags(send_parser)
     send_parser.add_argument(
         "stream_id",
         help=f"<host>:<session> stream id, or literal {ASSISTANT_ALIAS} for the assistant's current binding (resolved per attempt; a repeat can duplicate earlier work at the same seat, and after a seat move it can reach the new seat; reconcile an uncertain result at its physical target)",
@@ -7111,6 +7233,8 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             advice_parser.add_argument("--ruling-request-id", required=True)
         advice_parser.set_defaults(func=assistant_advice, advice_action=action)
+
+    model_routing_cli.register(subparsers)
 
     from . import account_cli
     account_cli.register(subparsers)
@@ -7768,6 +7892,7 @@ def build_parser() -> argparse.ArgumentParser:
     report_parser.add_argument("--completion-kind", choices=["implementation_ready", "tracked", "seat_only"])
     report_parser.add_argument("--qa-verdict", choices=["accept", "reject"])
     report_parser.add_argument("--target-sha", help="Full 40-hex reviewed candidate SHA; with QA review flags, copied exactly to extras.qa_review.candidate_identity")
+    report_parser.add_argument("--qa-candidate-identity", help="Typed QA candidate SHA or 64-hex digest. Defaults to --target-sha.")
     report_parser.add_argument("--qa-reviewed-scope", help="Reviewer-supplied nonempty acceptance scope; requires --target-sha and --qa-gate-evidence-digest")
     report_parser.add_argument("--qa-gate-evidence-digest", help="Reviewer-supplied lowercase 64-hex SHA-256 of gate/review evidence; requires --target-sha and --qa-reviewed-scope")
     report_parser.add_argument("--qa-commission-msg-id", type=int, help="Exact typed QA commission message id (0 for spawn, the send id for repair); requires all QA review evidence flags")
