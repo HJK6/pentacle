@@ -4701,7 +4701,9 @@ def _merge_report_structured_flags(payload: dict[str, object], args: argparse.Na
     reviewed_scope = getattr(args, "qa_reviewed_scope", None)
     gate_evidence_digest = getattr(args, "qa_gate_evidence_digest", None)
     commission_msg_id = getattr(args, "qa_commission_msg_id", None)
-    qa_review_requested = reviewed_scope is not None or gate_evidence_digest is not None or commission_msg_id is not None
+    candidate = getattr(args, "qa_candidate_identity", None)
+    qa_review_requested = any(v is not None for v in (
+        reviewed_scope, gate_evidence_digest, commission_msg_id, candidate))
     attestation_stream_id = getattr(args, "qa_attestation_stream_id", None)
     attestation_report_id = getattr(args, "qa_attestation_report_id", None)
     violations: list[dict[str, object]] = []
@@ -4732,6 +4734,14 @@ def _merge_report_structured_flags(payload: dict[str, object], args: argparse.Na
             "detail": "--target-sha conflicts with target_sha in --result or --result-file",
         })
     if qa_review_requested:
+        if candidate is not None and (
+                not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", candidate)
+                or commission_msg_id is None
+                or (len(candidate) == 40 and candidate.lower() != str(target_sha).lower())):
+            violations.append({
+                "field": "qa_review.candidate_identity", "code": "invalid_value",
+                "detail": "Supply the target SHA or a 64-hex candidate digest and --qa-commission-msg-id",
+            })
         if commission_msg_id is not None and (type(commission_msg_id) is not int or commission_msg_id < 0):
             violations.append({
                 "field": "qa_review.commission_msg_id", "code": "invalid_value",
@@ -4789,7 +4799,7 @@ def _merge_report_structured_flags(payload: dict[str, object], args: argparse.Na
         payload["extras"] = {
             **(payload.get("extras") or {}),
             "qa_review": {
-                "candidate_identity": target_sha,
+                "candidate_identity": candidate or target_sha,
                 "reviewed_scope": reviewed_scope,
                 "gate_evidence_digest": gate_evidence_digest,
                 **({"commission_msg_id": commission_msg_id} if commission_msg_id is not None else {}),
@@ -7803,6 +7813,7 @@ def build_parser() -> argparse.ArgumentParser:
     report_parser.add_argument("--completion-kind", choices=["implementation_ready", "tracked", "seat_only"])
     report_parser.add_argument("--qa-verdict", choices=["accept", "reject"])
     report_parser.add_argument("--target-sha", help="Full 40-hex reviewed candidate SHA; with QA review flags, copied exactly to extras.qa_review.candidate_identity")
+    report_parser.add_argument("--qa-candidate-identity", help="Typed QA candidate SHA or 64-hex digest. Defaults to --target-sha.")
     report_parser.add_argument("--qa-reviewed-scope", help="Reviewer-supplied nonempty acceptance scope; requires --target-sha and --qa-gate-evidence-digest")
     report_parser.add_argument("--qa-gate-evidence-digest", help="Reviewer-supplied lowercase 64-hex SHA-256 of gate/review evidence; requires --target-sha and --qa-reviewed-scope")
     report_parser.add_argument("--qa-commission-msg-id", type=int, help="Exact typed QA commission message id (0 for spawn, the send id for repair); requires all QA review evidence flags")

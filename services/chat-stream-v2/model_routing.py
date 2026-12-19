@@ -1,0 +1,333 @@
+"""Daemon-owned context for routing decisions. Never trust computed wire facts."""
+from __future__ import annotations
+
+import json
+import time
+import uuid
+
+from _shared.spawn_profiles import catalog, resolve_spawn, SpawnProfileError
+from account_store import transaction
+import model_routing_policy as policy
+import model_routing_qa as qa
+import model_routing_schedule as schedules
+import model_routing_store as db
+import model_routing_rpc as rpc
+import qa_dispatch
+from sessions import VerbError
+from store_qa import QaError
+from store_specs import effective_assignment, session_row_conn
+
+PAIR = ("provider", "model", "effort")
+TUPLE_FIELDS = {*PAIR, "schema", "spawn_profile", "catalog_version", "resolution_source",
+                "requested_provider", "requested_model", "requested_effort"}
+INTENT = {"version", "complexity", "risk", "expected_revision", "override", "candidate", "producers"}
+WORK = ("role", "phase", "parent_stream_id", "spec_id", "spec_ids", "assigned_spec_id",
+        "handoff", "handoff_from_stream_id", "resume_session_id", *qa_dispatch.FIELDS)
+
+
+def _tuple(row):
+    return {"provider": row.get("provider"), "model": row.get("effective_model"),
+            "effort": row.get("effective_effort")}
+
+
+def _intent(value, active):
+    if (not isinstance(value, dict) or value.keys() - INTENT or type(value.get("version")) is not int
+            or value["version"] != 1 or "complexity" not in value):
+        raise VerbError("routing_intent_invalid", "Provide v1 complexity: routine, medium, high or very_high")
+    if "expected_revision" in value and (
+            type(value["expected_revision"]) is not int or value["expected_revision"] != active["revision"]):
+        raise VerbError("routing_revision_conflict", "Refresh the routing preview", revision=active["revision"])
+    if "override" in value:
+        if not isinstance(value["override"], dict):
+            raise VerbError("routing_override_invalid", "Declare a model exception with an authority reference")
+        for key in ("reason", "authority_ref"):
+            rpc.audit_text(value["override"].get(key))
+    return value
+
+
+def _role(msg, source, front_desk):
+    role = msg.get("role") or (source or {}).get("role") or "worker"
+    if qa_dispatch.classified(msg, {"role": role, "phase": msg.get("phase")}):
+        if role not in ("worker", "qa", "reviewer-advisory") or front_desk:
+            raise VerbError("routing_role_conflict", "Issue QA to a reviewer or general seat")
+        return "qa"
+    if front_desk:
+        return "front_desk"
+    if msg.get("_advisor_session") is True:
+        return "advisor"
+    if role in ("worker", "planner", "lead", "evaluator", "nexus"):
+        return "coordinator" if role == "nexus" else role
+    raise VerbError("routing_role_unknown", "Choose a supported role or verify the work function")
+
+
+def _context(conn, msg, intent, host, spec, role, caller, can_override):
+    context = dict(role=role, phase=msg.get("phase") or None, complexity=intent["complexity"],
+                   risk=intent.get("risk", "normal"), host=host, spec_id=spec,
+                   caller_stream_id=caller.get("stream_id"), caller_generation=caller.get("session_generation"),
+                   caller_provider=caller.get("provider"), caller_model=caller.get("effective_model"),
+                   override=intent.get("override"), authorized_override=can_override, now=time.time())
+    if role == "qa":
+        context["phase"] = msg.get("phase") or "qa"
+        origin = qa.origin(conn, msg, caller)
+        if spec and origin["spec_id"] != spec:
+            raise VerbError("routing_qa_spec_conflict", "The assignment and reviewed spec must match")
+        context.update({k: origin[k] for k in ("spec_id", "producer_providers", "producer_complexity")})
+        return context, origin
+    if "producers" in intent or "candidate" in intent:
+        raise VerbError("routing_review_required", "Use a typed QA commission for a review candidate")
+    return context, {}
+
+
+def _decision(active, context, origin, identifier, *, retained=None):
+    cat = catalog()
+    if retained is not None:
+        outcome = policy.check_retained(active["policy"], context, cat, **retained)
+    else:
+        outcome = policy.resolve(active["policy"], context, cat)
+    chosen = {k: outcome[k] for k in PAIR}
+    actual = resolve_spawn(**chosen, host=context["host"])
+    if any(actual[k] != chosen[k] for k in PAIR):
+        raise VerbError("routing_catalog_changed", "Refresh the model and destination catalog")
+    receipt = {k: context.get(k) for k in (
+        "host", "role", "phase", "spec_id", "caller_stream_id", "caller_generation",
+        "caller_provider", "caller_model", "risk")}
+    receipt.update({k: origin[k] for k in (
+        "producers", "candidate", "producer_providers", "surface", "cycle") if k in origin})
+    if context.get("override"):
+        receipt["exception"] = {k: rpc.audit_text(context["override"][k]) for k in ("reason", "authority_ref")}
+    return dict(receipt, **outcome, declared_complexity=context["complexity"], revision=active["revision"],
+                decision_id=identifier, catalog_version=cat.get("catalog_version"), outcome="selected")
+
+
+def _handoff(conn, msg, caller, privileged):
+    source_id = msg.get("handoff_from_stream_id")
+    if not isinstance(source_id, str) or ":" not in source_id:
+        raise VerbError("routing_handoff_source", "An open predecessor is required")
+    source = session_row_conn(conn, *source_id.split(":", 1))
+    if not source or source["status"] != "open" or not source["session_generation"]:
+        raise VerbError("routing_handoff_source", "Refresh the source generation")
+    if not privileged and caller.get("stream_id") != source_id:
+        raise VerbError("routing_handoff_owner", "The retiring seat or bound desk must classify the handoff")
+    prior = db.for_session(conn, source_id, source["session_generation"])
+    saved = qa.handoff_intent(conn, source)
+    if saved:
+        if any(k in msg and msg[k] != saved[k] for k in (*qa_dispatch.FIELDS, "phase")):
+            raise VerbError("routing_qa_handoff_conflict", "Keep the same open review")
+        supplied = msg.get("routing", {})
+        if not isinstance(supplied, dict) or any(k in supplied and supplied[k] != saved["routing"][k]
+                                                  for k in ("candidate", "producers")):
+            raise VerbError("routing_qa_handoff_conflict", "Keep the same candidate and producers")
+        msg = {**msg, **saved, "routing": {**saved["routing"], **supplied}}
+    elif "routing" not in msg and prior and prior.get("declared_complexity"):
+        msg = {**msg, "routing": {"version": 1, "complexity": prior["declared_complexity"], "risk": prior["risk"]}}
+    return {**msg, "_routing_qa_predecessor": {"stream_id": source_id, "generation": source["session_generation"]}}, source
+
+
+def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approved=None):
+    host, schedule = options["host"], options.get("schedule")
+    auth = wire.get("_auth_context") or {}
+    caller = rpc.actor(conn, auth)
+    desk = rpc.is_desk(conn, caller)
+    privileged = rpc.direct(auth) or desk
+    can_override = desk or (rpc.direct(auth) and not schedule)
+    key = wire.get("idempotency_key") or wire.get("request_id")
+    dispatch = schedules.schedule_dispatch(conn, wire, host, recheck=recheck)
+    if dispatch:
+        if not dispatch.get("routing") or not dispatch["owner"]:
+            raise VerbError("model_routing_schedule_intent", "Reclassify the pending schedule before dispatch")
+        caller = dispatch["owner"]
+        can_override = bool(dispatch.get("pin_actor"))
+    elif str(key).startswith("schedule:"):
+        raise VerbError("model_routing_schedule_proof", "Only the scheduler can use this key")
+    elif schedule and wire.get("_routing_schedule_owner"):
+        owner = wire["_routing_schedule_owner"]
+        caller = schedules._current_seat(conn, owner) if owner["kind"] == "seat" else owner
+    if caller.get("routing_integrity") == "mismatch":
+        raise VerbError("routing_actor_mismatch", "Repair the caller's launch identity")
+    if wire.get("command"):
+        raise VerbError("routing_command_forbidden", "Use the managed provider launcher")
+    if wire.get("coordination_only") is not None:
+        qa.check_coordination(conn, wire, caller)
+    msg, source = wire, None
+    if wire.get("handoff"):
+        msg, source = _handoff(conn, wire, caller, privileged)
+    role = _role(msg, source, options.get("front_desk"))
+    manual = rpc.direct(auth) and not any(wire.get(k) for k in WORK)
+    if "routing" in msg:
+        if TUPLE_FIELDS.intersection(wire):
+            raise VerbError("routing_tuple_conflict", "Omit prefilled model fields and send one intent")
+        intent = _intent(msg["routing"], settings)
+    elif manual or settings["mode"] == "compare":
+        intent = {"version": 1, "complexity": "medium"}
+    else:
+        raise VerbError("routing_intent_required", "Supply the work complexity with the upgraded client")
+    context, origin = _context(conn, msg, intent, host, options.get("spec_id"), role, caller, can_override)
+    scope = db.scope(dict(stream_id=context["caller_stream_id"], generation=context["caller_generation"],
+                          role=role, host=host, spec_id=context["spec_id"], spawn_key=key,
+                          expected_revision=settings["revision"]))
+    grant = approved or db.approval(conn, scope, time.time())
+    if grant:
+        context["approved_tuple"] = grant
+    receipt = _decision(settings, context, origin, identifier)
+    if receipt["desk_approval_required"]:
+        receipt["approval_id"] = scope
+    if source:
+        receipt["predecessor"] = msg["_routing_qa_predecessor"]
+    chosen = {k: receipt[k] for k in PAIR}
+    if settings["mode"] == "compare":
+        return {**wire, "_model_routing": dict(receipt, outcome="comparison")}
+    if "routing" not in msg and any(wire.get(k) != chosen[k] for k in PAIR):
+        raise VerbError("routing_tuple_conflict", "Use the expected route or confirm an exception", expected=chosen)
+    return {**msg, **chosen, "_model_routing": receipt, "_routing_qa_resolution": receipt}
+
+
+def _translated(exc):
+    return VerbError(exc.code, str(exc), **getattr(exc, "extra", {}))
+
+
+ERRORS = (VerbError, QaError, policy.RoutingError, SpawnProfileError)
+
+
+async def prepare(ctl, msg, host, *, schedule=False, binding=None, front_desk=False, continuity=False):
+    options = dict(host=host, spec_id=effective_assignment(binding or msg), schedule=schedule, front_desk=front_desk)
+    identifier = uuid.uuid4().hex
+
+    def read(conn):
+        active = db.current(conn)
+        mode, revision = active["mode"], active["revision"]
+        manual_local = (msg.get("provider") in ("cursor", "gemini") and host == ctl.sessions.local_host
+                        and rpc.direct(msg.get("_auth_context") or {}) and not any(msg.get(k) for k in WORK))
+        if continuity or manual_local:
+            if "routing" in msg:
+                raise VerbError("routing_continuity_conflict", "Retain the original launch identity")
+            return {**msg, "_routing_continuity": True, "_routing_wire": msg}
+        if mode == "off" and "routing" not in msg:
+            return msg
+        try:
+            if mode != "enforce" and "routing" in msg:
+                raise VerbError("routing_inactive", "Use preview until model routing is enabled")
+            routed = _resolve(conn, msg, active, options, identifier)
+        except ERRORS as exc:
+            auth = msg.get("_auth_context") or {}
+            failure = dict(decision_id=identifier, revision=revision, error_code=exc.code, host=host,
+                           caller_stream_id=auth.get("stream_id"), caller_generation=auth.get("session_generation"),
+                           outcome="refused")
+            if mode == "compare" and "routing" not in msg:
+                return {**msg, "_model_routing": dict(failure, outcome="comparison"), "_routing_wire": msg}
+            if not schedule:
+                with transaction(conn):
+                    db.record(conn, failure)
+            error = _translated(exc)
+            error.extra.update(decision_id=identifier, revision=revision)
+            raise error from None
+        return {**routed, "_routing_wire": msg, "_routing_options": options}
+
+    return await ctl.store.submit(read)
+
+
+def _check(conn, msg, row, *, consume=False, delivery=False):
+    receipt = msg.get("_model_routing")
+    if not receipt or receipt["outcome"] == "comparison":
+        if not msg.get("_routing_continuity") and db.mode(conn) == "enforce":
+            raise VerbError("routing_revision_conflict", "Routing was enabled during admission. Retry with intent")
+        return
+    current = db.current(conn)
+    if current["revision"] != receipt["revision"] or current["mode"] != "enforce":
+        raise VerbError("routing_revision_conflict", "Policy changed before launch. Refresh the request")
+    chosen = {k: receipt[k] for k in PAIR}
+    approved = chosen if delivery and receipt.get("approval_id") else None
+    try:
+        checked = _resolve(conn, msg["_routing_wire"], current, msg["_routing_options"], receipt["decision_id"],
+                           recheck=True, approved=approved)["_model_routing"]
+    except ERRORS as exc:
+        raise _translated(exc) from None
+    if checked != receipt:
+        raise VerbError("routing_context_changed", "The actor, grants, catalog or producers changed")
+    if _tuple(row) != chosen or row.get("routing_integrity") == "mismatch":
+        raise VerbError("routing_identity_mismatch", "The launch tuple differs from the authorized decision")
+    if receipt.get("role") == "qa":
+        try:
+            qa.independent(conn, row, receipt, predecessor=msg.get("_routing_qa_predecessor") or msg.get("_routing_qa_handoff"))
+        except QaError as exc:
+            raise _translated(exc) from None
+    if consume and receipt.get("approval_id"):
+        db.consume(conn, receipt["approval_id"], receipt["decision_id"])
+
+
+def admission(msg, row, previous):
+    def commit(conn):
+        _check(conn, msg, row)
+        if previous:
+            previous(conn)
+        receipt = msg.get("_model_routing")
+        if receipt:
+            db.record(conn, dict(receipt, stream_id=row["stream_id"], generation=row["session_generation"]),
+                      row["stream_id"], row["session_generation"])
+    return commit
+
+
+async def effect(ctl, msg, row, *, delivery=False):
+    def authorize(conn):
+        with transaction(conn):
+            _check(conn, msg, row, consume=not delivery, delivery=delivery)
+            receipt = msg.get("_model_routing")
+            if not receipt:
+                return
+            stored = db.for_session(conn, row["stream_id"], row["session_generation"])
+            if not stored or stored["decision_id"] != receipt["decision_id"]:
+                raise VerbError("routing_decision_stale", "Unverified launch generation")
+            if receipt["outcome"] != "comparison":
+                if stored["outcome"] != ("dispatched" if delivery else "selected"):
+                    raise VerbError("routing_decision_used", "Reconcile the prior launch before retrying")
+                stored["outcome"] = "delivering" if delivery else "dispatched"
+                db.update(conn, stored)
+    await ctl.store.submit(authorize)
+
+
+async def accepted(ctl, msg, row):
+    def record(conn):
+        with transaction(conn):
+            receipt = msg.get("_model_routing")
+            if receipt:
+                latest = session_row_conn(conn, *row["stream_id"].split(":", 1))
+                if not latest or latest.get("session_generation") != row["session_generation"]:
+                    raise VerbError("routing_generation_stale", "Refresh the launch generation")
+                if receipt["outcome"] != "comparison":
+                    _check(conn, msg, latest, delivery=True)
+                binding = latest.get("account_binding") or {}
+                stored = dict(receipt, stream_id=row["stream_id"], generation=row["session_generation"],
+                              actual=_tuple(latest), account={k: binding[k] for k in (
+                                  "alias", "pool_id", "revision", "generation") if k in binding})
+                if stored["outcome"] != "comparison":
+                    stored["outcome"] = "accepted"
+                db.update(conn, stored)
+            try:
+                qa.record(conn, row, msg)
+            except QaError as exc:
+                raise _translated(exc) from None
+            return stored if receipt else None
+    return await ctl.store.submit(record)
+
+
+def check_reviewer(conn, msg, row, actor, *, repair=False):
+    active = db.current(conn)
+    if active["mode"] != "enforce":
+        return None
+    try:
+        intent = _intent(msg.get("routing"), active)
+        context, origin = _context(conn, msg, intent, row["host"], msg.get("qa_spec_id"), "qa", actor,
+                                   rpc.is_desk(conn, actor) or rpc.direct(msg.get("_auth_context") or {}))
+        identifier = db.digest([msg.get("request_id"), row["stream_id"], row["session_generation"],
+                                active["revision"], origin["candidate"]])
+        receipt = _decision(active, context, origin, identifier, retained=_tuple(row) if repair else None)
+        if row.get("routing_integrity") == "mismatch" or _tuple(row) != {k: receipt[k] for k in PAIR}:
+            raise VerbError("routing_reviewer_mismatch", "Commission an eligible independent reviewer")
+        stored = dict(receipt, stream_id=row["stream_id"], generation=row["session_generation"])
+        prior = conn.execute("SELECT receipt FROM routing_decisions WHERE decision_id=?", (identifier,)).fetchone()
+        if not prior:
+            db.record(conn, stored)
+        elif json.loads(prior[0]) != stored:
+            raise VerbError("routing_context_changed", "Refresh the reviewer decision")
+        return stored
+    except ERRORS as exc:
+        raise _translated(exc) from None

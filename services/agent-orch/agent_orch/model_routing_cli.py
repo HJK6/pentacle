@@ -163,7 +163,7 @@ def _call(config, payload: dict, timeout: float) -> int:
         _print_response(response)
         print(f"agent-orch model-routing: {message}", file=sys.stderr)
         return exit_code
-    if payload["action"] in {"publish", "rollback", "approve"}:
+    if payload["action"] in {"publish", "rollback", "approve", "qa_attest_legacy"}:
         response.setdefault("request_id", payload["request_id"])
     _print_response(response)
     return 0 if response.get("type") == "model_routing.ok" and response.get("ok") is not False else 1
@@ -201,7 +201,7 @@ def _execute(args: argparse.Namespace) -> int:
     from .config import load_config
 
     fields = vars(args)
-    action = args.routing_action
+    action = args.routing_action.replace("-", "_")
     payload = {"action": action}
     for key in ("expected_revision", "target_revision", "mode", "reason", "request_id",
                 "decision_id", "confirm_policy", "provider", "model", "effort",
@@ -234,6 +234,16 @@ def _execute(args: argparse.Namespace) -> int:
                     raise ValueError("single-case flags require --complexity")
                 case.setdefault("role", "worker")
                 payload["cases"] = [case]
+        elif action == "qa_attest_legacy":
+            producers = [dict(stream_id=s, generation=g) for s, g in args.producer]
+            payload.update(phase=args.phase, qa_spec_id=args.qa_spec_id, qa_surface=args.qa_surface,
+                           qa_cycle=args.qa_cycle, evidence_ref=args.evidence_ref,
+                           routing=dict(version=1, candidate=args.review_candidate, producers=producers))
+            if args.external_packets_file:
+                packets = _read_json(args.external_packets_file)
+                if not isinstance(packets, list):
+                    raise ValueError("external packets must be a JSON array")
+                payload["external_packets"] = packets
         elif action == "approve":
             payload.update(host=args.host, spec_id=args.spec_id, role=args.role)
     except (OSError, ValueError) as exc:
@@ -254,12 +264,23 @@ def register(subparsers) -> None:
         ("history", "Show policy revision history."),
         ("rollback", "Restore a previous snapshot as a new revision."),
         ("decision", "Look up a saved routing decision."),
+        ("qa-attest-legacy", "Confirm the contributors to a legacy review candidate."),
         ("approve", "Record authority for a desk-required model on one spawn."),
     ):
         command = commands.add_parser(action, help=help_text)
         command.add_argument("--timeout", type=_timeout, default=30.0)
         command.set_defaults(func=_execute)
-        if action in {"publish", "rollback", "approve"}:
+        if action == "qa-attest-legacy":
+            action = "qa_attest_legacy"
+            command.add_argument("--qa-spec-id", type=_spec_id_arg, required=True)
+            command.add_argument("--qa-surface", type=nonblank, required=True)
+            command.add_argument("--qa-cycle", type=_positive_int_arg, required=True)
+            command.add_argument("--phase", choices=("spec", "qa"), required=True)
+            command.add_argument("--review-candidate", type=_candidate, required=True)
+            command.add_argument("--producer", action="append", type=_producer, required=True)
+            command.add_argument("--evidence-ref", type=nonblank, required=True)
+            command.add_argument("--external-packets-file", type=Path)
+        if action in {"publish", "rollback", "approve", "qa_attest_legacy"}:
             command.add_argument("--expected-revision", required=True, type=_revision)
             command.add_argument("--reason", required=True, type=nonblank)
             command.add_argument("--request-id", type=nonblank, help="Reuse this ID to retry the same mutation.")

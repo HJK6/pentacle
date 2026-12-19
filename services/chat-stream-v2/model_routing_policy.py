@@ -65,7 +65,7 @@ def _efforts(catalog, provider, model):
     if not isinstance(entry, dict) or entry.get("spawnable") is False:
         return ()
     efforts = entry.get("efforts")
-    return efforts if isinstance(efforts, list) and all(_text(effort) for effort in efforts) else ()
+    return efforts if isinstance(efforts, (list, tuple)) and all(_text(effort) for effort in efforts) else ()
 
 
 def _advertised(availability, provider, model):

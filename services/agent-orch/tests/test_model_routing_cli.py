@@ -367,3 +367,12 @@ def test_policy_rpc_cannot_fall_back_to_operator_for_a_seat(monkeypatch, tmp_pat
     assert cli.main(["model-routing", "get"]) == 66
     assert socket.raw == []
     assert json.loads(capsys.readouterr().out)["error_code"] == "auth_failed"
+
+
+def test_legacy_attestation_requires_explicit_evidence(calls):
+    assert cli.main(["model-routing", "qa-attest-legacy", *QA_FIELDS, *QA_ORIGIN, "--phase", "qa",
+                     "--expected-revision", "1", "--reason", "Verified work", "--evidence-ref", "b"*64]) == 0
+    [request] = calls
+    assert request["action"] == "qa_attest_legacy" and request["expected_revision"] == 1
+    assert request["routing"] == dict(version=1, candidate=CANDIDATE,
+                                      producers=[dict(stream_id="node-a:builder", generation="g1")])

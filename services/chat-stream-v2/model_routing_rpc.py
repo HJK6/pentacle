@@ -1,0 +1,187 @@
+"""Authenticated Model routing Settings operations on the daemon Store writer."""
+from __future__ import annotations
+
+import json
+import math
+import time
+import uuid
+
+from _shared.spawn_profiles import catalog
+from account_pool_control import operator
+from account_store import transaction
+import model_routing_policy as policy
+import model_routing_store as db
+from sessions import VerbError
+from store_assistant_binding import _seat_conn
+import store_lifecycle_authority as authority
+from store_qa import QaError
+
+
+def direct(auth):
+    return (operator(auth) and not any(auth.get(k) for k in (
+        "scoped_principal", "token_verified", "stream_id", "service_authenticated", "dot_principal")))
+
+
+def is_desk(conn, row):
+    return bool(row and authority.configured(conn)
+                and authority.holder_is(conn, row.get("stream_id"), row.get("session_generation")))
+
+
+def actor(conn, auth):
+    if direct(auth):
+        return {"kind": "operator"}
+    if auth.get("token_verified") is True and auth.get("session_generation"):
+        stream = auth.get("stream_id")
+        row = _seat_conn(conn, stream)
+        if row and row["status"] == "open" and row["session_generation"] == auth["session_generation"]:
+            return {**row, "stream_id": stream, "kind": "seat"}
+        raise VerbError("routing_actor_stale", "Refresh the caller generation")
+    if auth.get("service_authenticated") and auth.get("service_actor"):
+        return {"kind": "service", "service_actor": auth["service_actor"]}
+    raise VerbError("routing_unauthorized", "Use a current seat or direct operator connection")
+
+
+def audit_text(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 512:
+        raise VerbError("routing_reason_required", "Provide a short reason or authority reference")
+    import re
+    if re.search(r"(?i)(?:password|secret|token|bearer|api.key)\s*[:= ]|(?:^|\s)(?:~/|/|[a-z]:\\)", value):
+        raise VerbError("routing_private_text", "Omit private paths and credentials")
+    return authority.scrub(value, 512)
+
+
+def _proposed(msg, active, cat):
+    if "target_revision" in msg:
+        raise VerbError("routing_invalid_snapshot", "Select a saved snapshot or a draft")
+    mode = msg.get("mode", active["mode"])
+    if mode not in ("off", "compare", "enforce"):
+        raise VerbError("routing_invalid_mode", "Choose off, compare or enforce")
+    draft = msg.get("policy", active["policy"])
+    if draft is None:
+        raise VerbError("routing_no_policy", "Provide a complete policy")
+    return {"mode": mode, "policy": policy.validate_policy(draft, cat)}
+
+
+def _snapshot(conn, msg, active, cat):
+    if "target_revision" in msg:
+        number = msg["target_revision"]
+        if type(number) is not int or "policy" in msg or "mode" in msg:
+            raise VerbError("routing_invalid_snapshot", "Provide only the prior revision")
+        msg = db.current(conn, number)
+    return _proposed(msg, active, cat)
+
+
+def _preview(snapshot, context, cat):
+    identifier = uuid.uuid4().hex
+    if snapshot["policy"] is None:
+        return dict(decision_id=identifier, error_code="routing_no_policy")
+    try:
+        # Simulated actors and approvals have no authority outside this pure call.
+        outcome = policy.resolve(snapshot["policy"], {**context, "now": time.time()}, cat)
+        return dict(outcome, decision_id=identifier)
+    except policy.RoutingError as exc:
+        return dict(decision_id=identifier, error_code=exc.code, error=str(exc))
+
+
+def _approve(conn, msg, active, who, reason, cat):
+    fields = ("stream_id", "generation", "host", "spec_id", "role", "spawn_key", "provider", "model", "effort")
+    if not all(isinstance(msg.get(k), str) and msg[k].strip() == msg[k] and msg[k] for k in fields):
+        raise VerbError("routing_approval_invalid", "Bind one complete work request and tuple")
+    row = _seat_conn(conn, msg["stream_id"])
+    now, expires = time.time(), msg.get("expires_at")
+    if (not row or row["status"] != "open" or row["session_generation"] != msg["generation"]
+            or type(expires) not in (int, float) or not math.isfinite(expires) or expires <= now):
+        raise VerbError("routing_approval_stale", "Check the requesting generation and expiry")
+    grants = (active["policy"] or {}).get("roles", {}).get(msg["role"], {}).get("grants", {})
+    grant = grants.get(msg["provider"], {}).get(msg["model"], {})
+    if grant.get("status") != "desk_required" or msg["effort"] not in grant.get("efforts", []):
+        raise VerbError("routing_approval_denied", "Only exact desk-required grants can be approved")
+    policy.validate_policy(active["policy"], cat)
+    key = db.scope(msg)
+    approved = {k: msg[k] for k in ("provider", "model", "effort")}
+    if not conn.execute(
+        "INSERT OR IGNORE INTO routing_approvals VALUES(?,?,?,?,?,?,NULL,?)",
+        (key, who, db.canonical(approved), expires, reason, audit_text(msg.get("authority_ref")), now),
+    ).rowcount:
+        raise VerbError("routing_approval_exists", "Use the existing approval or a fresh request key")
+    return dict(approval_id=key, revision=active["revision"], expires_at=expires)
+
+
+def _dispatch(conn, msg, cat):
+    auth = msg.get("_auth_context") or {}
+    caller = actor(conn, auth)
+    if caller["kind"] == "service":
+        raise VerbError("routing_unauthorized", "Service connections cannot manage policy")
+    admin = direct(auth) or is_desk(conn, caller)
+    active = db.current(conn)
+    action = msg.get("action")
+    if action == "get":
+        return dict(active, catalog=cat, can_write=admin)
+    if action == "history":
+        return dict(history=db.history(conn))
+    if action == "decision":
+        row = conn.execute("SELECT receipt FROM routing_decisions WHERE decision_id=?",
+                           (msg.get("decision_id"),)).fetchone()
+        if row:
+            receipt = json.loads(row[0])
+            if admin or (caller["stream_id"], caller["session_generation"]) in (
+                    (receipt.get("caller_stream_id"), receipt.get("caller_generation")),
+                    (receipt.get("stream_id"), receipt.get("generation"))):
+                return dict(decision=receipt)
+        raise VerbError("routing_decision_unknown", "Check the decision ID and caller")
+    if action == "preview":
+        cases = msg.get("cases", [])
+        if not isinstance(cases, list) or len(cases) > 256 or not all(isinstance(c, dict) for c in cases):
+            raise VerbError("routing_cases_invalid", "Provide up to 256 context objects")
+        after = _snapshot(conn, msg, active, cat)
+        return dict(revision=active["revision"], proposed=after,
+                    confirm_policy=db.digest([active["revision"], after]),
+                    results=[dict(current=_preview(active, case, cat),
+                                  proposed=_preview(after, case, cat)) for case in cases])
+    if not admin and action != "qa_attest_legacy":
+        raise VerbError("routing_forbidden", "Only the bound desk or direct operator may write")
+    who = ("operator" if direct(auth) else caller["stream_id"] + "@" + caller["session_generation"])
+    request_id = msg.get("request_id")
+    if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
+        raise VerbError("routing_request_required", "Supply a stable request ID")
+    fingerprint = db.digest([who, auth.get("operator_principal") if direct(auth) else None,
+                             {k: v for k, v in msg.items() if not k.startswith("_")
+                              and k not in ("stream_token", "token", "local_admin_token")}])
+    key = db.digest(request_id)
+    prior = conn.execute("SELECT fingerprint,response FROM routing_writes WHERE request_id=?", (key,)).fetchone()
+    if prior:
+        if fingerprint != prior[0]:
+            raise VerbError("idempotency_key_conflict", "Request ID already used for a different edit")
+        return json.loads(prior[1])
+    if type(msg.get("expected_revision")) is not int or msg["expected_revision"] != active["revision"]:
+        raise VerbError("routing_revision_conflict", "Refresh policy before saving", revision=active["revision"])
+    reason = audit_text(msg.get("reason"))
+    if action == "qa_attest_legacy":
+        import model_routing_qa
+        result = model_routing_qa.attest_legacy(conn, {**msg, "reason": reason}, caller)
+    elif action == "approve":
+        result = _approve(conn, msg, active, who, reason, cat)
+    elif action in ("publish", "rollback"):
+        if ((action == "publish" and not ("policy" in msg and "mode" in msg and "target_revision" not in msg))
+                or (action == "rollback" and "target_revision" not in msg)):
+            raise VerbError("routing_invalid_snapshot", "Publish a complete snapshot or select a prior revision")
+        after = _snapshot(conn, msg, active, cat)
+        if "enforce" in (active["mode"], after["mode"]):
+            if not direct(auth) or msg.get("confirm_policy") != db.digest([active["revision"], after]):
+                raise VerbError("routing_confirmation_required", "Operator must confirm the exact preview")
+        if after["mode"] == "enforce":
+            import model_routing_qa
+            model_routing_qa.require_legacy_ready(conn)
+        result = db.publish(conn, active, after, who, reason, msg.get("target_revision"))
+    else:
+        raise VerbError("routing_action_unknown", "Unknown routing operation")
+    conn.execute("INSERT INTO routing_writes VALUES(?,?,?)", (key, fingerprint, db.canonical(result)))
+    return result
+
+
+def dispatch(conn, msg):
+    try:
+        with transaction(conn):
+            return {"type": "model_routing.ok", **_dispatch(conn, msg, catalog())}
+    except (policy.RoutingError, QaError) as exc:
+        raise VerbError(exc.code, str(exc), **getattr(exc, "extra", {})) from None

@@ -2070,6 +2070,8 @@ class SpawnCtl:
         msg = {**deepcopy(msg), "objective": objective, "objective_source": objective_source}
         if "no_watch" in msg and not isinstance(msg["no_watch"], bool):
             raise VerbError("invalid_request", "no_watch must be boolean")
+        if continuation is not None:
+            msg["_verified_continuation"] = True
         admission: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         from store_host_transfer import actor_context
         auth = msg.get('_auth_context') or {}
@@ -2237,8 +2239,10 @@ class SpawnCtl:
         brief = await self._brief_from_message(msg)
         if brief:
             tmux_transport.assert_injectable(brief, "brief")
-        self._check_fresh_model(msg, host)
+        import model_routing
         binding = await self._resolve_spec_binding(msg, host, admission_name)
+        msg = await model_routing.prepare(self, msg, host, schedule=True, binding=binding)
+        self._check_fresh_model(msg, host)
         if getattr(binding, "grant_reads", None):
             # Admission only records the grants; the fired spawn settles them again on the writer.
             binding["spec_binding_provenance"] = await self.store.read_feature(
@@ -2287,6 +2291,7 @@ class SpawnCtl:
             check_only=True, handoff=bool(msg.get("handoff")))
         return {
             **({"account": account_msg["account"]} if "account" in account_msg else {}),
+            **({"routing": msg["routing"]} if "routing" in msg else {}),
             "qa_owner_generation": (qa or {}).get("coordinator_generation"),
             "host": host,
             "role": resolved.get("role", msg.get("role")),
@@ -2307,7 +2312,8 @@ class SpawnCtl:
         matches, while a same-key reuse for a DIFFERENT spawn is a conflict.
         rpc_delivery_determinism lane."""
         # Capability/provenance metadata must not break a pre-hotfix explicit retry.
-        volatile = {"request_id", "idempotency_key", "objective_supported", "objective_source"}
+        msg = msg.get("_routing_wire", msg)
+        volatile = {"request_id", "idempotency_key", "objective_supported", "objective_source", "_verified_continuation"}
         canonical = {k: msg[k] for k in sorted(msg) if k not in volatile}
         if isinstance(canonical.get("_auth_context"), dict):
             canonical["_auth_context"] = {key: value for key, value in canonical["_auth_context"].items()
@@ -2372,6 +2378,8 @@ class SpawnCtl:
         if not isinstance(receipt, dict):
             receipt = {"state": str(row.get("reason") or "not_requested")}
         admitted = await self._admitted_for_key(host, idempotency_key)
+        if receipt.get("model_routing"):
+            admitted["model_routing"] = receipt["model_routing"]
         if kind == "terminal":
             state = str(row.get("state"))
             if state == "delivered":
@@ -2626,6 +2634,43 @@ class SpawnCtl:
         )
         resume_generation = (resume_prior_row or {}).get("session_generation")
         resume_source = (f"{host}:{name}", resume_generation) if resume_generation else None
+        async def recorded_reply() -> dict[str, Any] | None:
+            # Mirror the store's live/retained replay eligibility. A lookup
+            # never creates or revives a claim before new admission passes U2.
+            if not idempotency_key:
+                return None
+            recorded = await self.store.spawn_record_for_key(host, idempotency_key)
+            if recorded is None:
+                return None
+            prior = recorded["row"]
+            eligible = (recorded["kind"] == "terminal"
+                        or float(prior.get("expires_at") or 0) >= time.time()
+                        or bool(prior.get("tmux_created")) or prior.get("payload") is not None)
+            if not eligible:
+                return None
+            old_hash = str(prior.get("request_payload_hash") or "")
+            if old_hash and payload_hash and old_hash != payload_hash:
+                raise VerbError(
+                    "idempotency_key_conflict",
+                    f"idempotency_key already bound to a different spawn payload on {host}",
+                )
+            return await self._reply_from_replay(
+                host, request_id, recorded["kind"], prior, idempotency_key,
+            )
+
+        import model_routing
+        # Exact retries retain their admitted tuple even across policy edits.
+        # Caller and explicit account authority have already been checked.
+        if "routing" in msg or msg.get("handoff"):
+            if replay := await recorded_reply():
+                return replay
+        msg = await model_routing.prepare(
+            self, msg, host, binding=execution_binding,
+            front_desk=bool(policy and policy.is_front_desk_seat(f"{host}:{name}", visibility_fields)),
+            continuity=bool(msg.get("_verified_continuation") or resume_prior_row is not None
+                            or qualification is not None or upgrade_canary is not None))
+        if msg.get("_model_routing") and msg["_model_routing"]["outcome"] == "selected":
+            self._check_fresh_model(msg, host)
         launch_msg = {
             **msg,
             "visibility": effective_visibility,
@@ -2660,35 +2705,14 @@ class SpawnCtl:
         if msg.get("_provider_cli_upgrade_canary"):
             upgrade_canary = msg
         deferred_launch_plan = resolution.pop("_deferred_launch_plan", None)
+        if msg.get("_model_routing"):
+            resolution["model_routing"] = msg["_model_routing"]
         if resume_source:
             resolution["_account_resume_source"] = resume_source
+            msg["_routing_qa_predecessor"] = dict(stream_id=resume_source[0], generation=resume_source[1])
         if launch_msg.get("_pool_spawn_override"):
             resolution["pool_override"]={**launch_msg["_pool_spawn_override"],
                                          "payload_hash":self._spawn_payload_hash(msg)}
-
-        async def recorded_reply() -> dict[str, Any] | None:
-            # Mirror the store's live/retained replay eligibility. A lookup
-            # never creates or revives a claim before new admission passes U2.
-            if not idempotency_key:
-                return None
-            recorded = await self.store.spawn_record_for_key(host, idempotency_key)
-            if recorded is None:
-                return None
-            prior = recorded["row"]
-            eligible = (recorded["kind"] == "terminal"
-                        or float(prior.get("expires_at") or 0) >= time.time()
-                        or bool(prior.get("tmux_created")) or prior.get("payload") is not None)
-            if not eligible:
-                return None
-            old_hash = str(prior.get("request_payload_hash") or "")
-            if old_hash and payload_hash and old_hash != payload_hash:
-                raise VerbError(
-                    "idempotency_key_conflict",
-                    f"idempotency_key already bound to a different spawn payload on {host}",
-                )
-            return await self._reply_from_replay(
-                host, request_id, recorded["kind"], prior, idempotency_key,
-            )
 
         if replay := await recorded_reply():
             return replay
@@ -2920,7 +2944,8 @@ class SpawnCtl:
                         *getattr(spec_binding, "source_checks", ()),
                         *((((f"{host}:{name}", spec_binding_source(resume_prior_row)),)) if resume_prior_row is not None else ()),
                     ),
-                    prepared_qa=prepared_qa,
+                    prepared_qa=model_routing.admission(
+                        msg, {**open_flds, "stream_id": f"{host}:{name}"}, prepared_qa),
                     grant_reads=getattr(spec_binding, "grant_reads", None),
                     resumed_from=((f"{host}:{name}", resume_prior_row.get("session_generation"))
                                   if resume_prior_row is not None else None),
@@ -3692,6 +3717,9 @@ class SpawnCtl:
                 owner_instance_id=self.instance_id, attempt_id=creation_attempt,
             ):
                 raise VerbError("spawn_fence_lost", "remote creation issuance lost request ownership")
+        import model_routing
+        routing_row = {**open_flds, "stream_id": f"{host}:{name}"}
+        await model_routing.effect(self, msg, routing_row)
         creation_succeeded = False
         try:
             # Inject the creation nonce into the pane's environment (spec §D1) so
@@ -3946,6 +3974,7 @@ class SpawnCtl:
                 input_runtime=getattr(self,"account_runtime",None)
                 async with (input_runtime.input_guard({**open_flds,"host":host,"stream_id":stream_id},phase="admitted_spawn")
                             if input_runtime is not None else nullcontext()):
+                    await model_routing.effect(self, msg, {**routing_row, **session}, delivery=True)
                     await tmux.paste(name, brief)
             finally:
                 self._delivery_critical.discard(delivery_task)
@@ -4016,6 +4045,9 @@ class SpawnCtl:
         # re-fire replays this session instead of minting a duplicate pane
         # (rpc_delivery_determinism lane). Derived from `msg` here since this
         # runs inside `_spawn_fenced`.
+        decision = await model_routing.accepted(self, msg, routing_row)
+        if decision:
+            resolution["model_routing"] = receipt["model_routing"] = decision
         _idem_key = str(msg.get("idempotency_key") or request_id).strip()
         if msg.get("handoff"):
             receipt["handoff"] = {"state": "pending", "stage": "post_steps",
@@ -4048,6 +4080,7 @@ class SpawnCtl:
         reply = {
             "type": "spawn.ok", "ok": True, "stream_id": f"{host}:{name}",
             "state": "ready",
+            **({"model_routing": decision} if decision else {}),
             "session": {**session, **resolution, "state": "ready", "bootstrap_state": "ready"},
             "initial_prompt_delivery": receipt,
         }
@@ -4355,7 +4388,7 @@ class SpawnCtl:
             return
         await self.store.record_assistant_handoff_receipt(
             host, key, source_id, str(auth.get("session_generation") or ""),
-            str(source["token_hash"]), lifecycle_authority.logical_payload_hash(msg), name)
+            str(source["token_hash"]), lifecycle_authority.logical_payload_hash(msg.get("_routing_wire", msg)), name)
 
     @staticmethod
     def _scheduled_handoff_generation(msg, source, policy):
@@ -6080,6 +6113,8 @@ class SpawnCtl:
                 "request_payload_hash": oc.get("request_payload_hash"),
                 "updated_at": oc.get("updated_at"),
                 **self._public_outcome_failure(oc),
+                **({"model_routing": oc["delivery_receipt"]["model_routing"]}
+                   if isinstance(oc.get("delivery_receipt"), dict) and "model_routing" in oc["delivery_receipt"] else {}),
                 **self._unknown_prompt_fields(oc.get("delivery_receipt")),
                 **({"handoff": oc["delivery_receipt"]["handoff"]}
                    if isinstance(oc.get("delivery_receipt"), dict) and "handoff" in oc["delivery_receipt"] else {}),
@@ -6162,6 +6197,8 @@ class SpawnCtl:
         }
         if isinstance(outcome.get("delivery_receipt"), dict):
             base["initial_prompt_delivery"] = outcome["delivery_receipt"]
+            if "model_routing" in outcome["delivery_receipt"]:
+                base["model_routing"] = outcome["delivery_receipt"]["model_routing"]
             if "handoff" in outcome["delivery_receipt"]:
                 base["handoff"] = outcome["delivery_receipt"]["handoff"]
         queue_handle = (

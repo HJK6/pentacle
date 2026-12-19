@@ -3872,6 +3872,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             prepare_history_schema(conn, fresh=fresh_history, archive_path=history_path)
             if self._daemon_start:
                 self._invalidate_satellite_runtime(conn)
+            import model_routing_store
+            import model_routing_qa
+            import model_routing_schedule
+            model_routing_store.install(conn)
+            model_routing_qa.install(conn)
+            model_routing_schedule.install(conn)
+            model_routing_qa.snapshot_legacy(conn)
             self.schedule_schema_health = "ok"
             conn.commit()
             migrate_route_batch_archive(conn)
@@ -8162,6 +8169,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if qa_attestation_mode == "enforce" and validation and validation["state"] == "unverified":
                 raise QAAttestationUnverified(validation)
             stored_fields["qa_attestation_validation"] = validation
+            from model_routing_qa import validate_verdict
+            from store_qa import QaError
+            try:
+                validate_verdict(conn, usage_row, stored_fields,
+                                 authenticated_generation=(status_context or {}).get("authenticated_generation"))
+            except QaError as exc:
+                from sessions import VerbError
+                raise VerbError(exc.code, str(exc), **exc.extra) from None
             values = [_enc_report(col, stored_fields.get(col)) for col in REPORT_COLUMNS]
             inserted = conn.execute(
                 f"INSERT INTO v2_reports ({','.join(REPORT_COLUMNS)}, created_at, advisor_rule_accept)"

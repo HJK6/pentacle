@@ -13,7 +13,6 @@ from sessions import VerbError
 from spawnctl import SpawnCtl
 from store_qa import QaError, _adjudicatable
 from test_qa_dispatch_counter import LEAD, META, SHA, SPEC, send_msg, state
-from test_spec_binding_provenance import SpawnTmux
 from uiverbs import UIVerbs
 
 OPERATOR = {"operator_authenticated": True}
@@ -254,16 +253,24 @@ def test_effect_refuses_assignment_change_during_provider_preflight(policy, monk
     asyncio.run(run())
 
 
-def test_spawn_and_handoff_bind_exact_producer_generation(policy):
+def test_spawn_and_handoff_bind_exact_producer_generation(tmp_path):
+    from tests.test_model_routing_integration import draft, publish
+    from tests.test_spawn_idempotency_key_honoring import _TokenTmux, _native_machine
     async def run():
         store, sessions, _, comms, _, _ = await state()
-        tmux = SpawnTmux()
-        spawnctl = SpawnCtl(store, sessions, tmux=tmux, specs=Catalog())
+        tmux = _TokenTmux()
+        spawnctl = SpawnCtl(store, sessions, tmux=tmux, specs=Catalog(), machine=_native_machine(tmp_path))
+        from tests.test_spec_binding_provenance import _write_spec
+        spawnctl.specs.memory_root = tmp_path / "fixture-work"
+        _write_spec(spawnctl.specs.memory_root / "work" / "in_progress" / SPEC.removeprefix("spec_"), SPEC)
         try:
+            await publish(spawnctl, dict(draft(), qa_mode="require", preferred_provider="codex"))
+            owner = await store.fetch_session("localhost", "lead")
             author = await assign(store, sessions, comms, "builder", phase="spec")
             msg = {**send_msg("qa1", routing=intent(author)), "phase": "spec", "role": "qa",
                    "session_name": "reviewer", "request_id": "spawn-reviewer", "parent_stream_id": LEAD,
-                   "command": "provider", "objective": "Review the assigned spec", "spec_id": SPEC}
+                   "_auth_context": dict(token_verified=True, stream_id=LEAD, session_generation=owner["session_generation"]),
+                   "ready_marker": "READY", "objective": "Review the assigned spec", "spec_id": SPEC}
             msg.pop("text")
             stale = copy.deepcopy(msg)
             stale["session_name"] = "stale"
@@ -280,8 +287,7 @@ def test_spawn_and_handoff_bind_exact_producer_generation(policy):
 
             def check(conn):
                 with conn:
-                    # The parent Store calls this port upon exact launch acceptance.
-                    qa.record(conn, row, msg)
+                    assert row["provider"] == "claude" and qa.has_review(conn, row["stream_id"], row["session_generation"])
                     handed = qa.handoff_intent(conn, row)
                     assert handed["phase"] == "spec" and handed["routing"] == {**intent(author), "risk": "normal"}
                     qa.record(conn, successor, {"_routing_qa_predecessor": actor(author)})
@@ -307,6 +313,8 @@ def test_legacy_snapshot_requires_evidence_and_preserves_recovered_generations(p
 
             def migrate(conn):
                 with conn:
+                    # Model the first startup on a database with pre-existing work.
+                    conn.execute("DELETE FROM kv WHERE k='model_routing_qa.snapshot'")
                     qa.snapshot_legacy(conn)
                 with pytest.raises(QaError) as readiness:
                     qa.require_legacy_ready(conn)
