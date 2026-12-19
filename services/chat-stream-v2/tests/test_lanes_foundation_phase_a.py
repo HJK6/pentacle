@@ -204,16 +204,12 @@ def test_case_5_desk_closes_managed_lane_lead_and_transfers_children():
     scenario(body)
 
 
-def test_case_5_desk_refuses_unmanaged_seat():
-    from sessions import VerbError
-
+def test_case_5_desk_closes_unmanaged_seat():
     async def body(env):
         auth = await setup(env)
         await env.store.update_session(CLOSE_HOST, "target", assigned_spec_id="")
-        with pytest.raises(VerbError) as refusal:
-            await env.server._on_close(close(auth))
-        assert refusal.value.code == "close_not_managed"
-        assert env.tmux.killed == []
+        assert (await env.server._on_close(close(auth)))["type"] == "close.ok"
+        assert env.tmux.killed == ["target"]
     scenario(body)
 
 
@@ -354,8 +350,6 @@ def test_case_5_desk_takeover_and_replay_keep_exact_generation(tmp_path):
         row = await env.store.update_session(CLOSE_HOST, "target", assigned_spec_id="", role="advisor")
         generation = row["session_generation"]
         before = close(auth, expected_generation=generation)
-        with pytest.raises(VerbError, match="close_not_managed"):
-            await env.server._on_close(before)
         assert item(tmp_path, "demo__span") == A
         catalog = SpecsSubsystem(memory_root=str(tmp_path), session_summaries=lambda: [],
                                  changed_callback=lambda _: None, debounce_s=0)
@@ -376,7 +370,7 @@ def test_case_5_desk_takeover_and_replay_keep_exact_generation(tmp_path):
     scenario(body)
 
 
-def test_case_5_historical_lane_binding_does_not_manage_replacement():
+def test_case_5_historical_lane_binding_does_not_authorize_stale_generation():
     from sessions import VerbError
 
     async def body(env):
@@ -385,9 +379,12 @@ def test_case_5_historical_lane_binding_does_not_manage_replacement():
         historical = await close_lane(env, pointer="lead")
         replacement = await env.open("target", role="lead")
         assert replacement["session_generation"] != historical["bound_generation"]
-        with pytest.raises(VerbError, match="close_not_managed"):
-            await env.server._on_close(close(await env.seat("front-desk")))
+        auth = await env.seat("front-desk")
+        with pytest.raises(VerbError) as refusal:
+            await env.server._on_close(close(auth, expected_generation=historical["bound_generation"]))
+        assert refusal.value.code == "lifecycle_generation_mismatch"
         assert env.tmux.killed == []
+        assert (await env.server._on_close(close(auth, expected_generation=replacement["session_generation"])))["type"] == "close.ok"
     scenario(body)
 
 

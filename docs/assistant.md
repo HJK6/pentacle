@@ -258,20 +258,26 @@ The legacy singleton grant row is only a policy in this mode: no row or a popula
 - **Handoff:** a successful protected-assistant handoff moves the grant to the successor only when the source is the current holder and the successor is eligible. Front-desk mode has nothing to carry.
 
 **Manager close (current front desk or legacy holder).** Supply an explicit
-`--reason` and a stable request ID. In front-desk mode an eligible target is
-the current generation of a seat bound as lead of an open work lane, a seat on
-a work item, or a descendant of the front desk. The front desk can take over an
-operator-started chat with `spec assign` to an item in a working status or by reparenting it.
-An unmanaged target returns `close_not_managed`. Protected assistant seats
-retain their dedicated lifecycle path.
+`--reason` and a stable request ID. A direct close from the verified current
+front desk is a front-desk instruction and can target unmanaged seats and
+protected assistant roles without parent or commissioner lineage. The
+binding and target generation are checked again at admission. The authority
+is not inferred from a claimed role, confirmation flag or stale token.
+The current front desk must hand off to a successor before closing itself.
 
-A live pane needs fresh idle proof. Explicit front desk `--force` can recover
-its own proven busy child, with disposition debt retained for front desk
-follow-up. Offline closure is a generation-fenced deferred retirement.
-Pending child spawns block closure. When the front desk closes a seat, its open
-direct children move to the front desk if that transfer can be verified without
-a cycle. In legacy mode, the grant holder must arrange for live children to leave
-first.
+An explicit idle-only or deferred close keeps its working-seat fence. An
+ordinary automatic close does not gain the front-desk override. A legacy grant
+holder retains its existing idle and protected-role restrictions. Offline
+closure is a generation-fenced deferred retirement. Pending child spawns block
+closure. When the front desk closes a seat, its open direct children move to
+the front desk if that transfer can be verified without a cycle. In legacy
+mode, the grant holder must arrange for live children to leave first.
+
+The existing parent and self close paths have no durable operator-activity
+fence. The live operator-activity projection can be lost on restart, and the
+handoff path has its own close effect. Hardening those paths against active
+operator use is separate follow-up work; front-desk authority does not make an
+ordinary seat's claimed confirmation into operator authentication.
 
 Front desk close can proceed with a warning when the target is the last lead on
 an in-progress item, or when report or disposition evidence is outstanding.
@@ -296,7 +302,7 @@ Held front-desk rows for a proved former FD seat fold into the current binding's
 
 `send assistant` samples the binding once and re-checks it under the front-desk effect gate, held through physical input; a concurrent rebind commits before the check or after the paste. If it changed, nothing is sent and the result is `not_landed` with reason `assistant_binding_stale`; retry with a new request id. A committed send keeps its physical receipt.
 
-An advisor selection equal to a proved FD seat is the logical primary (`same_primary`) and follows the binding; an independently selected advisor keeps its own generation checks and restore budget. An unexecuted ruling requested by a former FD principal, including the same stream at an older generation, ends as `release_blocked` with `requester_superseded` and its one result notice reaches the current FD; it is never executed or reissued automatically. The supersession check and the release effect hold the front-desk effect gate, which every primary binding change (rebind, restore, host transfer) also takes, so no swap commits between them. The current FD closing its own child takes the same FD close path as any other target: explicit reason and request id, ordinary idle proof, managed-seat check and report waiver audit. Explicit recovery of its own proven busy child bypasses the idle requirement, retaining debt with FD custody; binding, generation and parentage are checked at final admission. Lock order is the FD effect gate, then a seat lifecycle lock; a question release takes the gate before its producer's lifecycle lock, and an immediate bypass inside the requester's own `prompt ask` takes no gate.
+An advisor selection equal to a proved FD seat is the logical primary (`same_primary`) and follows the binding; an independently selected advisor keeps its own generation checks and restore budget. An unexecuted ruling requested by a former FD principal, including the same stream at an older generation, ends as `release_blocked` with `requester_superseded` and its one result notice reaches the current FD; it is never executed or reissued automatically. The supersession check and the release effect hold the front-desk effect gate, which every primary binding change (rebind, restore, host transfer) also takes, so no swap commits between them. The current FD closing its own child uses the same FD close path as any other target: explicit reason and request id, binding and generation recheck, custody preservation and audit. An idle-only request retains its working-seat fence. Lock order is the FD effect gate, then a seat lifecycle lock; a question release takes the gate before its producer's lifecycle lock, and an immediate bypass inside the requester's own `prompt ask` takes no gate.
 
 ## Validation
 

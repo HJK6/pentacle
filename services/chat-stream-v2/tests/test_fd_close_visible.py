@@ -75,7 +75,7 @@ def test_fd_close_is_audited_without_lifecycle_or_custody_change():
 @pytest.mark.parametrize("case,code", [
     ("ordinary", "close_unauthorized"), ("stale_fd", "close_unauthorized"),
     ("closed_fd", "close_unauthorized"), ("unverified", "close_unauthorized"),
-    ("forged", "close_unauthorized"), ("protected", "close_protected"), ("missing_reason", "lifecycle_reason_required"),
+    ("forged", "close_unauthorized"), ("missing_reason", "lifecycle_reason_required"),
     ("default_reason", "lifecycle_reason_required"), ("missing_request", "lifecycle_request_id_required"),
     ("generation", "lifecycle_generation_mismatch"),
     ("pending_spawn", "close_pending_spawn"),
@@ -95,8 +95,6 @@ def test_fd_refusals_never_terminate(monkeypatch, case, code):
             await env.store.update_session(HOST, "front-desk", status="closed")
         elif case == "unverified":
             auth["token_verified"] = False
-        elif case == "protected":
-            await env.store.update_session(HOST, "target", role="assistant")
         elif case == "missing_reason":
             msg.pop("reason")
         elif case == "default_reason":
@@ -129,11 +127,11 @@ def test_open_operator_lane_pointers_do_not_protect_managed_seats(pointer):
     scenario(run)
 
 
-def test_fd_cannot_force_a_working_target():
+def test_fd_idle_only_request_cannot_close_a_working_target():
     async def run(env):
         auth = await setup(env)
         env.tmux.working.add("target")
-        result = await env.server._on_close(close(auth, operator_override=True, operator_confirm=True))
+        result = await env.server._on_close(close(auth, requires_idle=True, operator_override=True, operator_confirm=True))
         assert result["type"] == "close.failed" and "reap_fenced" in result["reason"]
         assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
         assert env.tmux.killed == []
@@ -144,7 +142,7 @@ def test_busy_target_refusal_says_working_and_idle_retry_closes():
     async def run(env):
         auth = await setup(env)
         env.tmux.working.add("target")
-        result = await env.server._on_close(close(auth, operator_confirm=True))
+        result = await env.server._on_close(close(auth, operator_confirm=True, requires_idle=True))
         assert result["type"] == "close.failed" and result["error_code"] == "close_failed"
         assert result["fenced"] is True and result["fence_cause"] == "working"
         assert result["working"] is True and result["retry_when"] == "idle"
@@ -160,7 +158,7 @@ def test_busy_target_refusal_says_working_and_idle_retry_closes():
     scenario(run)
 
 
-@pytest.mark.parametrize("failure", ["audit", "lanes", "binding"])
+@pytest.mark.parametrize("failure", ["audit", "binding"])
 def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
     async def run(env):
         auth = await setup(env)
@@ -168,11 +166,6 @@ def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
             raise sqlite3.OperationalError("synthetic unavailable read/write")
         if failure == "audit":
             monkeypatch.setattr(store_lifecycle_authority, "append_audit", broken)
-        elif failure == "lanes":
-            import work_attendance
-            def broken_read(*args):
-                raise sqlite3.OperationalError("synthetic unavailable read")
-            monkeypatch.setattr(work_attendance, "managed_seat_conn", broken_read)
         else:
             env.store.lifecycle_authority_holder = broken
         with pytest.raises((VerbError, sqlite3.OperationalError)):
@@ -182,8 +175,7 @@ def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
 
 
 @pytest.mark.parametrize("change,code", [("binding", "authority_holder_required"),
-    ("fd_generation", "authority_holder_required"), ("target_generation", "lifecycle_generation_mismatch"),
-    ("unmanaged", "close_not_managed")])
+    ("fd_generation", "authority_holder_required"), ("target_generation", "lifecycle_generation_mismatch")])
 def test_admission_rechecks_after_preliminary_authorization(change, code):
     async def run(env):
         auth = await setup(env)
@@ -205,8 +197,6 @@ def test_admission_rechecks_after_preliminary_authorization(change, code):
                 await env.open("front-desk", role="lead")
             elif change == "target_generation":
                 await env.open("target")
-            else:
-                await env.store.update_session(HOST, "target", assigned_spec_id="")
         finally:
             resume.set()
         await _refused(task, code)
@@ -714,4 +704,198 @@ def test_manual_delete_preserves_watches_with_owner_local_request_ids():
         assert (await env.store.cancel_watch_wake("watch", FD, generation, watches[1][2],
                                                   request_id="stop"))["id"] == watches[1][2]
         assert len(await env.store.list_outbound_notice_ids(kinds={"operator_close_children"})) == 1
+    scenario(run)
+
+
+def test_explicit_fd_instruction_closes_active_unmanaged_chat():
+    async def run(env):
+        import time
+        auth = await setup(env, managed=False)
+        await env.open("ordinary", role="lead")
+        env.tmux.working.add("target")
+        env.sessions.apply_live(HOST + ":target", operator_activity_at=time.time(),
+            operator_activity_generation=await env.gen("target"), working=True)
+        await _refused(env.server._on_close(close(await env.seat("ordinary"),
+            operator_confirm=True, operator_override=True)), "close_unauthorized")
+        assert env.tmux.killed == []
+        assert any(r["action"] == "manager_close" and r["result"] == "refused"
+                   and r["actor_kind"] == "seat" and r["actor_identity"] == HOST + ":ordinary"
+                   and r["reason"] == REASON and r["refusal_code"] == "close_unauthorized"
+                   for r in await env.audit())
+        result = await env.server._on_close(close(auth))
+        assert result["type"] == "close.ok" and env.tmux.killed == ["target"]
+        audit = await env.store.latest_close_audit(HOST + ":target")
+        assert audit["actor_kind"] == "front_desk" and audit["closed_by"] == FD
+        assert any(r["action"] == "manager_close" and r["result"] == "applied"
+                   and r["reason"] == REASON and r["actor_identity"] == FD for r in await env.audit())
+    scenario(run)
+
+
+def test_authenticated_operator_closes_unmanaged_seat():
+    async def run(env):
+        await setup(env, managed=False)
+        result = await env.server._on_close(close(OPERATOR))
+        assert result["type"] == "close.ok" and env.tmux.killed == ["target"]
+        audit = await env.store.latest_close_audit(HOST + ":target")
+        assert audit["actor_kind"] == "operator" and audit["closed_by"] == OPERATOR["operator_principal"]
+        assert audit["reason"] == REASON and audit["auth_kind"] == "operator_authenticated"
+    scenario(run)
+
+
+def test_fd_defer_if_working_does_not_kill_or_queue_self_close(monkeypatch):
+    import work_owed
+    async def run(env):
+        auth = await setup(env, managed=False)
+        def unexpected_custody(*args):
+            raise AssertionError("deferred close must not transfer custody")
+        monkeypatch.setattr(work_owed, "front_desk_custody_conn", unexpected_custody)
+        env.tmux.working.add("target")
+        result = await env.server._on_close(close(auth, defer_if_working=True))
+        assert result["type"] == "close.deferred" and not result.get("intent_saved")
+        assert env.tmux.killed == []
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+    scenario(run)
+
+
+def test_fd_self_defer_requires_handoff():
+    async def run(env):
+        auth = await setup(env, managed=False)
+        env.tmux.working.add("front-desk")
+        await _refused(env.server._on_close({"stream_id": FD, "reason": REASON,
+            "request_id": "defer-desk-fixture", "defer_if_working": True, "_auth_context": auth}),
+            "front_desk_handoff_required")
+        assert env.tmux.killed == []
+        assert not await env.store.self_close_intents()
+        await _refused(env.sessions.close(HOST, "front-desk", "report_terminate",
+            expected_generation=auth["session_generation"]), "front_desk_handoff_required")
+        assert env.tmux.killed == []
+    scenario(run)
+
+
+def test_fd_instruction_can_close_other_protected_assistant(monkeypatch):
+    monkeypatch.setenv("PENTACLE_ASSISTANT_ROLE", "assistant")
+    async def run(env):
+        auth = await setup(env, managed=False)
+        await env.store.update_session(HOST, "target", role="assistant")
+        result = await env.server._on_close(close(auth))
+        assert result["type"] == "close.ok" and env.tmux.killed == ["target"]
+        audit = await env.store.latest_close_audit(HOST + ":target")
+        assert audit["actor_kind"] == "front_desk" and audit["closed_by"] == FD
+    scenario(run)
+
+
+@pytest.mark.parametrize("has_child", [False, True])
+def test_fd_self_close_requires_handoff_and_preserves_custody(monkeypatch, has_child):
+    monkeypatch.setenv("PENTACLE_ASSISTANT_ROLE", "assistant")
+    async def run(env):
+        auth = await setup(env, managed=False)
+        await env.store.update_session(HOST, "front-desk", role="assistant")
+        if has_child:
+            await env.open("child", parent_stream_id=FD)
+        await _refused(env.server._on_close({"stream_id": FD, "reason": REASON,
+            "request_id": "close-desk-fixture", "_auth_context": auth}), "front_desk_handoff_required")
+        assert env.tmux.killed == []
+        assert (await env.store.fetch_session(HOST, "front-desk"))["status"] == "open"
+        if has_child:
+            assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == FD
+        assert await env.store.lifecycle_authority_holder(FD, auth["session_generation"])
+        assert any(r["result"] == "refused" and r["refusal_code"] == "front_desk_handoff_required"
+                   and r["actor_identity"] == FD and r["reason"] == REASON for r in await env.audit())
+    scenario(run)
+
+
+@pytest.mark.parametrize("online", [True, False], ids=["online", "offline-intent"])
+def test_fd_closes_unmanaged_remote_through_host_router(online):
+    from test_offline_operator_close import build
+    async def run():
+        store, peer, sessions, server, _ = await build()
+        composite = None
+        try:
+            fd = await store.open_session("local-peer", "front-desk", provider="codex", role="lead",
+                                          pane_status="pane_alive", bootstrap_state="ready")
+            composite = AssistantComposite(store, config=AssistantCompositeConfig.from_env({
+                "PENTACLE_ASSISTANT_COMPOSITE_ENABLED": "1",
+                "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": "local-peer:assistant",
+                "PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID": "local-peer:front-desk",
+                "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": fd["session_generation"],
+            }))
+            server.assistant_composite = composite
+            sessions.assistant.front_desk = composite
+            await store.submit(lambda c: (c.execute("UPDATE sessions SET commissioner_stream_id=NULL "
+                "WHERE host='remote-peer' AND session_name='v2-offline'"), c.commit()))
+            target = await store.fetch_session("remote-peer", "v2-offline")
+            assert target["parent_stream_id"] is None and target["commissioner_stream_id"] is None
+            peer.online = online
+            msg = {"stream_id": "remote-peer:v2-offline", "request_id": "remote-fd-close", "reason": REASON,
+                   "expected_generation": target["session_generation"], "_auth_context": {
+                       "token_verified": True, "stream_id": "local-peer:front-desk",
+                       "session_generation": fd["session_generation"]}}
+            reply = await server._on_close(msg)
+            assert reply["type"] == "close.ok", reply
+            assert (await store.fetch_session("remote-peer", "v2-offline"))["status"] == "closed"
+            assert peer.kills == (1 if online else 0)
+            deferred = await store.get_deferred_reap("remote-peer:v2-offline")
+            if online:
+                assert deferred is None
+            else:
+                assert reply["reap_status"] == "deferred_host_offline"
+                assert deferred["generation"] == target["session_generation"] and deferred["done_at"] is None
+            audit = await store.latest_close_audit("remote-peer:v2-offline")
+            assert audit["actor_kind"] == "front_desk" and audit["closed_by"] == "local-peer:front-desk"
+            rows = await store.lifecycle_authority_audit_rows(limit=20)
+            assert any(r["action"] == "manager_close" and r["result"] == "applied"
+                       and r["reason"] == REASON for r in rows)
+        finally:
+            if composite is not None:
+                await composite.stop()
+            store.stop()
+    asyncio.run(run())
+
+
+def test_fd_custody_and_close_audit_roll_back_with_failed_write(monkeypatch):
+    import copy
+    import store as store_module
+    from store_work_index import _state_conn
+    from test_work_unattended import cached
+    async def run(env):
+        auth = await setup(env)
+        await cached(env.store)
+        await env.open("other", role="lead")
+        await env.store.update_session(HOST, "target", role="lead", assigned_spec_id="spec_demo__item_00",
+                                       parent_stream_id=HOST + ":other")
+        generation = await env.gen("target")
+        before = await env.store.submit(lambda conn: copy.deepcopy(_state_conn(conn)))
+        def fail_audit(*args):
+            raise sqlite3.OperationalError("fixture close-audit write failed")
+        monkeypatch.setattr(store_module, "_insert_close_audit", fail_audit)
+        with pytest.raises(sqlite3.OperationalError, match="fixture close-audit write failed"):
+            await env.store.mark_closed(HOST, "target", closed_at="2026-12-19T16:00:00Z",
+                pane_status="pane_dead", expected_generation=generation, close_kind="manager_close", reason=REASON,
+                attribution={"actor_kind": "front_desk", "closed_by": FD, "auth_kind": "token_verified",
+                             "request_id": "rollback-close"})
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+        after = await env.store.submit(lambda conn: copy.deepcopy(_state_conn(conn)))
+        assert after == before
+        assert await env.store.latest_close_audit(HOST + ":target") is None
+        assert auth["session_generation"]
+    scenario(run)
+
+
+def test_fd_exception_after_close_records_error_not_false_refusal():
+    async def run(env):
+        auth = await setup(env, managed=False)
+        original = env.sessions._close_locked
+        async def close_then_error(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            assert result.get("closed")
+            raise RuntimeError("fixture failure after close")
+        env.sessions._close_locked = close_then_error
+        with pytest.raises(RuntimeError, match="fixture failure after close"):
+            await env.server._on_close(close(auth))
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "closed"
+        assert env.tmux.killed == ["target"]
+        rows = [r for r in await env.audit() if r["action"] == "manager_close"]
+        assert [r["result"] for r in rows] == ["admitted", "error"]
+        assert rows[-1]["refusal_code"] == "close_exception"
+        assert (await env.store.latest_close_audit(HOST + ":target"))["disposition"] == "closed"
     scenario(run)

@@ -5685,8 +5685,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         existing[1],
                     )
                 return None
-            store_usage.history_close_conn(conn, host, session_name)
             stream_id = f"{host}:{session_name}"
+            if (attribution or {}).get("actor_kind") == "front_desk":
+                # Commit custody with the generation-fenced close, never on a
+                # deferred or failed termination. The writer transaction also
+                # contains the close audit and rolls back with a failed close.
+                from work_owed import front_desk_custody_conn
+                front_desk_custody_conn(conn, stream_id, expected_generation)
+            store_usage.history_close_conn(conn, host, session_name)
             release_holder_conn(conn, stream_id, time.time())
             coordination_holds.release_owner_holds_conn(conn, stream_id, expected_generation)
             store_capacity_retry.cancel(conn, stream_id, reason="close")

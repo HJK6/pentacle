@@ -6649,6 +6649,13 @@ class Server:
         close_kind = "session_close"
         coordinator_authorized = False
         manager_generation: str | None = None
+        if (caller_stream_id == target_stream_id and self.sessions.assistant.front_desk_mode
+                and await self.sessions.assistant.manager_holds(auth)):
+            target = await self.store.fetch_session(host, name)
+            await self._manager_audit("close", msg, auth, target_stream_id,
+                str((target or {}).get("session_generation") or "") or None,
+                result="refused", refusal_code="front_desk_handoff_required")
+            raise VerbError("front_desk_handoff_required", "the current front desk must hand off before closing itself")
         if caller_stream_id != target_stream_id:
             target = await self.store.fetch_session(host, name) if self.store is not None else None
             if not (
@@ -6740,16 +6747,12 @@ class Server:
             "defer_if_working": defer_if_working,
         }
         if manager_generation is not None:
-            # Live panes require fresh idle proof. Initially offline peers may
-            # record a generation-fenced retirement intent, never claimed death.
+            # Bind the request to the observed target generation. Initially
+            # offline peers record retirement intent, never claimed death.
             expected_generation = manager_generation
-            defer_if_working = False
-            attribution["defer_if_working"] = False
-        fd_busy_override = bool(
-            manager_generation is not None and self.sessions.assistant.front_desk_mode
-            and msg.get("force") is True
-            and self.sessions.assistant.manager_request_code(msg) is None
-            and isinstance(target, dict) and target.get("parent_stream_id") == caller_stream_id)
+        fd_instruction = bool(manager_generation is not None and self.sessions.assistant.front_desk_mode
+                              and self.sessions.assistant.manager_request_code(msg) is None)
+        admission_state: dict[str, bool] = {}
         close = functools.partial(
             self.sessions.close,
             host,
@@ -6758,22 +6761,22 @@ class Server:
             expected_generation=expected_generation,
             close_kind=close_kind,
             requires_idle=requires_idle or manager_generation is not None,
-            operator_override=bool(msg.get("operator_override"))
-            and (operator_authenticated or coordinator_authorized)
-            and manager_generation is None,
+            operator_override=(fd_instruction and not requires_idle and not msg.get("defer_if_working"))
+            or (bool(msg.get("operator_override"))
+                and (operator_authenticated or coordinator_authorized) and manager_generation is None),
             operator_confirm=msg.get("operator_confirm") is True
             and manager_generation is None,
             defer_if_working=defer_if_working,
             audit_deferred=not retry_self_close,
             allow_absent_pane=bool(direct_self and auth.get("session_generation") and not requires_idle),
             attribution=attribution,
-            busy_override_recovery=fd_busy_override,
+            front_desk_override=fd_instruction,
             admission_guard=(
                 (lambda row: self._seat_close_admission(auth, caller_stream_id, target_stream_id, row))
                 if manager_generation is None and auth.get('token_verified')
                 else None if manager_generation is None
                 else lambda row: self._manager_close_admission(msg, host, name, row, manager_generation, auth,
-                    busy_override=fd_busy_override)
+                                                                admission_state=admission_state)
             ),
         )
         if manager_generation is None:
@@ -6785,7 +6788,7 @@ class Server:
             # together; a cancelled caller sees it only after the outcome row.
             async with self.sessions.assistant.authority_lock:
                 result = await _finish_despite_cancel(self._manager_close_locked(
-                    close, msg, auth, target_stream_id, manager_generation))
+                    close, msg, auth, target_stream_id, manager_generation, admission_state))
         # A working pane refused via `defer_if_working` is an explicit,
         # non-error deferral (not a kill, not a generic failure) — intercept it
         # before the `already_closed` read below.
@@ -6919,9 +6922,18 @@ class Server:
 
     async def _manager_close_locked(
         self, close: Callable[[], Awaitable[dict[str, Any]]], msg: dict[str, Any], auth: dict[str, Any],
-        target_stream_id: str, generation: str,
+        target_stream_id: str, generation: str, admission_state: dict[str, bool],
     ) -> dict[str, Any]:
-        result = await close()
+        try:
+            result = await close()
+        except Exception as exc:
+            if admission_state.get("admitted"):
+                try:
+                    await self._manager_audit("close", msg, auth, target_stream_id, generation,
+                        result="error", refusal_code=str(getattr(exc, "code", "close_exception"))[:200])
+                except Exception:
+                    log.exception("manager close outcome audit failed after admitted exception")
+            raise
         if result.get("replayed"):
             return result
         closed_now = not (result.get("failed") or result.get("deferred")
@@ -6935,8 +6947,7 @@ class Server:
 
     async def _manager_audit(self, action: str, msg: dict[str, Any], auth: dict[str, Any],
                              target: str, generation: str | None, *, result: str,
-                             refusal_code: str | None = None, actor_kind: str | None = None,
-                             require_managed: bool = False) -> str | None:
+                             refusal_code: str | None = None, actor_kind: str | None = None) -> str | None:
         """Audit a lifecycle action under the policy revision current at write time.
 
         Only the server-verified seat identity is recorded, never wire claims.
@@ -6945,7 +6956,6 @@ class Server:
         revision = (await self.store.lifecycle_authority_current())["revision"]
         return await lifecycle_authority.append_audit(
             self.store,
-            require_managed=require_managed,
             action=f"manager_{action}", actor_kind=actor_kind,
             actor_identity=str(auth.get("stream_id") or "") or None,
             actor_generation=auth.get("session_generation"), target_stream_id=target,
@@ -6981,30 +6991,24 @@ class Server:
             pending = await self.sessions._pending_child_spawns(sid)
             code = await self.sessions.assistant.manager_fences(
                 target, generation, msg, children=children, pending_spawns=pending,
-                allow_unavailable=action == "close")
+                allow_unavailable=action == "close", allow_protected=desk_close)
         if code is not None:
             await self._manager_audit(action, msg, auth, sid, generation, result="refused", refusal_code=code)
             raise VerbError(code, f"manager {action} refused: {code}")
 
     async def _manager_close_admission(
         self, msg: dict[str, Any], host: str, name: str, row: dict[str, Any] | None,
-        expected_generation: str, auth: dict[str, Any], *, busy_override: bool = False,
+        expected_generation: str, auth: dict[str, Any], *, admission_state: dict[str, bool],
     ) -> None:
         await self._manager_lifecycle_fences("close", msg, host, name, row, auth, expected_generation)
         if (row or {}).get("status") == "closed":
             return
-        code = "close_unauthorized" if busy_override and row.get("parent_stream_id") != auth.get("stream_id") else None
         # Durable attribution precedes the effect: an audit failure refuses the close.
-        desk_close = self.sessions.assistant.front_desk_mode
         code = await self._manager_audit("close", msg, auth, f"{host}:{name}", expected_generation,
-                                         result="refused" if code else "admitted", refusal_code=code,
-                                         require_managed=desk_close)
-        if code == "close_unauthorized":
-            raise VerbError(code, "FD busy override requires its own child")
+                                         result="admitted")
         if code:
             raise VerbError(code, f"manager close refused: {code}")
-        if desk_close:
-            await self.store.front_desk_disposition_custody(f"{host}:{name}", expected_generation)
+        admission_state["admitted"] = True
 
     async def _on_assistant_lifecycle(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Operator designate/revoke and holder transfer of lifecycle authority."""
