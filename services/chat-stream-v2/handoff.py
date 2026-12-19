@@ -256,6 +256,21 @@ class Operation:
             host, name, self.receipt["request_id"], self.receipt, changes
         )
 
+    async def reserved(self, target):
+        """Only the successor this source generation reserved may take work or custody.
+
+        A late stale candidate gets no authority first, then is closed through
+        the normal session close under the lifecycle lock already held."""
+        old, generation, new, successor_generation = self.pair
+        record = await self.store.handoff_successor(old, str(generation or ""))
+        if record is not None and (f"{record['host']}:{record['session_name']}",
+                                   record["successor_generation"]) == (new, str(successor_generation or "")):
+            return
+        self.stage = "successor"
+        await self.sessions._close_locked(*new.split(":", 1), reason="handoff_successor_stale",
+                                          expected_generation=str(target.get("session_generation") or ""))
+        raise Stop("handoff_successor_stale")
+
     async def validate(self, source, target):
         old, generation, new, successor_generation = self.pair
         if not source or not generation or source.get("session_generation") != generation:
@@ -266,6 +281,7 @@ class Operation:
             or target.get("session_generation") != successor_generation
         ):
             raise Stop("handoff_successor_closed")
+        await self.reserved(target)
         binding = self.receipt.get("authorization", {}).get("account_binding")
         if binding and binding_digest(target.get("account_binding")) != binding:
             self.stage = "binding"

@@ -4511,31 +4511,6 @@ class SpawnCtl:
             raise VerbError("stale_owner_generation", "Scheduled handoff owner generation changed or is unbound")
         return str(generation)
 
-    async def _require_reserved_successor(self, source_id: str, source_generation: str, successor_id: str) -> str:
-        """Return the reserved successor's generation, or refuse and close this seat.
-
-        Only the one successor that this source generation reserved at its
-        spawn claim may take its work or custody. A late stale candidate gets
-        no authority first, then is closed through the normal session close."""
-        succ_host, succ_name = self.sessions.split(successor_id)
-        async with self.sessions._lifecycle_lock(succ_host, succ_name):
-            reserved = await self.store.handoff_successor(source_id, source_generation)
-            successor = await self.store.fetch_session(succ_host, succ_name) or {}
-            generation = str(successor.get("session_generation") or "")
-            reserved_id = f"{reserved['host']}:{reserved['session_name']}" if reserved else None
-            if reserved is not None and (reserved_id, reserved["successor_generation"]) == (successor_id, generation):
-                return generation
-            closed = {}
-            if successor.get("status") == "open":
-                closed = await self.sessions._close_locked(succ_host, succ_name, reason="handoff_successor_stale",
-                                                           expected_generation=generation)
-            log.warning("handoff successor refused source=%s successor=%s reserved=%s",
-                        source_id, successor_id, reserved_id)
-            raise VerbError("handoff_successor_stale", "This seat is not the source's reserved successor",
-                            reserved_successor=reserved_id,
-                            stale_closed=successor.get("status") != "open"
-                            or not any(closed.get(k) for k in ("failed", "stale_generation", "deferred")))
-
     async def _finish_handoff(self, msg: dict[str, Any], successor_stream_id: str) -> dict[str, Any]:
         """Complete an admitted spawn, or a direct lifecycle transition."""
         source_id = str(msg.get("handoff_from_stream_id") or "").strip()

@@ -647,6 +647,13 @@ def test_recovery_respects_later_thread_decisions(tmp_path, monkeypatch, later):
             await set_lead(h)
             source, generation = h.source
             target, target_gen = await seat(h, "successor", handoff_from_stream_id=source)
+
+            def reserve(conn):  # as the spawn claim does before any pane
+                with conn:
+                    conn.execute("INSERT INTO v2_handoff_successors VALUES (?, ?, 'node-a', 'successor', ?, 'first', 'one', 0)",
+                                 (source, generation, target_gen))
+
+            await h.store.submit(reserve)
             msg = {"handoff_from_stream_id": source, "_auth_context": auth(h.source)}
             receipt = handoff.pending(
                 msg,

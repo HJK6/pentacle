@@ -263,8 +263,7 @@ def test_lost_reply_and_late_stale_contact_give_no_second_work_or_custody():
         # custody. It gets none and is closed through the normal close path.
         await env.open("late", role="lead", token_hash="late-hash")
         refused = await asyncio.wait_for(ctl._finish_handoff(other, f"{HOST}:late"), 10)
-        assert refused["error_code"] == "handoff_successor_stale", refused
-        assert refused["reserved_successor"] == winner and refused["stale_closed"] is True
+        assert (refused["error_code"], refused["stage"]) == ("handoff_successor_stale", "successor"), refused
         assert refused["children_moved"] == 0 and refused["prompts_moved"] == 0
         assert (await env.store.fetch_session(HOST, "late"))["status"] == "closed"
         assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == f"{HOST}:src"
@@ -368,3 +367,29 @@ def test_daff_recovery_still_retries_after_a_pre_claim_refusal():
 
 async def _noop(*_args, **_kwargs):
     return 0
+
+
+def test_handoff_recovery_also_refuses_an_unreserved_successor():
+    async def run(env):
+        import handoff
+
+        tmux, source, ctl, base = await _setup(env)
+        await env.open("child", role="worker", parent_stream_id=f"{HOST}:src")
+        await env.open("late", role="lead", token_hash="late-hash")
+        late = await env.store.fetch_session(HOST, "late")
+        # Recovery resumes an operation for a seat the source never reserved.
+        operation = handoff.Operation(ctl, {
+            "predecessor": f"{HOST}:src", "successor": f"{HOST}:late",
+            "source_generation": source["session_generation"],
+            "successor_generation": late["session_generation"],
+            "kind": "direct", "reparent_children": True,
+            "steps": {}, "children_moved": 0, "prompts_moved": 0,
+        }, recovering=True)
+        result = await asyncio.wait_for(operation.run(dict(base)), 10)
+        assert (result["error_code"], result["stage"]) == ("handoff_successor_stale", "successor"), result
+        assert (await env.store.fetch_session(HOST, "late"))["status"] == "closed"
+        assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == f"{HOST}:src"
+        await _source_unchanged(env, source)
+        assert tmux.created == 0
+
+    scenario(run)
