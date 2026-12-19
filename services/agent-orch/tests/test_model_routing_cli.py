@@ -387,7 +387,7 @@ def test_work_function_is_separate_from_the_seat_role(calls):
 def test_typed_artifact_digest_is_distinct_from_git_commit():
     args = cli.build_parser().parse_args([
         "report", "--msg-id", "0", "--status", "done",
-        "--result", json.dumps(dict(summary="Examined fixture", findings=[], no_findings=True, next_action="file")),
+        "--result", json.dumps(dict(summary="Examined the synthetic routing fixture", findings=[], no_findings=True, next_action="file")),
         "--qa-verdict", "accept", "--target-sha", "a"*40, "--qa-candidate-identity", "b"*64,
         "--qa-reviewed-scope", "fixture", "--qa-gate-evidence-digest", "c"*64, "--qa-commission-msg-id", "0",
     ])
