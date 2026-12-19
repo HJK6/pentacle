@@ -70,58 +70,97 @@ def initialize(conn):
     # Link to the tag episode, so a later correction cannot revive old context.
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_question_context (
         tag_id INTEGER PRIMARY KEY REFERENCES v2_thread_tags(id),
-        input_id TEXT NOT NULL, prior_question_id TEXT, change_id TEXT)""")
+        input_id TEXT NOT NULL, prior_question_id TEXT, change_id TEXT, input_stream TEXT)""")
+    if not any(row["name"] == "input_stream" for row in conn.execute(
+            "PRAGMA table_info(v2_thread_question_context)")):
+        conn.execute("ALTER TABLE v2_thread_question_context ADD COLUMN input_stream TEXT")
 
 
-def link_context(conn, episode, context, stream, path):
-    """Store references only. All endpoints must already be on this thread."""
+def link_context(conn, episode, context, stream, path, *, actor=None):
+    """Link a question to an input in its source history."""
+    from thread_direct import audience, membership, reserved_name
+    from thread_filing import private_question_input
+
     invalid = ValueError("thread_question_context_invalid")
     if (episode["subject_kind"] != "question" or episode["target_kind"] != "thread"
             or not isinstance(context, dict) or not context.get("input_id")
-            or context.keys() - {"input_id", "prior_question_id", "change_id"}):
+            or context.keys() - {"input_id", "prior_question_id", "change_id"}
+            or any(not isinstance(value, str) or not value for value in context.values())):
         raise invalid
-    target = ("thread", episode["target_id"])
-    for key, value in context.items():
-        if not isinstance(value, str) or not value:
+
+    sources = registry.thread_source_ids(conn, episode["target_id"])
+    targets = {("thread", source) for source in sources}
+    owner = audience(conn, sources[0])
+    existing = conn.execute("""SELECT tag_id,input_id,prior_question_id,change_id,input_stream
+        FROM v2_thread_question_context WHERE tag_id=?""", (episode["id"],)).fetchone()
+    with tags.open_questions(path) as db:
+        question = tags.question_row(db, episode["subject_id"])
+        if question is None:
             raise invalid
-        if key == "prior_question_id":
-            with tags.open_questions(path) as db:
-                prior = tags.question_row(db, value)
-                if value == episode["subject_id"] or not tags.answer_entry(prior):
-                    raise invalid
-            subject = ("question", "", value)
-        else:
-            subject = ("operator_message", stream, value)
-        if target not in tags.live_tags(conn, subject):
+        producer = question["producer_stream_id"]
+        private = reserved_name(producer)
+        if private != (owner is not None):
             raise invalid
-    values = (episode["id"], context["input_id"], context.get("prior_question_id"), context.get("change_id"))
-    existing = conn.execute("SELECT * FROM v2_thread_question_context WHERE tag_id=?", values[:1]).fetchone()
-    if existing and tuple(existing) != values:
-        raise ValueError("thread_question_context_conflict")
-    if not existing:
-        conn.execute("INSERT INTO v2_thread_question_context VALUES (?,?,?,?)", values)
+        if private:
+            origin = membership(conn, producer)
+            if origin not in sources or audience(conn, origin) != owner or (actor is not None and actor != owner):
+                raise invalid
+        if (prior_id := context.get("prior_question_id")) is not None:
+            prior = tags.question_row(db, prior_id)
+            if prior_id == episode["subject_id"] or not tags.answer_entry(prior):
+                raise invalid
+            prior_producer = prior["producer_stream_id"]
+            if (private and membership(conn, prior_producer) not in sources
+                    or not private and reserved_name(prior_producer)
+                    or not targets.intersection(tags.live_tags(conn, ("question", "", prior_id)))):
+                raise invalid
+
+    values = (episode["id"], context["input_id"], context.get("prior_question_id"), context.get("change_id"),
+              producer if private else None)
+    if existing:
+        if tuple(existing) != values:
+            raise ValueError("thread_question_context_conflict")
+        return
+    for key in ("input_id", "change_id"):
+        if (value := context.get(key)) is None:
+            continue
+        if private:
+            if not private_question_input(conn, question, value, owner, origin):
+                raise invalid
+        elif not targets.intersection(tags.live_tags(conn, ("operator_message", stream, value))):
+            raise invalid
+    conn.execute("""INSERT INTO v2_thread_question_context
+        (tag_id,input_id,prior_question_id,change_id,input_stream) VALUES (?,?,?,?,?)""", values)
 
 
-def question_context(conn, identity):
-    rows = conn.execute("""SELECT t.subject_id,c.input_id,c.prior_question_id,c.change_id
-        FROM v2_thread_tags t JOIN v2_thread_question_context c ON c.tag_id=t.id
-        WHERE t.target_kind='thread' AND t.target_id=? AND t.retired_at IS NULL""", (identity,))
-    return {r["subject_id"]: {key: r[key] for key in ("input_id", "prior_question_id", "change_id")
-                              if r[key] is not None} for r in rows}
+def question_context(conn, identity, path=None):
+    """Aggregate the active question links for an already-authorized thread view."""
+    sources = registry.thread_source_ids(conn, identity)
+    questions, linked = {}, {}
+    rows = conn.execute("""SELECT t.subject_id,c.input_id,c.prior_question_id,c.change_id,c.input_stream
+        FROM v2_thread_tags t LEFT JOIN v2_thread_question_context c ON c.tag_id=t.id
+        WHERE t.target_kind='thread' AND t.target_id IN (SELECT value FROM json_each(?))
+        AND t.subject_kind='question' AND t.retired_at IS NULL
+        ORDER BY (t.target_id<>?),t.id""", (json.dumps(sources), sources[0]))
+    for row in rows:
+        linked[row["subject_id"]] = None
+        if row["input_id"] is None or row["subject_id"] in questions:
+            continue
+        context = {key: row[key] for key in ("input_id", "prior_question_id", "change_id") if row[key] is not None}
+        if row["input_stream"] is not None:
+            context["input_ref"] = {"kind": "direct_message", "stream_id": row["input_stream"],
+                                    "input_id": row["input_id"]}
+        questions[row["subject_id"]] = context
 
-
-def linked_questions(conn, identity):
-    return [row[0] for row in conn.execute("""SELECT subject_id FROM v2_thread_tags
-        WHERE target_kind='thread' AND target_id=? AND subject_kind='question'
-        AND retired_at IS NULL ORDER BY id""", (identity,))]
+    waiting = []
+    if linked and path is not None:
+        with tags.open_questions(path) as db:
+            waiting = [key for key in linked if (row := tags.question_row(db, key)) and row["state"] == "open"]
+    return {"source_ids": sources, "questions": questions, "waiting": waiting}
 
 
 def waiting(conn, identity, path):
-    ids = linked_questions(conn, identity)
-    if not ids:
-        return []
-    with tags.open_questions(path) as db:
-        return [key for key in ids if (row := tags.question_row(db, key)) and row["state"] == "open"]
+    return question_context(conn, identity, path)["waiting"]
 
 
 def review(conn, ledger, actor):
@@ -159,7 +198,7 @@ def review(conn, ledger, actor):
         if private and (private["pending"] or any(q["state"] == "open" for q in private["questions"])):
             continue
         if ((inputs or private) and not outstanding and all(_member_finalized_conn(conn, stream, key) for key in inputs)
-                and not any(waiting(conn, source, questions_path) for source in sources)):
+                and not waiting(conn, identity, questions_path)):
             item = {"thread_id": identity, "answered": inputs}
             if private:
                 item["direct_replies"] = [turn["reply"]["event_id"] for turn in private["turns"]]

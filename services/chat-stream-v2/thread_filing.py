@@ -227,6 +227,29 @@ def _proven_input(conn, rows, stream, archived):
     return None
 
 
+def private_question_input(conn, question, input_id, owner, origin):
+    """Verify a delivered private input to the generation that asked the question."""
+    producer, generation = question["producer_stream_id"], question["producer_session_generation"]
+    attempt = conn.execute("""SELECT a.*,t.input_digest FROM v2_thread_direct_attempts a
+        JOIN v2_thread_direct_turns t USING(turn_id)
+        WHERE a.send_key=? AND a.stream_id=? AND a.generation=? AND t.thread_id=?""",
+                           (input_id, producer, generation, origin)).fetchone()
+    if attempt is None:
+        return False
+    receipt, rows = thread_direct._receipt(conn, attempt, attempt, owner)
+    if receipt is None or not receipt["submission_confirmed"] or not tags.direct_receipt(receipt):
+        return False
+    rows = [row for row in rows if (json.loads(row["meta_json"]).get("_input_proof") or {}).get(
+        "proof_generation") == generation]
+    source = _proven_input(conn, rows, producer, tags.archived_event_table(conn))
+    if source is None or not source["event_ts"]:
+        return False
+    try:
+        return tags.instant(source["event_ts"]) <= tags.instant(question["created_at"])
+    except (TypeError, ValueError):
+        return False
+
+
 def _first_final(conn, table, source, transcript):
     clause = " AND json_extract(event_json,'$.raw.source_session_identity')=?" if transcript else ""
     args = (source["stream_id"], source["session_created_at"], source["event_id"])
