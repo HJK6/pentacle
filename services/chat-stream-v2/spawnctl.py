@@ -327,6 +327,14 @@ class _PreparingQaStore:
         return commit
 
 
+def _launch_payload(msg: dict[str, Any]) -> dict[str, Any]:
+    """Keep routing bookkeeping out of the frozen payload checked at selection and admission."""
+    if msg.get("_verified_continuation") is True and msg.get("_routing_continuity") is True:
+        return {k: v for k, v in msg.items()
+                if k not in {"_verified_continuation", "_routing_continuity", "_routing_wire"}}
+    return msg
+
+
 def authority_restore_request(msg: dict[str, Any]) -> bool:
     """The daemon's own authority restore (assistant_authority_restore.AuthorityRestore.step).
 
@@ -2678,7 +2686,7 @@ class SpawnCtl:
         if msg.get("_model_routing") and msg["_model_routing"]["outcome"] == "selected":
             self._check_fresh_model(msg, host)
         launch_msg = {
-            **msg,
+            **_launch_payload(msg),
             "visibility": effective_visibility,
             **({"_native_initial_prompt_path": native_prompt_path} if native_prompt_path else {}),
             **({"_resume_jsonl_path": resume_jsonl_path} if resume_jsonl_path else {}),
@@ -3715,7 +3723,7 @@ class SpawnCtl:
                 if override and override["payload_hash"]!=self._spawn_payload_hash(msg):
                     raise AccountError("account_pool_override_stale")
                 admission_message = {
-                    **msg, **({"_pool_spawn_override": override} if override else {}),
+                    **_launch_payload(msg), **({"_pool_spawn_override": override} if override else {}),
                     **({"_account_resume_source": resume_source} if resume_source else {}),
                 }
                 await account_runtime.admit_launch({**open_flds, "host":host, "stream_id":f"{host}:{name}"},
