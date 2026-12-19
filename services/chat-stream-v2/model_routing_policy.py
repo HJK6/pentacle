@@ -316,8 +316,12 @@ def _context_inputs(policy, context):
     ):
         _context_error("producer_providers", "expected verified providers or null identities")
 
+    predecessor = context.get("predecessor_minimum")
+    if predecessor is not None and predecessor not in COMPLEXITIES:
+        _context_error("predecessor_minimum", "expected a supported complexity")
     reasons = []
     floors = (
+        (predecessor, "Verified predecessor"),
         (policy["elevated_minimum"] if risk == "elevated" else None, "Elevated risk"),
         (policy.get("spec_minimums", {}).get(context.get("spec_id")), "Verified work minimum"),
         (producer_complexity if role == "qa" else None, "Reviewed work complexity"),
@@ -345,12 +349,13 @@ def assignment_case(policy, context):
         if role == "advisor" and facts.keys() == {"lane_id"} and _text(facts["lane_id"]):
             return "difficult_lane" if facts["lane_id"] in config["difficult_lanes"] else None
         if (role == "coordinator" and facts.keys() == {"nexus_name", "unavailable_ref"}
-                and all(_text(v) for v in facts.values())):
+                and all(_text(v) for v in facts.values())
+                and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", facts["nexus_name"])):
             return "alternate_coordinator"
     _context_error("assignment", "use an exact verified assignment for this role")
 
 
-def _assignment_limits(policy, context, complexity, provider, pair, preferred, choices, explicit):
+def _assignment_limits(policy, context, complexity, provider, pair, *, preferred_match=None, explicit):
     """Apply hard work limits after floors, overrides and reviewer retention."""
     config = policy.get("assignment_rules")
     if not config:
@@ -358,7 +363,18 @@ def _assignment_limits(policy, context, complexity, provider, pair, preferred, c
     role = context["role"]
     model, effort = pair["model"], pair["effort"]
     case = assignment_case(policy, context)
-    allowed = provider == preferred and pair == choices.get(preferred)
+    allowed = preferred_match
+    if preferred_match is None:
+        # A new preference is not a revocation. Check the review tier and
+        # impact independently, then enforce current grants in _eligible.
+        if case == "important_review":
+            allowed = (provider, model, effort) == ("claude", "claude-opus-5-5", "medium")
+        elif complexity == "routine":
+            allowed = (provider, model, effort) in (
+                ("codex", "gpt-6-luna", "max"), ("claude", "claude-sonnet-5-5", "high"))
+        else:
+            allowed = (provider, model, effort) in (
+                ("codex", "gpt-6.2-sol", "medium"), ("claude", "claude-opus-5-5", "medium"))
     if role == "worker" and complexity == "very_high":
         allowed = False
     if role == "lead" and complexity == "routine" and model == "gpt-6.1-terra" and effort == "xhigh":
@@ -535,8 +551,9 @@ def resolve(policy: dict, context: dict, catalog: dict) -> dict:
         raise RoutingError("routing_model_forbidden", "Choose a provider enabled by the routing policy.")
     pair = _pair(choices, provider, override)
     explicit_pair = "model" in override or "effort" in override
-    _assignment_limits(policy, context, complexity, provider, pair, preferred, choices,
-                       all(key in override for key in TUPLE_FIELDS))
+    _assignment_limits(policy, context, complexity, provider, pair,
+                       preferred_match=provider == preferred and pair == choices.get(preferred),
+                       explicit=all(key in override for key in TUPLE_FIELDS))
     desk_required = _eligible(
         policy, context, catalog, restrictions, provider, pair, approval, explicit_pair=explicit_pair,
     )
@@ -560,12 +577,7 @@ def check_retained(policy: dict, context: dict, catalog: dict, *, provider: str,
     restrictions = tuple(_applicable_restrictions(policy, context))
     pair = {"model": model, "effort": effort}
     if "assignment_rules" in policy:
-        row = policy["roles"][role]
-        rules = {_exception_key(rule): rule for rule in row.get("exceptions", [])}
-        preferred, choices, _, _ = _preferences(
-            policy, row, rules, complexity, context.get("phase"),
-            (context.get("caller_provider"), context.get("caller_model")), assignment_case(policy, context))
-        _assignment_limits(policy, context, complexity, provider, pair, preferred, choices, True)
+        _assignment_limits(policy, context, complexity, provider, pair, explicit=True)
     approval = _approved_tuple(context) if "assignment_rules" in policy else None
     desk_required = _eligible(policy, context, catalog, restrictions, provider, pair, approval)
     reasons.append("Retained the verified reviewer tuple for the same open repair cycle.")

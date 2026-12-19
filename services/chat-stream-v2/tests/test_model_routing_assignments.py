@@ -1,5 +1,7 @@
 """Exercise verified work assignments through the real routing control surface."""
+import asyncio
 import json
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,7 +29,7 @@ async def enable(ctl, draft):
 
 
 @pytest.mark.asyncio
-async def test_authenticated_purpose_and_preview(instance):
+async def test_authenticated_purpose_and_preview(instance, monkeypatch):
     ctl, pane = instance
     auth, spec = await seat(ctl)
     await enable(ctl, approved())
@@ -44,9 +46,46 @@ async def test_authenticated_purpose_and_preview(instance):
         await ctl.spawn(message, HOST)
     assert err.value.code == "routing_assignment_forbidden"
     assert not pane.created
+    fake_account(monkeypatch, ctl)
+    key = message["idempotency_key"]
+    await call(ctl, "approve", stream_id=auth["stream_id"], generation=auth["session_generation"],
+               **case, spawn_key=key, provider="claude", model="claude-fable-5-2", effort="high",
+               expires_at=time.time()+120, reason="Design review", authority_ref="decision",
+               expected_revision=1, request_id="approve-design")
+
+    async def preview(spawn_key):
+        return await call(ctl, "preview", use_requester=True, cases=[dict(case, spawn_key=spawn_key)],
+                          _auth_context=auth)
+
+    with pytest.raises(VerbError, match="Bind this assignment"):
+        await preview("different-key")
+    result = (await preview(key))["results"][0]["proposed"]
+    assert result["model"] == (await ctl.spawn(message, HOST))["model_routing"]["model"]
+    with pytest.raises(VerbError, match="Bind this assignment"):
+        await preview(key)
 
 
-@pytest.mark.parametrize("floor", [{"risk": "elevated"}, {"producer_complexity": "high"}])
+def test_retained_review_obeys_hard_limits_after_preference_change():
+    policy = approved()
+    policy["assignment_rules"]["preservation"] = False
+    qa = policy["roles"]["qa"]
+    sol = dict(provider="codex", model="gpt-6.2-sol", effort="medium")
+    ctx = dict(role="qa", phase="qa", complexity="high", producer_providers=["codex"], approved_tuple=sol)
+    qa["choices"]["claude"] = dict(model="claude-opus-5-5", effort="medium")
+    qa["preferred_provider"] = "claude"
+    validate_policy(policy, catalog())
+    assert resolve(policy, ctx, catalog())["provider"] == "claude"
+    assert check_retained(policy, ctx, catalog(), **sol)["model"] == sol["model"]
+    for changed in (dict(approved_tuple=None), dict(assignment={"impact": "change"}),
+                    dict(complexity="very_high")):
+        with pytest.raises(RoutingError):
+            check_retained(policy, {**ctx, **changed}, catalog(), **sol)
+    policy["qa_mode"] = "require"
+    with pytest.raises(RoutingError):
+        check_retained(policy, ctx, catalog(), **sol)
+
+
+@pytest.mark.parametrize("floor", [{"risk": "elevated"}, {"producer_complexity": "high"}, {"predecessor_minimum": "high"}])
 def test_mechanical_reviewer_cannot_ignore_floor(floor):
     ctx = dict(role="qa", phase="qa", complexity="routine", producer_providers=["codex"], **floor)
     pair = dict(provider="codex", model="gpt-6-luna", effort="max")
@@ -91,8 +130,42 @@ def fake_account(monkeypatch, ctl, alias="example"):
     monkeypatch.setattr(ctl, "_resolve_launch", bound)
 
 
+async def cli_handoff(monkeypatch, tmp_path, ctl, auth, level):
+    from agent_orch import cli, config
+    source = auth["stream_id"]
+    captured = []
+    pasted = []
+
+    async def capture(_config, payload, *, timeout):
+        captured.append(payload)
+        return {"type": "spawn.ok"}
+
+    async def paste(name, text):
+        pasted.append((name, text))
+
+    async def observed(name, brief, *args, **kwargs):
+        return pasted[-1] == (name, brief)
+
+    async def native(_stream_id, brief, **kwargs):
+        from types import SimpleNamespace
+        return SimpleNamespace(proven=bool(brief))
+
+    monkeypatch.setattr(ctl, "_confirm_native_initial_prompt", native)
+    if not hasattr(ctl.tmux, "paste"):
+        monkeypatch.setattr(ctl.tmux, "paste", paste, raising=False)
+    monkeypatch.setattr(ctl, "_confirm_brief_delivery", observed)
+    monkeypatch.setattr(cli, "load_config", lambda: config.Config("ws://unused", "", HOST, tmp_path))
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _: source)
+    monkeypatch.setattr(cli, "spawn_once", capture)
+    args = ["spawn", "--handoff", "--complexity", level, "--idempotency-key", "next",
+            "--initial-prompt", "Continue this assignment."]
+    assert await asyncio.to_thread(cli.main, args) == 0
+    return dict(captured[0], _auth_context=auth, caller_stream_id=source,
+                from_stream_id=source, ready_marker="READY")
+
+
 @pytest.mark.asyncio
-async def test_design_handoff_keeps_purpose_and_account(instance, monkeypatch):
+async def test_design_handoff_keeps_purpose_and_account(instance, monkeypatch, tmp_path):
     ctl, pane = instance
     await enable(ctl, approved())
     _, spec = await seat(ctl)
@@ -105,11 +178,12 @@ async def test_design_handoff_keeps_purpose_and_account(instance, monkeypatch):
     assert (await ctl.spawn(request, HOST))["replayed"]
     source = first["stream_id"]
     auth = dict(token_verified=True, stream_id=source, session_generation=first["session"]["session_generation"])
-    wire = dict(type="spawn", objective="Continue design", ready_marker="READY", handoff=True,
-                handoff_from_stream_id=source, from_stream_id=source, caller_stream_id=source,
-                session_name="successor", request_id="next", idempotency_key="next", _auth_context=auth)
+    wire = await cli_handoff(monkeypatch, tmp_path, ctl, auth, "medium")
     with pytest.raises(VerbError):
         await ctl.spawn(dict(wire, routing=dict(WIRE["routing"], assignment={"impact": "qa"})), HOST)
+    with pytest.raises(VerbError) as conflict:
+        await ctl.spawn(dict(wire, role="worker"), HOST)
+    assert conflict.value.code == "routing_assignment_stale"
     assert pane.created == 1
     result = await ctl.spawn(wire, HOST)
     assert result["model_routing"]["assignment"] == purpose
@@ -130,8 +204,8 @@ async def test_resolved_account_must_match_before_effect(instance, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_granted_review_repair_requires_new_scoped_grant():
-    import time
+async def test_granted_review_repair_requires_new_scoped_grant(monkeypatch, tmp_path):
+    import model_routing
     from tests.test_model_routing_qa import SPEC, SHA, state, assign, intent, send_msg, verdict
     store, sessions, pane, comms, _, _ = await state()
     try:
@@ -165,6 +239,18 @@ async def test_granted_review_repair_requires_new_scoped_grant():
             assert (await comms.send(msg))["receipt_id"] == result["receipt_id"]
             assert len(pane.pastes) == index + 1
             if index == 0:
+                actor = dict(token_verified=True, stream_id=target["stream_id"],
+                             session_generation=target["session_generation"])
+                wire = await cli_handoff(monkeypatch, tmp_path, ctl, actor, "high")
+                with pytest.raises(VerbError) as conflict:
+                    await model_routing.prepare(ctl, dict(wire, phase="spec"), HOST)
+                assert conflict.value.code == "routing_qa_handoff_conflict"
+                await call(ctl, "approve", **dict(grant, stream_id=actor["stream_id"],
+                           generation=actor["session_generation"], spawn_key="next", request_id="handoff"))
+                handoff = await model_routing.prepare(ctl, wire, HOST)
+                assert handoff["phase"] == "qa"
+                assert handoff["routing"]["candidate"] == digest
+                assert handoff["model"] == target["effective_model"]
                 await verdict(store, "assigned", 0)
         assert await store.submit(lambda c: c.execute(
             "SELECT count(*) FROM routing_approvals WHERE used_by IS NOT NULL").fetchone()[0]) == 2
@@ -173,7 +259,6 @@ async def test_granted_review_repair_requires_new_scoped_grant():
 
 
 async def approve_astra(ctl, auth, spec, key, role, assignment):
-    import time
     return await call(ctl, "approve", stream_id=auth["stream_id"], generation=auth["session_generation"],
                       spec_id=spec, host=HOST, spawn_key=key, role=role, provider="codex",
                       model="gpt-6.3-astra", effort="high", complexity="routine", assignment=assignment,
@@ -182,7 +267,7 @@ async def approve_astra(ctl, auth, spec, key, role, assignment):
 
 
 @pytest.mark.asyncio
-async def test_dedicated_advisor_rechecks_lane_at_handoff(instance, monkeypatch):
+async def test_dedicated_advisor_rechecks_lane_at_handoff(instance, monkeypatch, tmp_path):
     ctl, pane = instance
     auth, spec = await seat(ctl)
     await enable(ctl, approved())
@@ -207,9 +292,7 @@ async def test_dedicated_advisor_rechecks_lane_at_handoff(instance, monkeypatch)
     source = first["stream_id"]
     auth = dict(token_verified=True, stream_id=source, session_generation=first["session"]["session_generation"])
     await approve_astra(ctl, auth, spec, "next", "advisor", assignment)
-    wire = dict(type="spawn", objective="Continue assignment", ready_marker="READY", handoff=True,
-                handoff_from_stream_id=source, from_stream_id=source, caller_stream_id=source,
-                session_name="successor", request_id="next", idempotency_key="next", _auth_context=auth)
+    wire = await cli_handoff(monkeypatch, tmp_path, ctl, auth, "routine")
     await ctl.store.submit(lambda c: membership(c, []))
     with pytest.raises(VerbError) as error:
         await ctl.spawn(wire, HOST)
@@ -223,7 +306,7 @@ async def test_dedicated_advisor_rechecks_lane_at_handoff(instance, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_named_coordinator_grant_cannot_be_redirected(instance):
+async def test_named_coordinator_grant_cannot_be_redirected(instance, monkeypatch):
     import model_routing
     ctl, pane = instance
     auth, spec = await seat(ctl)
@@ -239,9 +322,16 @@ async def test_named_coordinator_grant_cannot_be_redirected(instance):
     with pytest.raises(VerbError) as error:
         await model_routing.prepare(ctl, wire, HOST)
     assert error.value.code == "routing_assignment_stale"
+    wire.pop("session_name")
+    with pytest.raises(VerbError) as error:
+        await model_routing.prepare(ctl, wire, HOST)
+    assert error.value.code == "routing_assignment_stale"
     result = await model_routing.prepare(ctl, dict(wire, session_name="dedicated"), HOST)
     assert result["model"] == "gpt-6.3-astra"
     assert not pane.created
+    fake_account(monkeypatch, ctl)
+    launched = await ctl.spawn(dict(wire, session_name="dedicated", parent_stream_id=auth["stream_id"]), HOST)
+    assert launched["stream_id"] == f"{HOST}:dedicated"
 
 
 @pytest.mark.asyncio
@@ -280,7 +370,7 @@ async def test_authenticated_impact_preview_uses_verified_review_origin():
         ctl = comms.spawnctl
         await enable(ctl, approved())
         owner = await assign(store, sessions, comms, "builder", provider="codex")
-        case = dict(role="qa", phase="qa", spec_id=SPEC, surface="admission", cycle=1,
+        case = dict(role="qa", spec_id=SPEC, surface="admission", cycle=1,
                     assignment={"impact": "change"}, host=HOST, **intent(owner))
         preview = await call(ctl, "preview", use_requester=True, cases=[case])
         assert preview["results"][0]["proposed"]["model"] == "claude-opus-5-5"
@@ -290,3 +380,39 @@ async def test_authenticated_impact_preview_uses_verified_review_origin():
         assert not pane.pastes
     finally:
         store.stop()
+
+
+@pytest.mark.asyncio
+async def test_handoff_preserves_elevated_work_and_requires_new_grant(instance, monkeypatch):
+    ctl, pane = instance
+    auth, spec = await seat(ctl)
+    await enable(ctl, approved())
+    fake_account(monkeypatch, ctl)
+
+    async def grant(actor, key):
+        await call(ctl, "approve", stream_id=actor["stream_id"], generation=actor["session_generation"],
+                   spec_id=spec, host=HOST, spawn_key=key, role="worker", provider="codex",
+                   model="gpt-6.2-sol", effort="high", complexity="routine", expires_at=time.time()+120,
+                   reason="Elevated work", authority_ref="decision", expected_revision=1,
+                   request_id=f"approve-{key}")
+
+    await grant(auth, WIRE["idempotency_key"])
+    intent = dict(version=1, complexity="routine")
+    first = await ctl.spawn(dict(WIRE, spec_id=spec, _auth_context=auth, parent_stream_id=auth["stream_id"],
+                                 routing=dict(intent, risk="elevated")), HOST)
+    source = first["stream_id"]
+    actor = dict(token_verified=True, stream_id=source, session_generation=first["session"]["session_generation"])
+    wire = dict(type="spawn", objective="Continue work", ready_marker="READY", handoff=True,
+                handoff_from_stream_id=source, from_stream_id=source, caller_stream_id=source,
+                session_name="successor", request_id="next", idempotency_key="next", _auth_context=actor,
+                routing=intent)
+    with pytest.raises(VerbError) as error:
+        await ctl.spawn(wire, HOST)
+    assert error.value.code == "routing_desk_approval_required"
+    await grant(actor, "next")
+    with pytest.raises(VerbError) as error:
+        await ctl.spawn(dict(wire, routing=dict(intent, risk="normal")), HOST)
+    assert error.value.code == "routing_assignment_stale"
+    assert pane.created == 1
+    route = (await ctl.spawn(wire, HOST))["model_routing"]
+    assert (route["risk"], route["complexity"], route["model"]) == ("elevated", "high", "gpt-6.2-sol")

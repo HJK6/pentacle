@@ -478,3 +478,16 @@ def test_assignment_preview_conflicts_and_source_digest_validation(calls, tmp_pa
                   "--reason", "Review", "--confirm-source", "not-a-digest"])
     assert exc.value.code == 2
     assert not calls
+
+
+def test_named_nexus_spawn_and_scoped_request_preview(calls):
+    facts = {"nexus_name": "dedicated", "unavailable_ref": "decision"}
+    args = ["spawn", "--role", "nexus", "--complexity", "routine", "--spec-id", SPEC,
+            "--routing-assignment", json.dumps(facts), "--request-id", "request"]
+    assert cli.main([*args, "--dry-run"]) == 0
+    assert calls[-1]["cases"][0]["spawn_key"] == "request"
+    args += ["--idempotency-key", "assignment"]
+    assert cli.main([*args, "--dry-run"]) == 0
+    assert calls[-1]["cases"][0]["spawn_key"] == "assignment"
+    assert cli.main(args) == 0
+    assert calls[-1]["session_name"] == facts["nexus_name"]

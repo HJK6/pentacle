@@ -1416,6 +1416,8 @@ def spawn(args: argparse.Namespace) -> int:
                         return 2
                 return model_routing_cli.preview_intent(config, args, routing, host=host)
             resolved_spawn = {"routing": routing}
+            if not handoff and args.role == "nexus" and "nexus_name" in routing.get("assignment", {}):
+                resolved_spawn["session_name"] = routing["assignment"]["nexus_name"]
         elif handoff:
             if not handoff_from_stream_id:
                 raise SpawnProfileError("handoff_source_unknown", "retiring stream id is unavailable")

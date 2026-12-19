@@ -216,6 +216,7 @@ def preview_intent(config, args: argparse.Namespace, routing: dict, *, host: str
     role = routing.get("work_function") or {"nexus": "coordinator"}.get(role, role)
     case = {"host": host, "role": role, "complexity": routing["complexity"]}
     for key, value in (
+        ("spawn_key", getattr(args, "idempotency_key", None) or getattr(args, "request_id", None)),
         ("phase", getattr(args, "phase", None)),
         ("spec_id", qa_spec or (spec_ids if isinstance(spec_ids, str) else next(iter(spec_ids), None))),
         ("risk", routing.get("risk")),

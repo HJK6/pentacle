@@ -90,8 +90,10 @@ def _preview(snapshot, context, cat):
     try:
         # Simulated actors and approvals have no authority outside this pure call.
         outcome = policy.resolve(snapshot["policy"], {**context, "now": time.time()}, cat)
+        if context.get("approved_tuple"):
+            bind_grant(outcome, context)
         return dict(outcome, decision_id=identifier)
-    except policy.RoutingError as exc:
+    except (policy.RoutingError, VerbError) as exc:
         return dict(decision_id=identifier, error_code=exc.code, error=str(exc))
 
 
@@ -113,7 +115,38 @@ def verify_assignment(conn, policy_data, context, *, authorized):
             raise VerbError("routing_assignment_stale", "Refresh the dedicated advisor lane and work")
 
 
-def _authenticated_case(conn, supplied, caller, auth, admin, snapshot):
+def authorize(conn, settings, context, origin, key, *, privileged, inherited=False, approved=None,
+              continuing=None):
+    fields = dict(stream_id=context["caller_stream_id"], generation=context["caller_generation"],
+                  role=context["role"], host=context["host"], spec_id=context["spec_id"], spawn_key=key,
+                  phase=context["phase"], expected_revision=settings["revision"])
+    governed = "assignment_rules" in settings["policy"]
+    if governed:
+        fields.update(assignment=context.get("assignment"), complexity=context["complexity"])
+        if context["role"] == "qa":
+            fields.update({k: origin[k] for k in ("surface", "cycle", "candidate")})
+    scope = db.scope(fields)
+    grant = approved or db.approval(conn, scope, time.time(), continuing=continuing)
+    if grant:
+        context["approved_tuple"] = grant
+    verify_assignment(conn, settings["policy"], context, authorized=privileged or inherited or bool(grant))
+    if governed and grant and isinstance(context.get("override"), dict):
+        # An exact desk grant can authorize a frontier choice without delegating other overrides.
+        if (context["role"] == "qa" and all(context["override"].get(k) == grant[k] for k in policy.TUPLE_FIELDS)
+                and grant["effort"] == "high"):
+            context["authorized_override"] = True
+    return scope
+
+
+def bind_grant(receipt, context, scope=None):
+    if receipt["desk_approval_required"] or ("assignment" in context and "approved_tuple" in context):
+        if any(context["approved_tuple"][k] != receipt[k] for k in policy.TUPLE_FIELDS):
+            raise VerbError("routing_approval_denied", "Refresh the exact assignment grant")
+        if scope is not None:
+            receipt["approval_id"] = scope
+
+
+def _authenticated_case(conn, supplied, caller, auth, admin, snapshot, active):
     case = {k: v for k, v in supplied.items()
             if k in ("host", "role", "phase", "spec_id", "complexity", "risk", "override", "assignment")}
     case.update(caller_stream_id=caller.get("stream_id"), caller_generation=caller.get("session_generation"),
@@ -121,7 +154,7 @@ def _authenticated_case(conn, supplied, caller, auth, admin, snapshot):
                 authorized_override=admin)
     if "assignment" in case and case.get("role") not in policy.ROLES:
         raise VerbError("routing_role_unknown", "Provide the assigned role")
-    verify_assignment(conn, snapshot["policy"], case, authorized=admin)
+    origin = {}
     if case.get("role") == "qa" and "assignment_rules" in snapshot["policy"]:
         import model_routing_qa as qa
         phase = case.get("phase") or "qa"
@@ -133,6 +166,15 @@ def _authenticated_case(conn, supplied, caller, auth, admin, snapshot):
         origin = qa.origin(conn, message, caller)
         case.update(phase=phase, producer_providers=origin["producer_providers"],
                     producer_complexity=origin["producer_complexity"])
+    # Only an unchanged live snapshot can use a real, unspent grant.
+    key = supplied.get("spawn_key")
+    if (isinstance(key, str) and key and snapshot["policy"] == active["policy"]
+            and snapshot["mode"] == active["mode"]):
+        for field in ("role", "host", "phase", "spec_id", "complexity"):
+            case.setdefault(field, None)
+        authorize(conn, active, case, origin, key, privileged=admin)
+    else:
+        verify_assignment(conn, snapshot["policy"], case, authorized=admin)
     return case
 
 
@@ -209,7 +251,7 @@ def _dispatch(conn, msg, cat):
                 raise VerbError("routing_cases_invalid", "Provide one request for an authenticated preview")
             if caller.get("routing_integrity") == "mismatch":
                 raise VerbError("routing_actor_mismatch", "Repair the caller's launch identity")
-            cases = [_authenticated_case(conn, cases[0], caller, auth, admin, after)]
+            cases = [_authenticated_case(conn, cases[0], caller, auth, admin, after, active)]
         source = after["policy"].get("assignment_rules", {}).get("source_digest")
         return dict(revision=active["revision"], proposed=after,
                     **({"confirm_source": source} if source else {}),
