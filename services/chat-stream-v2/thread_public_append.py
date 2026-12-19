@@ -277,6 +277,21 @@ def reserve(conn, ledger, args, auth, *, is_standing=None):
     return dict(conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?", (key,)).fetchone()) | {"reconcile_only": False}
 
 
+def _matches_reservation(row, reservation):
+    """Use the same receipt binding for reconnect, input filing and reply filing."""
+    claim = {"thread_id": reservation["thread_id"], "request_id": reservation["request_id"],
+             "stream_id": reservation["lead_stream_id"], "generation": reservation["lead_generation"]}
+    try:
+        meta = json.loads(row["meta_json"] or "{}")
+        return (row["request_id"] == claim["request_id"] and row["to_stream_id"] == claim["stream_id"]
+                and row["actor_trusted"] == 1 and row["actor_stream_id"] == reservation["operator"]
+                and isinstance(row["display_text"], str)
+                and hashlib.sha256(row["display_text"].encode()).hexdigest() == reservation["input_digest"]
+                and isinstance(meta, dict) and meta.get("_thread_public_append") == claim)
+    except (TypeError, ValueError):
+        return False
+
+
 def reconcile(conn, ledger, args, auth, *, is_standing=None):
     """Read one reservation without authorizing another physical send."""
     actor = thread_direct.operator(auth)
@@ -286,9 +301,7 @@ def reconcile(conn, ledger, args, auth, *, is_standing=None):
         raise ValueError("thread_public_append_unauthorized")
     _public_sources(conn, ledger, row["thread_id"], is_standing)
     receipts = tags.receipt_rows(conn, key, row["lead_stream_id"]).fetchall()
-    matching = [receipt for receipt in receipts if receipt["actor_trusted"] == 1
-                and receipt["actor_stream_id"] == actor and isinstance(receipt["display_text"], str)
-                and hashlib.sha256(receipt["display_text"].encode()).hexdigest() == row["input_digest"]]
+    matching = [receipt for receipt in receipts if _matches_reservation(receipt, row)]
     landed = next((receipt for receipt in matching if receipt["submission_confirmed"] == 1
                    and receipt["state"] == receipt["delivery"] == "landed"), None)
     proof_rows = []
@@ -399,14 +412,9 @@ def file_receipt(conn, ledger, row, entry):
                                (row["request_id"],)).fetchone()
     if reservation is None or row["to_stream_id"] != reservation["lead_stream_id"]:
         return None
-    claim = {"thread_id": reservation["thread_id"], "request_id": reservation["request_id"],
-             "stream_id": reservation["lead_stream_id"], "generation": reservation["lead_generation"]}
+    if not _matches_reservation(row, reservation):
+        return False
     try:
-        meta = json.loads(row["meta_json"] or "{}")
-        if (meta.get("_thread_public_append") != claim or row["actor_trusted"] != 1
-                or row["actor_stream_id"] != reservation["operator"] or not isinstance(row["display_text"], str)
-                or hashlib.sha256(row["display_text"].encode()).hexdigest() != reservation["input_digest"]):
-            return False
         _public_sources(conn, ledger, reservation["thread_id"], getattr(ledger, "public_append_standing_checker", None))
         existing = set(tags.live_tags(conn, entry.subject))
         if existing and existing != {("thread", reservation["thread_id"])}:
@@ -429,12 +437,7 @@ def find_unambiguous_reply(conn, ledger, filing_row, archived):
     try:
         _public_sources(conn, ledger, reservation["thread_id"], getattr(ledger, "public_append_standing_checker", None))
         receipt_rows = tags.receipt_rows(conn, reservation["request_id"], reservation["lead_stream_id"]).fetchall()
-        expected_claim = {"thread_id": reservation["thread_id"], "request_id": reservation["request_id"],
-                          "stream_id": reservation["lead_stream_id"], "generation": reservation["lead_generation"]}
-        valid = [r for r in receipt_rows if r["actor_trusted"] == 1 and r["actor_stream_id"] == reservation["operator"]
-                 and isinstance(r["display_text"], str)
-                 and hashlib.sha256(r["display_text"].encode()).hexdigest() == reservation["input_digest"]
-                 and json.loads(r["meta_json"] or "{}").get("_thread_public_append") == expected_claim]
+        valid = [r for r in receipt_rows if _matches_reservation(r, reservation)]
         landed = next((r for r in valid if r["submission_confirmed"] == 1 and r["state"] == r["delivery"] == "landed"), None)
         if landed is None:
             return None

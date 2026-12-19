@@ -915,3 +915,31 @@ def test_operator_can_read_exact_append_target_without_sending(tmp_path, monkeyp
             "SELECT count(*) FROM v2_thread_public_appends").fetchone()[0]) == 0
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("change", ["missing", "different"])
+def test_reconnect_requires_receipt_for_the_reserved_thread(tmp_path, monkeypatch, change):
+    from test_thread_direct import install_transcript
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        install_transcript(h, monkeypatch)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "bound-receipt", "expected_lead": view["lead"], "input": "Hello"}
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+
+        def substitute(conn):
+            with conn:
+                conn.execute("""UPDATE v2_send_receipts SET meta_json=CASE WHEN ?='missing'
+                    THEN json_remove(meta_json,'$._thread_public_append')
+                    ELSE json_set(meta_json,'$._thread_public_append.thread_id','other') END
+                    WHERE request_id=?""", (change, args["request_id"]))
+
+        await h.store.submit(substitute)
+        replay = await ledger.request("thread.append", args, OPERATOR)
+        assert replay["state"] == "unresolved"
+        assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
