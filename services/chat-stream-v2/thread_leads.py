@@ -3,6 +3,7 @@
 from store_assistant_binding import _seat_conn
 from store_host_transfer import authority_state
 import thread_tags as tags
+from thread_lifecycle import LEAD_RELEASE_EVENTS
 
 
 class ThreadLeadError(ValueError):
@@ -13,10 +14,10 @@ class ThreadLeadError(ValueError):
 
 # Only a set that is still the last binding decision counts. Keep broken
 # records visible even in a reverse lookup, where the seat cannot be known.
-_CURRENT = """SELECT t.thread_id, l.lead_stream_id, l.lead_generation
+_CURRENT = f"""SELECT t.thread_id, l.lead_stream_id, l.lead_generation
     FROM v2_threads t JOIN v2_thread_events e ON e.sequence=(
         SELECT sequence FROM v2_thread_events WHERE thread_id=t.thread_id
-        AND operation IN ('lead_set','lead_cleared','parked','finished')
+        AND operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
         ORDER BY sequence DESC LIMIT 1)
     LEFT JOIN v2_thread_lead_events l ON l.sequence=e.sequence
     WHERE e.operation='lead_set'"""

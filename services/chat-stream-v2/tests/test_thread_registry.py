@@ -240,7 +240,10 @@ def test_future_event_survives_rollback_and_rebuild(tmp_path):
         key = await h.store.submit(newer_writer)
 
         async def check():
-            assert await command(h, "show", identity) == before
+            shown = await command(h, "show", identity)
+            assert shown["revision"] != before["revision"]
+            assert {k: v for k, v in shown.items() if k != "revision"} == {
+                k: v for k, v in before.items() if k != "revision"}
             listed, = (await command(h, "list", state="parked"))["threads"]
             assert (listed["thread_id"], listed["title"], listed["state"]) == (identity, "Later", "parked")
             events = await timeline(h, identity, kind="thread_event")

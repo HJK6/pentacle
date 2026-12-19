@@ -1,22 +1,19 @@
 """Named timelines. Only the event log supplies a thread's title and state."""
 
+import hashlib
+import json
 import uuid
 
 from store_assistant_binding import _seat_conn
 from store_work_lanes import fd_backend_conn
 import thread_leads as leads
+import thread_lifecycle as lifecycle
 import thread_tags as tags
 
 WRITES = frozenset({"thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish",
-                    "thread.lead.set", "thread.lead.clear"})
-READS = frozenset({"thread.show", "thread.list"})
+                    "thread.lead.set", "thread.lead.clear"}) | lifecycle.ACTIONS
+READS = frozenset({"thread.show", "thread.list", lifecycle.PREVIEW})
 ACTIONS = WRITES | READS
-# Desired state, event and permitted starting states. Repeats are no-ops.
-TRANSITIONS = {
-    "thread.park": ("parked", "parked", {"open"}),
-    "thread.reopen": ("open", "reopened", {"parked", "finished"}),
-    "thread.finish": ("finished", "finished", {"open", "parked"}),
-}
 
 
 def initialize(conn):
@@ -35,6 +32,7 @@ def initialize(conn):
         lead_stream_id TEXT, lead_generation TEXT, previous_stream_id TEXT, previous_generation TEXT,
         CHECK((lead_stream_id IS NULL) = (lead_generation IS NULL)),
         CHECK((previous_stream_id IS NULL) = (previous_generation IS NULL)))""")
+    lifecycle.initialize(conn)
 
 
 def require_enabled(conn):
@@ -64,13 +62,54 @@ def resolve(conn, identity):
 
 # A newer writer may have added other events. Keep them on the timeline
 # while deriving each field only from operations that set it.
-CURRENT = """SELECT t.thread_id, t.stream_id,
+CURRENT = f"""SELECT t.thread_id, t.stream_id,
     (SELECT title FROM v2_thread_events WHERE thread_id=t.thread_id AND operation IN ('opened','renamed')
         ORDER BY sequence DESC LIMIT 1) AS title,
-    (SELECT CASE WHEN operation IN ('opened','reopened') THEN 'open' ELSE operation END
-        FROM v2_thread_events WHERE thread_id=t.thread_id AND operation IN ('opened','reopened','parked','finished')
+    (SELECT CASE WHEN operation IN ('opened','reopened','merge_undo_open') THEN 'open'
+        WHEN operation IN ('merged','merge_undo_finished') THEN 'finished' ELSE operation END
+        FROM v2_thread_events WHERE thread_id=t.thread_id AND operation IN ({lifecycle.STATE_EVENTS})
         ORDER BY sequence DESC LIMIT 1) AS state
     FROM v2_threads t WHERE t.stream_id=?"""
+
+
+def canonical_thread_id(conn, thread_id):
+    row = conn.execute("""SELECT e.operation,d.survivor_id FROM v2_thread_events e
+        LEFT JOIN v2_thread_lifecycle_events d USING(sequence) WHERE e.thread_id=?
+        AND e.operation IN ('merged','merge_undo_open','merge_undo_finished')
+        ORDER BY e.sequence DESC LIMIT 1""", (thread_id,)).fetchone()
+    if row and row["operation"] == "merged":
+        if not row["survivor_id"]:
+            raise ValueError("thread_merge_record_incomplete")
+        return row["survivor_id"]
+    return thread_id
+
+
+def thread_source_ids(conn, thread_id):
+    survivor = canonical_thread_id(conn, thread_id)
+    rows = conn.execute("""SELECT DISTINCT e.thread_id FROM v2_thread_lifecycle_events d
+        JOIN v2_thread_events e USING(sequence) WHERE d.survivor_id=? ORDER BY e.thread_id""", (survivor,))
+    return [survivor, *(row[0] for row in rows if canonical_thread_id(conn, row[0]) == survivor)]
+
+
+def revision(conn, thread_id):
+    """Opaque version of the registry history and its current source memberships."""
+    identities = json.dumps(thread_source_ids(conn, thread_id))
+    events = [row[0] for row in conn.execute("""SELECT e.sequence FROM v2_thread_events e
+        LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+        WHERE e.thread_id IN (SELECT value FROM json_each(?))
+        OR d.survivor_id IN (SELECT value FROM json_each(?)) ORDER BY e.sequence""", (identities, identities))]
+    memberships = [tuple(row) for row in conn.execute("""SELECT id,retired_at FROM v2_thread_tags
+        WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) ORDER BY id""", (identities,))]
+    return hashlib.sha256(json.dumps([thread_id, events, memberships]).encode()).hexdigest()
+
+
+def _projection(conn, row):
+    identity = row["thread_id"]
+    canonical = canonical_thread_id(conn, identity)
+    return dict(row) | lifecycle.projection(conn, identity) | {
+        "revision": revision(conn, identity), "canonical_thread_id": canonical,
+        "merged_into": canonical if canonical != identity else None,
+    }
 
 
 def _show(conn, stream, identity, *, allow_unregistered=False):
@@ -87,7 +126,8 @@ def _show(conn, stream, identity, *, allow_unregistered=False):
         raise ValueError("thread_not_found")
     lead = leads.current_lead(conn, identity)
     qualifies = lead is not None and leads.seat_active(conn, **lead)
-    text = _line(row) + "\nLead "
+    projection = _projection(conn, row)
+    text = _line(projection) + "\nLead "
     if lead:
         status = "qualifies" if qualifies else "does not qualify"
         text += f"{lead['stream_id']} @ {lead['generation']} ({status})"
@@ -97,11 +137,17 @@ def _show(conn, stream, identity, *, allow_unregistered=False):
         text += "\n" + describe(decision)
     import thread_reply_duty
     replies, lines = thread_reply_duty.show(conn, stream, identity)
-    return dict(row) | replies | {"lead": lead, "lead_qualifies": qualifies, "delivery": decision, "text": "\n".join([text, *lines])}
+    return projection | replies | {"lead": lead, "lead_qualifies": qualifies, "delivery": decision, "text": "\n".join([text, *lines])}
 
 
 def _line(row):
-    return f"{row['thread_id']} {row['state']} {row['title']}"
+    text = f"{row['thread_id']} {row['state']} {row['title']}"
+    if row.get("merged_into"):
+        text += f" → {row['merged_into']}"
+    if row.get("return"):
+        event = row["return"]
+        text += f" (return {event['due_at'] or 'on event'})"
+    return text
 
 
 def _title(value):
@@ -135,7 +181,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None):
         state = args.get("state")
         if state is not None and state not in ("open", "parked", "finished"):
             raise ValueError("thread_state_invalid")
-        rows = [dict(row) for row in conn.execute(CURRENT + " ORDER BY t.rowid DESC", (stream,))
+        rows = [_projection(conn, row) for row in conn.execute(CURRENT + " ORDER BY t.rowid DESC", (stream,))
                 if state is None or row["state"] == state]
         return {"threads": rows, "text": "\n".join(map(_line, rows)) or "No threads."}
 
@@ -159,6 +205,11 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None):
         current = _show(conn, stream, identity, allow_unregistered=action == "thread.show")
         if action == "thread.show":
             return current
+        if (action in lifecycle.ACTIONS or action == lifecycle.PREVIEW
+                or action in lifecycle.LEGACY and lifecycle.governed(conn, identity, action, args)):
+            return lifecycle.request(conn, stream, action, args, actor, generation, current)
+        if current["merged_into"] is not None:
+            raise ValueError("thread_merged")
         if action == "thread.lead.set":
             _set_lead(conn, current, args.get("stream"), actor, generation, front_desk)
             return _show(conn, stream, identity)
@@ -173,7 +224,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None):
                 return current
             operation = "renamed"
         else:
-            desired, operation, allowed = TRANSITIONS[action]
+            desired, operation, allowed = lifecycle.TRANSITIONS[action]
             if current["state"] == desired:
                 return current
             if current["state"] not in allowed:
