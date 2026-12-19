@@ -3,7 +3,10 @@
 Dispatch, receiver confirmation and filing consume the same reservation.
 """
 
+import asyncio
+from contextlib import asynccontextmanager
 import hashlib
+import os
 import json
 
 import thread_direct
@@ -371,6 +374,76 @@ def acquire_send_fence(conn, ledger, claim, lock_identity, directory):
         ((claim["request_id"], source, *lock_identity, *directory) for source in sources))
     return True
 
+
+class PublicDelivery:
+    """Transport hooks for the ledger that owns the durable reservation."""
+
+    def __init__(self, ledger):
+        self.ledger = ledger
+
+    async def pending(self, target):
+        return await self.ledger.write(lambda conn: input_pending(conn, target))
+
+    async def check(self, claim, *, locked):
+        from sessions import VerbError
+
+        # The early check may race. Fence acquisition validates again in its
+        # transaction and the last check observes the committed fence.
+        read = self.ledger.write if locked else self.ledger.store.read_feature
+        if not await read(lambda conn: delivery_allowed(conn, self.ledger, claim)):
+            raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
+
+    async def acknowledgement(self, claim, receipt_id):
+        return await self.ledger.store.read_feature(lambda conn: receiver_ack(conn, claim, receipt_id), slow=True)
+
+    @asynccontextmanager
+    async def fence(self, claim, receipt_id=None):
+        from comms import PublicReceiver
+        from sessions import VerbError
+        from thread_public_transport import dispatch_barrier, local_barrier
+
+        ledger = self.ledger
+        async with local_barrier(ledger.store.path, claim) as fd:
+            with dispatch_barrier(ledger.store.path) as directory:
+                lock_info = os.fstat(fd)
+                def acquire(conn):
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        return acquire_send_fence(conn, ledger, claim, (lock_info.st_dev, lock_info.st_ino), directory)
+                try:
+                    acquired = await ledger.write(acquire, settle_on_cancel=True)
+                except asyncio.CancelledError:
+                    ledger.schedule_public_fence_recovery()
+                    raise
+                if not acquired:
+                    raise VerbError("thread_public_append_stale_lead", "Thread input changed before submission", phase="not_started")
+                async def arm():
+                    def write(conn):
+                        with conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            arm_receiver(conn, claim, receipt_id)
+                        # Set on the writer after commit. A cancelled waiter can
+                        # miss the return value, but must observe the actual phase.
+                        receiver.armed = True
+                    await ledger.write(write, settle_on_cancel=True)
+
+                released = False
+                async def release():
+                    nonlocal released
+                    if released:
+                        return
+                    def write(conn):
+                        with conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            return release_send_fence(conn, claim)
+                    released = await asyncio.shield(ledger.write(write, settle_on_cancel=True))
+                receiver = PublicReceiver(arm, release)
+                try:
+                    yield receiver
+                    await release()
+                finally:
+                    if not released:
+                        ledger.schedule_public_fence_recovery()
 
 def close_blocked(conn, target):
     """Serialize with dispatch even on startup, before the optional ledger is attached."""

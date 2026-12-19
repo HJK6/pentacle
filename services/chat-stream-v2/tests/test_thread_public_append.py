@@ -541,7 +541,7 @@ def test_send_fence_releases_writers_after_success(tmp_path):
                 thread_public_append.reserve(conn, ledger, args, OPERATOR)
         await h.store.submit(reserve)
         claim = {"thread_id": identity, "request_id": args["request_id"], **view["lead"]}
-        async with h.comms._public_input_fence(claim):
+        async with h.comms.hooks.public_delivery.fence(claim):
             with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
                 await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
             with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
@@ -1087,6 +1087,71 @@ async def _receiver_case(h):
     view = await command(h, "lead.set", identity, stream=SEAT_B)
     return ledger, {"thread_id": identity, "request_id": "receiver-control",
                     "expected_lead": view["lead"], "input": "Await confirmation"}
+
+
+def test_receiver_does_not_wait_for_feature_reader_under_input_locks(tmp_path, monkeypatch):
+    from test_thread_direct import install_transcript
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        install_transcript(h, monkeypatch)
+        lifecycle = h.sessions._lifecycle_lock(*SEAT_B.split(":", 1))
+        pane = h.comms._pane_input_lock(SEAT_B)
+        read = h.store.read_feature
+        locked_reads = []
+
+        async def observe(fn, *a, **kw):
+            if lifecycle.locked() or pane.locked():
+                locked_reads.append(fn.__qualname__)
+            return await read(fn, *a, **kw)
+
+        monkeypatch.setattr(h.store, "read_feature", observe)
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+        assert h.inputs_at(SEAT_B) == 1
+        assert not locked_reads
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_receiver_rechecks_audience_after_fence_commit(tmp_path):
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        observed = []
+
+        def standing(conn, source):
+            # This authority is external to the trigger-protected thread rows.
+            if conn.execute("SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=?", (source,)).fetchone():
+                observed.append(source)
+            return bool(observed)
+
+        ledger.public_append_standing_checker = standing
+        with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+            await ledger.request("thread.append", args, OPERATOR)
+        assert args["thread_id"] in observed
+        assert h.inputs_at(SEAT_B) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_receiver_blocks_cold_close_before_ledger_startup(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from main import assemble_sessions
+    from sessions import VerbError
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        host, name = SEAT_B.split(":", 1)
+        cold = assemble_sessions(h.store, tmux=h.tmux, local_host=host)
+        killed = AsyncMock()
+        monkeypatch.setattr(cold, "_terminate_pane", killed)
+        with pytest.raises(VerbError) as err:
+            await cold.close(host, name, expected_generation=h.gen[SEAT_B])
+        assert err.value.code == "thread_receiver_pending"
+        killed.assert_not_awaited()
+        assert (await h.store.fetch_session(host, name))["status"] == "open"
+
+    _run(tmp_path, journey, front_desk=True)
 
 
 @pytest.mark.parametrize("handoff", [False, True])

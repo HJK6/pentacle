@@ -359,7 +359,7 @@ class _AttachmentMaterializer:
 
 
 @dataclass
-class _PublicReceiver:
+class PublicReceiver:
     arm: Callable[[], Awaitable[None]]
     release: Callable[[], Awaitable[None]]
     armed: bool = False
@@ -381,7 +381,7 @@ class SendPlan:
     #: The send was proven by its queue-map entry (S2 PR 2): provider_queued.
     queued_proof: bool = False
     qa_commission: dict[str, Any] | None = None
-    receiver: _PublicReceiver | None = None
+    receiver: PublicReceiver | None = None
 
 
 @dataclass
@@ -407,6 +407,7 @@ class CommsHooks:
 
     on_tell_prerequisite_ready: Callable[[dict, tuple[str, str, str]], Awaitable[None]] = _ignore_tell_prerequisite
     tell_delivery_fields: Callable[[dict | None, str, str, str], dict] = _no_tell_delivery_fields
+    public_delivery: Any = None
 
 
 class _PaneInputLock(asyncio.Lock):
@@ -420,11 +421,9 @@ class _PaneInputLock(asyncio.Lock):
     async def acquire(self):
         await super().acquire()
         try:
-            if getattr(self.comms, "thread_public_ledger", None) is not None:
-                from thread_public_append import input_pending
-                # A parked timeline or rebuild must not stall input admission.
-                if await self.comms.store.submit(lambda c: input_pending(c, self.target)):
-                    raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation", phase="not_started")
+            delivery = self.comms.hooks.public_delivery
+            if delivery is not None and await delivery.pending(self.target):
+                raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation", phase="not_started")
             return True
         except BaseException:
             self.release()
@@ -490,59 +489,6 @@ class Comms:
     def _pane_input_lock(self, target: str) -> asyncio.Lock:
         """Return the Comms-owned lock for one resolved ``host:session``."""
         return self._pane_input_locks.setdefault(target, _PaneInputLock(self, target))
-
-    @asynccontextmanager
-    async def _public_input_fence(self, claim, receipt_id=None):
-        if claim is None:
-            yield
-            return
-        from thread_public_append import acquire_send_fence, arm_receiver, delivery_allowed, release_send_fence
-        from thread_public_transport import dispatch_barrier, local_barrier
-        ledger = getattr(self, "thread_public_ledger", None)
-        if ledger is None or not await self.store.read_feature(lambda conn: delivery_allowed(conn, ledger, claim)):
-            raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
-
-        async with local_barrier(self.store.path, claim) as fd:
-            with dispatch_barrier(self.store.path) as directory:
-                lock_info = os.fstat(fd)
-                def acquire(conn):
-                    with conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        return acquire_send_fence(conn, ledger, claim, (lock_info.st_dev, lock_info.st_ino), directory)
-                try:
-                    acquired = await self.store.submit(acquire, settle_on_cancel=True)
-                except asyncio.CancelledError:
-                    ledger.schedule_public_fence_recovery()
-                    raise
-                if not acquired:
-                    raise VerbError("thread_public_append_stale_lead", "Thread input changed before submission", phase="not_started")
-                async def arm():
-                    def write(conn):
-                        with conn:
-                            conn.execute("BEGIN IMMEDIATE")
-                            arm_receiver(conn, claim, receipt_id)
-                        # Set on the writer after commit. A cancelled waiter can
-                        # miss the return value, but must observe the actual phase.
-                        receiver.armed = True
-                    await self.store.submit(write, settle_on_cancel=True)
-
-                released = False
-                async def release():
-                    nonlocal released
-                    if released:
-                        return
-                    def write(conn):
-                        with conn:
-                            conn.execute("BEGIN IMMEDIATE")
-                            return release_send_fence(conn, claim)
-                    released = await asyncio.shield(self.store.submit(write, settle_on_cancel=True))
-                receiver = _PublicReceiver(arm, release)
-                try:
-                    yield receiver
-                    await release()
-                finally:
-                    if not released:
-                        ledger.schedule_public_fence_recovery()
 
     async def submit_context_compact(
         self, stream_id: str, command: str, *, expected_generation: str,
@@ -2693,6 +2639,11 @@ class Comms:
             row = await self.store.fetch_session(host, name)
             direct = plan.message.get("_thread_direct_delivery")
             public = plan.message.get("_thread_public_delivery")
+            delivery = self.hooks.public_delivery
+            if public is not None:
+                if delivery is None:
+                    raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
+                await delivery.check(public, locked=False)
             queued_binding = (getattr(self, "queued_send_now", None) is not None
                 and (plan.message.get("_auth_context") or {}).get("operator_authenticated"))
             lifecycle = (
@@ -2707,13 +2658,11 @@ class Comms:
             binding_gate = (self.store.front_desk_fence()
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
-            async with binding_gate, lifecycle, self._pane_input_lock(target), self._public_input_fence(public, receipt_id) as receiver:
+            input_fence = delivery.fence(public, receipt_id) if public is not None else nullcontext()
+            async with binding_gate, lifecycle, self._pane_input_lock(target), input_fence as receiver:
                 plan.receiver = receiver
                 if public is not None:
-                    from thread_public_append import delivery_allowed
-                    ledger = getattr(self, "thread_public_ledger", None)
-                    if ledger is None or not await self.store.read_feature(lambda conn: delivery_allowed(conn, ledger, public)):
-                        raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
+                    await delivery.check(public, locked=True)
                 if direct is not None:
                     # Admission already verified the pending turn, which blocks lead changes.
                     # Recheck the physical generation under the lifecycle and pane locks.
@@ -2857,8 +2806,7 @@ class Comms:
         if public is not None:
             # Echo and queue observations can precede consumption. Only a
             # unique, generation-bound application event settles this input.
-            from thread_public_append import receiver_ack
-            occurrence = await self.store.read_feature(lambda conn: receiver_ack(conn, public, receipt_id), slow=True)
+            occurrence = await delivery.acknowledgement(public, receipt_id)
             if occurrence is None:
                 return await self._send_result(
                     plan, request_id=request_id, receipt_id=receipt_id,

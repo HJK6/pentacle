@@ -631,8 +631,11 @@ class ThreadLedger:
         composite = self.composite
         return composite.config.stream_id if composite is not None else None
 
-    async def write(self, fn):
-        return await self.store.submit(fn)
+    async def write(self, fn, *, settle_on_cancel=False):
+        return await self.store.submit(fn, settle_on_cancel=settle_on_cancel)
+
+    async def close_blocked(self, target):
+        return await self.write(lambda conn: thread_public_append.close_blocked(conn, target))
 
     def schedule_public_fence_recovery(self):
         """Retry nonblocking witness checks while abandoned fences remain."""
@@ -711,8 +714,9 @@ class ThreadLedger:
         return await self.write(_op)
 
     async def initialize(self):
-        if self.server is not None and getattr(self.server, "comms", None) is not None:
-            self.server.comms.thread_public_ledger = self
+        hooks = getattr(getattr(self.server, "comms", None), "hooks", None)
+        if hooks is not None:
+            hooks.public_delivery = thread_public_append.PublicDelivery(self)
         def initialize_tables(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")

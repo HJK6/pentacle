@@ -2,7 +2,6 @@
 
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
 import fcntl
 import hashlib
 import os
@@ -10,8 +9,7 @@ from pathlib import Path
 import stat
 import time
 
-
-ACTIVE_FDS = ContextVar("thread_public_transport_fds", default=())
+from tmux_transport import INPUT_GUARD_FDS as ACTIVE_FDS
 
 
 @contextmanager

@@ -82,6 +82,7 @@ def _atomic_stage_local(path: Path, data: bytes) -> None:
         raise
 
 
+INPUT_GUARD_FDS: ContextVar[tuple[int, ...]] = ContextVar("thread_public_transport_fds", default=())
 _ACTIVE_LAUNCH_TMUX: ContextVar[Any] = ContextVar(
     "active_launch_tmux", default=None
 )
@@ -240,8 +241,7 @@ class Tmux:
         proc = None
         try:
             argv = self._argv(args)
-            from thread_public_transport import ACTIVE_FDS
-            public_fds = ACTIVE_FDS.get()
+            public_fds = INPUT_GUARD_FDS.get()
             options = spawn_options(argv)
             if public_fds:
                 if self.ssh_target is not None:
