@@ -370,7 +370,7 @@ def test_case_5_desk_takeover_and_replay_keep_exact_generation(tmp_path):
     scenario(body)
 
 
-def test_case_5_historical_lane_binding_does_not_authorize_stale_generation():
+def test_case_5_historical_lane_binding_does_not_manage_replacement():
     from sessions import VerbError
 
     async def body(env):

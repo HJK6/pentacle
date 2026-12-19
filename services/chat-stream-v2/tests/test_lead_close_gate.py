@@ -370,7 +370,9 @@ def test_fd_parent_closes_reported_literal_work_without_extra_disposition(role, 
 
 
 @pytest.mark.parametrize("case", ["busy", "idle", "unknown", "no_force", "nonchild", "children", "pending_spawn", "missing_reason", "missing_request", "stale_fd"])
-def test_bound_fd_explicit_close_preserves_debt(case):
+def test_bound_fd_busy_override_is_explicit_recovery_with_debt(case):
+    # Retain the historical test ID; an explicit FD close now also covers
+    # nonchildren and does not require a separate force flag.
     from test_fd_close_visible import setup, close, FD
     from test_lifecycle_authority import HOST as FD_HOST, scenario
     async def run(env):
