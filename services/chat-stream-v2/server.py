@@ -6649,13 +6649,15 @@ class Server:
         close_kind = "session_close"
         coordinator_authorized = False
         manager_generation: str | None = None
-        if (caller_stream_id == target_stream_id and self.sessions.assistant.front_desk_mode
-                and await self.sessions.assistant.manager_holds(auth)):
-            target = await self.store.fetch_session(host, name)
-            await self._manager_audit("close", msg, auth, target_stream_id,
-                str((target or {}).get("session_generation") or "") or None,
-                result="refused", refusal_code="front_desk_handoff_required")
-            raise VerbError("front_desk_handoff_required", "the current front desk must hand off before closing itself")
+        if caller_stream_id == target_stream_id and self.sessions.assistant.front_desk_mode:
+            binding = await self.store.lifecycle_authority_effective()
+            if (binding.get("binding_stream_id"), binding.get("binding_generation")) == (
+                    caller_stream_id, auth.get("session_generation")):
+                target = await self.store.fetch_session(host, name)
+                await self._manager_audit("close", msg, auth, target_stream_id,
+                    str((target or {}).get("session_generation") or "") or None,
+                    result="refused", refusal_code="front_desk_handoff_required")
+                raise VerbError("front_desk_handoff_required", "the current front desk must hand off before closing itself")
         if caller_stream_id != target_stream_id:
             target = await self.store.fetch_session(host, name) if self.store is not None else None
             if not (

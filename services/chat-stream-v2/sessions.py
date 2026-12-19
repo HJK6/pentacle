@@ -1815,13 +1815,15 @@ class Sessions:
                     if row and row.get("status") == "open":
                         if expected_generation is not None and self._row_generation(row) != expected_generation:
                             return await self._stale_close_result(sid, row)
-                        if (self.assistant.front_desk_mode and close_kind in {"session_close", "idle_reap"}
-                                and await self.store.lifecycle_authority_holder(sid, self._row_generation(row))):
-                            await self.store.record_close_audit(
-                                host=host, session_name=session_name, close_kind=close_kind,
-                                disposition="fenced", attribution=attribution,
-                                reason=f"front_desk_handoff_required: {reason}")
-                            raise VerbError("front_desk_handoff_required", "the current front desk must hand off before closing itself")
+                        if self.assistant.front_desk_mode and close_kind in {"session_close", "idle_reap"}:
+                            binding = await self.store.lifecycle_authority_effective()
+                            if (binding.get("binding_stream_id"), binding.get("binding_generation")) == (
+                                    sid, self._row_generation(row)):
+                                await self.store.record_close_audit(
+                                    host=host, session_name=session_name, close_kind=close_kind,
+                                    disposition="fenced", attribution=attribution,
+                                    reason=f"front_desk_handoff_required: {reason}")
+                                raise VerbError("front_desk_handoff_required", "the current front desk must hand off before closing itself")
                         current_ids = await self._close_attendance_ids(sid, expected_generation, close_kind)
                         if current_ids and current_ids != observed:
                             if time.monotonic() >= deadline:

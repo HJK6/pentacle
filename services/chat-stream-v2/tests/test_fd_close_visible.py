@@ -785,11 +785,14 @@ def test_fd_instruction_can_close_other_protected_assistant(monkeypatch):
 
 
 @pytest.mark.parametrize("has_child", [False, True])
-def test_fd_self_close_requires_handoff_and_preserves_custody(monkeypatch, has_child):
+@pytest.mark.parametrize("revoked", [False, True])
+def test_fd_self_close_requires_handoff_and_preserves_custody(monkeypatch, has_child, revoked):
     monkeypatch.setenv("PENTACLE_ASSISTANT_ROLE", "assistant")
     async def run(env):
         auth = await setup(env, managed=False)
         await env.store.update_session(HOST, "front-desk", role="assistant")
+        if revoked:
+            await env.mutate(OPERATOR, "revoke", request_id="revoke-fd-self", reason="operator pause")
         if has_child:
             await env.open("child", parent_stream_id=FD)
         await _refused(env.server._on_close({"stream_id": FD, "reason": REASON,
@@ -798,7 +801,8 @@ def test_fd_self_close_requires_handoff_and_preserves_custody(monkeypatch, has_c
         assert (await env.store.fetch_session(HOST, "front-desk"))["status"] == "open"
         if has_child:
             assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == FD
-        assert await env.store.lifecycle_authority_holder(FD, auth["session_generation"])
+        binding = await env.store.lifecycle_authority_effective()
+        assert (binding["binding_stream_id"], binding["binding_generation"]) == (FD, auth["session_generation"])
         assert any(r["result"] == "refused" and r["refusal_code"] == "front_desk_handoff_required"
                    and r["actor_identity"] == FD and r["reason"] == REASON for r in await env.audit())
     scenario(run)
