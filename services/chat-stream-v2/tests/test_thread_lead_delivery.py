@@ -353,3 +353,23 @@ def test_deferred_classification_with_kind_disabled_and_later_edits(tmp_path):
             await h.ledger.request("tag.remove", args, OPERATOR)
         assert not await records(h) and not await copies(h)
     run(tmp_path, body)
+
+
+@pytest.mark.parametrize("timing", ["record_only", "dropped", "next_wake"])
+def test_unsupported_lead_timing_does_not_delegate_or_queue(tmp_path, timing):
+    async def body(h):
+        await setup(h)
+
+        def change_rule(conn):
+            with conn:
+                conn.execute("UPDATE v2_thread_subscriptions SET timing=? WHERE role='thread_lead'", (timing,))
+
+        await h.store.submit(change_rule)
+        route = await h.route("first")
+        await classify(h, route, ["thread:" + h.thread])
+        decision, = await records(h)
+        assert decision["reason"] == "unsupported_timing"
+        assert decision["duty"] is None
+        assert await copies(h) == []
+        await publish(h, route, ["thread:" + h.thread])
+    run(tmp_path, body)

@@ -101,8 +101,12 @@ def admit(conn, stream_id, message_id, thread_id, now, *, classified=False, stor
         return record("already_answered")
     subject = ("operator_message", stream_id, message_id)
     seat = lead["stream_id"], lead["generation"]
-    if not _resolve(conn, subject, thread_id, seat):
+    decisions = _resolve(conn, subject, thread_id, seat)
+    if not decisions:
         return record("no_row")
+    # A deferred or suppressed copy cannot carry an immediate reply obligation.
+    if any(row.timing != "immediate" for row in decisions):
+        return record("unsupported_timing")
     if tags.setting(conn, tags.LEAD_MODE) != "on":
         return record("observe_only")
 
