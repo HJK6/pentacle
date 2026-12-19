@@ -1482,6 +1482,34 @@
     "not_applicable": null
   },
   {
+    "command": "model-routing qa-attest-legacy",
+    "argv": [
+      "model-routing",
+      "qa-attest-legacy",
+      "--qa-spec-id",
+      "spec_example__routing",
+      "--qa-surface",
+      "routing",
+      "--qa-cycle",
+      "1",
+      "--phase",
+      "qa",
+      "--review-candidate",
+      "abababababababababababababababababababab",
+      "--producer",
+      "fixture:builder@g1",
+      "--expected-revision",
+      "1",
+      "--reason",
+      "Verified work",
+      "--evidence-ref",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
     "command": "model-routing approve",
     "argv": [
       "model-routing",
