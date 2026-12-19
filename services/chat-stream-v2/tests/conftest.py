@@ -79,16 +79,17 @@ def _legacy_full_replay_contract(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _direct_handoff_finish_starts_after_claim(request, monkeypatch):
-    """Direct `_finish_handoff` calls first reserve the successor, as the claim does.
+    """A direct `_finish_handoff` call first reserves the successor, as the claim does.
 
     In the daemon only a handoff spawn reaches `_finish_handoff`, after its
-    claim reserved that successor. These custody tests open both seats by hand.
+    claim reserved that successor. Custody tests open both seats by hand and
+    call it directly. Calls from the spawn path are left alone, so its own
+    reservation stays under test.
     """
-    if request.module.__name__.rsplit(".", 1)[-1] not in {
-        "test_assistant_question_handoff", "test_handoff_custody",
-        "test_handoff_prompt_continuity", "test_handoff_wake_custody",
-    }:
+    if request.module.__name__.rsplit(".", 1)[-1] == "test_handoff_replacement_proof":
         return
+    import sys
+
     from spawnctl import SpawnCtl
 
     finish = SpawnCtl._finish_handoff
@@ -105,7 +106,7 @@ def _direct_handoff_finish_starts_after_claim(request, monkeypatch):
                              (source, generation.get(tuple(source.split(":", 1)), ""), succ_host, succ_name,
                               generation.get((succ_host, succ_name), "")))
 
-        if ":" in source:
+        if ":" in source and not sys._getframe(1).f_code.co_filename.endswith("spawnctl.py"):
             await self.store.submit(reserve)
         return await finish(self, msg, successor_stream_id)
 
