@@ -1,0 +1,119 @@
+"""A changed handoff after a refusal sends the new request and names the earlier keys.
+
+An unchanged retry still replays the exact cached request. The daemon decides
+whether the earlier attempts provably made no seat; when it cannot, the cached
+request stays as it was.
+"""
+from __future__ import annotations
+
+import json
+from argparse import Namespace
+
+import pytest
+
+from agent_orch import cli
+from agent_orch.config import Config
+
+REFUSED = {"type": "spawn.error", "ok": False, "error_code": "account_pool_blocked"}
+UNPROVED = {"type": "spawn.error", "ok": False, "error_code": "handoff_replacement_unproved", "superseded_key": "k",
+            "next_action": "The source stays open on its current account. Escalate to the release owner."}
+
+
+def _args(**overrides):
+    data = {"objective": "Rotate the lead", "workspace": None, "provider": "claude", "model": None,
+            "effort": None, "host": "node-b", "role": None, "phase": None, "visibility": None, "parent": None,
+            "handoff": True, "confirm_model_change": False, "initial_prompt": "short prompt",
+            "initial_prompt_file": None, "timeout": 1.0}
+    data.update(overrides)
+    return Namespace(**data)
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_ORCH_MEMORY_REPO", str(tmp_path))
+    config = Config("ws://test", "tok", "node-b", tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda: config)
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "node-b:old")
+    monkeypatch.setattr(cli, "_handoff_source_row", lambda *_a, **_k: {
+        "stream_id": "node-b:old", "provider": "claude", "effective_model": "claude-opus-5-5",
+        "effective_effort": "high", "role": "lead"})
+    sent: list[dict] = []
+    replies: list[dict] = []
+
+    async def fake_spawn_once(_config, payload, timeout):
+        sent.append(dict(payload))
+        reply = replies.pop(0) if replies else {"type": "spawn.ok", "stream_id": "node-b:new",
+                                                "session": {"stream_id": "node-b:new"}}
+        return {**reply, "request_id": payload["request_id"]}
+
+    monkeypatch.setattr(cli, "spawn_once", fake_spawn_once)
+    return config, sent, replies
+
+
+def _cached(config):
+    return json.loads(cli._handoff_request_path(config, "node-b:old").read_text())
+
+
+def test_changed_account_after_refusal_sends_the_new_request(env):
+    config, sent, replies = env
+    replies.append(REFUSED)
+    assert cli.spawn(_args(account="blocked")) == 1
+    assert cli.spawn(_args(account="other")) == 0
+    first, corrected = sent
+    assert corrected["account"] == "other"
+    assert corrected["idempotency_key"] != first["idempotency_key"]
+    assert corrected["supersedes_idempotency_keys"] == [first["idempotency_key"]]
+    assert _cached(config)["payload"]["idempotency_key"] == corrected["idempotency_key"]
+
+
+def test_unchanged_retry_replays_the_exact_request(env):
+    config, sent, replies = env
+    replies.extend([REFUSED, REFUSED])
+    assert cli.spawn(_args(account="blocked")) == 1
+    assert cli.spawn(_args(account="blocked", request_id=None)) == 1
+    first, retry = sent
+    assert {k: v for k, v in retry.items() if k != "request_id"} == {k: v for k, v in first.items() if k != "request_id"}
+
+
+def test_each_further_change_names_every_earlier_key(env):
+    config, sent, replies = env
+    replies.extend([REFUSED, REFUSED])
+    assert cli.spawn(_args(account="a")) == 1
+    assert cli.spawn(_args(account="b")) == 1
+    assert cli.spawn(_args(account="c")) == 0
+    keys = [payload["idempotency_key"] for payload in sent]
+    assert len(set(keys)) == 3
+    assert sent[2]["supersedes_idempotency_keys"] == keys[:2]
+
+
+def test_explicit_new_key_also_names_the_earlier_key(env):
+    config, sent, replies = env
+    replies.append(REFUSED)
+    assert cli.spawn(_args(account="blocked")) == 1
+    assert cli.spawn(_args(account="blocked", idempotency_key="fresh")) == 0
+    assert sent[1]["idempotency_key"] == "fresh"
+    assert sent[1]["supersedes_idempotency_keys"] == [sent[0]["idempotency_key"]]
+
+
+def test_unproved_replacement_keeps_the_cache_and_names_the_release_owner(env, capsys):
+    config, sent, replies = env
+    replies.extend([{"type": "spawn.ok", "state": "starting", "stream_id": "node-b:new"}, UNPROVED])
+    assert cli.spawn(_args(account="first")) == 0
+    before = _cached(config)
+    assert cli.spawn(_args(account="other")) == 1
+    assert _cached(config) == before
+    assert "release owner" in capsys.readouterr().err
+    # The unchanged original still replays exactly.
+    assert cli.spawn(_args(account="first")) == 0
+    assert {k: v for k, v in sent[2].items() if k != "request_id"} == before["payload"]
+
+
+def test_same_explicit_key_with_changed_request_is_refused_without_sending(env, capsys):
+    config, sent, replies = env
+    replies.append(REFUSED)
+    assert cli.spawn(_args(account="blocked")) == 1
+    before = _cached(config)
+    key = sent[0]["idempotency_key"]
+    assert cli.spawn(_args(account="other", idempotency_key=key)) == 1
+    assert len(sent) == 1 and _cached(config) == before
+    assert "idempotency_key_conflict" in capsys.readouterr().err

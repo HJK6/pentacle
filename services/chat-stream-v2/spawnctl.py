@@ -51,6 +51,7 @@ import qa_dispatch
 import store_lifecycle_authority as lifecycle_authority
 
 import asyncio
+import contextvars
 from contextlib import nullcontext
 from dataclasses import dataclass
 import tmux_transport
@@ -106,6 +107,11 @@ from work_attendance import CARRIED_KEYS, grant_class, settle_spawn_grants_conn,
 from store import STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.spawnctl")
+
+#: The current spawn request, marked once it reaches its claim. A keyed
+#: handoff refused before that point is recorded as proved non-creation.
+_SPAWN_ATTEMPT: contextvars.ContextVar[dict[str, bool]] = contextvars.ContextVar("spawn_attempt")
+MAX_SUPERSEDED_KEYS = 16
 
 RESERVATION_TTL_S = 180.0
 #: Shutdown bound for in-flight admitted spawns to write their interruption
@@ -2029,8 +2035,37 @@ class SpawnCtl:
             raise VerbError(exc.code, str(exc)) from exc
 
     async def spawn(self, msg: dict[str, Any], local_host: str, *, continuation: tuple[str, str, str] | None = None) -> dict[str, Any]:
+        """Record a keyed handoff refused before its claim, then re-raise.
+
+        That record is the only proof a corrected retry may cite. An attempt
+        that reached its claim, or failed any other way, leaves none.
+        """
+        attempt = {"claimed": False}
+        token = _SPAWN_ATTEMPT.set(attempt)
+        try:
+            return await self._spawn_request(msg, local_host, continuation=continuation)
+        except VerbError as exc:
+            key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+            if msg.get("handoff") and key and not attempt["claimed"]:
+                try:
+                    await self.store.record_handoff_refusal(str(msg.get("host") or local_host).strip(), key, exc.code)
+                except Exception:  # noqa: BLE001 - an unrecorded refusal only withholds the proof
+                    log.exception("handoff refusal not recorded key=%s", key)
+            raise
+        finally:
+            _SPAWN_ATTEMPT.reset(token)
+
+    async def _spawn_request(self, msg: dict[str, Any], local_host: str, *, continuation: tuple[str, str, str] | None = None) -> dict[str, Any]:
         """Keep the durable spawn obligation running after request cancellation."""
         from provider_accounts import AccountError, reject_overrides
+        superseded = msg.get("supersedes_idempotency_keys")
+        if superseded is not None:
+            key = str(msg.get("idempotency_key") or "").strip()
+            if (not msg.get("handoff") or not key or not isinstance(superseded, list)
+                    or not 0 < len(superseded) <= MAX_SUPERSEDED_KEYS or len(set(map(str, superseded))) != len(superseded)
+                    or any(not isinstance(k, str) or not k.strip() or len(k) > 256 or k == key for k in superseded)):
+                raise VerbError("supersedes_invalid",
+                                "supersedes_idempotency_keys must list earlier keys of this handoff")
         try:
             reject_overrides(msg, allow_account=True)
         except AccountError as exc:
@@ -2738,6 +2773,8 @@ class SpawnCtl:
         # this fresh nonce's row. The settle matches that nonce, so a refused or
         # replayed claim, which wrote no row with it, is never touched.
         try:
+            if attempt := _SPAWN_ATTEMPT.get(None):
+                attempt["claimed"] = True
             if idempotency_key:
                 # Atomic check+claim: exactly one concurrent same-key caller wins
                 # `claimed`; the rest `replay` the winner's session (no second pane).
@@ -2749,9 +2786,24 @@ class SpawnCtl:
                     **({"qualification_message": qualification} if qualification is not None else {}),
                     admission_provider=admission_provider, upgrade_canary=upgrade_canary,
                     upgrade_canary_admits=canary_admits,
+                    handoff=bool(msg.get("handoff")),
+                    superseded_keys=tuple(msg.get("supersedes_idempotency_keys") or ()),
                     **commissioner_options,
                 )
                 status = claim["status"]
+                if status == "superseded":
+                    raise VerbError("idempotency_key_superseded",
+                                    "A corrected handoff request replaced this one; it will not launch")
+                if status == "replacement_unproved":
+                    log.warning("handoff replacement unproved host=%s key=%s superseded=%s source=%s",
+                                host, idempotency_key, claim["key"], msg.get("handoff_from_stream_id"))
+                    raise VerbError(
+                        "handoff_replacement_unproved",
+                        "An earlier attempt of this handoff may have created a seat; no replacement launches",
+                        superseded_key=claim["key"],
+                        next_action=("The source stays open on its current account. Do not retry with a new key. "
+                                     "Escalate to the release owner, who disposes of the earlier attempt."),
+                    )
                 if status == "replay":
                     return await self._reply_from_replay(
                         host, request_id, claim["kind"], claim["row"], idempotency_key

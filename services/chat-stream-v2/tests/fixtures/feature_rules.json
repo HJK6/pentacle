@@ -209,6 +209,7 @@
   "store:Store.record_assistant_handoff_receipt": "core",
   "store:Store.record_close_audit": "core",
   "store:Store.record_handoff_outcome": "core",
+  "store:Store.record_handoff_refusal": "core",
   "store:Store.record_nudge": "core",
   "store:Store.record_nudges": "core",
   "store:Store.record_report_rejection": "core",

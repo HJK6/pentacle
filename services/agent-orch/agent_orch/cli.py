@@ -1025,25 +1025,44 @@ def _handoff_request_path(config, source_stream_id: str) -> Path:
     return Path(config.runtime_dir).expanduser() / "handoff-requests" / f"{digest}.json"
 
 
-def _store_handoff_request(config, source_stream_id: str, payload: dict[str, object]) -> None:
+# Invocation fields that never change what a handoff asks for.
+_HANDOFF_INTENT_VOLATILE = frozenset({"request_id", "idempotency_key", "timeout"})
+
+
+def _handoff_intent(args: argparse.Namespace) -> str:
+    """Digest of what this invocation asks for, read before any fleet call."""
+    fields = {k: v for k, v in sorted(vars(args).items())
+              if k not in _HANDOFF_INTENT_VOLATILE and not callable(v)}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _store_handoff_request(config, source_stream_id: str, payload: dict[str, object],
+                           intent: str | None = None) -> None:
     """Keep the exact outbound handoff so a retired source can replay its receipt.
 
     Written before the RPC with owner-only permissions; it holds no credential.
     """
-    path = _handoff_request_path(config, source_stream_id)
     stored = {k: v for k, v in payload.items() if k != "request_id"}
+    entry: dict[str, object] = {"source_stream_id": source_stream_id, "payload": stored}
+    if intent is not None:
+        entry["intent"] = intent
+    _write_handoff_entry(config, source_stream_id, entry)
+
+
+def _write_handoff_entry(config, source_stream_id: str, entry: dict[str, object]) -> None:
+    path = _handoff_request_path(config, source_stream_id)
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as handle:
-            json.dump({"source_stream_id": source_stream_id, "payload": stored}, handle)
+            json.dump(entry, handle)
         os.replace(tmp, path)
     except OSError as exc:
         print(f"agent-orch spawn: handoff request not cached: {exc}", file=sys.stderr)
 
 
-def _stored_handoff_request(config, source_stream_id: str, explicit_key: str | None) -> dict[str, object] | None:
+def _stored_handoff_entry(config, source_stream_id: str) -> dict[str, object] | None:
     try:
         data = json.loads(_handoff_request_path(config, source_stream_id).read_text())
     except (OSError, ValueError):
@@ -1051,9 +1070,23 @@ def _stored_handoff_request(config, source_stream_id: str, explicit_key: str | N
     payload = data.get("payload") if isinstance(data, dict) else None
     if (not isinstance(payload, dict) or data.get("source_stream_id") != source_stream_id
             or payload.get("handoff_from_stream_id") != source_stream_id
-            or (explicit_key and payload.get("idempotency_key") != explicit_key)):
+            or not isinstance(payload.get("idempotency_key"), str)):
+        return None
+    return data
+
+
+def _stored_handoff_request(config, source_stream_id: str, explicit_key: str | None) -> dict[str, object] | None:
+    entry = _stored_handoff_entry(config, source_stream_id)
+    payload = entry["payload"] if entry else None
+    if payload is None or (explicit_key and payload.get("idempotency_key") != explicit_key):
         return None
     return payload
+
+
+# Refusals of a corrected handoff that leave the cached request as it was.
+_HANDOFF_CACHE_KEEPING_REFUSALS = frozenset({
+    "handoff_replacement_unproved", "idempotency_key_superseded", "supersedes_invalid", "idempotency_key_conflict",
+})
 
 
 def _handoff_source_row(config, stream_id: str, *, timeout: float) -> dict[str, object]:
@@ -1264,10 +1297,30 @@ def spawn(args: argparse.Namespace) -> int:
     if model is not None and provider is not None and provider not in {"claude", "codex", "gemini", "cursor"}:
         print("agent-orch spawn: validation failed: --model requires --provider claude, codex, gemini or cursor", file=sys.stderr)
         return 2
-    stored_handoff = (
-        _stored_handoff_request(config, handoff_from_stream_id, getattr(args, "idempotency_key", None))
+    stored_entry = (
+        _stored_handoff_entry(config, handoff_from_stream_id)
         if handoff and handoff_from_stream_id and not scheduled else None
     )
+    stored_handoff = None
+    superseded_keys: list[str] = []
+    handoff_intent = _handoff_intent(args) if handoff else None
+    if stored_entry is not None:
+        stored_payload = stored_entry["payload"]
+        stored_key = stored_payload["idempotency_key"]
+        explicit_key = getattr(args, "idempotency_key", None)
+        # An entry from an older client has no intent and replays as before.
+        unchanged = stored_entry.get("intent") in (None, handoff_intent)
+        if explicit_key in (None, stored_key) and unchanged:
+            stored_handoff = stored_payload
+        elif explicit_key == stored_key:
+            print(f"agent-orch spawn: idempotency_key_conflict: key {stored_key} is bound to a different "
+                  "handoff request; omit --idempotency-key to send the changed request", file=sys.stderr)
+            return 1
+        else:
+            # A different request names every earlier key. The daemon admits it
+            # only when each provably made no seat.
+            earlier = stored_payload.get("supersedes_idempotency_keys")
+            superseded_keys = [*(earlier if isinstance(earlier, list) else []), stored_key]
     if stored_handoff is not None:
         # Retry of this seat's own handoff: resend the exact stored request. A
         # retired source cannot read the fleet, and needs only its receipt.
@@ -1525,12 +1578,20 @@ def spawn(args: argparse.Namespace) -> int:
         )
     if decision is not None:
         payload["wip_override"] = decision
+    if superseded_keys:
+        if payload["idempotency_key"] in superseded_keys and not explicit_key and not explicit_request_id:
+            # The derived key omits some fields, such as the account.
+            payload["idempotency_key"] = hashlib.sha256(json.dumps(
+                [payload["idempotency_key"], superseded_keys]).encode("utf-8")).hexdigest()[:32]
+        superseded_keys = [key for key in dict.fromkeys(superseded_keys) if key != payload["idempotency_key"]]
+        if superseded_keys:
+            payload["supersedes_idempotency_keys"] = superseded_keys
     # Print the key BEFORE the RPC: a caller interrupted before the reply still
     # sees it on stderr and can retry (same key), `spawn status <key>`, or
     # `spawn cancel <key>`.
     print(f"spawn key: {payload['idempotency_key']}", file=sys.stderr)
     if handoff and handoff_from_stream_id:
-        _store_handoff_request(config, handoff_from_stream_id, payload)
+        _store_handoff_request(config, handoff_from_stream_id, payload, handoff_intent)
     try:
         response = asyncio.run(spawn_once(
             config,
@@ -1558,6 +1619,11 @@ def spawn(args: argparse.Namespace) -> int:
             loaded_baseline=loaded_baseline,
         )
     _print_response(_public_session_reply(response))
+    if stored_entry is not None and response.get("error_code") in _HANDOFF_CACHE_KEEPING_REFUSALS:
+        _write_handoff_entry(config, str(handoff_from_stream_id), stored_entry)
+        print(f"agent-orch spawn: {response.get('error_code')}: this seat stays open on its current account. "
+              f"{response.get('next_action') or 'Escalate to the release owner; do not retry with a new key.'}",
+              file=sys.stderr)
     if response.get("error_code") == "replayed_stream_dead":
         print(
             f"agent-orch spawn: seat {response.get('stream_id')} for this spawn key is dead "

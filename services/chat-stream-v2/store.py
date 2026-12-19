@@ -619,6 +619,13 @@ def _claim_transaction(operation):
     return transaction
 
 
+def _spawn_key_recorded(conn, host, key):
+    """Any spawn record for the key: outcome, tombstone or reservation."""
+    return any(conn.execute(f"SELECT 1 FROM {table} WHERE host=? AND idempotency_key=? LIMIT 1",
+                            (host, key)).fetchone()
+               for table in ("v2_spawn_outcomes", "v2_spawn_cancellations", "v2_stream_reservations"))
+
+
 def _prune_execution_claims(conn):
     conn.execute("DELETE FROM kv WHERE k GLOB 'lane.claim:*' AND NOT EXISTS "
                  "(SELECT 1 FROM v2_stream_reservations WHERE k='lane.claim:'||host||':'||session_name)")
@@ -2903,6 +2910,22 @@ _SPAWN_OUTCOME_COLUMNS = (
     "readiness_timed_out"
 )
 
+# Keyed handoff attempts: `refused` before any claim, `claimed`, or
+# `superseded` by a corrected request. A corrected request is admitted only
+# when every key it names is still `refused` and has no spawn record. A
+# superseded key never launches. Older daemons ignore the table.
+HANDOFF_KEY_FENCE_DDL = """
+CREATE TABLE IF NOT EXISTS v2_handoff_key_fences (
+    host TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    refusal_code TEXT,
+    superseded_by TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (host, idempotency_key)
+)
+"""
+
 # Daemon-side admission freeze: one row per host. Only `agent-orch spawn-freeze`
 # sets it (manually, with a TTL) so new spawns are refused (`spawn_frozen`);
 # `spawn-unfreeze` clears it. Releases set no freeze: the restart preflight only
@@ -3541,6 +3564,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "WHERE state='cancelled'"
             )
             conn.execute(SPAWN_ADMISSION_HOLD_DDL)
+            conn.execute(HANDOFF_KEY_FENCE_DDL)
             # NULL keeps the all-provider meaning; only an upgrade operation scopes a hold.
             if "provider" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_spawn_admission_hold)")}:
                 conn.execute("ALTER TABLE v2_spawn_admission_hold ADD COLUMN provider TEXT")
@@ -7576,6 +7600,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         upgrade_canary: dict[str, Any] | None = None,
         upgrade_canary_admits: Callable[..., Any] | None = None,
         execution_spec: str | None = None,
+        handoff: bool = False,
+        superseded_keys: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Atomically resolve a keyed spawn in ONE single-writer op — closing the
         lookup-then-reserve race that let concurrent / re-fired same-key spawns
@@ -7588,6 +7614,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         - ``{"status": "claimed"}`` — this caller won the claim and reserved
           ``session_name``; it proceeds to create.
         - ``{"status": "unavailable"}`` — name live or already reserved.
+        - ``{"status": "superseded"}`` — a corrected handoff replaced this key.
+        - ``{"status": "replacement_unproved", "key": <key>}`` — a superseded
+          key is not proved to have made no seat.
 
         Because the whole check+claim runs in the single store thread, N
         concurrent same-key callers see exactly one ``claimed`` and the rest
@@ -7624,6 +7653,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         existing = _decode_spawn_outcome(existing) or {}
                     conn.commit()
                     return {"status": "replay", "kind": kind, "row": existing}
+                fence = conn.execute("SELECT state FROM v2_handoff_key_fences WHERE host=? AND idempotency_key=?",
+                                     (host, idempotency_key)).fetchone()
+                if fence and fence[0] == "superseded":
+                    conn.commit()
+                    return {"status": "superseded"}
+            # Only a recorded pre-claim refusal proves an earlier attempt made
+            # no seat. A spawn record vetoes; its absence grants nothing.
+            for key in superseded_keys:
+                fence = conn.execute("SELECT state FROM v2_handoff_key_fences WHERE host=? AND idempotency_key=?",
+                                     (host, key)).fetchone()
+                if not fence or fence[0] != "refused" or _spawn_key_recorded(conn, host, key):
+                    conn.commit()
+                    return {"status": "replacement_unproved", "key": key}
             # A NEW keyed admission during an active hold is refused in the SAME
             # serialized txn that would otherwise claim it (QA cycle-3 astra-[3]);
             # the already-admitted-key replay resolved above is unaffected, so an
@@ -7680,11 +7722,31 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             with conn:
                 if on_claim is not None:
                     on_claim(conn)
+                if handoff and idempotency_key:
+                    # A claimed key can never again serve as a refusal proof.
+                    conn.execute("INSERT INTO v2_handoff_key_fences (host, idempotency_key, state, updated_at) "
+                                 "VALUES (?, ?, 'claimed', ?) ON CONFLICT(host, idempotency_key) DO UPDATE "
+                                 "SET state='claimed', updated_at=excluded.updated_at", (host, idempotency_key, now))
+                for key in superseded_keys:
+                    conn.execute("UPDATE v2_handoff_key_fences SET state='superseded', superseded_by=?, updated_at=? "
+                                 "WHERE host=? AND idempotency_key=?", (idempotency_key, now, host, key))
                 if qualification is not None:
                     qualification_admission.claim(conn, qualification, qualification_message)
             return {"status": "claimed"}
 
         return await self.submit(_claim_transaction(_op))
+
+    async def record_handoff_refusal(self, host: str, idempotency_key: str, code: str) -> None:
+        """A keyed handoff was refused before its claim. Never overwrites a
+        claimed or superseded key, and records nothing for a key with any
+        spawn record."""
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                if not _spawn_key_recorded(conn, host, idempotency_key):
+                    conn.execute("INSERT OR IGNORE INTO v2_handoff_key_fences VALUES (?, ?, 'refused', ?, NULL, ?)",
+                                 (host, idempotency_key, code, time.time()))
+
+        await self.submit(_op)
 
     # -- operator-designated lifecycle authority ---------------------------
 
