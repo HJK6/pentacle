@@ -112,6 +112,8 @@ async def admit(
     existing_reviewer=False,
     receipt_id=None,
 ):
+    if existing_reviewer and "routing" in msg and not any(msg.get(key) is not None for key in FIELDS):
+        raise VerbError("routing_review_required", "Supply a typed QA commission for a routed send")
     if not classified(msg, row):
         return None
     if handoff and not msg.get("_routing_qa_handoff"):

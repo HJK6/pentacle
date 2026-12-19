@@ -79,8 +79,12 @@ def publish(conn, before, after, actor, reason, restored_from):
 
 
 def scope(request):
-    return digest({k: request.get(k) for k in (
-        "stream_id", "generation", "spawn_key", "spec_id", "host", "role", "expected_revision")})
+    fields = {k: request.get(k) for k in (
+        "stream_id", "generation", "spawn_key", "spec_id", "host", "role", "expected_revision")}
+    phase = request.get("phase") or ("qa" if fields["role"] == "qa" else None)
+    if phase:
+        fields["phase"] = phase
+    return digest(fields)
 
 
 def approval(conn, key, now):
@@ -110,3 +114,34 @@ def for_session(conn, stream_id, generation):
 def update(conn, receipt):
     conn.execute("UPDATE routing_decisions SET receipt=? WHERE decision_id=?",
                  (canonical(receipt), receipt["decision_id"]))
+
+
+def review_outcome(conn, decision):
+    """Join the admitted decision to the durable commission and exact delivery.
+
+    Delivery may settle after the RPC returned. Use the same proof as send
+    reconciliation, without overwriting the reviewer's original launch row.
+    """
+    if decision.get("outcome") != "admitted" or "msg_id" not in decision:
+        return decision
+    from model_routing_qa import review
+    from store import _read_send_receipt
+
+    target = decision["stream_id"]
+    commission = review(conn, target, decision["generation"], decision["msg_id"])
+    if not commission or commission["decision_id"] != decision["decision_id"]:
+        raise VerbError("routing_decision_stale", "Review commission no longer matches this decision")
+    linked = dict(decision, receipt_id=commission["receipt_id"])
+    if commission["report_id"]:
+        linked["report_id"] = commission["report_id"]
+    _, proof = _read_send_receipt(conn, target, commission["request_id"])
+    if not proof or proof["receipt_id"] != commission["receipt_id"]:
+        return linked
+    linked["delivery"] = proof["delivery"]
+    if proof["delivery"] == "landed" and proof["submission_confirmed"] and commission["started"]:
+        linked["outcome"] = "accepted"
+    elif proof["delivery"] == "not_landed":
+        linked.update(outcome="refused", error_code=proof.get("reason") or "not_landed")
+    else:
+        linked["outcome"] = "pending"
+    return linked

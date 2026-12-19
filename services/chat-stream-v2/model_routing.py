@@ -114,6 +114,7 @@ def _handoff(conn, msg, caller, privileged):
         raise VerbError("routing_handoff_owner", "The retiring seat or bound desk must classify the handoff")
     prior = db.for_session(conn, source_id, source["session_generation"])
     saved = qa.handoff_intent(conn, source)
+    commission = None
     if saved:
         if any(k in msg and msg[k] != saved[k] for k in (*qa_dispatch.FIELDS, "phase")):
             raise VerbError("routing_qa_handoff_conflict", "Keep the same open review")
@@ -122,9 +123,15 @@ def _handoff(conn, msg, caller, privileged):
                                                   for k in ("candidate", "producers")):
             raise VerbError("routing_qa_handoff_conflict", "Keep the same candidate and producers")
         msg = {**msg, **saved, "routing": {**saved["routing"], **supplied}}
-    elif "routing" not in msg and prior and prior.get("declared_complexity"):
-        msg = {**msg, "routing": {"version": 1, "complexity": prior["declared_complexity"], "risk": prior["risk"]}}
-    return {**msg, "_routing_qa_predecessor": {"stream_id": source_id, "generation": source["session_generation"]}}, source
+    elif prior and prior.get("declared_complexity"):
+        if "routing" not in msg:
+            msg = {**msg, "routing": {"version": 1, "complexity": prior["declared_complexity"], "risk": prior["risk"]}}
+        # A verified work function outlives its first worker generation. Never
+        # derive this authority from a claimed role or a simulated decision.
+        if prior.get("outcome") == "accepted" and prior["role"] in ("advisor", "solver"):
+            commission = prior
+    predecessor = {"stream_id": source_id, "generation": source["session_generation"]}
+    return {**msg, "_routing_qa_predecessor": predecessor}, source, commission
 
 
 def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approved=None):
@@ -163,9 +170,9 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
         raise VerbError("routing_command_forbidden", "Use the managed provider launcher")
     if wire.get("coordination_only") is not None:
         qa.check_coordination(conn, wire, caller)
-    msg, source = wire, None
+    msg, source, commission = wire, None, None
     if wire.get("handoff"):
-        msg, source = _handoff(conn, wire, caller, privileged)
+        msg, source, commission = _handoff(conn, wire, caller, privileged)
     role = _role(msg, source, options.get("front_desk"))
     manual = manual_request(wire)
     if "routing" in msg:
@@ -176,7 +183,16 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
         intent = {"version": 1, "complexity": "medium"}
     else:
         raise VerbError("routing_intent_required", "Supply the work complexity with the upgraded client")
-    if "work_function" in intent:
+    if commission:
+        function = commission["role"]
+        if (role != "worker" or intent.get("work_function", function) != function
+                or options.get("spec_id") != commission.get("spec_id")
+                or msg.get("phase", commission.get("phase")) != commission.get("phase")):
+            raise VerbError("routing_function_forbidden", "Keep the verified work function, assignment and phase")
+        role = function
+        if commission.get("phase"):
+            msg = {**msg, "phase": commission["phase"]}
+    elif "work_function" in intent:
         function = intent["work_function"]
         assigned = options.get("spec_id")
         lead = caller.get("role") == "lead" and assigned and effective_assignment(caller) == assigned
@@ -186,7 +202,7 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
         role = function
     context, origin = _context(conn, msg, intent, host, options.get("spec_id"), role, caller, can_override)
     scope = db.scope(dict(stream_id=context["caller_stream_id"], generation=context["caller_generation"],
-                          role=role, host=host, spec_id=context["spec_id"], spawn_key=key,
+                          role=role, host=host, spec_id=context["spec_id"], spawn_key=key, phase=context["phase"],
                           expected_revision=settings["revision"]))
     grant = approved or db.approval(conn, scope, time.time())
     if grant:
@@ -378,12 +394,16 @@ def check_reviewer(conn, msg, row, actor, *, repair=False):
             raise VerbError("routing_role_conflict", "Use a typed review without another work function")
         context, origin = _context(conn, msg, intent, row["host"], msg.get("qa_spec_id"), "qa", actor,
                                    rpc.is_desk(conn, actor) or rpc.direct(msg.get("_auth_context") or {}))
-        identifier = db.digest([msg.get("request_id"), row["stream_id"], row["session_generation"],
-                                active["revision"], origin["candidate"]])
+        identifier = db.digest(["review", msg.get("request_id"), msg.get("msg_id", 0),
+                                row["stream_id"], row["session_generation"], active["revision"],
+                                origin["candidate"], origin["owner"], origin["owner_generation"]])
         receipt = _decision(active, context, origin, identifier, retained=_tuple(row) if repair else None)
         if row.get("routing_integrity") == "mismatch" or _tuple(row) != {k: receipt[k] for k in PAIR}:
             raise VerbError("routing_reviewer_mismatch", "Commission an eligible independent reviewer")
-        stored = dict(receipt, stream_id=row["stream_id"], generation=row["session_generation"])
+        binding = row.get("account_binding") or {}
+        stored = dict(receipt, stream_id=row["stream_id"], generation=row["session_generation"],
+                      msg_id=msg.get("msg_id", 0), outcome="admitted", actual=_tuple(row),
+                      account={k: binding[k] for k in ("alias", "pool_id", "revision", "generation") if k in binding})
         prior = conn.execute("SELECT receipt FROM routing_decisions WHERE decision_id=?", (identifier,)).fetchone()
         if not prior:
             db.record(conn, stored)

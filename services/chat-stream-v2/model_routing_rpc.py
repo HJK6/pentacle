@@ -104,13 +104,14 @@ def _approve(conn, msg, active, who, reason, cat):
     if (not row or row["status"] != "open" or row["session_generation"] != msg["generation"]
             or type(expires) not in (int, float) or not math.isfinite(expires) or expires <= now):
         raise VerbError("routing_approval_stale", "Check the requesting generation and expiry")
-    grants = (active["policy"] or {}).get("roles", {}).get(msg["role"], {}).get("grants", {})
-    grant = grants.get(msg["provider"], {}).get(msg["model"], {})
-    if grant.get("status") != "desk_required" or msg["effort"] not in grant.get("efforts", []):
-        raise VerbError("routing_approval_denied", "Only exact desk-required grants can be approved")
-    policy.validate_policy(active["policy"], cat)
-    key = db.scope(msg)
     approved = {k: msg[k] for k in ("provider", "model", "effort")}
+    context = dict(role=msg["role"], spec_id=msg["spec_id"], caller_stream_id=msg["stream_id"],
+                   caller_generation=msg["generation"], now=now, host=msg["host"],
+                   phase=msg.get("phase") or ("qa" if msg["role"] == "qa" else None))
+    if not active["policy"] or not policy.requires_approval(
+            policy.validate_policy(active["policy"], cat), context, cat, approved):
+        raise VerbError("routing_approval_denied", "Only exact desk-required grants can be approved")
+    key = db.scope(msg)
     if not conn.execute(
         "INSERT OR IGNORE INTO routing_approvals VALUES(?,?,?,?,?,?,NULL,?)",
         (key, who, db.canonical(approved), expires, reason, audit_text(msg.get("authority_ref")), now),
@@ -142,12 +143,23 @@ def _dispatch(conn, msg, cat):
             if admin or (caller["stream_id"], caller["session_generation"]) in (
                     (receipt.get("caller_stream_id"), receipt.get("caller_generation")),
                     (receipt.get("stream_id"), receipt.get("generation"))):
-                return dict(decision=receipt)
+                return dict(decision=db.review_outcome(conn, receipt))
         raise VerbError("routing_decision_unknown", "Check the decision ID and caller")
     if action == "preview":
         cases = msg.get("cases", [])
         if not isinstance(cases, list) or len(cases) > 256 or not all(isinstance(c, dict) for c in cases):
             raise VerbError("routing_cases_invalid", "Provide up to 256 context objects")
+        if msg.get("use_requester") is True:
+            if len(cases) != 1:
+                raise VerbError("routing_cases_invalid", "Provide one request for an authenticated preview")
+            if caller.get("routing_integrity") == "mismatch":
+                raise VerbError("routing_actor_mismatch", "Repair the caller's launch identity")
+            case = {k: v for k, v in cases[0].items()
+                    if k in ("host", "role", "phase", "spec_id", "complexity", "risk", "override")}
+            case.update(caller_stream_id=caller.get("stream_id"), caller_generation=caller.get("session_generation"),
+                        caller_provider=caller.get("provider"), caller_model=caller.get("effective_model"),
+                        authorized_override=admin)
+            cases = [case]
         after = _snapshot(conn, msg, active, cat)
         return dict(revision=active["revision"], proposed=after,
                     confirm_policy=db.digest([active["revision"], after]),

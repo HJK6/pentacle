@@ -245,6 +245,7 @@ def test_dry_run_uses_only_read_only_preview(calls, monkeypatch, command, role):
     assert cli.main([*command, "--dry-run"]) == 0
     [preview] = calls
     assert preview["type"] == "model_routing" and preview["action"] == "preview"
+    assert preview["use_requester"] is True
     [case] = preview["cases"]
     assert (case["role"], case["complexity"], case["host"]) == (role, "medium", "node-b")
     assert not {"from_stream_id", "initial_prompt", "routing", "session_name", "recurring_id"} & preview.keys()
@@ -270,12 +271,14 @@ def test_policy_admin_and_preview_request_shapes(calls, tmp_path):
     assert run("decision", "decision-1")["decision_id"] == "decision-1"
     preview = run("preview", "--mode", "enforce", "--policy-file", str(snapshot),
                   "--cases-file", str(case_file))
+    assert "use_requester" not in preview
     assert (preview["mode"], preview["policy"], preview["cases"]) == ("enforce", policy, cases)
     target = run("preview", "--target-revision", "1")
     assert target["target_revision"] == 1 and "cases" not in target
     active = run("preview", "--mode", "compare")
     assert active["mode"] == "compare" and "policy" not in active and "cases" not in active
     interactive = run("preview", "--role", "qa", "--phase", "spec", "--complexity", "high", "--host", "node-b")
+    assert interactive["use_requester"] is True
     assert interactive["cases"] == [{"role": "qa", "phase": "spec", "complexity": "high", "host": "node-b"}]
     publish = run("publish", "--expected-revision", "4", "--policy-file", str(snapshot), "--mode", "enforce",
                   "--reason", "Review complete", "--request-id", "publish-4", "--confirm-policy", digest)
@@ -286,12 +289,14 @@ def test_policy_admin_and_preview_request_shapes(calls, tmp_path):
     assert rollback == {"action": "rollback", "expected_revision": 5, "target_revision": 2,
                         "reason": "Restore prior routes", "request_id": "rollback-5", "confirm_policy": digest}
     approval = run("approve", "--expected-revision", "5", "--host", "node-b", "--spec-id", SPEC,
+                   "--phase", "spec",
                    "--role", "worker", "--provider", "codex", "--model", "example-model", "--effort", "high",
                    "--stream-id", "node-a:lead", "--generation", "g1", "--authority-ref", "receipt-1",
                    "--spawn-key", "key-1", "--reason", "Scoped approval", "--expires-at", "1800000000",
                    "--request-id", "approve-5")
     assert approval == {
         "action": "approve", "expected_revision": 5, "host": "node-b", "spec_id": SPEC, "role": "worker",
+        "phase": "spec",
         "provider": "codex", "model": "example-model", "effort": "high", "stream_id": "node-a:lead",
         "generation": "g1", "authority_ref": "receipt-1", "spawn_key": "key-1", "reason": "Scoped approval",
         "expires_at": 1800000000, "request_id": "approve-5",

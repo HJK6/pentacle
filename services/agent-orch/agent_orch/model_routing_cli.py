@@ -191,7 +191,7 @@ def preview_intent(config, args: argparse.Namespace, routing: dict, *, host: str
     ):
         if value is not None:
             case[key] = value
-    return _call(config, {"action": "preview", "cases": [case]}, args.timeout or 30.0)
+    return _call(config, {"action": "preview", "use_requester": True, "cases": [case]}, args.timeout or 30.0)
 
 
 def _read_json(path: Path) -> object:
@@ -240,7 +240,7 @@ def _execute(args: argparse.Namespace) -> int:
                 if "complexity" not in case:
                     raise ValueError("single-case flags require --complexity")
                 case.setdefault("role", "worker")
-                payload["cases"] = [case]
+                payload.update(cases=[case], use_requester=True)
         elif action == "qa_attest_legacy":
             producers = [dict(stream_id=s, generation=g) for s, g in args.producer]
             payload.update(phase=args.phase, qa_spec_id=args.qa_spec_id, qa_surface=args.qa_surface,
@@ -253,6 +253,8 @@ def _execute(args: argparse.Namespace) -> int:
                 payload["external_packets"] = packets
         elif action == "approve":
             payload.update(host=args.host, spec_id=args.spec_id, role=args.role)
+            if args.phase:
+                payload["phase"] = args.phase
     except (OSError, ValueError) as exc:
         print(f"agent-orch model-routing {action}: {exc}", file=sys.stderr)
         return 2
@@ -316,6 +318,7 @@ def register(subparsers) -> None:
             command.add_argument("--host", required=True, type=nonblank)
             command.add_argument("--spec-id", required=True, type=_spec_id_arg)
             command.add_argument("--role", required=True, choices=ROLES)
+            command.add_argument("--phase", choices=("qa", "spec"))
             command.add_argument("--provider", required=True, choices=PROVIDERS)
             command.add_argument("--stream-id", required=True, type=_stream_id)
             command.add_argument("--expires-at", required=True, type=_positive_int_arg, metavar="UNIX_SECONDS")

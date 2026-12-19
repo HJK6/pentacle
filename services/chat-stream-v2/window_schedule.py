@@ -1472,7 +1472,7 @@ class WindowSchedule:
         response["measured_admitted_sessions"] = admitted
         durable_rejection = response.get("type") == "spawn.error" and admitted == []
         error_code = None if delivered else str(response.get("error_code") or response.get("error") or "delivery_unproved")
-        routing_pause = durable_rejection and bool(error_code and error_code.startswith("model_routing_"))
+        routing_pause = durable_rejection and bool(error_code and error_code.startswith(("model_routing_", "routing_")))
         recurring = schedule.get("owner_service_actor") == RECURRING_OWNER
         if durable_rejection and (error_code in {"work_lane_closed", "work_lane_parked"}
                                   or (routing_pause and not recurring)):

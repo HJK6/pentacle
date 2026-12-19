@@ -61,8 +61,8 @@ async def resolve(store, intent):
     policy = json.loads(await store.get("fixture-policy"))
     if intent is None:
         raise VerbError("model_routing_schedule_legacy", "classify the legacy schedule")
-    if intent.get("expected_revision", policy["revision"]) != policy["revision"]:
-        raise VerbError("model_routing_revision_conflict", "the pinned revision changed")
+    from model_routing import _intent
+    _intent(intent, policy)
     return policy
 
 
@@ -185,10 +185,10 @@ def test_one_shot_stale_guard_pauses_without_consuming_due_budget(journey):
 
     refused = run(surface.schedule_run(dispatch))
     assert refused["type"] == "schedule.run.deferred"
-    assert refused["error_code"] == "model_routing_revision_conflict"
+    assert refused["error_code"] == "routing_revision_conflict"
     paused = run(surface._schedule_target(created["schedule_id"]))
     assert paused["state"] == "pending"
-    assert paused["routing_pause_code"] == "model_routing_revision_conflict"
+    assert paused["routing_pause_code"] == "routing_revision_conflict"
     assert run(store.read_feature(lambda conn: due_schedules(conn, future_time()))) == ([], [])
     assert run(surface.schedule_run(dispatch)) == refused
     assert spawn.effects == []

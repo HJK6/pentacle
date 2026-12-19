@@ -703,7 +703,9 @@ class QaStoreMixin:
 
         def op(conn, *, transaction=True, validate_only=False):
             import model_routing_qa as routing_qa
+            from sessions import VerbError
 
+            audit = None
             if transaction:
                 conn.execute("BEGIN IMMEDIATE")
             try:
@@ -763,6 +765,14 @@ class QaStoreMixin:
                 governed = state["mode"] == "enforce"
                 governed_prior = routing_qa.review(conn, reviewer, generation, msg_id) if prior else None
                 review_msg = {**routing_message, "phase": reviewer_phase}
+                if existing_reviewer and (governed or governed_prior or "routing" in routing_message):
+                    audit = dict(revision=state["revision"], role="qa", spec_id=spec, surface=surface,
+                                 cycle=cycle, stream_id=reviewer, generation=generation, msg_id=msg_id,
+                                 caller_stream_id=actor or None, caller_generation=actor_generation or None)
+                    # An already admitted, candidate-bound retry remains readable
+                    # after rollback. Never interpret new intent as a legacy send.
+                    if not governed and not governed_prior and "routing" in routing_message:
+                        raise QaError("routing_inactive", "Use preview until model routing is enabled")
                 request_payload_hash = payload_hash
                 if governed or governed_prior:
                     declared_phase = routing_message.get("phase")
@@ -804,6 +814,9 @@ class QaStoreMixin:
                     if not spec or canonical(review_msg.get("qa_spec_id")) != spec:
                         raise QaError("qa_spec_mismatch", "the review spec must match the verified target scope")
                     provenance = routing_qa.origin(conn, review_msg, owner)
+                    if audit:
+                        audit.update(candidate=provenance["candidate"], producers=provenance["producers"],
+                                     producer_providers=provenance["producer_providers"], phase=reviewer_phase)
                     if (provenance["spec_id"], provenance["surface"], provenance["cycle"]) != (spec, surface, cycle):
                         raise QaError("qa_spec_mismatch", "the admitted QA scope differs from the producer scope")
                     routing_qa.independent(conn, target, provenance, predecessor=review_msg.get("_routing_qa_handoff"))
@@ -840,9 +853,18 @@ class QaStoreMixin:
                                   phase=reviewer_phase, request_id=review_msg.get("request_id"),
                                   decision_id=decision.get("decision_id"), revision=state["revision"])
                 return result
-            except BaseException:
+            except BaseException as exc:
                 if transaction:
                     conn.rollback()
+                    if audit and isinstance(exc, (QaError, VerbError)) and not (validate_only or check_only):
+                        # Keep the refusal, never any partially admitted commission.
+                        import uuid
+                        import model_routing_store as decisions
+                        failure = dict(audit, decision_id=uuid.uuid4().hex, outcome="refused", error_code=exc.code)
+                        conn.execute("BEGIN IMMEDIATE")
+                        decisions.record(conn, failure)
+                        conn.commit()
+                        exc.extra.update(decision_id=failure["decision_id"], revision=state["revision"])
                 raise
 
         if prepare_only:

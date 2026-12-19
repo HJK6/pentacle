@@ -170,15 +170,21 @@ async def seat(ctl):
 
 
 @pytest.mark.asyncio
-async def test_exact_grant_bound_to_a_single_request(instance):
+@pytest.mark.parametrize("scope", ["base", "spec", "phase"])
+async def test_exact_grant_bound_to_a_single_request(instance, scope):
     ctl, pane = instance
     candidate = draft()
     role = candidate["roles"]["worker"]
     pair = role["choices"]["claude"]
-    role["grants"]["claude"][pair["model"]]["status"] = "desk_required"
-    await publish(ctl, candidate)
     auth, spec = await seat(ctl)
-    msg = dict(WIRE, _auth_context=auth, spec_id=spec, parent_stream_id=auth["stream_id"])
+    fields = {"phase": "spec"} if scope == "phase" else {}
+    grants = role["grants"]
+    if scope != "base":
+        grants = deepcopy(grants)
+        candidate["restrictions"] = [dict(role="worker", spec_id=spec, grants=grants, **fields)]
+    grants["claude"][pair["model"]]["status"] = "desk_required"
+    await publish(ctl, candidate)
+    msg = dict(WIRE, _auth_context=auth, spec_id=spec, parent_stream_id=auth["stream_id"], **fields)
     with pytest.raises(VerbError) as err:
         await ctl.spawn(msg, HOST)
     assert err.value.code == "routing_desk_approval_required"
@@ -190,6 +196,15 @@ async def test_exact_grant_bound_to_a_single_request(instance):
     with pytest.raises(VerbError) as err:
         await call(ctl, "approve", **grant, _auth_context=auth)
     assert err.value.code == "routing_forbidden"
+    if scope != "base":
+        with pytest.raises(VerbError) as denied:
+            await call(ctl, "approve", **dict(grant, spec_id="spec_other__work", **fields))
+        assert denied.value.code == "routing_approval_denied"
+    if scope == "phase":
+        with pytest.raises(VerbError) as denied:
+            await call(ctl, "approve", **grant)
+        assert denied.value.code == "routing_approval_denied"
+        grant.update(fields)
     result = await call(ctl, "approve", **grant)
     with pytest.raises(VerbError) as err:
         await ctl.spawn(dict(msg, idempotency_key="other"), HOST)
@@ -281,6 +296,10 @@ async def test_real_qa_send_rechecks_the_actual_producer_set():
         result = await comms.send(send_msg("qa1", routing=intent(owner)))
         decision = await call(ctl, "decision", decision_id=result["model_routing"]["decision_id"])
         assert decision["decision"]["provider"] == "claude"
+        assert decision["decision"]["outcome"] == "accepted"
+        assert decision["decision"]["actual"] == dict(provider="claude", **pair)
+        assert decision["decision"]["receipt_id"] == result["receipt_id"]
+        assert decision["decision"]["delivery"] == "landed"
         assert {p["stream_id"] for p in decision["decision"]["producers"]} == {
             owner["stream_id"], extra["stream_id"]}
         assert len(pane.pastes) == 1
@@ -289,6 +308,10 @@ async def test_real_qa_send_rechecks_the_actual_producer_set():
         with pytest.raises(VerbError) as err:
             await comms.send(send_msg("qa2", routing=intent(owner, candidate="d"*40)))
         assert err.value.code == "routing_qa_separation_required"
+        refusal = (await call(ctl, "decision", decision_id=err.value.extra["decision_id"]))["decision"]
+        assert refusal["outcome"] == "refused" and refusal["error_code"] == err.value.code
+        assert refusal["stream_id"].endswith(":qa2") and refusal["revision"] == 1
+        assert await call(ctl, "decision", decision_id=result["model_routing"]["decision_id"]) == decision
         assert len(pane.pastes) == 1
     finally:
         store.stop()
@@ -318,12 +341,24 @@ async def test_real_schedule_resolves_again_at_fire(instance, monkeypatch):
         "schedule.insert", spec_id=spec, role="worker", objective="Run a scheduled fixture",
         fires_at_utc=future_time(), routing=WIRE["routing"]))
     assert result["schedule"]["effort"] == "medium"
+    stale = await surface.schedule_insert(request(
+        "schedule.insert", spec_id=spec, role="worker", objective="Exercise revision guard",
+        fires_at_utc=future_time(-1), routing=dict(WIRE["routing"], expected_revision=1)))
     await publish(ctl, draft("high"), 1)
     dispatch = request("schedule.run", schedule_id=result["schedule"]["schedule_id"])
     fired = await asyncio.wait_for(surface.schedule_run(dispatch), 6)
     assert fired["spawn"].get("type") == "spawn.ok", fired["spawn"]
     assert fired["spawn"]["model_routing"]["effort"] == "high"
     assert await surface.schedule_run(dispatch) == fired
+    from window_schedule import due_schedules
+    sid = stale["schedule"]["schedule_id"]
+    dispatch = request("schedule.run", schedule_id=sid)
+    paused = await surface.schedule_run(dispatch)
+    assert paused["type"] == "schedule.run.deferred" and paused["error_code"] == "routing_revision_conflict"
+    stored = await surface._schedule_target(sid)
+    assert stored["state"] == "pending" and stored["routing_pause_code"] == paused["error_code"]
+    assert await ctl.store.read_feature(lambda conn: due_schedules(conn, future_time())) == ([], [])
+    assert await surface.schedule_run(dispatch) == paused
     assert pane.created == 1
 
 
@@ -460,3 +495,112 @@ async def test_manual_retry_retains_receipt_but_new_request_must_match_policy(in
             await ctl.spawn(dict(wire, **changed), HOST)
         assert err.value.code == "idempotency_key_conflict"
     assert pane.created == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("function", ["solver", "advisor"])
+async def test_self_handoff_rechecks_verified_work_function(instance, function):
+    ctl, pane = instance
+    settings = draft()
+    settings["roles"][function]["choices"]["claude"]["effort"] = "high"
+    await publish(ctl, settings)
+    auth, spec = await seat(ctl)
+    first = await ctl.spawn(dict(WIRE, _auth_context=auth, spec_id=spec, parent_stream_id=auth["stream_id"],
+                                 routing=dict(WIRE["routing"], work_function=function)), HOST)
+    source, generation = first["stream_id"], first["session"]["session_generation"]
+    wire = dict(type="spawn", objective="Continue assigned work", ready_marker="READY", handoff=True,
+                handoff_from_stream_id=source, from_stream_id=source, caller_stream_id=source,
+                session_name="successor", request_id="next", idempotency_key="next",
+                _auth_context=dict(token_verified=True, stream_id=source, session_generation=generation))
+    await publish(ctl, dict(settings, restrictions=[dict(role=function, spec_id=spec, providers=[])]), 1)
+    for routing in ({}, {"routing": dict(version=1, complexity="routine")}):
+        with pytest.raises(VerbError) as denied:
+            await ctl.spawn(dict(wire, **routing), HOST)
+        assert denied.value.code == "routing_model_forbidden"
+    assert pane.created == 1
+    assert (await ctl.store.fetch_session(HOST, "governed"))["status"] == "open"
+    await publish(ctl, settings, 2)
+    result = await ctl.spawn(wire, HOST)
+    assert result["handoff"]["state"] == "complete"
+    assert result["model_routing"]["role"] == function
+    assert result["model_routing"]["spec_id"] == spec
+    assert result["model_routing"]["actual"]["effort"] == "high"
+    assert pane.created == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "compare"])
+async def test_explicit_qa_send_requires_enforcement_but_exact_retry_survives(mode):
+    from tests.test_model_routing_qa import state, assign, intent, reviewer_tuple, send_msg
+    store, sessions, pane, comms, _, _ = await state()
+    try:
+        ctl = comms.spawnctl
+        settings = dict(draft(), qa_mode="require", preferred_provider="codex")
+        await publish(ctl, settings)
+        owner = await assign(store, sessions, comms, "builder", provider="codex")
+        await reviewer_tuple(store, "qa1", **settings["roles"]["qa"]["choices"]["claude"])
+        msg = send_msg("qa1", 7, routing=dict(intent(owner), expected_revision=1))
+        accepted = await comms.send(msg)
+        await publish(ctl, settings, 1, mode=mode)
+        replay = await comms.send(dict(msg, request_id="same-commission"))
+        assert replay["coalesced"] and replay["model_routing"] == accepted["model_routing"]
+        with pytest.raises(VerbError) as denied:
+            await comms.send(send_msg("qa1", 8, routing=dict(intent(owner), expected_revision=99)))
+        assert denied.value.code == "routing_inactive"
+        audit = await call(ctl, "decision", decision_id=denied.value.extra["decision_id"])
+        assert audit["decision"]["outcome"] == "refused"
+        assert len(pane.pastes) == 1
+        assert await store.submit(lambda c: c.execute("SELECT COUNT(*) FROM v2_qa_commissions").fetchone()[0]) == 1
+        legacy = await comms.send(send_msg("qa2", 9))
+        assert legacy["delivery"] == "landed" and "model_routing" not in legacy
+    finally:
+        store.stop()
+
+
+@pytest.mark.asyncio
+async def test_preview_uses_verified_requester_and_keeps_simulation_separate(instance):
+    ctl, pane = instance
+    settings = draft()
+    worker = settings["roles"]["worker"]
+    worker["exceptions"] = [dict(dimension="requester_provider", match="codex",
+                                 choices=dict(claude=dict(worker["choices"]["claude"], effort="high")))]
+    await publish(ctl, settings)
+    auth, spec = await seat(ctl)
+    case = dict(role="worker", host=HOST, complexity="medium", spec_id=spec, caller_provider="claude")
+    preview = await call(ctl, "preview", cases=[case], use_requester=True, _auth_context=auth)
+    matrix = await call(ctl, "preview", cases=[case], _auth_context=auth)
+    assert matrix["results"][0]["proposed"]["effort"] == "medium"
+    assert pane.created == 0
+    result = await ctl.spawn(dict(WIRE, _auth_context=auth, spec_id=spec, parent_stream_id=auth["stream_id"]), HOST)
+    assert preview["results"][0]["proposed"]["effort"] == result["model_routing"]["actual"]["effort"] == "high"
+    assert pane.created == 1
+
+
+@pytest.mark.asyncio
+async def test_review_decision_links_refusal_after_admission(monkeypatch):
+    from tests.test_model_routing_qa import state, assign, intent, reviewer_tuple, send_msg
+    store, sessions, pane, comms, _, _ = await state()
+    try:
+        ctl = comms.spawnctl
+        settings = dict(draft(), qa_mode="require")
+        await publish(ctl, settings)
+        owner = await assign(store, sessions, comms, "builder", provider="codex")
+        await reviewer_tuple(store, "qa1", **settings["roles"]["qa"]["choices"]["claude"])
+        capture = pane.capture
+        changed = False
+
+        async def mutate(name):
+            nonlocal changed
+            if not changed:
+                changed = True
+                await assign(store, sessions, comms, "extra", provider="claude")
+            return await capture(name)
+
+        monkeypatch.setattr(pane, "capture", mutate)
+        result = await comms.send(send_msg("qa1", routing=intent(owner)))
+        assert result["delivery"] == "not_landed" and not pane.pastes
+        audit = (await call(ctl, "decision", decision_id=result["model_routing"]["decision_id"]))["decision"]
+        assert audit["outcome"] == "refused" and audit["error_code"] == "qa_producers_changed"
+        assert audit["receipt_id"] == result["receipt_id"]
+    finally:
+        store.stop()

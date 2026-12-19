@@ -735,10 +735,11 @@ daemon policy. Native `--resume` uses its recorded identity.
 
 Add `--dry-run` to a routed spawn, handoff, recurring add or set, or typed QA send
 to simulate a case using the supplied role, phase, complexity, risk, host and
-spec. The preview RPC skips prompt capture and dispatch. Actual admission
-verifies caller, producer and reviewer identity, handoff inheritance and account
-eligibility. Use `--cases-file` with an array of simulated contexts for requester
-and producer scenarios.
+spec. Dry runs and single-case previews use the authenticated requester's
+provider, model and generation. The preview skips prompt capture and dispatch.
+Actual admission rechecks authority, producer and reviewer identity, handoff
+inheritance and account eligibility. Use `--cases-file` to simulate other
+requesters and producers.
 
 ```sh
 agent-orch model-routing get
@@ -765,7 +766,9 @@ agent-orch model-routing rollback --target-revision 3 --expected-revision 5 \
 
 For a desk-required model, `approve` records authority for an exact tuple and
 request. Bind it to the commissioning stream and generation, work, destination,
-policy revision, spawn idempotency key and expiry in Unix seconds.
+policy revision, spawn idempotency key and expiry in Unix seconds. Include
+`--phase spec` for a spec review. The QA role defaults to the QA phase. Both
+approval and launch apply the role grants and all matching restrictions.
 
 ```sh
 agent-orch model-routing approve --expected-revision 5 --host node-b \

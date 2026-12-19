@@ -358,6 +358,16 @@ def _eligible(policy, context, catalog, restrictions, provider, pair, approved_t
     return desk_required
 
 
+def requires_approval(policy, context, catalog, proposed):
+    """Apply the same role, scope, availability and effort checks as admission."""
+    if (context.get("role") not in ROLES or context.get("phase") not in (None, *PHASES)
+            or (context.get("phase") == "qa" and context.get("role") != "qa")):
+        raise RoutingError("routing_approval_denied", "Choose a supported role and phase.")
+    restrictions = tuple(_applicable_restrictions(policy, context))
+    pair = {key: proposed[key] for key in ("model", "effort")}
+    return _eligible(policy, context, catalog, restrictions, proposed["provider"], pair, proposed)
+
+
 def _override(context):
     override = context.get("override")
     if override is None:
