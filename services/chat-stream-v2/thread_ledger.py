@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 import logging
 import sqlite3
@@ -31,6 +31,9 @@ import thread_lead_delivery
 import thread_reply_duty
 import thread_lead_reply
 import thread_registry
+import thread_direct
+import thread_direct_answers
+import thread_organization as organization
 import thread_request
 import thread_delivery_resolver as resolver
 import thread_subscription
@@ -40,9 +43,9 @@ import thread_tags as tags
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
-           | thread_registry.ACTIONS | {"thread.post", "thread.reply"})
+           | thread_registry.ACTIONS | thread_direct.ACTIONS | {"thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
-          | thread_request.WRITES | thread_registry.WRITES | {"thread.post", "thread.reply"})
+          | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {"thread.file", "thread.post", "thread.reply"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get",
@@ -108,6 +111,16 @@ def _find_subject(conn, args, role, actor, *, correcting=False, questions_path=N
         try:
             with tags.open_questions(questions_path) as db:
                 entry = tags.resolve(conn, kind, key, stream, question_db=db)
+                if entry and correcting:
+                    producer = tags.question_row(db, key)["producer_stream_id"]
+                    origin = thread_direct.membership(conn, producer)
+                    if origin or thread_direct.reserved_name(producer):
+                        if not origin or thread_direct.audience(conn, origin) != actor:
+                            raise ValueError("thread_direct_unauthorized")
+                        tag = args.get("tag")
+                        if (isinstance(tag, str) and tag.startswith("thread:")
+                                and thread_direct.audience(conn, tag.removeprefix("thread:")) != actor):
+                            raise ValueError("thread_direct_unauthorized")
         except (sqlite3.Error, OSError) as exc:
             raise ValueError("thread_ledger_source_unavailable") from exc
     elif kind == "spec_change" and correcting:
@@ -198,7 +211,7 @@ def timeline_key(row):
     return [row[name] for name in TIMELINE_KEY]
 
 
-def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None):
+def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None, actor=None):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
@@ -215,7 +228,13 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         params.append(identity)
     else:
         filter_sql = "(t.target_kind=? AND t.target_id=?)"
-        params.extend((kind, identity))
+        if kind == "thread":
+            # Read original references in place. Undo simply changes the set of sources.
+            sources = json.dumps(thread_registry.thread_source_ids(conn, identity))
+            filter_sql = "(t.target_kind=? AND t.target_id IN (SELECT value FROM json_each(?)))"
+            params.extend((kind, sources))
+        else:
+            params.extend((kind, identity))
         if kind == "lane":
             if goal_lanes is None:
                 goal_lanes = _goal_lanes(tags._state_conn(conn))
@@ -231,9 +250,21 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
             # Event membership comes solely from the immutable source row.
             tagged = f"""((e.subject_kind!='thread_event' AND {tagged}) OR
                 (e.subject_kind='thread_event' AND e.subject_id IN (
-                    SELECT CAST(sequence AS TEXT) FROM v2_thread_events WHERE thread_id=?)))"""
-            params.append(identity)
+                    SELECT CAST(sequence AS TEXT) FROM v2_thread_events
+                    WHERE thread_id IN (SELECT value FROM json_each(?)))))"""
+            params.append(sources)
         where.append(tagged)
+    # A source reference can itself identify a private producer. Filter
+    # before the page limit so neither entries nor continuation keys expose it.
+    if thread_direct._initialized(conn):
+        where.append("""NOT EXISTS (
+            SELECT 1 FROM v2_thread_direct_attempts a
+            JOIN v2_thread_direct_turns d USING(turn_id)
+            JOIN v2_thread_direct_starts s USING(thread_id)
+            WHERE s.operator IS NOT ? AND a.stream_id IN
+                (e.subject_stream, e.author, json_extract(e.pointer_json,'$.asker'),
+                 json_extract(e.pointer_json,'$.recipient_stream_id')))""")
+        params.append(actor)
     if before is not None:
         where.append("e.happened_at<?")
         params.append(_date(before))
@@ -245,9 +276,16 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     if kinds:
         where.append("e.entry_kind IN (" + ",".join("?" for _ in kinds) + ")")
         params.extend(kinds)
-    return [_entry_out(row) for row in conn.execute(
+    rows = [_entry_out(row) for row in conn.execute(
         "SELECT e.* FROM v2_thread_entries e WHERE " + " AND ".join(where) +
         " ORDER BY e.happened_at DESC,e.subject_id,e.subject_kind,e.subject_stream LIMIT ?", (*params, limit))]
+    # Older materialized lead changes include current and prior generations.
+    for row in rows:
+        if row["entry_kind"] == "thread_event" and row["detail"] in ("lead_set", "lead_cleared"):
+            owner = thread_direct.audience(conn, row["pointer"]["thread_id"])
+            if owner is not None and owner != actor:
+                row["opening_words"] = "Private thread source"
+    return rows
 
 
 def _read_full_text(conn, row):
@@ -503,7 +541,7 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
             entry = tags.resolve(conn, kind, identity, stream, question_db=question_db)
             retained_placement = kind == "tell" or (entry is not None and entry.pointer.get("tell_id"))
             if entry is not None and not retained_placement:
-                writes.append(entry.values(cutoff))
+                writes.append(tags.private_entry(entry).values(cutoff))
                 continue
             old = conn.execute(
                 f"""SELECT subject_kind,subject_stream,subject_id,entry_kind,happened_at,author,
@@ -512,7 +550,7 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
             if old is not None and (entry is None or "placement" in json.loads(old["pointer_json"])):
                 writes.append((*old, int(entry is None), cutoff))
             elif entry is not None:
-                writes.append(entry.values(cutoff))
+                writes.append(tags.private_entry(entry).values(cutoff))
             else:
                 earliest = conn.execute(
                     f"SELECT set_at FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} ORDER BY set_at,id LIMIT 1",
@@ -549,7 +587,7 @@ def _rebuild_reached_page(conn, source, after, through, start, cutoff, stream):
         entry = (source_events.rebuild_entry(conn, source, row, snapshot) if project_source
                  else message_entry(conn, source, row, stream))
         if entry is not None:
-            entries.append(entry.values(cutoff))
+            entries.append(tags.private_entry(entry).values(cutoff))
     next_position = page[-1]["filing_rowid"] if len(page) == REBUILD_PAGE_SIZE else through
     return entries, next_position
 
@@ -573,6 +611,7 @@ class ThreadLedger:
         self.shadow = shadow
         self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
+        self.direct_lock = asyncio.Lock()
         self.available = False
         self.init_error = None
         self.subscriber_timing = False
@@ -657,6 +696,8 @@ class ThreadLedger:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
                 thread_registry.initialize(conn)
+                thread_direct.initialize(conn)
+                organization.initialize(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
                 thread_reply_duty.initialize(conn)
@@ -783,6 +824,8 @@ class ThreadLedger:
             raise ValueError("internal_error: thread ledger store unavailable")
         if not await self.wait_ready():
             raise ValueError("thread_ledger_unavailable")
+        if action in thread_direct.ACTIONS:
+            return await thread_direct.request(self, action, args, auth)
         if action == "rebuild":
             return await self._rebuild(auth)
         if action == "brief":
@@ -792,18 +835,58 @@ class ThreadLedger:
             except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
 
+        # prompt.ask holds this same producer lock from admission through its separate store commit.
+        releasing = action in {"thread.park", "thread.defer", "thread.finish", "thread.retire",
+                               "thread.merge", "thread.lead.clear", "thread.lead.set"}
+        lead = None
+        lock = nullcontext()
+        identity = args.get("thread_id")
+        if releasing and isinstance(identity, str):
+            def binding(conn):
+                self._authorize(conn, action, auth)
+                return thread_leads.current_lead(conn, identity)
+            lead = await self.store.read_feature(binding)
+            sessions = getattr(self.server, "sessions", None)
+            if lead and sessions is not None:
+                lock = sessions._lifecycle_lock(*sessions.split(lead["stream_id"]))
+
         def operation(conn):
             if action == "thread.reply":
                 return thread_lead_reply.reply(conn, self, args, auth)
             if action == "thread.post":
                 return thread_lead_publish.post(conn, self.composite_stream, args, auth)
             role, actor, generation = self._authorize(conn, action, auth)
+            if action == "thread.proposal":
+                if role != "desk":
+                    raise ValueError(UNAUTHORIZED)
+                question = thread_registry.lifecycle.proposal(conn, self.composite_stream, args.get("action"), args)
+                return {"question": question}
+            if action == "thread.file":
+                return organization.file_thread(conn, self.composite_stream, args, actor, generation)
+            if action == "thread.review":
+                return organization.review(conn, self, actor)
             if action in thread_registry.ACTIONS:
                 if role == "seat":
                     _require_lead(conn, actor, generation, args.get("thread_id"))
+                if releasing and isinstance(identity, str) and thread_leads.current_lead(conn, identity) != lead:
+                    raise ValueError("thread_revision_conflict")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
-                return thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
-                                               front_desk=desk)
+                result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
+                                                 front_desk=desk,
+                                                 questions_path=self.questions_path)
+                if releasing and isinstance(identity, str) and result.get("lead") != lead:
+                    if thread_direct_answers.pending(conn, self.questions_path, lead):
+                        raise ValueError("thread_question_pending")
+                if action in ("thread.show", "thread.list") and args.get("include_context") is True:
+                    for item in result.get("threads", [result]):
+                        if thread_direct.audience(conn, item["thread_id"]) not in (None, actor):
+                            continue
+                        item["filing"] = organization.filing(conn, item["thread_id"])
+                        if role == "operator" and action == "thread.show":
+                            context = organization.question_context(conn, item["thread_id"], self.questions_path)
+                            item["question_context"] = context["questions"]
+                            item["waiting_for_operator"] = context["waiting"]
+                return result
             if action in thread_subscription.ACTIONS:
                 return thread_subscription.request(conn, self.composite, action, args, actor=actor)
             if action in thread_request.ACTIONS:
@@ -853,9 +936,16 @@ class ThreadLedger:
                                          origin="correction", actor=actor, generation=generation,
                                          none_reason=none_reason,
                                          before_change=sync_pending_correction_conn if sync else None)
+                if "context" in args:
+                    if action != "tag.add":
+                        raise ValueError("thread_question_context_invalid")
+                    organization.link_context(conn, row, args["context"], self.composite_stream,
+                                              self.questions_path, actor=actor)
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
+                if name == tags.EVOLUTION and role != "operator":
+                    raise ValueError(UNAUTHORIZED)
                 value = tags.set_setting(conn, name, args.get("value"), host=getattr(self.server, "local_host", None))
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
@@ -887,7 +977,7 @@ class ThreadLedger:
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
                                      after_key=args.get("after_key"),
-                                     kinds=(entry_kind,) if entry_kind else None)
+                                     kinds=(entry_kind,) if entry_kind else None, actor=actor)
                 for row in rows:
                     if full:
                         _read_full_text(conn, row)
@@ -977,7 +1067,8 @@ class ThreadLedger:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result
             try:
-                result = await self.write(mutate)
+                async with lock:
+                    result = await self.write(mutate)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
             if action in {"thread.post", "thread.reply"}:

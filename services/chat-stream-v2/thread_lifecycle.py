@@ -1,0 +1,353 @@
+"""Decisions attached to the registry's immutable state events."""
+
+from datetime import datetime, timezone
+import hashlib
+import json
+
+import thread_tags as tags
+
+ACTIONS = frozenset({"thread.defer", "thread.retire", "thread.merge", "thread.merge.undo"})
+PREVIEW = "thread.merge.preview"
+LEGACY = frozenset({"thread.park", "thread.finish", "thread.reopen"})
+STATE_EVENTS = "'opened','reopened','parked','finished','merged','merge_undo_open','merge_undo_finished'"
+LEAD_RELEASE_EVENTS = "'parked','finished','merged'"
+# State, event, allowed source states. Legacy same-state requests are no-ops;
+# a new versioned park/finish can record a revised return or decision.
+TRANSITIONS = {
+    "thread.park": ("parked", "parked", {"open", "parked"}),
+    "thread.reopen": ("open", "reopened", {"parked", "finished"}),
+    "thread.finish": ("finished", "finished", {"open", "parked", "finished"}),
+}
+TRANSITIONS["thread.defer"] = TRANSITIONS["thread.park"]
+TRANSITIONS["thread.retire"] = TRANSITIONS["thread.finish"]
+
+
+def initialize(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_lifecycle_events (
+        sequence INTEGER PRIMARY KEY REFERENCES v2_thread_events(sequence),
+        request_id TEXT UNIQUE, request_json TEXT, decision_json TEXT NOT NULL,
+        survivor_id TEXT REFERENCES v2_threads(thread_id))""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_lifecycle_survivor
+        ON v2_thread_lifecycle_events(survivor_id,sequence)""")
+
+
+def details(conn, sequence):
+    row = conn.execute("SELECT decision_json FROM v2_thread_lifecycle_events WHERE sequence=?",
+                       (sequence,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _latest_state(conn, thread_id):
+    return conn.execute(f"""SELECT sequence,operation FROM v2_thread_events WHERE thread_id=?
+        AND operation IN ({STATE_EVENTS})
+        ORDER BY sequence DESC LIMIT 1""", (thread_id,)).fetchone()
+
+
+def projection(conn, thread_id):
+    state = _latest_state(conn, thread_id)
+    decision = details(conn, state["sequence"]) if state else None
+    active_return = None
+    resolution = None
+    if state and decision:
+        if state["operation"] == "parked":
+            active_return = {"return_id": state["sequence"], **decision}
+        elif state["operation"] in ("finished", "merged"):
+            resolution = decision
+        elif state["operation"] == "merge_undo_finished":
+            finished = conn.execute("""SELECT sequence FROM v2_thread_events WHERE thread_id=?
+                AND operation='finished' AND sequence<? ORDER BY sequence DESC LIMIT 1""",
+                (thread_id, state["sequence"])).fetchone()
+            resolution = details(conn, finished[0]) if finished else None
+    return {"return": active_return, "resolution": resolution}
+
+
+def managed(conn, thread_id):
+    from thread_direct import audience
+    if audience(conn, thread_id) is not None:
+        return True
+    return conn.execute("""SELECT 1 FROM v2_thread_events e
+        LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+        WHERE (e.thread_id=? AND (e.operation='filed' OR d.sequence IS NOT NULL))
+        OR d.survivor_id=? LIMIT 1""", (thread_id, thread_id)).fetchone() is not None
+
+
+def proposal(conn, stream, action, args):
+    """The desk cannot substitute a different action, target or reason after an answer."""
+    from thread_registry import CURRENT
+    identity, qid = args.get("thread_id"), args.get("ruling_id")
+    if action not in ACTIONS | LEGACY or not isinstance(identity, str) or not isinstance(qid, str) or not qid:
+        raise ValueError("thread_proposal_invalid")
+    thread = conn.execute(CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
+    if not thread:
+        raise ValueError("thread_not_found")
+    frozen = _request_json(action, dict(args, request_id=qid))
+    values = json.loads(frozen)
+    body = [f"{thread['title']} ({identity})"]
+    for key in ("reason", "evidence", "due_at", "return_event", "survivor_id", "successor_id"):
+        if key in values:
+            body.append(key.replace("_", " ").capitalize() + " – " + str(values[key]))
+    return {"question_id": qid, "dedup_key": "thread-decision-" + hashlib.sha256(frozen.encode()).hexdigest(),
+            "title": action.removeprefix("thread.").replace(".", " ").capitalize() + " this thread?",
+            "body": "\n\n".join(body), "response_mode": "single_choice",
+            "options": [{"label": "Approve", "value": "approve"}, {"label": "Decline", "value": "decline"}]}
+
+
+def require_authority(conn, stream, action, args, actor, generation, questions_path):
+    if generation is None and isinstance(actor, str) and actor.startswith("operator:"):
+        return
+    denied = ValueError("thread_cleanup_unauthorized")
+    if not questions_path or not isinstance(args.get("ruling_id"), str):
+        raise denied
+    expected = proposal(conn, stream, action, args)
+    with tags.open_questions(questions_path) as db:
+        row = tags.question_row(db, expected["question_id"])
+    if not row or row["state"] not in ("answered", "consumed") or row["producer_stream_id"] != actor:
+        raise denied
+    envelope, answer = json.loads(row["envelope"]), json.loads(row["answer"] or "null")
+    if (envelope.get("producer_session_generation") != generation
+            or any(envelope.get(k) != v for k, v in expected.items())
+            or not isinstance(answer, dict) or answer.get("actor_class") != "direct_operator"
+            or answer.get("actor_verified") is not True or answer.get("selections") != ["approve"]
+            or answer.get("custom_text") or answer.get("note")):
+        raise denied
+
+
+def check_pending(conn, stream, thread_id):
+    from thread_reply_duty import show
+
+    replies, _ = show(conn, stream, thread_id)
+    from thread_direct import pending
+    if replies["held"] or pending(conn, thread_id):
+        raise ValueError("thread_pending_reply")
+    from thread_registry import thread_source_ids
+    sources = json.dumps(thread_source_ids(conn, thread_id))
+    if conn.execute("""SELECT 1 FROM v2_assistant_owed o JOIN json_each(o.source_ids) source
+            JOIN v2_thread_tags t ON t.subject_id=source.value AND t.subject_stream=o.stream_id
+            WHERE o.stream_id=? AND o.state='open' AND t.subject_kind='operator_message'
+            AND t.target_kind='thread' AND t.retired_at IS NULL
+            AND t.target_id IN (SELECT value FROM json_each(?)) LIMIT 1""", (stream, sources)).fetchone():
+        raise ValueError("thread_commitment_pending")
+
+
+def governed(conn, thread_id, action, args):
+    return tags.setting(conn, tags.EVOLUTION) == "on" or action in ACTIONS or managed(conn, thread_id) or any(
+        key in args for key in ("expected_revision", "reason", "evidence", "due_at", "return_event"))
+
+
+def transition_guard(conn, stream, thread_id, action, args, actor, generation, questions_path):
+    """Shared commit-time guard. Legacy unmanaged actions retain their old contract."""
+    from thread_registry import revision
+
+    if not governed(conn, thread_id, action, args):
+        return False
+    require_authority(conn, stream, action, args, actor, generation, questions_path)
+    if args.get("expected_revision") != revision(conn, thread_id, questions_path):
+        raise ValueError("thread_revision_conflict")
+    if action in {"thread.park", "thread.defer", "thread.finish", "thread.retire", "thread.merge",
+                  "thread.lead.clear", "thread.lead.set"}:
+        check_pending(conn, stream, thread_id)
+    return True
+
+
+def _text(value, error):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(error)
+    return value.strip()
+
+
+def _request_json(action, args):
+    # Ignore transport fields (the same request enters through request() or handle()).
+    fields = {key: args[key] for key in ("thread_id", "request_id", "expected_revision", "reason", "evidence",
+                                       "due_at", "return_event", "successor_id", "survivor_id",
+                                       "expected_survivor_revision", "ruling_id") if key in args}
+    return json.dumps({"action": action, **fields}, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def replay(conn, thread_id, action, args, actor, generation):
+    request_id = args.get("request_id")
+    if request_id is None:
+        return False
+    _text(request_id, "thread_request_id_invalid")
+    row = conn.execute("""SELECT e.thread_id,e.actor,e.actor_generation,d.request_json
+        FROM v2_thread_lifecycle_events d JOIN v2_thread_events e USING(sequence)
+        WHERE d.request_id=?""", (request_id,)).fetchone()
+    if row is None:
+        return False
+    if tuple(row) != (thread_id, actor, generation, _request_json(action, args)):
+        raise ValueError("thread_request_conflict")
+    return True
+
+
+def _write(conn, thread_id, operation, decision, actor, generation, *, action=None, args=None, survivor=None):
+    from thread_registry import resolve
+
+    sequence = conn.execute("""INSERT INTO v2_thread_events
+        (thread_id,operation,actor,actor_generation,created_at) VALUES (?,?,?,?,?)""",
+        (thread_id, operation, actor, generation, tags.timestamp())).lastrowid
+    conn.execute("""INSERT INTO v2_thread_lifecycle_events
+        (sequence,request_id,request_json,decision_json,survivor_id) VALUES (?,?,?,?,?)""",
+        (sequence, args and args["request_id"], args and _request_json(action, args),
+         json.dumps(decision, sort_keys=True, allow_nan=False), survivor))
+    tags.ensure_entry(conn, resolve(conn, sequence))
+    return sequence
+
+
+def _date(value):
+    try:
+        return tags.timestamp(tags.instant(value))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("thread_return_date_invalid") from exc
+
+
+def _return(conn, stream, thread_id, args):
+    due_at = _date(args["due_at"]) if args.get("due_at") is not None else None
+    event = args.get("return_event")
+    observable = (isinstance(event, dict) and set(event) == {"thread_id", "state"}
+                  and event["state"] == "finished" and isinstance(event["thread_id"], str)
+                  and event["thread_id"] != thread_id and conn.execute(
+                      "SELECT 1 FROM v2_threads WHERE thread_id=? AND stream_id=?",
+                      (event["thread_id"], stream)).fetchone() is not None)
+    if due_at is None and not observable:
+        raise ValueError("thread_return_required")
+    observed = _latest_state(conn, event["thread_id"]) if observable else None
+    observed_sequence = observed["sequence"] if observed and observed["operation"] in (
+        "finished", "merged", "merge_undo_finished") else None
+    return {"due_at": due_at, "return_event": event, "observable": bool(observable),
+            "observed_event_sequence": observed_sequence}
+
+
+def _merge_plan(conn, stream, identity, survivor, questions_path):
+    from thread_registry import canonical_thread_id, thread_source_ids, revision, CURRENT
+
+    if not isinstance(survivor, str) or survivor == identity:
+        raise ValueError("thread_merge_invalid")
+    source = conn.execute(CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
+    target = conn.execute(CURRENT + " AND t.thread_id=?", (stream, survivor)).fetchone()
+    if (source is None or target is None or canonical_thread_id(conn, identity) != identity
+            or canonical_thread_id(conn, survivor) != survivor or len(thread_source_ids(conn, identity)) != 1):
+        raise ValueError("thread_merge_invalid")
+    if source["state"] not in {"open", "finished"} or target["state"] != "open":
+        raise ValueError("thread_merge_state_conflict")
+    from thread_direct import audience, membership
+    owner = audience(conn, survivor)
+    for key in (identity, *thread_source_ids(conn, survivor)):
+        if audience(conn, key) != owner:
+            raise ValueError("thread_merge_access_conflict")
+        # Legacy direct tags carry no proof of a compatible audience.
+        for row in conn.execute("""SELECT DISTINCT subject_stream FROM v2_thread_tags
+                WHERE target_kind='thread' AND target_id=? AND subject_kind IN ('direct_message','direct_reply')""",
+                (key,)):
+            if owner is None or membership(conn, row[0]) != key:
+                raise ValueError("thread_merge_access_conflict")
+        check_pending(conn, stream, key)
+    import thread_leads as leads
+    links = [dict(row) for row in conn.execute("""SELECT subject_kind,subject_stream,subject_id
+        FROM v2_thread_tags WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL
+        ORDER BY subject_kind,subject_stream,subject_id""", (identity,))]
+    return {"thread_id": identity, "survivor_id": survivor, "source_state": source["state"],
+            "expected_revision": revision(conn, identity, questions_path), "expected_survivor_revision": revision(conn, survivor, questions_path),
+            "links": links, "released_lead": leads.current_lead(conn, identity)}
+
+
+def request(conn, stream, action, args, actor, generation, current, *, questions_path=None):
+    from thread_registry import _show, canonical_thread_id, revision
+
+    identity = current["thread_id"]
+    if action == PREVIEW:
+        return _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path)
+    if generation is not None and isinstance(args.get("ruling_id"), str):
+        args = dict(args, request_id="ruling:" + args["ruling_id"])
+    if replay(conn, identity, action, args, actor, generation):
+        return _show(conn, stream, identity, questions_path=questions_path)
+    from thread_registry import require_evolution
+    require_evolution(conn)
+    transition_guard(conn, stream, identity, action, args, actor, generation, questions_path)
+    _text(args.get("request_id"), "thread_request_id_invalid")
+    if canonical_thread_id(conn, identity) != identity and action != "thread.merge.undo":
+        raise ValueError("thread_merged")
+    reason = args.get("reason")
+    if action == "thread.retire" and reason is None and args.get("successor_id") is not None:
+        reason = "Superseded"
+    decision = {"action": action, "expected_revision": args["expected_revision"],
+                "reason": _text(reason, "thread_reason_required")}
+    if args.get("ruling_id") is not None:
+        decision["ruling_id"] = args["ruling_id"]
+    survivor = None
+    state = current["state"]
+    if action in TRANSITIONS:
+        _, operation, allowed = TRANSITIONS[action]
+        if state not in allowed:
+            raise ValueError("thread_transition_invalid")
+    if action in {"thread.defer", "thread.park"}:
+        decision.update(_return(conn, stream, identity, args))
+    elif action in {"thread.finish", "thread.retire"}:
+        if action == "thread.finish":
+            decision["evidence"] = _text(args.get("evidence"), "thread_finish_evidence_required")
+        if args.get("successor_id") is not None:
+            successor = args["successor_id"]
+            if successor == identity or not isinstance(successor, str) or not conn.execute(
+                    "SELECT 1 FROM v2_threads WHERE stream_id=? AND thread_id=?", (stream, successor)).fetchone():
+                raise ValueError("thread_successor_invalid")
+            decision["successor_id"] = successor
+    elif action == "thread.merge":
+        plan = _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path)
+        survivor = plan["survivor_id"]
+        if args.get("expected_survivor_revision") != plan["expected_survivor_revision"]:
+            raise ValueError("thread_revision_conflict")
+        decision.update(source_state=state, survivor_id=survivor, released_lead=plan["released_lead"],
+                        expected_survivor_revision=plan["expected_survivor_revision"])
+        operation = "merged"
+    elif action == "thread.merge.undo":
+        survivor = canonical_thread_id(conn, identity)
+        if survivor == identity or args.get("survivor_id", survivor) != survivor:
+            raise ValueError("thread_merge_invalid")
+        if args.get("expected_survivor_revision") != revision(conn, survivor, questions_path):
+            raise ValueError("thread_revision_conflict")
+        merge = details(conn, _latest_state(conn, identity)["sequence"])
+        decision.update(survivor_id=survivor, expected_survivor_revision=args["expected_survivor_revision"])
+        operation = "merge_undo_" + merge["source_state"]
+    elif action not in TRANSITIONS:
+        raise ValueError("thread_action_invalid")
+    _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
+    return _show(conn, stream, identity, questions_path=questions_path)
+
+
+def pending_returns(conn, stream):
+    rows = conn.execute(f"""SELECT e.thread_id,e.sequence,d.decision_json FROM v2_thread_events e
+        JOIN v2_thread_lifecycle_events d USING(sequence) JOIN v2_threads t USING(thread_id)
+        WHERE t.stream_id=? AND e.operation='parked' AND e.sequence=(
+            SELECT max(sequence) FROM v2_thread_events WHERE thread_id=e.thread_id
+            AND operation IN ({STATE_EVENTS}))
+        ORDER BY e.sequence""", (stream,))
+    return [{"thread_id": row["thread_id"], "return_id": row["sequence"], **json.loads(row["decision_json"])}
+            for row in rows]
+
+
+def due_returns(conn, stream, now=None):
+    """Read-only due projection, shared by maintenance and cleanup preview."""
+    if isinstance(now, (float, int)):
+        now = datetime.fromtimestamp(now, timezone.utc)
+    stamp = _date(now) if isinstance(now, str) else tags.timestamp(now)
+    ready = []
+    for item in pending_returns(conn, stream):
+        trigger = item.get("observed_event_sequence")
+        if trigger is None and item.get("observable"):
+            row = conn.execute("""SELECT sequence FROM v2_thread_events WHERE thread_id=?
+                AND operation IN ('finished','merged','merge_undo_finished') AND sequence>?
+                ORDER BY sequence LIMIT 1""", (item["return_event"]["thread_id"], item["return_id"])).fetchone()
+            trigger = row[0] if row else None
+        if trigger is not None or item["due_at"] is not None and item["due_at"] <= stamp:
+            ready.append(item | {"trigger_sequence": trigger})
+    return ready
+
+
+def due(conn, stream, now=None):
+    """Consume due returns within the caller's writer transaction, alongside any notice."""
+    if not conn.in_transaction:
+        raise RuntimeError("thread returns require the writer transaction")
+    ready = due_returns(conn, stream, now)
+    for item in ready:
+        _write(conn, item["thread_id"], "reopened", {"action": "due_return", "return_id": item["return_id"],
+               "reason": item["reason"], "due_at": item["due_at"], "trigger_sequence": item["trigger_sequence"]},
+               "daemon", None)
+    return ready

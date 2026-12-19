@@ -299,6 +299,9 @@ def tell_decision(conn, row, start, joins, *, notice_key_checked=False):
     fact, reply = _tell_payload(row)
     identity = row["tell_id"]
     target = fact.get("to_stream_id")
+    from thread_direct import reserved_name
+    if reserved_name(target) or reserved_name(fact.get("from_stream_id")):
+        return None
     state = fact.get("delivery_status")
     if (not target or fact.get("tell_id") != identity or reply.get("tell_id") != identity
             or (not notice_key_checked and _outbox_for_tell(conn, identity) is not None)):
@@ -389,6 +392,9 @@ def _send_origin(rows, terminal):
 
 
 def send_decision(conn, row, start, *, replay=False):
+    from thread_direct import reserved_name
+    if reserved_name(row["to_stream_id"]) or reserved_name(row["from_stream_id"]):
+        return None
     if (row["reason"] or "").startswith("coalesced_replay:") or _object(row["meta_json"]).get("assistant_composite"):
         return None
     if (not _landed_send(row) and row["delivery"] not in COMMITTED_PENDING_PROOF_STATUSES
@@ -617,7 +623,8 @@ def _folded_carrier(conn, row, meta):
 
 
 def notice_decision(conn, row, start, joins, *, confirmed_at=None):
-    if row is None:
+    from thread_direct import reserved_name
+    if row is None or reserved_name(row["recipient_stream_id"]) or reserved_name(row["source_stream_id"]):
         return None
     meta = _object(row["metadata"])
     member = row["kind"] == "front_desk_held"

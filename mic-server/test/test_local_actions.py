@@ -493,3 +493,21 @@ def test_separate_local_action_wake_uses_product_name(monkeypatch):
     assert listener.voice_actions.queue.get_nowait()['text']=='spawn an agent'
     hear(listener,'Hey Zephyr ordinary conversation')
     assert listener.capture_origin=='wake'
+
+
+def test_spoken_alias_follows_catalog_change_and_version_stays_pinned(tmp_path, monkeypatch):
+    import json
+    import local_actions
+    from _shared import spawn_profiles as sp
+    path = tmp_path / 'spawn_defaults.json'
+    assert sp.canonical_model('claude', 'sonnet') == 'claude-sonnet-5-5'
+    config = json.loads(sp.SPAWN_DEFAULTS_PATH.read_text())
+    entries = config['models']['claude']
+    entries['claude-sonnet-5-5']['aliases'].remove('sonnet')
+    entries['claude-sonnet-5']['aliases'].append('sonnet')
+    path.write_text(json.dumps(config))
+    monkeypatch.setattr(sp, 'SPAWN_DEFAULTS_PATH', path)
+    sp.load_spawn_config.cache_clear()
+    fields = dict(missing=[], fields=dict(host='samplehost', task='test', model='sonnet', effort=''), sources={})
+    assert local_actions.spawn_decision(fields)['model'] == sp.resolve_fresh_spawn(provider='claude', model='sonnet')['model'] == 'claude-sonnet-5'
+    assert sp.resolve_fresh_spawn(provider='claude', model='claude-sonnet-5-5')['model'] == 'claude-sonnet-5-5'

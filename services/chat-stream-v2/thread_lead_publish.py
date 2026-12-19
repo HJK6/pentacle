@@ -78,6 +78,9 @@ def post(conn, stream, args, auth):
         raise ValueError("thread_unregistered")
     if thread["state"] != "open":
         raise ValueError("thread_not_open")
+    from thread_direct import audience
+    if audience(conn, identity) is not None:
+        raise ValueError("thread_direct_unauthorized")
     lead = writer(auth)
     if not thread_leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity):
         raise ValueError("thread_lead_unverified")

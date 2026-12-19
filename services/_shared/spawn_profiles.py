@@ -651,6 +651,12 @@ def catalog() -> dict:
             profile: {provider: _default_tuple(provider, None, config) for provider in config["providers"] if provider in config["models"]}
             for profile in SPAWN_PROFILES
         },
+        "host_profiles": {
+            host: {profile: {provider: _default_tuple(provider, host, config)
+                              for provider in config["providers"] if provider in config["models"]}
+                   for profile in SPAWN_PROFILES}
+            for host in config.get("host_overrides", {})
+        },
         "spawn_defaults": {
             "schema_version": config["schema_version"],
             "max_concurrent_boots": config["max_concurrent_boots"],

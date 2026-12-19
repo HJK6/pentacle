@@ -12,6 +12,7 @@ import thread_delivery_cutover
 import thread_subscription
 import thread_source_events as source_events
 import thread_tags as tags
+import thread_direct
 from receipt_proof import find_bound_event
 from store_work_index import effective_membership_ids_conn
 from thread_placement import ASSIGNMENT
@@ -146,7 +147,9 @@ def _file_publication(conn, row, stream):
 def _file_event(conn, entry, spec, seat, snapshot, front_desk):
     if tags.live_tags(conn, entry.subject):
         return
-    targets = (tags.spec_targets(conn, spec, snapshot=snapshot) if spec else
+    direct = thread_direct.membership(conn, seat)
+    targets = ([("thread", direct)] if direct else
+               tags.spec_targets(conn, spec, snapshot=snapshot) if spec else
                tags.seat_targets(conn, seat or "", front_desk=front_desk, snapshot=snapshot))
     tags.add_tags(conn, entry, targets, origin="event")
 
@@ -188,8 +191,18 @@ def _file_receipt(conn, row, start, front_desk, snapshot):
     entry = tags.resolve(conn, "direct_message", identity, stream)
     if entry is None or entry.pointer.get("tell_id") or tags.instant(entry.happened_at) < start:
         return
+    direct = thread_direct.membership(conn, stream)
+    if direct is not None:
+        turn = conn.execute("""SELECT t.turn_id FROM v2_thread_direct_turns t JOIN v2_thread_direct_attempts a USING(turn_id)
+            WHERE a.stream_id=? AND a.send_key=?""", (stream, identity)).fetchone()
+        if turn is None:
+            return
+        if conn.execute("""SELECT 1 FROM v2_thread_direct_attempts a JOIN v2_thread_filing_state f
+            ON f.subject_stream=a.stream_id AND f.subject_id=a.send_key AND f.source='reply' WHERE a.turn_id=?""",
+                        (turn[0],)).fetchone():
+            return
     if not tags.live_tags(conn, entry.subject):
-        targets = tags.seat_targets(conn, stream, front_desk=front_desk, snapshot=snapshot)
+        targets = [("thread", direct)] if direct else tags.seat_targets(conn, stream, front_desk=front_desk, snapshot=snapshot)
         tags.add_tags(conn, entry, targets, origin="default")
     conn.execute("""INSERT INTO v2_thread_filing_state
         (source,subject_stream,subject_id,happened_at,reply_state) VALUES ('reply',?,?,?,'waiting')""",
@@ -212,6 +225,29 @@ def _proven_input(conn, rows, stream, archived):
                 and event["session_created_at"] in candidates[anchor]):
             return event
     return None
+
+
+def private_question_input(conn, question, input_id, owner, origin):
+    """Verify a delivered private input to the generation that asked the question."""
+    producer, generation = question["producer_stream_id"], question["producer_session_generation"]
+    attempt = conn.execute("""SELECT a.*,t.input_digest FROM v2_thread_direct_attempts a
+        JOIN v2_thread_direct_turns t USING(turn_id)
+        WHERE a.send_key=? AND a.stream_id=? AND a.generation=? AND t.thread_id=?""",
+                           (input_id, producer, generation, origin)).fetchone()
+    if attempt is None:
+        return False
+    receipt, rows = thread_direct._receipt(conn, attempt, attempt, owner)
+    if receipt is None or not receipt["submission_confirmed"] or not tags.direct_receipt(receipt):
+        return False
+    rows = [row for row in rows if (json.loads(row["meta_json"]).get("_input_proof") or {}).get(
+        "proof_generation") == generation]
+    source = _proven_input(conn, rows, producer, tags.archived_event_table(conn))
+    if source is None or not source["event_ts"]:
+        return False
+    try:
+        return tags.instant(source["event_ts"]) <= tags.instant(question["created_at"])
+    except (TypeError, ValueError):
+        return False
 
 
 def _first_final(conn, table, source, transcript):
@@ -246,6 +282,18 @@ def find_reply(conn, stream, rows, first_landed, *, archived):
 
 def _reply_decision(conn, row, now, archived):
     stream, identity = row["subject_stream"], row["subject_id"]
+    direct = thread_direct.membership(conn, stream)
+    if direct is not None:
+        # Direct duties never expire into the ordinary shared reply route.
+        turn = conn.execute("""SELECT t.* FROM v2_thread_direct_turns t JOIN v2_thread_direct_attempts a USING(turn_id)
+            WHERE a.stream_id=? AND a.send_key=?""", (stream, identity)).fetchone()
+        if turn is None:
+            return "private_untracked", None
+        if turn["reply_event_id"] is not None:
+            return "filed", None
+        latest = thread_direct._attempts(conn, turn["turn_id"])[-1]
+        answer = thread_direct._answer(conn, turn, latest, thread_direct.audience(conn, direct))
+        return ("direct_answer", None) if answer is not None else None
     rows = tags.receipt_rows(conn, identity, stream)
     entry = find_reply(conn, stream, rows, row["happened_at"], archived=archived)
     if entry is not None:
@@ -258,6 +306,9 @@ def _reply_decision(conn, row, now, archived):
 def _file_reply(conn, row, decision):
     stream, identity = row["subject_stream"], row["subject_id"]
     state, entry = decision
+    if state == "direct_answer":
+        thread_direct.settle(conn, thread_direct.membership(conn, stream))
+        state = "filed"
     if entry is not None:
         targets = tags.live_tags(conn, ("direct_message", stream, identity))
         if tags.live_tags(conn, entry.subject):
