@@ -65,6 +65,23 @@ def initialize(conn):
         "direct_insert": ("INSERT", "v2_thread_direct_starts", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=NEW.thread_id)"),
         "direct_update": ("UPDATE", "v2_thread_direct_starts", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id IN (OLD.thread_id,NEW.thread_id))"),
         "direct_delete": ("DELETE", "v2_thread_direct_starts", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=OLD.thread_id)"),
+        "session_update": ("UPDATE", "sessions", "(OLD.status IS NOT NEW.status OR OLD.closed_at IS NOT NEW.closed_at OR OLD.provider IS NOT NEW.provider OR OLD.host IS NOT NEW.host OR OLD.session_name IS NOT NEW.session_name) AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id IN (OLD.host||':'||OLD.session_name,NEW.host||':'||NEW.session_name))"),
+        "session_delete": ("DELETE", "sessions", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id=OLD.host||':'||OLD.session_name)"),
+        "generation_insert": ("INSERT", "v2_session_generations", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id=NEW.host||':'||NEW.session_name)"),
+        "generation_update": ("UPDATE", "v2_session_generations", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id IN (OLD.host||':'||OLD.session_name,NEW.host||':'||NEW.session_name))"),
+        "generation_delete": ("DELETE", "v2_session_generations", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id=OLD.host||':'||OLD.session_name)"),
+        "retirement_insert": ("INSERT", "v2_host_transfer_retirements", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id=NEW.stream_id AND p.lead_generation=NEW.generation)"),
+        "retirement_update": ("UPDATE", "v2_host_transfer_retirements", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE (p.lead_stream_id=OLD.stream_id AND p.lead_generation=OLD.generation) OR (p.lead_stream_id=NEW.stream_id AND p.lead_generation=NEW.generation))"),
+        "retirement_delete": ("DELETE", "v2_host_transfer_retirements", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id=OLD.stream_id AND p.lead_generation=OLD.generation)"),
+        "transfer_seat_insert": ("INSERT", "v2_host_transfer_seats", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id IN (NEW.source,NEW.target))"),
+        "transfer_seat_update": ("UPDATE", "v2_host_transfer_seats", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id IN (OLD.source,OLD.target,NEW.source,NEW.target))"),
+        "transfer_seat_delete": ("DELETE", "v2_host_transfer_seats", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences f JOIN v2_thread_public_appends p USING(request_id) WHERE p.lead_stream_id IN (OLD.source,OLD.target))"),
+        "transfer_insert": ("INSERT", "v2_host_transfers", "EXISTS(SELECT 1 FROM v2_host_transfer_seats s JOIN v2_thread_public_appends p ON p.lead_stream_id IN (s.source,s.target) JOIN v2_thread_public_send_fences f USING(request_id) WHERE s.command_id=NEW.command_id)"),
+        "transfer_update": ("UPDATE", "v2_host_transfers", "EXISTS(SELECT 1 FROM v2_host_transfer_seats s JOIN v2_thread_public_appends p ON p.lead_stream_id IN (s.source,s.target) JOIN v2_thread_public_send_fences f USING(request_id) WHERE s.command_id IN (OLD.command_id,NEW.command_id))"),
+        "transfer_delete": ("DELETE", "v2_host_transfers", "EXISTS(SELECT 1 FROM v2_host_transfer_seats s JOIN v2_thread_public_appends p ON p.lead_stream_id IN (s.source,s.target) JOIN v2_thread_public_send_fences f USING(request_id) WHERE s.command_id=OLD.command_id)"),
+        "transfer_attempt_insert": ("INSERT", "v2_host_transfer_attempts", "json_valid(NEW.data) AND EXISTS(SELECT 1 FROM json_each(NEW.data,'$.seats') s JOIN v2_thread_public_appends p ON p.lead_stream_id=json_extract(s.value,'$.target') JOIN v2_thread_public_send_fences f USING(request_id))"),
+        "transfer_attempt_update": ("UPDATE", "v2_host_transfer_attempts", "(json_valid(OLD.data) AND EXISTS(SELECT 1 FROM json_each(OLD.data,'$.seats') s JOIN v2_thread_public_appends p ON p.lead_stream_id=json_extract(s.value,'$.target') JOIN v2_thread_public_send_fences f USING(request_id))) OR (json_valid(NEW.data) AND EXISTS(SELECT 1 FROM json_each(NEW.data,'$.seats') s JOIN v2_thread_public_appends p ON p.lead_stream_id=json_extract(s.value,'$.target') JOIN v2_thread_public_send_fences f USING(request_id)))"),
+        "transfer_attempt_delete": ("DELETE", "v2_host_transfer_attempts", "json_valid(OLD.data) AND EXISTS(SELECT 1 FROM json_each(OLD.data,'$.seats') s JOIN v2_thread_public_appends p ON p.lead_stream_id=json_extract(s.value,'$.target') JOIN v2_thread_public_send_fences f USING(request_id))"),
         "attempt_insert": ("INSERT", "v2_thread_direct_attempts", "EXISTS(SELECT 1 FROM v2_thread_tags t JOIN v2_thread_public_send_fences f ON f.thread_id=t.target_id WHERE t.target_kind='thread' AND t.retired_at IS NULL AND t.subject_stream=NEW.stream_id)"),
         "attempt_update": ("UPDATE", "v2_thread_direct_attempts", "EXISTS(SELECT 1 FROM v2_thread_tags t JOIN v2_thread_public_send_fences f ON f.thread_id=t.target_id WHERE t.target_kind='thread' AND t.retired_at IS NULL AND t.subject_stream IN (OLD.stream_id,NEW.stream_id))"),
         "attempt_delete": ("DELETE", "v2_thread_direct_attempts", "EXISTS(SELECT 1 FROM v2_thread_tags t JOIN v2_thread_public_send_fences f ON f.thread_id=t.target_id WHERE t.target_kind='thread' AND t.retired_at IS NULL AND t.subject_stream=OLD.stream_id)"),
@@ -321,7 +338,8 @@ async def recover_send_fences(ledger):
                 or row["device_count"] != row["fence_count"] or row["inode_count"] != row["fence_count"]):
             continue
         try:
-            async with local_barrier(ledger.store.path, claim, create=False, expected=(row["lock_device"], row["lock_inode"])):
+            async with local_barrier(ledger.store.path, claim, create=False, timeout=0,
+                                     expected=(row["lock_device"], row["lock_inode"])):
                 def release(conn):
                     with conn:
                         conn.execute("BEGIN IMMEDIATE")
@@ -332,6 +350,8 @@ async def recover_send_fences(ledger):
         except (OSError, ValueError):
             # Busy/unreadable lock or missing proof is not permission to send.
             continue
+    return await ledger.store.read_feature(lambda conn: conn.execute(
+        "SELECT count(*) FROM v2_thread_public_send_fences").fetchone()[0])
 
 
 def file_receipt(conn, ledger, row, entry):

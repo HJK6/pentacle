@@ -613,6 +613,7 @@ class ThreadLedger:
         self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
         self.direct_lock = asyncio.Lock()
+        self._public_fence_recovery_task = None
         self.available = False
         self.init_error = None
         self.subscriber_timing = False
@@ -632,6 +633,24 @@ class ThreadLedger:
 
     async def write(self, fn):
         return await self.store.submit(fn)
+
+    def schedule_public_fence_recovery(self):
+        """Retry nonblocking witness checks while abandoned fences remain."""
+        if self._public_fence_recovery_task is not None and not self._public_fence_recovery_task.done():
+            return
+
+        async def recover():
+            while True:
+                try:
+                    if not await thread_public_append.recover_send_fences(self):
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("subsystem=thread_ledger action=public_fence_recovery_failed")
+                await asyncio.sleep(1)
+
+        self._public_fence_recovery_task = asyncio.create_task(recover())
 
     async def record_assistant_classification(
         self, *, stream_id: str, dispatch_id: str, request_id: str, inputs: dict,
@@ -719,7 +738,8 @@ class ThreadLedger:
         try:
             await self.write(initialize_tables)
             if self.server is not None:
-                await thread_public_append.recover_send_fences(self)
+                if await thread_public_append.recover_send_fences(self):
+                    self.schedule_public_fence_recovery()
             if self.shadow is not None:
                 await self.shadow.start(self)
             # Do not admit newer ledger corrections until pending projections commit.

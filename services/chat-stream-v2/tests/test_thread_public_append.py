@@ -399,6 +399,51 @@ def test_private_tag_added_after_check_prevents_input(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.parametrize("change", ["close", "provider", "generation", "retire", "transfer", "attempt"])
+def test_live_lead_close_cannot_race_physical_input(tmp_path, monkeypatch, change):
+    import sqlite3
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "race-lead-close", "expected_lead": view["lead"], "input": "Follow up"}
+        send = h.comms._attempt_send_delivery
+        observed = {"committed": False}
+
+        async def close_before_input(plan):
+            host, name = SEAT_B.split(":", 1)
+            def mutate(conn):
+                with conn:
+                    if change == "close":
+                        conn.execute("UPDATE sessions SET status='closed' WHERE host=? AND session_name=?", (host, name))
+                    elif change == "provider":
+                        conn.execute("UPDATE sessions SET provider='other' WHERE host=? AND session_name=?", (host, name))
+                    elif change == "generation":
+                        conn.execute("UPDATE v2_session_generations SET generation='different' WHERE host=? AND session_name=?", (host, name))
+                    elif change == "retire":
+                        conn.execute("INSERT INTO v2_host_transfer_retirements VALUES (?,?,?,?)", (SEAT_B, h.gen[SEAT_B], 'retire', 1))
+                    elif change == "transfer":
+                        conn.execute("INSERT INTO v2_host_transfer_seats (command_id,source,source_generation,target) VALUES (?,?,?,?)", ('transfer', SEAT_B, h.gen[SEAT_B], 'other:seat'))
+                    else:
+                        import json
+                        data = json.dumps({"state": "failed", "seats": [{"target": SEAT_B, "target_generation": h.gen[SEAT_B]}]})
+                        conn.execute("INSERT INTO v2_host_transfer_attempts VALUES (?,?,?,?)", ('transfer', 1, 'attempt', data))
+            try:
+                await h.store.submit(mutate)
+                observed["committed"] = True
+            except sqlite3.IntegrityError:
+                pass
+            return await send(plan)
+
+        monkeypatch.setattr(h.comms, "_attempt_send_delivery", close_before_input)
+        await ledger.request("thread.append", args, OPERATOR)
+        assert not observed["committed"] or h.inputs_at(SEAT_B) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_send_fence_releases_writers_after_success(tmp_path):
     import sqlite3
     import thread_public_append
@@ -518,6 +563,68 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
         backup.rename(lock)
         await ledger.initialize()
         await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        assert h.inputs_at(SEAT_B) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_cancelled_send_recovers_after_busy_witness_without_restart(tmp_path, monkeypatch):
+    import asyncio
+    from thread_public_transport import local_barrier
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "running-recovery", "expected_lead": view["lead"], "input": "Follow up"}
+        claim = {"thread_id": identity, "request_id": args["request_id"], **view["lead"]}
+        async def crash(_plan):
+            raise asyncio.CancelledError()
+        monkeypatch.setattr(h.comms, "_attempt_send_delivery", crash)
+        with pytest.raises(asyncio.CancelledError):
+            await ledger.request("thread.append", args, OPERATOR)
+        async with local_barrier(h.store.path, claim, create=False):
+            await asyncio.sleep(1.2)
+            count = await h.store.read_feature(lambda c: c.execute(
+                "SELECT count(*) FROM v2_thread_public_send_fences WHERE request_id=?", (args["request_id"],)).fetchone()[0])
+            assert count == 1
+        await asyncio.wait_for(ledger._public_fence_recovery_task, timeout=3)
+        count = await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_public_send_fences WHERE request_id=?", (args["request_id"],)).fetchone()[0])
+        assert count == 0
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        assert h.inputs_at(SEAT_B) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_startup_busy_witness_is_retried_after_initialize(tmp_path, monkeypatch):
+    import asyncio
+    from thread_public_transport import local_barrier
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "startup-recovery", "expected_lead": view["lead"], "input": "Follow up"}
+        claim = {"thread_id": identity, "request_id": args["request_id"], **view["lead"]}
+        async def crash(_plan):
+            raise asyncio.CancelledError()
+        monkeypatch.setattr(h.comms, "_attempt_send_delivery", crash)
+        with pytest.raises(asyncio.CancelledError):
+            await ledger.request("thread.append", args, OPERATOR)
+        ledger._public_fence_recovery_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ledger._public_fence_recovery_task
+        async with local_barrier(h.store.path, claim, create=False):
+            await ledger.initialize()
+            assert ledger._public_fence_recovery_task is not None
+            assert not ledger._public_fence_recovery_task.done()
+        await asyncio.wait_for(ledger._public_fence_recovery_task, timeout=3)
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_public_send_fences WHERE request_id=?", (args["request_id"],)).fetchone()[0]) == 0
         assert h.inputs_at(SEAT_B) == 0
 
     _run(tmp_path, journey, front_desk=True)

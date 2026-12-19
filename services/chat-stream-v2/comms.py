@@ -499,6 +499,7 @@ class Comms:
             except BaseException:
                 # A guarded child may still be exiting. Recovery waits for the
                 # inherited OS lock before clearing the durable DB fence.
+                ledger.schedule_public_fence_recovery()
                 raise
             else:
                 await release()
