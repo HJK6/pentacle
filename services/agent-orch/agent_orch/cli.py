@@ -1414,7 +1414,8 @@ def spawn(args: argparse.Namespace) -> int:
                     except ValueError as exc:
                         print(f"agent-orch spawn: validation failed: {exc}", file=sys.stderr)
                         return 2
-                return model_routing_cli.preview_intent(config, args, routing, host=host)
+                return model_routing_cli.preview_intent(
+                    config, args, routing, host=host, handoff_from=handoff_from_stream_id)
             resolved_spawn = {"routing": routing}
             if not handoff and args.role == "nexus" and "nexus_name" in routing.get("assignment", {}):
                 resolved_spawn["session_name"] = routing["assignment"]["nexus_name"]

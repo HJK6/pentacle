@@ -209,6 +209,8 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
     msg, source, commission, inherited, minimum = wire, None, None, None, None
     if wire.get("handoff"):
         msg, source, commission, inherited, minimum = _handoff(conn, wire, caller, privileged)
+        if options.get("preview") and not options.get("spec_id"):
+            options = {**options, "spec_id": effective_assignment(source)}
     role = _role(msg, source, options.get("front_desk"))
     manual = manual_request(wire)
     if "routing" in msg:
@@ -266,6 +268,23 @@ def _translated(exc):
 
 
 ERRORS = (VerbError, QaError, policy.RoutingError, SpawnProfileError)
+
+
+def preview_handoff(conn, case, auth, active):
+    """Resolve an authenticated transfer without admission, delivery or grant consumption."""
+    identifier = uuid.uuid4().hex
+    wire = dict(_auth_context=auth, handoff=True, handoff_from_stream_id=case["handoff_from_stream_id"],
+                role=case.get("role"), phase=case.get("phase"), idempotency_key=case.get("spawn_key"),
+                routing={**{k: case[k] for k in INTENT if k in case}, "version": 1})
+    if "surface" in case or "cycle" in case:
+        wire.update(qa_spec_id=case.get("spec_id"), qa_surface=case.get("surface"), qa_cycle=case.get("cycle"))
+    options = dict(preview=True, host=case.get("host"), spec_id=case.get("spec_id"))
+    try:
+        result = _resolve(conn, wire, active, options, identifier)["_model_routing"]
+    except ERRORS as exc:
+        return dict(decision_id=identifier, error_code=exc.code, error=str(exc))
+    return {k: result[k] for k in (*PAIR, "complexity", "reasons", "qa_mode", "override",
+                                   "desk_approval_required", "sources", "decision_id")}
 
 
 async def prepare(ctl, msg, host, *, schedule=False, binding=None, front_desk=False, continuity=False):

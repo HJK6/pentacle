@@ -443,15 +443,36 @@ async def test_review_floor_survives_repeated_cli_handoffs(instance, monkeypatch
                   routing=dict(version=1, complexity="high", candidate=candidate, producers=[author]))
     current = await ctl.spawn(review, HOST)
     assert current["model_routing"]["complexity"] == "high"
+    async def dry_run(actor, key, revision=1):
+        from agent_orch import cli, model_routing_cli
+        captured = []
+
+        def local(_config, payload, _timeout):
+            captured.append(payload)
+            return 0
+
+        monkeypatch.setattr(model_routing_cli, "_call", local)
+        args = ["spawn", "--dry-run", "--handoff", "--complexity", "routine",
+                "--idempotency-key", key, "--routing-revision", str(revision)]
+        assert await asyncio.to_thread(cli.main, args) == 0
+        payload, = captured
+        reply = await call(ctl, _auth_context=actor, **payload)
+        return reply["results"][0]["proposed"]
+
     for index, key in enumerate(("next", "following", "last")):
         actor = dict(token_verified=True, stream_id=current["stream_id"],
                      session_generation=current["session"]["session_generation"])
         msg = await cli_handoff(monkeypatch, tmp_path, ctl, actor, "routine", key=key)
+        assert (await dry_run(actor, key, revision=0))["error_code"] == "routing_revision_conflict"
+        assert (await dry_run(actor, key))["error_code"] == "routing_desk_approval_required"
         with pytest.raises(VerbError) as denied:
             await ctl.spawn(msg, HOST)
         assert denied.value.code == "routing_desk_approval_required"
         assert pane.created == 2 + index
         await grant(actor, key, "routine")
+        preview = await dry_run(actor, key)
+        assert (preview["complexity"], preview["model"]) == ("high", "gpt-6.2-sol")
+        assert pane.created == 2 + index
         current = await ctl.spawn(msg, HOST)
         rec = current["model_routing"]
         assert (rec["candidate"], rec["surface"], rec["cycle"]) == (candidate, "implementation", 1)
@@ -470,6 +491,7 @@ async def test_review_floor_survives_repeated_cli_handoffs(instance, monkeypatch
     actor = dict(token_verified=True, stream_id=current["stream_id"],
                  session_generation=current["session"]["session_generation"])
     missing = await cli_handoff(monkeypatch, tmp_path, ctl, actor, "routine", key="missing")
+    assert (await dry_run(actor, "missing"))["error_code"] == "qa_commission_stale"
     with pytest.raises(VerbError) as denied:
         await ctl.spawn(missing, HOST)
     assert denied.value.code == "qa_commission_stale"

@@ -246,18 +246,26 @@ def _dispatch(conn, msg, cat):
         if not isinstance(cases, list) or len(cases) > 256 or not all(isinstance(c, dict) for c in cases):
             raise VerbError("routing_cases_invalid", "Provide up to 256 context objects")
         after = _snapshot(conn, msg, active, cat)
+        handoff = None
         if msg.get("use_requester") is True:
             if len(cases) != 1:
                 raise VerbError("routing_cases_invalid", "Provide one request for an authenticated preview")
             if caller.get("routing_integrity") == "mismatch":
                 raise VerbError("routing_actor_mismatch", "Repair the caller's launch identity")
-            cases = [_authenticated_case(conn, cases[0], caller, auth, admin, after, active)]
+            if "handoff_from_stream_id" in cases[0]:
+                from model_routing import preview_handoff
+                if after["policy"] != active["policy"] or after["mode"] != active["mode"]:
+                    raise VerbError("routing_invalid_snapshot", "Preview a handoff against current settings")
+                handoff = preview_handoff(conn, cases[0], auth, active)
+            else:
+                cases = [_authenticated_case(conn, cases[0], caller, auth, admin, after, active)]
         source = after["policy"].get("assignment_rules", {}).get("source_digest")
         return dict(revision=active["revision"], proposed=after,
                     **({"confirm_source": source} if source else {}),
                     confirm_policy=db.digest([active["revision"], after]),
-                    results=[dict(current=_preview(active, case, cat),
-                                  proposed=_preview(after, case, cat)) for case in cases])
+                    results=[dict(current=handoff, proposed=handoff)] if handoff else [
+                        dict(current=_preview(active, case, cat),
+                             proposed=_preview(after, case, cat)) for case in cases])
     if not admin and action != "qa_attest_legacy":
         raise VerbError("routing_forbidden", "Only the bound desk or direct operator may write")
     who = ("operator" if direct(auth) else caller["stream_id"] + "@" + caller["session_generation"])

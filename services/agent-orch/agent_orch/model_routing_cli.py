@@ -208,7 +208,8 @@ def _call(config, payload: dict, timeout: float) -> int:
     return 0 if response.get("type") == "model_routing.ok" and response.get("ok") is not False else 1
 
 
-def preview_intent(config, args: argparse.Namespace, routing: dict, *, host: str) -> int:
+def preview_intent(config, args: argparse.Namespace, routing: dict, *, host: str,
+                   handoff_from: str | None = None) -> int:
     """Simulate a policy case from launch flags without preparing dispatch."""
     qa_spec = getattr(args, "qa_spec_id", None)
     spec_ids = getattr(args, "spec_id", None) or []
@@ -229,6 +230,12 @@ def preview_intent(config, args: argparse.Namespace, routing: dict, *, host: str
     ):
         if value is not None:
             case[key] = value
+    if handoff_from:
+        # An omitted handoff role inherits from the verified source.
+        case.update(handoff_from_stream_id=handoff_from, role=args.role)
+        for key in ("work_function", "expected_revision"):
+            if key in routing:
+                case[key] = routing[key]
     return _call(config, {"action": "preview", "use_requester": True, "cases": [case]}, args.timeout or 30.0)
 
 
