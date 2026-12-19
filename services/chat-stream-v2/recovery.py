@@ -152,20 +152,35 @@ class DaffRecovery:
                     log.info("daff recovery succeeded predecessor=%s new=%s", predecessor, new_sid)
                     return True
                 log.warning("daff recovery attempt %d failed code=%s", index, resp.get("error_code"))
+                if resp.get("error_code") == "handoff_replacement_unproved":
+                    # An earlier attempt was claimed and may have made a seat.
+                    # Retrying cannot launch, so degrade now.
+                    await self._degrade(
+                        row,
+                        "DEGRADED: an earlier Daff recovery attempt may have created a seat; "
+                        "automatic recovery stopped.",
+                        "daff:assistant is degraded: an earlier automatic recovery attempt "
+                        f"({resp.get('earlier_key')}) may have created a seat, so no replacement "
+                        "launches. Escalate to the release owner to dispose of that attempt.",
+                    )
+                    return False
         # Exhausted: degrade and notify the primary assistant exactly once.
-        try:
-            await self.sessions.set_status_card(
-                row["host"], row["session_name"],
-                {"update": "DEGRADED: automatic Daff recovery failed after 3 retries."},
-            )
-        except Exception:  # noqa: BLE001 - the degraded tell still goes out
-            log.exception("daff degraded status card failed")
-        await self._tell_primary(
+        await self._degrade(
+            row,
+            "DEGRADED: automatic Daff recovery failed after 3 retries.",
             "daff:assistant is degraded: automatic recovery failed after 3 retries; "
             "manual attention needed.",
         )
-        log.error("daff recovery exhausted; marked degraded predecessor=%s", predecessor)
         return False
+
+    async def _degrade(self, row: dict[str, Any], card: str, tell: str) -> None:
+        predecessor = f"{row['host']}:{row['session_name']}"
+        try:
+            await self.sessions.set_status_card(row["host"], row["session_name"], {"update": card})
+        except Exception:  # noqa: BLE001 - the degraded tell still goes out
+            log.exception("daff degraded status card failed")
+        await self._tell_primary(tell)
+        log.error("daff recovery stopped; marked degraded predecessor=%s", predecessor)
 
     async def _already_healthy(self, daff: Any) -> bool:
         """A late pane revival (restore_reconciled) may have fixed it already."""
@@ -205,5 +220,6 @@ class DaffRecovery:
         try:
             return await self.spawnctl.spawn(msg, self.local_host)
         except Exception as exc:  # noqa: BLE001 - absence of spawn.ok is a retryable failure
+            extra = getattr(exc, "extra", None) or {}
             return {"type": "spawn.error", "error_code": getattr(exc, "code", "spawn_failed"),
-                    "error": str(exc)}
+                    "error": str(exc), **({"earlier_key": extra["earlier_key"]} if "earlier_key" in extra else {})}

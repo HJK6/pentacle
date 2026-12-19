@@ -2903,6 +2903,27 @@ _SPAWN_OUTCOME_COLUMNS = (
     "readiness_timed_out"
 )
 
+# One row per claimed handoff, keyed by the source seat's exact generation. It
+# reserves the one successor (name and generation) before any pane exists, so
+# any later claim for that generation is refused whatever its key: the earlier
+# attempt may have made a seat, and its initial prompt may already be working.
+# A reopened source has a new generation and its own row. Keys are kept only as
+# evidence; none decides ownership. Rows are never pruned. Older daemons
+# ignore the table.
+HANDOFF_SUCCESSORS_DDL = """
+CREATE TABLE IF NOT EXISTS v2_handoff_successors (
+    source_stream_id TEXT NOT NULL,
+    source_generation TEXT NOT NULL,
+    host TEXT NOT NULL,
+    session_name TEXT NOT NULL,
+    successor_generation TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    claimed_at REAL NOT NULL,
+    PRIMARY KEY (source_stream_id, source_generation)
+)
+"""
+
 # Daemon-side admission freeze: one row per host. Only `agent-orch spawn-freeze`
 # sets it (manually, with a TTL) so new spawns are refused (`spawn_frozen`);
 # `spawn-unfreeze` clears it. Releases set no freeze: the restart preflight only
@@ -3541,6 +3562,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "WHERE state='cancelled'"
             )
             conn.execute(SPAWN_ADMISSION_HOLD_DDL)
+            conn.execute(HANDOFF_SUCCESSORS_DDL)
             # NULL keeps the all-provider meaning; only an upgrade operation scopes a hold.
             if "provider" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_spawn_admission_hold)")}:
                 conn.execute("ALTER TABLE v2_spawn_admission_hold ADD COLUMN provider TEXT")
@@ -7307,6 +7329,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
+    async def handoff_successor(self, source_stream_id: str, source_generation: str) -> dict[str, Any] | None:
+        """The one successor reserved for this source generation, if any."""
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            return _row(conn.execute("SELECT * FROM v2_handoff_successors "
+                                     "WHERE source_stream_id=? AND source_generation=?",
+                                     (source_stream_id, source_generation)).fetchone())
+        return await self.submit(op)
+
     async def record_handoff_outcome(self, host: str, session_name: str, request_id: str,
                                      disposition: dict[str, Any]) -> bool:
         """Attach post-step truth to this request's existing delivered receipt."""
@@ -7576,6 +7606,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         upgrade_canary: dict[str, Any] | None = None,
         upgrade_canary_admits: Callable[..., Any] | None = None,
         execution_spec: str | None = None,
+        handoff_source: str | None = None,
+        handoff_source_generation: str | None = None,
+        successor_generation: str | None = None,
     ) -> dict[str, Any]:
         """Atomically resolve a keyed spawn in ONE single-writer op — closing the
         lookup-then-reserve race that let concurrent / re-fired same-key spawns
@@ -7588,6 +7621,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         - ``{"status": "claimed"}`` — this caller won the claim and reserved
           ``session_name``; it proceeds to create.
         - ``{"status": "unavailable"}`` — name live or already reserved.
+        - ``{"status": "replacement_unproved", "key": <key>, "successor": <stream>}``
+          — a handoff from ``handoff_source`` already claimed this source
+          generation, under any key or none.
+        - ``{"status": "source_stale"}`` — ``handoff_source_generation`` (the
+          caller's authenticated source generation) is not the source's current one.
 
         Because the whole check+claim runs in the single store thread, N
         concurrent same-key callers see exactly one ``claimed`` and the rest
@@ -7624,6 +7662,24 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         existing = _decode_spawn_outcome(existing) or {}
                     conn.commit()
                     return {"status": "replay", "kind": kind, "row": existing}
+            source_generation = None
+            if handoff_source:
+                # Only an admitted replay above may reuse a claimed attempt.
+                # A missing outcome, pane or process never proves the earlier
+                # attempt made no seat, so it grants nothing here.
+                source_host, _, source_name = handoff_source.partition(":")
+                row = conn.execute("SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?",
+                                   (source_host, source_name)).fetchone()
+                source_generation = str(row[0]) if row else ""
+                if handoff_source_generation and handoff_source_generation != source_generation:
+                    conn.commit()
+                    return {"status": "source_stale"}
+                prior = conn.execute("SELECT idempotency_key, host, session_name FROM v2_handoff_successors "
+                                     "WHERE source_stream_id=? AND source_generation=?",
+                                     (handoff_source, source_generation)).fetchone()
+                if prior:
+                    conn.commit()
+                    return {"status": "replacement_unproved", "key": prior[0], "successor": f"{prior[1]}:{prior[2]}"}
             # A NEW keyed admission during an active hold is refused in the SAME
             # serialized txn that would otherwise claim it (QA cycle-3 astra-[3]);
             # the already-admitted-key replay resolved above is unaffected, so an
@@ -7680,6 +7736,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             with conn:
                 if on_claim is not None:
                     on_claim(conn)
+                if source_generation is not None:
+                    # The lookup above proved this source generation unclaimed.
+                    conn.execute("INSERT INTO v2_handoff_successors (source_stream_id, source_generation, host, "
+                                 "session_name, successor_generation, request_id, idempotency_key, claimed_at) "
+                                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                 (handoff_source, source_generation, host, session_name,
+                                  str(successor_generation or ""), str(request_id or ""), idempotency_key, now))
                 if qualification is not None:
                     qualification_admission.claim(conn, qualification, qualification_message)
             return {"status": "claimed"}
