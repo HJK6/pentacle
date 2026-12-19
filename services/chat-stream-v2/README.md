@@ -380,22 +380,23 @@ GROUP BY kind;
 
 ## Front desk close authority
 
-The verified current direct-primary front desk is the lifecycle principal:
-`agent-orch close <stream> --expected-generation <generation> --reason "Operator <directive-id>: close absorbed kickoff; custody with FD"`
-closes any ownership shape (non-child, another parent's hidden child, a
-top-level handoff successor) after the FD inspects the target and confirms the
-cited instruction covers it. Authority follows the binding; rebind, handoff,
-restore and host transfer need no designation. The reason and request identity
-are required and audited. Protected assistants and leads or visible chats of
-open operator-owned lanes are refused, including with force or confirmation
-flags. Idle, child/spawn, external close-ruling and process-death checks still
-apply; a missing terminal report uses the audited exact-generation waiver, and
-an ordinary accountable-owner close requires a fresh disposition or live
-same-spec successor. Explicit `--force` recovery of the FD's own proven busy
-child retains owed debt with FD custody; a reason and request id are required. Binding,
-generation and lane ownership are rechecked under the close fence before
-termination. Audit rows are `manager_close*` with `actor_kind=front_desk`. See
-[Fleet lifecycle authority](../../docs/assistant.md#fleet-lifecycle-authority).
+The verified, currently bound front desk is the lifecycle principal. A direct
+`agent-orch close <stream> --expected-generation <generation> --reason "<why>"`
+is an explicit front-desk instruction, including for unmanaged seats and
+protected assistant roles. It is not limited by parent or commissioner. The
+actor, request, reason, target generation and authority are audited before the
+effect and at its outcome. Stale or unverified bindings and caller-supplied
+identity claims do not confer this authority. The bound desk must hand off to a
+successor before closing its own seat, preserving its binding and children.
+
+Explicit idle-only and deferred requests retain their working-seat fence;
+ordinary close and automatic cleanup paths do not acquire the front-desk
+override. Parent and self authorization remains unchanged; it does not currently
+include a durable operator-activity fence. Pending child spawns, verified child
+custody, external close rulings,
+generation checks and process-death checks remain in force. An offline host
+records a generation-fenced retirement intent rather than claiming process
+death. See [Fleet lifecycle authority](../../docs/assistant.md#fleet-lifecycle-authority).
 
 ## Tests and supported integrations
 

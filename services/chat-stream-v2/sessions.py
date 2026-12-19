@@ -1725,7 +1725,7 @@ class Sessions:
         allow_absent_pane: bool = False,
         attribution: dict[str, Any] | None = None,
         admission_guard: Any = None,
-        busy_override_recovery: bool = False,
+        front_desk_override: bool = False,
     ) -> dict[str, Any]:
         """Serialize one lifecycle operation for this host/session name.
 
@@ -1754,7 +1754,7 @@ class Sessions:
             )
         # Bind even generation-omitting requests before the first slow wait.
         first = await self.store.fetch_session(host, session_name)
-        self.assistant.guard_close(first, close_kind)
+        self.assistant.guard_close(first, close_kind, front_desk_override=front_desk_override)
         if expected_generation is None and first is not None:
             expected_generation = self._row_generation(first)
         transfer_desk = desk_error = None
@@ -1786,20 +1786,10 @@ class Sessions:
                 observed = identities
             async with self._lifecycle_lock(host, session_name):
                 row = await self.store.fetch_session(host, session_name)
-                self.assistant.guard_close(row, close_kind)
+                self.assistant.guard_close(row, close_kind, front_desk_override=front_desk_override)
                 if expected_generation is None and row is not None:
                     expected_generation = self._row_generation(row)
                 warnings = []
-                if row and row.get("status") == "open" and (
-                    expected_generation is None or self._row_generation(row) == expected_generation
-                ):
-                    # Capture recovery is generation-checked again before kill.
-                    if busy_override_recovery and close_kind == "manager_close":
-                        # The server admits only an explicit current-FD own-child
-                        # force request. Fresh busy proof distinguishes recovery
-                        # from ordinary disposition; unknown capture grants neither.
-                        await self._probe_capture_liveness(host, session_name, row)
-                        operator_override = self._capture_liveness(sid, row) == "idle" and row.get("working") is True
                 if (close_kind != "account_control" and row and row.get("status") == "open"
                         and row.get("role") in {"lead", "nexus", "planner"}):
                     try:
@@ -1825,6 +1815,15 @@ class Sessions:
                     if row and row.get("status") == "open":
                         if expected_generation is not None and self._row_generation(row) != expected_generation:
                             return await self._stale_close_result(sid, row)
+                        if self.assistant.front_desk_mode and close_kind in {"session_close", "idle_reap"}:
+                            binding = await self.store.lifecycle_authority_effective()
+                            if (binding.get("binding_stream_id"), binding.get("binding_generation")) == (
+                                    sid, self._row_generation(row)):
+                                await self.store.record_close_audit(
+                                    host=host, session_name=session_name, close_kind=close_kind,
+                                    disposition="fenced", attribution=attribution,
+                                    reason=f"front_desk_handoff_required: {reason}")
+                                raise VerbError("front_desk_handoff_required", "the current front desk must hand off before closing itself")
                         current_ids = await self._close_attendance_ids(sid, expected_generation, close_kind)
                         if current_ids and current_ids != observed:
                             if time.monotonic() >= deadline:

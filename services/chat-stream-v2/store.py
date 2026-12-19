@@ -31,6 +31,7 @@ import copy
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -3275,6 +3276,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._after_close_tasks: set[asyncio.Task] = set()
         # Accounts wire this synchronous observer into the account-close transaction.
         self.account_control_closed = None
+        # The front-desk policy wires its custody observer at assembly.
+        self.front_desk_close_custody = None
         self.report_accepted_projection = None
         self.attachment_intent_check = None
         self.subscriber_role_binding = None
@@ -5685,8 +5688,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         existing[1],
                     )
                 return None
-            store_usage.history_close_conn(conn, host, session_name)
             stream_id = f"{host}:{session_name}"
+            if (attribution or {}).get("actor_kind") == "front_desk":
+                # Commit custody with the generation-fenced close, never on a
+                # deferred or failed termination. The writer transaction also
+                # contains the close audit and rolls back with a failed close.
+                if (not callable(self.front_desk_close_custody)
+                        or inspect.iscoroutinefunction(self.front_desk_close_custody)):
+                    raise RuntimeError("front-desk close custody hook unavailable")
+                self.front_desk_close_custody(conn, stream_id, expected_generation)
+            store_usage.history_close_conn(conn, host, session_name)
             release_holder_conn(conn, stream_id, time.time())
             coordination_holds.release_owner_holds_conn(conn, stream_id, expected_generation)
             store_capacity_retry.cancel(conn, stream_id, reason="close")

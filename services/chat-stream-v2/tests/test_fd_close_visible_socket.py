@@ -96,22 +96,6 @@ def test_fd_closes_visible_seat_without_lifecycle_grant(tmp_path, isolated_tmux_
             code, reply = await close()
             row = await store.fetch_session(HOST, "target")
             alive = await tmux.has_session("target")
-            if protected == "chat":
-                assert code == 1 and reply["error_code"] == "close_not_managed", reply
-                assert row["status"] == "open" and alive
-                assert (await store.get_work_lane(saved_lane["lane_id"]))["lane"] == saved_lane
-                assert await store.latest_close_audit(HOST + ":target") is None
-                rows = await store.lifecycle_authority_audit_rows(limit=20)
-                assert any(r["action"] == "manager_close" and r["result"] == "refused"
-                           and r["refusal_code"] == "close_not_managed" for r in rows)
-                # Only the independently authenticated fixture operator cleans
-                # this protected target up, through the supported close ladder.
-                cleaned = await server._on_close({"stream_id": HOST + ":target", "reason": "Dispose owned fixture",
-                    "request_id": "cleanup-target", "expected_generation": target["session_generation"],
-                    "_auth_context": {"operator_authenticated": True, "operator_principal": "operator:fixture"}})
-                assert cleaned["type"] == "close.ok" and not await tmux.has_session("target")
-                assert await store.lifecycle_authority_current() == grant
-                return
             # Keep refusal/death observations in RED output as well as GREEN.
             assert code == 0, {"reply": reply, "target_status": row["status"], "pane_alive": alive}
             assert reply["type"] == "close.ok" and row["status"] == "closed" and not alive
@@ -125,7 +109,7 @@ def test_fd_closes_visible_seat_without_lifecycle_grant(tmp_path, isolated_tmux_
                        and r["reason"] == REASON and r["request_id"] for r in rows)
             audit = await store.latest_close_audit(HOST + ":target")
             assert audit["actor_kind"] == "front_desk" and audit["closed_by"] == FD
-            if protected == "lead":
+            if protected:
                 assert (await store.get_work_lane(saved_lane["lane_id"]))["lane"] == saved_lane
             assert await store.lifecycle_authority_current() == grant
             code, repeat = await close()
@@ -225,5 +209,83 @@ def test_rebind_then_fd_close_stale_tell_and_held_digest_follow_binding(tmp_path
             await tmux.run("kill-server")
             rc, _ = await tmux.run("list-sessions")
             assert rc != 0, "owned tmux socket survived cleanup"
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("confirm", [False, True], ids=["without-confirm", "with-confirm"])
+def test_fd_closes_unmanaged_seat_over_lead_refusals(tmp_path, isolated_tmux_env, confirm):
+    """Exercise the CLI/socket/daemon path with a rootless disposable seat."""
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        tmux = Tmux()
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+        server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, local_host=HOST)
+        composite = None
+        try:
+            for name in ("front-desk", "lead", "target"):
+                await tmux.new_session(name, "echo ready; exec sleep 600")
+                await sessions.open(HOST, name, provider="codex", pane_status="pane_alive", bootstrap_state="ready",
+                                    role="lead" if name == "lead" else None)
+            fd = await store.fetch_session(HOST, "front-desk")
+            # Recreate the legacy unmanaged row shape: new opens use an empty
+            # commissioner sentinel, while older operator-started rows may be NULL.
+            await store.submit(lambda conn: (conn.execute(
+                "UPDATE sessions SET commissioner_stream_id=NULL WHERE host=? AND session_name=?",
+                (HOST, "target")), conn.commit()))
+            target = await store.fetch_session(HOST, "target")
+            assert target["parent_stream_id"] is None and target["commissioner_stream_id"] is None
+            composite = AssistantComposite(store, config=AssistantCompositeConfig.from_env({
+                "PENTACLE_ASSISTANT_COMPOSITE_ENABLED": "1",
+                "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": HOST + ":assistant",
+                "PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID": FD,
+                "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": fd["session_generation"],
+            }))
+            server.assistant_composite = composite
+            sessions.assistant.front_desk = composite
+            for name in ("front-desk", "lead"):
+                token = "synthetic-" + name
+                await store.grant_stream_token(HOST, name, hashlib.sha256(token.encode()).hexdigest(),
+                                               STREAM_TOKEN_HASH_VERSION)
+            port = await server.bind()
+            async def cli(name, *args):
+                env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8",
+                       "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "agent-orch"),
+                       "AGENT_ORCH_WS_URL": f"ws://127.0.0.1:{port}", "AGENT_ORCH_TOKEN": "",
+                       "AGENT_ORCH_HOST_ID": HOST, "AGENT_ORCH_STREAM_ID": HOST + ":" + name,
+                       "AGENT_ORCH_STREAM_TOKEN": "synthetic-" + name,
+                       "AGENT_ORCH_RUNTIME_DIR": str(tmp_path / ("cli-" + name)),
+                       "AGENT_ORCH_MEMORY_REPO": str(tmp_path / "memory")}
+                proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "agent_orch.cli", *args,
+                    env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                try:
+                    stdout, stderr = await asyncio.wait_for(proc.communicate(), 20)
+                except BaseException:
+                    proc.kill()
+                    await proc.wait()
+                    raise
+                assert stdout, stderr.decode()
+                return proc.returncode, json.loads(stdout.decode().strip().splitlines()[-1])
+            common = ("--reason", REASON, "--expected-generation", target["session_generation"])
+            rc, reparent = await cli("lead", "reparent", HOST + ":target", "--to", HOST + ":lead", *common)
+            assert rc == 1 and reparent["error_code"] == "reparent_unauthorized", reparent
+            rc, lead_close = await cli("lead", "close", HOST + ":target", *common)
+            assert rc == 1 and lead_close["error_code"] == "close_unauthorized", lead_close
+            args = ("--operator-confirm",) if confirm else ()
+            rc, desk_close = await cli("front-desk", "close", HOST + ":target", *common, *args)
+            print({"reparent": reparent, "lead_close": lead_close, "desk_close": desk_close})
+            assert rc == 0 and desk_close["type"] == "close.ok", desk_close
+            assert not await tmux.has_session("target")
+            audit = await store.latest_close_audit(HOST + ":target")
+            assert audit["actor_kind"] == "front_desk" and audit["closed_by"] == FD
+            rows = await store.lifecycle_authority_audit_rows(limit=20)
+            assert any(r["action"] == "manager_close" and r["result"] == "applied"
+                       and r["actor_identity"] == FD and r["reason"] == REASON for r in rows)
+        finally:
+            await server.close()
+            if composite is not None:
+                await composite.stop()
+            await tmux.run("kill-server")
             store.stop()
     asyncio.run(run())

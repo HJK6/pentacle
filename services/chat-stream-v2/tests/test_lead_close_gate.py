@@ -371,6 +371,8 @@ def test_fd_parent_closes_reported_literal_work_without_extra_disposition(role, 
 
 @pytest.mark.parametrize("case", ["busy", "idle", "unknown", "no_force", "nonchild", "children", "pending_spawn", "missing_reason", "missing_request", "stale_fd"])
 def test_bound_fd_busy_override_is_explicit_recovery_with_debt(case):
+    # Retain the historical test ID; an explicit FD close now also covers
+    # nonchildren and does not require a separate force flag.
     from test_fd_close_visible import setup, close, FD
     from test_lifecycle_authority import HOST as FD_HOST, scenario
     async def run(env):
@@ -398,17 +400,13 @@ def test_bound_fd_busy_override_is_explicit_recovery_with_debt(case):
             msg.pop("request_id")
         if case == "stale_fd":
             auth["session_generation"] = "stale"
-        if case in {"busy", "idle", "children"}:
+        if case in {"busy", "idle", "children", "unknown", "no_force", "nonchild"}:
             reply = await env.server._on_close(msg)
             assert reply["type"] == "close.ok" and env.tmux.killed == ["target"]
             assert any(w.get("cause") == "last_owner" for w in reply["warnings"])
             if case == "children":
                 child = await env.store.fetch_session(FD_HOST, "grandchild")
                 assert child["status"] == "open" and child["parent_stream_id"] == FD
-        elif case in {"unknown", "no_force", "nonchild"}:
-            reply = await env.server._on_close(msg)
-            assert reply["type"] == "close.failed"
-            assert env.tmux.killed == []
         else:
             with pytest.raises(VerbError):
                 await env.server._on_close(msg)
@@ -451,7 +449,7 @@ def test_bound_fd_busy_override_socket_uses_cli_force_wire_shape():
     scenario(run)
 
 
-@pytest.mark.parametrize("change,code", [("parent", "close_unauthorized"),
+@pytest.mark.parametrize("change,code", [("parent", None),
     ("binding", "authority_holder_required"), ("grandchild", None)])
 def test_bound_fd_busy_override_rechecks_final_admission(change, code):
     from test_fd_close_visible import setup, close, FD
@@ -464,13 +462,12 @@ def test_bound_fd_busy_override_rechecks_final_admission(change, code):
         env.tmux.working.add("target")
         await env.sessions.refresh()
         reached, resume = asyncio.Event(), asyncio.Event()
-        original = env.sessions._probe_capture_liveness
+        original = env.sessions.close
         async def paused(*args, **kwargs):
-            value = await original(*args, **kwargs)
             reached.set()
             await resume.wait()
-            return value
-        env.sessions._probe_capture_liveness = paused
+            return await original(*args, **kwargs)
+        env.sessions.close = paused
         task = asyncio.create_task(env.server._on_close(close(auth, force=True)))
         await asyncio.wait_for(reached.wait(), 5)
         try:
@@ -487,8 +484,9 @@ def test_bound_fd_busy_override_rechecks_final_admission(change, code):
         if code is None:
             assert (await task)["type"] == "close.ok"
             assert env.tmux.killed == ["target"]
-            child = await env.store.fetch_session(FD_HOST, "grandchild")
-            assert child["status"] == "open" and child["parent_stream_id"] == FD
+            if change == "grandchild":
+                child = await env.store.fetch_session(FD_HOST, "grandchild")
+                assert child["status"] == "open" and child["parent_stream_id"] == FD
         else:
             await _refused(task, code)
             assert env.tmux.killed == []

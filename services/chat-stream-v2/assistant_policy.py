@@ -50,9 +50,12 @@ class AssistantPolicy:
     def front_desk(self, composite):
         # The Store derives the FD principal from these binding coordinates.
         import store_lifecycle_authority
+        from work_owed import front_desk_custody_conn
         self._front_desk = composite
         if self.store is not None:
             self.store.lifecycle_front_desk = store_lifecycle_authority.front_desk_spec(composite)
+            self.store.front_desk_close_custody = (
+                front_desk_custody_conn if self.store.lifecycle_front_desk else None)
 
     @property
     def roles(self) -> set[str]:
@@ -167,8 +170,9 @@ class AssistantPolicy:
             # reservation is checked by SpawnCtl immediately before boot.
             yield
 
-    def guard_close(self, row, close_kind):
-        if self.protects(row) and close_kind not in {"handed_off", "spawn_rollback", "account_control"}:
+    def guard_close(self, row, close_kind, *, front_desk_override=False):
+        if (self.protects(row) and not front_desk_override
+                and close_kind not in {"handed_off", "spawn_rollback", "account_control"}):
             raise self._error("close_protected", "assistant session is protected; use managed handoff for replacement")
 
     # -- fleet lifecycle authority -------------------------------------------
@@ -205,7 +209,7 @@ class AssistantPolicy:
         return None
 
     async def manager_fences(self, target_row, generation, msg, *, children, pending_spawns,
-                             allow_unavailable=False):
+                             allow_unavailable=False, allow_protected=False):
         """Refusal code for a manager close of a non-child, or None."""
         code = self.manager_request_code(msg)
         if code:
@@ -214,7 +218,7 @@ class AssistantPolicy:
                 or (not allow_unavailable and
                     (target_row.get("offline_since_ts") or target_row.get("presumed_dead_at")))):
             return "lifecycle_target_unavailable"
-        if self.protects(target_row):
+        if self.protects(target_row) and not allow_protected:
             return "close_protected"
         if children:
             return "close_live_children"
