@@ -134,6 +134,10 @@ its own waiter on success, timeout, error or cancellation; other waiters survive
 Already saved answers return immediately. A terminal notification without an
 answer retains the ordinary timeout behavior.
 
+A [host transfer](../../docs/assistant_transfer.md) moves an ordinary question’s
+[undecided start](docs/question-guard.md#host-transfer) with its reminder. The
+successor still needs the original permission and the same effective request.
+
 ## Connecting during startup
 
 The listener binds before startup adoption finishes. A connecting client waits
