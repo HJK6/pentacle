@@ -757,9 +757,12 @@ def test_fd_defer_if_working_does_not_kill_or_queue_self_close(monkeypatch):
     scenario(run)
 
 
-def test_fd_self_defer_requires_handoff():
+@pytest.mark.parametrize("revoked", [False, True])
+def test_fd_self_defer_requires_handoff(revoked):
     async def run(env):
         auth = await setup(env, managed=False)
+        if revoked:
+            await env.mutate(OPERATOR, "revoke", request_id="revoke-internal", reason="operator pause")
         env.tmux.working.add("front-desk")
         await _refused(env.server._on_close({"stream_id": FD, "reason": REASON,
             "request_id": "defer-desk-fixture", "defer_if_working": True, "_auth_context": auth}),
