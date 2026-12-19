@@ -678,7 +678,9 @@ def _attach_server_reactions(server: Server) -> None:
         except named_contact.Unresolved:
             raise VerbError("recipient_unresolved", "Named SMS recipient or destination unclear") from None
 
+    from thread_direct import native_access
     server.hooks = ServerHooks(
+        direct_access=native_access,
         on_broadcast_failed=broadcast_failed,
         on_scoped_blob_uploaded=scoped_blob_uploaded,
         on_token_checked=lambda **fields: server.token_telemetry.record_verification(**fields),

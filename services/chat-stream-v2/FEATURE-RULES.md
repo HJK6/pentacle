@@ -32,6 +32,11 @@ lineage and provenance reads on the writer under the actor lock. The nudger's
 `NudgeJob.event_tail` uses the writer until the archive pair is bound because
 its page projection can initialize the pair and needs retained receipts.
 
+Private question admission, card audience lookup and answer delivery use
+`ThreadLedger.write` to check the current binding in writer order because
+their callers can hold the asking seat's lifecycle lock. Ordinary question
+reads stay on the feature reader.
+
 Protected scheduled handoffs are an exception to the lock rule. They retain
 authority and lifecycle locks across account selection. The advisory pool
 preflight in `AccountRuntime._pool_launch` may wait up to one second on the

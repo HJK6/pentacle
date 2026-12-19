@@ -630,14 +630,17 @@ class Notify:
             return None
         return await self._db.call("get_agent_question_for_notification", notification_id)
 
-    async def _private_question_allowed(self, question, auth, *, allow_lead=True):
+    async def _private_question_allowed(self, question, auth, *, allow_lead=True, admitting=False):
         from thread_direct import native_access, reserved_name
         producer = (question or {}).get("producer_stream_id")
         if not reserved_name(producer):
             return True
         store = getattr(self._comms, "store", None)
-        return bool(store is not None and await store.read_feature(
-            lambda conn: native_access(conn, producer, auth, allow_lead=allow_lead)))
+        if store is None:
+            return False
+        # Admission holds the producer lifecycle lock through the question commit.
+        read = self.thread_ledger.write if admitting and self.thread_ledger is not None else store.read_feature
+        return await read(lambda conn: native_access(conn, producer, auth, allow_lead=allow_lead))
 
     async def _private_notification_allowed(self, record, auth):
         question = await self._agent_question_for_notification(record)
@@ -687,9 +690,8 @@ class Notify:
             producer = _nullable_text(question.get("producer_stream_id"))
             from thread_direct import audience, membership, reserved_name
             if reserved_name(producer):
-                store = getattr(self._comms, "store", None)
-                client_record["_thread_direct_audience"] = (await store.read_feature(
-                    lambda conn: audience(conn, membership(conn, producer))) if store is not None else None)
+                client_record["_thread_direct_audience"] = (await self.thread_ledger.write(
+                    lambda conn: audience(conn, membership(conn, producer))) if self.thread_ledger else None)
             if producer and producer == await self._bound_assistant_stream_id():
                 client_record["surfaced_to_stream_id"] = self._assistant_stream_id
         return client_record
@@ -848,7 +850,7 @@ class Notify:
         from thread_direct import reserved_name, membership
         if reserved_name(owner["producer_stream_id"]):
             from thread_leads import lead_may_read
-            if not await self._comms.store.read_feature(lambda conn: lead_may_read(conn,
+            if not self.thread_ledger or not await self.thread_ledger.write(lambda conn: lead_may_read(conn,
                     owner["producer_stream_id"], owner["producer_session_generation"],
                     membership(conn, owner["producer_stream_id"]))):
                 return NoticeDecision.terminal("question_producer_gone", "the private asking generation is no longer bound")
@@ -1174,7 +1176,7 @@ class Notify:
                                       message="invalid goal disposition key")
         from thread_direct import reserved_name
         private = reserved_name(producer)
-        if private and not await self._private_question_allowed({"producer_stream_id": producer}, auth):
+        if private and not await self._private_question_allowed({"producer_stream_id": producer}, auth, admitting=True):
             return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
         # Private question cards use the direct owner audience, never a
         # front-desk proxy or a broader lane's ruling queue.

@@ -2561,8 +2561,11 @@ class Comms:
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
             async with binding_gate, lifecycle, self._pane_input_lock(target):
                 if direct is not None:
-                    from thread_direct import delivery_allowed
-                    if not await self.store.read_feature(lambda conn: delivery_allowed(conn, **direct)):
+                    # Admission already verified the pending turn, which blocks lead changes.
+                    # Recheck the physical generation under the lifecycle and pane locks.
+                    current = await self.store.fetch_session(host, name) or {}
+                    if (target != direct["stream_id"] or current.get("status") != "open"
+                            or current.get("session_generation") != direct["generation"]):
                         raise VerbError("thread_direct_stale_lead", "Direct lead changed before input", phase="not_started")
                 if voice_generation is not None:
                     current = await self.store.fetch_session(host, name) or {}

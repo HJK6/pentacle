@@ -7,6 +7,7 @@ from contextlib import nullcontext
 
 from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
 from store_lifecycle_authority import front_desk_spec
+from session_names import DIRECT_SESSION_PREFIX, is_direct_stream as reserved_name
 import thread_leads as leads
 import thread_registry as registry
 import thread_tags as tags
@@ -18,7 +19,6 @@ SHOW = "thread.direct.show"
 WRITES = frozenset({START, SEND, RECOVER})
 ACTIONS = WRITES | {SHOW}
 PRIVATE_TITLE = "Private thread"
-SEAT_PREFIX = "v2-direct-"
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
@@ -59,11 +59,6 @@ def membership(conn, stream_id):
     row = conn.execute("""SELECT t.thread_id FROM v2_thread_direct_attempts a
         JOIN v2_thread_direct_turns t USING(turn_id) WHERE a.stream_id=? LIMIT 1""", (stream_id,)).fetchone()
     return row[0] if row else None
-
-
-def reserved_name(stream_id):
-    """A reserved namespace for generic egress denial; never an access grant."""
-    return isinstance(stream_id, str) and stream_id.partition(":")[2].startswith(SEAT_PREFIX)
 
 
 def native_access(conn, stream_id, auth, *, allow_lead=True):
@@ -263,7 +258,7 @@ def _source(conn, ledger, thread_id, actor):
 
 def _new_attempt(conn, turn_id, *, launch=None, binding=None, previous=None, start_key=None):
     key = start_key or "direct-" + uuid.uuid4().hex
-    stream_id = binding["stream_id"] if binding else launch["host"] + ":" + SEAT_PREFIX + uuid.uuid4().hex[:24]
+    stream_id = binding["stream_id"] if binding else launch["host"] + ":" + DIRECT_SESSION_PREFIX + uuid.uuid4().hex[:24]
     args = (turn_id, stream_id, binding and binding["generation"], key, key if launch else None,
             previous and previous["stream_id"], previous and previous["generation"])
     index = conn.execute("""INSERT INTO v2_thread_direct_attempts

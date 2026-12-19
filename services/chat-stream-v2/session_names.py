@@ -18,6 +18,14 @@ AGENT_SESSION_PREFIXES: tuple[str, ...] = (
 EPHEMERAL_PROBE_PREFIXES: tuple[str, ...] = ("usage-check-",)
 
 
+DIRECT_SESSION_PREFIX = "v2-direct-"
+
+
+def is_direct_stream(stream_id: str | None) -> bool:
+    """Reserve a private namespace for filtering. The name alone never grants access."""
+    return isinstance(stream_id, str) and stream_id.partition(":")[2].startswith(DIRECT_SESSION_PREFIX)
+
+
 def is_ephemeral_probe_session(session_name: str | None) -> bool:
     """Return true for a synthetic provider-probe session name."""
     name = str(session_name or "")
