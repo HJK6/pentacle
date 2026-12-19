@@ -12,7 +12,9 @@ from test_window_schedule_contract import RouteProbeSpecs
 from test_qa_dispatch_counter import LEAD, SPEC, TOKEN, state, two_rejects, issue
 
 
-@pytest.mark.parametrize("kind", ["worker", "handoff", "scheduled_handoff"])
+@pytest.mark.parametrize(
+    "kind", ["worker", "handoff", "scheduled_handoff", "scheduled_missing_generation"]
+)
 def test_real_spawn_exemptions(monkeypatch, tmp_path, kind):
 
     async def run():
@@ -52,7 +54,7 @@ def test_real_spawn_exemptions(monkeypatch, tmp_path, kind):
                 msg.update(role="worker", parent_stream_id=LEAD, stream_token=TOKEN)
             else:
                 token = "handoff-source-token"
-                await sessions.open(
+                source = await sessions.open(
                     "localhost",
                     "source",
                     role="qa",
@@ -80,7 +82,7 @@ def test_real_spawn_exemptions(monkeypatch, tmp_path, kind):
                     caller_stream_id="localhost:source",
                     from_stream_id="localhost:source",
                 )
-            if kind == "scheduled_handoff":
+            if kind in ("scheduled_handoff", "scheduled_missing_generation"):
                 from window_schedule import WindowSchedule
                 from datetime import datetime, timedelta, timezone
                 import uuid
@@ -98,17 +100,37 @@ def test_real_spawn_exemptions(monkeypatch, tmp_path, kind):
                     "fires_at_utc": (
                         datetime.now(timezone.utc) + timedelta(minutes=10)
                     ).isoformat(),
-                    "_auth_context": {
-                        "token_verified": True,
-                        "stream_id": "localhost:source",
-                    },
                 }
+                auth = await server._auth_context(object(), scheduled)
+                assert auth["token_verified"] and auth["stream_id"] == "localhost:source"
+                assert auth["session_generation"] == source["session_generation"]
+                if kind == "scheduled_missing_generation":
+                    # Simulate a schedule recorded without its owner's generation.
+                    auth.pop("session_generation")
+                scheduled["_auth_context"] = auth
                 inserted = await schedule.schedule_insert(scheduled)
                 result = await schedule._fire_schedule(
                     inserted["schedule"]["schedule_id"]
                 )
                 assert result["schedule"]["state"] == "fired"
-                assert len(tmux.live) == 1
+                (successor,) = tmux.live - {"source"}
+                outcome = await store.get_spawn_outcome("localhost", successor)
+                receipt = outcome["delivery_receipt"]["handoff"]
+                current = await store.fetch_session("localhost", "source")
+                assert current["session_generation"] == source["session_generation"]
+                assert receipt["source_generation"] == source["session_generation"]
+                if kind == "scheduled_missing_generation":
+                    assert receipt["authorization"]["scheduled_generation"] is None
+                    assert receipt["state"] == "incomplete"
+                    assert receipt["recovery"] == "manual"
+                    assert receipt["error_code"] == "stale_owner_generation"
+                    assert current["status"] == "open" and current["close_kind"] is None
+                    assert tmux.live == {"source", successor}
+                else:
+                    assert receipt["authorization"]["scheduled_generation"] == source["session_generation"]
+                    assert receipt["state"] == "complete"
+                    assert current["status"] == "closed" and current["close_kind"] == "handed_off"
+                    assert tmux.live == {successor}
             else:
                 result = await ctl.spawn(msg, "localhost")
                 assert result["type"] == "spawn.ok"

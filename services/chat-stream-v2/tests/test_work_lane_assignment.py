@@ -321,7 +321,8 @@ async def test_coordination_tags_stay_usable_after_explicit_unassignment(env, ac
 
 
 @pytest.mark.asyncio
-async def test_unassign_of_a_single_spec_seat_sticks_through_handoff(env):
+@pytest.mark.parametrize("explicit_spec", [False, True], ids=["inherited", "explicit"])
+async def test_unassign_of_a_single_spec_seat_sticks_through_handoff(env, explicit_spec):
     # A6: the single-spec fallback is for legacy NULL rows only, never an explicit unassignment.
     keep, other = item(env.root, "demo__keep"), item(env.root, "demo__other")
     ctl, sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
@@ -330,22 +331,48 @@ async def test_unassign_of_a_single_spec_seat_sticks_through_handoff(env):
     operator = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
     reply = await spec_update(env, ctl, sessions, "unassign", lead[0], auth=operator)
     assert reply["session"]["spec_ids"] == [keep] and effective_assignment(reply["session"]) is None
+    assert reply["session"]["assigned_spec_id"] == UNASSIGNED
     assert await env.store.submit(lambda c: _assigned_seats_conn(c, [keep])) == []  # no longer "in use"
     # A new lead commission must name its spec; the tag is not an implicit assignment.
     assert (await refused(ctl, agent(lead, name="kid", role="lead"))).code == "work_assignment_required"
     # A handoff successor inherits the unassignment, even when it names specs.
-    for name, extra in (("succ-a", {}), ("succ-b", {"spec_id": other})):
-        if name == "succ-b":
-            # A source generation reserves one successor, so this case hands off its own unassigned lead.
-            lead = await seat(env.store, "single-b", keep, assigned=keep)
-            await spec_update(env, ctl, sessions, "unassign", lead[0], auth=operator)
-        msg = agent(lead, parent=False, name=name, handoff=True, handoff_from_stream_id=lead[0], **extra)
-        await ctl.spawn(msg, HOST)
-        row = await env.store.fetch_session(HOST, name)
-        assert row["assigned_spec_id"] == UNASSIGNED and effective_assignment(row) is None
+    msg = agent(lead, parent=False, name="succ-a", handoff=True, handoff_from_stream_id=lead[0],
+                spec=other if explicit_spec else None)
+    result = await ctl.spawn(msg, HOST)
+    assert result["type"] == "spawn.ok" and result["handoff"]["state"] == "complete"
+    assert result["handoff"]["source_generation"] == lead[1]
+    source = await env.store.fetch_session(HOST, "single")
+    assert source["session_generation"] == lead[1]
+    assert source["status"] == "closed" and source["close_kind"] == "handed_off"
+    row = await env.store.fetch_session(HOST, "succ-a")
+    assert row["status"] == "open" and row["session_generation"] == result["handoff"]["successor_generation"]
+    assert row["spec_ids"] == ([other] if explicit_spec else [keep])
+    assert row["assigned_spec_id"] == UNASSIGNED and effective_assignment(row) is None
     # A legacy NULL single-spec row still falls back to its only spec.
     legacy = await seat(env.store, "legacy", keep)
     assert effective_assignment(await env.store.fetch_session(*legacy[0].split(":", 1))) == keep
+
+
+@pytest.mark.asyncio
+async def test_retired_source_cannot_launch_a_second_handoff(env):
+    keep, other = item(env.root, "demo__keep"), item(env.root, "demo__other")
+    ctl, _sessions, tmux = await setup(env.root, env.store, env.monkeypatch)
+    await lane(env.store, "wl-keep", keep)
+    lead = await seat(env.store, "single", keep, assigned=UNASSIGNED)
+    first = agent(lead, parent=False, name="succ-a", handoff=True, handoff_from_stream_id=lead[0])
+    result = await ctl.spawn(first, HOST)
+    assert result["handoff"]["state"] == "complete" and tmux.created == 1
+    source = await env.store.fetch_session(HOST, "single")
+    assert source["session_generation"] == lead[1]
+    assert source["status"] == "closed" and source["close_kind"] == "handed_off"
+
+    stale = agent(lead, parent=False, name="succ-b", handoff=True, handoff_from_stream_id=lead[0], spec=other)
+    assert (await refused(ctl, stale)).code == "seat_mutation_unauthorized"
+    assert tmux.created == 1
+    assert await env.store.fetch_session(HOST, "succ-b") is None
+    successor = await env.store.fetch_session(HOST, "succ-a")
+    assert successor["status"] == "open"
+    assert successor["session_generation"] == result["handoff"]["successor_generation"]
 
 
 def test_removing_a_live_assignment_needs_a_recorded_reason():
