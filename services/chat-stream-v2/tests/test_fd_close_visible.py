@@ -743,17 +743,31 @@ def test_authenticated_operator_closes_unmanaged_seat():
 
 
 def test_fd_defer_if_working_does_not_kill_or_queue_self_close(monkeypatch):
-    import work_owed
     async def run(env):
         auth = await setup(env, managed=False)
         def unexpected_custody(*args):
             raise AssertionError("deferred close must not transfer custody")
-        monkeypatch.setattr(work_owed, "front_desk_custody_conn", unexpected_custody)
+        monkeypatch.setattr(env.store, "front_desk_close_custody", unexpected_custody)
         env.tmux.working.add("target")
         result = await env.server._on_close(close(auth, defer_if_working=True))
         assert result["type"] == "close.deferred" and not result.get("intent_saved")
         assert env.tmux.killed == []
         assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+    scenario(run)
+
+
+@pytest.mark.parametrize("case", ["missing", "noncallable", "async"])
+def test_fd_missing_custody_hook_refuses_before_termination(case):
+    async def run(env):
+        auth = await setup(env, managed=False)
+        async def asynchronous_hook(*args):
+            pass
+        env.store.front_desk_close_custody = {"missing": None, "noncallable": 1, "async": asynchronous_hook}[case]
+        await _refused(env.server._on_close(close(auth)), "close_custody_unavailable")
+        assert env.tmux.killed == []
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+        assert any(r["result"] == "refused" and r["refusal_code"] == "close_custody_unavailable"
+                   and r["actor_identity"] == FD and r["reason"] == REASON for r in await env.audit())
     scenario(run)
 
 

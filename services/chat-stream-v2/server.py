@@ -32,6 +32,7 @@ import errno
 import functools
 import hmac
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -7005,6 +7006,12 @@ class Server:
         await self._manager_lifecycle_fences("close", msg, host, name, row, auth, expected_generation)
         if (row or {}).get("status") == "closed":
             return
+        hook = self.store.front_desk_close_custody
+        if (self.sessions.assistant.front_desk_mode
+                and (not callable(hook) or inspect.iscoroutinefunction(hook))):
+            await self._manager_audit("close", msg, auth, f"{host}:{name}", expected_generation,
+                                      result="refused", refusal_code="close_custody_unavailable")
+            raise VerbError("close_custody_unavailable", "front-desk close custody hook unavailable")
         # Durable attribution precedes the effect: an audit failure refuses the close.
         code = await self._manager_audit("close", msg, auth, f"{host}:{name}", expected_generation,
                                          result="admitted")

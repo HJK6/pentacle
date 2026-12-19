@@ -50,9 +50,12 @@ class AssistantPolicy:
     def front_desk(self, composite):
         # The Store derives the FD principal from these binding coordinates.
         import store_lifecycle_authority
+        from work_owed import front_desk_custody_conn
         self._front_desk = composite
         if self.store is not None:
             self.store.lifecycle_front_desk = store_lifecycle_authority.front_desk_spec(composite)
+            self.store.front_desk_close_custody = (
+                front_desk_custody_conn if self.store.lifecycle_front_desk else None)
 
     @property
     def roles(self) -> set[str]:
