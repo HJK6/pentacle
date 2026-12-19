@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "providers": ["codex", "claude"],
+  "preferred_provider": "codex",
+  "qa_mode": "off",
+  "elevated_minimum": "high",
+  "assignment_rules": {
+    "source_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "preservation": true,
+    "difficult_lanes": ["example-complex-lane"],
+    "account": "example"
+  },
+  "roles": {
+    "worker": {
+      "choices": {"codex": {"model": "gpt-6.1-terra", "effort": "high"}},
+      "grants": {
+        "codex": {
+          "gpt-6-luna": {"status": "enabled", "efforts": ["max"]},
+          "gpt-6.1-terra": {"status": "enabled", "efforts": ["high"]},
+          "gpt-6.2-sol": {"status": "desk_required", "efforts": ["high"]}
+        }
+      },
+      "exceptions": [
+        {"dimension": "complexity", "match": "routine", "choices": {"codex": {"model": "gpt-6-luna", "effort": "max"}}},
+        {"dimension": "complexity", "match": "high", "choices": {"codex": {"model": "gpt-6.2-sol", "effort": "high"}}}
+      ]
+    },
+    "lead": {
+      "choices": {"codex": {"model": "gpt-6.1-terra", "effort": "high"}},
+      "grants": {
+        "codex": {
+          "gpt-6.1-terra": {"status": "enabled", "efforts": ["high", "xhigh"]},
+          "gpt-6.2-sol": {"status": "desk_required", "efforts": ["medium", "high"]},
+          "gpt-6.3-astra": {"status": "desk_required", "efforts": ["high"]}
+        }
+      },
+      "exceptions": [
+        {"dimension": "complexity", "match": "medium", "choices": {"codex": {"model": "gpt-6.2-sol", "effort": "medium"}}},
+        {"dimension": "complexity", "match": "high", "choices": {"codex": {"model": "gpt-6.2-sol", "effort": "high"}}},
+        {"dimension": "complexity", "match": "very_high", "choices": {"codex": {"model": "gpt-6.3-astra", "effort": "high"}}}
+      ]
+    },
+    "planner": {
+      "choices": {"codex": {"model": "gpt-6.3-astra", "effort": "high"}},
+      "grants": {
+        "codex": {"gpt-6.3-astra": {"status": "desk_required", "efforts": ["high"]}},
+        "claude": {"claude-fable-5-2": {"status": "enabled", "efforts": ["high"]}}
+      },
+      "exceptions": [
+        {"dimension": "assignment", "match": "ux_design", "preferred_provider": "claude", "choices": {"claude": {"model": "claude-fable-5-2", "effort": "high"}}}
+      ]
+    },
+    "evaluator": {
+      "choices": {"codex": {"model": "gpt-6.3-astra", "effort": "high"}},
+      "grants": {
+        "codex": {"gpt-6.3-astra": {"status": "desk_required", "efforts": ["high"]}},
+        "claude": {"claude-fable-5-2": {"status": "enabled", "efforts": ["high"]}}
+      },
+      "exceptions": [
+        {"dimension": "assignment", "match": "ux_design", "preferred_provider": "claude", "choices": {"claude": {"model": "claude-fable-5-2", "effort": "high"}}}
+      ]
+    },
+    "qa": {
+      "choices": {"codex": {"model": "gpt-6.2-sol", "effort": "medium"}},
+      "grants": {
+        "codex": {
+          "gpt-6-luna": {"status": "enabled", "efforts": ["max"]},
+          "gpt-6.2-sol": {"status": "desk_required", "efforts": ["medium"]},
+          "gpt-6.3-astra": {"status": "desk_required", "efforts": ["high"]}
+        },
+        "claude": {"claude-opus-5-5": {"status": "enabled", "efforts": ["medium", "high"]}}
+      },
+      "exceptions": [
+        {"dimension": "complexity", "match": "routine", "choices": {"codex": {"model": "gpt-6-luna", "effort": "max"}}},
+        {"dimension": "assignment", "match": "important_review", "preferred_provider": "claude", "choices": {"claude": {"model": "claude-opus-5-5", "effort": "medium"}}}
+      ]
+    },
+    "coordinator": {
+      "preferred_provider": "claude",
+      "choices": {"claude": {"model": "claude-opus-5-5", "effort": "high"}},
+      "grants": {
+        "claude": {"claude-opus-5-5": {"status": "enabled", "efforts": ["high"]}},
+        "codex": {"gpt-6.3-astra": {"status": "desk_required", "efforts": ["high"]}}
+      },
+      "exceptions": [
+        {"dimension": "assignment", "match": "alternate_coordinator", "preferred_provider": "codex", "choices": {"codex": {"model": "gpt-6.3-astra", "effort": "high"}}}
+      ]
+    },
+    "advisor": {
+      "service_complexity": "medium",
+      "choices": {"codex": {"model": "gpt-6.3-astra", "effort": "medium"}},
+      "grants": {"codex": {"gpt-6.3-astra": {"status": "desk_required", "efforts": ["medium", "high"]}}},
+      "exceptions": [
+        {"dimension": "assignment", "match": "difficult_lane", "choices": {"codex": {"model": "gpt-6.3-astra", "effort": "high"}}}
+      ]
+    },
+    "solver": {
+      "choices": {"codex": {"model": "gpt-6.3-astra", "effort": "high"}},
+      "grants": {"codex": {"gpt-6.3-astra": {"status": "desk_required", "efforts": ["high"]}}}
+    },
+    "front_desk": {
+      "preferred_provider": "claude",
+      "choices": {"claude": {"model": "claude-opus-5-5", "effort": "high"}},
+      "grants": {"claude": {"claude-opus-5-5": {"status": "enabled", "efforts": ["high"]}}}
+    }
+  },
+  "restrictions": [{"role": "front_desk", "providers": []}]
+}
