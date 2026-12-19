@@ -60,6 +60,7 @@ ACTION_FIELDS = (
     "spec_id", "spec_ids", "lane_id", "visibility", "no_watch", "self_close_on_completion",
     "provision_only", "disposition_waived_reason", "qa_spec_id", "qa_surface", "qa_cycle", "target_sha",
     "pool_override_reason", "pool_authority_ref", "initial_prompt_blob_sha",
+    "routing", "coordination_only",
 )
 #: Inline brief sources, bound by digest; the spawn path reads the first present.
 PROMPT_FIELDS = ("prompt", "brief", "initial_prompt")

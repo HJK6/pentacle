@@ -614,3 +614,32 @@ async def test_review_decision_links_refusal_after_admission(monkeypatch):
         assert audit["receipt_id"] == result["receipt_id"]
     finally:
         store.stop()
+
+
+@pytest.mark.asyncio
+async def test_guarded_spawn_binds_intent_even_when_both_classes_resolve_identically(instance, tmp_path):
+    import question_guard_support as guard
+    from notify import Notify
+
+    ctl, pane = instance
+    await publish(ctl, draft())
+    auth, spec = await seat(ctl)
+    notify = Notify(str(tmp_path / "questions.db"), notice_store=ctl.store)
+    await notify.start()
+    try:
+        guard.wire_guard(ctl.store, notify, ctl)
+        question = await guard.seed_question(notify, producer=auth["stream_id"],
+                                             generation=auth["session_generation"])
+        job = dict(WIRE, _auth_context=auth, parent_stream_id=auth["stream_id"], spec_id=spec,
+                   question_id=question["question_id"], question_permit_value="approve")
+        with pytest.raises(VerbError) as waiting:
+            await ctl.spawn(job, HOST)
+        assert waiting.value.code == "question_pending"
+        await guard.card_answer(notify, question, "approve")
+        with pytest.raises(VerbError) as changed:
+            await ctl.spawn(dict(job, routing=dict(job["routing"], complexity="high")), HOST)
+        assert changed.value.code == "question_guard_conflict" and pane.created == 0
+        assert (await ctl.spawn(job, HOST))["type"] == "spawn.ok"
+        assert (await ctl.spawn(job, HOST))["replayed"] and pane.created == 1
+    finally:
+        await notify.stop()
