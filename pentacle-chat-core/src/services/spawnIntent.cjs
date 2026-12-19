@@ -31,8 +31,10 @@ function createSpawnIntentKeeper(mint = () => `spawn:${globalThis.crypto.randomU
 
 function classifySpawnFailure(error) {
   const code = error?.code || error?.error_code || error?.errorCode;
-  return !code || ['spawn_indeterminate', 'idempotency_in_flight_timeout', 'disconnected', 'timeout', 'unknown_outcome'].includes(code)
-    ? 'ambiguous' : 'rejected';
+  // Unrecognized errors can come from the transport after admission.
+  if (error?.action_committed === true) return 'ambiguous';
+  return ['spawn_refused', 'unsupported_host', 'invalid_provider', 'invalid_model', 'invalid_effort'].includes(code)
+    ? 'rejected' : 'ambiguous';
 }
 // Rehydrate the original private draft. Never mint a replacement key on retry.
 function buildDirectStart({ confirmed, requestId, host, provider, input, model, effort }) {

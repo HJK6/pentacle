@@ -308,6 +308,7 @@ function createNewChatForm(options = {}) {
 
   function started(session) {
     if (state.phase !== 'waiting') return;
+    intent.settle('succeeded');
     state.phase = 'started';
     state.error = '';
     state.session = session ? { ...session } : null;
@@ -326,6 +327,7 @@ function createNewChatForm(options = {}) {
     }
     const status = sessionStatus(session);
     if (status === 'failed') {
+      intent.settle('rejected');
       restoreForm(lastSessionReason || DEFAULT_FAILURE, session);
       return;
     }
@@ -385,7 +387,6 @@ function createNewChatForm(options = {}) {
       return getState();
     }
 
-    intent.settle('succeeded');
     admitted = true;
     state.streamId = responseStreamId(reply);
     if (state.streamId && !state.admittedStreamIds.includes(state.streamId)) {

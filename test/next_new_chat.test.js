@@ -213,7 +213,7 @@ test('current-web availability and account filters drive provider, model, effort
     ],
     localHostId: 'fixture-host-a',
     accountLabels: { codex: { 'alternate-fixture': 'Fixture alternate' } },
-    spawn: async request => { requests.push(request); return { ok: false, code: 'fixture_refused', error: 'fixture-only refusal' }; },
+    spawn: async request => { requests.push(request); return { ok: false, code: 'spawn_refused', error: 'fixture-only refusal' }; },
   });
 
   assert.deepEqual(form.getChoices().providers, [

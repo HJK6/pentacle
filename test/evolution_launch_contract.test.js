@@ -98,3 +98,25 @@ test('a confirmed private draft keeps its original key and selection across relo
   assert.deepEqual(buildDirectStart(JSON.parse(JSON.stringify(draft))), started);
   assert.equal(buildDirectStart({ ...draft, effort: 'high' }).effort, 'high');
 });
+
+test('a missing starting session and unrecognized transport error preserve the original key', async () => {
+  const requests = [];
+  const starting = {stream_id: 'a:one', state: 'starting'};
+  const replies = [{ok:true, stream_id:starting.stream_id, session:starting},
+    {ok:false, code:'connection_reset'}, {ok:false, code:'spawn_refused'}, {ok:false, code:'spawn_refused'}];
+  const catalog = {catalog_version:'v', profiles:{desktop_manual:{claude:['m','high']}}, models:{claude:{m:{efforts:['high']}}}};
+  const form = createNewChatForm({catalog, machines:['a'], spawn: async req => { requests.push(req); return replies.shift(); }});
+  form.select('provider','claude');
+  form.select('model','m');
+  await form.start();
+  form.updateSessions([starting]);
+  form.updateSessions([]);
+  await form.start();
+  await form.start();
+  await form.start();
+  const keys = requests.map(r => r.idempotencyKey);
+  assert.equal(keys.length, 4);
+  assert.equal(keys[1], keys[0]);
+  assert.equal(keys[2], keys[0]);
+  assert.notEqual(keys[3], keys[0]);
+});
