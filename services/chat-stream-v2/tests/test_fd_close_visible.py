@@ -865,6 +865,11 @@ def test_fd_custody_and_close_audit_roll_back_with_failed_write(monkeypatch):
                                        parent_stream_id=HOST + ":other")
         generation = await env.gen("target")
         before = await env.store.submit(lambda conn: copy.deepcopy(_state_conn(conn)))
+        episodes = list(before["_lead_dispositions"]["episodes"].values())
+        target_episode, = [e for e in episodes if e["closing_stream_id"] == HOST + ":target"
+                           and e["session_generation"] == generation]
+        assert target_episode["front_desk_owned"] is False
+        original_audit = store_module._insert_close_audit
         def fail_audit(*args):
             raise sqlite3.OperationalError("fixture close-audit write failed")
         monkeypatch.setattr(store_module, "_insert_close_audit", fail_audit)
@@ -877,6 +882,17 @@ def test_fd_custody_and_close_audit_roll_back_with_failed_write(monkeypatch):
         after = await env.store.submit(lambda conn: copy.deepcopy(_state_conn(conn)))
         assert after == before
         assert await env.store.latest_close_audit(HOST + ":target") is None
+        monkeypatch.setattr(store_module, "_insert_close_audit", original_audit)
+        closed = await env.store.mark_closed(HOST, "target", closed_at="2026-12-19T16:00:00Z",
+            pane_status="pane_dead", expected_generation=generation, close_kind="manager_close", reason=REASON,
+            attribution={"actor_kind": "front_desk", "closed_by": FD, "auth_kind": "token_verified",
+                         "request_id": "successful-close"})
+        assert closed["status"] == "closed"
+        final = await env.store.submit(lambda conn: copy.deepcopy(_state_conn(conn)))
+        debts = list(final["_lead_dispositions"]["owed"].values())
+        debt, = [e for e in debts if e["closing_stream_id"] == HOST + ":target"
+                 and e["session_generation"] == generation]
+        assert debt["front_desk_owned"] is True
         assert auth["session_generation"]
     scenario(run)
 
