@@ -214,3 +214,82 @@ def test_real_isolated_tmux_enter_finishes_before_recovery_barrier(tmp_path):
             proc.wait(timeout=3)
         proc.stderr.close()
         subprocess.run([tmux, "-L", socket, "kill-server"], capture_output=True)
+
+
+def test_queued_tmux_input_does_not_arrive_after_guarded_client_dies(tmp_path):
+    """The receiver, not terminal echo, decides whether Enter arrived."""
+    import shlex
+
+    tmux = shutil.which("tmux")
+    if not tmux:
+        pytest.skip("tmux unavailable")
+    socket = "threads-queue-" + uuid.uuid4().hex[:12]
+    signal_name = "threads-gate-" + uuid.uuid4().hex[:12]
+    ready, ack = tmp_path / "queued", tmp_path / "receiver-ack"
+    receiver = ("import pathlib,sys; line=sys.stdin.readline(); "
+                "pathlib.Path(sys.argv[1]).write_text(line)")
+    subprocess.run([tmux, "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "target",
+                    sys.executable, "-u", "-c", receiver, str(ack)], check=True, capture_output=True)
+    guard = Path(__file__).resolve().parents[1] / "thread_public_send_guard.py"
+    claim = {"stream_id": "localhost:lead", "request_id": "server-queue"}
+    proc = None
+    try:
+        async def prove():
+            nonlocal proc
+            async with local_barrier(tmp_path / "sessions.db", claim) as fd:
+                args = [sys.executable, str(guard), str(fd), "0.8", tmux, "-L", socket,
+                        "run-shell", "touch " + shlex.quote(str(ready)), ";",
+                        "wait-for", signal_name, ";", "send-keys", "-t", "=target:", "-l", "late-input", ";",
+                        "send-keys", "-t", "=target:", "Enter"]
+                proc = subprocess.Popen(args, pass_fds=(fd,), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + 3
+                while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                assert ready.exists(), "tmux never queued the controlled server command"
+            await asyncio.to_thread(proc.wait, 3)
+            assert proc.returncode == 124, "guard did not terminate the blocked client"
+            async with local_barrier(tmp_path / "sessions.db", claim, create=False, timeout=3):
+                subprocess.run([tmux, "-L", socket, "wait-for", "-S", signal_name], check=True, capture_output=True)
+                await asyncio.sleep(0.3)
+                assert not ack.exists(), "tmux server delivered input after the lock was released"
+                subprocess.run([tmux, "-L", socket, "send-keys", "-t", "=target:", "-l", "control"], check=True, capture_output=True)
+                subprocess.run([tmux, "-L", socket, "send-keys", "-t", "=target:", "Enter"], check=True, capture_output=True)
+                deadline = time.monotonic() + 3
+                while not ack.exists() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                assert ack.read_text() == "control\n", "receiver did not acknowledge the control input"
+        asyncio.run(prove())
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+            proc.stderr.close()
+        subprocess.run([tmux, "-L", socket, "kill-server"], capture_output=True)
+
+
+def test_crashed_body_does_not_contaminate_next_submission(tmp_path):
+    """A receiver must never read a canceled body's bytes as a later input."""
+    tmux = shutil.which("tmux")
+    if not tmux:
+        pytest.skip("tmux unavailable")
+    socket = "threads-draft-" + uuid.uuid4().hex[:12]
+    ack = tmp_path / "receiver-ack"
+    receiver = ("import pathlib,sys; line=sys.stdin.readline(); "
+                "pathlib.Path(sys.argv[1]).write_text(line)")
+    subprocess.run([tmux, "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "target",
+                    sys.executable, "-u", "-c", receiver, str(ack)], check=True, capture_output=True)
+    try:
+        # Model a successful physical body write followed by sender death before
+        # Enter. The app's line discipline may retain the body after quiescence.
+        subprocess.run([tmux, "-L", socket, "set-buffer", "-b", "draft", "abandoned"], check=True, capture_output=True)
+        subprocess.run([tmux, "-L", socket, "paste-buffer", "-b", "draft", "-t", "=target:", "-d", "-p"],
+                       check=True, capture_output=True)
+        subprocess.run([tmux, "-L", socket, "send-keys", "-t", "=target:", "-l", "control"], check=True, capture_output=True)
+        subprocess.run([tmux, "-L", socket, "send-keys", "-t", "=target:", "Enter"], check=True, capture_output=True)
+        deadline = time.monotonic() + 3
+        while not ack.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ack.read_text() == "control\n", "a later input submitted the abandoned draft"
+    finally:
+        subprocess.run([tmux, "-L", socket, "kill-server"], capture_output=True)

@@ -76,7 +76,7 @@ def test_reservation_is_immutable_and_rejects_stale_lead(tmp_path):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("change", ["lead_cleared", "parked", "filing_paused", "lead_restarted"])
+@pytest.mark.parametrize("change", ["lead_cleared", "parked", "filing_paused", "lead_restarted", "kind_disabled"])
 def test_interrupted_reservation_reconciles_without_resend_after_state_change(tmp_path, change):
     import thread_public_append
     import thread_tags as tags
@@ -100,6 +100,8 @@ def test_interrupted_reservation_reconciles_without_resend_after_state_change(tm
                           expected_revision=view["revision"], due_at="2099-01-01T00:00:00Z")
         elif change == "filing_paused":
             await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        elif change == "kind_disabled":
+            await ledger.request("setting.set", {"name": tags.KINDS, "value": "goal,lane"}, OPERATOR)
         else:
             def replace_generation(conn):
                 with conn:
@@ -399,7 +401,38 @@ def test_private_tag_added_after_check_prevents_input(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("change", ["close", "provider", "generation", "retire", "transfer", "attempt"])
+def test_thread_kind_disabled_after_check_prevents_input(tmp_path, monkeypatch):
+    import thread_public_append
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "race-kind", "expected_lead": view["lead"], "input": "Follow up"}
+        checked = {"value": False, "changed": False}
+        allowed, read = thread_public_append.delivery_allowed, h.store.read_feature
+        def note_allowed(conn, instance, claim):
+            result = allowed(conn, instance, claim)
+            checked["value"] = result
+            return result
+        async def disable_after_check(fn, *args, **kwargs):
+            result = await read(fn, *args, **kwargs)
+            if checked["value"] and not checked["changed"]:
+                checked["changed"] = True
+                await ledger.request("setting.set", {"name": tags.KINDS, "value": "goal,lane"}, OPERATOR)
+            return result
+        monkeypatch.setattr(thread_public_append, "delivery_allowed", note_allowed)
+        monkeypatch.setattr(h.store, "read_feature", disable_after_check)
+        await ledger.request("thread.append", args, OPERATOR)
+        assert checked["changed"]
+        assert h.inputs_at(SEAT_B) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("change", ["close", "provider", "generation", "retire", "transfer", "attempt", "attempt_bad", "lead_row"])
 def test_live_lead_close_cannot_race_physical_input(tmp_path, monkeypatch, change):
     import sqlite3
 
@@ -426,10 +459,12 @@ def test_live_lead_close_cannot_race_physical_input(tmp_path, monkeypatch, chang
                         conn.execute("INSERT INTO v2_host_transfer_retirements VALUES (?,?,?,?)", (SEAT_B, h.gen[SEAT_B], 'retire', 1))
                     elif change == "transfer":
                         conn.execute("INSERT INTO v2_host_transfer_seats (command_id,source,source_generation,target) VALUES (?,?,?,?)", ('transfer', SEAT_B, h.gen[SEAT_B], 'other:seat'))
-                    else:
+                    elif change in {"attempt", "attempt_bad"}:
                         import json
-                        data = json.dumps({"state": "failed", "seats": [{"target": SEAT_B, "target_generation": h.gen[SEAT_B]}]})
+                        data = ("{" if change == "attempt_bad" else json.dumps({"state": "failed", "seats": [{"target": SEAT_B, "target_generation": h.gen[SEAT_B]}]}))
                         conn.execute("INSERT INTO v2_host_transfer_attempts VALUES (?,?,?,?)", ('transfer', 1, 'attempt', data))
+                    else:
+                        conn.execute("UPDATE v2_thread_lead_events SET lead_generation='different' WHERE sequence=(SELECT max(sequence) FROM v2_thread_events WHERE thread_id=? AND operation='lead_set')", (identity,))
             try:
                 await h.store.submit(mutate)
                 observed["committed"] = True

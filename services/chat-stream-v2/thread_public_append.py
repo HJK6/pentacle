@@ -57,6 +57,9 @@ def initialize(conn):
         "event_insert": ("INSERT", "v2_thread_events", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=NEW.thread_id)"),
         "event_update": ("UPDATE", "v2_thread_events", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id IN (OLD.thread_id,NEW.thread_id))"),
         "event_delete": ("DELETE", "v2_thread_events", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=OLD.thread_id)"),
+        "lead_insert": ("INSERT", "v2_thread_lead_events", "EXISTS(SELECT 1 FROM v2_thread_events e JOIN v2_thread_public_send_fences f ON f.thread_id=e.thread_id WHERE e.sequence=NEW.sequence)"),
+        "lead_update": ("UPDATE", "v2_thread_lead_events", "EXISTS(SELECT 1 FROM v2_thread_events e JOIN v2_thread_public_send_fences f ON f.thread_id=e.thread_id WHERE e.sequence IN (OLD.sequence,NEW.sequence))"),
+        "lead_delete": ("DELETE", "v2_thread_lead_events", "EXISTS(SELECT 1 FROM v2_thread_events e JOIN v2_thread_public_send_fences f ON f.thread_id=e.thread_id WHERE e.sequence=OLD.sequence)"),
         "thread_update": ("UPDATE", "v2_threads", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id IN (OLD.thread_id,NEW.thread_id))"),
         "thread_delete": ("DELETE", "v2_threads", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=OLD.thread_id)"),
         "merge_insert": ("INSERT", "v2_thread_lifecycle_events", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=NEW.survivor_id)"),
@@ -89,6 +92,23 @@ def initialize(conn):
         "setting_update": ("UPDATE", "kv", "OLD.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences)"),
         "setting_delete": ("DELETE", "kv", "OLD.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences)"),
     }
+    # authority_state reads every historical attempt. A malformed record can
+    # make that check fail for any lead, so it must not appear mid-send.
+    def unsafe_attempt(row):
+        return f"""EXISTS(SELECT 1 FROM v2_thread_public_send_fences) AND
+            CASE WHEN json_valid({row}.data) THEN
+              CASE WHEN json_type({row}.data,'$.state')='text'
+                         AND json_type({row}.data,'$.seats')='array' THEN
+                EXISTS(SELECT 1 FROM json_each({row}.data,'$.seats') s WHERE
+                  CASE WHEN json_valid(s.value) THEN
+                    coalesce(json_type(s.value,'$.target')!='text',1) OR
+                    coalesce(json_type(s.value,'$.target_generation') NOT IN ('text','null'),1)
+                  ELSE 1 END)
+              ELSE 1 END
+            ELSE 1 END"""
+    for name, row in (("transfer_attempt_insert", "NEW"), ("transfer_attempt_update", "NEW")):
+        operation, table, predicate = predicates[name]
+        predicates[name] = (operation, table, f"({predicate}) OR ({unsafe_attempt(row)})")
     for name, (operation, table, predicate) in predicates.items():
         conn.execute(f"""CREATE TRIGGER IF NOT EXISTS v2_public_send_fence_{name} BEFORE {operation} ON {table}
             WHEN {predicate} BEGIN SELECT RAISE(ABORT,'thread_public_append_inflight'); END""")
@@ -173,7 +193,6 @@ def reserve(conn, ledger, args, auth, *, is_standing=None):
     identity = args.get("thread_id")
     if not isinstance(identity, str):
         raise ValueError("thread_not_found")
-    thread_registry.require_enabled(conn)
     sources = ordinary_sources(conn, ledger, identity)
     # A future standing integration must install its authoritative classifier;
     # unknown or unavailable results must never be read as ordinary.
@@ -201,12 +220,14 @@ def reserve(conn, ledger, args, auth, *, is_standing=None):
         history = tags.receipt_rows(conn, key, prior["lead_stream_id"]).fetchall()
         if ((not prior["send_attempted"] and not history) or _definitely_not_started(conn, prior, history)):
             current = thread_registry._show(conn, ledger.composite_stream, identity)
-            if (current["state"] == "open" and current.get("merged_into") is None
+            if ("thread" in tags.routing_kinds(conn)
+                    and current["state"] == "open" and current.get("merged_into") is None
                     and thread_leads.lead_may_read(conn, prior["lead_stream_id"], prior["lead_generation"], identity)
                     and (_seat_conn(conn, prior["lead_stream_id"]) or {}).get("provider") in {"codex", "claude"}
                     and tags.setting(conn, tags.FILING) == "on"):
                 return dict(prior) | {"reconcile_only": False, "state": status["state"]}
         return dict(prior) | {"reconcile_only": True, "state": status["state"], **({"reply": status["reply"]} if "reply" in status else {})}
+    thread_registry.require_enabled(conn)
     current = thread_registry._show(conn, ledger.composite_stream, identity)
     if current["state"] != "open" or current.get("merged_into") is not None:
         raise ValueError("thread_transition_invalid")
@@ -282,6 +303,7 @@ def delivery_allowed(conn, ledger, claim):
             claim["thread_id"], claim["stream_id"], claim["generation"]):
         return False
     try:
+        thread_registry.require_enabled(conn)
         sources = ordinary_sources(conn, ledger, row["thread_id"])
         checker = getattr(ledger, "public_append_standing_checker", None)
         if checker is not None and any(checker(conn, source) is not False for source in sources):
