@@ -125,3 +125,60 @@ def test_dead_successor_on_a_handoff_names_the_release_owner(env, capsys):
     assert cli.spawn(_args(account="first")) == 1
     err = capsys.readouterr().err
     assert "release owner" in err and "new --idempotency-key" not in err
+
+
+def test_two_seats_sending_the_same_handoff_get_different_keys(env, monkeypatch):
+    config, sent, replies = env
+    assert cli.spawn(_args(account="a")) == 0
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "node-b:other")
+    monkeypatch.setattr(cli, "_handoff_source_row", lambda *_a, **_k: {
+        "stream_id": "node-b:other", "provider": "claude", "effective_model": "claude-opus-5-5",
+        "effective_effort": "high", "role": "lead"})
+    assert cli.spawn(_args(account="a")) == 0
+    assert sent[0]["idempotency_key"] != sent[1]["idempotency_key"]
+
+
+def test_fresh_request_id_on_an_unchanged_retry_replays_the_stored_key(env, monkeypatch):
+    config, sent, replies = env
+    replies.append({"type": "spawn.ok", "state": "starting", "stream_id": "node-b:new"})
+    assert cli.spawn(_args(account="a")) == 0
+
+    def no_snapshot(*_a, **_k):
+        raise AssertionError("an unchanged retry must not read the fleet snapshot")
+
+    monkeypatch.setattr(cli, "_handoff_source_row", no_snapshot)
+    assert cli.spawn(_args(account="a", request_id="wrapper-2")) == 0
+    first, retry = sent
+    assert retry["request_id"] == "wrapper-2"
+    assert {k: v for k, v in retry.items() if k != "request_id"} == {k: v for k, v in first.items() if k != "request_id"}
+
+
+def test_any_definitive_refusal_of_a_changed_request_restores_the_cache(env):
+    config, sent, replies = env
+    replies.extend([{"type": "spawn.ok", "state": "starting", "stream_id": "node-b:new"},
+                    {"type": "spawn.error", "ok": False, "error_code": "actor_generation_changed"}])
+    assert cli.spawn(_args(account="first")) == 0
+    before = _cached(config)
+    assert cli.spawn(_args(account="other")) == 1
+    assert _cached(config) == before
+    assert cli.spawn(_args(account="first")) == 0
+    assert sent[2]["idempotency_key"] == sent[0]["idempotency_key"]
+
+
+def test_restore_keeps_a_newer_entry(env, monkeypatch):
+    config, sent, replies = env
+    replies.append(REFUSED)
+    assert cli.spawn(_args(account="first")) == 1
+    newer = {"source_stream_id": "node-b:old", "intent": "newer",
+             "payload": {"handoff_from_stream_id": "node-b:old", "idempotency_key": "newer-key"}}
+    real = cli.spawn_once
+
+    async def racing(config_, payload, timeout):
+        reply = await real(config_, payload, timeout)
+        cli._write_handoff_entry(config, "node-b:old", newer)  # another invocation wrote meanwhile
+        return {"type": "spawn.error", "ok": False, "error_code": "actor_generation_changed",
+                "request_id": payload["request_id"]}
+
+    monkeypatch.setattr(cli, "spawn_once", racing)
+    assert cli.spawn(_args(account="other")) == 1
+    assert _cached(config) == newer

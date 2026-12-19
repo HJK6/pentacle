@@ -77,6 +77,41 @@ def _legacy_full_replay_contract(request, monkeypatch):
         monkeypatch.setenv("PENTACLE_INGEST_FORCE_FULL_REPLAY", "1")
 
 
+@pytest.fixture(autouse=True)
+def _direct_handoff_finish_starts_after_claim(request, monkeypatch):
+    """Direct `_finish_handoff` calls first reserve the successor, as the claim does.
+
+    In the daemon only a handoff spawn reaches `_finish_handoff`, after its
+    claim reserved that successor. These custody tests open both seats by hand.
+    """
+    if request.module.__name__.rsplit(".", 1)[-1] not in {
+        "test_assistant_question_handoff", "test_handoff_custody",
+        "test_handoff_prompt_continuity", "test_handoff_wake_custody",
+    }:
+        return
+    from spawnctl import SpawnCtl
+
+    finish = SpawnCtl._finish_handoff
+
+    async def reserved(self, msg, successor_stream_id):
+        source = str(msg.get("handoff_from_stream_id") or "")
+
+        def reserve(conn):
+            generation = {(host, name): gen for host, name, gen in conn.execute(
+                "SELECT host, session_name, generation FROM v2_session_generations")}
+            succ_host, _, succ_name = successor_stream_id.partition(":")
+            with conn:
+                conn.execute("INSERT OR IGNORE INTO v2_handoff_successors VALUES (?, ?, ?, ?, ?, '', '', 0)",
+                             (source, generation.get(tuple(source.split(":", 1)), ""), succ_host, succ_name,
+                              generation.get((succ_host, succ_name), "")))
+
+        if ":" in source:
+            await self.store.submit(reserve)
+        return await finish(self, msg, successor_stream_id)
+
+    monkeypatch.setattr(SpawnCtl, "_finish_handoff", reserved)
+
+
 @pytest.fixture
 def ruling_spec_root(tmp_path, monkeypatch):
     """Ruling tests commission readable canonical work, without host memory."""

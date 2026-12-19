@@ -170,6 +170,7 @@
   "store:Store.lifecycle_authority_activate": "core",
   "store:Store.lifecycle_authority_audit_rows": "core",
   "store:Store.handoff_custody_move": "core",
+  "store:Store.handoff_successor": "core",
   "store:Store.lifecycle_authority_carry_on_handoff": "core",
   "store:Store.lifecycle_authority_current": "core",
   "store:Store.lifecycle_authority_effective": "core",

@@ -1083,8 +1083,8 @@ def _stored_handoff_request(config, source_stream_id: str, explicit_key: str | N
     return payload
 
 
-# Refusals of a corrected handoff that leave the cached request as it was.
-_HANDOFF_CACHE_KEEPING_REFUSALS = frozenset({"handoff_replacement_unproved", "idempotency_key_conflict"})
+# Handoff refusals that leave this seat open for the release owner.
+_HANDOFF_ESCALATION_REFUSALS = frozenset({"handoff_replacement_unproved", "idempotency_key_conflict"})
 
 
 def _handoff_source_row(config, stream_id: str, *, timeout: float) -> dict[str, object]:
@@ -1175,6 +1175,9 @@ def _derive_default_idempotency_key(
         "lane_id": payload.get("lane_id"),
         "provision_only": payload.get("provision_only", False),
     }
+    if payload.get("handoff_from_stream_id"):
+        # Two seats sending the same handoff must not share a key.
+        canonical["handoff_from_stream_id"] = payload["handoff_from_stream_id"]
     if payload.get("provider") == "codex" and payload.get("resume_session_id"):
         canonical["resume_session_id"] = payload["resume_session_id"]
         canonical["account"] = payload.get("account")
@@ -1305,13 +1308,14 @@ def spawn(args: argparse.Namespace) -> int:
     if stored_entry is not None:
         stored_payload = stored_entry["payload"]
         stored_key = stored_payload["idempotency_key"]
-        # An explicit --request-id is also the key when no --idempotency-key is given.
-        explicit_key = getattr(args, "idempotency_key", None) or getattr(args, "request_id", None)
+        given_key = getattr(args, "idempotency_key", None)
         # An entry from an older client has no intent and replays as before.
         unchanged = stored_entry.get("intent") in (None, handoff_intent)
-        if explicit_key in (None, stored_key) and unchanged:
+        if unchanged and given_key in (None, stored_key):
+            # A fresh --request-id is only a new transport id for the same request.
             stored_handoff = stored_payload
-        elif explicit_key == stored_key:
+        elif given_key == stored_key or (given_key is None and getattr(args, "request_id", None) == stored_key):
+            # An explicit --request-id is also the key when no --idempotency-key is given.
             print(f"agent-orch spawn: idempotency_key_conflict: key {stored_key} is bound to a different "
                   "handoff request; omit --idempotency-key and --request-id to send the changed request", file=sys.stderr)
             return 1
@@ -1580,12 +1584,14 @@ def spawn(args: argparse.Namespace) -> int:
         # The derived key omits some fields, such as the account.
         payload["idempotency_key"] = hashlib.sha256(
             f"{payload['idempotency_key']}:{handoff_intent}".encode("utf-8")).hexdigest()[:32]
+    written_entry = None
     # Print the key BEFORE the RPC: a caller interrupted before the reply still
     # sees it on stderr and can retry (same key), `spawn status <key>`, or
     # `spawn cancel <key>`.
     print(f"spawn key: {payload['idempotency_key']}", file=sys.stderr)
     if handoff and handoff_from_stream_id:
         _store_handoff_request(config, handoff_from_stream_id, payload, handoff_intent)
+        written_entry = _stored_handoff_entry(config, handoff_from_stream_id)
     try:
         response = asyncio.run(spawn_once(
             config,
@@ -1613,8 +1619,13 @@ def spawn(args: argparse.Namespace) -> int:
             loaded_baseline=loaded_baseline,
         )
     _print_response(_public_session_reply(response))
-    if stored_entry is not None and response.get("error_code") in _HANDOFF_CACHE_KEEPING_REFUSALS:
-        _write_handoff_entry(config, str(handoff_from_stream_id), stored_entry)
+    refused = not spawn_success and response.get("type") != "spawn.indeterminate" and response.get("state") != "starting"
+    if changed_from_key is not None and refused and written_entry is not None:
+        # The changed request did not claim, so the earlier request stays the
+        # one to replay. A newer entry from another invocation is kept.
+        if _stored_handoff_entry(config, str(handoff_from_stream_id)) == written_entry:
+            _write_handoff_entry(config, str(handoff_from_stream_id), stored_entry)
+    if handoff and response.get("error_code") in _HANDOFF_ESCALATION_REFUSALS:
         print(f"agent-orch spawn: {response.get('error_code')}: this seat stays open on its current account. "
               f"{response.get('next_action') or 'Escalate to the release owner; do not retry with a new key.'}",
               file=sys.stderr)
