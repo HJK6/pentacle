@@ -658,6 +658,7 @@ class ThreadLedger:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
                 thread_registry.initialize(conn)
+                organization.initialize(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
                 thread_reply_duty.initialize(conn)
@@ -813,6 +814,7 @@ class ThreadLedger:
                     for item in result.get("threads", [result]):
                         item["filing"] = organization.filing(conn, item["thread_id"])
                         if role == "operator" and action == "thread.show":
+                            item["question_context"] = organization.question_context(conn, item["thread_id"])
                             item["waiting_for_operator"] = organization.waiting(
                                 conn, item["thread_id"], self.questions_path)
                 return result
@@ -865,6 +867,10 @@ class ThreadLedger:
                                          origin="correction", actor=actor, generation=generation,
                                          none_reason=none_reason,
                                          before_change=sync_pending_correction_conn if sync else None)
+                if "context" in args:
+                    if action != "tag.add":
+                        raise ValueError("thread_question_context_invalid")
+                    organization.link_context(conn, row, args["context"], self.composite_stream, self.questions_path)
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")

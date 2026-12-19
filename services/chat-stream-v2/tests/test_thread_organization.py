@@ -12,7 +12,9 @@ SECOND = "wl-secondary"
 
 def lanes(conn):
     seed_brief(conn)
+    from _shared.lane_hues import LANE_HUE_KEYS
     with conn:
+        conn.execute("UPDATE v2_assistant_composite_lanes SET hue=? WHERE lane_id=?", (LANE_HUE_KEYS[2], LANE))
         conn.execute("""INSERT INTO v2_assistant_composite_lanes
             (lane_id,stream_id,phase,title,work_state,created_at,updated_at)
             VALUES (?,?,'execution','Secondary','active','2026-01-01','2026-01-01')""", (SECOND, ASSISTANT))
@@ -28,7 +30,8 @@ def test_lane_filing_replay_override_and_history(tmp_path):
         assert initial["filing"]["color_key"] == "gray"
         args = dict(home_lane=LANE, linked_lanes=[SECOND], goal=GOAL, expected_filing=0)
         filed = await command(h, "file", tid, caller=auth(h), **args)
-        assert filed["color_key"] == LANE and filed["mark"] == tid
+        from _shared.lane_hues import LANE_HUE_KEYS
+        assert filed["color_key"] == LANE_HUE_KEYS[2] and filed["mark"] == tid
         assert filed["linked_lanes"] == [SECOND] and filed["goal"] == GOAL
         assert await command(h, "file", tid, caller=auth(h), **args) == filed
         with pytest.raises(ValueError, match="thread_filing_stale"):
@@ -68,8 +71,16 @@ def test_question_links_survive_rebuild_and_waiting_is_not_unread(tmp_path):
     async def body(h, db):
         await configure(h)
         tid = await opened(h, "Clarification")
+        await h.route("message-one")
+        await tag(h, "message-one", tid)
+        seed_question(db, "q-prior", producer=ROOT, state="answered", answer={"text": "Approved"})
+        await h.ledger.request("tag.add", {"subject": "question:q-prior", "tag": "thread:" + tid}, OPERATOR)
         seed_question(db, "q-example", producer=ROOT)
-        await h.ledger.request("tag.add", {"subject": "question:q-example",
+        context = {"input_id": "message-one", "prior_question_id": "q-prior"}
+        with pytest.raises(ValueError, match="thread_question_context_invalid"):
+            await h.ledger.request("tag.add", {"subject": "question:q-example", "tag": "thread:" + tid,
+                                               "context": {"input_id": "unrelated"}}, OPERATOR)
+        await h.ledger.request("tag.add", {"subject": "question:q-example", "context": context,
                                          "tag": "thread:" + tid}, OPERATOR)
         show = await command(h, "show", tid, include_context=True)
         assert show["waiting_for_operator"] == ["q-example"]
@@ -77,7 +88,9 @@ def test_question_links_survive_rebuild_and_waiting_is_not_unread(tmp_path):
         from test_thread_filing import set_stored_answer
         set_stored_answer(db, "q-example", {"text": "Proceed"})
         await h.ledger.request("rebuild", {}, OPERATOR)
-        assert (await command(h, "show", tid, include_context=True))["waiting_for_operator"] == []
+        after = await command(h, "show", tid, include_context=True)
+        assert after["waiting_for_operator"] == []
+        assert after["question_context"] == {"q-example": context}
         assert any(r["subject_id"] == "q-example" for r in await timeline(h, tid))
     run_with_questions(tmp_path, body)
 

@@ -2,6 +2,7 @@
 
 import json
 
+from _shared.lane_hues import resolve_hue
 from store_routing import _member_finalized_conn
 import thread_registry as registry
 import thread_tags as tags
@@ -12,10 +13,12 @@ def filing(conn, identity):
         WHERE thread_id=? AND operation='filed' ORDER BY sequence DESC LIMIT 1""", (identity,)).fetchone()
     targets = tags.live_tags(conn, ("thread_event", "", str(row[0]))) if row else ()
     lanes = [key for kind, key in targets if kind == "lane"]
+    hue = conn.execute("SELECT hue FROM v2_assistant_composite_lanes WHERE lane_id=?",
+                       (lanes[0],)).fetchone() if lanes else None
     return {"sequence": row[0] if row else 0, "home_lane": lanes[0] if lanes else None,
             "linked_lanes": lanes[1:], "goal": next((key for kind, key in targets if kind == "goal"), None),
             "operator_override": bool(row and row[1] is None),
-            "color_key": lanes[0] if lanes else "gray", "mark": identity}
+            "color_key": (resolve_hue(hue[0]) if hue else None) or "gray", "mark": identity}
 
 
 def file_thread(conn, stream, args, actor, generation):
@@ -56,6 +59,50 @@ def file_thread(conn, stream, args, actor, generation):
         targets.append(("goal", goal))
     tags.add_tags(conn, entry, targets, origin="thread.file", actor=actor, generation=generation)
     return filing(conn, identity)
+
+
+def initialize(conn):
+    # Link to the tag episode, so a later correction cannot revive old context.
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_question_context (
+        tag_id INTEGER PRIMARY KEY REFERENCES v2_thread_tags(id),
+        input_id TEXT NOT NULL, prior_question_id TEXT, change_id TEXT)""")
+
+
+def link_context(conn, episode, context, stream, path):
+    """Store references only. All endpoints must already be on this thread."""
+    invalid = ValueError("thread_question_context_invalid")
+    if (episode["subject_kind"] != "question" or episode["target_kind"] != "thread"
+            or not isinstance(context, dict) or not context.get("input_id")
+            or context.keys() - {"input_id", "prior_question_id", "change_id"}):
+        raise invalid
+    target = ("thread", episode["target_id"])
+    for key, value in context.items():
+        if not isinstance(value, str) or not value:
+            raise invalid
+        if key == "prior_question_id":
+            with tags.open_questions(path) as db:
+                prior = tags.question_row(db, value)
+                if value == episode["subject_id"] or not tags.answer_entry(prior):
+                    raise invalid
+            subject = ("question", "", value)
+        else:
+            subject = ("operator_message", stream, value)
+        if target not in tags.live_tags(conn, subject):
+            raise invalid
+    values = (episode["id"], context["input_id"], context.get("prior_question_id"), context.get("change_id"))
+    existing = conn.execute("SELECT * FROM v2_thread_question_context WHERE tag_id=?", values[:1]).fetchone()
+    if existing and tuple(existing) != values:
+        raise ValueError("thread_question_context_conflict")
+    if not existing:
+        conn.execute("INSERT INTO v2_thread_question_context VALUES (?,?,?,?)", values)
+
+
+def question_context(conn, identity):
+    rows = conn.execute("""SELECT t.subject_id,c.input_id,c.prior_question_id,c.change_id
+        FROM v2_thread_tags t JOIN v2_thread_question_context c ON c.tag_id=t.id
+        WHERE t.target_kind='thread' AND t.target_id=? AND t.retired_at IS NULL""", (identity,))
+    return {r["subject_id"]: {key: r[key] for key in ("input_id", "prior_question_id", "change_id")
+                              if r[key] is not None} for r in rows}
 
 
 def linked_questions(conn, identity):
