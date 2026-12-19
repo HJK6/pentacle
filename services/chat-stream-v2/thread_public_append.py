@@ -11,6 +11,7 @@ import thread_direct
 import thread_leads
 import thread_registry
 import thread_tags as tags
+from store_assistant_binding import _seat_conn
 
 
 def initialize(conn):
@@ -39,7 +40,12 @@ def initialize(conn):
         stream_id TEXT NOT NULL)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_public_send_fences (
         request_id TEXT NOT NULL REFERENCES v2_thread_public_appends(request_id),
-        thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id), PRIMARY KEY(request_id,thread_id))""")
+        thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
+        lock_device INTEGER NOT NULL, lock_inode INTEGER NOT NULL, PRIMARY KEY(request_id,thread_id))""")
+    fence_columns = {row["name"] for row in conn.execute("PRAGMA table_info(v2_thread_public_send_fences)")}
+    for column in ("lock_device", "lock_inode"):
+        if column not in fence_columns:
+            conn.execute(f"ALTER TABLE v2_thread_public_send_fences ADD COLUMN {column} INTEGER")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_public_send_fence_thread ON v2_thread_public_send_fences(thread_id)")
     # Every eligibility mutation uses the same database. Durable fences make
     # the writer recheck and the native input one protected interval. A crash
@@ -59,6 +65,9 @@ def initialize(conn):
         "direct_insert": ("INSERT", "v2_thread_direct_starts", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=NEW.thread_id)"),
         "direct_update": ("UPDATE", "v2_thread_direct_starts", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id IN (OLD.thread_id,NEW.thread_id))"),
         "direct_delete": ("DELETE", "v2_thread_direct_starts", "EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=OLD.thread_id)"),
+        "attempt_insert": ("INSERT", "v2_thread_direct_attempts", "EXISTS(SELECT 1 FROM v2_thread_tags t JOIN v2_thread_public_send_fences f ON f.thread_id=t.target_id WHERE t.target_kind='thread' AND t.retired_at IS NULL AND t.subject_stream=NEW.stream_id)"),
+        "attempt_update": ("UPDATE", "v2_thread_direct_attempts", "EXISTS(SELECT 1 FROM v2_thread_tags t JOIN v2_thread_public_send_fences f ON f.thread_id=t.target_id WHERE t.target_kind='thread' AND t.retired_at IS NULL AND t.subject_stream IN (OLD.stream_id,NEW.stream_id))"),
+        "attempt_delete": ("DELETE", "v2_thread_direct_attempts", "EXISTS(SELECT 1 FROM v2_thread_tags t JOIN v2_thread_public_send_fences f ON f.thread_id=t.target_id WHERE t.target_kind='thread' AND t.retired_at IS NULL AND t.subject_stream=OLD.stream_id)"),
         "setting_insert": ("INSERT", "kv", "NEW.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences)"),
         "setting_update": ("UPDATE", "kv", "OLD.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences)"),
         "setting_delete": ("DELETE", "kv", "OLD.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences)"),
@@ -113,6 +122,32 @@ def ordinary_sources(conn, ledger, identity):
     return sources
 
 
+def _definitely_not_started(conn, reservation, receipts):
+    """Only fully witnessed pre-input refusals permit another claim."""
+    if not receipts or conn.execute("SELECT 1 FROM v2_thread_public_send_fences WHERE request_id=?",
+                                    (reservation["request_id"],)).fetchone():
+        return False
+    claim = {"thread_id": reservation["thread_id"], "request_id": reservation["request_id"],
+             "stream_id": reservation["lead_stream_id"], "generation": reservation["lead_generation"]}
+    groups = {}
+    try:
+        for row in receipts:
+            meta = json.loads(row["meta_json"] or "{}")
+            if (not row["receipt_id"] or row["actor_trusted"] != 1 or row["actor_stream_id"] != reservation["operator"]
+                    or not isinstance(row["display_text"], str)
+                    or hashlib.sha256(row["display_text"].encode()).hexdigest() != reservation["input_digest"]
+                    or meta.get("_thread_public_append") != claim or row["state"] not in {"accepted", "not_landed"}
+                    or row["delivery"] not in {"accepted", "not_landed"} or row["submission_confirmed"]
+                    or (row["attempts"] is not None and row["attempts"] != 0)
+                    or (meta.get("_input_proof") or {}).get("proof_event_id") is not None):
+                return False
+            groups.setdefault(row["receipt_id"], []).append((row, meta))
+        return all(items[-1][0]["state"] == items[-1][0]["delivery"] == "not_landed"
+                   and items[-1][1].get("pool_input_not_started") is True for items in groups.values())
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def reserve(conn, ledger, args, auth, *, is_standing=None):
     """Reserve the immutable target and payload in the caller's transaction."""
     actor = thread_direct.operator(auth)
@@ -146,10 +181,12 @@ def reserve(conn, ledger, args, auth, *, is_standing=None):
         # No native receipt anywhere means the serialized transport never
         # claimed this key. Resume only after rechecking the original route;
         # any existing claim, including ambiguous or failed proof, reconciles.
-        if not prior["send_attempted"] and not tags.receipt_rows(conn, key, prior["lead_stream_id"]).fetchone():
+        history = tags.receipt_rows(conn, key, prior["lead_stream_id"]).fetchall()
+        if ((not prior["send_attempted"] and not history) or _definitely_not_started(conn, prior, history)):
             current = thread_registry._show(conn, ledger.composite_stream, identity)
             if (current["state"] == "open" and current.get("merged_into") is None
                     and thread_leads.lead_may_read(conn, prior["lead_stream_id"], prior["lead_generation"], identity)
+                    and (_seat_conn(conn, prior["lead_stream_id"]) or {}).get("provider") in {"codex", "claude"}
                     and tags.setting(conn, tags.FILING) == "on"):
                 return dict(prior) | {"reconcile_only": False, "state": status["state"]}
         return dict(prior) | {"reconcile_only": True, "state": status["state"], **({"reply": status["reply"]} if "reply" in status else {})}
@@ -159,6 +196,8 @@ def reserve(conn, ledger, args, auth, *, is_standing=None):
     lead = thread_leads.current_lead(conn, identity)
     if lead is None or args.get("expected_lead") != lead or not thread_leads.seat_active(conn, **lead):
         raise ValueError("thread_public_append_stale_lead")
+    if (_seat_conn(conn, lead["stream_id"]) or {}).get("provider") not in {"codex", "claude"}:
+        raise ValueError("thread_public_append_provider_unsupported")
     if tags.setting(conn, tags.FILING) != "on":
         raise ValueError("thread_public_append_filing_disabled")
     expected = (identity, actor, lead["stream_id"], lead["generation"], digest)
@@ -233,12 +272,13 @@ def delivery_allowed(conn, ledger, claim):
         shown = thread_registry._show(conn, ledger.composite_stream, row["thread_id"])
         return (shown["state"] == "open" and shown.get("merged_into") is None
                 and thread_leads.lead_may_read(conn, claim["stream_id"], claim["generation"], row["thread_id"])
+                and (_seat_conn(conn, claim["stream_id"]) or {}).get("provider") in {"codex", "claude"}
                 and tags.setting(conn, tags.FILING) == "on")
     except Exception:
         return False
 
 
-def acquire_send_fence(conn, ledger, claim):
+def acquire_send_fence(conn, ledger, claim, lock_identity):
     """Atomically recheck eligibility and freeze its database dependencies."""
     if not conn.in_transaction or not delivery_allowed(conn, ledger, claim):
         return False
@@ -246,8 +286,9 @@ def acquire_send_fence(conn, ledger, claim):
         return False  # A previous uncertain attempt needs explicit recovery.
     sources = ordinary_sources(conn, ledger, claim["thread_id"])
     conn.execute("UPDATE v2_thread_public_appends SET send_attempted=1 WHERE request_id=?", (claim["request_id"],))
-    conn.executemany("INSERT INTO v2_thread_public_send_fences(request_id,thread_id) VALUES (?,?)",
-                     ((claim["request_id"], source) for source in sources))
+    conn.executemany("""INSERT INTO v2_thread_public_send_fences
+        (request_id,thread_id,lock_device,lock_inode) VALUES (?,?,?,?)""",
+        ((claim["request_id"], source, *lock_identity) for source in sources))
     return True
 
 
@@ -255,6 +296,42 @@ def release_send_fence(conn, claim):
     if not conn.in_transaction:
         raise ValueError("thread_public_append_fence_invalid")
     conn.execute("DELETE FROM v2_thread_public_send_fences WHERE request_id=?", (claim["request_id"],))
+
+
+async def recover_send_fences(ledger):
+    """Clear abandoned DB fences only after the inherited local lock is free.
+
+    The immutable reservation and native claim remain. Ambiguous input is
+    reconciled, never physically replayed just because the fence was cleared.
+    """
+    from thread_public_transport import local_barrier
+
+    rows = await ledger.store.read_feature(lambda conn: [dict(row) for row in conn.execute("""SELECT
+        p.request_id,p.thread_id,p.lead_stream_id,p.lead_generation,min(f.lock_device) AS lock_device,
+        min(f.lock_inode) AS lock_inode,count(*) AS fence_count,
+        count(f.lock_device) AS device_count,count(f.lock_inode) AS inode_count,
+        count(DISTINCT CAST(f.lock_device AS TEXT)||':'||CAST(f.lock_inode AS TEXT)) AS lock_count
+        FROM v2_thread_public_appends p JOIN v2_thread_public_send_fences f ON f.request_id=p.request_id
+        GROUP BY p.request_id""")])
+    for row in rows:
+        claim = {"request_id": row["request_id"], "thread_id": row["thread_id"],
+                 "stream_id": row["lead_stream_id"], "generation": row["lead_generation"]}
+        if (claim["stream_id"].split(":", 1)[0] != getattr(ledger.server, "local_host", None)
+                or row["lock_device"] is None or row["lock_inode"] is None or row["lock_count"] != 1
+                or row["device_count"] != row["fence_count"] or row["inode_count"] != row["fence_count"]):
+            continue
+        try:
+            async with local_barrier(ledger.store.path, claim, create=False, expected=(row["lock_device"], row["lock_inode"])):
+                def release(conn):
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        release_send_fence(conn, claim)
+                await ledger.write(release)
+                await ledger.store.reconcile_send_receipt(claim["stream_id"], claim["request_id"],
+                                                          original_generation=claim["generation"])
+        except (OSError, ValueError):
+            # Busy/unreadable lock or missing proof is not permission to send.
+            continue
 
 
 def file_receipt(conn, ledger, row, entry):

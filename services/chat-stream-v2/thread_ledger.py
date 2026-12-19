@@ -718,6 +718,8 @@ class ThreadLedger:
             self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
         try:
             await self.write(initialize_tables)
+            if self.server is not None:
+                await thread_public_append.recover_send_fences(self)
             if self.shadow is not None:
                 await self.shadow.start(self)
             # Do not admit newer ledger corrections until pending projections commit.

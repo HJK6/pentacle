@@ -19,7 +19,7 @@ def test_existing_public_thread_append_is_bound_before_filing(tmp_path):
                 "expected_lead": view["lead"], "input": "A follow-up in this thread"}
         first = await ledger.request("thread.append", args, OPERATOR)
         await ledger.request("thread.append", args, OPERATOR)
-        assert h.inputs_at(SEAT_B) == 1
+        assert h.inputs_at(SEAT_B) == 1, await h.store.get_send_receipt(SEAT_B, args["request_id"])
         assert first["thread_id"] == thread_id
         await filing.tick()
         selected = await timeline(h, thread_id, kind="direct_message")
@@ -352,6 +352,49 @@ def test_filing_pause_between_send_check_and_input_prevents_delivery(tmp_path, m
         await ledger.request("thread.append", args, OPERATOR)
         assert checked["paused"]
         assert h.inputs_at(SEAT_B) == 0
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
+        await ledger.request("thread.append", args, OPERATOR)
+        assert h.inputs_at(SEAT_B) == 1, await h.store.get_send_receipt(SEAT_B, args["request_id"])
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_private_tag_added_after_check_prevents_input(tmp_path, monkeypatch):
+    import thread_public_append
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "race-private", "expected_lead": view["lead"], "input": "Follow up"}
+        checked = {"value": False, "changed": False}
+        allowed, read = thread_public_append.delivery_allowed, h.store.read_feature
+
+        def note_allowed(conn, instance, claim):
+            result = allowed(conn, instance, claim)
+            checked["value"] = result
+            return result
+
+        async def add_after_check(fn, *args, **kwargs):
+            result = await read(fn, *args, **kwargs)
+            if checked["value"] and not checked["changed"]:
+                checked["changed"] = True
+                def insert(conn):
+                    with conn:
+                        conn.execute("""INSERT INTO v2_thread_tags(subject_kind,subject_stream,subject_id,
+                            target_kind,target_id,origin,set_by,set_at) VALUES ('direct_message',?,?,'thread',?,'fixture','fixture',?)""",
+                            ("thoth:v2-direct-private", "source", identity, tags.timestamp()))
+                await h.store.submit(insert)
+            return result
+
+        monkeypatch.setattr(thread_public_append, "delivery_allowed", note_allowed)
+        monkeypatch.setattr(h.store, "read_feature", add_after_check)
+        with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+            await ledger.request("thread.append", args, OPERATOR)
+        assert checked["changed"]
+        assert h.inputs_at(SEAT_B) == 0
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -384,6 +427,32 @@ def test_send_fence_releases_writers_after_success(tmp_path):
     _run(tmp_path, journey, front_desk=True)
 
 
+def test_fence_releases_after_input_before_receipt_polling(tmp_path, monkeypatch):
+    import thread_tags as tags
+    from test_thread_direct import install_transcript
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        install_transcript(h, monkeypatch)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "release-before-proof", "expected_lead": view["lead"], "input": "Follow up"}
+        observed = []
+
+        async def proof(*_args, **_kwargs):
+            await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+            observed.append("writer-completed")
+            return False
+
+        monkeypatch.setattr(h.comms, "_submission_evidence", proof)
+        await ledger.request("thread.append", args, OPERATOR)
+        assert observed == ["writer-completed"]
+        assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_crash_holding_fence_recovers_without_stranding_or_double_input(tmp_path, monkeypatch):
     import asyncio
     import thread_tags as tags
@@ -406,11 +475,50 @@ def test_crash_holding_fence_recovers_without_stranding_or_double_input(tmp_path
         # Reinitialization models the new daemon owner after the old sender is
         # gone; it must reconcile any possible input before releasing a fence.
         await ledger.initialize()
-        await ledger.request("thread.append", args, OPERATOR)
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
         await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
-        assert h.inputs_at(SEAT_B) <= 1
+        assert h.inputs_at(SEAT_B) == 0
         assert await h.store.read_feature(lambda c: c.execute(
             "SELECT count(*) FROM v2_thread_public_send_fences WHERE request_id=?", (args["request_id"],)).fetchone()[0]) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeypatch):
+    import asyncio
+    import hashlib
+    import sqlite3
+    from pathlib import Path
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "missing-witness", "expected_lead": view["lead"], "input": "Follow up"}
+        send = h.comms._attempt_send_delivery
+
+        async def crash(_plan):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(h.comms, "_attempt_send_delivery", crash)
+        with pytest.raises(asyncio.CancelledError):
+            await ledger.request("thread.append", args, OPERATOR)
+        monkeypatch.setattr(h.comms, "_attempt_send_delivery", send)
+        name = hashlib.sha256((SEAT_B + "\0" + args["request_id"]).encode()).hexdigest()
+        lock = Path(h.store.path).absolute().parent / "thread-public-transport-locks" / name
+        backup = lock.with_name(lock.name + ".saved")
+        lock.rename(backup)
+        await ledger.initialize()
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
+            await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        assert h.inputs_at(SEAT_B) == 0
+        backup.rename(lock)
+        await ledger.initialize()
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        assert h.inputs_at(SEAT_B) == 0
 
     _run(tmp_path, journey, front_desk=True)
 

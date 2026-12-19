@@ -30,6 +30,8 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
+_PUBLIC_FENCE_RELEASE = ContextVar("thread_public_fence_release", default=None)
+
 import qa_dispatch
 
 import asyncio
@@ -472,14 +474,26 @@ class Comms:
         if ledger is None or not await self.store.read_feature(lambda conn: delivery_allowed(conn, ledger, claim)):
             raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
 
-        def acquire(conn):
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                return acquire_send_fence(conn, ledger, claim)
-
-        async with local_barrier(self.store.path, claim):
+        async with local_barrier(self.store.path, claim) as fd:
+            lock_info = os.fstat(fd)
+            def acquire(conn):
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    return acquire_send_fence(conn, ledger, claim, (lock_info.st_dev, lock_info.st_ino))
             if not await self.store.submit(acquire):
                 raise VerbError("thread_public_append_stale_lead", "Thread input changed before submission", phase="not_started")
+            released = False
+            async def release():
+                nonlocal released
+                if released:
+                    return
+                def write(conn):
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        release_send_fence(conn, claim)
+                await asyncio.shield(self.store.submit(write, settle_on_cancel=True))
+                released = True
+            token = _PUBLIC_FENCE_RELEASE.set(release)
             try:
                 yield
             except BaseException:
@@ -487,11 +501,9 @@ class Comms:
                 # inherited OS lock before clearing the durable DB fence.
                 raise
             else:
-                def release(conn):
-                    with conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        release_send_fence(conn, claim)
-                await asyncio.shield(self.store.submit(release, settle_on_cancel=True))
+                await release()
+            finally:
+                _PUBLIC_FENCE_RELEASE.reset(token)
 
     async def submit_context_compact(
         self, stream_id: str, command: str, *, expected_generation: str,
@@ -2376,6 +2388,8 @@ class Comms:
         host, name = self.sessions.split(target)
         row = self.sessions.get(target) or await self.store.fetch_session(host, name)
         provider = str((row or {}).get("provider") or "")
+        if plan.message.get("_thread_public_delivery") is not None and provider not in {"codex", "claude"}:
+            raise VerbError("thread_public_append_provider_unsupported", "Thread input provider is unsupported", phase="not_started")
         tmux = self.hosts.tmux_for(host) if self.hosts is not None else self.spawnctl.tmux
         entered = False
 
@@ -2431,15 +2445,24 @@ class Comms:
                          if persisted.get("proof_watermark_state") == "reachable"
                          else await self._submission_watermark(target))
         if plan.use_transcript_proof:
+            async def public_paste(on_enter):
+                result = await measure("paste_ms", tmux.paste, name, plan.wire_text, on_enter=on_enter)
+                release = _PUBLIC_FENCE_RELEASE.get()
+                if release is not None:
+                    await release()
+                return result
             confirmed, pane_mode_reason, plan.queued_proof = await self._transcript_submit(
                 target, plan.wire_text, getattr(timing, "started", None),
-                lambda on_enter: measure("paste_ms", tmux.paste, name, plan.wire_text, on_enter=on_enter),
+                public_paste,
                 input_guard(claim=True, recovery_verb="send"),
                 lambda proof: measure("proof_poll_ms", self._submission_evidence, tmux, name, plan.wire_text,
                                       provider, stream_id=target, watermark=watermark, transcript=proof))
             return confirmed, 1, provider, None if confirmed else pane_mode_reason
         async with input_guard(claim=True, recovery_verb="send"):
             pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
+        release = _PUBLIC_FENCE_RELEASE.get()
+        if release is not None:
+            await release()
         confirmed = await measure("proof_poll_ms", self._submission_evidence,
             tmux, name, plan.wire_text, provider, baseline=before,
             stream_id=target, watermark=watermark,

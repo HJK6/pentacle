@@ -14,7 +14,7 @@ import time
 ACTIVE_FD = ContextVar("thread_public_transport_fd", default=None)
 
 
-def _open_lock(store_path, claim):
+def _open_lock(store_path, claim, *, create, expected=None):
     if not isinstance(claim, dict) or not all(isinstance(claim.get(key), str) and claim[key]
                                                for key in ("stream_id", "request_id")):
         raise ValueError("thread_public_append_fence_invalid")
@@ -24,18 +24,22 @@ def _open_lock(store_path, claim):
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("thread_public_append_fence_invalid")
     name = hashlib.sha256((claim["stream_id"] + "\0" + claim["request_id"]).encode()).hexdigest()
-    fd = os.open(base / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
+    fd = os.open(base / name, flags, 0o600)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        os.close(fd)
+        raise ValueError("thread_public_append_fence_invalid")
+    if expected is not None and (info.st_dev, info.st_ino) != expected:
         os.close(fd)
         raise ValueError("thread_public_append_fence_invalid")
     return fd
 
 
 @asynccontextmanager
-async def local_barrier(store_path, claim, *, timeout=12.0):
+async def local_barrier(store_path, claim, *, timeout=12.0, create=True, expected=None):
     """Acquire after every inherited local sender has exited, or fail closed."""
-    fd = _open_lock(store_path, claim)
+    fd = _open_lock(store_path, claim, create=create, expected=expected)
     deadline = time.monotonic() + timeout
     try:
         while True:
