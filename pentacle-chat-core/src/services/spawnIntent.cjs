@@ -33,7 +33,9 @@ function classifySpawnFailure(error) {
   const code = error?.code || error?.error_code || error?.errorCode;
   // Unrecognized errors can come from the transport after admission.
   if (error?.action_committed === true) return 'ambiguous';
-  return ['spawn_refused', 'unsupported_host', 'invalid_provider', 'invalid_model', 'invalid_effort'].includes(code)
+  return ['spawn_refused', 'unsupported_host', 'spawn_provider_unavailable', 'spawn_model_unsupported',
+    'spawn_model_retired', 'spawn_effort_unsupported', 'spawn_pair_unsupported', 'spawn_profile_unknown',
+    'spawn_request_invalid', 'spawn_schema_unsupported', 'spawn_catalog_version_conflict'].includes(code)
     ? 'rejected' : 'ambiguous';
 }
 // Rehydrate the original private draft. Never mint a replacement key on retry.
