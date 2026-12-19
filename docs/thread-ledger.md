@@ -90,11 +90,14 @@ can match a unique native user event to the exact request, physical receipt,
 lead generation and input. A matching late event can settle the original
 request without a resend. A combined or ambiguous event cannot.
 
-A failed staging step leaves no draft. Once recovery verifies that dispatch
-stopped before the body could reach the receiver, a witnessed staging refusal
-allows another attempt with the original request. If a draft is possible,
-normal close and handoff refuse before terminating the receiver. Queued
-operations for other destinations continue to reconcile.
+The service records a durable hold immediately before the first possible
+body write. A staging error or cancellation before that point permits an
+explicit retry with the original request only after recovery confirms the
+sender has stopped and the service has saved a receipt proving input never
+started. Recovery alone never sends a message. Once the hold commits, even
+a timeout or cancellation requires receiver confirmation. Normal close and
+handoff refuse before terminating a held receiver. Queued operations for
+other destinations continue to reconcile.
 
 The eligibility check and physical submission share one protected interval.
 Once dispatch stops, global filing and kind settings remain usable. Other

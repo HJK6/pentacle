@@ -533,7 +533,10 @@ class Tmux:
                 try:
                     await before_body()
                 except BaseException:
-                    await self.run("delete-buffer", "-b", buf)
+                    try:
+                        await self.run("delete-buffer", "-b", buf)
+                    except Exception as cleanup_error:
+                        log.warning("Staged buffer cleanup failed: %s", type(cleanup_error).__name__)
                     raise
             phase = "body_maybe_pasted"
             command = ("paste-buffer", "-b", buf, "-t", _target(name), "-d", "-p")
@@ -561,7 +564,13 @@ class Tmux:
                 on_enter(time.monotonic())
         finally:
             if local_path is not None:
-                await asyncio.to_thread(Path(local_path).unlink, missing_ok=True)
+                primary = sys.exception()
+                try:
+                    await asyncio.to_thread(Path(local_path).unlink, missing_ok=True)
+                except Exception as cleanup_error:
+                    if primary is None:
+                        raise
+                    log.warning("Local paste cleanup failed: %s", type(cleanup_error).__name__)
             elif paste_path is not None and self.ssh_target is not None:
                 cleanup = (
                     f"rm -f -- {shlex.quote(paste_path)}; "

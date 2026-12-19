@@ -589,15 +589,19 @@ def test_crash_holding_fence_recovers_without_stranding_or_double_input(tmp_path
         identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
         view = await command(h, "lead.set", identity, stream=SEAT_B)
         args = {"thread_id": identity, "request_id": "crash-in-fence", "expected_lead": view["lead"], "input": "Follow up"}
-        send = h.comms._attempt_send_delivery
-
         async def crash(_plan):
             raise asyncio.CancelledError()
 
-        monkeypatch.setattr(h.comms, "_attempt_send_delivery", crash)
-        with pytest.raises(asyncio.CancelledError):
-            await ledger.request("thread.append", args, OPERATOR)
-        monkeypatch.setattr(h.comms, "_attempt_send_delivery", send)
+        async def unavailable(*_args, **_kwargs):
+            raise OSError("crash before the cancellation receipt was saved")
+
+        # A crash has no durable pre-body refusal. A graceful cancellation
+        # with a saved receipt is covered by test_receiver_phase_same_key.
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(h.comms, "_attempt_send_delivery", crash)
+            interrupted.setattr(h.comms, "_send_result", unavailable)
+            with pytest.raises(asyncio.CancelledError):
+                await ledger.request("thread.append", args, OPERATOR)
         # Reinitialization models the new daemon owner after the old sender is
         # gone; it must reconcile any possible input before releasing a fence.
         await ledger.initialize()
@@ -631,25 +635,27 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
 
         original_paste = h.tmux.paste
 
+        name = hashlib.sha256((SEAT_B + "\0" + args["request_id"]).encode()).hexdigest()
+        lock = Path(h.store.path).absolute().parent / "thread-public-transport-locks" / name
+        backup = lock.with_name(lock.name + ".saved")
+        from thread_public_transport import dispatch_barrier
         async def crash(*args, **kwargs):
             if armed:
                 await kwargs["before_body"]()
+            # Lose the witness while the sender still owns it, before
+            # asynchronous cancellation settlement can start recovery.
+            lock.rename(backup)
             raise asyncio.CancelledError()
 
         if armed:
             monkeypatch.setattr(h.tmux, "paste", crash)
         else:
             monkeypatch.setattr(h.comms, "_attempt_send_delivery", crash)
-        with pytest.raises(asyncio.CancelledError):
-            await ledger.request("thread.append", args, OPERATOR)
-        monkeypatch.setattr(h.comms, "_attempt_send_delivery", send)
-        monkeypatch.setattr(h.tmux, "paste", original_paste)
-        name = hashlib.sha256((SEAT_B + "\0" + args["request_id"]).encode()).hexdigest()
-        lock = Path(h.store.path).absolute().parent / "thread-public-transport-locks" / name
-        backup = lock.with_name(lock.name + ".saved")
-        from thread_public_transport import dispatch_barrier
         with dispatch_barrier(h.store.path):
-            lock.rename(backup)
+            with pytest.raises(asyncio.CancelledError):
+                await ledger.request("thread.append", args, OPERATOR)
+            monkeypatch.setattr(h.comms, "_attempt_send_delivery", send)
+            monkeypatch.setattr(h.tmux, "paste", original_paste)
             await ledger.initialize()
             with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
                 await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
@@ -676,7 +682,9 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
 
 def test_cancelled_send_recovers_after_busy_witness_without_restart(tmp_path, monkeypatch):
     import asyncio
-    from thread_public_transport import local_barrier
+    import os
+    from test_thread_direct import install_transcript
+    from thread_public_transport import ACTIVE_FDS
 
     async def journey(h):
         ledger, _ = await prepare(h)
@@ -684,23 +692,34 @@ def test_cancelled_send_recovers_after_busy_witness_without_restart(tmp_path, mo
         identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
         view = await command(h, "lead.set", identity, stream=SEAT_B)
         args = {"thread_id": identity, "request_id": "running-recovery", "expected_lead": view["lead"], "input": "Follow up"}
-        claim = {"thread_id": identity, "request_id": args["request_id"], **view["lead"]}
+        inherited = []
+
         async def crash(_plan):
+            # Keep the original witness open without a race against recovery.
+            inherited.append(os.dup(ACTIVE_FDS.get()[0]))
             raise asyncio.CancelledError()
-        monkeypatch.setattr(h.comms, "_attempt_send_delivery", crash)
-        with pytest.raises(asyncio.CancelledError):
-            await ledger.request("thread.append", args, OPERATOR)
-        async with local_barrier(h.store.path, claim, create=False):
+
+        try:
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(h.comms, "_attempt_send_delivery", crash)
+                with pytest.raises(asyncio.CancelledError):
+                    await ledger.request("thread.append", args, OPERATOR)
             await asyncio.sleep(1.2)
             count = await h.store.read_feature(lambda c: c.execute(
                 "SELECT count(*) FROM v2_thread_public_send_fences WHERE request_id=?", (args["request_id"],)).fetchone()[0])
             assert count == 1
+            assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        finally:
+            for fd in inherited:
+                os.close(fd)
         await asyncio.wait_for(ledger._public_fence_recovery_task, timeout=3)
         count = await h.store.read_feature(lambda c: c.execute(
             "SELECT count(*) FROM v2_thread_public_send_fences WHERE request_id=?", (args["request_id"],)).fetchone()[0])
-        assert count == 0
-        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
-        assert h.inputs_at(SEAT_B) == 0
+        assert count == 0 and h.inputs_at(SEAT_B) == 0
+        install_transcript(h, monkeypatch)
+        for _ in range(2):
+            assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+        assert h.inputs_at(SEAT_B) == 1
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -1189,5 +1208,200 @@ def test_receiver_close_serializes_append_until_durable_close(tmp_path, monkeypa
         with pytest.raises(ValueError, match="stale_lead"):
             await sending
         assert h.inputs_at(SEAT_B) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("failure", ["tmux_timeout", "tmux_failed", "io", "cancel", "wrong_phase"])
+@pytest.mark.parametrize("armed", [False, True], ids=["staging", "body"])
+def test_receiver_phase_same_key(tmp_path, monkeypatch, failure, armed):
+    """A raised staging error and an ambiguous write must have opposite retry semantics."""
+    import asyncio
+    import test_send_semantics
+    from sessions import VerbError
+    from store import Store
+    from test_thread_direct import install_transcript
+    from tmux_transport import Tmux
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "phase.db")))
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        transport = Tmux()
+        commands = []
+
+        async def fail(cmd, *options):
+            commands.append(cmd)
+            if cmd == ("paste-buffer" if armed else "load-buffer"):
+                if failure == "cancel":
+                    raise asyncio.CancelledError("phase probe")
+                if failure == "io":
+                    raise OSError("fixture I/O error")
+                if failure == "wrong_phase":
+                    raise VerbError("paste_failed", "fixture", phase="not_started" if armed else "body_maybe_pasted")
+                raise VerbError(failure, "fixture")
+            return 0, "0"
+
+        monkeypatch.setattr(transport, "run", fail)
+        with monkeypatch.context() as stage:
+            stage.setattr(h.tmux, "paste", transport.paste)
+            if failure == "cancel":
+                with pytest.raises(asyncio.CancelledError, match="phase probe"):
+                    await ledger.request("thread.append", args, OPERATOR)
+            else:
+                assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        assert commands.count("paste-buffer") == int(armed)
+        assert "send-keys" not in commands
+        if not armed:
+            await asyncio.wait_for(ledger._public_fence_recovery_task, 4)
+        await ledger.initialize()
+        receipt = await h.store.get_send_receipt(SEAT_B, args["request_id"])
+        assert (receipt["delivery"] == "not_landed") == (not armed)
+        target = (await command(h, "show", args["thread_id"], include_context=True))["append_target"]
+        assert target == (None if armed else args["expected_lead"])
+        install_transcript(h, monkeypatch)
+        for restart in (False, True):
+            if restart:
+                task = ledger._public_fence_recovery_task
+                if task and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                assert h.store.stop()
+                h.store.start()
+                await ledger.initialize()
+            reply = await ledger.request("thread.append", args, OPERATOR)
+            assert reply["state"] == ("unresolved" if armed else "landed")
+            assert h.inputs_at(SEAT_B) == (0 if armed else 1)
+            if armed:
+                assert (await command(h, "show", args["thread_id"], include_context=True))["append_target"] is None
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("cleanup", ["buffer", "file"])
+def test_receiver_arm_cancellation_survives_cleanup_error(tmp_path, monkeypatch, committed, cleanup):
+    import asyncio
+    from sessions import VerbError
+    from test_thread_direct import install_transcript
+    from tmux_transport import Tmux
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        transport = Tmux()
+        commands = []
+
+        async def run(cmd, *options):
+            commands.append(cmd)
+            if cmd == "delete-buffer" and cleanup == "buffer":
+                raise VerbError("tmux_failed", "cleanup failed")
+            return 0, "0"
+
+        async def interrupted(name, text, *, before_body, **options):
+            async def cancel():
+                if committed:
+                    await before_body()
+                raise asyncio.CancelledError("arm cancelled")
+            await transport.paste(name, text, before_body=cancel, **options)
+
+        monkeypatch.setattr(transport, "run", run)
+        with monkeypatch.context() as stage:
+            stage.setattr(h.tmux, "paste", interrupted)
+            if cleanup == "file":
+                import tmux_transport
+                from pathlib import Path
+                path = tmp_path / "fixture-stage"
+                path.touch()
+                stage.setattr(tmux_transport, "_write_local_paste_file", lambda _: str(path))
+                unlink = Path.unlink
+
+                def fail_cleanup(self, **options):
+                    unlink(self, **options)
+                    if self == path:
+                        raise OSError("fixture cleanup failed")
+
+                stage.setattr(Path, "unlink", fail_cleanup)
+            with pytest.raises(asyncio.CancelledError, match="arm cancelled"):
+                await ledger.request("thread.append", args, OPERATOR)
+        assert commands == ["display-message", "load-buffer", "delete-buffer"]
+        await ledger.initialize()
+        install_transcript(h, monkeypatch)
+        result = await ledger.request("thread.append", args, OPERATOR)
+        assert result["state"] == ("unresolved" if committed else "landed")
+        assert h.inputs_at(SEAT_B) == (0 if committed else 1)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_receiver_staging_then_armed_failure_on_one_request(tmp_path, monkeypatch):
+    """The first safe retry must never authorize a second, ambiguous retry."""
+    import asyncio
+    from sessions import VerbError
+    from tmux_transport import Tmux
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        transport = Tmux()
+        commands = []
+
+        async def run(cmd, *options):
+            commands.append(cmd)
+            if cmd == "load-buffer" and commands.count(cmd) == 1:
+                raise VerbError("tmux_timeout", "before arm")
+            if cmd == "paste-buffer":
+                raise VerbError("tmux_timeout", "after arm")
+            return 0, "0"
+
+        monkeypatch.setattr(transport, "run", run)
+        monkeypatch.setattr(h.tmux, "paste", transport.paste)
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        await asyncio.wait_for(ledger._public_fence_recovery_task, 4)
+        assert commands.count("load-buffer") == 1 and "paste-buffer" not in commands
+        first = await h.store.get_send_receipt(SEAT_B, args["request_id"])
+        assert first["delivery"] == "not_landed"
+        for _ in range(3):
+            assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+            await ledger.initialize()
+            assert (await command(h, "show", args["thread_id"], include_context=True))["append_target"] is None
+        assert commands.count("load-buffer") == 2 and commands.count("paste-buffer") == 1
+        assert "send-keys" not in commands
+        second = await h.store.get_send_receipt(SEAT_B, args["request_id"])
+        assert second["receipt_id"] != first["receipt_id"]
+        assert second["delivery"] == "committed_pending_proof"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_receiver_cancel_during_writer_settlement(tmp_path, monkeypatch, commit):
+    """Cancel the waiting task while the writer is deciding the arm transaction."""
+    import asyncio
+    import thread_public_append
+    from test_thread_direct import install_transcript
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        loop = asyncio.get_running_loop()
+        arm = thread_public_append.arm_receiver
+
+        def cancel_at_commit(conn, claim, receipt_id):
+            arm(conn, claim, receipt_id)
+            loop.call_soon_threadsafe(task.cancel)
+            if not commit:
+                raise RuntimeError("rollback before arm commit")
+
+        with monkeypatch.context() as stage:
+            stage.setattr(thread_public_append, "arm_receiver", cancel_at_commit)
+            task = asyncio.create_task(ledger.request("thread.append", args, OPERATOR))
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert h.inputs_at(SEAT_B) == 0
+        await ledger.initialize()
+        receipt = await h.store.get_send_receipt(SEAT_B, args["request_id"])
+        assert receipt["delivery"] == ("committed_pending_proof" if commit else "not_landed")
+        install_transcript(h, monkeypatch)
+        result = await ledger.request("thread.append", args, OPERATOR)
+        assert result["state"] == ("unresolved" if commit else "landed")
+        assert h.inputs_at(SEAT_B) == (0 if commit else 1)
 
     _run(tmp_path, journey, front_desk=True)

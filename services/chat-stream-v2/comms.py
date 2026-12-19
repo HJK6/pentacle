@@ -358,10 +358,11 @@ class _AttachmentMaterializer:
         return paths
 
 
-@dataclass(frozen=True)
+@dataclass
 class _PublicReceiver:
     arm: Callable[[], Awaitable[None]]
     release: Callable[[], Awaitable[None]]
+    armed: bool = False
 
 
 @dataclass
@@ -519,6 +520,9 @@ class Comms:
                         with conn:
                             conn.execute("BEGIN IMMEDIATE")
                             arm_receiver(conn, claim, receipt_id)
+                        # Set on the writer after commit. A cancelled waiter can
+                        # miss the return value, but must observe the actual phase.
+                        receiver.armed = True
                     await self.store.submit(write, settle_on_cancel=True)
 
                 released = False
@@ -531,8 +535,9 @@ class Comms:
                             conn.execute("BEGIN IMMEDIATE")
                             return release_send_fence(conn, claim)
                     released = await asyncio.shield(self.store.submit(write, settle_on_cancel=True))
+                receiver = _PublicReceiver(arm, release)
                 try:
-                    yield _PublicReceiver(arm, release)
+                    yield receiver
                     await release()
                 finally:
                     if not released:
@@ -2640,6 +2645,40 @@ class Comms:
                 })
         return result
 
+    async def _send_failure(self, plan, request_id, receipt_id, exc):
+        """Use the committed arm for public sends, including cancellation during staging."""
+        phase = "body_maybe_pasted"
+        if isinstance(exc, VerbError):
+            phase = str(exc.extra.get("phase") or phase)
+        if plan.message.get("_thread_public_delivery") is not None:
+            # Receipt metadata may be missing or describe a later operation.
+            # Only this attempt's durable arm determines whether input was possible.
+            if plan.receiver is None or not plan.receiver.armed:
+                phase = "not_started"
+            elif phase != "enter_failed":
+                phase = "body_maybe_pasted"
+        if phase == "not_started":
+            from account_pool_control import POOL_ERRORS
+            plan.meta["pool_input_not_started"] = True
+            if isinstance(exc, VerbError):
+                reason = str(exc.code)
+                if exc.code in POOL_ERRORS:
+                    plan.meta["pool_refusal"] = {**exc.extra, "error": str(exc)}
+            elif isinstance(exc, asyncio.CancelledError):
+                reason = "cancelled_before_submission"
+            else:
+                reason = "failed_before_submission"
+            return await self._send_result(
+                plan, request_id=request_id, receipt_id=receipt_id,
+                state="not_landed", delivery="not_landed", submission_confirmed=False,
+                reason=reason,
+            )
+        return await self._send_result(
+            plan, request_id=request_id, receipt_id=receipt_id,
+            state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False,
+            reason=phase, action_committed=True, confirmation_pending=True,
+        )
+
     async def _submit_send_plan(
         self, plan: SendPlan, *, request_id: str, receipt_id: str,
         qa_generation: str | None = None,
@@ -2804,30 +2843,15 @@ class Comms:
                         and (plan.message.get("_auth_context") or {}).get("operator_authenticated")):
                     current = await self.store.fetch_session(host, name) or {}
                     await queued_policy.bind_receipt_locked(target, current.get("session_generation"), request_id, receipt_id)
-        except VerbError as exc:
-            phase = str(exc.extra.get("phase") or "body_maybe_pasted")
-            if phase == "not_started":
-                plan.meta['pool_input_not_started']=True
-                from account_pool_control import POOL_ERRORS
-                if exc.code in POOL_ERRORS:
-                    plan.meta["pool_refusal"] = {**exc.extra, "error": str(exc)}
-                return await self._send_result(
-                    plan, request_id=request_id, receipt_id=receipt_id,
-                    state="not_landed", delivery="not_landed", submission_confirmed=False,
-                    reason=str(exc.code),
-                )
-            return await self._send_result(
-                plan, request_id=request_id, receipt_id=receipt_id,
-                state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False,
-                reason=phase, action_committed=True, confirmation_pending=True,
-            )
-        except Exception:  # noqa: BLE001 - body may have reached the pane
-            return await self._send_result(
-                plan, request_id=request_id, receipt_id=receipt_id,
-                state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False,
-                reason="body_maybe_pasted",
-                action_committed=True, confirmation_pending=True,
-            )
+        except asyncio.CancelledError as exc:
+            if plan.message.get("_thread_public_delivery") is not None:
+                try:
+                    await self._send_failure(plan, request_id, receipt_id, exc)
+                except Exception as secondary:
+                    log.warning("Cancelled thread receipt failed: %s", type(secondary).__name__)
+            raise
+        except Exception as exc:
+            return await self._send_failure(plan, request_id, receipt_id, exc)
 
         if public is not None:
             # Echo and queue observations can precede consumption. Only a
