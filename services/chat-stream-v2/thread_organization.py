@@ -4,6 +4,7 @@ import json
 
 from _shared.lane_hues import resolve_hue
 from store_routing import _member_finalized_conn
+import thread_lifecycle as lifecycle
 import thread_registry as registry
 import thread_tags as tags
 
@@ -24,6 +25,7 @@ def filing(conn, identity):
 def file_thread(conn, stream, args, actor, generation):
     """The first lane on a filing event is home. Never reassign the work or copy messages."""
     registry.require_enabled(conn)
+    registry.require_evolution(conn)
     identity = args.get("thread_id")
     current = registry._show(conn, stream, identity)
     if current["state"] != "open":
@@ -145,4 +147,5 @@ def review(conn, stream, questions_path):
                 and not waiting(conn, identity, questions_path)):
             settled.append({"thread_id": identity, "answered": inputs})
     return {"duplicates": [group for group in titles.values() if len(group) > 1],
-            "settled": settled, "overdue": overdue}
+            "settled": settled, "overdue": overdue,
+            "due_returns": lifecycle.due_returns(conn, stream, now)}

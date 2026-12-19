@@ -2,7 +2,7 @@
 
 import pytest
 
-from test_thread_registry import command, configure, opened, timeline
+from test_thread_registry import command, configure, enable_evolution, opened, timeline
 from test_thread_publish_tags import run
 
 
@@ -15,6 +15,7 @@ async def decision(h, action, identity, key, **args):
 def test_defer_requires_durable_return_and_reopens_once(tmp_path):
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         identity = await opened(h, "Return")
         with pytest.raises(ValueError, match="thread_return_required"):
             await decision(h, "defer", identity, "missing")
@@ -41,6 +42,7 @@ def test_durable_return_change_cancel_and_retire(tmp_path):
 
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         identity = await opened(h, "Return later")
         first = await command(h, "show", identity)
         original = dict(request_id="first-park", expected_revision=first["revision"],
@@ -99,6 +101,7 @@ def test_return_atomic_interruption_and_restart(tmp_path):
 
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         identity = await opened(h, "Restart")
         saved["id"] = identity
         before = await command(h, "show", identity)
@@ -150,6 +153,7 @@ def test_observable_return_waits_for_event_and_unobservable_requires_date(tmp_pa
 
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         waiting, other = await opened(h, "Waiting"), await opened(h, "Other")
         event = {"thread_id": other, "state": "finished"}
         with pytest.raises(ValueError, match="thread_return_required"):
@@ -177,6 +181,7 @@ def test_merge_revisions_undo_and_replay_keep_source_links(tmp_path):
 
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         source, survivor, third = [await opened(h, title) for title in ("Duplicate", "Survivor", "Third")]
         lead = await seat(h, NEXT)
         await command(h, "lead.set", source, stream=lead["stream_id"])
@@ -231,6 +236,7 @@ def test_governed_cleanup_refuses_pending_reply_but_legacy_journey_survives(tmp_
 
     async def body(h):
         await prepare(h)
+        await enable_evolution(h)
         before = await command(h, "show", h.thread)
         assert before["held"]
         with pytest.raises(ValueError, match="thread_pending_reply"):
@@ -249,6 +255,7 @@ def test_private_tagged_history_blocks_merge_without_mutation(tmp_path):
 
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         source, survivor = await opened(h, "Private"), await opened(h, "Shared")
         await seat(h, OTHER)
 
@@ -277,6 +284,7 @@ def test_undo_restores_finished_resolution_and_due_preview_is_read_only(tmp_path
 
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         source, survivor = await opened(h, "Settled duplicate"), await opened(h, "Survivor")
         finished = await decision(h, "finish", source, "closed", evidence="receipt:duplicate")
         plan = await command(h, "merge.preview", source, survivor_id=survivor)

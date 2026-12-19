@@ -35,6 +35,11 @@ def initialize(conn):
     lifecycle.initialize(conn)
 
 
+def require_evolution(conn):
+    if tags.setting(conn, tags.EVOLUTION) != "on":
+        raise ValueError("thread_evolution_disabled")
+
+
 def require_enabled(conn):
     if "thread" not in tags.routing_kinds(conn):
         raise ValueError("thread_disabled")

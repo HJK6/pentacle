@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 import logging
 import sqlite3
@@ -216,7 +216,13 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         params.append(identity)
     else:
         filter_sql = "(t.target_kind=? AND t.target_id=?)"
-        params.extend((kind, identity))
+        if kind == "thread":
+            # Read original references in place. Undo simply changes the set of sources.
+            sources = json.dumps(thread_registry.thread_source_ids(conn, identity))
+            filter_sql = "(t.target_kind=? AND t.target_id IN (SELECT value FROM json_each(?)))"
+            params.extend((kind, sources))
+        else:
+            params.extend((kind, identity))
         if kind == "lane":
             if goal_lanes is None:
                 goal_lanes = _goal_lanes(tags._state_conn(conn))
@@ -232,8 +238,9 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
             # Event membership comes solely from the immutable source row.
             tagged = f"""((e.subject_kind!='thread_event' AND {tagged}) OR
                 (e.subject_kind='thread_event' AND e.subject_id IN (
-                    SELECT CAST(sequence AS TEXT) FROM v2_thread_events WHERE thread_id=?)))"""
-            params.append(identity)
+                    SELECT CAST(sequence AS TEXT) FROM v2_thread_events
+                    WHERE thread_id IN (SELECT value FROM json_each(?)))))"""
+            params.append(sources)
         where.append(tagged)
     if before is not None:
         where.append("e.happened_at<?")
@@ -794,6 +801,21 @@ class ThreadLedger:
             except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
 
+        # prompt.ask holds this same producer lock from admission through its separate store commit.
+        releasing = action in {"thread.park", "thread.defer", "thread.finish", "thread.retire",
+                               "thread.merge", "thread.lead.clear", "thread.lead.set"}
+        lead = None
+        lock = nullcontext()
+        identity = args.get("thread_id")
+        if releasing and isinstance(identity, str):
+            def binding(conn):
+                self._authorize(conn, action, auth)
+                return thread_leads.current_lead(conn, identity)
+            lead = await self.store.read_feature(binding)
+            sessions = getattr(self.server, "sessions", None)
+            if lead and sessions is not None:
+                lock = sessions._lifecycle_lock(*sessions.split(lead["stream_id"]))
+
         def operation(conn):
             if action == "thread.reply":
                 return thread_lead_reply.reply(conn, self, args, auth)
@@ -807,9 +829,17 @@ class ThreadLedger:
             if action in thread_registry.ACTIONS:
                 if role == "seat":
                     _require_lead(conn, actor, generation, args.get("thread_id"))
+                if releasing and isinstance(identity, str) and thread_leads.current_lead(conn, identity) != lead:
+                    raise ValueError("thread_revision_conflict")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  front_desk=desk)
+                if releasing and isinstance(identity, str) and result.get("lead") != lead:
+                    if lead and self.questions_path:
+                        with tags.open_questions(self.questions_path) as db:
+                            if db.execute("""SELECT 1 FROM agent_questions WHERE producer_stream_id=?
+                                    AND state='open' LIMIT 1""", (lead["stream_id"],)).fetchone():
+                                raise ValueError("thread_question_pending")
                 if action in ("thread.show", "thread.list") and args.get("include_context") is True:
                     for item in result.get("threads", [result]):
                         item["filing"] = organization.filing(conn, item["thread_id"])
@@ -874,6 +904,8 @@ class ThreadLedger:
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
+                if name == tags.EVOLUTION and role != "operator":
+                    raise ValueError(UNAUTHORIZED)
                 value = tags.set_setting(conn, name, args.get("value"), host=getattr(self.server, "local_host", None))
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
@@ -995,7 +1027,8 @@ class ThreadLedger:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result
             try:
-                result = await self.write(mutate)
+                async with lock:
+                    result = await self.write(mutate)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
             if action in {"thread.post", "thread.reply"}:

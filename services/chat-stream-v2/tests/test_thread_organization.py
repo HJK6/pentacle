@@ -5,7 +5,7 @@ from test_assistant_owed import ASSISTANT, ROOT, auth, owed, reply
 from test_thread_brief import GOAL, LANE, OPERATOR, seed_brief
 from test_thread_filing import run_with_questions, seed_question
 from test_thread_publish_tags import run
-from test_thread_registry import command, configure, opened, tag, timeline
+from test_thread_registry import command, configure, enable_evolution, opened, tag, timeline
 
 SECOND = "wl-secondary"
 
@@ -23,6 +23,7 @@ def lanes(conn):
 def test_lane_filing_replay_override_and_history(tmp_path):
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         await h.store.submit(lanes)
         tid = await opened(h, "Composer")
         initial = await command(h, "show", tid, include_context=True)
@@ -52,6 +53,7 @@ def test_lane_filing_replay_override_and_history(tmp_path):
 def test_cleanup_read_only_and_resolved_duplicate_disappears(tmp_path):
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         first = await opened(h, "Composer  melody")
         second = await opened(h, "composer melody")
         await opened(h, "Other")
@@ -70,6 +72,7 @@ def test_cleanup_read_only_and_resolved_duplicate_disappears(tmp_path):
 def test_question_links_survive_rebuild_and_waiting_is_not_unread(tmp_path):
     async def body(h, db):
         await configure(h)
+        await enable_evolution(h)
         tid = await opened(h, "Clarification")
         await h.route("message-one")
         await tag(h, "message-one", tid)
@@ -98,6 +101,7 @@ def test_question_links_survive_rebuild_and_waiting_is_not_unread(tmp_path):
 def test_review_requires_final_reply_and_no_outstanding_promise(tmp_path):
     async def body(h):
         await configure(h)
+        await enable_evolution(h)
         tid = await opened(h, "Result")
         route = await h.route("request-a")
         await tag(h, "request-a", tid)

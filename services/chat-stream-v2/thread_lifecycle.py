@@ -203,6 +203,8 @@ def request(conn, stream, action, args, actor, generation, current):
         return _merge_plan(conn, stream, identity, args.get("survivor_id"))
     if replay(conn, identity, action, args, actor, generation):
         return _show(conn, stream, identity)
+    from thread_registry import require_evolution
+    require_evolution(conn)
     transition_guard(conn, stream, identity, action, args, actor, generation)
     _text(args.get("request_id"), "thread_request_id_invalid")
     if canonical_thread_id(conn, identity) != identity and action != "thread.merge.undo":

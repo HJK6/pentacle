@@ -19,6 +19,7 @@ from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
 from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
+EVOLUTION = "thread.evolution.writes"
 PLANNER = "thread.new_idea.planner"
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
@@ -48,6 +49,7 @@ CHECK_OFF_REASON = "fleet_check_off"
 CHECK_WITHDRAWN = (CHECK_OFF_REASON, "fleet_gap_released")
 CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
+    EVOLUTION: "off",
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off",
     REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
@@ -530,6 +532,9 @@ def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, no
     """Apply one action inside the caller's write transaction."""
     if action not in {"add", "remove"} or (action == "remove" and target == NONE):
         raise ValueError("thread_tag_invalid")
+    if action == "add" and target[0] == "thread":
+        from thread_registry import canonical_thread_id
+        target = ("thread", canonical_thread_id(conn, target[1]))
     live = {(row["target_kind"], row["target_id"]): row for row in conn.execute(
         f"SELECT * FROM v2_thread_tags WHERE {SUBJECT_MATCH} AND retired_at IS NULL", entry.subject)}
     selected = live.get(target)
