@@ -1041,6 +1041,8 @@ class Server:
         #: connection-local map only after an auth-v2 proof checks against the
         #: existing operator credential registry.
         self.operator_credential_registry = operator_auth.OperatorCredentialRegistry()
+        if hasattr(self.spawnctl, "routing_operator_registry"):
+            self.spawnctl.routing_operator_registry = lambda: self.operator_credential_registry
         self._consent_expiry_task: asyncio.Task | None = None
         self._operator_challenges: dict[Any, tuple[str, float]] = {}
         self._connection_trust: dict[Any, operator_auth.ConnectionTrust] = {}
@@ -1090,6 +1092,7 @@ class Server:
             "set_visibility": self._on_set_visibility,
             "status_card": self._on_status_card,
             "spawn": self._on_spawn,
+            "model_routing": self._on_model_routing,
             "assistant.lifecycle": self._on_assistant_lifecycle,
             **{f"consent.{verb}": self._on_consent for verb in ("request", "open", "approve", "deny", "cancel", "status", "push_register", "push_unregister")},
             **{f"consent_key.{verb}": self._on_consent for verb in ("offer", "devices", "open", "accept", "status", "host_status", "decline", "cancel", "revoke", "list")},
@@ -4546,6 +4549,9 @@ class Server:
     async def _on_qa_issue(self, msg):
         return await qa_dispatch.issue(self.store, msg)
 
+    async def _on_model_routing(self, msg: dict[str, Any]) -> dict[str, Any]:
+        return await self.store.model_routing.settings(msg, self.operator_credential_registry)
+
     async def _on_spawn(self, msg: dict[str, Any]) -> dict[str, Any]:
         identity = f"{msg.get('host') or self.local_host}:{msg.get('session_name') or ''}"
         if is_direct_stream(identity) and not msg.get("_thread_direct_spawn"):
@@ -5856,10 +5862,12 @@ class Server:
                 and re.fullmatch(r"[a-fA-F0-9]{40}", report["target_sha"])
                 and isinstance(report.get("session_generation"), str) and report["session_generation"].strip()
                 and isinstance(review, dict)
-                and review.get("candidate_identity") == report["target_sha"]
                 and isinstance(review.get("reviewed_scope"), str) and review["reviewed_scope"].strip()
                 and re.fullmatch(r"[a-f0-9]{64}", str(review.get("gate_evidence_digest") or ""))
                 and type(review.get("commission_msg_id")) is int and review["commission_msg_id"] >= 0):
+            bound = await self.store.model_routing.bound_report(report, review)
+            if not bound and review.get("candidate_identity") != report["target_sha"]:
+                return response
             # A self-described role or commission number is not a commission.
             # Match the existing durable identity, including its captured generation.
             commission = await self.store.submit(lambda conn: conn.execute(
@@ -5875,6 +5883,9 @@ class Server:
                 response["qa_review"] = {key: review[key] for key in (
                     "reviewed_scope", "candidate_identity", "gate_evidence_digest", "commission_msg_id",
                 )}
+                if bound:
+                    response["qa_review"].update({key: review[key] for key in (
+                        "model_routing_decision_id", "model_routing_revision") if key in review})
         return response
 
     async def _on_work_owed(self, msg: dict[str, Any]) -> dict[str, Any]:

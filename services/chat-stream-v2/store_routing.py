@@ -1801,6 +1801,42 @@ def _activity_summary_conn(conn, stream_id, *, strict):
     return summary
 
 
+class ModelRoutingHooks:
+    """Assemble the launch, Settings and review hooks once the Store schema is ready."""
+
+    def __init__(self, store, conn):
+        import model_routing
+        import model_routing_qa
+        import model_routing_schedule
+        import model_routing_store
+
+        # store_qa.initialize owns the review tables. Snapshot legacy work only
+        # after Store has reconciled session generations and spec assignments.
+        model_routing_store.install(conn)
+        model_routing_schedule.install(conn)
+        model_routing_qa.snapshot_legacy(conn)
+        self.store = store
+        self.launch = model_routing
+        self.validate_verdict = model_routing_qa.validate_verdict
+        self._reviews = model_routing_qa
+
+    async def has_review(self, stream_id, generation):
+        return await self.store.read_feature(
+            lambda conn: self._reviews.has_review(conn, stream_id, generation))
+
+    async def bound_report(self, report, review):
+        return await self.store.read_feature(
+            lambda conn: self._reviews.bound_report(conn, report, review))
+
+    async def settings(self, msg, registry):
+        import model_routing_rpc as rpc
+
+        await rpc.verify_operator(msg.get("_auth_context") or {}, registry)
+        if rpc.read_only(msg):
+            return await self.store.read_feature(lambda conn: rpc.dispatch(conn, msg))
+        return await self.store._submit_spec_commit(lambda conn: rpc.dispatch(conn, msg))
+
+
 class _RoutingStoreMixin:
     @staticmethod
     def _prepare_outcome(conn, tell_id, delivery, token):

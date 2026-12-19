@@ -373,6 +373,7 @@ class SendPlan:
     use_transcript_proof: bool = False
     #: The send was proven by its queue-map entry (S2 PR 2): provider_queued.
     queued_proof: bool = False
+    qa_commission: dict[str, Any] | None = None
 
 
 @dataclass
@@ -2341,12 +2342,24 @@ class Comms:
         row = self.sessions.get(target) or await self.store.fetch_session(host, name)
         provider = str((row or {}).get("provider") or "")
         tmux = self.hosts.tmux_for(host) if self.hosts is not None else self.spawnctl.tmux
+        entered = False
+
+        @asynccontextmanager
+        async def input_guard(**kwargs):
+            nonlocal entered
+            async with self._account_input_guard(target, execution=True, **kwargs):
+                if plan.qa_commission is not None:
+                    await qa_dispatch.start_existing_review(
+                        self.store, plan.message, target, plan.qa_commission, continuing=entered)
+                    entered = True
+                yield
+
         before: str | None = None
         if provider == "codex":
             before = await tmux.capture(name)
             await self._assert_codex_pane_input_safe(target, before)
         if plan.message.get("urgent"):
-            async with self._account_input_guard(target,execution=True,recovery_verb="send"):
+            async with input_guard(recovery_verb="send"):
                 await tmux.run("send-keys", "-t", f"={name}:", "Escape")
             before = None
             if provider == "codex":
@@ -2360,7 +2373,7 @@ class Comms:
             before = before if before is not None else await tmux.capture(name)
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
-            async with self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"):
+            async with input_guard(claim=True, recovery_verb="send"):
                 pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
             confirmed = await measure("proof_poll_ms", self.spawnctl._await_marker,
                 name, receipt_needle(plan.wire_text), RECEIPT_TIMEOUT_S, since=before, tmux=tmux, observation=observation,
@@ -2368,7 +2381,7 @@ class Comms:
             if confirmed:
                 return True, 1, provider, None
             self._assert_fallback_retry_composer(target, provider, plan.wire_text, observation)
-            async with self._account_input_guard(target,phase="enter_failed",execution=True):
+            async with input_guard(phase="enter_failed"):
                 enter_mode_reason = await self._send_enter(tmux, name)
             confirmed = await measure("proof_poll_ms", self.spawnctl._await_marker,
                 name, receipt_needle(plan.wire_text), RECEIPT_TIMEOUT_S, since=before, tmux=tmux,
@@ -2386,11 +2399,11 @@ class Comms:
             confirmed, pane_mode_reason, plan.queued_proof = await self._transcript_submit(
                 target, plan.wire_text, getattr(timing, "started", None),
                 lambda on_enter: measure("paste_ms", tmux.paste, name, plan.wire_text, on_enter=on_enter),
-                self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"),
+                input_guard(claim=True, recovery_verb="send"),
                 lambda proof: measure("proof_poll_ms", self._submission_evidence, tmux, name, plan.wire_text,
                                       provider, stream_id=target, watermark=watermark, transcript=proof))
             return confirmed, 1, provider, None if confirmed else pane_mode_reason
-        async with self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"):
+        async with input_guard(claim=True, recovery_verb="send"):
             pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
         confirmed = await measure("proof_poll_ms", self._submission_evidence,
             tmux, name, plan.wire_text, provider, baseline=before,
@@ -2402,7 +2415,7 @@ class Comms:
         if provider in ("claude", "codex"):
             return False, 1, provider, pane_mode_reason
         self._assert_fallback_retry_composer(target, provider, plan.wire_text, observation)
-        async with self._account_input_guard(target,phase="enter_failed",execution=True):
+        async with input_guard(phase="enter_failed"):
             enter_mode_reason = await self._send_enter(tmux, name)
         confirmed = await measure("proof_poll_ms", self._submission_evidence,
             tmux, name, plan.wire_text, provider, baseline=before,
@@ -2493,6 +2506,8 @@ class Comms:
             "receipt_id": receipt_id, "delivery": delivery,
             "submission_confirmed": submission_confirmed,
         }
+        if plan.qa_commission and plan.qa_commission.get("decision_id"):
+            result["model_routing"] = {key: plan.qa_commission[key] for key in ("decision_id", "revision")}
         if delivery == COMMITTED_PENDING_PROOF:
             # Installed clients recognize accepted state while retaining the
             # canonical delivery's pending-proof and do-not-resubmit semantics.
@@ -2817,6 +2832,8 @@ class Comms:
                 "reconcile with the existing request_id. DO NOT RESUBMIT."
             ),
         }
+        if plan.qa_commission and plan.qa_commission.get("decision_id"):
+            result["model_routing"] = {key: plan.qa_commission[key] for key in ("decision_id", "revision")}
         if winner_delivery == COMMITTED_PENDING_PROOF:
             result["state"] = winner_state
         if winner_confirmed and winner_attempts is not None:
@@ -2897,6 +2914,7 @@ class Comms:
         # The private marker is introduced only by send_assistant_backend;
         # Server strips it from all ordinary wire sends.
         commission = None
+        receipt_id = f"receipt-{uuid.uuid4()}"
         if not bool(msg.get("_assistant_composite_backend_dispatch")):
             # Without QA fields an existing reviewer's admission returns before
             # it reads the row (qa_dispatch.admit), so that send skips the read.
@@ -2905,9 +2923,32 @@ class Comms:
             commission = await qa_dispatch.admit(
                 self.store, msg, row=target_row, reviewer=target,
                 generation=target_row.get("session_generation", ""),
-                msg_id=msg.get("msg_id", 0), existing_reviewer=True,
+                msg_id=msg.get("msg_id", 0), existing_reviewer=True, receipt_id=receipt_id,
             )
-        receipt_id = f"receipt-{uuid.uuid4()}"
+        if commission and commission.get("governed"):
+            plan.qa_commission = commission
+            plan.optimistic_id = None
+        if commission and commission.get("duplicate"):
+            original = commission["request_id"]
+            receipt_id = commission["receipt_id"]
+            winner = await self.store.get_send_receipt(target, original)
+            if winner is not None or commission["started"]:
+                return await self._coalesced_send_result(
+                    plan, request_id=original, receipt_id=receipt_id, winner=winner or {
+                        "request_id": original, "state": "accepted", "delivery": COMMITTED_PENDING_PROOF,
+                        "receipt_id": receipt_id,
+                    },
+                )
+            # Admission committed before a transport claim existed. Concurrent
+            # retries reuse the original fence and can claim at most one input.
+            if original != request_id:
+                request_id = original
+                msg = {**msg, "request_id": original}
+                plan = await self._prepare_send_plan(msg)
+                if plan.route["final_target"] != target:
+                    raise VerbError("qa_reviewer_generation_conflict", "QA route changed before the retained send claim")
+                plan.qa_commission = commission
+                plan.optimistic_id = None
         request_timing.get().physical_receipt = receipt_id
         if not msg.get("_assistant_composite_backend_dispatch"):
             # Composite sends prove the registered route's dispatch envelope.

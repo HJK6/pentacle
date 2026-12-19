@@ -204,7 +204,7 @@ def test_hourly_line_group_totals(caplog):
 
 
 FEATURE_GROUPS = (
-    "thread_ledger", "desk_heartbeat", "retro_guidance",
+    "model_routing", "thread_ledger", "desk_heartbeat", "retro_guidance",
     "mirror_lookup", "lane_lifecycle", "watch_wake", "window_schedule", "owed_items", "external_work",
     "front_desk_digest", "outbound_finisher", "voice_reconcile", "capacity_retry", "work_index_sweep",
     "nudge_history_tail", "nudge_states", "usage_provenance", "usage_accounting", "session_lineage", "composite_activity",
@@ -261,6 +261,7 @@ def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wa
     feature = store_call_diag.StoreCallDiag(summary_label="store_read_top", flush_send=False, worker="feature")
     feature.record("DeskHeartbeat.status.locals.read", False, None, 0, 0.25, 0.25)
     feature.record("second", False, None, 1, 1.5, 1.5)
+    feature.record("ModelRoutingHooks.settings.locals.lambda", False, None, 1.75, 1.75, 1.875)
     feature.record("CommissionerCapacity.capacity.locals.snapshot", False, None, 2, 2, 2.125,
                    "commissioner_capacity.CommissionerCapacity.capacity")
     feature.record("CommissionerCapacitx.capacity.locals.snapshot", False, None, 3, 3, 3.25,
@@ -268,6 +269,7 @@ def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wa
     feature.record("next", False, None, 3601, 3601, 3601)
     [read_line] = lines(caplog, "store_read_top")
     assert read_line["feature_groups"]["desk_heartbeat"]["calls"] == 1
+    assert read_line["feature_groups"]["model_routing"] == {"calls": 1, "execution_ms": 125.0}
     assert (read_line["worker"], read_line["queue_ms"], read_line["queue_max_ms"]) == ("feature", 750.0, 500.0)
     assert read_line["feature_groups"]["commissioner_capacity"] == {"calls": 1, "execution_ms": 125.0}
     assert read_line["feature_ungrouped"] == {"calls": 1, "execution_ms": 250.0}

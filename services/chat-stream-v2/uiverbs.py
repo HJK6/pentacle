@@ -537,6 +537,20 @@ class UIVerbs:
                 assigned = UNASSIGNED
 
         first_spec_id = spec_ids[0] if spec_ids else None
+        if action == "assign":
+            from model_routing_qa import record_assignment
+            from store_qa import QaError
+
+            check_grant = write_check
+
+            def write_check(conn):
+                if check_grant is not None:
+                    check_grant(conn)
+                try:
+                    record_assignment(conn, source, msg, spec_id)
+                except QaError as exc:
+                    raise VerbError(exc.code, str(exc), **exc.extra) from exc
+
         available = await self.sessions.refresh_attendance() if action in {"assign", "detach"} else True
         async with self.sessions._graph_lock:
             updated = await self.store.update_session(

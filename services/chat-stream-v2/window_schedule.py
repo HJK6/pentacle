@@ -23,6 +23,7 @@ import sqlite3
 import uuid
 from typing import Any, Awaitable, Callable
 
+import model_routing_schedule as routing_schedule
 import question_guard
 import recurrence
 from sessions import VerbError
@@ -44,6 +45,7 @@ RECURRING_TEMPLATE_KEYS = frozenset({
     "account",
     "provider", "model", "effort", "host", "target_host", "role", "phase", "visibility",
     "parent", "spec_id", "spec_ids", "objective", "initial_prompt", "self_close_on_completion",
+    "routing", *routing_schedule.QA_FIELDS,
 })
 RECURRING_SCHEDULE_KEYS = ("every", "at_time", "days", "tz")
 RECURRING_PROOF_VERBS = frozenset({"schedule.recurring.create", "schedule.recurring.update"})
@@ -99,7 +101,10 @@ def _recovery_template_digest(row: dict[str, Any]) -> str:
             "owner_spec_ids_json", "owner_spec_provenance_json", "requested_provider", "requested_model",
             "requested_effort", "resolved_provider", "resolved_model", "resolved_effort", "prompt_sha256",
             "self_close_on_completion", "objective", "objective_source", "account", "account_owner_json")
-    return hashlib.sha256(_compact({key: row.get(key) for key in keys}).encode()).hexdigest()
+    fields = {key: row.get(key) for key in keys}
+    if row.get("routing_template_json") is not None:
+        fields["routing_template_json"] = row["routing_template_json"]
+    return hashlib.sha256(_compact(fields).encode()).hexdigest()
 
 
 def _unproven_spawn_delivery_proof(
@@ -195,6 +200,7 @@ def _project_schedule(row: dict[str, Any] | None, *, include_prompt: bool = Fals
         return None
     value = dict(row)
     value.pop("account_owner_json", None)
+    routing_schedule.project(value)
     value["owner_spec_ids"] = _decode(value.pop("owner_spec_ids_json", "[]"), [])
     value["owner_spec_provenance"] = _decode(
         value.pop("owner_spec_provenance_json", "[]"), []
@@ -234,6 +240,7 @@ def _project_recurring(row: dict[str, Any] | None, *, include_prompt: bool = Fal
         return None
     value = dict(row)
     value.pop("account_owner_json", None)
+    routing_schedule.project(value)
     rule = _decode(value.pop("recurrence_json", "{}"), {})
     value["recurrence"] = rule
     value["tz"] = rule.get("tz")
@@ -298,6 +305,8 @@ def due_schedules(conn, now):
     held = None
     for row in conn.execute("SELECT * FROM v2_schedules WHERE state IN ('pending','retry_pending') "
                             "AND fires_at_utc<=? ORDER BY fires_at_utc,schedule_id", (now,)):
+        if "routing_pause_code" in row.keys() and row["routing_pause_code"]:
+            continue
         if held is None:
             held = held_specs(conn)
         reasons = schedule_holds(conn, row, held)
@@ -517,6 +526,18 @@ class WindowSchedule:
         if current != expected:
             raise VerbError("request_phase_conflict", "request_id/phase is bound to different operation fields")
 
+    @classmethod
+    def _replay_receipt_tx(cls, conn, msg, *, kind, actor, phase="row_committed"):
+        existing = _row(conn.execute(
+            "SELECT * FROM v2_operation_receipts WHERE request_id=? AND phase=?",
+            (msg["request_id"], phase),
+        ).fetchone())
+        if existing is None:
+            return None
+        cls._check_receipt(existing, surface="schedule", verb=msg["type"], actor_kind=kind,
+                           actor_id=actor, payload_sha=_payload_sha(msg))
+        return _decode(existing["result_json"], {})
+
     @staticmethod
     def _insert_receipt_tx(
         conn: sqlite3.Connection, *, request_id: str, phase: str, surface: str,
@@ -578,6 +599,9 @@ class WindowSchedule:
         if stored.get("verb") == FD_OVERRIDE_VERB:
             # Readable by the operator, a nexus and whoever is the bound primary FD now.
             visible = kind in {"operator", "nexus"} or front_desk_current
+        elif phase in {"routing_update", "routing_run"}:
+            visible = kind in {"operator", "nexus"} or (
+                actor == stored.get("actor_id") and kind == stored.get("actor_kind"))
         else:
             target_id = str(stored.get("target_id") or "")
             target = await self._schedule_target(target_id)
@@ -796,6 +820,7 @@ class WindowSchedule:
         )
         if replay is not None:
             return replay
+        routing_schedule.validate_request(msg)
         guard_template = (await self.question_guard.prepare_binding(
             msg, actor=actor, generation=str(auth.get("session_generation") or ""))
             if guarded else None)
@@ -860,15 +885,16 @@ class WindowSchedule:
         admission_msg = {key: value for key, value in msg.items() if key not in _GUARD_FIELDS}
         admission_msg.update({
             "host": str(msg.get("target_host") or self.local_host),
-            "provider": requested_provider or msg.get("provider"),
-            "model": requested_model or None,
-            "effort": requested_effort or None,
             "spec_ids": admission_spec_ids,
             "target_sha": target_sha,
         })
+        if "routing" not in msg:
+            admission_msg.update(provider=requested_provider or msg.get("provider"),
+                                 model=requested_model or None, effort=requested_effort or None)
         admission = await self.spawnctl.admit_schedule(
             admission_msg, self.local_host, admission_name=f"schedule-{schedule_id[-12:]}",
         )
+        routing = routing_schedule.admitted_template(msg, admission, kind=kind, actor=actor, seat=seat)
         binding = admission.get("spec_binding")
         if not isinstance(binding, dict):
             raise VerbError("not_authorized", "schedule admission returned no canonical spec binding")
@@ -908,6 +934,10 @@ class WindowSchedule:
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                existing = self._replay_receipt_tx(conn, msg, kind=kind, actor=actor)
+                if existing is not None:
+                    conn.rollback()
+                    return existing
                 prior = _row(conn.execute("SELECT * FROM v2_schedules WHERE request_id=?", (request_id,)).fetchone())
                 if prior is None:
                     conn.execute(
@@ -938,6 +968,10 @@ class WindowSchedule:
                          admission.get("qa_owner_generation"), schedule_id))
                     conn.execute("UPDATE v2_schedules SET account=?,account_owner_json=? WHERE schedule_id=?",
                                  (admission.get("account"), account_owner, schedule_id))
+                    if routing is not None:
+                        routing_schedule.verify_template(conn, routing)
+                        conn.execute("UPDATE v2_schedules SET routing_template_json=? WHERE schedule_id=?",
+                                     (_compact(routing), schedule_id))
                     if guard_template is not None:
                         # Schedule and binding commit together or not at all. The row
                         # starts held on its question, so a poll has nothing to announce.
@@ -1109,15 +1143,18 @@ class WindowSchedule:
         )
         if replay is not None:
             return replay
-        if row.get("state") != "pending":
+        pause = row.get("routing_pause_code")
+        if row.get("state") != "pending" and not (pause and row.get("state") == "retry_pending"):
             raise VerbError("invalid_transition", "reschedule requires pending")
         fires_at = _parse_time(msg.get("fires_at_utc"))
         timestamp = _now()
         result = await self._schedule_mutation(
             msg, row, phase="row_committed", kind=kind, actor=actor,
-            update="fires_at_utc=?,generation=generation+1,updated_at=?", values=(fires_at, timestamp),
+            update="fires_at_utc=?,generation=generation+1,updated_at=?" + (
+                ",state='pending',routing_pause_code=NULL,last_error_code=NULL" if pause else ""
+            ), values=(fires_at, timestamp),
             result_type="schedule.reschedule.ok",
-            expected_states=("pending",),
+            expected_states=(str(row["state"]),),
         )
         await self._broadcast_schedule_lifecycle(
             "rescheduled", str(result["schedule"]["schedule_id"]),
@@ -1128,7 +1165,7 @@ class WindowSchedule:
         await self._actor(msg)
         row = await self._schedule_target(str(msg.get("schedule_id") or ""))
         kind, actor = await self._authorize_schedule_mutation(msg, row)
-        for phase in ("spawn_delivered", "terminal"):
+        for phase in ("spawn_delivered", "terminal", "routing_paused"):
             replay = await self._mutation_replay(
                 msg, phase=phase, surface="schedule", actor_kind=kind, actor_id=actor,
             )
@@ -1165,14 +1202,17 @@ class WindowSchedule:
         operation_msg = operation_msg or {"type": "schedule.run", "request_id": operation_request_id or ""}
         digest = _payload_sha(operation_msg)
 
-        def defer(conn, row, reasons, *, unwind=False):
+        def defer(conn, row, reasons, *, unwind=False, receipt_command=None):
             changed = row["last_error_code"] != hold_code(reasons)
             if changed or unwind:
                 conn.execute("UPDATE v2_schedules SET state=?,last_error_code=?,updated_at=? WHERE schedule_id=?",
                              (pending_state, hold_code(reasons), timestamp, schedule_id))
             conn.commit()
-            return {"type": "schedule.run.deferred", "error_code": reasons[0], "reasons": reasons,
-                    "schedule_id": schedule_id, "state": pending_state, "changed": changed}
+            result = {"type": "schedule.run.deferred", "error_code": reasons[0], "reasons": reasons,
+                      "schedule_id": schedule_id, "state": pending_state, "changed": changed}
+            if receipt_command is not None:
+                result["receipt_command"] = receipt_command
+            return result
 
         async def announce(result):
             if not result.pop("changed"):
@@ -1187,11 +1227,13 @@ class WindowSchedule:
                     waits = [text for prefix, text in (("work_lane_", "the lane is eligible"),
                                                        ("question_", "its question permits it"))
                              if any(reason.startswith(prefix) for reason in result["reasons"])]
+                    remedy = (f'It will be reconsidered when {" and ".join(waits)}.'
+                              if waits else "Review the saved routing and retry the schedule.")
                     await self.comms.tell({
                         "stream_id": owner, "from_stream_id": "daemon:scheduler",
                         "tell_id": "schedule-deferred-" + uuid.uuid4().hex,
                         "message": f'Schedule {schedule_id} remains pending ({", ".join(result["reasons"])}). '
-                                   f'It will be reconsidered when {" and ".join(waits)}.',
+                                   + remedy,
                     })
             except Exception:
                 log.exception("deferred schedule owner notification failed for %s", schedule_id)
@@ -1208,6 +1250,9 @@ class WindowSchedule:
                     raise VerbError("not_found", "schedule not found")
                 if schedule["state"] not in {"pending", "retry_pending"}:
                     raise VerbError("invalid_transition", "schedule already claimed")
+                if schedule.get("routing_pause_code") and operation_request_id is None:
+                    conn.commit()
+                    return {"changed": False}
                 pending_state = schedule["state"]
                 # Lane eligibility and the question's decision of record, read in this
                 # transaction before any dispatch row or state change. Either defers.
@@ -1286,6 +1331,7 @@ class WindowSchedule:
         # Retain the admitting generation rather than resolving today's owner.
         # Protected handoffs without that binding fail before dispatch.
         admission_receipt = await self._get_receipt(schedule["request_id"], "row_committed")
+        measured_admission = _decode((admission_receipt or {}).get("measured_state_json"), {})
         recovery_subset = await self.store.submit(lambda conn: self._proved_recovery_subset_tx(
             conn, admission_receipt, schedule, verbs={"schedule.insert", "schedule.recurring.materialise"}))
         owner_generation = None
@@ -1293,8 +1339,7 @@ class WindowSchedule:
                 and admission_receipt["verb"] == "schedule.insert"
                 and admission_receipt["actor_kind"] == "seat"
                 and admission_receipt["target_id"] == schedule_id):
-            measured = _decode(admission_receipt.get("measured_state_json"), {})
-            original_generation = measured.get("owner_session_generation") if isinstance(measured, dict) else None
+            original_generation = measured_admission.get("owner_session_generation") if isinstance(measured_admission, dict) else None
             effective_owner, effective_generation = await self.store.transfer_successor(admission_receipt['actor_id'], original_generation)
             if effective_owner == schedule.get('owner_stream_id'):
                 owner_generation = effective_generation
@@ -1315,21 +1360,28 @@ class WindowSchedule:
                     or not source or source.get("status") != "open"
                     or source.get("session_generation") != owner_generation):
                 oracle_error = "stale_owner_generation"
+        saved_routing = routing_schedule.template(schedule)
+        if saved_routing is not None and oracle_error == "stale_owner_generation":
+            oracle_error = "model_routing_schedule_owner_stale"
+        routing_owner = saved_routing["owner"] if saved_routing is not None else None
+        if routing_owner is not None and routing_owner["kind"] == "seat":
+            owner_generation = routing_owner["session_generation"]
+        owner_stream_id = (routing_owner.get("stream_id") if routing_owner is not None
+                           else schedule.get("owner_stream_id"))
         spawn_msg = {
             # The durable schedule was owner-authorized at admission; this
             # internal identity is never accepted from a client payload.
             "_auth_context": {
                 "service_authenticated": True, "service_actor": "daemon:scheduler",
-                "token_verified": bool(schedule.get("owner_stream_id")),
-                "stream_id": schedule.get("owner_stream_id"),
+                "token_verified": bool(owner_stream_id),
+                "stream_id": owner_stream_id,
                 "session_generation": owner_generation,
                 "configured_recovery_explicit_spec_ids": recovery_subset,
             },
             "type": "spawn", "request_id": dispatch["spawn_request_id"],
             "idempotency_key": dispatch["spawn_key"], "host": schedule["target_host"],
-            "provider": schedule["resolved_provider"], "model": schedule["resolved_model"],
             "account": schedule.get("account"),
-            "effort": schedule["resolved_effort"], "role": schedule.get("role"),
+            "role": schedule.get("role"),
             "phase": schedule.get("phase"), "visibility": schedule.get("visibility"),
             "objective": schedule.get("objective"),
             "objective_source": schedule.get("objective_source"),
@@ -1355,6 +1407,11 @@ class WindowSchedule:
             "_qa_owner_generation": schedule.get("qa_owner_generation"),
             "target_sha": schedule.get("target_sha"),
         }
+        if saved_routing is not None:
+            spawn_msg["routing"] = saved_routing["intent"]
+        else:
+            spawn_msg.update(provider=schedule["resolved_provider"], model=schedule["resolved_model"],
+                             effort=schedule["resolved_effort"])
         spawn_msg = {key: value for key, value in spawn_msg.items() if value is not None}
         if oracle_error is not None:
             response = {
@@ -1363,6 +1420,9 @@ class WindowSchedule:
             }
         else:
             try:
+                if saved_routing is not None:
+                    await self.store.read_feature(lambda conn: routing_schedule.schedule_dispatch(
+                        conn, spawn_msg, schedule["target_host"], recheck=True))
                 response = await self.spawnctl.spawn(spawn_msg, self.local_host)
             except VerbError as exc:
                 response = {"type": "spawn.error", "error_code": exc.code, **getattr(exc, "extra", {})}
@@ -1411,7 +1471,11 @@ class WindowSchedule:
             response["measured_spawn_outcome"] = durable_outcome
         response["measured_admitted_sessions"] = admitted
         durable_rejection = response.get("type") == "spawn.error" and admitted == []
-        if durable_rejection and response.get("error_code") in {"work_lane_closed", "work_lane_parked"}:
+        error_code = None if delivered else str(response.get("error_code") or response.get("error") or "delivery_unproved")
+        routing_pause = durable_rejection and bool(error_code and error_code.startswith(("model_routing_", "routing_")))
+        recurring = schedule.get("owner_service_actor") == RECURRING_OWNER
+        if durable_rejection and (error_code in {"work_lane_closed", "work_lane_parked"}
+                                  or (routing_pause and not recurring)):
             # No launch was admitted. Revert only this generation's claim.
             def unwind(conn):
                 conn.execute("BEGIN IMMEDIATE")
@@ -1423,7 +1487,22 @@ class WindowSchedule:
                         raise VerbError("invalid_transition", "dispatch claim lost")
                     conn.execute("DELETE FROM v2_operation_receipts WHERE request_id=? AND target_id=? "
                                  "AND phase='dispatch_claimed'", (op_id, schedule_id))
-                    return defer(conn, schedule, [response["error_code"]], unwind=True)
+                    receipt_command = None
+                    if routing_pause:
+                        conn.execute("UPDATE v2_schedules SET routing_pause_code=? WHERE schedule_id=?",
+                                     (error_code, schedule_id))
+                        if operation_request_id is not None:
+                            receipt_command = self._receipt_command("schedule", op_id, "routing_paused")
+                            self._insert_receipt_tx(
+                                conn, request_id=op_id, phase="routing_paused", surface="schedule",
+                                verb="schedule.run", actor_kind=receipt_kind, actor_id=receipt_actor,
+                                payload_sha=digest, target_id=schedule_id, measured_at=transmitted_at,
+                                measured={"state": pending_state, "routing_pause_code": error_code},
+                                result={"type": "schedule.run.deferred", "error_code": error_code,
+                                        "reasons": [error_code], "schedule_id": schedule_id,
+                                        "state": pending_state, "receipt_command": receipt_command},
+                            )
+                    return defer(conn, schedule, [error_code], unwind=True, receipt_command=receipt_command)
                 except BaseException:
                     conn.rollback()
                     raise
@@ -1431,8 +1510,7 @@ class WindowSchedule:
         final_state = "fired" if delivered else ("failed" if durable_rejection else "indeterminate")
         dispatch_phase = "spawn_delivered" if delivered else final_state
         terminal_at = _now()
-        error_code = None if delivered else str(response.get("error_code") or response.get("error") or "delivery_unproved")
-        def finish(conn: sqlite3.Connection) -> dict[str, Any]:
+        def finish(conn: sqlite3.Connection) -> tuple[dict[str, Any], str | None]:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
@@ -1452,6 +1530,18 @@ class WindowSchedule:
                     "UPDATE v2_schedules SET state=?,terminal_at=?,updated_at=?,last_error_code=? WHERE schedule_id=?",
                     (final_state, terminal_at, terminal_at, error_code, schedule_id),
                 )
+                if schedule.get("routing_pause_code"):
+                    conn.execute("UPDATE v2_schedules SET routing_pause_code=NULL WHERE schedule_id=?", (schedule_id,))
+                paused_rule = None
+                if routing_pause and recurring:
+                    rule_generation = measured_admission.get("recurring_generation") if isinstance(measured_admission, dict) else None
+                    paused_rule = conn.execute(
+                        "UPDATE v2_recurring_schedules SET state='paused',routing_pause_code=?,"
+                        "generation=generation+1,updated_at=? WHERE last_schedule_id=? AND state='active' "
+                        "AND routing_template_json IS ? AND (? IS NULL OR generation=?) RETURNING recurring_id",
+                        (error_code, terminal_at, schedule_id, schedule.get("routing_template_json"),
+                         rule_generation, rule_generation),
+                    ).fetchone()
                 current = _row(conn.execute("SELECT * FROM v2_schedules WHERE schedule_id=?", (schedule_id,)).fetchone()) or {}
                 result = {
                     "type": "schedule.run.ok" if delivered else f"schedule.run.{final_state}",
@@ -1469,13 +1559,15 @@ class WindowSchedule:
                 )
                 self._pin_schedule_receipts_tx(conn, schedule_id, terminal_at)
                 conn.commit()
-                return result
+                return result, paused_rule["recurring_id"] if paused_rule else None
             except Exception:
                 conn.rollback()
                 raise
-        result = await self.store.submit(finish)
+        result, paused_rule_id = await self.store.submit(finish)
         await self._broadcast_schedule_lifecycle(final_state, schedule_id)
-        if not delivered:
+        if paused_rule_id:
+            await self._broadcast_recurring("recurring_paused", paused_rule_id)
+        if not delivered and not routing_pause:
             raise VerbError(final_state, f"schedule dispatch {final_state}", schedule=result["schedule"], spawn=result["spawn"],
                             receipt_command=self._receipt_command("schedule", op_id, "terminal"))
         return result
@@ -1722,6 +1814,10 @@ class WindowSchedule:
                            and (not retirement or not row.get("created_by_stream_id")
                                 or row["created_by_stream_id"] not in self._retirement_creators_tx(conn, msg, actor))):
             raise VerbError("not_found", "recurring schedule not found")
+        saved_routing = routing_schedule.template(row)
+        if (kind == "service" and saved_routing is not None
+                and saved_routing["owner"] != {"kind": "service", "service_actor": actor}):
+            raise VerbError("not_found", "recurring schedule not found")
         return row
 
     async def _recurring_target(
@@ -1824,6 +1920,8 @@ class WindowSchedule:
     async def _recurring_template(
         self, msg: dict[str, Any], fields: dict[str, Any], *, kind: str, actor: str,
         seat: dict[str, Any] | None, admission_name: str,
+        routing_prior: dict[str, Any] | None = None,
+        routing_actor: tuple[str, str, dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """Admit the spawn template once, mirroring ``schedule_insert`` admission.
 
@@ -1840,6 +1938,8 @@ class WindowSchedule:
             raise VerbError("handoff_only_flag", "confirm_model_change applies only to handoff")
         if "idempotency_key" in msg:
             raise VerbError("idempotency_key_not_schedulable", "recurring dispatch identity is rule-owned")
+        if "routing" not in fields and any(key in fields for key in routing_schedule.QA_FIELDS):
+            raise VerbError("model_routing_schedule_intent", "recurring QA requires a routing intent")
         prompt_text = fields.get("initial_prompt")
         if not isinstance(prompt_text, str) or not prompt_text.strip():
             raise VerbError("invalid_request", "initial_prompt is required")
@@ -1888,12 +1988,20 @@ class WindowSchedule:
         }
         host = str(fields.get("target_host") or fields.get("host") or self.local_host)
         admission_msg = {
-            **msg, "host": host, "provider": requested["provider"] or msg.get("provider"),
-            "model": requested["model"] or None, "effort": requested["effort"] or None,
+            **msg, "host": host,
             "spec_ids": admission_spec_ids, "target_sha": None, "objective": objective,
             "role": fields.get("role"), "phase": fields.get("phase"),
             "visibility": fields.get("visibility"), "initial_prompt": prompt_text,
         }
+        if "routing" in fields:
+            admission_msg["routing"] = fields["routing"]
+            routing_schedule.validate_request(admission_msg)
+            admission_msg.update({key: fields[key] for key in routing_schedule.QA_FIELDS if key in fields})
+            if routing_prior is not None:
+                admission_msg["_routing_schedule_owner"] = routing_prior["owner"]
+        else:
+            admission_msg.update(provider=requested["provider"] or msg.get("provider"),
+                                 model=requested["model"] or None, effort=requested["effort"] or None)
         if fields.get("account") is not None or "account" in msg:
             admission_msg["account"] = fields.get("account")
         admission_msg.pop("spec_id", None)
@@ -1903,6 +2011,11 @@ class WindowSchedule:
             admission_msg.pop("parent_stream_id", None)
         admission = await self.spawnctl.admit_schedule(
             admission_msg, self.local_host, admission_name=admission_name,
+        )
+        routing_kind, routing_id, routing_seat = routing_actor or (kind, actor, seat)
+        saved_routing = routing_schedule.admitted_template(
+            admission_msg, admission, kind=routing_kind, actor=routing_id, seat=routing_seat,
+            prior=routing_prior,
         )
         binding = admission.get("spec_binding")
         if not isinstance(binding, dict):
@@ -1929,6 +2042,7 @@ class WindowSchedule:
             raise VerbError("invalid_request", "recurring spawn resolution is incomplete")
         raw = prompt_text.encode("utf-8")
         return {
+            **({"routing_template_json": _compact(saved_routing)} if saved_routing is not None else {}),
             "account": admission.get("account"),
             "account_owner_json": await self._account_owner(msg) if "account" in admission else None,
             "parent_mode": parent_mode,
@@ -2004,6 +2118,13 @@ class WindowSchedule:
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                existing = self._replay_receipt_tx(conn, msg, kind=kind, actor=actor)
+                if existing is not None:
+                    conn.rollback()
+                    return existing
+                saved_routing = routing_schedule.template(columns)
+                if saved_routing is not None:
+                    routing_schedule.verify_template(conn, saved_routing)
                 marks = ",".join("?" for _ in columns)
                 conn.execute(
                     f"INSERT INTO v2_recurring_schedules ({','.join(columns)}) VALUES ({marks})",
@@ -2031,7 +2152,8 @@ class WindowSchedule:
                 raise
 
         result = await self.store.submit(op)
-        await self._broadcast_recurring("recurring_created", recurring_id)
+        if result["recurring"]["recurring_id"] == recurring_id:
+            await self._broadcast_recurring("recurring_created", recurring_id)
         return result
 
     async def recurring_list(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -2060,6 +2182,7 @@ class WindowSchedule:
         self, rule_row: dict[str, Any], assignments: dict[str, Any], *, expected_generation: Any,
         recompute: dict[str, Any] | None = None,
         recovery_proof: dict[str, Any] | None = None,
+        routing_operation: tuple[dict[str, Any], str, str] | None = None,
         retirement_auth: tuple[dict[str, Any], str, str] | None = None,
         transaction: Callable[[sqlite3.Connection], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -2073,6 +2196,12 @@ class WindowSchedule:
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if routing_operation is not None:
+                    msg, kind, actor = routing_operation
+                    existing = self._replay_receipt_tx(conn, msg, kind=kind, actor=actor, phase="routing_update")
+                    if existing is not None:
+                        conn.rollback()
+                        return existing
                 current = _row(conn.execute(
                     "SELECT * FROM v2_recurring_schedules WHERE recurring_id=?", (recurring_id,),
                 ).fetchone())
@@ -2086,6 +2215,9 @@ class WindowSchedule:
                     raise VerbError("generation_conflict", "recurring template changed during admission")
                 now = datetime.now(timezone.utc)
                 values = dict(assignments)
+                saved_routing = routing_schedule.template(values)
+                if saved_routing is not None:
+                    routing_schedule.verify_template(conn, saved_routing)
                 if recompute is not None:
                     values["next_fire_at_utc"] = self._next_fire(recompute, now)
                 values.update(updated_at=_iso(now), generation=int(current["generation"]) + 1)
@@ -2094,33 +2226,58 @@ class WindowSchedule:
                     + ",".join(f"{key}=?" for key in values) + " WHERE recurring_id=? AND generation=?",
                     (*values.values(), recurring_id, current["generation"]),
                 )
-                if recovery_proof is not None:
-                    updated = {**current, **values}
+                result = {}
+                if routing_operation is not None:
+                    updated = _row(conn.execute(
+                        _RECURRING_SELECT + "WHERE r.recurring_id=?", (recurring_id,),
+                    ).fetchone())
+                    result = {"type": "schedule.recurring.update.ok", "recurring": _project_recurring(updated),
+                              "receipt_command": self._receipt_command("schedule", msg["request_id"], "routing_update")}
                     self._insert_receipt_tx(
-                        conn, request_id=str(uuid.uuid4()), phase="row_committed", surface="schedule",
-                        verb="schedule.recurring.update", actor_kind=recovery_proof["kind"],
-                        actor_id=recovery_proof["actor"], payload_sha=_recovery_template_digest(updated),
+                        conn, request_id=msg["request_id"], phase="routing_update", surface="schedule",
+                        verb="schedule.recurring.update", actor_kind=kind, actor_id=actor,
+                        payload_sha=_payload_sha(msg), target_id=recurring_id,
+                        measured={"generation": values["generation"]}, result=result, measured_at=_iso(now),
+                    )
+                if recovery_proof is not None:
+                    before_receipt = {**current, **values}
+                    self._insert_receipt_tx(
+                        conn, request_id=str(uuid.uuid4()),
+                        phase="row_committed", surface="schedule", verb="schedule.recurring.update",
+                        actor_kind=recovery_proof["kind"], actor_id=recovery_proof["actor"],
+                        payload_sha=_recovery_template_digest(before_receipt),
                         target_id=recurring_id, measured=self._recovery_measurement(
-                            updated, recovery_proof["subset"], owner_generation=recovery_proof["generation"]),
-                        result={"type": "schedule.recurring.update.ok", "recurring_id": recurring_id}, measured_at=_iso(now),
+                            before_receipt, recovery_proof["subset"], owner_generation=recovery_proof["generation"]),
+                        result={"type": "schedule.recurring.update.ok", "recurring_id": recurring_id},
+                        measured_at=_iso(now),
                     )
                 conn.commit()
-                return {}
+                return result
             except Exception:
                 conn.rollback()
                 raise
 
         async with self.store.front_desk_fence():
             result = await self.store.submit(transaction or op)
-        if transaction is not None:
+        if transaction is not None or routing_operation is not None:
             return result
         return await self._recurring_row(recurring_id) or {}
 
     async def recurring_update(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, seat = await self._actor(msg)
+        if msg.get("request_id"):
+            replay = await self._mutation_replay(
+                msg, phase="routing_update", surface="schedule", actor_kind=kind, actor_id=actor,
+            )
+            if replay is not None:
+                return replay
         row, fd = await self._recurring_target(msg, kind, actor, override=True)
         if fd is not None:
             return await self._recurring_override_set(msg, actor, row, fd)
+        routed_edit = "routing" in msg or row.get("routing_template_json") is not None
+        routing_operation = (msg, kind, actor) if routed_edit else None
+        if routing_operation is not None:
+            _valid_uuid(msg.get("request_id"))
         expected = msg.get("expected_generation")
         assignments: dict[str, Any] = {}
         recovery_proof = None
@@ -2154,12 +2311,24 @@ class WindowSchedule:
                 "name": assignments.get("name", row["name"]),
             }
             fields = {**prior, **{key: msg[key] for key in RECURRING_TEMPLATE_KEYS if key in msg}}
+            saved_routing = routing_schedule.template(row)
+            if saved_routing is not None:
+                fields = {**saved_routing["qa"], "routing": saved_routing["intent"], **fields}
+                if kind == "seat" and routing_schedule.seat_binding(msg["_auth_context"], seat or {}, actor) != saved_routing["owner"]:
+                    raise VerbError("model_routing_schedule_owner_stale", "the recurring routing owner generation changed")
+                if kind == "service" and saved_routing["owner"] != {"kind": "service", "service_actor": actor}:
+                    raise VerbError("model_routing_schedule_owner_stale", "the recurring routing owner does not match")
+            if "routing" in fields:
+                # New routing intent replaces the legacy tuple without carrying its defaults.
+                for field in ("provider", "model", "effort"):
+                    fields.pop(field, None)
             if "spec_id" in msg and "spec_ids" not in msg:
                 fields["spec_ids"] = []
             assignments.update(await self._recurring_template(
                 msg, fields, kind="seat" if creator_row else "operator",
                 actor=str(creator or actor), seat=creator_row,
                 admission_name=f"recurring-{str(row['recurring_id'])[-12:]}",
+                routing_prior=saved_routing, routing_actor=(kind, actor, seat),
             ))
             if "spec_id" in msg or "spec_ids" in msg:
                 subset = self._explicit_recovery_selection(
@@ -2172,9 +2341,11 @@ class WindowSchedule:
         if not assignments:
             raise VerbError("invalid_request", "nothing to update")
         updated = await self._recurring_write(row, assignments, expected_generation=expected, recompute=recompute,
-                                             recovery_proof=recovery_proof)
+                                             recovery_proof=recovery_proof, routing_operation=routing_operation)
         await self._broadcast_recurring("recurring_updated", str(row["recurring_id"]))
-        return {"type": "schedule.recurring.update.ok", "recurring": _project_recurring(updated)}
+        return updated if routing_operation is not None else {
+            "type": "schedule.recurring.update.ok", "recurring": _project_recurring(updated),
+        }
 
     @staticmethod
     def _override_reason(msg: dict[str, Any]) -> str:
@@ -2223,6 +2394,24 @@ class WindowSchedule:
             ),
             "name": row["name"],
         }
+        saved_routing = routing_schedule.template(row)
+        if saved_routing is not None:
+            if provider != row["resolved_provider"] or (
+                "model" in msg and msg["model"] != row["resolved_model"]
+            ):
+                raise VerbError("model_routing_schedule_intent", "change the routing intent to change the model")
+            account_msg = {key: value for key, value in msg.items() if key not in routing_schedule.TUPLE_FIELDS}
+            template = await self._recurring_template(
+                account_msg, {**fields, **saved_routing["qa"], "routing": saved_routing["intent"]},
+                kind="front_desk", actor=actor, seat=None, routing_prior=saved_routing,
+                routing_actor=("seat", actor, await self._session(actor)),
+                admission_name=f"recurring-{str(row['recurring_id'])[-12:]}",
+            )
+            result = await self._recurring_write(row, {}, expected_generation=None, transaction=self._recurring_override_tx(
+                msg, actor, row, fd, action="set", reason=reason, assignments={"account": template["account"]},
+                result_type="schedule.recurring.update.ok"))
+            await self._broadcast_recurring("recurring_updated", str(row["recurring_id"]))
+            return result
 
         async def admit(model: str) -> dict[str, Any]:
             # Not a seat admission: the FD need not hold the rule's specs.
@@ -2374,7 +2563,8 @@ class WindowSchedule:
             return {"type": "schedule.recurring.resume.ok", "recurring": _project_recurring(row)}
         # Re-arms from now: a paused interval is neither replayed nor counted as missed.
         updated = await self._recurring_write(
-            row, {"state": "active"}, expected_generation=msg.get("expected_generation"),
+            row, {"state": "active", **({"routing_pause_code": None} if row.get("routing_pause_code") else {})},
+            expected_generation=msg.get("expected_generation"),
             recompute=_decode(row["recurrence_json"], {}),
         )
         await self._broadcast_recurring("recurring_resumed", str(row["recurring_id"]))
@@ -2402,18 +2592,32 @@ class WindowSchedule:
 
     async def recurring_run(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, _ = await self._actor(msg)
+        operation = None
+        if msg.get("request_id"):
+            replay = await self._mutation_replay(
+                msg, phase="routing_run", surface="schedule", actor_kind=kind, actor_id=actor,
+            )
+            if replay is not None:
+                return replay
+            operation = (msg, kind, actor)
         row = await self._recurring_target(msg, kind, actor)
+        if operation is None and (row.get("routing_template_json") or row.get("routing_pause_code")):
+            _valid_uuid(msg.get("request_id"))
         recurring_id = str(row["recurring_id"])
         await self._broadcast_recurring("recurring_run_requested", recurring_id, row=row)
         parent = await self._assistant_parent() if row["parent_mode"] == "assistant" else None
         now = datetime.now(timezone.utc)
         outcome = await self.store.submit(lambda conn: self._materialise_tx(
-            conn, recurring_id, now=now, parent_stream=parent, manual=True,
+            conn, recurring_id, now=now, parent_stream=parent, manual=True, operation=operation,
         ))
+        if outcome["outcome"] == "replay":
+            return outcome["result"]
         if outcome["outcome"] != "materialised":
             reason = outcome.get("reason") or "not_found"
             raise VerbError(reason, f"recurring run refused: {reason}")
         await self._announce_materialised(outcome)
+        if operation is not None:
+            return outcome["result"]
         updated = await self._recurring_row(recurring_id)
         return {
             "type": "schedule.recurring.run.ok", "recurring": _project_recurring(updated),
@@ -2446,6 +2650,7 @@ class WindowSchedule:
     def _materialise_tx(
         self, conn: sqlite3.Connection, recurring_id: str, *, now: datetime,
         parent_stream: str | None, manual: bool,
+        operation: tuple[dict[str, Any], str, str] | None = None,
     ) -> dict[str, Any]:
         """One rule, one transaction: decide (miss/overlap/unbound/fire), insert, advance.
 
@@ -2455,6 +2660,12 @@ class WindowSchedule:
         """
         conn.execute("BEGIN IMMEDIATE")
         try:
+            if operation is not None:
+                msg, kind, actor = operation
+                existing = self._replay_receipt_tx(conn, msg, kind=kind, actor=actor, phase="routing_run")
+                if existing is not None:
+                    conn.rollback()
+                    return {"outcome": "replay", "result": existing}
             rule = _row(conn.execute(
                 "SELECT * FROM v2_recurring_schedules WHERE recurring_id=?", (recurring_id,),
             ).fetchone())
@@ -2520,6 +2731,15 @@ class WindowSchedule:
                 )
                 conn.execute("UPDATE v2_schedules SET account=?,account_owner_json=? WHERE schedule_id=?",
                              (rule.get("account"), rule.get("account_owner_json"), schedule_id))
+                saved_routing = routing_schedule.template(rule)
+                if saved_routing is not None:
+                    qa = saved_routing["qa"]
+                    conn.execute(
+                        "UPDATE v2_schedules SET routing_template_json=?,qa_spec_id=?,qa_surface=?,"
+                        "qa_cycle=?,qa_owner_generation=? WHERE schedule_id=?",
+                        (rule["routing_template_json"], qa.get("qa_spec_id"), qa.get("qa_surface"),
+                         qa.get("qa_cycle"), qa.get("qa_owner_generation"), schedule_id),
+                    )
                 self._insert_receipt_tx(
                     conn, request_id=request_id, phase="row_committed", surface="schedule",
                     verb="schedule.recurring.materialise", actor_kind="service", actor_id=RECURRING_OWNER,
@@ -2527,6 +2747,7 @@ class WindowSchedule:
                         {"recurring_id": recurring_id, "occurrence": occurrence}).encode()).hexdigest(),
                     target_id=schedule_id,
                     measured={"state": "pending", "generation": 1, "recurring_id": recurring_id,
+                              "recurring_generation": int(rule["generation"]) + 1,
                               "configured_recovery_owner_stream_id": creator or None,
                               **self._recovery_measurement(dict(conn.execute(
                                   "SELECT * FROM v2_schedules WHERE schedule_id=?", (schedule_id,)).fetchone()),
@@ -2546,9 +2767,23 @@ class WindowSchedule:
                 + ",".join(f"{key}=?" for key in values) + ",generation=generation+1 WHERE recurring_id=?",
                 (*values.values(), recurring_id),
             )
+            result = None
+            if operation is not None:
+                current = _row(conn.execute(
+                    _RECURRING_SELECT + "WHERE r.recurring_id=?", (recurring_id,),
+                ).fetchone())
+                result = {"type": "schedule.recurring.run.ok", "recurring": _project_recurring(current),
+                          "schedule_id": schedule_id,
+                          "receipt_command": self._receipt_command("schedule", msg["request_id"], "routing_run")}
+                self._insert_receipt_tx(
+                    conn, request_id=msg["request_id"], phase="routing_run", surface="schedule",
+                    verb="schedule.recurring.run", actor_kind=kind, actor_id=actor,
+                    payload_sha=_payload_sha(msg), target_id=recurring_id, measured_at=timestamp,
+                    measured={"schedule_id": schedule_id}, result=result,
+                )
             conn.commit()
             return {"outcome": "materialised", "schedule_id": schedule_id,
-                    "recurring_id": recurring_id, "created": existing is None}
+                    "recurring_id": recurring_id, "created": existing is None, "result": result}
         except Exception:
             conn.rollback()
             raise

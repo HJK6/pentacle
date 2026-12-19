@@ -529,3 +529,81 @@ def test_unruled_mirror_replay_does_not_scan_unrelated_history(monkeypatch, reop
             assert len(steps) < 30, len(steps)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("code", ["routing_model_forbidden", "account_pool_cap_reached", "provider_cli_pin_unavailable", "pool_at_cap"])
+@pytest.mark.parametrize("source", ["exception", "journal"])
+@pytest.mark.parametrize("covered", [True, False])
+def test_admission_denial_stops_advisor_attempts(monkeypatch, code, source, covered):
+    from sessions import VerbError
+    from advisor_sessions import AdvisorSessions
+
+    async def go():
+        async with session_rig(monkeypatch, ("advice", "session_close")) as h:
+            calls = []
+            async def denied(msg, host):
+                calls.append(msg)
+                if source == "exception":
+                    raise VerbError(code, "admission refused")
+                h.outcomes[msg["request_id"]] = {"state": "failed", "request_id": msg["request_id"], "error_code": code}
+                return {"type": "spawn.ok"}  # Exercise the durable status projection.
+            h.server.spawnctl.spawn = denied
+            row = await h.request("hard-denial", action="advice" if covered else "session_close", covered=covered)
+            await h.tick()
+            await h.tick()
+            await h.r.advisor_sessions.stop()
+            h.r.advisor_sessions = AdvisorSessions(h.r)
+            await h.store.submit(lambda c: c.execute("UPDATE v2_advisor_sessions SET ended_at=ended_at-1800 WHERE ended_at IS NOT NULL"))
+            for _ in range(3):
+                await h.tick()
+            records = await h.store.submit(lambda c: [dict(r) for r in c.execute("SELECT * FROM v2_advisor_sessions")])
+            assert len(calls) == len(records) == 1
+            assert records[0]["ended_at"] is not None and records[0]["failed"]
+            if covered:
+                assert (await h.r._fetch(row["ruling_request_id"]))["state"] == "pending"
+            else:
+                assert (await h.r._fetch(row["ruling_request_id"]))["reason"] == "authority_unavailable"
+            notices = await h.store.submit(lambda c: c.execute("SELECT count(*) FROM v2_outbound_notices WHERE notice_id LIKE 'advisor-session-failed:%'").fetchone()[0])
+            assert notices == 1
+    asyncio.run(go())
+
+
+def test_transient_account_transaction_failure_still_retries(monkeypatch):
+    from sessions import VerbError
+    async def go():
+        async with session_rig(monkeypatch) as h:
+            calls = []
+            async def transient(msg, host):
+                calls.append(msg)
+                raise VerbError("account_transaction_nested", "temporary transaction failure")
+            h.server.spawnctl.spawn = transient
+            await h.request("transient-account")
+            await h.tick()
+            await h.tick()
+            assert len(calls) == 2
+    asyncio.run(go())
+
+
+def test_denial_survives_stale_reconciliation_and_restart(monkeypatch):
+    from advisor_sessions import AdvisorSessions
+    from sessions import VerbError
+    async def go():
+        async with session_rig(monkeypatch) as h:
+            calls = []
+            async def denied(msg, host):
+                calls.append(msg)
+                raise VerbError("routing_model_forbidden", "refused")
+            h.server.spawnctl.spawn = denied
+            await h.request("stale-reconcile")
+            await h.tick()
+            record = await h.store.submit(lambda c: dict(c.execute("SELECT * FROM v2_advisor_sessions").fetchone()))
+            assert record["end_reason"] == "admission_denied:routing_model_forbidden"
+            # A concurrent tick may have read the row before the refusal was saved.
+            await h.r.advisor_sessions.finish(record, "spawn_refused", failed=True)
+            await h.r.advisor_sessions.stop()
+            h.r.advisor_sessions = AdvisorSessions(h.r)
+            await h.tick()
+            assert len(calls) == 1
+            record = await h.store.submit(lambda c: dict(c.execute("SELECT * FROM v2_advisor_sessions").fetchone()))
+            assert record["end_reason"] == "admission_denied:routing_model_forbidden"
+    asyncio.run(go())
