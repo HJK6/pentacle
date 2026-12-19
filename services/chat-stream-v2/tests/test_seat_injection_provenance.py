@@ -224,8 +224,11 @@ def test_system_receipt_negative_controls():
 
 @pytest.mark.parametrize('provider,native,large', [('claude', False, False),
                                                  ('claude', False, True), ('codex', True, False)])
-def test_spawn_admission_delivers_composed_cli_bytes(provider, native, large, monkeypatch):
+@pytest.mark.parametrize('handoff', [False, True], ids=['child', 'handoff'])
+def test_spawn_admission_delivers_composed_cli_bytes(provider, native, large, handoff, monkeypatch, tmp_path):
     import launch
+    from ingest import append_ingested_event
+
     async def run():
         store = Store(':memory:')
         store.start()
@@ -252,8 +255,10 @@ def test_spawn_admission_delivers_composed_cli_bytes(provider, native, large, mo
                 raise AssertionError('spawn admission did not open the target')
             async def deliver(self, name, wire):
                 self.wire = wire
-                await store.append_session_event('hosta:' + name, normalize(provider, wire),
-                                                  identity='delivered-wire', limit=500)
+                async def broadcast(frame):
+                    if frame['type'] == 'chat.event':
+                        self.live = frame['event']
+                await append_ingested_event(store, broadcast, normalize(provider, wire), recent_limit=500)
             async def paste(self, name, text):
                 await self.deliver(name, text)
             async def capture(self, name):
@@ -274,13 +279,51 @@ def test_spawn_admission_delivers_composed_cli_bytes(provider, native, large, mo
         monkeypatch.setattr(ctl, '_resolve_launch', resolve)  # counterpart launcher only
         monkeypatch.setattr(tmux_transport, 'INITIAL_PROMPT_STAGE_THRESHOLD_BYTES', 100 if large else 10000)
         try:
-            await sessions.open('hosta', 'v2-parent', provider=provider)
-            args = argparse.Namespace(initial_prompt='Review.\n' + ('x' * 200 if large else ''), initial_prompt_file=None)
-            composed = _initial_prompt_payload(args, None, baseline_content='# QA Baseline\nRead the spec.')[0]['initial_prompt']
+            await sessions.open('hosta', 'v2-parent', provider=provider, role='lead',
+                                effective_model='gpt-5.6-sol' if native else 'claude-opus-4-8',
+                                effective_effort='high')
+            path = tmp_path / 'brief.md'
+            path.write_text('Review.\n' + ('x' * 200 if large else ''))
+            args = argparse.Namespace(initial_prompt=None, initial_prompt_file=path)
+            payload, _ = _initial_prompt_payload(args, None, baseline_content='# QA Baseline\nRead the spec.')
+            composed = payload['initial_prompt']
+            lineage = ({'handoff': True, 'handoff_from_stream_id': PARENT} if handoff
+                       else {'parent_stream_id': PARENT})
             reply = await ctl.spawn({'objective': 'Validate input provenance', 'session_name': 'v2-child',
-                'request_id': SPAWN, 'parent_stream_id': PARENT, 'ready_marker': 'READY',
-                'initial_prompt': composed}, 'hosta')
+                'request_id': SPAWN, 'ready_marker': 'READY', **lineage, **payload}, 'hosta')
             assert reply['initial_prompt_delivery']['state'] == 'delivered'
+            if handoff:
+                stream = 'hosta:v2-child'
+                replay, = await store.fetch_session_event_tail(stream, limit=10)
+                for note in (tmux.live, replay):
+                    assert note['kind'] == 'SYSTEM'
+                    assert note['raw']['subtype'] == 'handoff-initial-prompt'
+                    assert note['raw']['input_provenance'] == {'kind': 'service', 'verified': True}
+                    assert note['text'] == tmux.wire
+                # A genuine provider USER event entering through the same real
+                # ingress must not inherit the handoff binding. The three
+                # parameter variants below cover Claude inline, Claude staged,
+                # and Codex native delivery shapes.
+                control_text = f'Operator-authored control for {provider} large={large}.'
+                control = normalize(provider, control_text)
+                control_live = None
+                async def capture_control(frame):
+                    nonlocal control_live
+                    if frame['type'] == 'chat.event':
+                        control_live = frame['event']
+                control['stream_id'] = stream
+                control_seq = await append_ingested_event(
+                    store, capture_control, control, recent_limit=500,
+                )
+                control_history = await store.fetch_projected_session_event(stream, control_seq)
+                assert control_live['kind'] == 'USER'
+                assert control_live['text'] == control_text
+                assert control_history['kind'] == 'USER'
+                assert control_history['text'] == control_text
+                copy = {**normalize(provider, tmux.wire), 'timestamp': '2026-10-01T00:00:00Z'}
+                seq = await store.append_session_event(stream, copy, identity='operator-copy', limit=500)
+                assert (await store.fetch_projected_session_event(stream, seq))['kind'] == 'USER'
+                return
             event = normalize(provider, tmux.wire)
             assert event['kind'] == 'TELL'
             assert event['raw']['sender'] == PARENT

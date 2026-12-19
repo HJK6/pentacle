@@ -1701,3 +1701,23 @@ test('Next uses typed Design previews while legacy and malformed links keep thei
     dom.window.close();
   }
 });
+
+test('handoff notes stay visible with either duration setting and operator copies stay user messages', () => {
+  const text = 'Continue the work.\n<fixture> ' + 'x'.repeat(300);
+  const controller = controllerWithEvents([
+    makeEvent({ kind: 'SYSTEM', raw: { subtype: 'handoff-initial-prompt' }, text }),
+    makeEvent({ kind: 'USER', daemon_seq: 2, text }),
+  ]);
+  for (const includeSystem of [false, true]) {
+    const detail = controller.selectSessionDetail(STREAM, { includeSystem, systemRows: 'timing-only' });
+    const items = detail!.transcriptItems;
+    assert.deepEqual(items.map(item => item.displayRule), ['system:handoff', 'bubble:user']);
+    assert.equal(items[0].tone, 'system');
+    assert.equal(items[0].isUser, false);
+    const { container } = newDom();
+    container.innerHTML = renderTranscriptItemHtml(items[0], CHROME);
+    assert.equal(container.querySelector('.slot-chat-disclosure-label')?.textContent, 'System handoff');
+    assert.ok(container.textContent?.includes(text));
+    assert.equal(container.querySelector('.is-user, fixture'), null);
+  }
+});

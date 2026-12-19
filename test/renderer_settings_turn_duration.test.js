@@ -104,6 +104,7 @@ function installRenderer({ settingsRecord = null } = {}) {
       ];
       if (options.includeSystem === true) {
         transcriptItems.push(
+          { id: 'handoff', tone: 'system', displayRule: 'system:handoff', text: 'Continue' },
           {
             id: 'summary-1',
             timestampLabel: '',
@@ -290,6 +291,7 @@ test('showTurnDuration settings switch reselects system timing rows and repaints
   assert.equal(selectCalls.at(-1).options.systemRows, 'timing-only', 'ON filters system rows before selector windowing');
   assert.equal(renderCalls.at(-1).showTurnDuration, true, 'ON passes render option true');
   assert.ok(renderCalls.at(-1).rules.includes('activity:turn-summary'), 'ON detail contains the turn-summary row');
+  assert.ok(renderCalls.at(-1).rules.includes('system:handoff'));
   assert.ok(!renderCalls.at(-1).rules.includes('activity:system'), 'non-timing system rows stay filtered out');
   assert.ok(!renderCalls.at(-1).rules.includes('system:compacted'), 'context compaction markers are not timing rows');
   assert.ok(

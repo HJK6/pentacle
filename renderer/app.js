@@ -347,7 +347,7 @@ function selectSlotSessionDetail(streamId, showTurnDuration, emitRenderTelemetry
   });
   if (!detail || showTurnDuration !== true) return detail;
   const items = Array.isArray(detail.transcriptItems) ? detail.transcriptItems : [];
-  const filteredItems = items.filter((item) => item?.tone !== 'system' || isTimingSystemTranscriptItem(item));
+  const filteredItems = items.filter((item) => item?.tone !== 'system' || item.displayRule === 'system:handoff' || isTimingSystemTranscriptItem(item));
   return filteredItems.length === items.length
     ? detail
     : { ...detail, transcriptItems: filteredItems };

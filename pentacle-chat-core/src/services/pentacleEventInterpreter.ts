@@ -33,6 +33,7 @@ export type PentacleEventCase =
   | 'write-action'
   | 'thinking'
   | 'system'
+  | 'handoff-note'
   | 'system-notice'
   | 'terminal-divider'
   | 'turn-summary'
@@ -66,6 +67,7 @@ export type PentacleDisplayRule =
   | 'activity:question'
   | 'activity:turn-summary'
   | 'terminal:divider'
+  | 'system:handoff'
   | 'system:compacted'
   | 'draft:composer'
   | 'hidden:status'
@@ -111,6 +113,7 @@ export function normalizedEventText(text: string) {
 
 const PLUMBING_PREVIEW_CHAR_LIMIT = 72;
 const COLLAPSED_DISCLOSURE_CASES = new Set<PentacleEventCase>([
+  'handoff-note',
   'peer-agent-message',
   'tool-command',
   'tool-output',
@@ -931,6 +934,10 @@ export function interpretPentacleEvent(
   const source = String(event.raw?.source || '');
   const transport = String(event.raw?.transport || '');
   const userText = kind === 'USER' ? stripTerminalPromptPrefix(text) : text;
+
+  if (kind === 'SYSTEM' && event.raw?.subtype === 'handoff-initial-prompt') {
+    return interpreted(event, 'handoff-note', 'system:handoff', 'system', 'System handoff', text, false, 'Initial prompt delivered to a handoff successor.');
+  }
 
   const hasEnvelopeField = kind === 'USER' && Object.prototype.hasOwnProperty.call(event, 'message_envelope');
   const taggedEnvelope = hasEnvelopeField ? validMessageEnvelope(event) : null;
