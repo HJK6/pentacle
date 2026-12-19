@@ -1,0 +1,101 @@
+"""Lane placement and review derived from existing thread events and live tags."""
+
+import json
+
+from store_routing import _member_finalized_conn
+import thread_registry as registry
+import thread_tags as tags
+
+
+def filing(conn, identity):
+    row = conn.execute("""SELECT sequence,actor_generation FROM v2_thread_events
+        WHERE thread_id=? AND operation='filed' ORDER BY sequence DESC LIMIT 1""", (identity,)).fetchone()
+    targets = tags.live_tags(conn, ("thread_event", "", str(row[0]))) if row else ()
+    lanes = [key for kind, key in targets if kind == "lane"]
+    return {"sequence": row[0] if row else 0, "home_lane": lanes[0] if lanes else None,
+            "linked_lanes": lanes[1:], "goal": next((key for kind, key in targets if kind == "goal"), None),
+            "operator_override": bool(row and row[1] is None),
+            "color_key": lanes[0] if lanes else "gray", "mark": identity}
+
+
+def file_thread(conn, stream, args, actor, generation):
+    """The first lane on a filing event is home. Never reassign the work or copy messages."""
+    registry.require_enabled(conn)
+    identity = args.get("thread_id")
+    current = registry._show(conn, stream, identity)
+    if current["state"] != "open":
+        raise ValueError("thread_not_open")
+    home, linked, goal = args.get("home_lane"), args.get("linked_lanes", []), args.get("goal")
+    if not isinstance(linked, list) or (home is None and (linked or goal is not None)):
+        raise ValueError("thread_filing_invalid")
+    lanes = [] if home is None else [home, *linked]
+    if any(not isinstance(lane, str) or not tags.LANE_ID.fullmatch(lane) or not conn.execute(
+            "SELECT 1 FROM v2_assistant_composite_lanes WHERE stream_id=? AND lane_id=?",
+            (stream, lane)).fetchone() for lane in lanes) or len(set(lanes)) != len(lanes):
+        raise ValueError("thread_filing_invalid")
+    if goal is not None:
+        goals = tags._state_conn(conn).get("goal_observations", {})
+        record = goals.get(goal) if isinstance(goal, str) else None
+        if not record or (record.get("facts") or {}).get("lane_id") not in lanes:
+            raise ValueError("thread_filing_invalid")
+    prior = filing(conn, identity)
+    if prior["operator_override"] and generation is not None:
+        raise ValueError("thread_filing_locked")
+    if (home, linked, goal, generation is None) == (
+            prior["home_lane"], prior["linked_lanes"], prior["goal"], prior["operator_override"]):
+        return prior
+    expected = args.get("expected_filing")
+    if type(expected) is not int or expected != prior["sequence"]:
+        raise ValueError("thread_filing_stale")
+    event = conn.execute("""INSERT INTO v2_thread_events(thread_id,operation,actor,actor_generation,created_at)
+        VALUES (?,'filed',?,?,?)""", (identity, actor, generation, tags.timestamp()))
+    entry = registry.resolve(conn, event.lastrowid)
+    tags.ensure_entry(conn, entry)
+    targets = [("lane", lane) for lane in lanes]
+    if goal is not None:
+        targets.append(("goal", goal))
+    tags.add_tags(conn, entry, targets, origin="thread.file", actor=actor, generation=generation)
+    return filing(conn, identity)
+
+
+def linked_questions(conn, identity):
+    return [row[0] for row in conn.execute("""SELECT subject_id FROM v2_thread_tags
+        WHERE target_kind='thread' AND target_id=? AND subject_kind='question'
+        AND retired_at IS NULL ORDER BY id""", (identity,))]
+
+
+def waiting(conn, identity, path):
+    ids = linked_questions(conn, identity)
+    if not ids:
+        return []
+    with tags.open_questions(path) as db:
+        return [key for key in ids if (row := tags.question_row(db, key)) and row["state"] == "open"]
+
+
+def review(conn, stream, questions_path):
+    """Suggest candidates only. A final reply is evidence for review, never authority to close."""
+    registry.require_enabled(conn)
+    titles, settled, overdue = {}, [], []
+    now = tags.timestamp()
+    promises = {}
+    for row in conn.execute("""SELECT owed_id,source_ids,due_at FROM v2_assistant_owed
+            WHERE stream_id=? AND state='open' ORDER BY due_at,owed_id""", (stream,)):
+        for source in json.loads(row["source_ids"]):
+            promises.setdefault(source, []).append((row["owed_id"], row["due_at"]))
+    for thread in conn.execute(registry.CURRENT + " ORDER BY t.thread_id", (stream,)):
+        if thread["state"] != "open":
+            continue
+        identity = thread["thread_id"]
+        key = " ".join(thread["title"].casefold().split())
+        titles.setdefault(key, []).append(identity)
+        inputs = [r[0] for r in conn.execute("""SELECT subject_id FROM v2_thread_tags
+            WHERE target_kind='thread' AND target_id=? AND subject_kind='operator_message'
+            AND subject_stream=? AND retired_at IS NULL ORDER BY id""", (identity, stream))]
+        outstanding = {item for source in inputs for item in promises.get(source, ())}
+        due = sorted(item for item in outstanding if item[1] and item[1] <= now)
+        overdue.extend(dict(thread_id=identity, owed_id=key, due_at=date) for key, date in due)
+        if (inputs and not outstanding and all(_member_finalized_conn(conn, stream, key) for key in inputs)
+                and not waiting(conn, identity, questions_path)):
+            settled.append({"thread_id": identity, "answered": inputs})
+    return {"duplicates": [group for group in titles.values() if len(group) > 1],
+            "settled": settled, "overdue": overdue}

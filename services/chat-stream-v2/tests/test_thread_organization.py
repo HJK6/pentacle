@@ -1,0 +1,104 @@
+"""Thread filing and cleanup use the ledger and the existing source records."""
+import pytest
+
+from test_assistant_owed import ASSISTANT, ROOT, auth, owed, reply
+from test_thread_brief import GOAL, LANE, OPERATOR, seed_brief
+from test_thread_filing import run_with_questions, seed_question
+from test_thread_publish_tags import run
+from test_thread_registry import command, configure, opened, tag, timeline
+
+SECOND = "wl-secondary"
+
+
+def lanes(conn):
+    seed_brief(conn)
+    with conn:
+        conn.execute("""INSERT INTO v2_assistant_composite_lanes
+            (lane_id,stream_id,phase,title,work_state,created_at,updated_at)
+            VALUES (?,?,'execution','Secondary','active','2026-01-01','2026-01-01')""", (SECOND, ASSISTANT))
+
+
+def test_lane_filing_replay_override_and_history(tmp_path):
+    async def body(h):
+        await configure(h)
+        await h.store.submit(lanes)
+        tid = await opened(h, "Composer")
+        initial = await command(h, "show", tid, include_context=True)
+        assert initial["filing"]["home_lane"] is None
+        assert initial["filing"]["color_key"] == "gray"
+        args = dict(home_lane=LANE, linked_lanes=[SECOND], goal=GOAL, expected_filing=0)
+        filed = await command(h, "file", tid, caller=auth(h), **args)
+        assert filed["color_key"] == LANE and filed["mark"] == tid
+        assert filed["linked_lanes"] == [SECOND] and filed["goal"] == GOAL
+        assert await command(h, "file", tid, caller=auth(h), **args) == filed
+        with pytest.raises(ValueError, match="thread_filing_stale"):
+            await command(h, "file", tid, home_lane=SECOND, expected_filing=0)
+        with pytest.raises(ValueError, match="thread_filing_invalid"):
+            await command(h, "file", tid, **(args | {"home_lane": "wl-absent"}))
+        changed = await command(h, "file", tid, home_lane=SECOND, expected_filing=filed["sequence"])
+        with pytest.raises(ValueError, match="thread_filing_locked"):
+            await command(h, "file", tid, caller=auth(h), **(args | {"expected_filing": changed["sequence"]}))
+        await h.ledger.request("rebuild", {}, OPERATOR)
+        shown = await command(h, "show", tid, include_context=True)
+        assert shown["filing"] == changed and shown["lead"] == initial["lead"]
+        assert len((await command(h, "list"))["threads"]) == 1
+        assert len(await timeline(h, tid)) == 3
+    run(tmp_path, body)
+
+
+def test_cleanup_read_only_and_resolved_duplicate_disappears(tmp_path):
+    async def body(h):
+        await configure(h)
+        first = await opened(h, "Composer  melody")
+        second = await opened(h, "composer melody")
+        await opened(h, "Other")
+        def changes(c):
+            return c.total_changes
+        before = await h.store.submit(changes)
+        result = await command(h, "review")
+        assert result == await command(h, "review")
+        assert await h.store.submit(changes) == before
+        assert result["duplicates"] == [sorted([first, second])]
+        await command(h, "finish", second)
+        assert (await command(h, "review"))["duplicates"] == []
+    run(tmp_path, body)
+
+
+def test_question_links_survive_rebuild_and_waiting_is_not_unread(tmp_path):
+    async def body(h, db):
+        await configure(h)
+        tid = await opened(h, "Clarification")
+        seed_question(db, "q-example", producer=ROOT)
+        await h.ledger.request("tag.add", {"subject": "question:q-example",
+                                         "tag": "thread:" + tid}, OPERATOR)
+        show = await command(h, "show", tid, include_context=True)
+        assert show["waiting_for_operator"] == ["q-example"]
+        assert "unread" not in show
+        from test_thread_filing import set_stored_answer
+        set_stored_answer(db, "q-example", {"text": "Proceed"})
+        await h.ledger.request("rebuild", {}, OPERATOR)
+        assert (await command(h, "show", tid, include_context=True))["waiting_for_operator"] == []
+        assert any(r["subject_id"] == "q-example" for r in await timeline(h, tid))
+    run_with_questions(tmp_path, body)
+
+
+def test_review_requires_final_reply_and_no_outstanding_promise(tmp_path):
+    async def body(h):
+        await configure(h)
+        tid = await opened(h, "Result")
+        route = await h.route("request-a")
+        await tag(h, "request-a", tid)
+        assert not (await command(h, "review"))["settled"]
+        await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+        assert (await command(h, "review"))["settled"] == [{"thread_id": tid, "answered": ["request-a"]}]
+        oid = (await owed(h, "open", label="Follow up", message_id="request-a"))["item"]["owed_id"]
+        assert not (await command(h, "review"))["settled"]
+
+        def mature(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_owed SET due_at='2001-01-01T00:00:00Z'")
+        await h.store.submit(mature)
+        result = await command(h, "review")
+        assert not result["settled"]
+        assert result["overdue"] == [{"thread_id": tid, "owed_id": oid, "due_at": "2001-01-01T00:00:00Z"}]
+    run(tmp_path, body)

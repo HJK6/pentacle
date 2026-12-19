@@ -31,6 +31,7 @@ import thread_lead_delivery
 import thread_reply_duty
 import thread_lead_reply
 import thread_registry
+import thread_organization as organization
 import thread_request
 import thread_delivery_resolver as resolver
 import thread_subscription
@@ -40,9 +41,9 @@ import thread_tags as tags
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
-           | thread_registry.ACTIONS | {"thread.post", "thread.reply"})
+           | thread_registry.ACTIONS | {"thread.file", "thread.review", "thread.post", "thread.reply"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
-          | thread_request.WRITES | thread_registry.WRITES | {"thread.post", "thread.reply"})
+          | thread_request.WRITES | thread_registry.WRITES | {"thread.file", "thread.post", "thread.reply"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get",
@@ -798,12 +799,23 @@ class ThreadLedger:
             if action == "thread.post":
                 return thread_lead_publish.post(conn, self.composite_stream, args, auth)
             role, actor, generation = self._authorize(conn, action, auth)
+            if action == "thread.file":
+                return organization.file_thread(conn, self.composite_stream, args, actor, generation)
+            if action == "thread.review":
+                return organization.review(conn, self.composite_stream, self.questions_path)
             if action in thread_registry.ACTIONS:
                 if role == "seat":
                     _require_lead(conn, actor, generation, args.get("thread_id"))
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
-                return thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
-                                               front_desk=desk)
+                result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
+                                                 front_desk=desk)
+                if action in ("thread.show", "thread.list") and args.get("include_context") is True:
+                    for item in result.get("threads", [result]):
+                        item["filing"] = organization.filing(conn, item["thread_id"])
+                        if role == "operator" and action == "thread.show":
+                            item["waiting_for_operator"] = organization.waiting(
+                                conn, item["thread_id"], self.questions_path)
+                return result
             if action in thread_subscription.ACTIONS:
                 return thread_subscription.request(conn, self.composite, action, args, actor=actor)
             if action in thread_request.ACTIONS:
