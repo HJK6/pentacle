@@ -306,8 +306,13 @@ def _reserve_start(conn, ledger, args, actor, body):
             raise ValueError("thread_direct_request_conflict")
         thread_id = existing["thread_id"]
         turn = _turns(conn, thread_id)[0]
-        # A completed reservation is replayable even after a move or archival.
-        return existing, turn, _attempts(conn, turn["turn_id"])[0]
+        # Only the original reservation can be resumed by the start key.
+        # A superseding recovery owns its own launch, input and answer choices.
+        attempts = _attempts(conn, turn["turn_id"])
+        original = attempts[0]
+        if len(attempts) > 1 or original["launch_lost"] or turn["reply_event_id"] is not None:
+            return existing, turn, None
+        return existing, turn, original
     registry.require_evolution(conn)
     server = ledger.server
     hosts = getattr(server.spawnctl, "hosts", None)
@@ -576,6 +581,7 @@ async def request(ledger, action, args, auth):
                     direct, turn, attempt = await _write(ledger, _reserve_send, args, actor, body, current)
                 else:
                     direct, turn, attempt, body = await _write(ledger, _reserve_recovery, args, actor, current)
-        await _deliver(ledger, direct, turn, attempt, actor, body, auth)
+        if attempt is not None:
+            await _deliver(ledger, direct, turn, attempt, actor, body, auth)
         await _write(ledger, lambda conn, _: settle(conn, direct["thread_id"]))
         return await ledger.store.read_feature(lambda c: _show(c, ledger, direct["thread_id"], actor), slow=True)

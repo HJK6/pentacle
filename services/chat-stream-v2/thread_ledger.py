@@ -211,7 +211,7 @@ def timeline_key(row):
     return [row[name] for name in TIMELINE_KEY]
 
 
-def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None):
+def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None, actor=None):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
@@ -254,6 +254,17 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
                     WHERE thread_id IN (SELECT value FROM json_each(?)))))"""
             params.append(sources)
         where.append(tagged)
+    # A source reference can itself identify a private producer. Filter
+    # before the page limit so neither entries nor continuation keys expose it.
+    if thread_direct._initialized(conn):
+        where.append("""NOT EXISTS (
+            SELECT 1 FROM v2_thread_direct_attempts a
+            JOIN v2_thread_direct_turns d USING(turn_id)
+            JOIN v2_thread_direct_starts s USING(thread_id)
+            WHERE s.operator IS NOT ? AND a.stream_id IN
+                (e.subject_stream, e.author, json_extract(e.pointer_json,'$.asker'),
+                 json_extract(e.pointer_json,'$.recipient_stream_id')))""")
+        params.append(actor)
     if before is not None:
         where.append("e.happened_at<?")
         params.append(_date(before))
@@ -265,9 +276,16 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     if kinds:
         where.append("e.entry_kind IN (" + ",".join("?" for _ in kinds) + ")")
         params.extend(kinds)
-    return [_entry_out(row) for row in conn.execute(
+    rows = [_entry_out(row) for row in conn.execute(
         "SELECT e.* FROM v2_thread_entries e WHERE " + " AND ".join(where) +
         " ORDER BY e.happened_at DESC,e.subject_id,e.subject_kind,e.subject_stream LIMIT ?", (*params, limit))]
+    # Older materialized lead changes include current and prior generations.
+    for row in rows:
+        if row["entry_kind"] == "thread_event" and row["detail"] in ("lead_set", "lead_cleared"):
+            owner = thread_direct.audience(conn, row["pointer"]["thread_id"])
+            if owner is not None and owner != actor:
+                row["opening_words"] = "Private thread source"
+    return rows
 
 
 def _read_full_text(conn, row):
@@ -861,9 +879,10 @@ class ThreadLedger:
                         raise ValueError("thread_question_pending")
                 if action in ("thread.show", "thread.list") and args.get("include_context") is True:
                     for item in result.get("threads", [result]):
+                        if thread_direct.audience(conn, item["thread_id"]) not in (None, actor):
+                            continue
                         item["filing"] = organization.filing(conn, item["thread_id"])
-                        if (role == "operator" and action == "thread.show"
-                                and thread_direct.audience(conn, item["thread_id"]) in (None, actor)):
+                        if role == "operator" and action == "thread.show":
                             context = organization.question_context(conn, item["thread_id"], self.questions_path)
                             item["question_context"] = context["questions"]
                             item["waiting_for_operator"] = context["waiting"]
@@ -958,7 +977,7 @@ class ThreadLedger:
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
                                      after_key=args.get("after_key"),
-                                     kinds=(entry_kind,) if entry_kind else None)
+                                     kinds=(entry_kind,) if entry_kind else None, actor=actor)
                 for row in rows:
                     if full:
                         _read_full_text(conn, row)

@@ -172,8 +172,14 @@ def _show(conn, stream, identity, *, allow_unregistered=False, questions_path=No
 
 
 def shared_view(row):
-    # Reasons and delivery evidence may quote private turns.
-    return dict(row, resolution=None, **{"return": None})
+    # Construct a new public summary. The owner text embeds lead, delivery
+    # and reply details, and future owner fields must stay private by default.
+    from thread_direct import PRIVATE_TITLE
+    summary = {key: row[key] for key in ("thread_id", "state", "canonical_thread_id", "merged_into")}
+    summary["title"] = PRIVATE_TITLE
+    if "text" in row:
+        summary["text"] = _line(summary)
+    return summary
 
 
 def _line(row):
