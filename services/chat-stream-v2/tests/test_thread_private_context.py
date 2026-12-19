@@ -178,37 +178,121 @@ def test_merged_waiting_includes_questions_with_an_independent_owner(tmp_path, m
     _run(tmp_path, body, front_desk=True)
 
 
-def test_question_queued_after_retirement_is_refused_by_prompt_handler(tmp_path, monkeypatch):
+def test_context_only_link_invalidates_finish_and_survives_merge(tmp_path, monkeypatch):
+    async def body(h):
+        async with handlers(h, tmp_path, monkeypatch) as (notify, filing):
+            started = await direct(h, "start", start_args(provider="codex"))
+            source = started["thread_id"]
+            input_id = started["turns"][0]["input"]["request_id"]
+            await complete(h, started, "context-final")
+            question_id = "q-context-revision"
+            assert (await prompt_ask(notify, question_id, started["lead"]))["type"] == "prompt.ask.ok"
+            await filing.tick()
+            tagged = await ledger(h, "tag.add", subject="question:" + question_id, tag="thread:" + source)
+            cancelled = await notify.prompt({"type": "prompt.cancel", "question_id": question_id,
+                                             "_auth_context": OPERATOR})
+            assert cancelled["type"] == "prompt.cancel.ok", cancelled
+            before = await ledger(h, "thread.show", thread_id=source, include_context=True)
+            assert before["question_context"] == {} and before["waiting_for_operator"] == []
+
+            linked = await link(h, question_id, source, input_id)
+            assert linked["episode"] == tagged["episode"]
+            saved = {question_id: {"input_id": input_id, "input_ref": {
+                "kind": "direct_message", "stream_id": started["lead"]["stream_id"], "input_id": input_id,
+            }}}
+            after = await ledger(h, "thread.show", thread_id=source, include_context=True)
+            assert after["question_context"] == saved and after["waiting_for_operator"] == []
+            assert (await link(h, question_id, source, input_id))["episode"] == linked["episode"]
+            assert (await ledger(h, "thread.show", thread_id=source))["revision"] == after["revision"]
+
+            decision = {"thread_id": source, "request_id": "finish-context",
+                        "reason": "Settled", "evidence": "Verified input context"}
+            try:
+                stale = await ledger(h, "thread.finish", expected_revision=before["revision"], **decision)
+            except VerbError as error:
+                assert str(error) == "thread_revision_conflict"
+            else:
+                pytest.fail(f"Stale finish accepted after context link, leaving state {stale['state']}")
+            assert before["revision"] != after["revision"]
+            current = await ledger(h, "thread.show", thread_id=source)
+            assert current["state"] == "open" and current["revision"] == after["revision"]
+            finished = await ledger(h, "thread.finish", expected_revision=after["revision"], **decision)
+            assert finished["state"] == "finished"
+            assert finished["resolution"]["expected_revision"] == after["revision"]
+
+            peer = await direct(h, "start", start_args(provider="codex", request_id="context-peer"))
+            survivor = peer["thread_id"]
+            await complete(h, peer, "context-peer-final")
+            await filing.tick()
+            await transition(h, "merge", source, survivor)
+            for identity in (source, survivor):
+                shown = await ledger(h, "thread.show", thread_id=identity, include_context=True)
+                assert shown["canonical_thread_id"] == survivor
+                assert shown["question_context"] == saved and shown["waiting_for_operator"] == []
+            assert (await context(h, survivor))["source_ids"] == [survivor, source]
+
+    _run(tmp_path, body, front_desk=True)
+
+
+@pytest.mark.parametrize("first", ["retire", "ask"], ids=["retirement-first", "prompt-first"])
+def test_question_admission_and_retirement_share_the_producer_lock(tmp_path, monkeypatch, first):
     async def body(h):
         async with handlers(h, tmp_path, monkeypatch) as (notify, filing):
             started = await direct(h, "start", start_args(provider="codex"))
             await complete(h, started, "retirement-final")
             await filing.tick()
-            lead = started["lead"]
+            identity, lead = started["thread_id"], started["lead"]
+            before = await ledger(h, "thread.show", thread_id=identity)
             host, name = h.sessions.split(lead["stream_id"])
             lookup = h.sessions._lifecycle_lock
             producer_lock = lookup(host, name)
-            retire_waiting, ask_waiting = asyncio.Event(), asyncio.Event()
+            waiting = {action: asyncio.Event() for action in ("retire", "ask")}
 
             def observe_lock(lock_host, lock_name):
                 lock = lookup(lock_host, lock_name)
-                if lock is producer_lock:
-                    (retire_waiting if asyncio.current_task() is retiring else ask_waiting).set()
+                task_name = asyncio.current_task().get_name()
+                if lock is producer_lock and task_name in waiting:
+                    waiting[task_name].set()
                 return lock
 
+            async def retire():
+                args = {"thread_id": identity, "expected_revision": before["revision"],
+                        "reason": "Operator decision", "request_id": "retire"}
+                if first == "retire":
+                    return await ledger(h, "thread.retire", **args)
+                with pytest.raises(VerbError, match="^thread_revision_conflict$"):
+                    await ledger(h, "thread.retire", **args)
+
+            question_id = "q-competing-retirement"
+
+            async def ask():
+                return await prompt_ask(notify, question_id, lead)
+
             monkeypatch.setattr(h.sessions, "_lifecycle_lock", observe_lock)
+            actions = {"retire": retire, "ask": ask}
+            order = ("retire", "ask") if first == "retire" else ("ask", "retire")
+            queued = {}
             async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
                 async with producer_lock:
-                    retiring = tasks.create_task(transition(h, "retire", started["thread_id"]))
-                    await retire_waiting.wait()
-                    asking = tasks.create_task(prompt_ask(notify, "q-too-late", lead))
-                    await ask_waiting.wait()
-                    assert not retiring.done() and not asking.done()
-            assert retiring.result()["state"] == "finished"
-            assert retiring.result()["lead"] is None
-            assert asking.result()["error_code"] == "question_unauthorized"
-            status = await notify.prompt({"type": "prompt.status", "question_id": "q-too-late",
+                    for action in order:
+                        queued[action] = tasks.create_task(actions[action](), name=action)
+                        await waiting[action].wait()
+                    assert all(not task.done() for task in queued.values())
+            asked = queued["ask"].result()
+            shown = await ledger(h, "thread.show", thread_id=identity)
+            status = await notify.prompt({"type": "prompt.status", "question_id": question_id,
                                           "_auth_context": OPERATOR})
-            assert status["error_code"] == "question_not_found"
+            if first == "retire":
+                assert shown["state"] == "finished" and shown["lead"] is None
+                assert asked["error_code"] == "question_unauthorized"
+                assert status["error_code"] == "question_not_found"
+            else:
+                assert asked["type"] == "prompt.ask.ok", asked
+                assert status["question"]["state"] == "open"
+                assert status["question"]["producer_stream_id"] == lead["stream_id"]
+                assert shown["state"] == "open" and shown["lead"] == lead
+                assert shown["revision"] != before["revision"]
+                with pytest.raises(VerbError, match="^thread_question_pending$"):
+                    await transition(h, "retire", identity)
 
     _run(tmp_path, body, front_desk=True)

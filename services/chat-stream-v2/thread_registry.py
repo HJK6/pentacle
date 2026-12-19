@@ -97,7 +97,7 @@ def thread_source_ids(conn, thread_id):
 
 
 def revision(conn, thread_id, questions_path=None):
-    """Opaque version of the registry history and its current source memberships."""
+    """Opaque version of the thread history and current activity across its sources."""
     sources = thread_source_ids(conn, thread_id)
     identities = json.dumps(sources)
     events = [row[0] for row in conn.execute("""SELECT e.sequence FROM v2_thread_events e
@@ -106,8 +106,14 @@ def revision(conn, thread_id, questions_path=None):
         OR d.survivor_id IN (SELECT value FROM json_each(?)) ORDER BY e.sequence""", (identities, identities))]
     memberships = [tuple(row) for row in conn.execute("""SELECT id,retired_at FROM v2_thread_tags
         WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) ORDER BY id""", (identities,))]
+    contexts = [tuple(row) for row in conn.execute("""SELECT c.tag_id,c.input_id,c.prior_question_id,
+        c.change_id,c.input_stream FROM v2_thread_question_context c JOIN v2_thread_tags t ON t.id=c.tag_id
+        WHERE t.target_kind='thread' AND t.target_id IN (SELECT value FROM json_each(?))
+        AND t.subject_kind='question' AND t.retired_at IS NULL ORDER BY c.tag_id""", (identities,))]
     from thread_direct import activity
     version = [thread_id, events, memberships]
+    if contexts:
+        version.append(contexts)
     for identity in sources:
         version.extend(activity(conn, identity))
     if questions_path:
