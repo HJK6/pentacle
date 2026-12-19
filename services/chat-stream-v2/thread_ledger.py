@@ -716,7 +716,7 @@ class ThreadLedger:
     async def initialize(self):
         hooks = getattr(getattr(self.server, "comms", None), "hooks", None)
         if hooks is not None:
-            hooks.public_delivery = thread_public_append.PublicDelivery(self)
+            hooks.public_delivery = thread_public_append.ThreadLedgerPublicDelivery(self)
         def initialize_tables(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")

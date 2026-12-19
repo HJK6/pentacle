@@ -375,7 +375,7 @@ def acquire_send_fence(conn, ledger, claim, lock_identity, directory):
     return True
 
 
-class PublicDelivery:
+class ThreadLedgerPublicDelivery:
     """Transport hooks for the ledger that owns the durable reservation."""
 
     def __init__(self, ledger):

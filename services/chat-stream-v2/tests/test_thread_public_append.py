@@ -1143,12 +1143,15 @@ def test_receiver_blocks_cold_close_before_ledger_startup(tmp_path, monkeypatch)
         assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
         host, name = SEAT_B.split(":", 1)
         cold = assemble_sessions(h.store, tmux=h.tmux, local_host=host)
-        killed = AsyncMock()
+        killed = AsyncMock(return_value=("ok", None, {"reap_status": "reaped", "survivors": []}))
+        monkeypatch.setattr(h.tmux, "has_session", AsyncMock(return_value=True), raising=False)
         monkeypatch.setattr(cold, "_terminate_pane", killed)
-        with pytest.raises(VerbError) as err:
-            await cold.close(host, name, expected_generation=h.gen[SEAT_B])
-        assert err.value.code == "thread_receiver_pending"
-        killed.assert_not_awaited()
+        try:
+            with pytest.raises(VerbError) as err:
+                await cold.close(host, name, expected_generation=h.gen[SEAT_B])
+            assert err.value.code == "thread_receiver_pending"
+        finally:
+            killed.assert_not_awaited()
         assert (await h.store.fetch_session(host, name))["status"] == "open"
 
     _run(tmp_path, journey, front_desk=True)
