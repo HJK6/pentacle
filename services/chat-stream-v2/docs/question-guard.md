@@ -44,6 +44,14 @@ Answer identity is a hash of the question ID, `answered_at` and the `answer` col
 
 After a disposition deny, one narrower successor may bind under the same question and source. It needs its own disposition. A handoff moves undecided bindings to the successor (`transfer_bindings`) and bumps the epoch, so a decision computed by the predecessor can no longer be written.
 
+## Host transfer
+
+Under the notification transfer lock, the daemon checks which questions match each source stream and generation. It uses the same ownership and consent checks as notification projection. This includes questions awaiting a binding or a decision copy. Proxy and model-change questions stay excluded.
+
+The session transaction reads the current undecided bindings. A one-shot schedule qualifies only when its own pending or retry-pending row moves with a matching creation receipt and owner generation. A parent reference alone grants nothing. Missing question proof or inconsistent schedule custody aborts the transaction. Each eligible binding records the transfer, takes the exact successor generation and advances its owner epoch once. The action, permit terms, request key and existing decisions stay intact. A stale decision copy must re-read the binding. Replaying the committed journal or projecting the card again leaves the epoch unchanged.
+
+No configuration or schema change is needed. Before reverting the binary, pause new transfers. Test the previous reader on an isolated copy of the sessions and notifications databases, including the session journal and its paired history archive. Preserve the archive path inside the isolated environment. Verify the committed mapping, guard owner, decision and launch receipt. An older reader that cannot transfer bindings must keep transfers paused while guarded starts are pending. See [reversing a committed transfer](../../../docs/assistant_transfer.md#commit-failure-and-restart).
+
 ## Rollout and rollback
 
 Deploy this reader before anyone submits guarded requests. A daemon without the guard refuses guarded requests (`question_guard_unsupported`). The due filter and the prepare check do not depend on the guard being wired, so a stored binding is always enforced.

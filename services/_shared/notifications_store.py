@@ -1875,6 +1875,42 @@ class NotificationStore(ErrorNotificationMixin):
                 raise
         return moved
 
+    def _host_transfer_rows_locked(self, part: dict):
+        """Use the same exact owners and exclusions for precommit and projection."""
+        rows = self._conn.execute(
+            'SELECT q.question_id,q.notification_id,q.envelope,n.answer_to_stream_id,n.resolution '
+            'FROM agent_questions q JOIN notifications n USING(notification_id) '
+            'WHERE q.producer_stream_id=? AND q.producer_session_generation=?',
+            (part['source'], part['source_generation'])).fetchall()
+        for row in rows:
+            envelope = json.loads(row['envelope'])
+            context = envelope.get('context')
+            if isinstance(context, str):
+                try:
+                    context = json.loads(context)
+                except ValueError:
+                    context = None
+            if (envelope.get('_assistant_composite_question_proxy') is True
+                    or isinstance(context, dict) and context.get('schema') == 'HandoffModelChangeApprovalV1'):
+                yield row, None, None
+                continue
+            if row['answer_to_stream_id'] != part['source']:
+                raise InvalidNotification('migration question owner mismatch')
+            resolution = json.loads(row['resolution'] or '{}')
+            delivery = resolution.get('v2_answer_delivery')
+            if isinstance(delivery, dict) and (
+                    delivery.get('producer_stream_id'), delivery.get('producer_session_generation')
+            ) != (part['source'], part['source_generation']):
+                raise InvalidNotification('migration answer owner mismatch')
+            yield row, envelope, resolution
+
+    def host_transfer_questions(self, parts: list[dict]) -> dict[tuple[str, str, str], bool]:
+        """Snapshot every candidate question, including explicit exclusions and late binds."""
+        with self._lock:
+            self._require_open()
+            return {(p['source'], p['source_generation'], row['question_id']): envelope is not None
+                    for p in parts for row, envelope, _ in self._host_transfer_rows_locked(p)}
+
     def project_host_transfers(self, parts: list[dict]) -> int:
         """Idempotent projection of committed exact-generation custody.
 
@@ -1888,31 +1924,15 @@ class NotificationStore(ErrorNotificationMixin):
             self._conn.execute('BEGIN IMMEDIATE')
             try:
                 for part in parts:
-                    rows = self._conn.execute(
-                        'SELECT q.*,n.answer_to_stream_id,n.resolution FROM agent_questions q '
-                        'JOIN notifications n USING(notification_id) '
-                        'WHERE q.producer_stream_id=? AND q.producer_session_generation=?',
-                        (part['source'],part['source_generation'])).fetchall()
-                    for row in rows:
-                        envelope = json.loads(row['envelope'])
-                        context = envelope.get('context')
-                        if isinstance(context,str):
-                            try: context=json.loads(context)
-                            except ValueError: context=None
-                        if (envelope.get('_assistant_composite_question_proxy') is True
-                            or isinstance(context,dict) and context.get('schema')=='HandoffModelChangeApprovalV1'):
+                    for row, envelope, resolution in self._host_transfer_rows_locked(part):
+                        if envelope is None:
                             continue
-                        if row['answer_to_stream_id'] != part['source']:
-                            raise InvalidNotification('migration question owner mismatch')
                         envelope.setdefault('_handoff_origin',{
                             'producer_stream_id':part['source'],
                             'producer_session_generation':part['source_generation']})
                         envelope.update(producer_stream_id=part['target'],producer_session_generation=part['target_generation'])
-                        resolution=json.loads(row['resolution'] or '{}')
-                        delivery=resolution.get('v2_answer_delivery')
-                        if isinstance(delivery,dict):
-                            if (delivery.get('producer_stream_id'),delivery.get('producer_session_generation')) != (part['source'],part['source_generation']):
-                                raise InvalidNotification('migration answer owner mismatch')
+                        delivery = resolution.get('v2_answer_delivery')
+                        if isinstance(delivery, dict):
                             delivery.update(producer_stream_id=part['target'],producer_session_generation=part['target_generation'])
                         self._conn.execute('UPDATE agent_questions SET producer_stream_id=?,producer_session_generation=?,envelope=? WHERE question_id=?',
                             (part['target'],part['target_generation'],json.dumps(envelope),row['question_id']))
