@@ -47,3 +47,9 @@ response is uncertain. A changed request cannot reuse an unresolved intent.
 The caller owns the keeper's lifetime and must retain it across any remount or
 reconnect that represents the same intent; a new keeper represents a new start.
 The daemon remains responsible for durable reservation and replay.
+
+For private conversations, save the confirmed draft with its original
+`requestId` in the caller's private storage before calling `buildDirectStart`.
+Pass that same draft after reconnect. The builder returns null for a
+cancelled draft and never invents an ID. Omitted model and effort choices
+stay omitted so the server can reserve the selected host's defaults once.
