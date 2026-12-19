@@ -2038,6 +2038,33 @@ def _public_event_snapshot(conn: sqlite3.Connection):
         conn.execute("RELEASE public_event_snapshot")
 
 
+def _bind_handoff_prompt(conn, stream_id, created_at, event, event_id):
+    """Bind one occurrence while the successor still owns its spawn intent.
+
+    Keep the provider event immutable for replay dedupe and submission proof.
+    The intent contains the actual wire, including any staged-file pointer.
+    """
+    from tell_proof import delivery_wire
+    host, _, name = stream_id.partition(":")
+    row = conn.execute(
+        """SELECT r.payload, g.generation FROM v2_stream_reservations r
+           JOIN sessions s USING(host, session_name)
+           JOIN v2_session_generations g USING(host, session_name)
+           JOIN v2_handoff_successors h ON h.source_stream_id=s.handoff_from_stream_id
+             AND h.successor_generation=g.generation AND h.request_id=r.request_id
+           WHERE r.host=? AND r.session_name=? AND s.created_at=? AND r.payload IS NOT NULL""",
+        (host, name, created_at),
+    ).fetchone()
+    if row is None:
+        return
+    intent = json.loads(row["payload"])
+    fields = intent.get("open_fields") or {}
+    if (fields.get("session_generation") == row["generation"]
+            and intent.get("brief") and intent["brief"] == delivery_wire(event)):
+        conn.execute("INSERT OR IGNORE INTO v2_handoff_prompt_events VALUES (?, ?, ?)",
+                     (event_id, stream_id, row["generation"]))
+
+
 def _project_session_events_conn(
     conn: sqlite3.Connection, events: list[dict[str, Any]], *, deliveries=None, source_scope=None,
 ) -> list[dict[str, Any]]:
@@ -2096,6 +2123,13 @@ def _project_session_events_conn(
                     event.pop("message_envelope", None)
             projected[index] = _construct_public_provider_event(internal, event, exposure,
                                                                  attached=attached_notice or trigger is not None)
+            public = projected[index]
+            if (public.get("kind") == "USER" and public["raw"]["input_provenance"]["kind"] == "unknown"
+                    and conn.execute("SELECT 1 FROM v2_handoff_prompt_events WHERE event_id=? AND stream_id=?",
+                                     (event.get("daemon_seq"), event.get("stream_id"))).fetchone()):
+                public["kind"] = "SYSTEM"
+                public["raw"] = {**public["raw"], "subtype": "handoff-initial-prompt",
+                                 "input_provenance": {"kind": "service", "verified": True}}
         return projected
 
 
@@ -3567,6 +3601,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             )
             conn.execute(SPAWN_ADMISSION_HOLD_DDL)
             conn.execute(HANDOFF_SUCCESSORS_DDL)
+            conn.execute('''CREATE TABLE IF NOT EXISTS v2_handoff_prompt_events (
+                event_id INTEGER PRIMARY KEY, stream_id TEXT NOT NULL, generation TEXT NOT NULL,
+                UNIQUE(stream_id, generation)
+            )''')
             # NULL keeps the all-provider meaning; only an upgrade operation scopes a hold.
             if "provider" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_spawn_admission_hold)")}:
                 conn.execute("ALTER TABLE v2_spawn_admission_hold ADD COLUMN provider TEXT")
@@ -8786,7 +8824,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             (stream_id, session_created_at, hashlib.sha256(event_json.encode("utf-8")).hexdigest(),
              event_json, event.get("timestamp"), time.time(), identity),
         )
-        return int(cur.lastrowid) if cur.rowcount > 0 else None
+        if cur.rowcount <= 0:
+            return None
+        event_id = int(cur.lastrowid)
+        if event.get("kind") in {"USER", "TELL"} and not event.get("receipt_id"):
+            _bind_handoff_prompt(conn, stream_id, session_created_at, event, event_id)
+        return event_id
 
     async def begin_satellite_push(self, host, sha, pid, incarnation, *, version_ok):
         """Record arrival without renewing the last completed admission."""

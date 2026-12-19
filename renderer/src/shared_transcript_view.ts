@@ -622,6 +622,9 @@ function renderTranscriptItemBodyHtml(
     if (!shouldShowTurnDuration(options)) return '';
     return `<div class="slot-chat-terminal-divider${rule === 'activity:turn-summary' ? ' slot-chat-activity' : ''}" role="separator"><span></span><b>${escapeHtml(item.text)}</b><span></span></div>`;
   }
+  if (rule === 'system:handoff') {
+    return `<article class="slot-chat-row" aria-label="System handoff">${renderDisclosure(item, options, display, item.label, 'Show full handoff')}</article>`;
+  }
   if (rule === 'system:compacted') {
     return `<article class="slot-chat-compacted" aria-label="Compacted transcript"><span>↘</span>${escapeHtml(item.text)}</article>`;
   }

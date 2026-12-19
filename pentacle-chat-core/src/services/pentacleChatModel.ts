@@ -1689,7 +1689,7 @@ function buildSessionTranscriptRows(
   const shouldKeepBaseEvent = (event: PentacleEvent) => {
     if (systemRows !== 'timing-only') return true;
     if (String(event.kind || '').toUpperCase() !== 'SYSTEM') return true;
-    return isSystemEndOfTurnEvent(event);
+    return event.raw?.subtype === 'handoff-initial-prompt' || isSystemEndOfTurnEvent(event);
   };
   const shouldForceIncludeBaseEvent = (event: PentacleEvent) => {
     if (visibleCount === 'all') return false;
@@ -1721,6 +1721,7 @@ function buildSessionTranscriptRows(
   const filteredEvents = interpretedEvents.filter((item) => {
     if (item.hidden) return false;
     if (!includeTools && isToolActionRow(item)) return false;
+    if (item.displayRule === 'system:handoff') return true;
     if (!includeSystem && item.tone === 'system' && !isAlwaysVisibleSystemRow(item)) return false;
     if (includeSystem && systemRows === 'timing-only' && item.tone === 'system' && !isTimingSystemRow(item)) return false;
     return true;
