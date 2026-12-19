@@ -128,7 +128,7 @@ the standard `unsupported_in_v2` response.
 
 | Command | Purpose |
 |---|---|
-| `agent-orch spawn [--provider P] [--model MODEL] [--effort LEVEL] [--host H] [--cwd ABS_PATH] [--role R] [--phase X] [--objective TEXT] [--spec-id ID ...] [--visibility V] [--parent STREAM_ID] [--handoff] [--confirm-model-change] [--top-level] [--resume SESSION_ID] [--at ISO \| --delay DURATION] [--initial-prompt TEXT \| --initial-prompt-file PATH]` | Issue an immediate `spawn` RPC, or create a durable daemon schedule when `--at` or `--delay` is present. `--cwd ABS_PATH` is immediate-only: it is forwarded unchanged to the target daemon, while combining it with `--at` or `--delay` is rejected locally before any RPC; omitting it preserves the target default. Fresh scheduled spawns default to creator-as-parent; `--parent` and `--top-level` select the other lineage shapes. Scheduled `--handoff` preserves the retiring-seat workflow. Non-handoff spawns require `--provider` and resolve the configured `agent_orch` profile. Handoffs inherit omitted provider/model/effort fields from the retiring stream's observed effective tuple; see "Handoff." `--host` defaults to the CLI's resolved local host id (`AGENT_ORCH_HOST_ID` env, `local_host_id` in config.json, or hostname-derived — see the Configuration table). A non-matching `--host` is allowed; chat_streamd routes the spawn to the named target machine through its existing SSH path and is the source of truth for host availability. Returned `stream_id` matches the requested host (e.g. `linux-workstation:codex-linux-workstation-<ts>` from a coordinator leader). chat_streamd returns `error_code: "unsupported_host"` for hosts not in its `machines.json` and `error_code: "host_offline"` for hosts whose 1-Hz online probe is failing; the CLI preserves both as the `error` and `reason` fields. `parent_stream_id` defaults to leader's discovered id unless `--handoff`, explicit `--parent`, or `--top-level` changes the lineage. `--top-level` suppresses parent auto-inference and is useful with `--resume` from inside a registered session; it is incompatible with `--parent` and `--handoff`. `--objective` (an immutable one-line goal, at most 120 code points) is required only for a parented child spawn — it labels the child on the parent's sub-agent roster; a top-level, `--top-level`, or `--handoff` spawn (parent None) sets its own goal, so the daemon derives the objective from the brief and an explicit `--objective` stays optional. Ownership-level sessions require `--spec-id`; repeat it for multiple tags. A changed handoff tuple warns and proceeds; `--confirm-model-change` suppresses only that warning. `--question-id ID [--permit-option VALUE] [--confirm-token TOKEN]` holds the start on one of your open questions; see "Chat answers and guarded starts." |
+| `agent-orch spawn [--complexity CLASS] [--provider P] [--model MODEL] [--effort LEVEL] [--host H] [--cwd ABS_PATH] [--role R] [--phase X] [--objective TEXT] [--spec-id ID ...] [--visibility V] [--parent STREAM_ID] [--handoff] [--confirm-model-change] [--top-level] [--resume SESSION_ID] [--at ISO \| --delay DURATION] [--initial-prompt TEXT \| --initial-prompt-file PATH]` | Issue an immediate `spawn` RPC, or create a durable daemon schedule when `--at` or `--delay` is present. `--cwd ABS_PATH` is immediate-only: it is forwarded unchanged to the target daemon, while combining it with `--at` or `--delay` is rejected locally before any RPC; omitting it preserves the target default. Fresh scheduled spawns default to creator-as-parent; `--parent` and `--top-level` select the other lineage shapes. Scheduled `--handoff` preserves the retiring-seat workflow. With `--complexity`, [model routing](#model-routing) resolves the tuple at the daemon. Legacy fresh spawns require `--provider`. Legacy handoffs inherit omitted fields from the retiring stream. `--host` defaults to the CLI's resolved local host id (`AGENT_ORCH_HOST_ID` env, `local_host_id` in config.json, or hostname-derived — see the Configuration table). A non-matching `--host` is allowed; chat_streamd routes the spawn to the named target machine through its existing SSH path and is the source of truth for host availability. Returned `stream_id` matches the requested host (e.g. `linux-workstation:codex-linux-workstation-<ts>` from a coordinator leader). chat_streamd returns `error_code: "unsupported_host"` for hosts not in its `machines.json` and `error_code: "host_offline"` for hosts whose 1-Hz online probe is failing; the CLI preserves both as the `error` and `reason` fields. `parent_stream_id` defaults to leader's discovered id unless `--handoff`, explicit `--parent`, or `--top-level` changes the lineage. `--top-level` suppresses parent auto-inference and is useful with `--resume` from inside a registered session; it is incompatible with `--parent` and `--handoff`. `--objective` (an immutable one-line goal, at most 120 code points) is required only for a parented child spawn — it labels the child on the parent's sub-agent roster; a top-level, `--top-level`, or `--handoff` spawn (parent None) sets its own goal, so the daemon derives the objective from the brief and an explicit `--objective` stays optional. Ownership-level sessions require `--spec-id`; repeat it for multiple tags. A changed legacy handoff tuple warns and proceeds. `--confirm-model-change` suppresses the warning. `--question-id ID [--permit-option VALUE] [--confirm-token TOKEN]` holds the start on one of your open questions; see "Chat answers and guarded starts." |
 | `agent-orch await-spawn (--request-id RID \| --stream-id SID) [--timeout N]` | Resolve a spawn to its durable pending, succeeded, or failed outcome. |
 | `agent-orch spawn status <key\|request_id> [--host H]` | List the outcome/reservation rows and any admission hold for a spawn key or request id. See "Idempotent spawn retry, in-flight cancel, and admission freeze." |
 | `agent-orch spawn cancel <key\|request_id> [--host H]` | Cancel a pre-bind spawn (terminal `cancelled`); after bind returns `cancel_after_bind` naming the stream id to close instead. |
@@ -350,9 +350,9 @@ guarantees:
   seat. After a move it returns `tell_id_conflict`. Once the ledger evicts the
   key, the same tell may deliver again. A new tell ID is new work and may
   duplicate meaning.
-- Send idempotency is per physical target. Each CLI invocation, `--retry`
-  included, mints a new request ID, so repeating an alias send can deliver twice
-  even at the same seat. `msg_id` alone is not deduplication. After a move, a
+- Send idempotency is per physical target. An alias send mints a new request ID
+  by default, including with `--retry`, so repeating it can deliver twice even
+  at the same seat. `msg_id` alone is not deduplication. After a move, a
   resubmitted send can be a second delivery at B, and if the digest holds both,
   that is a separate hold at B. Resolving the alias never moves, rewrites or
   cancels existing holds.
@@ -670,6 +670,98 @@ path. Transfer does not publish a package or reopen the former owner.
 
 Agents self-title with `agent-orch title "<succinct durable goal>"` once they understand the session goal. The shared AGENTS.md rule is the primary mechanism; the daemon only backstops web-opened interactive chats with a low-frequency naming nudge through the same peer-delivery path when they remain unnamed.
 
+## Model routing
+
+Use `--complexity` for daemon-routed work. Choose `routine` for a known procedure,
+`medium` when implementation needs judgment, `high` for competing approaches
+or subtle dependencies, and `very_high` for architecture or major uncertainty.
+`--risk elevated` applies the policy's higher minimum. `--routing-revision N`
+requires the reviewed revision at admission. Keep the usual role, phase, spec,
+and lineage arguments. `--account` is a separate account-admission input.
+
+```sh
+agent-orch spawn --role worker --complexity medium --spec-id spec_example__work \
+  --objective 'Implement the validated change'
+agent-orch spawn --handoff --complexity high --initial-prompt 'Continue the lane.'
+agent-orch spawn --complexity routine --delay 3h --spec-id spec_example__work \
+  --objective 'Run the scheduled check'
+agent-orch schedule recurring add --name 'Daily check' --every daily --at-time 02:00 \
+  --role worker --complexity routine --spec-id spec_example__work \
+  --initial-prompt 'Run the check and report.'
+agent-orch schedule recurring set RULE_ID --complexity medium
+```
+
+For a typed review, supply the scope flags, the candidate's 40- or 64-digit
+hex digest, and one `--producer STREAM@GENERATION` per contributor. Use the
+same attestation for a fresh QA spawn or an assignment to a canonical
+reviewer stream. Submit the new candidate and its contributor set for a repair.
+
+```sh
+candidate=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+agent-orch spawn --role qa --phase qa --complexity medium --spec-id spec_example__work \
+  --qa-spec-id spec_example__work --qa-surface implementation --qa-cycle 1 \
+  --review-candidate "$candidate" --producer node-a:builder@generation-1 \
+  --objective 'Review the candidate'
+agent-orch send node-b:reviewer 7 'Review this candidate.' --complexity medium \
+  --qa-spec-id spec_example__work --qa-surface implementation --qa-cycle 1 \
+  --review-candidate "$candidate" --producer node-a:builder@generation-1
+```
+
+An explicit `--provider`, `--model` or `--effort` on a routed request requires
+`--model-reason` and `--model-authority-ref`. Use exact model IDs and name the
+provider when specifying a model. A provider-only or effort-only override
+inherits the unspecified values from policy. The daemon verifies the authority
+and account independently. Use the same inputs and idempotency key to retry a
+routed spawn or handoff. Typed QA sends reuse a stable request ID for an
+identical commission, or take an explicit `--request-id`.
+
+Omit `--complexity` to send the legacy wire shape, which remains subject to
+daemon policy. Native `--resume` uses its recorded identity.
+
+### Preview and policy commands
+
+Add `--dry-run` to a routed spawn, handoff, recurring add or set, or typed QA send
+to simulate a case using the supplied role, phase, complexity, risk, host and
+spec. The preview RPC skips prompt capture and dispatch. Actual admission
+verifies caller, producer and reviewer identity, handoff inheritance and account
+eligibility. Use `--cases-file` with an array of simulated contexts for requester
+and producer scenarios.
+
+```sh
+agent-orch model-routing get
+agent-orch model-routing preview --role worker --complexity medium --risk elevated
+agent-orch model-routing preview --policy-file policy.json --mode compare --cases-file cases.json
+agent-orch model-routing history
+agent-orch model-routing decision DECISION_ID
+```
+
+`publish` takes a complete JSON policy, mode, expected revision and reason.
+`rollback` takes the prior target revision, expected current revision and reason.
+Include an explicit request ID and reuse it with the same arguments for mutation
+retries. To change enforcement, a direct operator previews the exact
+`--policy-file` and `--mode` for a publication, or `--target-revision` for a
+rollback, and supplies the returned `confirm_policy` value as `--confirm-policy`.
+
+```sh
+agent-orch model-routing publish --policy-file policy.json --mode compare \
+  --expected-revision 4 --reason 'Review complete' --request-id publish-4
+agent-orch model-routing preview --target-revision 3
+agent-orch model-routing rollback --target-revision 3 --expected-revision 5 \
+  --reason 'Restore prior routes' --request-id rollback-5
+```
+
+For a desk-required model, `approve` records authority for an exact tuple and
+request. Bind it to the commissioning stream and generation, work, destination,
+policy revision, spawn idempotency key and expiry in Unix seconds.
+
+```sh
+agent-orch model-routing approve --expected-revision 5 --host node-b \
+  --spec-id spec_example__work --role worker --provider codex \
+  --model example-model --effort high --stream-id node-a:lead --generation generation-1 \
+  --authority-ref receipt-1 --reason 'Approved this launch' --spawn-key work-1 \
+  --expires-at 1800000000 --request-id approval-1
+```
+
 ## Spawn visibility
 
 Use explicit `--visibility default` for a conversation the operator requested, including when parented to another agent; inspect the effective visibility before reporting it available. Omitted fresh parented work is hidden for every role, including Nexus and QA. Fresh parentless spawns (including `--top-level`) retain `default`. Omitted handoff and native Claude resume inherit the predecessor's stored visibility. Explicit `default`, `nested`, and `hidden` override ordinary inheritance; genuine configured FD and protected Daff seats remain hidden. Visibility changes no lifecycle or rebind authority.
@@ -694,7 +786,7 @@ After approval, run `agent-orch inspect "$stream_id" --json` with the exact stre
 
 For Claude spawns, `opus-5.5` and `opus-5` select `claude-opus-5-5`. The full ID `claude-opus-5` still selects Opus 5. The bare `opus` alias and omitted-Claude default remain Opus 4.8.
 
-The retiring row's observed `provider`, `effective_model`, and `effective_effort` are authoritative. Each omitted tuple flag inherits that value, including cross-provider handoffs; missing source/effective metadata fails closed and never falls back to fleet defaults or host overrides. Explicit aliases are canonicalized through the shared spawn catalog. A canonical tuple change proceeds and emits one `WARNING` naming the exact changed fields, prior tuple, and requested tuple. `--confirm-model-change` suppresses only that compatibility warning; it is never an approval or execution gate. Older CLI tuple metadata is accepted field-compatibly and is neither validated nor recorded as an override.
+For legacy handoffs, each omitted tuple flag inherits the retiring row's observed `provider`, `effective_model`, or `effective_effort`. Missing source/effective metadata fails closed. Explicit aliases are canonicalized through the shared spawn catalog. A canonical tuple change proceeds and emits one `WARNING` naming the exact changed fields, prior tuple, and requested tuple. `--confirm-model-change` only suppresses that warning. Handoffs with [model routing](#model-routing) send the declared work and source lineage for daemon resolution.
 
 Pass the compatibility flag only when the successor should suppress the local changed-tuple warning:
 
@@ -893,7 +985,7 @@ keep distinct keys rather than colliding on the derived one.
 
 ## Scheduled spawns
 
-`agent-orch spawn --at <iso8601-with-offset>` and `agent-orch spawn --delay <duration>` use daemon v2's durable `schedule.insert` path; this is the default mechanism for timed work. A fresh row defaults to the creator as parent, while `--parent` and `--top-level` select explicit-parent and parentless lineage. Adding `--handoff` preserves the future-handoff workflow. The row freezes the exact requested tuple, the daemon-resolved tuple, owner spec bindings and provenance, lineage, target host, options, target SHA, attestation, and captured prompt after the same read-only admission checks used by immediate spawn.
+`agent-orch spawn --at <iso8601-with-offset>` and `agent-orch spawn --delay <duration>` create a durable `schedule.insert` row. A fresh row defaults to the creator as parent. Use `--parent` or `--top-level` for explicit-parent or parentless lineage, or `--handoff` for a future successor. Legacy schedules freeze the requested and resolved tuples. [Model-routed schedules](#model-routing) retain the intent and resolve it at dispatch. Both retain the authorized lineage, work binding, and captured prompt.
 
 `--cwd ABS_PATH` is not persisted on scheduled rows in this lane: the CLI rejects `--cwd` combined with either `--at` or `--delay` before calling `schedule_once` or `spawn_once`; use an immediate spawn for an explicit project directory, and omit `--cwd` to retain the target default.
 
@@ -956,10 +1048,10 @@ agent-orch schedule recurring add --name "Mon/Wed sweep" --every weekly --days m
 
 | Command | Behavior |
 |---|---|
-| `recurring add` | Creates the rule and prints its `recurring_id`, `tz` and `next_fire_at_utc`. `--every` is `daily`, `weekdays` or `weekly` (weekly requires `--days`); `--at-time` is 24-hour `HH:MM` in `--tz`. An unknown zone is refused (`invalid_timezone`). Spawn admission (provider, model, spec binding and the work-link check) runs here, once. `--parent` is `assistant` (default, resolved to the bound assistant seat at fire time), `none`, or a stream id that must exist now; a parented rule requires `--objective`. |
+| `recurring add` | Creates the rule and prints its `recurring_id`, `tz` and `next_fire_at_utc`. `--every` is `daily`, `weekdays` or `weekly` (weekly requires `--days`); `--at-time` is 24-hour `HH:MM` in `--tz`. An unknown zone is refused (`invalid_timezone`). Creation checks spawn admission and the work binding. Routed rules also resolve current policy at each fire. `--parent` is `assistant` (default, resolved to the bound assistant seat at fire time), `none`, or a stream id that must exist now; a parented rule requires `--objective`. |
 | `recurring list [--json]` | Name, recurrence in the rule's zone, `active`/`paused`, next fire (rule zone and UTC), last result and missed count. A seat sees only the rules it created; the operator and the bound primary front desk see all. |
 | `recurring get <id>` | The rule plus its decoded prompt. When the bound primary front desk reads a rule created by someone else, it gets only the prompt preview. |
-| `recurring set <id> [--name --every --at-time --days --tz ...]` | Edits the schedule fields (re-armed from now) or the spawn template (`--provider/--model/--effort/--host/--role/--phase/--visibility/--parent/--spec-id/--objective/--initial-prompt[-file]`, which re-runs admission as the creator). |
+| `recurring set <id> [--name --every --at-time --days --tz ...]` | Edits the schedule fields (re-armed from now) or the spawn template (`--complexity/--provider/--model/--effort/--host/--role/--phase/--visibility/--parent/--spec-id/--objective/--initial-prompt[-file]`, which re-runs admission as the creator). |
 | `recurring pause <id>` / `resume <id>` | A paused rule accrues no misses; `resume` re-arms from now without recording a miss. |
 | `recurring set <id> --account/--provider [--model] --reason ...` / `pause <id> --reason ...` | Bound primary front desk only, on a rule it did not create: switches the provider or account in place, keeping the rule paused or active, or pauses a redundant copy. `--model` is accepted only when the new destination cannot run the stored model. Each such change prints a `request_id` and records an audit receipt (`agent-orch schedule receipt <request_id> --phase row_committed`). Rules created by an earlier front-desk seat keep the retirement path instead: `pause` needs no reason there and records no override receipt. Resume, run and rm keep their creator scope. See the v2 daemon README. |
 | `recurring run <id>` | Materialises one occurrence now. Refused with `previous_run_open` under the overlap rule. The schedule is not moved. |
