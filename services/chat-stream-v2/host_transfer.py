@@ -313,22 +313,28 @@ class HostTransfer:
                     if lock.locked():
                         raise journal.TransferError('transfer_effect_busy')
                     await stack.enter_async_context(lock)
-            if self.server.notify is not None:
-                await stack.enter_async_context(self.server.notify._host_transfer_lock)
+            parts=await self.store.submit(lambda c: journal.seats(c,row['command_id']))
+            questions = {}
+            notify = self.server.notify
+            if notify is not None:
+                await stack.enter_async_context(notify._host_transfer_lock)
+                # Include questions whose guard may be bound after this read. The
+                # writer matches the actual bindings before releasing the lock.
+                questions = await notify._db.call('host_transfer_questions', parts)
             await stack.enter_async_context(composite._binding_lock)
             if self.store.front_desk_effect_gate.locked():
                 raise journal.TransferError('transfer_effect_busy')
             await stack.enter_async_context(self.store.front_desk_fence())
             await stack.enter_async_context(sessions.assistant.lock)
             await stack.enter_async_context(sessions.assistant.authority_lock)
-            parts=await self.store.submit(lambda c: journal.seats(c,row['command_id']))
             for sid in sorted({*row['sources'],*(p['target'] for p in parts)}):
                 await stack.enter_async_context(sessions._lifecycle_lock(*sid.split(':',1)))
             await stack.enter_async_context(sessions._graph_lock)
             async def committed_and_published():
                 def commit_current(c):
                     self.check_runtime_scope(c,row)
-                    return journal.commit(c,row['command_id'],self.server.operator_credential_registry,attempt_id=row.get('attempt_id'))
+                    return journal.commit(c,row['command_id'],self.server.operator_credential_registry,
+                                          attempt_id=row.get('attempt_id'), questions=questions)
                 result=await self.mutate(commit_current,credential=True)
                 await composite.load_binding()
                 await sessions.refresh()

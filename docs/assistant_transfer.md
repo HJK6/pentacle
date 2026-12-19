@@ -27,6 +27,10 @@ Preparation retains a usable source. Unknown helper authority, changed source bi
 
 After commit the successor can manage and close inherited children immediately. Old tokens and already-bound old sockets cannot perform authority-bearing work. Sources remain physically open until generation-checked cleanup confirms termination. Cleanup failure is retried; it never restores source authority. Ordinary questions resolve ownership through committed succession until the separate notifications database projection catches up; this is not a claim of atomicity across two databases.
 
+A pending [guarded start](../services/chat-stream-v2/docs/question-guard.md#host-transfer) follows its ordinary question at commit. The successor can retry the same request after approval. A change to the effective parent, including a different default parent, changes the request. Refusal remains final. Proxy questions and model-change approvals retain their own authority rules.
+
+For a guarded one-shot schedule, the transfer stops before commit if it would change the bound parent or handoff source, or if the scheduler cannot verify the creation receipt and owner generation. The source retains custody. A changed start needs its own approval.
+
 Startup resumes preparation only within its original authority and expiry, and resumes committed projection/cleanup. A cancelled or failed command retains its one-use input claim. Before commit, an authenticated operator/local administrator or the exact requesting FD can cancel with `assistant.transfer` action `cancel`. The CLI's `assistant transfer cancel` uses its current seat credentials.
 
 Rollback after commit is a **new authorized reverse transfer to fresh generations**. Never restore old tokens or an old database snapshot over live authority. A binary downgrade that lacks the retirement fences is unsafe while old credentials or processes could act.

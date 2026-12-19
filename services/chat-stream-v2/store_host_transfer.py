@@ -359,7 +359,7 @@ def _pending_effects(conn, sources):
             raise TransferError('transfer_uncertain_schedule')
 
 
-def commit(conn,cid,registry,*,now=None,attempt_id=None):
+def commit(conn,cid,registry,*,now=None,attempt_id=None,questions=None):
     """Caller holds registry file lock and lifecycle/graph admission locks.
 
     All authoritative references and retirement fences linearize together.
@@ -387,6 +387,7 @@ def commit(conn,cid,registry,*,now=None,attempt_id=None):
     advisor=conn.execute("SELECT v FROM kv WHERE k='assistant.authority.stream_id'").fetchone()
     if advisor and advisor[0]!=row['advisor']:
         raise TransferError('transfer_helper_changed')
+    moved_schedules = {}
     for part in parts:
         sid,gen,target,tgen=part['source'],part['source_generation'],part['target'],part['target_generation']
         source=row['sources'][sid]
@@ -410,7 +411,8 @@ def commit(conn,cid,registry,*,now=None,attempt_id=None):
         conn.execute("UPDATE sessions SET role='worker' WHERE host=? AND session_name=?",(shost,sname))
         conn.execute('INSERT OR REPLACE INTO v2_session_role(host,session_name,role_source,actor,changed_at) VALUES(?,?,?,?,?)',
                      (host,name,'handoff',row['actor'],stamp()))
-        _move_custody(conn,cid,sid,gen,target,tgen)
+        moved_schedules.update(_move_custody(conn,cid,sid,gen,target,tgen))
+    _move_guarded_starts(conn, parts, questions or {}, moved_schedules)
     target,tgen=mapping[row['actor']]
     conn.execute('''INSERT INTO v2_assistant_direct_binding(name,stream_id,generation,revision,updated_at)
         VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET stream_id=excluded.stream_id,
@@ -461,6 +463,54 @@ def commit(conn,cid,registry,*,now=None,attempt_id=None):
     return row
 
 
+def _move_guarded_starts(conn, parts, questions, moved_schedules):
+    """Re-read undecided bindings in the same transaction that retires the sources."""
+    import question_guard as guard
+
+    targets = {(p['source'], p['source_generation']): (p['target'], p['target_generation']) for p in parts}
+    at = stamp()
+    for key, raw in conn.execute(
+            "SELECT k,v FROM kv WHERE (k GLOB ? OR k GLOB ?) AND json_extract(v,'$.decision') IS NULL",
+            (guard.SPAWN_PREFIX + '*', guard.SCHEDULE_PREFIX + '*')).fetchall():
+        binding = json.loads(raw)
+        owner = binding.get('owner_stream_id'), binding.get('owner_generation')
+        if key.startswith(guard.SCHEDULE_PREFIX):
+            schedule_id = key[len(guard.SCHEDULE_PREFIX):]
+            moved = moved_schedules.get(schedule_id)
+            if moved is None:
+                continue
+            if moved != owner:
+                raise TransferError('transfer_schedule_custody_unknown')
+        if owner not in targets:
+            continue
+        qid = binding['question_id']
+        eligible = questions.get((*owner, qid))
+        if eligible is None or binding.get('key') != key or key not in guard._index(conn, qid):
+            raise TransferError('transfer_question_custody_unknown')
+        if eligible:
+            guard.transfer_binding_tx(conn, key, binding, *owner, *targets[owner], at)
+
+
+def _check_guarded_schedule(conn, schedule, receipt, fields):
+    """A transfer can change custody, never the lineage authorized for dispatch."""
+    import question_guard as guard
+
+    schedule_id = schedule['schedule_id']
+    binding = guard._load(conn, guard.SCHEDULE_PREFIX + schedule_id)
+    if binding is None:
+        return
+    # Match WindowSchedule._fire_schedule's proof of a seat-created one-shot.
+    if (receipt['surface'] != 'schedule' or receipt['verb'] != 'schedule.insert'
+            or receipt['actor_kind'] != 'seat' or receipt['target_id'] != schedule_id):
+        raise TransferError('transfer_schedule_custody_unknown')
+    # Check the resulting row even if a permit won the race with commit.
+    action = binding.get('action')
+    if (not isinstance(action, dict) or guard.action_digest(action) != binding.get('action_sha256')
+            or any(fields.get(k, schedule[k]) != action.get(k)
+                   for k in ('parent_stream_id', 'handoff_from_stream_id'))):
+        raise TransferError('transfer_schedule_custody_unknown')
+
+
 def _move_custody(conn,cid,sid,gen,target,tgen):
     # Current custody is mutable; original intent, decisions and reports remain
     # unchanged. The journal explains every exact-generation substitution.
@@ -473,13 +523,23 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
         conn.execute(f'''UPDATE v2_assistant_composite_lanes SET {key}=?,{gkey}=?,version=version+1,updated_at=?
             WHERE {key}=? AND {gkey}=?''',(target,tgen,stamp(),sid,gen))
     # Lane members are spec identifiers, not stream ids: preserve members_json.
+    moved_schedules = {}
     for schedule in conn.execute('''SELECT * FROM v2_schedules WHERE state IN ('pending','retry_pending')
             AND (owner_stream_id=? OR parent_stream_id=? OR handoff_from_stream_id=?)''',(sid,sid,sid)).fetchall():
-        receipt=conn.execute("SELECT actor_id,measured_state_json FROM v2_operation_receipts WHERE request_id=? AND phase='row_committed'",(schedule['request_id'],)).fetchone()
-        original_gen=json.loads(receipt['measured_state_json']).get('owner_session_generation') if receipt else None
-        if not receipt or not original_gen or successor(conn,receipt['actor_id'],original_gen)!=(sid,gen):
+        receipt = conn.execute("""SELECT actor_id,measured_state_json,target_id,surface,verb,actor_kind
+            FROM v2_operation_receipts WHERE request_id=? AND phase='row_committed'""",
+            (schedule['request_id'],)).fetchone()
+        measured = json.loads(receipt['measured_state_json']) if receipt else None
+        original_gen = measured.get('owner_session_generation') if isinstance(measured, dict) else None
+        if (not isinstance(original_gen, str) or not original_gen
+                or successor(conn, receipt['actor_id'], original_gen) != (sid, gen)):
             raise TransferError('transfer_schedule_custody_unknown')
-        fields={k:target for k in ('owner_stream_id','parent_stream_id','handoff_from_stream_id') if schedule[k]==sid}
+        fields = {k: target for k in ('owner_stream_id', 'parent_stream_id', 'handoff_from_stream_id')
+                  if schedule[k] == sid}
+        _check_guarded_schedule(conn, schedule, receipt, fields)
+        if schedule['owner_stream_id'] == sid:
+            # A changed parent alone does not transfer a schedule's guard.
+            moved_schedules[schedule['schedule_id']] = (sid, gen)
         conn.execute('UPDATE v2_schedules SET '+','.join(k+'=?' for k in fields)+',updated_at=? WHERE schedule_id=?',
                      (*fields.values(),stamp(),schedule['schedule_id']))
     for table in ('v2_watch_wake','v2_watch_facts','v2_watch_cancellations'):
@@ -521,6 +581,7 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
     from coordination_holds import reassign_owner_holds_conn
     reassign_owner_holds_conn(conn,sid,gen,target,tgen)
     _carry_routes(conn,cid,sid,gen,target,tgen)
+    return moved_schedules
 
 
 def _readdress(conn,notice,target,metadata):

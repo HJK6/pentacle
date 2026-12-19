@@ -335,6 +335,10 @@ async def test_unassign_of_a_single_spec_seat_sticks_through_handoff(env):
     assert (await refused(ctl, agent(lead, name="kid", role="lead"))).code == "work_assignment_required"
     # A handoff successor inherits the unassignment, even when it names specs.
     for name, extra in (("succ-a", {}), ("succ-b", {"spec_id": other})):
+        if name == "succ-b":
+            # A source generation reserves one successor, so this case hands off its own unassigned lead.
+            lead = await seat(env.store, "single-b", keep, assigned=keep)
+            await spec_update(env, ctl, sessions, "unassign", lead[0], auth=operator)
         msg = agent(lead, parent=False, name=name, handoff=True, handoff_from_stream_id=lead[0], **extra)
         await ctl.spawn(msg, HOST)
         row = await env.store.fetch_session(HOST, name)

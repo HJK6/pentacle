@@ -1,5 +1,7 @@
 # Cosmic theme guide
 
+This page covers the scoped layer of the classic chat surface only. Start from the [style guide](style_guide.md) for any Pentacle screen.
+
 The cosmic theme is a scoped presentation layer for the browser chat surface. It provides palette, type, spacing, machine-token, status, and severity values without coupling the renderer to a particular host.
 
 For asset replacement, app-wide colors, rebuild and reset instructions, see

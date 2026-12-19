@@ -139,6 +139,16 @@ def _save(conn: sqlite3.Connection, key: str, value: dict[str, Any]) -> None:
     conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", (key, _compact(value)))
 
 
+def transfer_binding_tx(conn: sqlite3.Connection, key: str, binding: dict[str, Any],
+                        old: str, old_generation: str, new: str, new_generation: str, at: str) -> None:
+    """Record a validated succession in the caller's writer transaction."""
+    binding["transfers"] = [*binding.get("transfers", []), {
+        "from": old, "from_generation": old_generation, "to": new, "at": at}]
+    binding.update({"owner_stream_id": new, "owner_generation": new_generation or None,
+                    "owner_epoch": int(binding["owner_epoch"]) + 1})
+    _save(conn, key, binding)
+
+
 def _index(conn: sqlite3.Connection, question_id: str) -> list[str]:
     return list((_load(conn, QUESTION_PREFIX + question_id) or {}).get("bindings") or [])
 
@@ -596,11 +606,7 @@ class QuestionGuard:
                     if (binding.get("owner_stream_id") != old or binding.get("decision") is not None
                             or (binding.get("owner_generation") and binding["owner_generation"] != old_generation)):
                         continue
-                    binding["transfers"] = [*binding.get("transfers", []), {
-                        "from": old, "from_generation": old_generation, "to": new, "at": at}]
-                    binding.update({"owner_stream_id": new, "owner_generation": new_generation or None,
-                                    "owner_epoch": int(binding["owner_epoch"]) + 1})
-                    _save(conn, key, binding)
+                    transfer_binding_tx(conn, key, binding, old, old_generation, new, new_generation, at)
                     moved += 1
                 conn.commit()
                 return moved
