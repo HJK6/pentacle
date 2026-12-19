@@ -2919,13 +2919,25 @@ class Comms:
             plan.optimistic_id = None
         if commission and commission.get("duplicate"):
             original = commission["request_id"]
-            winner = await self.store.get_send_receipt(target, original) or {
-                "request_id": original, "state": "accepted", "delivery": COMMITTED_PENDING_PROOF,
-                "receipt_id": commission["receipt_id"],
-            }
-            return await self._coalesced_send_result(
-                plan, request_id=original, receipt_id=receipt_id, winner=winner,
-            )
+            receipt_id = commission["receipt_id"]
+            winner = await self.store.get_send_receipt(target, original)
+            if winner is not None or commission["started"]:
+                return await self._coalesced_send_result(
+                    plan, request_id=original, receipt_id=receipt_id, winner=winner or {
+                        "request_id": original, "state": "accepted", "delivery": COMMITTED_PENDING_PROOF,
+                        "receipt_id": receipt_id,
+                    },
+                )
+            # Admission committed before a transport claim existed. Concurrent
+            # retries reuse the original fence and can claim at most one input.
+            if original != request_id:
+                request_id = original
+                msg = {**msg, "request_id": original}
+                plan = await self._prepare_send_plan(msg)
+                if plan.route["final_target"] != target:
+                    raise VerbError("qa_reviewer_generation_conflict", "QA route changed before the retained send claim")
+                plan.qa_commission = commission
+                plan.optimistic_id = None
         request_timing.get().physical_receipt = receipt_id
         if not msg.get("_assistant_composite_backend_dispatch"):
             # Composite sends prove the registered route's dispatch envelope.
