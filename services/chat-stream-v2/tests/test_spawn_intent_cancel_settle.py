@@ -654,12 +654,28 @@ def _pre_pane_calls() -> list[str]:
     return asyncio.run(go())
 
 
+def _pre_pane_ids(calls: list[str]) -> list[str]:
+    """Number spec commits and their nested submits separately from the original awaits."""
+    ids = []
+    ordinary = commits = 0
+    for index, name in enumerate(calls):
+        if name == "_submit_spec_commit":
+            commits += 1
+            ids.append(f"spec-{commits:02d}-{name}")
+        elif name == "submit" and index and calls[index - 1] == "_submit_spec_commit":
+            ids.append(f"spec-{commits:02d}-{name}")
+        else:
+            ids.append(f"{ordinary:02d}-{name}")
+            ordinary += 1
+    return ids
+
+
 PRE_PANE_CALLS = _pre_pane_calls()
 
 
 @pytest.mark.parametrize("side", ["before", "after"])
 @pytest.mark.parametrize("index", range(len(PRE_PANE_CALLS)),
-                         ids=[f"{i:02d}-{n}" for i, n in enumerate(PRE_PANE_CALLS)])
+                         ids=_pre_pane_ids(PRE_PANE_CALLS))
 def test_cancel_at_any_pre_pane_store_await_keeps_the_exit_contract(index: int, side: str) -> None:
     async def go():
         store = Store(":memory:")

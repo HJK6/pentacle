@@ -3092,6 +3092,25 @@ async def spawn_catalog_get_once(
     return await _one_shot_rpc(config, payload, prefix="spawn_catalog_get", timeout=timeout)
 
 
+async def model_routing_once(
+    config: Config, payload: dict[str, Any], *, timeout: float = 30.0,
+) -> dict[str, Any]:
+    caller = resolve_outbound_identity()
+    request = {**payload, "type": "model_routing"}
+    request.setdefault("request_id", f"model-routing-{uuid.uuid4()}")
+    if caller.kind == "seat":
+        config = seat_only_config(config)
+        request["from_stream_id"] = caller.stream_id
+        request = defer_stream_token(request, require=True)
+    elif caller.kind == "operator" and resolve_operator_token(config).form == "envelope":
+        return await _operator_envelope_rpc(
+            config, request, caller=None, prefix="model_routing", timeout=timeout,
+        )
+    return await _one_shot_rpc(
+        config, request, prefix="model_routing", timeout=timeout, from_stream_id=caller.stream_id,
+    )
+
+
 async def close_once(
     config: Config,
     stream_id: str,

@@ -23,6 +23,8 @@ RESUME_B = "22222222-2222-4222-8222-222222222222"
 #: Each field the spawn handler acts on, with two distinct values.
 NAMED_FIELDS = {
     "account": ("spare-a", "spare-b"),
+    "routing": ({"version": 1, "complexity": "medium"}, {"version": 1, "complexity": "high"}),
+    "coordination_only": (False, True),
     "visibility": ("hidden", "visible"),
     "resume_session_id": (RESUME_A, RESUME_B),
     "lane_id": ("wl-a", "wl-b"),
@@ -79,6 +81,20 @@ async def test_permitted_spawn_retry_with_one_field_changed_is_refused(tmp_path,
         assert await _refusal(s, retry) == "question_guard_conflict"
         # The original action stays admissible: only the changed request is refused.
         assert await _refusal(s, dict(msg)) is None
+
+
+@pytest.mark.asyncio
+async def test_permit_binds_nested_routing_intent_independent_of_key_order(tmp_path):
+    intent = {"version": 1, "complexity": "medium", "expected_revision": 4,
+              "producers": [{"stream_id": qg.OWNER, "generation": qg.GENERATION}]}
+    async with qg.stack(tmp_path) as s:
+        _, msg = await _permitted(s, routing=intent)
+        reordered = dict(reversed(list(intent.items())))
+        assert await _refusal(s, dict(msg, routing=reordered)) is None
+        changed = {**intent, "producers": [{"stream_id": qg.OWNER, "generation": "another"}]}
+        assert await _refusal(s, dict(msg, routing=changed)) == "question_guard_conflict"
+        assert await _refusal(s, dict(msg, routing=dict(intent, expected_revision=5))) == "question_guard_conflict"
+        assert await _refusal(s, msg) is None
 
 
 # ---- the same defect end to end: a changed retry would open a second pane ----

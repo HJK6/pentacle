@@ -866,8 +866,15 @@ def test_frozen_advisor_restore_alerts_for_restricted_account(daemon, tmp_path, 
                     )
             await daemon.store.submit(freeze)
             await restrict(socket, runtime, provider)
+            continuation = (provider, args["model"], args["effort"])
+            # The same key, generation and launch tuple cannot authorize a changed payload.
+            with pytest.raises(VerbError) as refused:
+                await daemon.spawnctl.spawn({**args, "objective": "Changed objective"}, HOST,
+                                            continuation=continuation)
+            assert refused.value.code == "account_pool_blocked"
+            assert native.created == 0 and not await notices(daemon)
             reply = await daemon.spawnctl.spawn(
-                args, HOST, continuation=(provider, args["model"], args["effort"]),
+                args, HOST, continuation=continuation,
             )
             assert reply["type"] == "spawn.ok" and native.created == 1, reply
             restored = await daemon.store.fetch_session(*reply["stream_id"].split(":", 1))

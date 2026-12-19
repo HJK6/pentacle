@@ -336,18 +336,23 @@ def test_capped_advisor_attempt_keeps_covered_spawn_pending(tmp_path, caplog):
                 requester_generation=owner["session_generation"], binding=await rulings.request_binding("spawn"),
                 target="localhost:requested", target_generation="", covered=True)
             advisors = rulings.advisor_sessions
+            await advisors.tick()
+            assert len(advisors.tasks) == 1
+            await asyncio.wait_for(asyncio.gather(*advisors.tasks.values()), 2)
+            # A cap refusal is terminal for the advisor, not the covered request.
             for _ in range(2):
                 await advisors.tick()
-                assert len(advisors.tasks) == 1
-                await asyncio.wait_for(asyncio.gather(*advisors.tasks.values()), 2)
-            await advisors.tick()
+                assert not advisors.tasks
             rid = row["ruling_request_id"]
             assert (await rulings._fetch(rid))["state"] == "pending"
             attempts = await store.submit(lambda c: [tuple(r) for r in c.execute(
                 "SELECT end_reason, failed FROM v2_advisor_sessions WHERE ruling_request_id=?", (rid,))])
-            assert attempts == [("spawn_refused", 1)] * 2
-            errors = [r.exc_info[1] for r in caplog.records if r.name == "advisor_sessions" and r.exc_info]
-            assert [exc.code for exc in errors] == ["account_pool_cap_reached"] * 2
+            assert attempts == [("admission_denied:account_pool_cap_reached", 1)]
+            assert not [r for r in caplog.records if r.name == "advisor_sessions" and r.exc_info]
+            notices = await store.submit(lambda c: c.execute(
+                "SELECT count(*) FROM v2_outbound_notices WHERE notice_id LIKE ?",
+                (f"advisor-session-failed:{rid}:%",)).fetchone()[0])
+            assert notices == 1
             assert not advisors.tasks and not pane.launches
             assert not await store.reservations(include_expired=True)
         finally:

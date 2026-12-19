@@ -477,7 +477,10 @@ class Ledger:
             return False
         if not isinstance(row, dict):
             return False
-        return any(str(row.get(field) or "").lower() == "qa" for field in ("role", "phase"))
+        if any(str(row.get(field) or "").lower() == "qa" for field in ("role", "phase")):
+            return True
+        generation = row.get("session_generation")
+        return bool(generation and await self.store.model_routing.has_review(stream_id, generation))
 
     @staticmethod
     def _routing_refusal(
