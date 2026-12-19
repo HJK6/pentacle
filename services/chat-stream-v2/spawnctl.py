@@ -2727,6 +2727,14 @@ class SpawnCtl:
         # The existing atomic claim still decides concurrent NEW same-key fires.
         nonce = uuid.uuid4().hex
         restore_generation = assistant_restore.service_session_generation(msg)
+        # A handoff reserves its one successor, generation included, in the
+        # claim below; the seat opens under exactly that generation.
+        spawn_generation = str(restore_generation or open_overrides.get("session_generation") or uuid.uuid4().hex)
+        handoff_source = (str(msg.get("handoff_from_stream_id") or "").strip() or None) if msg.get("handoff") else None
+        source_auth = msg.get("_auth_context") or {}
+        handoff_auth_generation = (str(source_auth.get("session_generation") or "") or None
+                                   if source_auth.get("token_verified") and source_auth.get("stream_id") == handoff_source
+                                   else None)
         if not provision and (assigned := effective_assignment(execution_binding)):
             commissioner_options["execution_spec"] = assigned
         if self.commissioner_claim is not None:
@@ -2738,9 +2746,10 @@ class SpawnCtl:
         # this fresh nonce's row. The settle matches that nonce, so a refused or
         # replayed claim, which wrote no row with it, is never touched.
         try:
-            if idempotency_key:
+            if idempotency_key or handoff_source:
                 # Atomic check+claim: exactly one concurrent same-key caller wins
                 # `claimed`; the rest `replay` the winner's session (no second pane).
+                # A handoff, keyed or not, also claims its source generation here.
                 claim = await self.store.atomic_claim_or_replay(
                     host, name, idempotency_key=idempotency_key,
                     request_payload_hash=payload_hash, ttl_s=RESERVATION_TTL_S,
@@ -2749,9 +2758,23 @@ class SpawnCtl:
                     **({"qualification_message": qualification} if qualification is not None else {}),
                     admission_provider=admission_provider, upgrade_canary=upgrade_canary,
                     upgrade_canary_admits=canary_admits,
+                    handoff_source=handoff_source, handoff_source_generation=handoff_auth_generation,
+                    successor_generation=spawn_generation,
                     **commissioner_options,
                 )
                 status = claim["status"]
+                if status == "replacement_unproved":
+                    log.warning("handoff replacement unproved host=%s key=%s earlier=%s source=%s",
+                                host, idempotency_key, claim["key"], msg.get("handoff_from_stream_id"))
+                    raise VerbError(
+                        "handoff_replacement_unproved",
+                        "An earlier attempt of this handoff may have created a seat; no replacement launches",
+                        earlier_key=claim["key"], earlier_successor=claim["successor"],
+                        next_action=("The source stays open on its current account. Do not retry. "
+                                     "Escalate to the release owner, who disposes of the earlier attempt."),
+                    )
+                if status == "source_stale":
+                    raise VerbError("stale_owner_generation", "Handoff source generation changed")
                 if status == "replay":
                     return await self._reply_from_replay(
                         host, request_id, claim["kind"], claim["row"], idempotency_key
@@ -2767,7 +2790,8 @@ class SpawnCtl:
                     raise VerbError("spawn_frozen", self._frozen_reason(host, hold))
                 if status != "claimed":
                     raise VerbError("stream_id_unavailable", f"{host}:{name} is live or already reserved")
-                await self._record_protected_handoff(msg, host, name, idempotency_key)
+                if idempotency_key:
+                    await self._record_protected_handoff(msg, host, name, idempotency_key)
             elif not await self.store.reserve_stream_id(
                 host, name, ttl_s=RESERVATION_TTL_S, request_id=request_id,
                 nonce=nonce, owner_instance_id=self.instance_id, refuse_if_held=True,
@@ -2819,11 +2843,8 @@ class SpawnCtl:
         # (the live-row VANISH class: a stray close landing on a live successor).
         # The daemon's own assistant restore names the generation of the seat
         # it resumes, so it can later recognise that exact seat as its own.
-        if restore_generation:
-            open_flds["session_generation"] = restore_generation
-        open_flds.setdefault("session_generation", uuid.uuid4().hex)
+        open_flds["session_generation"] = spawn_generation
         open_flds.setdefault("bootstrap_state", "starting")
-        spawn_generation = str(open_flds["session_generation"])
         created: list[bool] = [False]
         # Creation uncertainty retains intent but never authorizes a blind kill.
         creation_uncertain: list[bool] = [False]
@@ -4373,6 +4394,31 @@ class SpawnCtl:
             raise VerbError("stale_owner_generation", "Scheduled handoff owner generation changed or is unbound")
         return str(generation)
 
+    async def _require_reserved_successor(self, source_id: str, source_generation: str, successor_id: str) -> str:
+        """Return the reserved successor's generation, or refuse and close this seat.
+
+        Only the one successor that this source generation reserved at its
+        spawn claim may take its work or custody. A late stale candidate gets
+        no authority first, then is closed through the normal session close."""
+        succ_host, succ_name = self.sessions.split(successor_id)
+        async with self.sessions._lifecycle_lock(succ_host, succ_name):
+            reserved = await self.store.handoff_successor(source_id, source_generation)
+            successor = await self.store.fetch_session(succ_host, succ_name) or {}
+            generation = str(successor.get("session_generation") or "")
+            reserved_id = f"{reserved['host']}:{reserved['session_name']}" if reserved else None
+            if reserved is not None and (reserved_id, reserved["successor_generation"]) == (successor_id, generation):
+                return generation
+            closed = {}
+            if successor.get("status") == "open":
+                closed = await self.sessions._close_locked(succ_host, succ_name, reason="handoff_successor_stale",
+                                                           expected_generation=generation)
+            log.warning("handoff successor refused source=%s successor=%s reserved=%s",
+                        source_id, successor_id, reserved_id)
+            raise VerbError("handoff_successor_stale", "This seat is not the source's reserved successor",
+                            reserved_successor=reserved_id,
+                            stale_closed=successor.get("status") != "open"
+                            or not any(closed.get(k) for k in ("failed", "stale_generation", "deferred")))
+
     async def _finish_handoff(self, msg: dict[str, Any], successor_stream_id: str) -> dict[str, Any]:
         """Stop at the first failed post-step; keep the admitted successor.
 
@@ -4400,6 +4446,10 @@ class SpawnCtl:
                     if source is None or source.get("status") != "open":
                         raise VerbError("handoff_source_closed", "Handoff source is no longer open")
                     source_generation = admitted_generation or self.sessions._row_generation(source)
+                    stage = "successor"
+                    # The claim recorded the generation as the store reads it.
+                    reserved_generation = await self._require_reserved_successor(
+                        handoff_from, str(source.get("session_generation") or ""), successor_stream_id)
                     stage = "children"
                     if bool(msg.get("reparent_children", True)):
                         result["children_moved"] = None  # a partial exception leaves the count unknown
@@ -4411,6 +4461,8 @@ class SpawnCtl:
                         successor = await self.store.fetch_session(succ_host, succ_name)
                         if successor is None or successor.get("status") != "open":
                             raise VerbError("handoff_successor_closed", "Handoff successor is no longer open")
+                        if str(successor.get("session_generation") or "") != reserved_generation:
+                            raise VerbError("handoff_successor_stale", "Handoff successor generation changed")
                         await self.store.work_lane_handoff(handoff_from, successor_stream_id, check_only=True)
                         await self.sessions._guard_child_preservation(handoff_from)
                         stage = "prompts"
