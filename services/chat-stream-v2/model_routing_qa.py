@@ -49,6 +49,8 @@ def install(conn):
         PRIMARY KEY(reviewer,generation,msg_id))""")
     conn.execute(f"""CREATE INDEX IF NOT EXISTS {REVIEWS}_scope
         ON {REVIEWS}(spec_id,surface,cycle,work_phase)""")
+    conn.execute(f"""CREATE UNIQUE INDEX IF NOT EXISTS {REVIEWS}_send
+        ON {REVIEWS}(reviewer,generation,request_id) WHERE receipt_id IS NOT NULL""")
     conn.execute(f"""CREATE TABLE IF NOT EXISTS {MIGRATION} (
         spec_id TEXT NOT NULL, work_phase TEXT NOT NULL, stream_id TEXT NOT NULL,
         generation TEXT NOT NULL, provider TEXT, model TEXT,
@@ -173,7 +175,7 @@ def record(conn, row, msg):
     if _operator(msg):
         actor = {"stream_id": "operator", "session_generation": "operator"}
     kind = "work"
-    if msg.get("coordination_only"):
+    if msg.get("coordination_only") is True:
         if _operator(msg) or _desk(conn, actor):
             kind = "coordination"
     resolved = msg.get("_routing_qa_resolution") or {}
@@ -432,6 +434,15 @@ def _effective_tuple(row):
 
 
 def admit_review(conn, msg, target, provenance, msg_id, *, revision, repair):
+    if msg.get("_routing_qa_receipt"):
+        sid, generation = _identity(target)
+        request_id = msg.get("request_id")
+        used = conn.execute(f"""SELECT 1 FROM {REVIEWS} WHERE reviewer=? AND generation=?
+            AND request_id=? AND receipt_id IS NOT NULL
+            UNION ALL SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? LIMIT 1""",
+                            (sid, generation, request_id, sid, request_id)).fetchone()
+        if used:
+            raise QaError("qa_commission_conflict", "the send request ID already binds a different input")
     spec, phase, candidate = (provenance[key] for key in ("spec_id", "work_phase", "candidate"))
     saved = _candidate(conn, spec, phase, candidate)
     submission = {"producers": provenance["submissions"]}

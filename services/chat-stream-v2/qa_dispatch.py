@@ -112,9 +112,13 @@ async def admit(
     existing_reviewer=False,
     receipt_id=None,
 ):
-    if handoff and not msg.get("_routing_qa_handoff"):
-        return None
     if not classified(msg, row):
+        return None
+    if handoff and not msg.get("_routing_qa_handoff"):
+        from model_routing_qa import current
+
+        if await store.read_feature(lambda conn: current(conn)["mode"]) == "enforce":
+            raise VerbError("qa_handoff_unbound", "Commission a fresh independent reviewer or hand off an open review")
         return None
     if existing_reviewer and not any(msg.get(key) is not None for key in FIELDS):
         return None

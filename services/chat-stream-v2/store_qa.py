@@ -774,7 +774,7 @@ class QaStoreMixin:
                     import hashlib
                     intent = json.dumps([
                         payload_hash, review_msg.get("qa_cycle"), review_msg.get("routing"),
-                        review_msg.get("phase"),
+                        review_msg.get("phase"), bool(review_msg.get("urgent")),
                     ], sort_keys=True, separators=(",", ":"))
                     request_payload_hash = hashlib.sha256(intent.encode()).hexdigest()
                 if not check_only:
@@ -795,7 +795,8 @@ class QaStoreMixin:
                         if governed_prior:
                             result.update(governed=True, duplicate=True, request_id=governed_prior["request_id"],
                                           receipt_id=governed_prior["receipt_id"],
-                                          decision_id=governed_prior["decision_id"], revision=governed_prior["revision"])
+                                          decision_id=governed_prior["decision_id"], revision=governed_prior["revision"],
+                                          phase=reviewer_phase, started=bool(governed_prior["started"]))
                         return result
                 coordinator, coordinator_generation = actor, actor_generation
                 decision = {}
