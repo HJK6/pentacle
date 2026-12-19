@@ -247,12 +247,15 @@ def test_fd_own_child_keeps_explicit_request_fences(case,code):
     scenario(run)
 
 def test_fd_own_child_cannot_force_busy_target():
+    # Preserve the idle-only fence even for an explicit front-desk request.
     async def run(env):
         auth=await setup(env)
         await env.store.update_session(LHOST,'target',parent_stream_id=FD)
         await env.sessions.refresh()
         env.tmux.working.add('target')
-        result=await env.server._on_close(close(auth,operator_override=True,operator_confirm=True))
+        result=await env.server._on_close(close(auth,requires_idle=True,operator_override=True,operator_confirm=True))
+        assert result['type']=='close.failed' and result['fence_cause']=='working', result
+        assert (await env.store.fetch_session(LHOST,'target'))['status']=='open'
         assert env.tmux.killed == [], result
     scenario(run)
 
