@@ -135,23 +135,15 @@ class AdvisorSessions:
             result = await self.server.spawnctl.spawn(payload, self.server.local_host)
             code = result.get("error_code") if isinstance(result, dict) else None
             if admission_denial(code):
-                await self._mark_denial(record, code)
+                await self.finish(record, HARD_DENIAL + code, failed=True, mark_only=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             if isinstance(exc, VerbError) and admission_denial(exc.code):
-                await self._mark_denial(record, exc.code)
+                await self.finish(record, HARD_DENIAL + exc.code, failed=True, mark_only=True)
                 return
             # The spawn journal, not a lost RPC response, decides failure.
             log.exception("advisor spawn needs reconciliation request=%s", record["ruling_request_id"])
-
-    async def _mark_denial(self, record, code):
-        def mark(c):
-            with c:
-                c.execute("UPDATE v2_advisor_sessions SET end_reason=?,failed=1 "
-                          "WHERE ruling_request_id=? AND attempt=? AND ended_at IS NULL AND end_reason IS NULL",
-                          (HARD_DENIAL + code, record["ruling_request_id"], record["attempt"]))
-        await self.store.submit(mark)
 
     async def _start(self, request, attempt):
         from assistant_lane_rulings import _canonical
@@ -210,7 +202,7 @@ class AdvisorSessions:
         if await self.store.submit(reserve) and not error:
             self.tasks[key] = asyncio.create_task(self._spawn(record), name=key)
 
-    async def finish(self, record, reason, *, failed=False):
+    async def finish(self, record, reason, *, failed=False, mark_only=False):
         """Do not free a slot or lose custody until generation-fenced cleanup succeeds."""
         rid, attempt = record["ruling_request_id"], record["attempt"]
         key = f"advisor-session:{rid}:{attempt}"
@@ -223,6 +215,10 @@ class AdvisorSessions:
                           (len(HARD_DENIAL), HARD_DENIAL, int(failed), len(HARD_DENIAL), HARD_DENIAL,
                            reason, rid, attempt))
         await self.store.submit(mark)
+        if mark_only:
+            # The spawn task records its own denial. The tick owns cancellation
+            # and fenced cleanup and must never have the task await itself.
+            return
         task = self.tasks.pop(key, None)
         if task and not task.done():
             task.cancel()
