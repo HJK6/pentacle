@@ -1084,9 +1084,7 @@ def _stored_handoff_request(config, source_stream_id: str, explicit_key: str | N
 
 
 # Refusals of a corrected handoff that leave the cached request as it was.
-_HANDOFF_CACHE_KEEPING_REFUSALS = frozenset({
-    "handoff_replacement_unproved", "idempotency_key_superseded", "supersedes_invalid", "idempotency_key_conflict",
-})
+_HANDOFF_CACHE_KEEPING_REFUSALS = frozenset({"handoff_replacement_unproved", "idempotency_key_conflict"})
 
 
 def _handoff_source_row(config, stream_id: str, *, timeout: float) -> dict[str, object]:
@@ -1302,25 +1300,25 @@ def spawn(args: argparse.Namespace) -> int:
         if handoff and handoff_from_stream_id and not scheduled else None
     )
     stored_handoff = None
-    superseded_keys: list[str] = []
+    changed_from_key = None
     handoff_intent = _handoff_intent(args) if handoff else None
     if stored_entry is not None:
         stored_payload = stored_entry["payload"]
         stored_key = stored_payload["idempotency_key"]
-        explicit_key = getattr(args, "idempotency_key", None)
+        # An explicit --request-id is also the key when no --idempotency-key is given.
+        explicit_key = getattr(args, "idempotency_key", None) or getattr(args, "request_id", None)
         # An entry from an older client has no intent and replays as before.
         unchanged = stored_entry.get("intent") in (None, handoff_intent)
         if explicit_key in (None, stored_key) and unchanged:
             stored_handoff = stored_payload
         elif explicit_key == stored_key:
             print(f"agent-orch spawn: idempotency_key_conflict: key {stored_key} is bound to a different "
-                  "handoff request; omit --idempotency-key to send the changed request", file=sys.stderr)
+                  "handoff request; omit --idempotency-key and --request-id to send the changed request", file=sys.stderr)
             return 1
         else:
-            # A different request names every earlier key. The daemon admits it
-            # only when each provably made no seat.
-            earlier = stored_payload.get("supersedes_idempotency_keys")
-            superseded_keys = [*(earlier if isinstance(earlier, list) else []), stored_key]
+            # A different request is sent under its own key. The daemon admits
+            # it only while no earlier attempt claimed this source generation.
+            changed_from_key = stored_key
     if stored_handoff is not None:
         # Retry of this seat's own handoff: resend the exact stored request. A
         # retired source cannot read the fleet, and needs only its receipt.
@@ -1578,14 +1576,10 @@ def spawn(args: argparse.Namespace) -> int:
         )
     if decision is not None:
         payload["wip_override"] = decision
-    if superseded_keys:
-        if payload["idempotency_key"] in superseded_keys and not explicit_key and not explicit_request_id:
-            # The derived key omits some fields, such as the account.
-            payload["idempotency_key"] = hashlib.sha256(json.dumps(
-                [payload["idempotency_key"], superseded_keys]).encode("utf-8")).hexdigest()[:32]
-        superseded_keys = [key for key in dict.fromkeys(superseded_keys) if key != payload["idempotency_key"]]
-        if superseded_keys:
-            payload["supersedes_idempotency_keys"] = superseded_keys
+    if changed_from_key is not None and not explicit_key and not explicit_request_id:
+        # The derived key omits some fields, such as the account.
+        payload["idempotency_key"] = hashlib.sha256(
+            f"{payload['idempotency_key']}:{handoff_intent}".encode("utf-8")).hexdigest()[:32]
     # Print the key BEFORE the RPC: a caller interrupted before the reply still
     # sees it on stderr and can retry (same key), `spawn status <key>`, or
     # `spawn cancel <key>`.
@@ -1624,12 +1618,16 @@ def spawn(args: argparse.Namespace) -> int:
         print(f"agent-orch spawn: {response.get('error_code')}: this seat stays open on its current account. "
               f"{response.get('next_action') or 'Escalate to the release owner; do not retry with a new key.'}",
               file=sys.stderr)
-    if response.get("error_code") == "replayed_stream_dead":
+    if response.get("error_code") == "replayed_stream_dead" and not handoff:
         print(
             f"agent-orch spawn: seat {response.get('stream_id')} for this spawn key is dead "
             f"({response.get('dead_reason')}); pass a new --idempotency-key to start a fresh seat.",
             file=sys.stderr,
         )
+    if response.get("error_code") == "replayed_stream_dead" and handoff:
+        print(f"agent-orch spawn: the successor {response.get('stream_id')} for this handoff is dead "
+              f"({response.get('dead_reason')}). This seat stays open; escalate to the release owner "
+              "instead of retrying with a new key.", file=sys.stderr)
     if response.get("type") == "spawn.indeterminate":
         stream_id = str(response.get("stream_id") or "")
         print(

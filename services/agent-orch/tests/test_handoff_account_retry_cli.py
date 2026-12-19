@@ -1,7 +1,7 @@
-"""A changed handoff after a refusal sends the new request and names the earlier keys.
+"""A changed handoff after a refusal sends the new request under its own key.
 
 An unchanged retry still replays the exact cached request. The daemon decides
-whether the earlier attempts provably made no seat; when it cannot, the cached
+whether an earlier attempt may have made a seat; when it refuses, the cached
 request stays as it was.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from agent_orch import cli
 from agent_orch.config import Config
 
 REFUSED = {"type": "spawn.error", "ok": False, "error_code": "account_pool_blocked"}
-UNPROVED = {"type": "spawn.error", "ok": False, "error_code": "handoff_replacement_unproved", "superseded_key": "k",
+UNPROVED = {"type": "spawn.error", "ok": False, "error_code": "handoff_replacement_unproved", "earlier_key": "k",
             "next_action": "The source stays open on its current account. Escalate to the release owner."}
 
 
@@ -62,7 +62,7 @@ def test_changed_account_after_refusal_sends_the_new_request(env):
     first, corrected = sent
     assert corrected["account"] == "other"
     assert corrected["idempotency_key"] != first["idempotency_key"]
-    assert corrected["supersedes_idempotency_keys"] == [first["idempotency_key"]]
+    assert "supersedes_idempotency_keys" not in corrected
     assert _cached(config)["payload"]["idempotency_key"] == corrected["idempotency_key"]
 
 
@@ -75,24 +75,22 @@ def test_unchanged_retry_replays_the_exact_request(env):
     assert {k: v for k, v in retry.items() if k != "request_id"} == {k: v for k, v in first.items() if k != "request_id"}
 
 
-def test_each_further_change_names_every_earlier_key(env):
+def test_each_further_change_gets_its_own_key(env):
     config, sent, replies = env
     replies.extend([REFUSED, REFUSED])
     assert cli.spawn(_args(account="a")) == 1
     assert cli.spawn(_args(account="b")) == 1
     assert cli.spawn(_args(account="c")) == 0
-    keys = [payload["idempotency_key"] for payload in sent]
-    assert len(set(keys)) == 3
-    assert sent[2]["supersedes_idempotency_keys"] == keys[:2]
+    assert [payload["account"] for payload in sent] == ["a", "b", "c"]
+    assert len({payload["idempotency_key"] for payload in sent}) == 3
 
 
-def test_explicit_new_key_also_names_the_earlier_key(env):
+def test_explicit_new_key_sends_the_request(env):
     config, sent, replies = env
     replies.append(REFUSED)
     assert cli.spawn(_args(account="blocked")) == 1
     assert cli.spawn(_args(account="blocked", idempotency_key="fresh")) == 0
     assert sent[1]["idempotency_key"] == "fresh"
-    assert sent[1]["supersedes_idempotency_keys"] == [sent[0]["idempotency_key"]]
 
 
 def test_unproved_replacement_keeps_the_cache_and_names_the_release_owner(env, capsys):
@@ -108,12 +106,22 @@ def test_unproved_replacement_keeps_the_cache_and_names_the_release_owner(env, c
     assert {k: v for k, v in sent[2].items() if k != "request_id"} == before["payload"]
 
 
-def test_same_explicit_key_with_changed_request_is_refused_without_sending(env, capsys):
+@pytest.mark.parametrize("flag", ["idempotency_key", "request_id"])
+def test_same_explicit_key_with_changed_request_is_refused_without_sending(env, capsys, flag):
     config, sent, replies = env
     replies.append(REFUSED)
-    assert cli.spawn(_args(account="blocked")) == 1
+    assert cli.spawn(_args(account="blocked", **{flag: "same"})) == 1
     before = _cached(config)
-    key = sent[0]["idempotency_key"]
-    assert cli.spawn(_args(account="other", idempotency_key=key)) == 1
+    assert sent[0]["idempotency_key"] == "same"
+    assert cli.spawn(_args(account="other", **{flag: "same"})) == 1
     assert len(sent) == 1 and _cached(config) == before
     assert "idempotency_key_conflict" in capsys.readouterr().err
+
+
+def test_dead_successor_on_a_handoff_names_the_release_owner(env, capsys):
+    config, sent, replies = env
+    replies.append({"type": "spawn.error", "ok": False, "error_code": "replayed_stream_dead",
+                    "stream_id": "node-b:new", "dead_reason": "pane_gone"})
+    assert cli.spawn(_args(account="first")) == 1
+    err = capsys.readouterr().err
+    assert "release owner" in err and "new --idempotency-key" not in err
