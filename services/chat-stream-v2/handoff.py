@@ -465,13 +465,13 @@ class Operation:
                 moved = await self.store.lifecycle_authority_carry_on_handoff(
                     *self.pair, policy.role, **({"handoff": self.receipt} if self.durable else {})
                 )
+                if self.durable:
+                    self.receipt = await self.current()
                 if moved:
-                    if self.durable:
-                        self.receipt = await self.current()
                     await self.ctl.hooks.on_authority_carried(
                         moved, self.target, self.receipt["kind"] == "scheduled"
                     )
-                elif self.durable:
+                elif self.durable and self.receipt["steps"].get(self.stage) != "done":
                     raise Stop("handoff_grant_unconfirmed")
         if self.receipt["steps"].get(self.stage) != "done":
             await self.record_step(self.stage, "receipt")

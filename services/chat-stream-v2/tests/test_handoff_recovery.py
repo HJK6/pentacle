@@ -335,6 +335,111 @@ def test_retirement_and_grant_proof(monkeypatch, boundary):
     scenario(run)
 
 
+@pytest.mark.parametrize(
+    "case", ["front_desk", "front_desk_stale_row", "front_desk_restart", "front_desk_reopened", "legacy", "legacy_refused"]
+)
+def test_protected_handoff_authority_mode(monkeypatch, tmp_path, case):
+    from unittest.mock import AsyncMock
+
+    from spawnctl import SpawnCtl
+    from test_lifecycle_authority import OPERATOR, SpawnTmux, scenario
+
+    monkeypatch.setenv("PENTACLE_ASSISTANT_ROLE", "assistant")
+    path = str(tmp_path / "handoff.db")
+    tmux = SpawnTmux()
+    carried = AsyncMock()
+    interrupted = case in {"front_desk_restart", "front_desk_reopened", "legacy_refused"}
+
+    def controller(env):
+        env.tmux = env.sessions.tmux = tmux
+        if case.startswith("front_desk"):
+            env.store.lifecycle_front_desk = {
+                "name": "assistant",
+                "env_binding": {"stream_id": "node-a:old", "generation": source["session_generation"]},
+            }
+        ctl = SpawnCtl(env.store, env.sessions, tmux=tmux)
+        ctl.hooks.on_authority_carried = carried
+        return ctl
+
+    async def start(env):
+        nonlocal source, original
+        env.tmux = env.sessions.tmux = tmux
+        await env.open("old", role="assistant", token_hash="old-hash", provider="claude",
+                       effective_model="claude-opus-4-8", effective_effort="high")
+        await env.mutate(OPERATOR, "designate", target="old", request_id="original")
+        source = await env.seat("old")
+        if case == "front_desk_stale_row":
+            def stale(conn):
+                with conn:
+                    conn.execute("UPDATE v2_lifecycle_manager SET session_generation='stale' WHERE id=1")
+
+            await env.store.submit(stale)
+        original = await env.grant()
+        assert original["stream_id"] == source["stream_id"]
+        assert (original["session_generation"] == source["session_generation"]) == (case != "front_desk_stale_row")
+        ctl = controller(env)
+        msg = {
+            "request_id": "first", "idempotency_key": "one", "session_name": "next",
+            "objective": "Continue assistant", "command": "stub", "ready_marker": "READY",
+            "handoff": True, "handoff_from_stream_id": source["stream_id"], "role": "assistant",
+            "_auth_context": source,
+        }
+        if interrupted:
+            with monkeypatch.context() as patch:
+                patch.setattr(handoff.Operation, "carry", interrupt)
+                with pytest.raises(asyncio.CancelledError):
+                    await ctl.spawn(msg, "node-a")
+            pending = await env.store.get_spawn_outcome("node-a", "next")
+            assert pending["delivery_receipt"]["handoff"]["stage"] == "authority_carry"
+        else:
+            reply = await ctl.spawn(msg, "node-a")
+            assert reply["handoff"]["state"] == "complete", reply["handoff"]
+        old = await env.store.fetch_session("node-a", "old")
+        assert old["session_generation"] == source["session_generation"]
+        assert old["status"] == "closed" and old["close_kind"] == "handed_off"
+
+    async def restart(env):
+        ctl = controller(env)
+        if case == "legacy_refused":
+            # Exercise the real carry transaction's eligibility check.
+            await env.store.update_session("node-a", "next", bootstrap_state="failed")
+        if case == "front_desk_reopened":
+            await env.open("old", role="assistant")
+            assert await env.gen("old") != source["session_generation"]
+        await ctl.reconcile_spawn_intents()
+        (outcome,) = (await ctl.spawn_status({"target": "one"}, "node-a"))["outcomes"]
+        result = outcome["handoff"]
+        await ctl.reconcile_spawn_intents()
+        (again,) = (await ctl.spawn_status({"target": "one"}, "node-a"))["outcomes"]
+        assert again["handoff"] == result
+        assert tmux.created == 1 and tmux.killed == ["old"] and "next" in tmux.live
+        assert result["successor_generation"] == await env.gen("next")
+        transfers = [row for row in await env.audit() if row["action"] == "handoff_transfer"]
+        if case == "legacy":
+            assert [row["result"] for row in transfers] == ["applied"]
+            assert result["carried_grant"] == await env.grant()
+            assert result["carried_grant"]["session_generation"] == await env.gen("next")
+            carried.assert_awaited_once()
+        else:
+            assert await env.grant() == original and "carried_grant" not in result
+            carried.assert_not_awaited()
+            if case == "legacy_refused":
+                assert [row["refusal_code"] for row in transfers] == ["authority_target_not_ready"]
+                assert result["error_code"] == "handoff_grant_unconfirmed"
+                assert result["recovery"] == "manual" and result["stage"] == "authority_carry"
+                return
+            assert not transfers
+            if case == "front_desk_reopened":
+                assert result["recovery"] == "manual" and result["error_code"] == "handoff_source_changed"
+                return
+        assert result["state"] == "complete", result
+        assert result["steps"]["authority_carry"] == "done"
+
+    source = original = None
+    scenario(start, path=path)
+    scenario(restart, path=path)
+
+
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_fired_dispatch_resumes_without_resubmission(tmp_path, monkeypatch, interrupted):
     import hashlib

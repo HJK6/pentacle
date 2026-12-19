@@ -132,9 +132,21 @@ def test_real_spawn_exemptions(monkeypatch, tmp_path, kind):
                     assert current["status"] == "closed" and current["close_kind"] == "handed_off"
                     assert tmux.live == {successor}
             else:
+                if kind == "handoff":
+                    auth = await server._auth_context(object(), msg)
+                    assert auth["token_verified"] and auth["stream_id"] == "localhost:source"
+                    assert auth["session_generation"] == source["session_generation"]
+                    msg["_auth_context"] = auth
                 result = await ctl.spawn(msg, "localhost")
                 assert result["type"] == "spawn.ok"
                 assert "exempt-" + kind in tmux.live
+                if kind == "handoff":
+                    receipt = result["handoff"]
+                    assert receipt["kind"] == "self" and receipt["state"] == "complete"
+                    assert receipt["authorization"]["actor"] == "localhost:source"
+                    assert receipt["authorization"]["generation"] == source["session_generation"]
+                    current = await store.fetch_session("localhost", "source")
+                    assert current["status"] == "closed" and current["close_kind"] == "handed_off"
             assert len((await issue(server, "show"))["commissions"]) == 2
         finally:
             await asyncio.gather(*tuple(ctl._background_spawns), return_exceptions=True)

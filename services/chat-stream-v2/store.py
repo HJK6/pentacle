@@ -8123,9 +8123,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     raise handoff_receipts.Stop("handoff_grant_changed")
                 moved = lifecycle_authority.carry_on_handoff(
                     conn, source, source_generation, successor, successor_generation, protected_role)
-                if moved and handoff:
+                # Front-desk mode has nothing to carry, so the step settles
+                # in this transaction. A refused legacy carry stays unsettled.
+                if handoff and (moved or lifecycle_authority.configured(conn)):
                     handoff_receipts.advance_conn(conn, handoff, stage="receipt",
-                        carried_grant=lifecycle_authority.current(conn),
+                        **({"carried_grant": lifecycle_authority.current(conn)} if moved else {}),
                         steps={**handoff["steps"], "authority_carry": "done"})
             except BaseException:
                 conn.rollback()
