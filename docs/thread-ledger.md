@@ -74,7 +74,9 @@ until clients support recovery and cleanup.
    original operator's private storage. Send `direct.start` with
    `confirmed: true`, `request_id`, `host`, `provider` and `input`.
    Include `model` and `effort` only when selected. Cancelling before
-   confirmation sends nothing.
+   confirmation sends nothing. Choose a configured host and a Codex or
+   Claude session. Only those transports supply the native final reply
+   evidence used to settle a direct turn.
 2. Retry an uncertain result with the same ID and original fields, even
    after reconnect. The daemon reserves the host and resolved launch tuple
    before spawning. A changed request fails. A missing lead can mean the
@@ -90,7 +92,12 @@ until clients support recovery and cleanup.
    an explicit null to launch on the next message. To recover a pending
    turn after lead loss, use `direct.recover` with its original request ID,
    the thread ID and the observed lead. Supply the original input if the
-   first receipt is missing. Resolve outstanding lead questions first.
+   first receipt is missing. If the last turn is settled but its lead
+   closed, send the next message with the last observed binding. The
+   daemon checks that binding before replacing the lead. Retry with the
+   original addressed thread ID and key even after a merge or undo.
+   Resolve outstanding questions and let the producer consume any answer
+   before replacing or releasing it.
 
 ### File, defer and consolidate
 
@@ -101,6 +108,10 @@ and the current revision. Use `file` with `thread_id`, `expected_filing`
 clears filing. An operator override prevents later automatic changes.
 A question tag can reference an existing `input_id`, `prior_question_id`
 and `change_id` on the same thread through its `context` object.
+For a private question, use the input key from the attempt delivered to
+the asking lead. The original operator can see the native input reference
+on the corresponding question in `direct.show`. The survivor includes
+linked question history until the merge is undone.
 
 For cleanup, send `thread_id`, `expected_revision`, a unique `request_id`
 and a reason. Read again if activity has changed the revision. The

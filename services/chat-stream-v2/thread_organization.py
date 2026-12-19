@@ -76,7 +76,7 @@ def initialize(conn):
         conn.execute("ALTER TABLE v2_thread_question_context ADD COLUMN input_stream TEXT")
 
 
-def link_context(conn, episode, context, stream, path, *, actor=None):
+def link_context(conn, episode, context, stream, path, *, actor):
     """Link a question to an input in its source history."""
     from thread_direct import audience, membership, reserved_name
     from thread_filing import private_question_input
@@ -103,7 +103,7 @@ def link_context(conn, episode, context, stream, path, *, actor=None):
             raise invalid
         if private:
             origin = membership(conn, producer)
-            if origin not in sources or audience(conn, origin) != owner or (actor is not None and actor != owner):
+            if origin not in sources or audience(conn, origin) != owner or actor != owner:
                 raise invalid
         if (prior_id := context.get("prior_question_id")) is not None:
             prior = tags.question_row(db, prior_id)

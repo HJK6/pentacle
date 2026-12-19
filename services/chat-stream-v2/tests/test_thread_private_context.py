@@ -121,6 +121,15 @@ def test_private_question_context_follows_the_producer_input_through_merge_and_u
             assert await context(h, source) == {"source_ids": [source], "questions": saved,
                                                  "waiting": ["q-after-handoff"]}
 
+            async def check_views(identity, waiting):
+                shown = await ledger(h, "thread.show", thread_id=identity, include_context=True)
+                assert shown["question_context"] == saved
+                assert shown["waiting_for_operator"] == waiting
+                private = await direct(h, "show", {"thread_id": identity})
+                [card] = private["questions"]
+                assert card["context"] == saved["q-after-handoff"]
+
+            await check_views(source, ["q-after-handoff"])
             await complete(h, new, "source-final")
             await complete(h, peer, "survivor-final")
             await filing.tick()
@@ -133,6 +142,7 @@ def test_private_question_context_follows_the_producer_input_through_merge_and_u
             await transition(h, "merge", source, survivor)
             merged = {"source_ids": [survivor, source], "questions": saved, "waiting": []}
             assert await context(h, source) == await context(h, survivor) == merged
+            await check_views(survivor, [])
             shared = await ledger(h, "timeline", thread=survivor, full=True)
             [card] = [row for row in shared["entries"] if row["subject_id"] == "q-after-handoff"]
             assert card["opening_words"] == "Private thread source"
@@ -141,6 +151,8 @@ def test_private_question_context_follows_the_producer_input_through_merge_and_u
 
             await transition(h, "merge.undo", source, survivor)
             assert await context(h, source) == {"source_ids": [source], "questions": saved, "waiting": []}
+            await check_views(source, [])
+            assert not (await direct(h, "show", {"thread_id": survivor}))["questions"]
             assert await context(h, survivor) == {"source_ids": [survivor], "questions": {}, "waiting": []}
 
     _run(tmp_path, body, front_desk=True)
