@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from _shared.spawn_profiles import catalog
+from _shared.spawn_profiles import catalog, resolve_spawn
 from main import assemble_sessions
 import model_routing
 from model_routing_policy import ROLES
@@ -428,3 +428,35 @@ async def test_compare_records_difference_without_changing_legacy_tuple(instance
     receipt = response["model_routing"]
     assert receipt["outcome"] == "comparison" and receipt["effort"] == "high"
     assert receipt["actual"]["effort"] == "medium" and pane.created == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("v2", [True, False])
+async def test_manual_retry_retains_receipt_but_new_request_must_match_policy(instance, v2):
+    ctl, pane = instance
+    await publish(ctl, draft())
+    pair = draft()["roles"]["worker"]["choices"]["claude"]
+    wire = {k: v for k, v in WIRE.items() if k not in ("role", "routing")}
+    wire.update(provider="claude", **pair)
+    wire["_auth_context"] = dict(OP, connection_client="pentacle-mobile")
+    if v2:
+        wire.update(resolve_spawn(provider="claude", **pair, spawn_profile="desktop_manual", host=HOST))
+        assert wire["resolution_source"] == "explicit_override"
+    await ctl.spawn(wire, HOST)
+    if ctl._background_spawns:
+        await asyncio.gather(*ctl._background_spawns)
+    original = (await ctl.spawn_status({"target": "route-a"}, HOST))["outcomes"][0]["model_routing"]
+    assert original["revision"] == 1 and original["outcome"] == "accepted"
+    await publish(ctl, draft("high"), 1)
+    with pytest.raises(VerbError) as err:
+        await ctl.spawn(dict(wire, session_name="other", request_id="fresh", idempotency_key="fresh"), HOST)
+    assert err.value.code == "routing_tuple_conflict"
+    retry = await ctl.spawn(dict(wire, request_id="again"), HOST)
+    assert retry["replayed"] and retry["model_routing"] == original
+    for changed in ({"effort": "high"}, {"objective": "Different work"},
+                    {"_auth_context": dict(wire["_auth_context"], credential_id="other",
+                                           operator_principal="operator:other")}):
+        with pytest.raises(VerbError) as err:
+            await ctl.spawn(dict(wire, **changed), HOST)
+        assert err.value.code == "idempotency_key_conflict"
+    assert pane.created == 1

@@ -25,6 +25,10 @@ WORK = ("role", "phase", "parent_stream_id", "spec_id", "spec_ids", "assigned_sp
         "handoff", "handoff_from_stream_id", "resume_session_id", *qa_dispatch.FIELDS)
 
 
+def manual_request(wire):
+    return rpc.direct(wire.get("_auth_context") or {}) and not any(wire.get(k) for k in WORK)
+
+
 def _tuple(row):
     return {"provider": row.get("provider"), "model": row.get("effective_model"),
             "effort": row.get("effective_effort")}
@@ -163,7 +167,7 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
     if wire.get("handoff"):
         msg, source = _handoff(conn, wire, caller, privileged)
     role = _role(msg, source, options.get("front_desk"))
-    manual = rpc.direct(auth) and not any(wire.get(k) for k in WORK)
+    manual = manual_request(wire)
     if "routing" in msg:
         if TUPLE_FIELDS.intersection(wire):
             raise VerbError("routing_tuple_conflict", "Omit prefilled model fields and send one intent")
@@ -217,7 +221,7 @@ async def prepare(ctl, msg, host, *, schedule=False, binding=None, front_desk=Fa
         active = db.current(conn)
         mode, revision = active["mode"], active["revision"]
         manual_local = (msg.get("provider") in ("cursor", "gemini") and host == ctl.sessions.local_host
-                        and rpc.direct(msg.get("_auth_context") or {}) and not any(msg.get(k) for k in WORK))
+                        and manual_request(msg))
         if manual_local and msg.get("command") and mode == "enforce":
             raise VerbError("routing_command_forbidden", "Use the standalone provider launcher")
         if continuity or manual_local:

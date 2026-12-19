@@ -2635,7 +2635,7 @@ class SpawnCtl:
         )
         resume_generation = (resume_prior_row or {}).get("session_generation")
         resume_source = (f"{host}:{name}", resume_generation) if resume_generation else None
-        async def recorded_reply() -> dict[str, Any] | None:
+        async def recorded_reply(*, require_hash=False) -> dict[str, Any] | None:
             # Mirror the store's live/retained replay eligibility. A lookup
             # never creates or revives a claim before new admission passes U2.
             if not idempotency_key:
@@ -2650,6 +2650,8 @@ class SpawnCtl:
             if not eligible:
                 return None
             old_hash = str(prior.get("request_payload_hash") or "")
+            if require_hash and not (old_hash and payload_hash):
+                return None
             if old_hash and payload_hash and old_hash != payload_hash:
                 raise VerbError(
                     "idempotency_key_conflict",
@@ -2662,8 +2664,11 @@ class SpawnCtl:
         import model_routing
         # Exact retries retain their admitted tuple even across policy edits.
         # Caller and explicit account authority have already been checked.
-        if "routing" in msg or msg.get("handoff"):
-            if replay := await recorded_reply():
+        routed = "routing" in msg or msg.get("handoff")
+        # Manual clients send a literal tuple. Only an exact, authenticated
+        # retry can read its previous result before today's policy is applied.
+        if routed or model_routing.manual_request(msg):
+            if replay := await recorded_reply(require_hash=not routed):
                 return replay
         msg = await model_routing.prepare(
             self, msg, host, binding=execution_binding,
