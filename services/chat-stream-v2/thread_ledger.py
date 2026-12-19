@@ -31,6 +31,7 @@ import thread_lead_delivery
 import thread_reply_duty
 import thread_lead_reply
 import thread_registry
+import thread_direct
 import thread_organization as organization
 import thread_request
 import thread_delivery_resolver as resolver
@@ -41,9 +42,9 @@ import thread_tags as tags
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
-           | thread_registry.ACTIONS | {"thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply"})
+           | thread_registry.ACTIONS | thread_direct.ACTIONS | {"thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
-          | thread_request.WRITES | thread_registry.WRITES | {"thread.file", "thread.post", "thread.reply"})
+          | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {"thread.file", "thread.post", "thread.reply"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get",
@@ -511,7 +512,7 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
             entry = tags.resolve(conn, kind, identity, stream, question_db=question_db)
             retained_placement = kind == "tell" or (entry is not None and entry.pointer.get("tell_id"))
             if entry is not None and not retained_placement:
-                writes.append(entry.values(cutoff))
+                writes.append(tags.private_entry(entry).values(cutoff))
                 continue
             old = conn.execute(
                 f"""SELECT subject_kind,subject_stream,subject_id,entry_kind,happened_at,author,
@@ -520,7 +521,7 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
             if old is not None and (entry is None or "placement" in json.loads(old["pointer_json"])):
                 writes.append((*old, int(entry is None), cutoff))
             elif entry is not None:
-                writes.append(entry.values(cutoff))
+                writes.append(tags.private_entry(entry).values(cutoff))
             else:
                 earliest = conn.execute(
                     f"SELECT set_at FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} ORDER BY set_at,id LIMIT 1",
@@ -557,7 +558,7 @@ def _rebuild_reached_page(conn, source, after, through, start, cutoff, stream):
         entry = (source_events.rebuild_entry(conn, source, row, snapshot) if project_source
                  else message_entry(conn, source, row, stream))
         if entry is not None:
-            entries.append(entry.values(cutoff))
+            entries.append(tags.private_entry(entry).values(cutoff))
     next_position = page[-1]["filing_rowid"] if len(page) == REBUILD_PAGE_SIZE else through
     return entries, next_position
 
@@ -581,6 +582,7 @@ class ThreadLedger:
         self.shadow = shadow
         self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
+        self.direct_lock = asyncio.Lock()
         self.available = False
         self.init_error = None
         self.subscriber_timing = False
@@ -665,6 +667,7 @@ class ThreadLedger:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
                 thread_registry.initialize(conn)
+                thread_direct.initialize(conn)
                 organization.initialize(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
@@ -792,6 +795,8 @@ class ThreadLedger:
             raise ValueError("internal_error: thread ledger store unavailable")
         if not await self.wait_ready():
             raise ValueError("thread_ledger_unavailable")
+        if action in thread_direct.ACTIONS:
+            return await thread_direct.request(self, action, args, auth)
         if action == "rebuild":
             return await self._rebuild(auth)
         if action == "brief":
@@ -830,7 +835,7 @@ class ThreadLedger:
             if action == "thread.file":
                 return organization.file_thread(conn, self.composite_stream, args, actor, generation)
             if action == "thread.review":
-                return organization.review(conn, self.composite_stream, self.questions_path)
+                return organization.review(conn, self.composite_stream, self.questions_path, actor)
             if action in thread_registry.ACTIONS:
                 if role == "seat":
                     _require_lead(conn, actor, generation, args.get("thread_id"))

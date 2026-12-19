@@ -27,6 +27,9 @@ def file_thread(conn, stream, args, actor, generation):
     registry.require_enabled(conn)
     registry.require_evolution(conn)
     identity = args.get("thread_id")
+    from thread_direct import audience
+    if audience(conn, identity) not in (None, actor):
+        raise ValueError("thread_direct_unauthorized")
     current = registry._show(conn, stream, identity)
     if current["state"] != "open":
         raise ValueError("thread_not_open")
@@ -121,9 +124,10 @@ def waiting(conn, identity, path):
         return [key for key in ids if (row := tags.question_row(db, key)) and row["state"] == "open"]
 
 
-def review(conn, stream, questions_path):
+def review(conn, stream, questions_path, actor):
     """Suggest candidates only. A final reply is evidence for review, never authority to close."""
     registry.require_enabled(conn)
+    from thread_direct import audience
     titles, settled, overdue = {}, [], []
     now = tags.timestamp()
     promises = {}
@@ -135,6 +139,9 @@ def review(conn, stream, questions_path):
         if thread["state"] != "open":
             continue
         identity = thread["thread_id"]
+        # The opaque private label is never evidence of duplication.
+        if audience(conn, identity) is not None:
+            continue
         key = " ".join(thread["title"].casefold().split())
         titles.setdefault(key, []).append(identity)
         inputs = [r[0] for r in conn.execute("""SELECT subject_id FROM v2_thread_tags
@@ -148,4 +155,5 @@ def review(conn, stream, questions_path):
             settled.append({"thread_id": identity, "answered": inputs})
     return {"duplicates": [group for group in titles.values() if len(group) > 1],
             "settled": settled, "overdue": overdue,
-            "due_returns": lifecycle.due_returns(conn, stream, now)}
+            "due_returns": [item for item in lifecycle.due_returns(conn, stream, now)
+                            if audience(conn, item["thread_id"]) in (None, actor)]}

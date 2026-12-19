@@ -105,7 +105,14 @@ def revision(conn, thread_id):
         OR d.survivor_id IN (SELECT value FROM json_each(?)) ORDER BY e.sequence""", (identities, identities))]
     memberships = [tuple(row) for row in conn.execute("""SELECT id,retired_at FROM v2_thread_tags
         WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) ORDER BY id""", (identities,))]
-    return hashlib.sha256(json.dumps([thread_id, events, memberships]).encode()).hexdigest()
+    from thread_direct import audience
+    version = [thread_id, events, memberships]
+    if audience(conn, thread_id) is not None:
+        # A reservation precedes native filing and must also invalidate an old decision.
+        version.extend(tuple(row) for row in conn.execute("""SELECT turn_id,reply_event_id FROM
+            v2_thread_direct_turns WHERE thread_id IN (SELECT value FROM json_each(?)) ORDER BY turn_id""",
+            (identities,)))
+    return hashlib.sha256(json.dumps(version).encode()).hexdigest()
 
 
 def _projection(conn, row):
@@ -145,6 +152,11 @@ def _show(conn, stream, identity, *, allow_unregistered=False):
     return projection | replies | {"lead": lead, "lead_qualifies": qualifies, "delivery": decision, "text": "\n".join([text, *lines])}
 
 
+def shared_view(row):
+    # Reasons and delivery evidence may quote private turns.
+    return dict(row, resolution=None, **{"return": None})
+
+
 def _line(row):
     text = f"{row['thread_id']} {row['state']} {row['title']}"
     if row.get("merged_into"):
@@ -168,6 +180,9 @@ def _set_lead(conn, current, sid, actor, generation, front_desk):
     if (not seat or sid == current["stream_id"] or fd_backend_conn(conn, sid, front_desk)
             or not leads.seat_active(conn, sid, seat["session_generation"])):
         raise ValueError("thread_lead_seat_ineligible")
+    from thread_direct import membership
+    if membership(conn, sid) not in (None, current["thread_id"]):
+        raise ValueError("thread_lead_seat_ineligible")
     target_generation = seat["session_generation"]
     if leads.handoff_in_flight(conn, sid, target_generation):
         raise ValueError("thread_lead_handoff_in_flight")
@@ -188,6 +203,8 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
             raise ValueError("thread_state_invalid")
         rows = [_projection(conn, row) for row in conn.execute(CURRENT + " ORDER BY t.rowid DESC", (stream,))
                 if state is None or row["state"] == state]
+        from thread_direct import audience
+        rows = [shared_view(row) if audience(conn, row["thread_id"]) not in (None, actor) else row for row in rows]
         return {"threads": rows, "text": "\n".join(map(_line, rows)) or "No threads."}
 
     title = None
@@ -208,8 +225,12 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
     else:
         identity = args.get("thread_id")
         current = _show(conn, stream, identity, allow_unregistered=action == "thread.show")
+        from thread_direct import audience
+        owner = audience(conn, identity)
         if action == "thread.show":
-            return current
+            return shared_view(current) if owner and owner != actor else current
+        if owner and (actor != owner or action in {"thread.rename", "thread.lead.set", "thread.lead.clear"}):
+            raise ValueError("thread_direct_unauthorized")
         if (action in lifecycle.ACTIONS or action == lifecycle.PREVIEW
                 or action in lifecycle.LEGACY and lifecycle.governed(conn, identity, action, args)):
             return lifecycle.request(conn, stream, action, args, actor, generation, current,

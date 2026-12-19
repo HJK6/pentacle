@@ -1334,6 +1334,9 @@ class Comms:
         if not route["ok"]:
             raise VerbError(route["reason"] or "route_failed", f"cannot route to {host}:{name}")
         target = str(route["final_target"])
+        direct = msg.get("_thread_direct_delivery")
+        if direct is not None and direct["stream_id"] != target:
+            raise VerbError("thread_direct_stale_lead", "Direct input cannot follow another seat")
         # Self-requested compaction must not follow a caller that retired after
         # authentication into another seat's handoff successor.
         if msg.get("_self_compact_stream_id") not in {None, target}:
@@ -2541,12 +2544,13 @@ class Comms:
         try:
             host, name = self.sessions.split(target)
             row = await self.store.fetch_session(host, name)
+            direct = plan.message.get("_thread_direct_delivery")
             queued_binding = (getattr(self, "queued_send_now", None) is not None
                 and (plan.message.get("_auth_context") or {}).get("operator_authenticated"))
             lifecycle = (
                 self.sessions._lifecycle_lock(host, name)
                 if qa_generation is not None or assistant_generation is not None or voice_generation is not None
-                or queued_binding
+                or direct is not None or queued_binding
                 or (row or {}).get("provider") == "claude" else nullcontext()
             )
             # An alias send holds the FD gate through physical input, so a
@@ -2556,6 +2560,10 @@ class Comms:
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
             async with binding_gate, lifecycle, self._pane_input_lock(target):
+                if direct is not None:
+                    from thread_direct import delivery_allowed
+                    if not await self.store.read_feature(lambda conn: delivery_allowed(conn, **direct)):
+                        raise VerbError("thread_direct_stale_lead", "Direct lead changed before input", phase="not_started")
                 if voice_generation is not None:
                     current = await self.store.fetch_session(host, name) or {}
                     if current.get("status") != "open" or current.get("session_generation") != voice_generation:

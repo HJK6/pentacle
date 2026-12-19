@@ -431,7 +431,7 @@ def resolve(conn, identity, stream):
 def file_messages(conn, messages, *, snapshot=None):
     filed = []
     for message in messages:
-        entry = message.entry
+        entry = tags.private_entry(message.entry)
         if entry.kind == "direct_message":
             kind, target, identity = entry.subject
             selected = tags.resolve(conn, kind, identity, target)

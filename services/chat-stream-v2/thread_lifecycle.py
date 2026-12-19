@@ -62,6 +62,9 @@ def projection(conn, thread_id):
 
 
 def managed(conn, thread_id):
+    from thread_direct import audience
+    if audience(conn, thread_id) is not None:
+        return True
     return conn.execute("""SELECT 1 FROM v2_thread_events e
         LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
         WHERE (e.thread_id=? AND (e.operation='filed' OR d.sequence IS NOT NULL))
@@ -113,7 +116,8 @@ def check_pending(conn, stream, thread_id):
     from thread_reply_duty import show
 
     replies, _ = show(conn, stream, thread_id)
-    if replies["held"]:
+    from thread_direct import pending
+    if replies["held"] or pending(conn, thread_id):
         raise ValueError("thread_pending_reply")
 
 
@@ -216,12 +220,17 @@ def _merge_plan(conn, stream, identity, survivor):
         raise ValueError("thread_merge_invalid")
     if source["state"] not in {"open", "finished"} or target["state"] != "open":
         raise ValueError("thread_merge_state_conflict")
-    # Tagged direct history is restricted to its original audience. Until the
-    # direct audience controller proves compatibility, refuse its consolidation.
+    from thread_direct import audience, membership
+    owner = audience(conn, survivor)
     for key in (identity, *thread_source_ids(conn, survivor)):
-        if conn.execute("""SELECT 1 FROM v2_thread_tags WHERE target_kind='thread' AND target_id=?
-            AND subject_kind IN ('direct_message','direct_reply') LIMIT 1""", (key,)).fetchone():
+        if audience(conn, key) != owner:
             raise ValueError("thread_merge_access_conflict")
+        # Legacy direct tags carry no proof of a compatible audience.
+        for row in conn.execute("""SELECT DISTINCT subject_stream FROM v2_thread_tags
+                WHERE target_kind='thread' AND target_id=? AND subject_kind IN ('direct_message','direct_reply')""",
+                (key,)):
+            if owner is None or membership(conn, row[0]) != key:
+                raise ValueError("thread_merge_access_conflict")
         check_pending(conn, stream, key)
     import thread_leads as leads
     links = [dict(row) for row in conn.execute("""SELECT subject_kind,subject_stream,subject_id

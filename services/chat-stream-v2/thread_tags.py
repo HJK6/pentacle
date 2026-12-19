@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -423,8 +423,17 @@ INSERT_ENTRY = """INSERT INTO v2_thread_entries (
 ) VALUES (?,?,?,?,?,?,?,?,?,?,?)"""
 
 
+def private_entry(entry):
+    """Shared projections carry source references, never private conversation previews."""
+    from thread_direct import reserved_name
+    if entry is not None and any(reserved_name(stream) for stream in (
+            entry.subject[1], entry.author, entry.pointer.get("asker"), entry.pointer.get("recipient_stream_id"))):
+        return replace(entry, text="Private thread source")
+    return entry
+
+
 def ensure_entry(conn, entry):
-    conn.execute(INSERT_ENTRY + " ON CONFLICT DO NOTHING", entry.values(timestamp()))
+    conn.execute(INSERT_ENTRY + " ON CONFLICT DO NOTHING", private_entry(entry).values(timestamp()))
 
 
 HEARTBEAT_SUBJECTS = {"heartbeat_run", "heartbeat_failure"}
@@ -562,7 +571,7 @@ def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, no
             return dict(selected) | {"retired_by": actor, "retired_generation": generation, "retired_at": now}
         target = NONE
     if not live:
-        conn.execute(INSERT_ENTRY + " ON CONFLICT DO NOTHING", entry.values(now))
+        conn.execute(INSERT_ENTRY + " ON CONFLICT DO NOTHING", private_entry(entry).values(now))
     tag_id = conn.execute(
         """INSERT INTO v2_thread_tags (
             subject_kind,subject_stream,subject_id,target_kind,target_id,origin,set_by,set_generation,set_at,
@@ -771,8 +780,8 @@ def direct_message_entry(conn, row):
                     (host, seat)).fetchone():
         return None
     kind = "direct_message"
-    return Entry((kind, stream, row["request_id"]), kind, row["created_at"], "operator", row["display_text"],
-                 {"request_id": row["request_id"], "receipt_rowid": row["receipt_rowid"]})
+    return private_entry(Entry((kind, stream, row["request_id"]), kind, row["created_at"], "operator", row["display_text"],
+                 {"request_id": row["request_id"], "receipt_rowid": row["receipt_rowid"]}))
 
 
 def history_query(conn, sql, parameters=(), *, receipt_stream=None):
@@ -813,8 +822,8 @@ def direct_reply_entry(row):
     kind = "direct_reply"
     stream = row["stream_id"]
     happened = row["event_ts"] or timestamp(datetime.fromtimestamp(row["recorded_at"], timezone.utc))
-    return Entry((kind, stream, str(row["event_id"])), kind, happened, stream, event.get("text") or "",
-                 {"event_id": row["event_id"], "session_created_at": row["session_created_at"]})
+    return private_entry(Entry((kind, stream, str(row["event_id"])), kind, happened, stream, event.get("text") or "",
+                 {"event_id": row["event_id"], "session_created_at": row["session_created_at"]}))
 
 
 def completion_entry(row):
@@ -913,13 +922,13 @@ def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=
         return heartbeat_entry(conn, (kind, stream, identity))
     if kind == "tell":
         from thread_peer_ingress import resolve as resolve_peer
-        return resolve_peer(conn, identity, stream)
+        return private_entry(resolve_peer(conn, identity, stream))
     if kind == "request" and stream:
         from thread_request import resolve as resolve_request
         return resolve_request(conn, identity, stream)
     if kind in {"report", "notice"}:
         from thread_source_events import resolve as resolve_source
-        return resolve_source(conn, kind, identity, stream)
+        return private_entry(resolve_source(conn, kind, identity, stream))
     if kind == "spec_change" and stream in (None, ""):
         item, _, sha = identity.rpartition("@")
         if not item.startswith("spec_") or not COMMIT_SHA.fullmatch(sha):
@@ -949,7 +958,7 @@ def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=
                 by_stream[recipient] = tell
         if len(by_stream) > 1:
             raise ValueError("thread_subject_ambiguous")
-        return next(iter(by_stream.values()), None)
+        return private_entry(next(iter(by_stream.values()), None))
     if kind == "operator_message":
         restriction = " AND stream_id=?" if stream is not None else ""
         parameters = (identity, stream) if stream is not None else (identity,)
@@ -971,7 +980,7 @@ def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=
             f"SELECT * FROM {LANE_EVENT_TABLE} WHERE event_id=?", (identity,)).fetchone())
     if kind in QUESTION_KINDS and stream in (None, ""):
         row = question_row(question_db, identity)
-        return question_entry(row) if kind == "question" else answer_entry(row)
+        return private_entry(question_entry(row) if kind == "question" else answer_entry(row))
     if kind == "ruling" and stream in (None, ""):
         row = conn.execute(f"SELECT * FROM {RULING_TABLE} WHERE ruling_request_id=?", (identity,)).fetchone()
         audit = conn.execute(f"""SELECT * FROM {RULING_AUDIT_TABLE}

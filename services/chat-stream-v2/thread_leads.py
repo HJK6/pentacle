@@ -96,4 +96,8 @@ def follow_seat(conn, from_sid, from_gen, to_sid, to_gen):
     previous = current_lead(conn, thread_id)
     if previous["generation"] != from_gen:
         return None
+    from thread_direct import audience, membership
+    if audience(conn, thread_id) or membership(conn, to_sid):
+        # Native transfers cannot grant access to a direct conversation.
+        raise ThreadLeadError("thread_direct_recovery_required")
     return write_lead_set(conn, thread_id, to_sid, to_gen, previous, "daemon", None)

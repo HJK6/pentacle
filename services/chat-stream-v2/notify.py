@@ -594,7 +594,7 @@ class Notify:
 
     # -- hello snapshot ----------------------------------------------------
 
-    async def snapshot_notifications(self, *, summary: bool = False) -> list[dict[str, Any]]:
+    async def snapshot_notifications(self, *, summary: bool = False, auth=None) -> list[dict[str, Any]]:
         # hello is on the hot connect path and can arrive in the sub-second
         # window before `start()` opens the store. An empty list then is
         # correct-enough (the client backfills via `notification.list`); never
@@ -616,7 +616,8 @@ class Notify:
                 if (question is not None and question.get("state") == "open"
                         and not await self._producer_is_current(question)):
                     continue
-            serialized.append(await self._serialize(record))
+            if await self._private_notification_allowed(record, auth or {}):
+                serialized.append(await self._serialize(record))
         return serialized
 
     # -- client serialization (lifted) ------------------------------------
@@ -628,6 +629,19 @@ class Notify:
         if not notification_id:
             return None
         return await self._db.call("get_agent_question_for_notification", notification_id)
+
+    async def _private_question_allowed(self, question, auth, *, allow_lead=True):
+        from thread_direct import native_access, reserved_name
+        producer = (question or {}).get("producer_stream_id")
+        if not reserved_name(producer):
+            return True
+        store = getattr(self._comms, "store", None)
+        return bool(store is not None and await store.read_feature(
+            lambda conn: native_access(conn, producer, auth, allow_lead=allow_lead)))
+
+    async def _private_notification_allowed(self, record, auth):
+        question = await self._agent_question_for_notification(record)
+        return await self._private_question_allowed(question, auth)
 
     @staticmethod
     def _question_client_payload(question: dict) -> dict:
@@ -671,6 +685,11 @@ class Notify:
             client_record["question"] = self._question_client_payload(question)
             # The bound assistant is hidden; its cards belong to the composite chat.
             producer = _nullable_text(question.get("producer_stream_id"))
+            from thread_direct import audience, membership, reserved_name
+            if reserved_name(producer):
+                store = getattr(self._comms, "store", None)
+                client_record["_thread_direct_audience"] = (await store.read_feature(
+                    lambda conn: audience(conn, membership(conn, producer))) if store is not None else None)
             if producer and producer == await self._bound_assistant_stream_id():
                 client_record["surfaced_to_stream_id"] = self._assistant_stream_id
         return client_record
@@ -826,6 +845,13 @@ class Notify:
         if prior is not None and prior.get("reply", {}).get("delivery_status") == "delivered":
             return None
         host, name = self._sessions.split(owner["producer_stream_id"])
+        from thread_direct import reserved_name, membership
+        if reserved_name(owner["producer_stream_id"]):
+            from thread_leads import lead_may_read
+            if not await self._comms.store.read_feature(lambda conn: lead_may_read(conn,
+                    owner["producer_stream_id"], owner["producer_session_generation"],
+                    membership(conn, owner["producer_stream_id"]))):
+                return NoticeDecision.terminal("question_producer_gone", "the private asking generation is no longer bound")
         current = await self._comms.store.fetch_session(host, name)
         if (current is None or current.get("status") != "open"
                 or current.get("session_generation") != owner["producer_session_generation"]):
@@ -1025,13 +1051,20 @@ class Notify:
         verb = str(msg.get("type") or "")
         try:
             await self._await_ready()
+            if verb in {"prompt.status", "prompt.cancel", "prompt.disposition", "prompt.snooze"}:
+                question = await self._db.call("get_agent_question", str(msg.get("question_id") or ""))
+                if not await self._private_question_allowed(question, msg.get("_auth_context") or {},
+                        allow_lead=verb in {"prompt.status", "prompt.cancel"}):
+                    return self._prompt_error(request_id, "question_unauthorized")
             if verb == "prompt.ask":
                 # A known replay is resolved before the producer lifecycle lock:
                 # publication holds that lock, and an approved replay must still
                 # return its in-flight state without waiting for publication.
                 auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
                 raw = msg.get("envelope")
+                from thread_direct import reserved_name
                 if (self._lane_rulings is not None and isinstance(raw, dict)
+                        and not reserved_name(raw.get("producer_stream_id"))
                         and auth.get("token_verified") is True
                         and auth.get("stream_id") == raw.get("producer_stream_id") == msg.get("from_stream_id")
                         and auth.get("session_generation")
@@ -1139,6 +1172,12 @@ class Notify:
         if goal_question and not QUESTION_KEY.fullmatch(key):
             return self._prompt_error(request_id, "prompt_invalid", question_id=question_id,
                                       message="invalid goal disposition key")
+        from thread_direct import reserved_name
+        private = reserved_name(producer)
+        if private and not await self._private_question_allowed({"producer_stream_id": producer}, auth):
+            return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
+        # Private question cards use the direct owner audience, never a
+        # front-desk proxy or a broader lane's ruling queue.
         generation: str | None = None
         if self._sessions is not None:
             row = self._sessions.get(producer)
@@ -1152,7 +1191,7 @@ class Notify:
             generation = _nullable_text(row.get("session_generation")) or None
             # Other visibility classes require current-binding authentication.
             visibility = str(row.get("visibility") or "")
-            if visibility not in ("default", "visible") and not assistant_proxy:
+            if visibility not in ("default", "visible") and not assistant_proxy and not private:
                 binding = await self._assistant_binding() if self._assistant_binding else {}
                 bound_assistant = bool(
                     generation and isinstance(binding, dict)
@@ -1200,7 +1239,7 @@ class Notify:
                 envelope[QUESTION_BINDING] = True
                 envelope.pop("spec_id", None)
                 return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
-        if self._lane_rulings is not None and not assistant_proxy:
+        if self._lane_rulings is not None and not assistant_proxy and not private:
             if await self._db.call("get_agent_question", question_id) is None:
                 # A held ask is checked now, as well as when it is released.
                 await self._require_report(envelope)
@@ -1572,6 +1611,8 @@ class Notify:
         if question is None:
             return self._prompt_error(request_id, "question_not_found", question_id=qid)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        if not await self._private_question_allowed(question, auth, allow_lead=False):
+            return self._prompt_error(request_id, "question_unauthorized", question_id=qid)
         if (_is_assistant_composite_question(question)
                 and auth.get("assistant_composite_question_answer_proxy") is not True):
             return self._prompt_error(
@@ -1772,6 +1813,8 @@ class Notify:
         question = await self._db.call("get_agent_question", qid)
         if question is None:
             return self._voice_error(request_id, "question_not_found", question_id=qid)
+        if not await self._private_question_allowed(question, auth, allow_lead=False):
+            return self._voice_error(request_id, "question_unauthorized", question_id=qid)
         if (str(question.get("notification_id") or "") != item.get("notification_id")
                 or _nullable_text(question.get("producer_stream_id")) != item.get("producer_stream_id")):
             return self._voice_error(request_id, "voice_answer_origin_mismatch",
@@ -2023,7 +2066,8 @@ class Notify:
         # A stored secret card that no longer validates is withheld here as from every notification frame;
         # only its own asker still lists it, to cancel it.
         questions = [question for question in questions
-                     if not _unservable_secret(question) or _is_own_asker(msg, question)]
+                     if (not _unservable_secret(question) or _is_own_asker(msg, question))
+                     and await self._private_question_allowed(question, msg.get("_auth_context") or {})]
         if self._lane_rulings is not None:
             auth = msg.get("_auth_context") or {}
             producer = str(auth.get("stream_id") or "")
@@ -2312,7 +2356,8 @@ class Notify:
         question = await self._db.call(
             "get_agent_question_for_notification", existing["notification_id"]
         )
-        if question is not None and not _question_mutation_authorized(msg, question):
+        if question is not None and (not _question_mutation_authorized(msg, question)
+                or not await self._private_question_allowed(question, msg.get("_auth_context") or {})):
             return self._notif_error(
                 request_id, "question_unauthorized",
                 notification_id=str(existing["notification_id"]),
@@ -2336,7 +2381,8 @@ class Notify:
             records = []
             for nid in dict.fromkeys(ids):
                 record = await self._db.call('get_notification', nid)
-                if record is not None and not str(record.get('producer') or '').startswith('consent.'):
+                if (record is not None and not str(record.get('producer') or '').startswith('consent.')
+                        and await self._private_notification_allowed(record, msg.get("_auth_context") or {})):
                     records.append(await self._serialize(record))
             if getattr(self, 'consent_snapshot', None):
                 records.extend(r for r in await self.consent_snapshot(msg) if r['notification_id'] in ids)
@@ -2351,7 +2397,9 @@ class Notify:
         limit = (int(raw_limit) if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
                  else DEFAULT_NOTIFICATION_LIST_LIMIT)
         records = [await self._serialize(r)
-                   for r in await self._db.call("list_notifications", states=states, limit=limit) if not str(r.get("producer") or "").startswith("consent.")]
+                   for r in await self._db.call("list_notifications", states=states, limit=limit)
+                   if not str(r.get("producer") or "").startswith("consent.")
+                   and await self._private_notification_allowed(r, msg.get("_auth_context") or {})]
         if getattr(self, 'consent_snapshot', None) and limit > 0:
             consent_records = [r for r in await self.consent_snapshot(msg) if not states or r['state'] in states]
             records = (consent_records + records)[:limit]
@@ -2367,9 +2415,9 @@ class Notify:
             )
         # This is the mobile/desktop question-answer route. prompt.cancel and
         # notification.resolve_by_dedup retain the producer/operator-only rule.
-        if question is not None and not _question_mutation_authorized(
+        if question is not None and (not _question_mutation_authorized(
             msg, question, allow_verified_agent_relay=True
-        ):
+        ) or not await self._private_question_allowed(question, msg.get("_auth_context") or {}, allow_lead=False)):
             return self._notif_error(
                 request_id, "question_unauthorized", notification_id=nid
             )
@@ -2517,7 +2565,7 @@ class Notify:
                 # that read cannot be missed. Setup remains transfer-serialized.
                 self._await_waiters.setdefault(nid, set()).add(fut)
                 record = await self._db.call("get_notification", nid)
-                if record is None:
+                if record is None or not await self._private_notification_allowed(record, msg.get("_auth_context") or {}):
                     return self._notif_error(request_id, "notification_not_found", notification_id=nid)
                 answer = self._answer_payload(record)
                 if answer is not None:
@@ -2535,6 +2583,8 @@ class Notify:
                 waiters.discard(fut)
                 if not waiters:
                     self._await_waiters.pop(nid, None)
+        if not await self._private_notification_allowed(record, msg.get("_auth_context") or {}):
+            return self._notif_error(request_id, "notification_not_found", notification_id=nid)
         return {"type": "notification.await.ok", "request_id": request_id, "ok": True,
                 "notification_id": nid, "answer": answer}
 
