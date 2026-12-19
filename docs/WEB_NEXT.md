@@ -29,7 +29,7 @@ needs other host actions remains in the catalog but is unavailable on web. The a
 dashboard. Catalog entries open in the same dash card as Design. See
 [Packaging and access](dashboards_view.md#packaging-and-access).
 
-Theme values are declared at the start of `renderer/next/style.css`. Dark is the default; the other themes are stored under `pentacle.next.theme`. The CSS after the token block uses those tokens.
+Theme values are declared at the start of `renderer/next/style.css`. Dark is the default; the other themes are stored under `pentacle.next.theme`. The CSS after the token block uses those tokens. The [style guide](style_guide.md) states the rules for colour, type, icons and motion.
 
 Run `npm run build:web` to build the shell and the Design app page. The `next-*` scenarios in `test/e2e/lib/next_scenarios.js` run in the hermetic web gate; for a focused run use `node test/e2e/web_gate.js --scenario next-home-rail` with the prepared gate Python environment. The full release gate uses the `web-gate` target in `scripts/gate_env.py`.
 
