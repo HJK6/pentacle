@@ -8,6 +8,12 @@ from test_thread_registry import command, opened, timeline
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
 
+@pytest.fixture(autouse=True)
+def isolate_transport_locks(tmp_path, monkeypatch):
+    # The harness uses :memory:, so relative lock files otherwise persist in the checkout.
+    monkeypatch.chdir(tmp_path)
+
+
 def test_existing_public_thread_append_is_bound_before_filing(tmp_path):
     async def journey(h):
         ledger, filing = await prepare(h)
@@ -475,6 +481,44 @@ def test_live_lead_close_cannot_race_physical_input(tmp_path, monkeypatch, chang
         monkeypatch.setattr(h.comms, "_attempt_send_delivery", close_before_input)
         await ledger.request("thread.append", args, OPERATOR)
         assert not observed["committed"] or h.inputs_at(SEAT_B) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_direct_turn_cannot_complete_hidden_membership_during_input(tmp_path, monkeypatch):
+    import sqlite3
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "race-direct-turn", "expected_lead": view["lead"], "input": "Follow up"}
+        def setup(conn):
+            assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+            with conn:
+                conn.execute("INSERT INTO v2_thread_direct_attempts (turn_id,stream_id,send_key) VALUES (?,?,?)",
+                             (987654, "localhost:ordinary-source", "dangling"))
+                conn.execute("""INSERT INTO v2_thread_tags(subject_kind,subject_stream,subject_id,
+                    target_kind,target_id,origin,set_by,set_at) VALUES ('direct_message',?,?,'thread',?,'fixture','fixture',?)""",
+                    ("localhost:ordinary-source", "source", identity, tags.timestamp()))
+        await h.store.submit(setup)
+        send = h.comms._attempt_send_delivery
+        rejections = []
+        async def mutate_before_input(plan):
+            def mutate(conn):
+                with conn:
+                    conn.execute("INSERT INTO v2_thread_direct_turns (turn_id,thread_id,request_id,input_digest) VALUES (?,?,?,?)",
+                                 (987654, "private-thread", "private-input", "digest"))
+            with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
+                await h.store.submit(mutate)
+            rejections.append(True)
+            return await send(plan)
+        monkeypatch.setattr(h.comms, "_attempt_send_delivery", mutate_before_input)
+        await ledger.request("thread.append", args, OPERATOR)
+        assert rejections == [True]
+        assert h.inputs_at(SEAT_B) == 1
 
     _run(tmp_path, journey, front_desk=True)
 
