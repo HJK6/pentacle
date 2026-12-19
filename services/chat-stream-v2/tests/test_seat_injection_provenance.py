@@ -224,7 +224,8 @@ def test_system_receipt_negative_controls():
 
 @pytest.mark.parametrize('provider,native,large', [('claude', False, False),
                                                  ('claude', False, True), ('codex', True, False)])
-@pytest.mark.parametrize('handoff', [False, True], ids=['child', 'handoff'])
+# Preserve the original child test IDs and label only the new handoff cases.
+@pytest.mark.parametrize('handoff', [False, True], ids=[pytest.HIDDEN_PARAM, 'handoff'])
 def test_spawn_admission_delivers_composed_cli_bytes(provider, native, large, handoff, monkeypatch, tmp_path):
     import launch
     from ingest import append_ingested_event
