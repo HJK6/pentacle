@@ -37,7 +37,9 @@ class _NamedTmux(FakeTmux):
         super().__init__()
         self.inputs: list[tuple[str, str]] = []
 
-    async def paste(self, name: str, text: str) -> None:
+    async def paste(self, name: str, text: str, *, before_body=None) -> None:
+        if before_body is not None:
+            await before_body()
         await super().paste(name, text)
         self.inputs.append((name, text))
 

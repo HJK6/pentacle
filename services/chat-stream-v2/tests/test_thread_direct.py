@@ -196,8 +196,8 @@ async def native_event(h, stream_id, text, role, occurrence):
 
 def install_transcript(h, monkeypatch):
     paste = h.tmux.paste
-    async def native_paste(name, text):
-        await paste(name, text)
+    async def native_paste(name, text, **options):
+        await paste(name, text, **options)
         await native_event(h, f"{HOST}:{name}", text, "user", f"native-user-{len(h.tmux.inputs)}")
     monkeypatch.setattr(h.tmux, "paste", native_paste)
 

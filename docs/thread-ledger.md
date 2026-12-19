@@ -90,6 +90,12 @@ can match a unique native user event to the exact request, physical receipt,
 lead generation and input. A matching late event can settle the original
 request without a resend. A combined or ambiguous event cannot.
 
+A failed staging step leaves no draft. Once recovery verifies that dispatch
+stopped before the body could reach the receiver, a witnessed staging refusal
+allows another attempt with the original request. If a draft is possible,
+normal close and handoff refuse before terminating the receiver. Queued
+operations for other destinations continue to reconcile.
+
 The eligibility check and physical submission share one protected interval.
 Once dispatch stops, global filing and kind settings remain usable. Other
 leads can receive messages while one destination awaits evidence. Loss of

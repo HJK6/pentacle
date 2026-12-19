@@ -17,7 +17,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from machines import ssh_command, ssh_tmux_command
 from prockill import spawn_options, terminate_and_reap
@@ -494,6 +494,7 @@ class Tmux:
 
     async def paste(self, name: str, text: str, *, reject_mode: bool = False,
                     preserve_newlines: bool = False,
+                    before_body: Callable[[], Awaitable[None]] | None = None,
                     on_enter: Callable[[float], None] | None = None) -> str | None:
         """Human-equivalent injection (ledger req 1): ONE atomic bracketed
         paste of the whole message, then Enter.
@@ -526,6 +527,14 @@ class Tmux:
             rc, out = await self.run("load-buffer", "-b", buf, paste_path)
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "load-buffer failed", phase=phase)
+            # Staging cannot reach the receiver. Persist the hold only once
+            # staging succeeds and before submitting any body to the pane.
+            if before_body is not None:
+                try:
+                    await before_body()
+                except BaseException:
+                    await self.run("delete-buffer", "-b", buf)
+                    raise
             phase = "body_maybe_pasted"
             command = ("paste-buffer", "-b", buf, "-t", _target(name), "-d", "-p")
             if preserve_newlines:

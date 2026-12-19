@@ -632,6 +632,8 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
         original_paste = h.tmux.paste
 
         async def crash(*args, **kwargs):
+            if armed:
+                await kwargs["before_body"]()
             raise asyncio.CancelledError()
 
         if armed:
@@ -986,6 +988,7 @@ def test_interrupted_message_blocks_next_input_until_receiver_ack(tmp_path, monk
         calls = []
 
         async def interrupted(name, text, **kwargs):
+            await kwargs["before_body"]()
             calls.append((name, text))
             raise asyncio.CancelledError()
 
@@ -1054,5 +1057,137 @@ def test_echo_without_native_confirmation_stays_pending(tmp_path):
         await filing.tick()
         assert not await timeline(h, identity, kind="direct_message")
         assert (await command(h, "show", identity, include_context=True))["append_target"] is None
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+async def _receiver_case(h):
+    ledger, _ = await prepare(h)
+    desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+    identity = (await command(h, "open", caller=desk, title="Receiver"))["thread_id"]
+    view = await command(h, "lead.set", identity, stream=SEAT_B)
+    return ledger, {"thread_id": identity, "request_id": "receiver-control",
+                    "expected_lead": view["lead"], "input": "Await confirmation"}
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_receiver_close_checks_hold_before_termination(tmp_path, monkeypatch, handoff):
+    from unittest.mock import AsyncMock
+    from sessions import VerbError
+    from test_thread_direct import native_event
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        host, name = SEAT_B.split(":", 1)
+        killed = AsyncMock(return_value=("ok", None, {"reap_status": "reaped", "survivors": []}))
+        monkeypatch.setattr(h.tmux, "has_session", AsyncMock(return_value=True), raising=False)
+        monkeypatch.setattr(h.sessions, "_terminate_pane", killed)
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        assert h.inputs_at(SEAT_B) == 1
+        try:
+            with pytest.raises(VerbError, match="receiver"):
+                if handoff:
+                    async with h.sessions._lifecycle_lock(host, name):
+                        await h.sessions._close_locked(host, name, close_kind="handed_off",
+                                                       expected_generation=h.gen[SEAT_B])
+                else:
+                    await h.sessions.close(host, name, expected_generation=h.gen[SEAT_B])
+        finally:
+            killed.assert_not_awaited()
+        assert (await h.store.fetch_session(host, name))["status"] == "open"
+        await native_event(h, SEAT_B, h.tmux.inputs[0][1], "user", "receiver-close")
+        await ledger.initialize()
+        await h.sessions.close(host, name, expected_generation=h.gen[SEAT_B])
+        killed.assert_awaited_once_with(name)
+        assert (await h.store.fetch_session(host, name))["status"] == "closed"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_receiver_staging_failure_does_not_quarantine(tmp_path, monkeypatch):
+    import test_send_semantics
+    from store import Store
+    from test_thread_direct import install_transcript
+    from tmux_transport import Tmux
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "staging.db")))
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        transport = Tmux()
+        commands = []
+
+        async def fail_load(cmd, *args):
+            commands.append(cmd)
+            return (1, "staging refused") if cmd == "load-buffer" else (0, "0")
+
+        monkeypatch.setattr(transport, "run", fail_load)
+        with monkeypatch.context() as stage:
+            stage.setattr(h.tmux, "paste", transport.paste)
+            assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        assert commands == ["display-message", "load-buffer"]
+        import asyncio
+        await asyncio.wait_for(ledger._public_fence_recovery_task, 4)
+        assert (await command(h, "show", args["thread_id"], include_context=True))["append_target"] == args["expected_lead"]
+        assert h.store.stop()
+        h.store.start()
+        await ledger.initialize()
+        install_transcript(h, monkeypatch)
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+        assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_receiver_hold_does_not_abort_queue_scan(tmp_path):
+    from queued_send_now import QueuedSendNow
+    from test_assistant_composite_addressing import SENDER
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        queue = QueuedSendNow(h.store, h.sessions, h.comms, h.tmux)
+        for key, sid in (("a", SEAT_B), ("b", SENDER)):
+            await queue._record(key, create={"key": key, "stream_id": sid, "generation": h.gen[sid],
+                "original_request_id": key, "state": "dispatch_claimed", "owner": "previous"})
+        for _ in range(2):
+            await queue.tick()
+        assert (await queue._record("b"))[0]["reason"] == "key_dispatch_crash"
+        assert (await queue._record("a"))[0]["state"] == "dispatch_claimed"
+        assert h.inputs_at(SEAT_B) == 1 and h.inputs_at(SENDER) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_receiver_close_serializes_append_until_durable_close(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        host, name = SEAT_B.split(":", 1)
+        entered, proceed = asyncio.Event(), asyncio.Event()
+
+        async def terminate(_name):
+            entered.set()
+            await proceed.wait()
+            return "ok", None, {"reap_status": "reaped", "survivors": []}
+
+        monkeypatch.setattr(h.tmux, "has_session", AsyncMock(return_value=True), raising=False)
+        monkeypatch.setattr(h.sessions, "_terminate_pane", terminate)
+        closing = asyncio.create_task(h.sessions.close(host, name, expected_generation=h.gen[SEAT_B]))
+        await asyncio.wait_for(entered.wait(), 4)
+        sending = asyncio.create_task(ledger.request("thread.append", args, OPERATOR))
+        try:
+            await asyncio.sleep(0)
+            assert h.sessions._lifecycle_lock(host, name).locked()
+            assert not sending.done() and h.inputs_at(SEAT_B) == 0
+        finally:
+            proceed.set()
+        await closing
+        assert (await h.store.fetch_session(host, name))["status"] == "closed"
+        with pytest.raises(ValueError, match="stale_lead"):
+            await sending
+        assert h.inputs_at(SEAT_B) == 0
 
     _run(tmp_path, journey, front_desk=True)

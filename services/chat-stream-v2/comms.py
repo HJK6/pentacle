@@ -2479,9 +2479,9 @@ class Comms:
                          else await self._submission_watermark(target))
 
         async def submit_once(on_enter=None):
-            if plan.receiver is not None:
-                await plan.receiver.arm()
             options = {"on_enter": on_enter} if on_enter is not None else {}
+            if plan.receiver is not None:
+                options["before_body"] = plan.receiver.arm
             result = await measure("paste_ms", tmux.paste, name, plan.wire_text, **options)
             if plan.receiver is not None:
                 await plan.receiver.release()

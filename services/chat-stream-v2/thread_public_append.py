@@ -372,6 +372,16 @@ def acquire_send_fence(conn, ledger, claim, lock_identity, directory):
     return True
 
 
+def close_blocked(conn, target):
+    """Serialize with dispatch even on startup, before the optional ledger is attached."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
+                AND name='v2_thread_public_send_fences'""").fetchone():
+            return False
+        return input_pending(conn, target)
+
+
 def input_pending(conn, target):
     """A partial submission belongs to the destination, across all input routes."""
     return conn.execute("""SELECT 1 FROM v2_thread_public_send_fences f
