@@ -13,7 +13,7 @@ CLASSES = ("routine", "medium", "high", "very_high")
 DIGEST = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE)
 SPEC = re.compile(r"spec_[a-z0-9][a-z0-9_-]*__[a-z0-9][a-z0-9_-]*")
 PRODUCERS = "v2_model_routing_qa_producers"
-LINEAGE = "v2_model_routing_qa_lineage"
+PREDECESSORS = "v2_model_routing_qa_predecessors"
 CANDIDATES = "v2_model_routing_qa_candidates"
 REVIEWS = "v2_model_routing_qa_reviews"
 MIGRATION = "v2_model_routing_qa_migration"
@@ -26,12 +26,12 @@ def install(conn):
         generation TEXT NOT NULL, provider TEXT, model TEXT, complexity TEXT,
         kind TEXT NOT NULL, role TEXT, commissioner TEXT, commissioner_generation TEXT, accepted_at REAL NOT NULL,
         PRIMARY KEY(spec_id,work_phase,stream_id,generation))""")
-    conn.execute(f"""CREATE TABLE IF NOT EXISTS {LINEAGE} (
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS {PREDECESSORS} (
         stream_id TEXT NOT NULL, generation TEXT NOT NULL, prior_stream TEXT NOT NULL,
         prior_generation TEXT NOT NULL, review_only INTEGER NOT NULL,
         PRIMARY KEY(stream_id,generation))""")
-    conn.execute(f"""CREATE INDEX IF NOT EXISTS {LINEAGE}_prior
-        ON {LINEAGE}(prior_stream,prior_generation)""")
+    conn.execute(f"""CREATE INDEX IF NOT EXISTS {PREDECESSORS}_prior
+        ON {PREDECESSORS}(prior_stream,prior_generation)""")
     conn.execute(f"""CREATE TABLE IF NOT EXISTS {CANDIDATES} (
         spec_id TEXT NOT NULL, work_phase TEXT NOT NULL, candidate TEXT NOT NULL,
         owner TEXT NOT NULL, owner_generation TEXT NOT NULL, submissions TEXT NOT NULL,
@@ -154,7 +154,7 @@ def record(conn, row, msg):
     predecessor = msg.get("_routing_qa_predecessor") or msg.get("_routing_qa_handoff") or {}
     prior = predecessor.get("stream_id"), predecessor.get("generation")
     if all(prior) and prior != (sid, generation):
-        conn.execute(f"INSERT OR IGNORE INTO {LINEAGE} VALUES (?,?,?,?,?)",
+        conn.execute(f"INSERT OR IGNORE INTO {PREDECESSORS} VALUES (?,?,?,?,?)",
                      (sid, generation, *prior, int(review_only)))
     if review_only:
         finish_handoff(conn, row, msg)
@@ -270,7 +270,7 @@ def _lineage(conn, identities, *, production_only=False, predecessors_only=False
             continue
         seen.add(edge)
         predecessors = conn.execute(
-            f"SELECT prior_stream,prior_generation FROM {LINEAGE} WHERE stream_id=? AND generation=?{condition}", edge)
+            f"SELECT prior_stream,prior_generation FROM {PREDECESSORS} WHERE stream_id=? AND generation=?{condition}", edge)
         pending.extend(tuple(row) for row in predecessors)
         if not production_only:
             pending.extend(tuple(row) for row in conn.execute(
@@ -279,7 +279,7 @@ def _lineage(conn, identities, *, production_only=False, predecessors_only=False
                    WHERE t.target=? AND t.target_generation=? AND t.ready=1 AND b.state='complete'""", edge))
         if not predecessors_only:
             pending.extend(tuple(row) for row in conn.execute(
-                f"SELECT stream_id,generation FROM {LINEAGE} WHERE prior_stream=? AND prior_generation=?{condition}",
+                f"SELECT stream_id,generation FROM {PREDECESSORS} WHERE prior_stream=? AND prior_generation=?{condition}",
                 (sid, generation)))
     return seen
 
