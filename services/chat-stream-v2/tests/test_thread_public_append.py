@@ -395,7 +395,7 @@ def test_private_tag_added_after_check_prevents_input(tmp_path, monkeypatch):
                     with conn:
                         conn.execute("""INSERT INTO v2_thread_tags(subject_kind,subject_stream,subject_id,
                             target_kind,target_id,origin,set_by,set_at) VALUES ('direct_message',?,?,'thread',?,'fixture','fixture',?)""",
-                            ("thoth:v2-direct-private", "source", identity, tags.timestamp()))
+                            ("fixture-host:v2-direct-private", "source", identity, tags.timestamp()))
                 await h.store.submit(insert)
             return result
 
@@ -798,17 +798,17 @@ def test_legacy_desk_interval_rejects_intervening_authority_change():
         target_stream_id TEXT,target_generation TEXT,caller_claims TEXT,result TEXT)""")
     pair = {"stream_id": "fixture:desk", "generation": "gen1", "revision": 5}
     later = {"stream_id": "fixture:desk2", "generation": "gen2", "revision": 6}
-    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (1,'begin','bart','{}',?,'2026-01-01T00:00:00Z','ok')", (json.dumps(pair),))
-    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (2,'end','bart',?,?,'2026-01-03T00:00:00Z','ok')", (json.dumps(pair), json.dumps(later)))
+    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (1,'begin','fixture-desk','{}',?,'2026-01-01T00:00:00Z','ok')", (json.dumps(pair),))
+    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (2,'end','fixture-desk',?,?,'2026-01-03T00:00:00Z','ok')", (json.dumps(pair), json.dumps(later)))
     opening = {"actor": pair["stream_id"], "actor_generation": pair["generation"], "created_at": "2026-01-02T00:00:00Z"}
     timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
     conn.execute("INSERT INTO v2_lifecycle_authority_audit VALUES (?,?,?,?,?,?,?)",
                  (timestamp + 0.01, "fd_binding_change", "begin", pair["stream_id"], pair["generation"],
                   json.dumps({"binding_revision": 5}), "applied"))
-    assert _binding_interval(conn, "bart", opening)
+    assert _binding_interval(conn, "fixture-desk", opening)
     conn.execute("INSERT INTO v2_lifecycle_authority_audit VALUES (?,?,?,?,?,?,?)",
                  (timestamp + 3600, "fd_binding_change", "other", "fixture:other", "gen3", "{}", "applied"))
-    assert not _binding_interval(conn, "bart", opening)
+    assert not _binding_interval(conn, "fixture-desk", opening)
     conn.close()
 
 
@@ -874,43 +874,43 @@ def test_legacy_verifier_requires_backed_unshared_public_sources():
             new_binding_json TEXT,created_at TEXT,outcome TEXT);
         CREATE TABLE v2_lifecycle_authority_audit(created_at REAL,action TEXT,request_id TEXT,target_stream_id TEXT,
             target_generation TEXT,caller_claims TEXT,result TEXT);
-        INSERT INTO v2_threads VALUES ('thr-one','bart:assistant');
+        INSERT INTO v2_threads VALUES ('thr-one','fixture-desk:assistant');
         INSERT INTO v2_thread_events VALUES (1,'thr-one','opened','fixture:desk','gen1','2026-01-02T00:00:00Z');
-        INSERT INTO v2_thread_tags VALUES ('operator_message','bart:assistant','input','thread','thr-one');
-        INSERT INTO v2_thread_entries VALUES ('operator_message','bart:assistant','input',0);
-        INSERT INTO v2_assistant_composite_routes VALUES ('bart:assistant','input','registered_operator_ws_v1','operator:fixture','{}');
+        INSERT INTO v2_thread_tags VALUES ('operator_message','fixture-desk:assistant','input','thread','thr-one');
+        INSERT INTO v2_thread_entries VALUES ('operator_message','fixture-desk:assistant','input',0);
+        INSERT INTO v2_assistant_composite_routes VALUES ('fixture-desk:assistant','input','registered_operator_ws_v1','operator:fixture','{}');
     """)
     pair = json.dumps({"stream_id": "fixture:desk", "generation": "gen1", "revision": 5})
-    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (1,'begin','bart','{}',?,'2026-01-01T00:00:00Z','ok')", (pair,))
-    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (2,'end','bart',?,'{}','2026-01-03T00:00:00Z','ok')", (pair,))
-    assert verify(conn, "bart:assistant", "bart", "thr-one")["sequence"] == 1
+    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (1,'begin','fixture-desk','{}',?,'2026-01-01T00:00:00Z','ok')", (pair,))
+    conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (2,'end','fixture-desk',?,'{}','2026-01-03T00:00:00Z','ok')", (pair,))
+    assert verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")["sequence"] == 1
     conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     conn.execute("DELETE FROM v2_thread_tags")
     with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
-        verify(conn, "bart:assistant", "bart", "thr-one")
+        verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")
     with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
-        apply_verified(conn, "bart:assistant", "bart", ["thr-one"],
+        apply_verified(conn, "fixture-desk:assistant", "fixture-desk", ["thr-one"],
                        preimage_verified=lambda _c: True, pre_standing_verified=lambda _c: True)
     assert conn.execute("SELECT count(*) FROM v2_thread_public_origins").fetchone()[0] == 0
     conn.rollback()
-    assert verify(conn, "bart:assistant", "bart", "thr-one")["sequence"] == 1
+    assert verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")["sequence"] == 1
     conn.execute("BEGIN IMMEDIATE")
     with pytest.raises(ValueError, match="thread_origin_backfill_unavailable"):
-        apply_verified(conn, "bart:assistant", "bart", ["thr-one"],
+        apply_verified(conn, "fixture-desk:assistant", "fixture-desk", ["thr-one"],
                        preimage_verified=lambda _c: False, pre_standing_verified=lambda _c: True)
-    assert apply_verified(conn, "bart:assistant", "bart", ["thr-one"],
+    assert apply_verified(conn, "fixture-desk:assistant", "fixture-desk", ["thr-one"],
                           preimage_verified=lambda _c: True, pre_standing_verified=lambda _c: True) == 1
     assert conn.execute("SELECT count(*) FROM v2_thread_public_origins").fetchone()[0] == 1
     conn.rollback()
     assert conn.execute("SELECT count(*) FROM v2_thread_public_origins").fetchone()[0] == 0
     conn.execute("UPDATE v2_assistant_composite_routes SET operator_origin='unknown'")
     with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
-        verify(conn, "bart:assistant", "bart", "thr-one")
+        verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")
     conn.execute("UPDATE v2_assistant_composite_routes SET operator_origin='registered_operator_ws_v1'")
-    conn.execute("INSERT INTO v2_thread_tags VALUES ('operator_message','bart:assistant','input','thread','thr-other')")
+    conn.execute("INSERT INTO v2_thread_tags VALUES ('operator_message','fixture-desk:assistant','input','thread','thr-other')")
     with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
-        verify(conn, "bart:assistant", "bart", "thr-one")
+        verify(conn, "fixture-desk:assistant", "fixture-desk", "thr-one")
     conn.close()
 
 
