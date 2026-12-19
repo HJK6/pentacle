@@ -101,9 +101,12 @@ def verify(conn, stream, binding_name, identity):
             if entry is None or entry["source_missing"]:
                 raise denied
             if kind == "operator_message":
-                row = conn.execute("""SELECT operator_origin FROM v2_assistant_composite_routes
+                row = conn.execute("""SELECT operator_origin,actor_stream_id,route_json FROM v2_assistant_composite_routes
                     WHERE stream_id=? AND input_identity=?""", (source, key)).fetchone()
-                if row is None or row["operator_origin"] != "registered_operator_ws_v1":
+                if (row is None or row["operator_origin"] != "registered_operator_ws_v1"
+                        or not isinstance(row["actor_stream_id"], str)
+                        or not row["actor_stream_id"].startswith("operator:")
+                        or json.loads(row["route_json"] or "{}").get("desk_dispatch")):
                     raise denied
             else:
                 row = conn.execute("""SELECT publish_kind,reply_to_question_id,attachment_ids_json,evidence_refs_json

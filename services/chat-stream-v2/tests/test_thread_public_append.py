@@ -117,6 +117,127 @@ def test_interrupted_reservation_reconciles_without_resend_after_state_change(tm
     _run(tmp_path, journey, front_desk=True)
 
 
+def test_reserved_key_cannot_be_claimed_by_generic_send(tmp_path):
+    import thread_public_append
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "protected-key", "expected_lead": view["lead"], "input": "Follow up"}
+        def reserve(conn):
+            with conn:
+                thread_public_append.reserve(conn, ledger, args, OPERATOR)
+        await h.store.submit(reserve)
+        with pytest.raises(Exception, match="thread_public_append_request_conflict"):
+            await h.server._on_send({"stream_id": SEAT_B, "request_id": args["request_id"],
+                                     "text": args["input"], "_auth_context": OPERATOR})
+        assert h.inputs_at(SEAT_B) == 0
+        assert await h.store.get_send_receipt(SEAT_B, args["request_id"]) is None
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_overlapping_unrelated_input_does_not_claim_shared_final(tmp_path, monkeypatch):
+    from test_thread_direct import install_transcript, native_event
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "thread-first", "expected_lead": view["lead"], "input": "First"}
+        await ledger.request("thread.append", args, OPERATOR)
+        await h.server._on_send({"stream_id": SEAT_B, "request_id": "other-input",
+                                 "text": "Unrelated", "_auth_context": OPERATOR})
+        await native_event(h, SEAT_B, "Ambiguous answer", "assistant", "ambiguous-final")
+        await filing.tick()
+        assert not await timeline(h, identity, kind="direct_reply")
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_prior_unanswered_input_prevents_claiming_its_final(tmp_path, monkeypatch):
+    from test_thread_direct import install_transcript, native_event
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        await h.server._on_send({"stream_id": SEAT_B, "request_id": "older-input", "text": "Older", "_auth_context": OPERATOR})
+        args = {"thread_id": identity, "request_id": "thread-later", "expected_lead": view["lead"], "input": "Later"}
+        await ledger.request("thread.append", args, OPERATOR)
+        await native_event(h, SEAT_B, "Ambiguous answer", "assistant", "ambiguous-older-final")
+        await filing.tick()
+        assert not await timeline(h, identity, kind="direct_reply")
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_one_input_and_final_are_filed_in_same_existing_thread(tmp_path, monkeypatch):
+    from test_thread_direct import install_transcript, native_event
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        other = (await command(h, "open", caller=desk, title="Control"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "exchange-one", "expected_lead": view["lead"], "input": "First"}
+        result = await ledger.request("thread.append", args, OPERATOR)
+        assert result["state"] == "landed"
+        final_id = await native_event(h, SEAT_B, "One answer", "assistant", "answer-one")
+        await filing.tick()
+        assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_message")] == ["exchange-one"]
+        assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_reply")] == [str(final_id)]
+        assert not await timeline(h, other, kind="direct_message")
+        assert not await timeline(h, other, kind="direct_reply")
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+        assert h.inputs_at(SEAT_B) == 1
+        await ledger.request("rebuild", {}, OPERATOR)
+        assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_message")] == ["exchange-one"]
+        assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_reply")] == [str(final_id)]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_final_before_landed_receipt_is_filed_once(tmp_path, monkeypatch):
+    from test_thread_direct import install_transcript, native_event
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        reconcile = h.store._reconcile_ingested_tell
+        final_ids = []
+
+        async def reconcile_with_early_final(event):
+            if event.get("kind") == "USER" and event.get("stream_id") == SEAT_B:
+                receipt = await h.store.get_send_receipt(SEAT_B, "early-final")
+                assert receipt is None or not receipt["submission_confirmed"]
+                final_ids.append(await native_event(h, SEAT_B, "Early answer", "assistant", "early-answer"))
+            return await reconcile(event)
+
+        monkeypatch.setattr(h.store, "_reconcile_ingested_tell", reconcile_with_early_final)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "early-final", "expected_lead": view["lead"], "input": "Follow up"}
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+        await filing.tick()
+        assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_reply")] == [str(final_ids[0])]
+        await ledger.request("thread.append", args, OPERATOR)
+        await filing.tick()
+        assert h.inputs_at(SEAT_B) == 1
+        assert [r["subject_id"] for r in await timeline(h, identity, kind="direct_reply")] == [str(final_ids[0])]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_origin_is_positive_immutable_and_survives_desk_rebind(tmp_path):
     import sqlite3
     import thread_public_append
@@ -228,7 +349,7 @@ def test_legacy_verifier_requires_backed_unshared_public_sources():
         CREATE TABLE v2_thread_direct_starts(thread_id TEXT,operator TEXT);
         CREATE TABLE v2_thread_tags(subject_kind TEXT,subject_stream TEXT,subject_id TEXT,target_kind TEXT,target_id TEXT);
         CREATE TABLE v2_thread_entries(subject_kind TEXT,subject_stream TEXT,subject_id TEXT,source_missing INTEGER);
-        CREATE TABLE v2_assistant_composite_routes(stream_id TEXT,input_identity TEXT,operator_origin TEXT);
+        CREATE TABLE v2_assistant_composite_routes(stream_id TEXT,input_identity TEXT,operator_origin TEXT,actor_stream_id TEXT,route_json TEXT);
         CREATE TABLE v2_assistant_composite_publications(stream_id TEXT,publication_key TEXT,publish_kind TEXT,
             reply_to_question_id TEXT,attachment_ids_json TEXT,evidence_refs_json TEXT,merged_into_event_id INTEGER);
         CREATE TABLE v2_assistant_rebind_audit(audit_id INTEGER,request_id TEXT,binding_name TEXT,old_binding_json TEXT,
@@ -239,7 +360,7 @@ def test_legacy_verifier_requires_backed_unshared_public_sources():
         INSERT INTO v2_thread_events VALUES (1,'thr-one','opened','fixture:desk','gen1','2026-01-02T00:00:00Z');
         INSERT INTO v2_thread_tags VALUES ('operator_message','bart:assistant','input','thread','thr-one');
         INSERT INTO v2_thread_entries VALUES ('operator_message','bart:assistant','input',0);
-        INSERT INTO v2_assistant_composite_routes VALUES ('bart:assistant','input','registered_operator_ws_v1');
+        INSERT INTO v2_assistant_composite_routes VALUES ('bart:assistant','input','registered_operator_ws_v1','operator:fixture','{}');
     """)
     pair = json.dumps({"stream_id": "fixture:desk", "generation": "gen1", "revision": 5})
     conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (1,'begin','bart','{}',?,'2026-01-01T00:00:00Z','ok')", (pair,))

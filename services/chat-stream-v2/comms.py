@@ -1338,6 +1338,9 @@ class Comms:
         direct = msg.get("_thread_direct_delivery")
         if direct is not None and direct["stream_id"] != target:
             raise VerbError("thread_direct_stale_lead", "Direct input cannot follow another seat")
+        public = msg.get("_thread_public_delivery")
+        if public is not None and (not isinstance(public, dict) or public.get("stream_id") != target):
+            raise VerbError("thread_public_append_stale_lead", "Thread input cannot follow another seat")
         # Self-requested compaction must not follow a caller that retired after
         # authentication into another seat's handoff successor.
         if msg.get("_self_compact_stream_id") not in {None, target}:
@@ -2560,12 +2563,13 @@ class Comms:
             host, name = self.sessions.split(target)
             row = await self.store.fetch_session(host, name)
             direct = plan.message.get("_thread_direct_delivery")
+            public = plan.message.get("_thread_public_delivery")
             queued_binding = (getattr(self, "queued_send_now", None) is not None
                 and (plan.message.get("_auth_context") or {}).get("operator_authenticated"))
             lifecycle = (
                 self.sessions._lifecycle_lock(host, name)
                 if qa_generation is not None or assistant_generation is not None or voice_generation is not None
-                or direct is not None or queued_binding
+                or direct is not None or public is not None or queued_binding
                 or (row or {}).get("provider") == "claude" else nullcontext()
             )
             # An alias send holds the FD gate through physical input, so a
@@ -2575,6 +2579,11 @@ class Comms:
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
             async with binding_gate, lifecycle, self._pane_input_lock(target):
+                if public is not None:
+                    from thread_public_append import delivery_allowed
+                    ledger = getattr(self, "thread_public_ledger", None)
+                    if ledger is None or not await self.store.read_feature(lambda conn: delivery_allowed(conn, ledger, public)):
+                        raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
                 if direct is not None:
                     # Admission already verified the pending turn, which blocks lead changes.
                     # Recheck the physical generation under the lifecycle and pane locks.
@@ -2955,6 +2964,9 @@ class Comms:
             request_timing.get().physical_send = (request_id, receipt_id)
         # Store binds a new alias or claims input in the same serialized decision.
         from_stream_id, actor_stream_id, actor_trusted = self._send_provenance(plan.message)
+        public_claim = msg.get("_thread_public_delivery")
+        if public_claim is not None:
+            plan.meta["_thread_public_append"] = public_claim
         if self.front_desk_digest is not None:
             fact = self.front_desk_digest.delivery(target, msg, "send", request_id)
             if fact is not None:
@@ -2972,6 +2984,7 @@ class Comms:
             actor_stream_id=actor_stream_id,
             actor_trusted=actor_trusted,
             meta_json=json.dumps(plan.meta, separators=(",", ":"), sort_keys=True),
+            thread_public_claim=public_claim,
         )
         if claim.get("coalesced"):
             return await self._coalesced_send_result(

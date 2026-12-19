@@ -13,6 +13,7 @@ import thread_subscription
 import thread_source_events as source_events
 import thread_tags as tags
 import thread_direct
+import thread_public_append
 from receipt_proof import find_bound_event
 from store_work_index import effective_membership_ids_conn
 from thread_placement import ASSIGNMENT
@@ -180,7 +181,7 @@ def _file_completion(conn, row, state):
     return entry
 
 
-def _file_receipt(conn, row, start, front_desk, snapshot):
+def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
     stream, identity = row["to_stream_id"], row["request_id"]
     if conn.execute(
             "SELECT 1 FROM v2_thread_filing_state WHERE source='reply' AND subject_stream=? AND subject_id=?",
@@ -190,6 +191,9 @@ def _file_receipt(conn, row, start, front_desk, snapshot):
     # landing preceded the first enable or has already moved to the archive.
     entry = tags.resolve(conn, "direct_message", identity, stream)
     if entry is None or entry.pointer.get("tell_id") or tags.instant(entry.happened_at) < start:
+        return
+    explicit = thread_public_append.file_receipt(conn, ledger, row, entry)
+    if explicit is False:
         return
     direct = thread_direct.membership(conn, stream)
     if direct is not None:
@@ -280,8 +284,13 @@ def find_reply(conn, stream, rows, first_landed, *, archived):
     return None
 
 
-def _reply_decision(conn, row, now, archived):
+def _reply_decision(conn, row, now, archived, ledger):
     stream, identity = row["subject_stream"], row["subject_id"]
+    public = conn.execute("SELECT 1 FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
+                          (identity, stream)).fetchone()
+    if public is not None:
+        entry = thread_public_append.find_unambiguous_reply(conn, ledger, row, archived)
+        return ("filed", entry) if entry is not None else None
     direct = thread_direct.membership(conn, stream)
     if direct is not None:
         # Direct duties never expire into the ordinary shared reply route.
@@ -412,7 +421,7 @@ class ThreadLedgerFiling:
                             thread_delivery_cutover.lane_update(conn, self.ledger.composite, entry,
                                                                lane, row["filing_rowid"])
                 elif source == "receipts":
-                    _file_receipt(conn, row, started, front_desk, snapshot)
+                    _file_receipt(conn, row, started, front_desk, snapshot, self.ledger)
                 elif source == "lane_events":
                     if entry := _file_completion(conn, row, state):
                         thread_delivery_cutover.subscription(conn, self.ledger.composite, entry, selected,
@@ -462,7 +471,7 @@ class ThreadLedgerFiling:
         if rows:
             archived = tags.archived_event_table(conn)
             for row in rows:
-                decision = _reply_decision(conn, row, now, archived)
+                decision = _reply_decision(conn, row, now, archived, self.ledger)
                 if decision is not None:
                     changes.append((row, decision))
                     if probe:

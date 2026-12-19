@@ -163,3 +163,149 @@ def reconcile(conn, ledger, args, auth, *, is_standing=None):
     proof = _proven_input(conn, proof_rows, row["lead_stream_id"], tags.archived_event_table(conn)) if proof_rows else None
     return {"thread_id": row["thread_id"], "request_id": key,
             "state": "landed" if landed is not None and proof else "unresolved"}
+
+
+def delivery_allowed(conn, ledger, claim):
+    """Recheck the original public binding immediately before native input."""
+    if not isinstance(claim, dict) or set(claim) != {"thread_id", "request_id", "stream_id", "generation"}:
+        return False
+    row = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?", (claim["request_id"],)).fetchone()
+    if row is None or (row["thread_id"], row["lead_stream_id"], row["lead_generation"]) != (
+            claim["thread_id"], claim["stream_id"], claim["generation"]):
+        return False
+    try:
+        sources = ordinary_sources(conn, ledger, row["thread_id"])
+        checker = getattr(ledger, "public_append_standing_checker", None)
+        if checker is not None and any(checker(conn, source) is not False for source in sources):
+            return False
+        shown = thread_registry._show(conn, ledger.composite_stream, row["thread_id"])
+        return (shown["state"] == "open" and shown.get("merged_into") is None
+                and thread_leads.lead_may_read(conn, claim["stream_id"], claim["generation"], row["thread_id"])
+                and tags.setting(conn, tags.FILING) == "on")
+    except Exception:
+        return False
+
+
+def file_receipt(conn, ledger, row, entry):
+    """Apply an explicit reservation before ordinary default filing runs."""
+    reservation = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?",
+                               (row["request_id"],)).fetchone()
+    if reservation is None or row["to_stream_id"] != reservation["lead_stream_id"]:
+        return None
+    claim = {"thread_id": reservation["thread_id"], "request_id": reservation["request_id"],
+             "stream_id": reservation["lead_stream_id"], "generation": reservation["lead_generation"]}
+    try:
+        meta = json.loads(row["meta_json"] or "{}")
+        if (meta.get("_thread_public_append") != claim or row["actor_trusted"] != 1
+                or row["actor_stream_id"] != reservation["operator"] or not isinstance(row["display_text"], str)
+                or hashlib.sha256(row["display_text"].encode()).hexdigest() != reservation["input_digest"]):
+            return False
+        sources = ordinary_sources(conn, ledger, reservation["thread_id"])
+        checker = getattr(ledger, "public_append_standing_checker", None)
+        if checker is not None and any(checker(conn, source) is not False for source in sources):
+            return False
+        existing = set(tags.live_tags(conn, entry.subject))
+        if existing and existing != {("thread", reservation["thread_id"])}:
+            return False
+        tags.add_tags(conn, entry, [("thread", reservation["thread_id"])],
+                      origin="thread_append", actor=reservation["operator"])
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def find_unambiguous_reply(conn, ledger, filing_row, archived):
+    """Return a final only if no competing native USER overlaps this input."""
+    from thread_filing import _first_final, _proven_input
+
+    reservation = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
+                               (filing_row["subject_id"], filing_row["subject_stream"])).fetchone()
+    if reservation is None:
+        return None
+    try:
+        sources = ordinary_sources(conn, ledger, reservation["thread_id"])
+        checker = getattr(ledger, "public_append_standing_checker", None)
+        if checker is not None and any(checker(conn, source) is not False for source in sources):
+            return None
+        receipt_rows = tags.receipt_rows(conn, reservation["request_id"], reservation["lead_stream_id"]).fetchall()
+        expected_claim = {"thread_id": reservation["thread_id"], "request_id": reservation["request_id"],
+                          "stream_id": reservation["lead_stream_id"], "generation": reservation["lead_generation"]}
+        valid = [r for r in receipt_rows if r["actor_trusted"] == 1 and r["actor_stream_id"] == reservation["operator"]
+                 and isinstance(r["display_text"], str)
+                 and hashlib.sha256(r["display_text"].encode()).hexdigest() == reservation["input_digest"]
+                 and json.loads(r["meta_json"] or "{}").get("_thread_public_append") == expected_claim]
+        landed = next((r for r in valid if r["submission_confirmed"] == 1 and r["state"] == r["delivery"] == "landed"), None)
+        if landed is None:
+            return None
+        valid = [r for r in valid if r["receipt_id"] == landed["receipt_id"] and
+                 (json.loads(r["meta_json"] or "{}").get("_input_proof") or {}).get("proof_generation") == reservation["lead_generation"]]
+        source = _proven_input(conn, valid, reservation["lead_stream_id"], archived)
+        if source is None:
+            return None
+        transcript = (json.loads(source["event_json"]).get("raw") or {}).get("source_session_identity")
+        if not isinstance(transcript, str) or not transcript:
+            return None
+        tables = ["main.session_event_tail"] + ([archived] if archived else [])
+        finals = [_first_final(conn, table, source, transcript) for table in tables]
+        final = min((item for item in finals if item is not None), key=lambda item: item["event_id"], default=None)
+        if final is None:
+            return None
+        previous_user = previous_final = 0
+        for table in tables:
+            params = (source["stream_id"], source["session_created_at"], transcript, source["event_id"])
+            prior = conn.execute(f"""SELECT coalesce(max(event_id),0) FROM {table}
+                WHERE stream_id=? AND session_created_at=?
+                AND event_id<? AND json_extract(event_json,'$.kind')='USER'""",
+                (source["stream_id"], source["session_created_at"], source["event_id"])).fetchone()[0]
+            previous_user = max(previous_user, prior)
+            prior = conn.execute(f"""SELECT coalesce(max(event_id),0) FROM {table}
+                WHERE stream_id=? AND session_created_at=? AND json_extract(event_json,'$.raw.source_session_identity')=?
+                AND event_id<? AND json_extract(event_json,'$.kind')='ASSIST_TEXT'
+                AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0
+                AND ((json_extract(event_json,'$.raw.transport')='claude-jsonl' AND json_extract(event_json,'$.raw.stop_reason')='end_turn')
+                 OR (json_extract(event_json,'$.raw.transport')='codex-rollout' AND json_extract(event_json,'$.raw.phase')='final_answer'))""", params).fetchone()[0]
+            previous_final = max(previous_final, prior)
+            overlap = conn.execute(f"""SELECT 1 FROM {table} WHERE stream_id=? AND session_created_at=?
+                AND event_id>? AND event_id<?
+                AND json_extract(event_json,'$.kind')='USER' LIMIT 1""",
+                (source["stream_id"], source["session_created_at"], source["event_id"], final["event_id"])).fetchone()
+            if overlap:
+                return None
+        if previous_user > previous_final:
+            return None
+        return tags.direct_reply_entry(final)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+async def request(ledger, args, auth):
+    """Reserve before native delivery; replay only reads its own evidence."""
+    actor = thread_direct.operator(auth)
+    allowed = {"type", "request_id", "_auth_context", "msg_id", "_client_websocket", "client",
+               "thread_id", "expected_lead", "input"}
+    if set(args) - allowed:
+        raise ValueError("thread_public_append_request_invalid")
+    expected = args.get("expected_lead")
+    if not isinstance(expected, dict) or set(expected) != {"stream_id", "generation"}:
+        raise ValueError("thread_public_append_stale_lead")
+    stream = expected.get("stream_id")
+    if not isinstance(stream, str) or ":" not in stream:
+        raise ValueError("thread_public_append_stale_lead")
+    checker = getattr(ledger, "public_append_standing_checker", None)
+    auth = {"operator_authenticated": True, "operator_principal": actor}
+    async with ledger.direct_lock:
+        lock = ledger.server.sessions._lifecycle_lock(*stream.split(":", 1))
+        async with lock:
+            def write(conn):
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    return reserve(conn, ledger, args, auth, is_standing=checker)
+            reservation = await ledger.write(write)
+        if reservation["reconcile_only"]:
+            return {"thread_id": reservation["thread_id"], "request_id": reservation["request_id"],
+                    "state": reservation["state"]}
+        claim = {"thread_id": reservation["thread_id"], "request_id": reservation["request_id"],
+                 "stream_id": reservation["lead_stream_id"], "generation": reservation["lead_generation"]}
+        await ledger.server.comms.send({"stream_id": claim["stream_id"], "request_id": claim["request_id"],
+            "text": args["input"], "_auth_context": auth, "_thread_public_delivery": claim})
+        return await ledger.store.read_feature(lambda c: reconcile(c, ledger, args, auth, is_standing=checker), slow=True)
