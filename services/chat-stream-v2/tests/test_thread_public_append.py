@@ -636,6 +636,7 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
         backup = lock.with_name(lock.name + ".saved")
         lock.rename(backup)
         await ledger.initialize()
+        assert (await command(h, "show", identity, include_context=True))["append_target"] is None
         assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
         with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
             await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
@@ -872,3 +873,45 @@ def test_legacy_verifier_requires_backed_unshared_public_sources():
     with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
         verify(conn, "bart:assistant", "bart", "thr-one")
     conn.close()
+
+
+def test_operator_can_read_exact_append_target_without_sending(tmp_path, monkeypatch):
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+
+        async def target(auth=OPERATOR):
+            return (await command(h, "show", identity, caller=auth, include_context=True))["append_target"]
+
+        assert await target() is None
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        assert await target() == view["lead"]
+        assert "append_target" not in await command(h, "show", identity)
+        assert "append_target" not in await command(h, "show", identity, caller=desk, include_context=True)
+        assert all("append_target" not in item for item in
+                   (await command(h, "list", include_context=True))["threads"])
+        assert await target({**OPERATOR, "service_authenticated": True}) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger.server, "local_host", "another-host")
+            assert await target() is None
+        for status in (True, None):
+            monkeypatch.setattr(ledger, "public_append_standing_checker", lambda c, i: status, raising=False)
+            assert await target() is None
+        monkeypatch.setattr(ledger, "public_append_standing_checker", lambda c, i: False)
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        assert await target() is None
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
+        assert await target() == view["lead"]
+        await command(h, "lead.clear", identity)
+        assert await target() is None
+        identity = await opened(h, "No verified desk origin")
+        await command(h, "lead.set", identity, stream=SEAT_B)
+        assert await target() is None
+        assert h.inputs_at(SEAT_B) == 0
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_public_appends").fetchone()[0]) == 0
+
+    _run(tmp_path, journey, front_desk=True)

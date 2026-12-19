@@ -62,6 +62,25 @@ On unanswered inputs in the assistant's pass, tag corrections and
 while disabled. Already classified replies, retries and deferred filing can
 finish. Add `thread` back to read the retained history.
 
+### Follow up in an existing public thread
+
+For the selected thread, request `thread.show` with `include_context: true`.
+An authenticated operator can receive an `append_target` containing the
+eligible local lead's `stream_id` and `generation`. If the field is missing
+or null, keep the draft and disable sending. The list and the presence of a
+lead alone cannot establish that a thread accepts public follow-ups.
+
+For `thread.append`, save the `thread_id`, a unique `request_id`, the
+exact `input` and that target as `expected_lead` together. The service
+checks the binding again before delivery. Keep all four values unchanged
+when reconnecting. Never switch to a generic send or a different lead.
+
+The response identifies the thread and request. A `landed` input has a
+delivery receipt and matching input evidence. An `unresolved` input may
+already have reached the lead. Keep it pending. Only a correlated `reply`
+identifies the answer by `stream_id` and `event_id`. If `source_missing`
+is true, show that the answer is unavailable.
+
 ### Start a private conversation
 
 These authenticated daemon operations use the prefix `thread_ledger.thread.`.

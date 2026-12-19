@@ -8,7 +8,6 @@ import hashlib
 import json
 
 import thread_direct
-import thread_leads
 import thread_registry
 import thread_tags as tags
 from store_assistant_binding import _seat_conn
@@ -188,17 +187,8 @@ def _definitely_not_started(conn, reservation, receipts):
         return False
 
 
-def reserve(conn, ledger, args, auth, *, is_standing=None):
-    """Reserve the immutable target and payload in the caller's transaction."""
-    actor = thread_direct.operator(auth)
-    key = thread_direct._key(args.get("request_id"))
-    body = thread_direct._input(args.get("input"))
-    identity = args.get("thread_id")
-    if not isinstance(identity, str):
-        raise ValueError("thread_not_found")
+def _public_sources(conn, ledger, identity, is_standing):
     sources = ordinary_sources(conn, ledger, identity)
-    # A future standing integration must install its authoritative classifier;
-    # unknown or unavailable results must never be read as ordinary.
     if is_standing is not None:
         for source in sources:
             try:
@@ -208,6 +198,49 @@ def reserve(conn, ledger, args, auth, *, is_standing=None):
             if standing is not False:
                 raise ValueError("thread_public_append_unauthorized" if standing is True
                                  else "thread_public_append_audience_unavailable")
+    return sources
+
+
+def _eligible_lead(conn, ledger, current):
+    if current["state"] != "open" or current.get("merged_into") is not None:
+        raise ValueError("thread_transition_invalid")
+    lead = current.get("lead")
+    if not lead or not current.get("lead_qualifies"):
+        raise ValueError("thread_public_append_stale_lead")
+    if lead["stream_id"].partition(":")[0] != getattr(ledger.server, "local_host", None):
+        raise ValueError("thread_public_append_remote_deferred")
+    if (_seat_conn(conn, lead["stream_id"]) or {}).get("provider") not in {"codex", "claude"}:
+        raise ValueError("thread_public_append_provider_unsupported")
+    if tags.setting(conn, tags.FILING) != "on":
+        raise ValueError("thread_public_append_filing_disabled")
+    return lead
+
+
+def append_target(conn, ledger, current, auth):
+    """Read-only composer hint. A new send must independently recheck the binding."""
+    try:
+        thread_direct.operator(auth)
+        lead = _eligible_lead(conn, ledger, current)
+        sources = _public_sources(conn, ledger, current["thread_id"],
+                                  getattr(ledger, "public_append_standing_checker", None))
+        if conn.execute("""SELECT 1 FROM v2_thread_public_send_fences
+                WHERE thread_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                (json.dumps(sources),)).fetchone():
+            return None
+        return lead
+    except ValueError:
+        return None
+
+
+def reserve(conn, ledger, args, auth, *, is_standing=None):
+    """Reserve the immutable target and payload in the caller's transaction."""
+    actor = thread_direct.operator(auth)
+    key = thread_direct._key(args.get("request_id"))
+    body = thread_direct._input(args.get("input"))
+    identity = args.get("thread_id")
+    if not isinstance(identity, str):
+        raise ValueError("thread_not_found")
+    _public_sources(conn, ledger, identity, is_standing)
     digest = hashlib.sha256(body.encode()).hexdigest()
     prior = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?", (key,)).fetchone()
     if prior is not None:
@@ -223,24 +256,19 @@ def reserve(conn, ledger, args, auth, *, is_standing=None):
         history = tags.receipt_rows(conn, key, prior["lead_stream_id"]).fetchall()
         if ((not prior["send_attempted"] and not history) or _definitely_not_started(conn, prior, history)):
             current = thread_registry._show(conn, ledger.composite_stream, identity)
-            if ("thread" in tags.routing_kinds(conn)
-                    and current["state"] == "open" and current.get("merged_into") is None
-                    and thread_leads.lead_may_read(conn, prior["lead_stream_id"], prior["lead_generation"], identity)
-                    and (_seat_conn(conn, prior["lead_stream_id"]) or {}).get("provider") in {"codex", "claude"}
-                    and tags.setting(conn, tags.FILING) == "on"):
+            try:
+                thread_registry.require_enabled(conn)
+                lead = _eligible_lead(conn, ledger, current)
+            except ValueError:
+                lead = None
+            if lead == expected_lead:
                 return dict(prior) | {"reconcile_only": False, "state": status["state"]}
         return dict(prior) | {"reconcile_only": True, "state": status["state"], **({"reply": status["reply"]} if "reply" in status else {})}
     thread_registry.require_enabled(conn)
     current = thread_registry._show(conn, ledger.composite_stream, identity)
-    if current["state"] != "open" or current.get("merged_into") is not None:
-        raise ValueError("thread_transition_invalid")
-    lead = thread_leads.current_lead(conn, identity)
-    if lead is None or args.get("expected_lead") != lead or not thread_leads.seat_active(conn, **lead):
+    lead = _eligible_lead(conn, ledger, current)
+    if args.get("expected_lead") != lead:
         raise ValueError("thread_public_append_stale_lead")
-    if (_seat_conn(conn, lead["stream_id"]) or {}).get("provider") not in {"codex", "claude"}:
-        raise ValueError("thread_public_append_provider_unsupported")
-    if tags.setting(conn, tags.FILING) != "on":
-        raise ValueError("thread_public_append_filing_disabled")
     expected = (identity, actor, lead["stream_id"], lead["generation"], digest)
     if tags.receipt_rows(conn, key, lead["stream_id"]).fetchone() is not None:
         raise ValueError("thread_public_append_request_conflict")
@@ -256,16 +284,7 @@ def reconcile(conn, ledger, args, auth, *, is_standing=None):
     row = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?", (key,)).fetchone()
     if row is None or row["operator"] != actor or row["thread_id"] != args.get("thread_id"):
         raise ValueError("thread_public_append_unauthorized")
-    sources = ordinary_sources(conn, ledger, row["thread_id"])
-    if is_standing is not None:
-        for source in sources:
-            try:
-                standing = is_standing(conn, source)
-            except Exception as exc:
-                raise ValueError("thread_public_append_audience_unavailable") from exc
-            if standing is not False:
-                raise ValueError("thread_public_append_unauthorized" if standing is True
-                                 else "thread_public_append_audience_unavailable")
+    _public_sources(conn, ledger, row["thread_id"], is_standing)
     receipts = tags.receipt_rows(conn, key, row["lead_stream_id"]).fetchall()
     matching = [receipt for receipt in receipts if receipt["actor_trusted"] == 1
                 and receipt["actor_stream_id"] == actor and isinstance(receipt["display_text"], str)
@@ -307,15 +326,10 @@ def delivery_allowed(conn, ledger, claim):
         return False
     try:
         thread_registry.require_enabled(conn)
-        sources = ordinary_sources(conn, ledger, row["thread_id"])
-        checker = getattr(ledger, "public_append_standing_checker", None)
-        if checker is not None and any(checker(conn, source) is not False for source in sources):
-            return False
+        _public_sources(conn, ledger, row["thread_id"], getattr(ledger, "public_append_standing_checker", None))
         shown = thread_registry._show(conn, ledger.composite_stream, row["thread_id"])
-        return (shown["state"] == "open" and shown.get("merged_into") is None
-                and thread_leads.lead_may_read(conn, claim["stream_id"], claim["generation"], row["thread_id"])
-                and (_seat_conn(conn, claim["stream_id"]) or {}).get("provider") in {"codex", "claude"}
-                and tags.setting(conn, tags.FILING) == "on")
+        return _eligible_lead(conn, ledger, shown) == {
+            "stream_id": claim["stream_id"], "generation": claim["generation"]}
     except Exception:
         return False
 
@@ -393,10 +407,7 @@ def file_receipt(conn, ledger, row, entry):
                 or row["actor_stream_id"] != reservation["operator"] or not isinstance(row["display_text"], str)
                 or hashlib.sha256(row["display_text"].encode()).hexdigest() != reservation["input_digest"]):
             return False
-        sources = ordinary_sources(conn, ledger, reservation["thread_id"])
-        checker = getattr(ledger, "public_append_standing_checker", None)
-        if checker is not None and any(checker(conn, source) is not False for source in sources):
-            return False
+        _public_sources(conn, ledger, reservation["thread_id"], getattr(ledger, "public_append_standing_checker", None))
         existing = set(tags.live_tags(conn, entry.subject))
         if existing and existing != {("thread", reservation["thread_id"])}:
             return False
@@ -416,10 +427,7 @@ def find_unambiguous_reply(conn, ledger, filing_row, archived):
     if reservation is None:
         return None
     try:
-        sources = ordinary_sources(conn, ledger, reservation["thread_id"])
-        checker = getattr(ledger, "public_append_standing_checker", None)
-        if checker is not None and any(checker(conn, source) is not False for source in sources):
-            return None
+        _public_sources(conn, ledger, reservation["thread_id"], getattr(ledger, "public_append_standing_checker", None))
         receipt_rows = tags.receipt_rows(conn, reservation["request_id"], reservation["lead_stream_id"]).fetchall()
         expected_claim = {"thread_id": reservation["thread_id"], "request_id": reservation["request_id"],
                           "stream_id": reservation["lead_stream_id"], "generation": reservation["lead_generation"]}

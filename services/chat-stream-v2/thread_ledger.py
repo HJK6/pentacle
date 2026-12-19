@@ -918,6 +918,7 @@ class ThreadLedger:
                             continue
                         item["filing"] = organization.filing(conn, item["thread_id"])
                         if role == "operator" and action == "thread.show":
+                            item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
                             context = organization.question_context(conn, item["thread_id"], self.questions_path)
                             item["question_context"] = context["questions"]
                             item["waiting_for_operator"] = context["waiting"]
