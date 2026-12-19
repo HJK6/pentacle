@@ -9,6 +9,7 @@ from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
 from store_lifecycle_authority import front_desk_spec
 from session_names import DIRECT_SESSION_PREFIX, is_direct_stream as reserved_name
 import thread_leads as leads
+import thread_direct_answers as answers
 import thread_registry as registry
 import thread_tags as tags
 
@@ -42,6 +43,7 @@ def initialize(conn):
         previous_stream_id TEXT, previous_generation TEXT, launch_lost INTEGER NOT NULL DEFAULT 0)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_thread_direct_attempts_stream ON v2_thread_direct_attempts(stream_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_thread_direct_attempts_turn ON v2_thread_direct_attempts(turn_id)")
+    answers.initialize(conn)
 
 
 def _initialized(conn):
@@ -357,11 +359,6 @@ def _turn_target(conn, args, actor, *, follow_links):
     return _owner(conn, target, actor), turn
 
 
-def _require_no_pending_questions(ledger, current):
-    # prompt.ask and both replacement paths hold the producer lifecycle lock.
-    registry.require_no_pending_questions(ledger.questions_path, current, "thread_direct_question_pending")
-
-
 def _reserve_send(conn, ledger, args, actor, body, observed):
     direct, turn = _turn_target(conn, args, actor, follow_links=True)
     thread_id = direct["thread_id"]
@@ -376,6 +373,7 @@ def _reserve_send(conn, ledger, args, actor, body, observed):
         binding = _binding(attempt) or _previous(attempt)
         if turn["input_digest"] != _digest(body) or binding != current:
             raise ValueError("thread_direct_request_conflict")
+        answers.check_replay(conn, attempt, args.get("recover_answers", []))
         return direct, turn, attempt
     _same_binding(args["expected_lead"], current)
     settle(conn, thread_id)
@@ -387,13 +385,16 @@ def _reserve_send(conn, ledger, args, actor, body, observed):
     if current is None or not leads.seat_active(conn, **current):
         registry.require_evolution(conn)
         _same_binding(observed, current)
-        _require_no_pending_questions(ledger, current)
         launch = json.loads(direct["launch_json"])
     turn = _reserve_turn(conn, thread_id, args["request_id"], body)
     conn.execute("INSERT INTO v2_thread_direct_send_keys VALUES (?,?,?)",
                  (args["thread_id"], turn["request_id"], turn["turn_id"]))
     attempt = (_new_attempt(conn, turn["turn_id"], launch=launch, previous=current) if launch
                else _new_attempt(conn, turn["turn_id"], binding=current))
+    if launch:
+        answers.reserve(conn, ledger.questions_path, current, attempt, args.get("recover_answers", []))
+    elif args.get("recover_answers"):
+        raise ValueError("thread_direct_request_conflict")
     return direct, turn, attempt
 
 
@@ -412,6 +413,7 @@ def _reserve_recovery(conn, ledger, args, actor, observed):
                                     and _binding(latest) == current):
         raise ValueError("thread_direct_stale_lead")
     if turn["reply_event_id"] is not None:
+        answers.check_replay(conn, latest, args.get("recover_answers", []))
         return direct, turn, latest, None
     if registry._show(conn, ledger.composite_stream, thread_id)["state"] != "open":
         raise ValueError("thread_transition_invalid")
@@ -430,10 +432,11 @@ def _reserve_recovery(conn, ledger, args, actor, observed):
     elif not leads.qualifies(conn, thread_id):
         _same_binding(expected, current)
         _same_binding(observed, current)
-        _require_no_pending_questions(ledger, current)
         latest = _new_attempt(conn, turn["turn_id"], launch=json.loads(direct["launch_json"]), previous=current)
+        answers.reserve(conn, ledger.questions_path, current, latest, args.get("recover_answers", []))
     elif _binding(latest) != current:
         raise ValueError("thread_direct_stale_lead")
+    answers.check_replay(conn, latest, args.get("recover_answers", []))
     return direct, turn, latest, body
 
 
@@ -501,6 +504,7 @@ async def _launch(ledger, direct, attempt, actor, auth):
         # Enforce the registry's eligibility rules without a second binding writer.
         saved = registry._show(conn, ledger.composite_stream, direct["thread_id"])
         registry._set_lead(conn, saved, stream_id, actor, None, front_desk_spec(ledger.composite))
+        answers.bind(conn, row, generation)
         conn.execute("UPDATE v2_thread_direct_attempts SET generation=? WHERE attempt_id=?",
                      (generation, row["attempt_id"]))
         return conn.execute("SELECT * FROM v2_thread_direct_attempts WHERE attempt_id=?", (row["attempt_id"],)).fetchone()
@@ -545,7 +549,11 @@ async def request(ledger, action, args, auth):
         if action == START:
             allowed |= {"confirmed", "host", "provider", "model", "effort", "input"}
         else:
-            allowed |= {"thread_id", "expected_lead", "input"}
+            allowed |= {"thread_id", "expected_lead", "input", "recover_answers"}
+            requested = args.get("recover_answers", [])
+            if (not isinstance(requested, list) or any(not isinstance(q, str) or not q for q in requested)
+                    or len(set(requested)) != len(requested)):
+                raise ValueError("thread_direct_request_invalid")
         if set(args) - allowed:
             raise ValueError("thread_direct_request_invalid")
         if action == START:

@@ -822,6 +822,12 @@ class Notify:
         record_owner = await self._effective_host_owner(record.get('answer_to_stream_id'), owner['producer_session_generation'])
         if effective != question_owner or effective != record_owner:
             return None
+        from thread_direct import reserved_name
+        if self.thread_ledger and reserved_name(effective[0]):
+            from thread_direct_answers import recipient
+            target = await self.thread_ledger.write(lambda conn: recipient(conn, owner["notification_id"], effective[0]))
+            if target is not None:
+                effective = target["stream_id"], target["generation"]
         return {**owner,'producer_stream_id':effective[0],'producer_session_generation':effective[1]}
 
     @staticmethod
@@ -854,6 +860,9 @@ class Notify:
                     owner["producer_stream_id"], owner["producer_session_generation"],
                     membership(conn, owner["producer_stream_id"]))):
                 return NoticeDecision.terminal("question_producer_gone", "the private asking generation is no longer bound")
+            from thread_direct_answers import waiting_for_input
+            if await self.thread_ledger.write(lambda conn: waiting_for_input(conn, owner)):
+                return NoticeDecision.defer("thread_direct_input_pending")
         current = await self._comms.store.fetch_session(host, name)
         if (current is None or current.get("status") != "open"
                 or current.get("session_generation") != owner["producer_session_generation"]):

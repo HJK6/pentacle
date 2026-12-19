@@ -98,6 +98,15 @@ until clients support recovery and cleanup.
    original addressed thread ID and key even after a merge or undo.
    Resolve outstanding questions and let the producer consume any answer
    before replacing or releasing it.
+5. If the asking lead closed before receiving an answer, check the
+   notification. Only a failed delivery with reason
+   `question_producer_gone` and no attempted input can move. To authorize
+   the replacement to receive those answers, include their question IDs in
+   `recover_answers` on `direct.recover` or the next `direct.send` for a
+   settled turn. Include all outstanding answers and retry with the same
+   list. The original question keeps its source. The same notice waits for
+   the replacement's confirmed input before delivery. An open question
+   or uncertain delivery still blocks replacement.
 
 ### File, defer and consolidate
 

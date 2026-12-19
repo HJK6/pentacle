@@ -96,14 +96,6 @@ def thread_source_ids(conn, thread_id):
     return [survivor, *(row[0] for row in rows if canonical_thread_id(conn, row[0]) == survivor)]
 
 
-def require_no_pending_questions(path, lead, error="thread_question_pending"):
-    if lead and path:
-        with tags.open_questions(path) as db:
-            if db.execute("""SELECT 1 FROM agent_questions WHERE producer_stream_id=?
-                    AND state IN ('open','answered') LIMIT 1""", (lead["stream_id"],)).fetchone():
-                raise ValueError(error)
-
-
 def revision(conn, thread_id, questions_path=None):
     """Opaque version of the registry history and its current source memberships."""
     sources = thread_source_ids(conn, thread_id)
@@ -124,6 +116,9 @@ def revision(conn, thread_id, questions_path=None):
         linked = [r[0] for r in conn.execute("""SELECT subject_id FROM v2_thread_tags
                 WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?))
                 AND subject_kind='question' AND retired_at IS NULL""", (identities,))]
+        linked.extend(r[0] for r in conn.execute("""SELECT d.question_id FROM v2_thread_direct_answers d
+                JOIN v2_thread_direct_attempts a USING(attempt_id) JOIN v2_thread_direct_turns t USING(turn_id)
+                WHERE t.thread_id IN (SELECT value FROM json_each(?))""", (identities,)))
         if producers or linked:
             with tags.open_questions(questions_path) as db:
                 version.extend(tuple(row) for row in db.execute("""SELECT question_id,state,answered_at

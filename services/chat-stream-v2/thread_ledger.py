@@ -32,6 +32,7 @@ import thread_reply_duty
 import thread_lead_reply
 import thread_registry
 import thread_direct
+import thread_direct_answers
 import thread_organization as organization
 import thread_request
 import thread_delivery_resolver as resolver
@@ -856,7 +857,8 @@ class ThreadLedger:
                                                  front_desk=desk,
                                                  questions_path=self.questions_path)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
-                    thread_registry.require_no_pending_questions(self.questions_path, lead)
+                    if thread_direct_answers.pending(conn, self.questions_path, lead):
+                        raise ValueError("thread_question_pending")
                 if action in ("thread.show", "thread.list") and args.get("include_context") is True:
                     for item in result.get("threads", [result]):
                         item["filing"] = organization.filing(conn, item["thread_id"])
