@@ -270,3 +270,23 @@ async def test_schedule_revalidates_assignment_authority_at_fire(instance, monke
     assert result["type"] == "schedule.run.deferred"
     assert result["error_code"] == "routing_assignment_forbidden"
     assert not pane.created
+
+
+@pytest.mark.asyncio
+async def test_authenticated_impact_preview_uses_verified_review_origin():
+    from tests.test_model_routing_qa import SPEC, state, assign, intent
+    store, sessions, pane, comms, _, _ = await state()
+    try:
+        ctl = comms.spawnctl
+        await enable(ctl, approved())
+        owner = await assign(store, sessions, comms, "builder", provider="codex")
+        case = dict(role="qa", phase="qa", spec_id=SPEC, surface="admission", cycle=1,
+                    assignment={"impact": "change"}, host=HOST, **intent(owner))
+        preview = await call(ctl, "preview", use_requester=True, cases=[case])
+        assert preview["results"][0]["proposed"]["model"] == "claude-opus-5-5"
+        with pytest.raises(VerbError) as exc:
+            await call(ctl, "preview", use_requester=True, cases=[dict(case, cycle=2)])
+        assert exc.value.code == "qa_cycle_changed"
+        assert not pane.pastes
+    finally:
+        store.stop()

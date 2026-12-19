@@ -113,7 +113,7 @@ def verify_assignment(conn, policy_data, context, *, authorized):
             raise VerbError("routing_assignment_stale", "Refresh the dedicated advisor lane and work")
 
 
-def _authenticated_case(conn, supplied, caller, admin, snapshot):
+def _authenticated_case(conn, supplied, caller, auth, admin, snapshot):
     case = {k: v for k, v in supplied.items()
             if k in ("host", "role", "phase", "spec_id", "complexity", "risk", "override", "assignment")}
     case.update(caller_stream_id=caller.get("stream_id"), caller_generation=caller.get("session_generation"),
@@ -129,7 +129,7 @@ def _authenticated_case(conn, supplied, caller, admin, snapshot):
                        qa_cycle=supplied.get("cycle"), phase=phase,
                        routing={k: supplied.get(k) for k in ("candidate", "producers")})
         if caller["kind"] == "operator":
-            message["_auth_context"] = {"operator_authenticated": True}
+            message["_auth_context"] = auth
         origin = qa.origin(conn, message, caller)
         case.update(phase=phase, producer_providers=origin["producer_providers"],
                     producer_complexity=origin["producer_complexity"])
@@ -209,7 +209,7 @@ def _dispatch(conn, msg, cat):
                 raise VerbError("routing_cases_invalid", "Provide one request for an authenticated preview")
             if caller.get("routing_integrity") == "mismatch":
                 raise VerbError("routing_actor_mismatch", "Repair the caller's launch identity")
-            cases = [_authenticated_case(conn, cases[0], caller, admin, after)]
+            cases = [_authenticated_case(conn, cases[0], caller, auth, admin, after)]
         source = after["policy"].get("assignment_rules", {}).get("source_digest")
         return dict(revision=active["revision"], proposed=after,
                     **({"confirm_source": source} if source else {}),
