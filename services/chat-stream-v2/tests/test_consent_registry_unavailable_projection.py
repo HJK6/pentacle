@@ -1,4 +1,6 @@
 """Optional consent projection must not break ordinary host transport."""
+import time
+
 import pytest
 from _shared import operator_auth
 from notify import Notify
@@ -64,4 +66,53 @@ def test_unavailable_registry_projects_no_consent_without_breaking_transport(tmp
             assert (await env.grant())["revision"] == 0
         finally:
             await notify.stop()
+    scenario(check)
+
+
+def test_only_operator_hello_can_project_consent_records(tmp_path):
+    async def check(env):
+        phone, _ = await setup(env, tmp_path)
+        opened, _, _ = await phone.enroll()
+        offer_id = opened["offer_id"]
+        await env.open("assistant", role="lead")
+        await env.open("reader")
+        seat = await env.seat("reader")
+        result = await phone.call(
+            "consent.request", seat, action="lifecycle.designate", target_stream_id="node-a:assistant",
+            target_generation=await env.gen("assistant"), expected_revision=0, reason="Review designation")
+        rid = result["intent"]["request_id"]
+        # The requesting seat can read this intent by ID, but must never
+        # receive it as an operator notification, even with seat authority.
+        status = await phone.call("consent.status", seat, intent_id=rid)
+        assert status["intent"]["request_id"] == rid
+
+        def notice(conn):
+            with conn:
+                conn.execute("INSERT INTO v2_consent_security_notices VALUES (?,?,?)",
+                             (offer_id, phone.cid, time.time()))
+
+        await env.store.submit(notice)
+        elevated = {**seat, "operator_authenticated": True, "operator_principal": "agent:" + seat["stream_id"],
+                    "connection_client": "pentacle", "operator_authority_source": "stream_token"}
+        for auth in ({"peer_loopback": True}, {"peer_loopback": True, "local_admin_verified": True},
+                     seat, elevated, {**elevated, "connection_client": "pentacle-mobile"}):
+            assert await env.store.consent_notifications(auth, phone.registry) == [], auth
+
+        async def snapshot(client=None, cid=None):
+            peer = type("Peer", (), {"remote_address": ("127.0.0.1", 1)})()
+            if cid:
+                env.server._connection_trust[peer] = operator_auth.ConnectionTrust("v2", cid, client)
+                env.server._client_identities[peer] = client
+            frames = await env.server._on_hello({
+                "client": client, "_client_websocket": peer,
+                "capabilities": {"consent_enrollment_offer_v1": True, "consent_open_v1": True}})
+            notifications = next(f for f in frames if f["type"] == "snapshot")["notifications"]
+            return {r["notification_id"] for r in notifications}
+
+        host_id, _ = phone.registry.issue("pentacle", label="host")
+        common = {"consent:" + rid, "consent-security:" + offer_id}
+        assert await snapshot() == set()
+        assert await snapshot("pentacle", host_id) == common
+        assert await snapshot("pentacle-mobile", phone.cid) == common | {"consent-offer:" + offer_id}
+
     scenario(check)

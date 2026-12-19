@@ -122,6 +122,13 @@ null, or stale CPU values and never treats load average as utilization. Use a
 consistent `--local-host` identity and matching client `hosts` key. Enrolled
 clients receive `hosts.stats`.
 
+Each connection authenticates and builds its snapshot independently. The
+daemon subscribes the client and refreshes its stats replay together after
+dispatch. A sample that arrives during dispatch is included in that replay.
+Later samples queue behind the greeting on the same socket. Mobile clients
+record supported features against their verified credential without waiting
+for a protected launch to finish.
+
 Check that sample timestamps advance and CPU/RAM/disk values agree with the host
 OS. On Linux, CPU is the busy fraction between two `/proc/stat` reads; on macOS,
 it is `100 - idle` from the second `top` sample. Samples older than 90 seconds

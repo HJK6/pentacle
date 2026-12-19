@@ -2585,6 +2585,15 @@ SESSION_EVENT_TAIL_IDENTITY_DDL = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_event_tail_identity "
     "ON session_event_tail(stream_id, session_created_at, identity)"
 )
+# Enumerate births with one index seek per lifecycle, independent of row count.
+_EVENT_LIFECYCLES = """
+WITH RECURSIVE lifecycles(created) AS (
+    SELECT min(session_created_at) FROM session_event_tail WHERE stream_id=?1
+    UNION ALL
+    SELECT (SELECT min(session_created_at) FROM session_event_tail
+            WHERE stream_id=?1 AND session_created_at > lifecycles.created)
+    FROM lifecycles WHERE lifecycles.created IS NOT NULL)
+"""
 SESSION_EVENT_TAIL_RECORDED_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_session_event_tail_recorded "
     "ON session_event_tail(recorded_at)"
@@ -5507,7 +5516,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return dict(row) if row is not None else None
         return await self.submit(_op)
 
-    async def all_role_sources(self) -> dict[tuple[str, str], dict[str, Any]]:
+    async def all_role_sources(self, *, advisory: bool = False) -> dict[tuple[str, str], dict[str, Any]]:
         """Every stored role provenance keyed by (host, session_name) for the
         list projection — one bulk read, never a per-row round trip."""
         def _op(conn: sqlite3.Connection) -> dict[tuple[str, str], dict[str, Any]]:
@@ -5522,6 +5531,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     "FROM v2_session_role"
                 )
             }
+        # Hello can use committed provenance. Keep list_sessions ordered
+        # with pending writes and preserve the projection on reader overload.
+        if advisory:
+            try:
+                return await self.read(_op)
+            except StoreReadBusy:
+                pass
         return await self.submit(_op)
 
     @staticmethod
@@ -7802,7 +7818,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def consent_operation(self, verb: str, msg: dict[str, Any], auth: dict[str, Any],
                                 registry: Any, protected_role: str) -> dict[str, Any]:
-        """Caller holds authority_lock; registry snapshot and effects stay in worker.
+        """Callers hold authority_lock except for credential-only client support.
+        Registry snapshot and effects stay in the worker.
 
         Registry revocation linearizes at this locked snapshot, not at commit.
         Refusals commit only their audit (and an admitted expiry), never a grant.
@@ -8592,6 +8609,21 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
+    @staticmethod
+    def first_session_event_by_identity_conn(
+        conn: sqlite3.Connection, stream_id: str, identity: str,
+    ) -> sqlite3.Row | None:
+        """Recover the original receipt even if a resumed seat re-recorded it."""
+        # Drive the join by lifecycle so every lookup uses the full
+        # (stream_id, session_created_at, identity) unique key.
+        return conn.execute(
+            _EVENT_LIFECYCLES + """SELECT t.event_id, t.event_json
+            FROM lifecycles AS b CROSS JOIN session_event_tail AS t
+            WHERE t.stream_id=?1 AND t.session_created_at=b.created AND t.identity=?2
+            ORDER BY t.event_id LIMIT 1""",
+            (stream_id, identity),
+        ).fetchone()
+
     def _recorded_by_other_lifecycle_conn(
         self, conn: sqlite3.Connection, stream_id: str, session_created_at: str,
         identity: str | None, event_id: int,
@@ -8613,13 +8645,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if others is None:
             # One index seek per lifecycle, not a scan of the stream's rows.
             rows = conn.execute(
-                """WITH RECURSIVE lifecycles(created) AS (
-                       SELECT min(session_created_at) FROM session_event_tail WHERE stream_id=?1
-                       UNION ALL
-                       SELECT (SELECT min(session_created_at) FROM session_event_tail
-                               WHERE stream_id=?1 AND session_created_at > lifecycles.created)
-                       FROM lifecycles WHERE lifecycles.created IS NOT NULL)
-                   SELECT created FROM lifecycles WHERE created IS NOT NULL""",
+                _EVENT_LIFECYCLES + "SELECT created FROM lifecycles WHERE created IS NOT NULL",
                 (stream_id,),
             ).fetchall()
             others = tuple(str(r[0]) for r in rows if str(r[0]) != session_created_at)
