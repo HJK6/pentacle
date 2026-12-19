@@ -373,7 +373,7 @@ def test_spawn_parser_fresh_schedule_matrix_is_total_over_live_actions():
             "--spec-id", "--visibility", "--disposition-waived",
             "--qa-spec-id", "--qa-surface", "--qa-cycle",
             "--complexity", "--work-function", "--risk", "--routing-revision", "--model-reason", "--model-authority-ref",
-            "--review-candidate", "--producer",
+            "--review-candidate", "--producer", "--routing-assignment",
             "--no-reparent-children", "--parent", "--top-level",
             "--self-close-on-completion", "--no-self-close-on-completion",
             "--no-watch", "--account", "--question-id", "--permit-option", "--confirm-token",

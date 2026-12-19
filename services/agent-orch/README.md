@@ -695,6 +695,16 @@ An assigned lead, bound desk or direct operator may use `--work-function advisor
 or `--work-function solver` for a general worker. This selects the work's
 routing row and leaves the worker's lifecycle role unchanged.
 
+When a routing assignment applies, pass `--routing-assignment` as one JSON
+object on the routed request or authenticated single-case preview. Supported
+forms are `{"purpose":"ux_design"}`, `{"impact":"spec"}` (also `qa` or
+`change`), `{"lane_id":"lane-1"}`, and
+`{"nexus_name":"nexus-1","unavailable_ref":"receipt-1"}`. The lane,
+Nexus name and unavailability reference must be nonempty. The daemon verifies
+the assignment against operator or desk authority; supplying it does not grant
+that authority. The same flag applies to routed spawns, handoffs, schedules,
+recurring work and QA sends, including their dry runs.
+
 For a typed review, supply the scope flags, the candidate's 40- or 64-digit
 hex digest, and one `--producer STREAM@GENERATION` per contributor. Use the
 same attestation for a fresh QA spawn or an assignment to a canonical
@@ -755,6 +765,9 @@ Include an explicit request ID and reuse it with the same arguments for mutation
 retries. To change enforcement, a direct operator previews the exact
 `--policy-file` and `--mode` for a publication, or `--target-revision` for a
 rollback, and supplies the returned `confirm_policy` value as `--confirm-policy`.
+When enforcing a policy with `assignment_rules`, also supply the preview's
+64-hex-digit `confirm_source` as `--confirm-source` on publication or rollback.
+The daemon checks the target snapshot on rollback.
 
 ```sh
 agent-orch model-routing publish --policy-file policy.json --mode compare \
@@ -768,7 +781,9 @@ For a desk-required model, `approve` records authority for an exact tuple and
 request. Bind it to the commissioning stream and generation, work, destination,
 policy revision, spawn idempotency key and expiry in Unix seconds. Include
 `--phase spec` for a spec review. The QA role defaults to the QA phase. Both
-approval and launch apply the role grants and all matching restrictions.
+approval and launch apply the role grants and all matching restrictions. To
+bind assignment and review scope, `approve` also accepts `--routing-assignment`,
+`--complexity`, `--review-surface`, `--review-cycle` and `--review-candidate`.
 
 ```sh
 agent-orch model-routing approve --expected-revision 5 --host node-b \

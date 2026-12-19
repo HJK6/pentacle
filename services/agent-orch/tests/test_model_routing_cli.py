@@ -399,3 +399,82 @@ def test_typed_artifact_digest_is_distinct_from_git_commit():
     payload, _ = cli._report_payload_from_args(args)
     assert payload["target_sha"] == "a"*40
     assert payload["extras"]["qa_review"]["candidate_identity"] == "b"*64
+
+
+@pytest.mark.parametrize("assignment", [
+    {"purpose": "ux_design"}, {"impact": "spec"}, {"impact": "qa"}, {"impact": "change"},
+    {"lane_id": "lane-1"}, {"nexus_name": "nexus-1", "unavailable_ref": "receipt-1"},
+])
+@pytest.mark.parametrize("command", [
+    ["spawn", *WORK], ["spawn", *WORK, "--delay", "10m"],
+    ["spawn", "--handoff", *WORK], ADD + ["--complexity", "medium"],
+    ["schedule", "recurring", "set", "rule-1", "--complexity", "medium"],
+    ["send", "node-b:qa", "7", "Review.", "--complexity", "medium", *QA_FIELDS, *QA_ORIGIN],
+])
+def test_assignment_on_all_routed_requests_and_previews(calls, assignment, command):
+    flags = ["--routing-assignment", json.dumps(assignment)]
+    assert cli.main([*command, *flags]) == 0
+    assert calls[-1]["routing"]["assignment"] == assignment
+    assert cli.main([*command, *flags, "--dry-run"]) == 0
+    assert calls[-1]["cases"][0]["assignment"] == assignment
+    if command[0] == "send":
+        case = calls[-1]["cases"][0]
+        assert (case["surface"], case["cycle"], case["candidate"], case["producers"]) == (
+            "routing", 1, CANDIDATE, [{"stream_id": "node-a:builder", "generation": "g1"}])
+
+
+@pytest.mark.parametrize("raw", [
+    "[]", "null", "{}", '{"purpose":"other"}', '{"impact":"critical"}',
+    '{"lane_id":" "}', '{"lane_id":1}', '{"nexus_name":"n"}',
+    '{"nexus_name":"n","unavailable_ref":" "}',
+    '{"purpose":"ux_design","lane_id":"lane"}', '{"lane_id":"a","lane_id":"b"}',
+])
+def test_invalid_assignment_rejected_before_transport(calls, raw):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["spawn", *WORK, "--routing-assignment", raw])
+    assert exc.value.code == 2
+    assert not calls
+
+
+def test_assignment_requires_routing(calls):
+    assert cli.main(["spawn", "--routing-assignment", '{"lane_id":"a"}']) == 2
+    assert not calls
+
+
+def test_assignment_admin_payloads_and_digests(calls, tmp_path):
+    assignment = {"impact": "qa"}
+    flags = ["--routing-assignment", json.dumps(assignment)]
+    assert cli.main(["model-routing", "preview", "--complexity", "high", *flags]) == 0
+    assert calls[-1]["cases"][0]["assignment"] == assignment
+    assert cli.main(["model-routing", "approve", "--expected-revision", "5", "--host", "node-b",
+                     "--spec-id", SPEC, "--role", "qa", "--phase", "qa", "--provider", "codex",
+                     "--model", "model", "--effort", "high", "--stream-id", "node-a:lead",
+                     "--generation", "g1", "--authority-ref", "receipt", "--spawn-key", "key",
+                     "--reason", "Review", "--expires-at", "1800000000", *flags,
+                     "--complexity", "high", "--review-surface", "routing", "--review-cycle", "1",
+                     "--review-candidate", CANDIDATE]) == 0
+    assert {k: calls[-1][k] for k in ("assignment", "complexity", "surface", "cycle", "candidate")} == {
+        "assignment": assignment, "complexity": "high", "surface": "routing", "cycle": 1, "candidate": CANDIDATE}
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"assignment_rules": {}}))
+    publish = ["model-routing", "publish", "--expected-revision", "4", "--policy-file", str(policy),
+               "--mode", "enforce", "--reason", "Review", "--confirm-policy", "a" * 64]
+    assert cli.main(publish) == 2
+    assert cli.main([*publish, "--confirm-source", "B" * 64]) == 0
+    assert calls[-1]["confirm_source"] == "b" * 64
+    assert cli.main(["model-routing", "rollback", "--expected-revision", "5", "--target-revision", "3",
+                     "--reason", "Review", "--confirm-policy", "a" * 64, "--confirm-source", "c" * 64]) == 0
+    assert calls[-1]["confirm_source"] == "c" * 64
+
+
+def test_assignment_preview_conflicts_and_source_digest_validation(calls, tmp_path):
+    cases = tmp_path / "cases.json"
+    cases.write_text("[]")
+    assert cli.main(["model-routing", "preview", "--cases-file", str(cases),
+                     "--routing-assignment", '{"lane_id":"lane-1"}']) == 2
+    assert not calls
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["model-routing", "rollback", "--expected-revision", "5", "--target-revision", "3",
+                  "--reason", "Review", "--confirm-source", "not-a-digest"])
+    assert exc.value.code == 2
+    assert not calls

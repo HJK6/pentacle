@@ -75,7 +75,36 @@ def _producer(value: str) -> tuple[str, str]:
     return _stream_id(stream_id), generation
 
 
+def _assignment(value: str) -> dict:
+    def unique_pairs(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate fields")
+        return result
+
+    try:
+        assignment = json.loads(value, object_pairs_hook=unique_pairs)
+        if not isinstance(assignment, dict):
+            raise ValueError("expected an object")
+        keys = set(assignment)
+        if keys == {"purpose"}:
+            valid = assignment["purpose"] == "ux_design"
+        elif keys == {"impact"}:
+            valid = assignment["impact"] in ("spec", "qa", "change")
+        elif keys in ({"lane_id"}, {"nexus_name", "unavailable_ref"}):
+            valid = all(isinstance(v, str) and bool(v.strip()) for v in assignment.values())
+        else:
+            valid = False
+        if not valid:
+            raise ValueError("expected one supported assignment form")
+        return assignment
+    except (ValueError, TypeError) as exc:
+        raise argparse.ArgumentTypeError(f"invalid routing assignment: {exc}") from exc
+
+
 def add_intent_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--routing-assignment", type=_assignment, metavar="JSON",
+                        help="Assignment verified by the daemon against operator or desk authority.")
     parser.add_argument("--complexity", choices=COMPLEXITIES, help="Use daemon model routing for this work.")
     parser.add_argument("--work-function", choices=("advisor", "solver"),
                         help="Commission this work function without granting a new seat role.")
@@ -93,6 +122,7 @@ def intent(args: argparse.Namespace, *, qa_send: bool = False) -> dict[str, obje
     """Build a wire intent from explicit arguments, or retain the legacy path."""
     complexity = getattr(args, "complexity", None)
     risk = getattr(args, "risk", None)
+    assignment = getattr(args, "routing_assignment", None)
     function = getattr(args, "work_function", None)
     revision = getattr(args, "routing_revision", None)
     reason = getattr(args, "model_reason", None)
@@ -102,7 +132,7 @@ def intent(args: argparse.Namespace, *, qa_send: bool = False) -> dict[str, obje
     model_fields = {key: getattr(args, key) for key in ("provider", "model", "effort")
                     if getattr(args, key, None) is not None}
     if complexity is None:
-        if any(value is not None for value in (risk, function, revision, reason, authority, candidate, producers)) or (
+        if any(value is not None for value in (risk, function, revision, reason, authority, candidate, producers, assignment)) or (
             getattr(args, "dry_run", False) or (qa_send and model_fields)
         ):
             raise ValueError(f"routing flags require --complexity ({', '.join(COMPLEXITIES)})")
@@ -111,6 +141,8 @@ def intent(args: argparse.Namespace, *, qa_send: bool = False) -> dict[str, obje
         raise ValueError("--resume preserves its recorded model identity and cannot use --complexity")
 
     routing: dict[str, object] = {"version": 1, "complexity": complexity}
+    if assignment is not None:
+        routing["assignment"] = assignment
     if function is not None:
         if qa_send or getattr(args, "role", None) not in (None, "worker"):
             raise ValueError("work functions require a general worker")
@@ -188,6 +220,11 @@ def preview_intent(config, args: argparse.Namespace, routing: dict, *, host: str
         ("spec_id", qa_spec or (spec_ids if isinstance(spec_ids, str) else next(iter(spec_ids), None))),
         ("risk", routing.get("risk")),
         ("override", routing.get("override")),
+        ("assignment", routing.get("assignment")),
+        ("surface", getattr(args, "qa_surface", None)),
+        ("cycle", getattr(args, "qa_cycle", None)),
+        ("candidate", routing.get("candidate")),
+        ("producers", routing.get("producers")),
     ):
         if value is not None:
             case[key] = value
@@ -211,7 +248,7 @@ def _execute(args: argparse.Namespace) -> int:
     action = args.routing_action.replace("-", "_")
     payload = {"action": action}
     for key in ("expected_revision", "target_revision", "mode", "reason", "request_id",
-                "decision_id", "confirm_policy", "provider", "model", "effort",
+                "decision_id", "confirm_policy", "confirm_source", "provider", "model", "effort",
                 "stream_id", "generation", "authority_ref", "spawn_key", "expires_at"):
         if fields.get(key) is not None:
             payload[key] = fields[key]
@@ -223,11 +260,16 @@ def _execute(args: argparse.Namespace) -> int:
                 raise ValueError("--policy-file must contain a JSON object")
         if action == "publish" and args.mode == "enforce" and args.confirm_policy is None:
             raise ValueError("publishing enforcement requires --confirm-policy from a policy preview")
+        if (action == "publish" and args.mode == "enforce"
+                and "assignment_rules" in payload["policy"] and args.confirm_source is None):
+            raise ValueError("enforcing assignment rules requires --confirm-source from a policy preview")
         if action == "preview":
             if args.target_revision is not None and (args.policy_file is not None or args.mode is not None):
                 raise ValueError("--target-revision cannot be combined with --policy-file or --mode")
             case = {key: fields[key] for key in ("role", "phase", "complexity", "risk", "host", "spec_id")
                     if fields.get(key) is not None}
+            if args.routing_assignment is not None:
+                case["assignment"] = args.routing_assignment
             if args.cases_file is not None:
                 if case:
                     raise ValueError("--cases-file cannot be combined with single-case flags")
@@ -255,6 +297,11 @@ def _execute(args: argparse.Namespace) -> int:
             payload.update(host=args.host, spec_id=args.spec_id, role=args.role)
             if args.phase:
                 payload["phase"] = args.phase
+            for source, target in (("routing_assignment", "assignment"), ("complexity", "complexity"),
+                                   ("review_surface", "surface"), ("review_cycle", "cycle"),
+                                   ("review_candidate", "candidate")):
+                if fields.get(source) is not None:
+                    payload[target] = fields[source]
     except (OSError, ValueError) as exc:
         print(f"agent-orch model-routing {action}: {exc}", file=sys.stderr)
         return 2
@@ -296,6 +343,10 @@ def register(subparsers) -> None:
         if action in {"publish", "rollback"}:
             command.add_argument("--confirm-policy", type=_policy_digest, metavar="DIGEST",
                                  help="Confirmation digest from preview for an enforcement change.")
+            command.add_argument("--confirm-source", type=_policy_digest, metavar="DIGEST",
+                                 help="Source confirmation digest from preview when enforcing assignment rules.")
+        if action in {"preview", "approve"}:
+            command.add_argument("--routing-assignment", type=_assignment, metavar="JSON")
         if action in {"preview", "publish"}:
             command.add_argument("--policy-file", type=Path, required=action == "publish", metavar="JSON")
         if action == "preview":
@@ -315,6 +366,10 @@ def register(subparsers) -> None:
         elif action == "decision":
             command.add_argument("decision_id", type=nonblank)
         elif action == "approve":
+            command.add_argument("--complexity", choices=COMPLEXITIES)
+            command.add_argument("--review-surface", type=nonblank)
+            command.add_argument("--review-cycle", type=_positive_int_arg)
+            command.add_argument("--review-candidate", type=_candidate)
             command.add_argument("--host", required=True, type=nonblank)
             command.add_argument("--spec-id", required=True, type=_spec_id_arg)
             command.add_argument("--role", required=True, choices=ROLES)
