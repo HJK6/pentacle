@@ -53,6 +53,7 @@ async def actor(store, msg):
     auth = msg.get("_auth_context")
     if isinstance(auth, dict):
         owner = auth.get("stream_id") if auth.get("token_verified") else None
+        verified_generation = auth.get("session_generation") if owner else None
     else:
         token = msg.get("stream_token")
         state = (
@@ -67,6 +68,7 @@ async def actor(store, msg):
             and state.get("token_hash_version") == "sha256:v1"
             else None
         )
+        verified_generation = state.get("session_generation") if owner else None
     claims = [msg.get(k) for k in ("from_stream_id", "caller_stream_id") if msg.get(k)]
     if not owner and not claims and msg.get("stream_token") is None and not (isinstance(auth, dict) and auth.get("stream_id")):
         return "", ""
@@ -78,6 +80,8 @@ async def actor(store, msg):
     row = await store.fetch_session(host, name)
     if not row or row.get("status") != "open":
         raise VerbError("qa_unauthorized", "QA caller is not open")
+    if verified_generation is not None and row["session_generation"] != verified_generation:
+        raise VerbError("qa_unauthorized", "QA caller generation changed")
     expected = msg.get("_qa_owner_generation")
     if expected is not None and row["session_generation"] != expected:
         raise VerbError("qa_unauthorized", "scheduled QA owner generation changed")
@@ -106,8 +110,11 @@ async def admit(
     check_only=False,
     handoff=False,
     existing_reviewer=False,
+    receipt_id=None,
 ):
-    if handoff or not classified(msg, row):
+    if handoff and not msg.get("_routing_qa_handoff"):
+        return None
+    if not classified(msg, row):
         return None
     if existing_reviewer and not any(msg.get(key) is not None for key in FIELDS):
         return None
@@ -145,6 +152,7 @@ async def admit(
             check_only=check_only,
             existing_reviewer=existing_reviewer,
             phase=row.get("phase"),
+            routing_message={**msg, "_routing_qa_receipt": receipt_id} if receipt_id else msg,
         )
     except QaError as exc:
         log.info(
@@ -154,6 +162,34 @@ async def admit(
             extra={"subsystem": "qa_dispatch", "bug_ref": BUG_REF, "refusal": exc.code},
         )
         raise VerbError(exc.code, str(exc), **exc.extra) from exc
+
+
+async def start_existing_review(store, msg, reviewer, commission, *, continuing=False):
+    """Recheck the admitted commission in the Store writer before provider input."""
+    from model_routing import check_reviewer
+    from model_routing_qa import start_review
+    from store_qa import _session
+
+    def start(conn):
+        with conn:
+            target = _session(conn, reviewer) or {}
+            if (target.get("status") != "open"
+                    or target.get("session_generation") != commission["generation"]):
+                raise QaError("qa_reviewer_generation_conflict", "QA reviewer changed before input")
+            authenticated = {}
+            if commission["coordinator_generation"] != "operator":
+                authenticated = _session(conn, commission["coordinator"]) or {}
+                if authenticated.get("session_generation") != commission["coordinator_generation"]:
+                    raise QaError("qa_unauthorized", "QA owner generation changed before input")
+            start_review(conn, target, {**msg, "phase": commission["phase"]}, authenticated,
+                         commission["msg_id"], policy_check=check_reviewer, continuing=continuing)
+
+    try:
+        return await store._submit_spec_commit(start)
+    except QaError as exc:
+        raise VerbError(exc.code, str(exc), phase="not_started", **exc.extra) from exc
+    except VerbError as exc:
+        raise VerbError(exc.code, str(exc), **{**exc.extra, "phase": "not_started"}) from exc
 
 
 async def scope_warning(store, reviewer, generation):
