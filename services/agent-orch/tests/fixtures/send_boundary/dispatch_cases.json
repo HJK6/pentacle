@@ -1405,6 +1405,119 @@
     "not_applicable": null
   },
   {
+    "command": "model-routing get",
+    "argv": [
+      "model-routing",
+      "get"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
+    "command": "model-routing preview",
+    "argv": [
+      "model-routing",
+      "preview",
+      "--complexity",
+      "medium"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
+    "command": "model-routing publish",
+    "argv": [
+      "model-routing",
+      "publish",
+      "--expected-revision",
+      "1",
+      "--policy-file",
+      "__JSON__",
+      "--mode",
+      "compare",
+      "--reason",
+      "fixture"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
+    "command": "model-routing history",
+    "argv": [
+      "model-routing",
+      "history"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
+    "command": "model-routing rollback",
+    "argv": [
+      "model-routing",
+      "rollback",
+      "--expected-revision",
+      "2",
+      "--target-revision",
+      "1",
+      "--reason",
+      "fixture"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
+    "command": "model-routing decision",
+    "argv": [
+      "model-routing",
+      "decision",
+      "decision-1"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
+    "command": "model-routing approve",
+    "argv": [
+      "model-routing",
+      "approve",
+      "--expected-revision",
+      "1",
+      "--role",
+      "worker",
+      "--host",
+      "fixture",
+      "--spec-id",
+      "spec_example__routing",
+      "--provider",
+      "codex",
+      "--model",
+      "example-model",
+      "--effort",
+      "medium",
+      "--stream-id",
+      "fixture:worker",
+      "--generation",
+      "g1",
+      "--authority-ref",
+      "receipt-1",
+      "--spawn-key",
+      "key-1",
+      "--reason",
+      "fixture",
+      "--expires-at",
+      "1800000000"
+    ],
+    "handler": "agent_orch.model_routing_cli._execute",
+    "network_entry": "model_routing_once",
+    "not_applicable": null
+  },
+  {
     "command": "account",
     "argv": [
       "account",
