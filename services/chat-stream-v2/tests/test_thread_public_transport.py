@@ -285,8 +285,8 @@ def test_queued_tmux_input_does_not_arrive_after_guarded_client_dies(tmp_path):
         subprocess.run([tmux, "-L", socket, "kill-server"], capture_output=True)
 
 
-def test_crashed_body_does_not_contaminate_next_submission(tmp_path):
-    """A receiver must never read a canceled body's bytes as a later input."""
+def test_unguarded_receiver_retains_abandoned_draft(tmp_path):
+    """Negative control for the service test below. Raw line input is unsafe."""
     tmux = shutil.which("tmux")
     if not tmux:
         pytest.skip("tmux unavailable")
@@ -307,6 +307,85 @@ def test_crashed_body_does_not_contaminate_next_submission(tmp_path):
         deadline = time.monotonic() + 3
         while not ack.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert ack.read_text() == "control\n", "a later input submitted the abandoned draft"
+        assert ack.read_text() == "abandonedcontrol\n", "fixture did not reproduce the unguarded draft hazard"
     finally:
         subprocess.run([tmux, "-L", socket, "kill-server"], capture_output=True)
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_public_service_isolates_draft_at_real_receiver(tmp_path, monkeypatch, interrupted):
+    """Exercise the service's real transport against a disposable line reader."""
+    from test_assistant_composite_addressing import _run, SEAT_A, SEAT_B
+    from test_thread_direct import native_event, OPERATOR, prepare
+    from test_thread_registry import command
+    from tmux_transport import Tmux
+
+    executable = shutil.which("tmux")
+    if not executable:
+        pytest.skip("tmux unavailable")
+    monkeypatch.chdir(tmp_path)
+    socket = "test-thread-receiver-" + uuid.uuid4().hex
+    lead_name = SEAT_B.split(":", 1)[1]
+    ack = tmp_path / "ack"
+    program = """import pathlib, sys
+out = pathlib.Path(sys.argv[1])
+for line in sys.stdin:
+    with out.open("a") as f:
+        f.write(line)
+"""
+    base = [executable, "-L", socket, "-f", "/dev/null"]
+    class TestTransport(Tmux):
+        def _argv(self, args):
+            return [*base, *args]
+
+        async def run(self, *args, **kwargs):
+            result = await super().run(*args, **kwargs)
+            if interrupted and not written and args[0] == "paste-buffer" and result[0] == 0:
+                written.append(True)
+                raise asyncio.CancelledError()
+            return result
+
+    written = []
+    transport = TestTransport()
+    submitted = []
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        thread = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", thread, stream=SEAT_B)
+        args = {"thread_id": thread, "request_id": "interrupted-real", "expected_lead": view["lead"], "input": "abandoned"}
+
+        async def paste(name, text, **kwargs):
+            assert name == lead_name
+            submitted.append(text)
+            await transport.paste(name, text, **kwargs)
+            async with asyncio.timeout(4):
+                while not ack.exists() or not ack.read_text().endswith("\n"):
+                    await asyncio.sleep(0.01)
+            line = ack.read_text().splitlines()[-1]
+            await native_event(h, SEAT_B, line, "user", f"input-{len(submitted)}")
+
+        monkeypatch.setattr(h.tmux, "paste", paste)
+        if interrupted:
+            with pytest.raises(asyncio.CancelledError):
+                await ledger.request("thread.append", args, OPERATOR)
+            assert written == [True]
+            await ledger.initialize()
+            result = await h.comms.send({"stream_id": SEAT_B, "request_id": "ordinary-control",
+                                         "text": "control", "_auth_context": OPERATOR})
+            assert not ack.exists(), ack.read_bytes()
+            assert result["reason"] == "thread_receiver_pending"
+            assert submitted == ["abandoned"]
+            assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        else:
+            assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+            assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+            assert ack.read_text() == "abandoned\n"
+            assert submitted == ["abandoned"]
+
+    subprocess.run([*base, "new-session", "-d", "-s", lead_name, sys.executable, "-u", "-c", program, str(ack)],
+                   check=True, capture_output=True)
+    try:
+        _run(tmp_path, journey, front_desk=True)
+    finally:
+        subprocess.run([*base, "kill-server"], capture_output=True)

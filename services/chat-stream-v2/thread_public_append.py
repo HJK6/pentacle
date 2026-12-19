@@ -1,7 +1,6 @@
 """Durable admission for an operator follow-up in an existing public thread.
 
-This module reserves intent only. Dispatch and filing must consume this same
-binding before the operation can be exposed on the wire.
+Dispatch, receiver confirmation and filing consume the same reservation.
 """
 
 import hashlib
@@ -46,6 +45,10 @@ def initialize(conn):
         if column not in fence_columns:
             conn.execute(f"ALTER TABLE v2_thread_public_send_fences ADD COLUMN {column} INTEGER")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_public_send_fence_thread ON v2_thread_public_send_fences(thread_id)")
+    if "receiver_receipt" not in fence_columns:
+        # NULL is an older, uncertain attempt. Only a fresh, unarmed fence
+        # gets the empty value. Never infer safety from an upgrade.
+        conn.execute("ALTER TABLE v2_thread_public_send_fences ADD COLUMN receiver_receipt TEXT")
     # Every eligibility mutation uses the same database. Durable fences make
     # the writer recheck and the native input one protected interval. A crash
     # leaves a fail-closed fence for explicit recovery, never an expiry guess.
@@ -356,23 +359,67 @@ def acquire_send_fence(conn, ledger, claim, lock_identity):
     sources = ordinary_sources(conn, ledger, claim["thread_id"])
     conn.execute("UPDATE v2_thread_public_appends SET send_attempted=1 WHERE request_id=?", (claim["request_id"],))
     conn.executemany("""INSERT INTO v2_thread_public_send_fences
-        (request_id,thread_id,lock_device,lock_inode) VALUES (?,?,?,?)""",
+        (request_id,thread_id,lock_device,lock_inode,receiver_receipt) VALUES (?,?,?,?,'')""",
         ((claim["request_id"], source, *lock_identity) for source in sources))
     return True
+
+
+def input_pending(conn, target):
+    """A partial submission belongs to the destination, across all input routes."""
+    return conn.execute("""SELECT 1 FROM v2_thread_public_send_fences f
+        JOIN v2_thread_public_appends p USING(request_id)
+        WHERE p.lead_stream_id=? LIMIT 1""", (target,)).fetchone() is not None
+
+
+def arm_receiver(conn, claim, receipt_id):
+    """Persist possible input before the first byte can reach the receiver."""
+    if not receipt_id or not conn.in_transaction:
+        raise ValueError("thread_public_append_fence_invalid")
+    rows = conn.execute("""UPDATE v2_thread_public_send_fences SET receiver_receipt=?
+        WHERE request_id=? AND receiver_receipt=''""", (receipt_id, claim["request_id"]))
+    if not rows.rowcount:
+        raise ValueError("thread_public_append_fence_invalid")
+
+
+def receiver_ack(conn, claim, receipt_id):
+    """Require the daemon's unique native USER occurrence for this physical attempt."""
+    from store import physical_send_user_occurrence
+
+    reservation = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?",
+                               (claim["request_id"],)).fetchone()
+    if reservation is None or (reservation["thread_id"], reservation["lead_stream_id"],
+                                reservation["lead_generation"]) != (
+            claim["thread_id"], claim["stream_id"], claim["generation"]):
+        return None
+    receipts = tags.receipt_rows(conn, claim["request_id"], claim["stream_id"])
+    attempt = [r for r in receipts if r["receipt_id"] == receipt_id]
+    if not attempt or not all(_matches_reservation(r, reservation) for r in attempt):
+        return None
+    proof = json.loads(attempt[-1]["meta_json"]).get("_input_proof")
+    if not isinstance(proof, dict) or proof.get("proof_generation") != claim["generation"]:
+        return None
+    wire = proof.get("wire_text")
+    if not isinstance(wire, str) or hashlib.sha256(wire.encode()).hexdigest() != proof.get("wire_sha256"):
+        return None
+    return physical_send_user_occurrence(conn, claim["stream_id"], (claim["request_id"], receipt_id), wire)
 
 
 def release_send_fence(conn, claim):
     if not conn.in_transaction:
         raise ValueError("thread_public_append_fence_invalid")
+    ids = {r[0] for r in conn.execute("""SELECT receiver_receipt FROM v2_thread_public_send_fences
+        WHERE request_id=?""", (claim["request_id"],))}
+    if len(ids) != 1 or None in ids:
+        return False
+    receipt_id = ids.pop()
+    if receipt_id and receiver_ack(conn, claim, receipt_id) is None:
+        return False
     conn.execute("DELETE FROM v2_thread_public_send_fences WHERE request_id=?", (claim["request_id"],))
+    return True
 
 
 async def recover_send_fences(ledger):
-    """Clear abandoned DB fences only after the inherited local lock is free.
-
-    The immutable reservation and native claim remain. Ambiguous input is
-    reconciled, never physically replayed just because the fence was cleared.
-    """
+    """An idle sender alone cannot rule out a partial draft at the receiver."""
     from thread_public_transport import local_barrier
 
     rows = await ledger.store.read_feature(lambda conn: [dict(row) for row in conn.execute("""SELECT
@@ -395,8 +442,9 @@ async def recover_send_fences(ledger):
                 def release(conn):
                     with conn:
                         conn.execute("BEGIN IMMEDIATE")
-                        release_send_fence(conn, claim)
-                await ledger.write(release)
+                        return release_send_fence(conn, claim)
+                if not await ledger.write(release):
+                    continue
                 await ledger.store.reconcile_send_receipt(claim["stream_id"], claim["request_id"],
                                                           original_generation=claim["generation"])
         except (OSError, ValueError):

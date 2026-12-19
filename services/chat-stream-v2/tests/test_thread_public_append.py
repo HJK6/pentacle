@@ -14,9 +14,11 @@ def isolate_transport_locks(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
 
-def test_existing_public_thread_append_is_bound_before_filing(tmp_path):
+def test_existing_public_thread_append_is_bound_before_filing(tmp_path, monkeypatch):
     async def journey(h):
         ledger, filing = await prepare(h)
+        from test_thread_direct import install_transcript
+        install_transcript(h, monkeypatch)
         desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
         thread_id = (await command(h, "open", caller=desk, title="Existing thread"))["thread_id"]
         other_id = await opened(h, "Control thread")
@@ -618,6 +620,8 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
 
     async def journey(h):
         ledger, _ = await prepare(h)
+        from test_thread_direct import install_transcript
+        install_transcript(h, monkeypatch)
         desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
         identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
         view = await command(h, "lead.set", identity, stream=SEAT_B)
@@ -941,5 +945,89 @@ def test_reconnect_requires_receipt_for_the_reserved_thread(tmp_path, monkeypatc
         replay = await ledger.request("thread.append", args, OPERATOR)
         assert replay["state"] == "unresolved"
         assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("mismatched", [False, True])
+def test_interrupted_message_blocks_next_input_until_receiver_ack(tmp_path, monkeypatch, mismatched):
+    import asyncio
+    from sessions import VerbError
+    from test_thread_direct import native_event
+    from test_assistant_composite_addressing import SENDER
+
+    import test_send_semantics
+    from store import Store
+    from thread_ledger import ThreadLedger
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "receiver.db")))
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Interrupted"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "recover-draft", "expected_lead": view["lead"], "input": "abandoned"}
+        original = h.tmux.paste
+        calls = []
+
+        async def interrupted(name, text, **kwargs):
+            calls.append((name, text))
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(h.tmux, "paste", interrupted)
+        with pytest.raises(asyncio.CancelledError):
+            await ledger.request("thread.append", args, OPERATOR)
+        monkeypatch.setattr(h.tmux, "paste", original)
+        assert len(calls) == 1
+        ledger._public_fence_recovery_task.cancel()
+        await asyncio.gather(ledger._public_fence_recovery_task, return_exceptions=True)
+        assert h.store.stop()
+        h.store.start()
+        h.comms._pane_input_locks.clear()
+        ledger = h.ledger = h.server.thread_ledger = ThreadLedger(server=h.server)
+        await ledger.initialize()
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        assert (await command(h, "show", identity, include_context=True))["append_target"] is None
+        with pytest.raises(VerbError, match="receiver"):
+            async with h.comms._pane_input_lock(SEAT_B):
+                pytest.fail("draft exposed to later input")
+        with pytest.raises(VerbError, match="receiver"):
+            await h.comms.tell({"to_stream_id": SEAT_B, "from_stream_id": SENDER,
+                                "tell_id": "blocked-tell", "text": "next input", "_auth_context": h.peer()})
+        async with h.comms._pane_input_lock(SENDER):
+            pass
+        if mismatched:
+            await native_event(h, SEAT_B, "abandonedcontrol", "user", "wrong-body")
+        await ledger.initialize()
+        assert (await command(h, "show", identity, include_context=True))["append_target"] is None
+        await native_event(h, SEAT_B, calls[0][1], "user", "receiver-ack")
+        if mismatched:
+            await ledger.initialize()
+            assert (await command(h, "show", identity, include_context=True))["append_target"] is None
+            return
+        await asyncio.wait_for(ledger._public_fence_recovery_task, 4)
+        assert (await command(h, "show", identity, include_context=True))["append_target"] == view["lead"]
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
+        assert len(calls) == 1 and h.inputs_at(SEAT_B) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_echo_without_native_confirmation_stays_pending(tmp_path):
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "unproved-input", "expected_lead": view["lead"], "input": "Hello"}
+        result = await ledger.request("thread.append", args, OPERATOR)
+        assert result["state"] == "unresolved"
+        receipt = await h.store.get_send_receipt(SEAT_B, args["request_id"])
+        assert not receipt["submission_confirmed"]
+        assert receipt["delivery"] != "landed"
+        await filing.tick()
+        assert not await timeline(h, identity, kind="direct_message")
+        assert (await command(h, "show", identity, include_context=True))["append_target"] is None
 
     _run(tmp_path, journey, front_desk=True)

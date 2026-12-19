@@ -30,7 +30,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
-_PUBLIC_FENCE_RELEASE = ContextVar("thread_public_fence_release", default=None)
+_PUBLIC_RECEIVER = ContextVar("thread_public_receiver", default=None)
 
 import qa_dispatch
 
@@ -403,6 +403,27 @@ class CommsHooks:
     tell_delivery_fields: Callable[[dict | None, str, str, str], dict] = _no_tell_delivery_fields
 
 
+class _PaneInputLock(asyncio.Lock):
+    """Check durable receiver state after taking the existing per-target lock."""
+
+    def __init__(self, comms, target):
+        super().__init__()
+        self.comms = comms
+        self.target = target
+
+    async def acquire(self):
+        await super().acquire()
+        try:
+            if getattr(self.comms, "thread_public_ledger", None) is not None:
+                from thread_public_append import input_pending
+                if await self.comms.store.read_feature(lambda c: input_pending(c, self.target)):
+                    raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation", phase="not_started")
+            return True
+        except BaseException:
+            self.release()
+            raise
+
+
 class Comms:
     """tell/send delivery through one per-resolved-pane input lock.
 
@@ -461,14 +482,14 @@ class Comms:
 
     def _pane_input_lock(self, target: str) -> asyncio.Lock:
         """Return the Comms-owned lock for one resolved ``host:session``."""
-        return self._pane_input_locks.setdefault(target, asyncio.Lock())
+        return self._pane_input_locks.setdefault(target, _PaneInputLock(self, target))
 
     @asynccontextmanager
-    async def _public_input_fence(self, claim):
+    async def _public_input_fence(self, claim, receipt_id=None):
         if claim is None:
             yield
             return
-        from thread_public_append import acquire_send_fence, delivery_allowed, release_send_fence
+        from thread_public_append import acquire_send_fence, arm_receiver, delivery_allowed, release_send_fence
         from thread_public_transport import local_barrier
         ledger = getattr(self, "thread_public_ledger", None)
         if ledger is None or not await self.store.read_feature(lambda conn: delivery_allowed(conn, ledger, claim)):
@@ -482,6 +503,13 @@ class Comms:
                     return acquire_send_fence(conn, ledger, claim, (lock_info.st_dev, lock_info.st_ino))
             if not await self.store.submit(acquire):
                 raise VerbError("thread_public_append_stale_lead", "Thread input changed before submission", phase="not_started")
+            async def arm():
+                def write(conn):
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        arm_receiver(conn, claim, receipt_id)
+                await self.store.submit(write, settle_on_cancel=True)
+
             released = False
             async def release():
                 nonlocal released
@@ -490,21 +518,16 @@ class Comms:
                 def write(conn):
                     with conn:
                         conn.execute("BEGIN IMMEDIATE")
-                        release_send_fence(conn, claim)
-                await asyncio.shield(self.store.submit(write, settle_on_cancel=True))
-                released = True
-            token = _PUBLIC_FENCE_RELEASE.set(release)
+                        return release_send_fence(conn, claim)
+                released = await asyncio.shield(self.store.submit(write, settle_on_cancel=True))
+            token = _PUBLIC_RECEIVER.set((arm, release))
             try:
                 yield
-            except BaseException:
-                # A guarded child may still be exiting. Recovery waits for the
-                # inherited OS lock before clearing the durable DB fence.
-                ledger.schedule_public_fence_recovery()
-                raise
-            else:
                 await release()
             finally:
-                _PUBLIC_FENCE_RELEASE.reset(token)
+                _PUBLIC_RECEIVER.reset(token)
+                if not released:
+                    ledger.schedule_public_fence_recovery()
 
     async def submit_context_compact(
         self, stream_id: str, command: str, *, expected_generation: str,
@@ -2447,10 +2470,12 @@ class Comms:
                          else await self._submission_watermark(target))
         if plan.use_transcript_proof:
             async def public_paste(on_enter):
+                receiver = _PUBLIC_RECEIVER.get()
+                if receiver is not None:
+                    await receiver[0]()
                 result = await measure("paste_ms", tmux.paste, name, plan.wire_text, on_enter=on_enter)
-                release = _PUBLIC_FENCE_RELEASE.get()
-                if release is not None:
-                    await release()
+                if receiver is not None:
+                    await receiver[1]()
                 return result
             confirmed, pane_mode_reason, plan.queued_proof = await self._transcript_submit(
                 target, plan.wire_text, getattr(timing, "started", None),
@@ -2459,11 +2484,13 @@ class Comms:
                 lambda proof: measure("proof_poll_ms", self._submission_evidence, tmux, name, plan.wire_text,
                                       provider, stream_id=target, watermark=watermark, transcript=proof))
             return confirmed, 1, provider, None if confirmed else pane_mode_reason
+        receiver = _PUBLIC_RECEIVER.get()
         async with input_guard(claim=True, recovery_verb="send"):
+            if receiver is not None:
+                await receiver[0]()
             pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
-        release = _PUBLIC_FENCE_RELEASE.get()
-        if release is not None:
-            await release()
+        if receiver is not None:
+            await receiver[1]()
         confirmed = await measure("proof_poll_ms", self._submission_evidence,
             tmux, name, plan.wire_text, provider, baseline=before,
             stream_id=target, watermark=watermark,
@@ -2634,7 +2661,7 @@ class Comms:
             binding_gate = (self.store.front_desk_fence()
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
-            async with binding_gate, lifecycle, self._pane_input_lock(target), self._public_input_fence(public):
+            async with binding_gate, lifecycle, self._pane_input_lock(target), self._public_input_fence(public, receipt_id):
                 if public is not None:
                     from thread_public_append import delivery_allowed
                     ledger = getattr(self, "thread_public_ledger", None)
@@ -2795,9 +2822,22 @@ class Comms:
                 action_committed=True, confirmation_pending=True,
             )
 
+        if public is not None:
+            # Echo and queue observations can precede consumption. Only a
+            # unique, generation-bound application event settles this input.
+            from thread_public_append import receiver_ack
+            occurrence = await self.store.read_feature(lambda conn: receiver_ack(conn, public, receipt_id))
+            if occurrence is None:
+                return await self._send_result(
+                    plan, request_id=request_id, receipt_id=receipt_id,
+                    state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False,
+                    reason="submit_unconfirmed", attempts=attempts, action_committed=True,
+                    confirmation_pending=True)
+            confirmed, provider_queued = True, False
+
         reason = pane_mode_reason or "submit_unconfirmed"
         if confirmed:
-            anchor = getattr(request_timing.get(), "owned_user_anchor", None)
+            anchor = occurrence.anchor if public is not None else getattr(request_timing.get(), "owned_user_anchor", None)
             if anchor is not None and not provider_queued:
                 plan.meta["_input_proof"].update(proof_state="proven", proof_event_id=anchor)
             # A prompt held in the provider's native queue is delivered (the TUI
