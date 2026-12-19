@@ -422,7 +422,8 @@ class _PaneInputLock(asyncio.Lock):
         try:
             if getattr(self.comms, "thread_public_ledger", None) is not None:
                 from thread_public_append import input_pending
-                if await self.comms.store.read_feature(lambda c: input_pending(c, self.target)):
+                # A parked timeline or rebuild must not stall input admission.
+                if await self.comms.store.submit(lambda c: input_pending(c, self.target)):
                     raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation", phase="not_started")
             return True
         except BaseException:
