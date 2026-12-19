@@ -120,6 +120,7 @@ function createNewChatForm(options = {}) {
 
   const intent = createSpawnIntentKeeper();
   let latestSessions = [];
+  let effortPinned = false;
   let admitted = false;
   let listedAfterAdmission = false;
   let lastSessionReason = '';
@@ -250,6 +251,7 @@ function createNewChatForm(options = {}) {
     } else if (field === 'model' && modelIds().includes(selected)) {
       if (state.model === selected) return false;
       state.model = selected;
+      effortPinned = false;
       state.effort = usualEffort(state.provider, selected);
       changed = true;
     } else if (field === 'account' && accountsFor().some(account => account.id === selected)) {
@@ -257,6 +259,7 @@ function createNewChatForm(options = {}) {
       state.account = selected;
       changed = true;
     } else if (field === 'effort' && effortsFor().includes(selected)) {
+      effortPinned = true;
       if (state.effort === selected) return false;
       state.effort = selected;
       changed = true;
@@ -265,6 +268,7 @@ function createNewChatForm(options = {}) {
       const previousDefault = defaultAccountAlias(state.provider, state.machine);
       const previousAccount = state.account;
       state.machine = selected;
+      if (state.model && !effortPinned) state.effort = usualEffort(state.provider, state.model);
       const nextAccounts = accountsFor(state.provider, selected);
       state.account = previousAccount && previousAccount !== previousDefault
         && nextAccounts.some(account => account.id === previousAccount)

@@ -64,7 +64,9 @@ def test_cleanup_read_only_and_resolved_duplicate_disappears(tmp_path):
         assert result == await command(h, "review")
         assert await h.store.submit(changes) == before
         assert result["duplicates"] == [sorted([first, second])]
-        await command(h, "finish", second)
+        shown = await command(h, "show", second)
+        await command(h, "finish", second, request_id="done", expected_revision=shown["revision"],
+                      reason="Resolved", evidence="Delivered")
         assert (await command(h, "review"))["duplicates"] == []
     run(tmp_path, body)
 

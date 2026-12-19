@@ -119,3 +119,22 @@ def test_desk_ruling_binds_the_exact_decision_and_cannot_be_reused(tmp_path):
         assert (await apply(request_id="attempt2")) == retired
         assert len(await timeline(h, tid)) == 2
     run_with_questions(tmp_path, body)
+
+
+def test_cleanup_switch_covers_legacy_calls_and_open_promises(tmp_path):
+    from test_assistant_owed import auth, owed
+    async def body(h):
+        await configure(h)
+        tid = await opened(h, "Promised work")
+        await enable_evolution(h)
+        await h.route("open-input")
+        await tag(h, "open-input", tid)
+        await owed(h, "open", label="Follow up", message_id="open-input")
+        before = await command(h, "show", tid)
+        with pytest.raises(ValueError, match="thread_commitment_pending"):
+            await decide(h, "retire", tid, "early")
+        for action in ("park", "finish"):
+            with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+                await command(h, action, tid, caller=auth(h))
+        assert await command(h, "show", tid) == before
+    run(tmp_path, body)

@@ -28,7 +28,7 @@ def file_thread(conn, stream, args, actor, generation):
     registry.require_evolution(conn)
     identity = args.get("thread_id")
     from thread_direct import audience
-    if audience(conn, identity) not in (None, actor):
+    if generation is None and audience(conn, identity) not in (None, actor):
         raise ValueError("thread_direct_unauthorized")
     current = registry._show(conn, stream, identity)
     if current["state"] != "open":
@@ -124,10 +124,11 @@ def waiting(conn, identity, path):
         return [key for key in ids if (row := tags.question_row(db, key)) and row["state"] == "open"]
 
 
-def review(conn, stream, questions_path, actor):
+def review(conn, ledger, actor):
     """Suggest candidates only. A final reply is evidence for review, never authority to close."""
     registry.require_enabled(conn)
-    from thread_direct import audience
+    from thread_direct import audience, _show
+    stream, questions_path = ledger.composite_stream, ledger.questions_path
     titles, settled, overdue = {}, [], []
     now = tags.timestamp()
     promises = {}
@@ -139,20 +140,30 @@ def review(conn, stream, questions_path, actor):
         if thread["state"] != "open":
             continue
         identity = thread["thread_id"]
-        # The opaque private label is never evidence of duplication.
-        if audience(conn, identity) is not None:
+        owner = audience(conn, identity)
+        if owner and owner != actor:
             continue
-        key = " ".join(thread["title"].casefold().split())
-        titles.setdefault(key, []).append(identity)
-        inputs = [r[0] for r in conn.execute("""SELECT subject_id FROM v2_thread_tags
-            WHERE target_kind='thread' AND target_id=? AND subject_kind='operator_message'
-            AND subject_stream=? AND retired_at IS NULL ORDER BY id""", (identity, stream))]
+        private = _show(conn, ledger, identity, actor) if owner else None
+        # Never group on the opaque shared label or across audiences.
+        title = private["title"] if private else thread["title"]
+        if not private or (private["turns"] and (private["turns"][0]["input"] or {}).get("confirmed")):
+            titles.setdefault((owner, " ".join(title.casefold().split())), []).append(identity)
+        sources = registry.thread_source_ids(conn, identity)
+        inputs = [r[0] for r in conn.execute("""SELECT DISTINCT subject_id FROM v2_thread_tags
+            WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?))
+            AND subject_kind='operator_message' AND subject_stream=? AND retired_at IS NULL ORDER BY id""",
+            (json.dumps(sources), stream))]
         outstanding = {item for source in inputs for item in promises.get(source, ())}
         due = sorted(item for item in outstanding if item[1] and item[1] <= now)
         overdue.extend(dict(thread_id=identity, owed_id=key, due_at=date) for key, date in due)
-        if (inputs and not outstanding and all(_member_finalized_conn(conn, stream, key) for key in inputs)
-                and not waiting(conn, identity, questions_path)):
-            settled.append({"thread_id": identity, "answered": inputs})
+        if private and (private["pending"] or any(q["state"] == "open" for q in private["questions"])):
+            continue
+        if ((inputs or private) and not outstanding and all(_member_finalized_conn(conn, stream, key) for key in inputs)
+                and not any(waiting(conn, source, questions_path) for source in sources)):
+            item = {"thread_id": identity, "answered": inputs}
+            if private:
+                item["direct_replies"] = [turn["reply"]["event_id"] for turn in private["turns"]]
+            settled.append(item)
     return {"duplicates": [group for group in titles.values() if len(group) > 1],
             "settled": settled, "overdue": overdue,
             "due_returns": [item for item in lifecycle.due_returns(conn, stream, now)

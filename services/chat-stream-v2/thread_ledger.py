@@ -835,7 +835,7 @@ class ThreadLedger:
             if action == "thread.file":
                 return organization.file_thread(conn, self.composite_stream, args, actor, generation)
             if action == "thread.review":
-                return organization.review(conn, self.composite_stream, self.questions_path, actor)
+                return organization.review(conn, self, actor)
             if action in thread_registry.ACTIONS:
                 if role == "seat":
                     _require_lead(conn, actor, generation, args.get("thread_id"))

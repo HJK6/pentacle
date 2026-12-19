@@ -119,10 +119,18 @@ def check_pending(conn, stream, thread_id):
     from thread_direct import pending
     if replies["held"] or pending(conn, thread_id):
         raise ValueError("thread_pending_reply")
+    from thread_registry import thread_source_ids
+    sources = json.dumps(thread_source_ids(conn, thread_id))
+    if conn.execute("""SELECT 1 FROM v2_assistant_owed o JOIN json_each(o.source_ids) source
+            JOIN v2_thread_tags t ON t.subject_id=source.value AND t.subject_stream=o.stream_id
+            WHERE o.stream_id=? AND o.state='open' AND t.subject_kind='operator_message'
+            AND t.target_kind='thread' AND t.retired_at IS NULL
+            AND t.target_id IN (SELECT value FROM json_each(?)) LIMIT 1""", (stream, sources)).fetchone():
+        raise ValueError("thread_commitment_pending")
 
 
 def governed(conn, thread_id, action, args):
-    return action in ACTIONS or managed(conn, thread_id) or any(
+    return tags.setting(conn, tags.EVOLUTION) == "on" or action in ACTIONS or managed(conn, thread_id) or any(
         key in args for key in ("expected_revision", "reason", "evidence", "due_at", "return_event"))
 
 

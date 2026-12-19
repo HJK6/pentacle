@@ -70,3 +70,31 @@ test('a definitive refusal ends the attempt and a deliberate retry gets a fresh 
   await form.start(); await form.start();
   assert.notEqual(requests[0].idempotencyKey, requests[1].idempotencyKey);
 });
+
+test('machine changes refresh inherited effort but keep an explicit effort', () => {
+  const catalog = { catalog_version: 'v', profiles: { desktop_manual: { claude: ['m', 'high'] } },
+    host_profiles: { a: { desktop_manual: { claude: ['m', 'medium'] } } },
+    models: { claude: { m: { efforts: ['medium', 'high'] } } } };
+  const form = createNewChatForm({ catalog, machines: ['a', 'b'] });
+  form.select('provider', 'claude');
+  form.select('model', 'm');
+  assert.equal(form.getState().effort, 'medium');
+  form.select('host', 'b');
+  assert.equal(form.getState().effort, 'high');
+  form.select('effort', 'medium');
+  form.select('host', 'a');
+  form.select('host', 'b');
+  assert.equal(form.getState().effort, 'medium');
+});
+
+test('a confirmed private draft keeps its original key and selection across reload', () => {
+  const { buildDirectStart } = require('../pentacle-chat-core/src/services/spawnIntent.cjs');
+  const draft = { requestId: 'start-one', confirmed: true, host: 'localhost', provider: 'claude',
+    input: 'Private input marker 7g0q' };
+  assert.equal(buildDirectStart({ ...draft, confirmed: false }), null);
+  assert.throws(() => buildDirectStart({ ...draft, requestId: '' }));
+  const started = buildDirectStart(draft);
+  assert.deepEqual(started, require('../pentacle-chat-core/tests/direct-start.json'));
+  assert.deepEqual(buildDirectStart(JSON.parse(JSON.stringify(draft))), started);
+  assert.equal(buildDirectStart({ ...draft, effort: 'high' }).effort, 'high');
+});

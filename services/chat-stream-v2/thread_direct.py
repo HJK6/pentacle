@@ -323,22 +323,30 @@ def _reserve_send(conn, ledger, args, actor, body):
     thread_id = registry.canonical_thread_id(conn, thread_id)
     direct = _owner(conn, thread_id, actor)
     current = leads.current_lead(conn, thread_id)
-    _same_binding(args.get("expected_lead"), current)
-    if not current or not leads.qualifies(conn, thread_id):
-        raise ValueError("thread_direct_lead_unavailable")
+    if "expected_lead" not in args:
+        raise ValueError("thread_direct_stale_lead")
     key = _key(args.get("request_id"))
     turn = conn.execute("SELECT * FROM v2_thread_direct_turns WHERE thread_id=? AND request_id=?", (thread_id, key)).fetchone()
     if turn is not None:
         attempt = _attempts(conn, turn["turn_id"])[-1]
+        # A resumed turn may have acquired its lead before the response was lost.
+        if not (attempt["spawn_key"] and args["expected_lead"] == _previous(attempt)):
+            _same_binding(args["expected_lead"], current)
         if turn["input_digest"] != _digest(body) or _binding(attempt) != current:
             raise ValueError("thread_direct_request_conflict")
         return direct, turn, attempt
+    _same_binding(args["expected_lead"], current)
+    if current and not leads.qualifies(conn, thread_id):
+        raise ValueError("thread_direct_lead_unavailable")
     settle(conn, thread_id)
     if pending(conn, thread_id):
         raise ValueError("thread_direct_reply_pending")
     if registry._show(conn, ledger.composite_stream, thread_id)["state"] != "open":
         raise ValueError("thread_transition_invalid")
     turn = _reserve_turn(conn, thread_id, key, body)
+    if current is None:
+        registry.require_evolution(conn)
+        return direct, turn, _new_attempt(conn, turn["turn_id"], launch=json.loads(direct["launch_json"]))
     return direct, turn, _new_attempt(conn, turn["turn_id"], binding=current)
 
 

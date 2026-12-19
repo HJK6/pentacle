@@ -14,3 +14,7 @@ export function createSpawnIntentKeeper(mint?: () => string): {
   settle(outcome: 'ambiguous' | 'rejected' | 'succeeded'): void;
 };
 export function classifySpawnFailure(error: unknown): 'ambiguous' | 'rejected';
+
+type DirectChoice = { host: string; provider: string; input: string; model?: string; effort?: string };
+export function buildDirectStart(draft: DirectChoice & { confirmed: boolean; requestId: string }):
+  (DirectChoice & { type: 'thread_ledger.thread.direct.start'; confirmed: true; request_id: string }) | null;

@@ -34,4 +34,14 @@ function classifySpawnFailure(error) {
   return !code || ['spawn_indeterminate', 'idempotency_in_flight_timeout', 'disconnected', 'timeout', 'unknown_outcome'].includes(code)
     ? 'ambiguous' : 'rejected';
 }
-module.exports = { hostProfile, buildSpawnRequest, createSpawnIntentKeeper, classifySpawnFailure };
+// Rehydrate the original private draft. Never mint a replacement key on retry.
+function buildDirectStart({ confirmed, requestId, host, provider, input, model, effort }) {
+  if (confirmed !== true) return null;
+  if (![requestId, host, provider, input].every(value => typeof value === 'string' && value.trim())) {
+    throw new Error('A confirmed start needs the saved request ID, host, provider and first message');
+  }
+  return { type: 'thread_ledger.thread.direct.start', confirmed, request_id: requestId, host, provider, input,
+    ...(model == null ? {} : { model }), ...(effort == null ? {} : { effort }) };
+}
+
+module.exports = { buildDirectStart, hostProfile, buildSpawnRequest, createSpawnIntentKeeper, classifySpawnFailure };
