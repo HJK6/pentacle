@@ -95,24 +95,28 @@ class WatchWake:
             if not self.store:
                 raise ValueError("unavailable")
             host, _, name = owner.partition(":")
-            session = await self.store.fetch_session(host, name)
-            if not session or session["status"] != "open":
-                raise ValueError("stale_generation")
-            token = message.get("stream_token")
-            if not isinstance(token, str) or hashlib.sha256(token.encode()).hexdigest() != session.get("token_hash"):
-                raise ValueError("stale_generation")
-            generation = session["session_generation"]
-            if verb == "register":
-                payload = registration_payload(kind, message, self.clock())
-                result = await self.store.register_watch_wake(kind, owner, generation, payload, now=self.clock())
-                response = {kind: result}
-            elif verb == "list":
-                response = {("watches" if kind == "watch" else "wakes"): await self.store.list_watch_wake(kind, owner, generation)}
-            else:
-                if not message.get("request_id"):
-                    raise ValueError("request_id_required")
-                response = await self.store.cancel_watch_wake(kind, owner, generation, message.get("id"),
-                                                             request_id=message["request_id"])
+            # A parent or scheduler can retire this seat without taking
+            # its actor lock. Validate identity again after any lifecycle wait.
+            async with self.sessions._lifecycle_lock(host, name):
+                session = await self.store.fetch_session(host, name)
+                if (not session or session["status"] != "open"
+                        or auth.get("session_generation") not in (None, session["session_generation"])):
+                    raise ValueError("stale_generation")
+                token = message.get("stream_token")
+                if not isinstance(token, str) or hashlib.sha256(token.encode()).hexdigest() != session.get("token_hash"):
+                    raise ValueError("stale_generation")
+                generation = session["session_generation"]
+                if verb == "register":
+                    payload = registration_payload(kind, message, self.clock())
+                    result = await self.store.register_watch_wake(kind, owner, generation, payload, now=self.clock())
+                    response = {kind: result}
+                elif verb == "list":
+                    response = {("watches" if kind == "watch" else "wakes"): await self.store.list_watch_wake(kind, owner, generation)}
+                else:
+                    if not message.get("request_id"):
+                        raise ValueError("request_id_required")
+                    response = await self.store.cancel_watch_wake(kind, owner, generation, message.get("id"),
+                                                                 request_id=message["request_id"])
             return {"type": f"{kind}.{verb}.ok", "ok": True, "request_id": message.get("request_id"), **response}
         except ValueError as exc:
             return {"type": f"{kind}.error", "ok": False, "error_code": str(exc), "request_id": message.get("request_id")}

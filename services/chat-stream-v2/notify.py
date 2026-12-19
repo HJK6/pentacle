@@ -3094,10 +3094,28 @@ class Notify:
             await self._broadcast_notification_by_id(nid)
         return len(nids)
 
+    async def handoff_question_state(self, question_id: str) -> dict | None:
+        await self._await_ready()
+        row = await self._db.call("get_agent_question", question_id)
+        if row:
+            return {field: row.get(field) for field in
+                    ("state", "producer_stream_id", "producer_session_generation")}
+
+    async def handoff_references(self, stream_id: str, generation: str) -> dict:
+        """Read both stores separately so an interrupted guard transfer is visible."""
+        await self._await_ready()
+        questions = await self._db.call("list_agent_questions", producer_stream_id=stream_id,
+                                        open_only=True, limit=None)
+        guards = (await self.question_guard.pending_references(stream_id, generation)
+                  if self.question_guard is not None else [])
+        return {"questions": [q["question_id"] for q in questions
+                              if q.get("producer_session_generation") == generation],
+                "permissions": guards}
+
     async def questions_owned_by(self, stream_id: str, generation: str) -> frozenset[str]:
         """Notification ids of open questions whose asking pair is now exactly (stream_id, generation)."""
         await self._await_ready()
-        questions = await self._db.call("list_agent_questions", producer_stream_id=stream_id, open_only=True)
+        questions = await self._db.call("list_agent_questions", producer_stream_id=stream_id, open_only=True, limit=None)
         return frozenset(str(q["notification_id"]) for q in questions
                          if q.get("producer_stream_id") == stream_id
                          and q.get("producer_session_generation") == generation)

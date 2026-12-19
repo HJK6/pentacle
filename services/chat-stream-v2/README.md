@@ -94,6 +94,11 @@ birth value; otherwise their retained cleanup remains deferred.
 `close` requests carrying `progeny_stream_id` are refused before teardown with
 `close_progeny_unsupported`; use `spawn --handoff` for succession.
 
+For delivered handoffs, startup and the bounded recurring spawn pass resume
+unfinished custody from the original delivery receipt. No new worker or
+configuration is required. See [handoff delivery and recovery](../../docs/handoff_delivery.md)
+for exact-generation checks, manual stops and the separate host-transfer limit.
+
 Cancelled remote spawns retain exact cleanup ownership until creation commands
 are terminal and the pane is absent. See [remote creation cleanup](docs/remote-creation-cleanup.md)
 for status, persistent uncertainty and rollback requirements.

@@ -816,3 +816,53 @@ def test_new_close_for_successor_retains_advisor_gate_with_exact_generation(tmp_
                 target_stream_id=advisor['target'],target_generation=unrelated_generation,auth=auth)
             assert unrelated is None
     asyncio.run(run())
+
+
+def test_committed_transfer_pending_guard_boundary(tmp_path):
+    """Observe the existing journal boundary without authorizing a dependent start."""
+    import question_guard_support as guards
+    from sessions import VerbError
+    from test_question_contract_d3 import _ask
+
+    async def run():
+        async with fixture(tmp_path, authority=True, questions=True) as (store, server, composite, gateway, _, __):
+            notify = server.notify
+            guard = guards.wire_guard(store, notify)
+            source = OLD, (await store.fetch_session("node-a", "old"))["session_generation"]
+            qid = "migration-pending-guard"
+            assert (await notify.prompt(_ask(qid, producer=OLD)))["type"] == "prompt.ask.ok"
+            action = dict(type="spawn", idempotency_key="guarded", objective="Pending dependent action",
+                          question_id=qid, question_permit_value="yes", top_level=True)
+
+            async def admission(pair):
+                try:
+                    await store.require_current_actor(*pair)
+                    await guard.admit_spawn(dict(action, _auth_context=guards.relay_auth(*pair)))
+                except (transfer.TransferError, VerbError) as exc:
+                    return exc.code
+                return "admitted"
+
+            assert await admission(source) == "question_pending"
+            wake = await store.register_watch_wake("wake", *source, dict(request_id="pending", due_at=200,
+                                                   note="check pending action", urgent=False), now=100)
+            row, _, _, _ = await claim_bundle(store, server, gateway, composite)
+            parts = await prepare_bundle(store, server, row)
+            fd = next(p for p in parts if p["source"] == OLD)
+            successor = fd["target"], fd["target_generation"]
+            assert (await server.host_transfer.commit(row))["state"] == "committed"
+            await notify.project_host_transfer(parts)
+            question = await notify._db.call("get_agent_question", qid)
+            assert (question["producer_stream_id"], question["producer_session_generation"]) == successor
+            assert any(w["id"] == wake["id"] and w["state"] == "active"
+                       for w in await store.list_watch_wake("wake", *successor))
+            (_, binding), = await guard.bindings_for(qid)
+            owner = binding["owner_stream_id"], binding["owner_generation"]
+            assert owner in (source, successor)
+            assert binding["decision"] is None
+            assert await admission(source) == "authority_retired"
+            # A future journal may also carry the obligation. Neither seat
+            # may exercise the action while the question remains unanswered.
+            expected = "question_pending" if owner == successor else "question_guard_conflict"
+            assert await admission(successor) == expected
+            assert not await store.spawn_record_for_key("node-a", "guarded")
+    asyncio.run(run())

@@ -66,6 +66,7 @@ import chat_recovery
 import store_capacity_retry
 import store_qa
 import spawn_creation
+import handoff as handoff_receipts
 import store_lifecycle_authority as lifecycle_authority
 import store_host_transfer as host_transfer
 import coordination_holds
@@ -536,6 +537,8 @@ def _decode_spawn_outcome(row: dict[str, Any] | None) -> dict[str, Any] | None:
             decoded = None
         if isinstance(decoded, dict):
             row["delivery_receipt"] = decoded
+            if isinstance(decoded.get("handoff"), dict):
+                decoded["handoff"] = handoff_receipts.public(row)
     return row
 
 
@@ -3854,6 +3857,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if "no_watch" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_schedules)")}:
                 conn.execute("ALTER TABLE v2_schedules ADD COLUMN no_watch INTEGER NOT NULL DEFAULT 0")
             conn.execute(SPAWN_OUTCOME_IDEMPOTENCY_INDEX_DDL)
+            conn.execute("CREATE INDEX IF NOT EXISTS v2_pending_handoffs "
+                         "ON v2_spawn_outcomes(host,session_name) WHERE " + handoff_receipts.PENDING_SQL)
             conn.execute(STREAM_RESERVATION_IDEMPOTENCY_INDEX_DDL)
             if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -5732,6 +5737,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         existing[1],
                     )
                 return None
+            if close_kind == "handed_off" and (attribution or {}).get("handoff_receipt"):
+                handoff_receipts.mark_closed_conn(conn, attribution["handoff_receipt"],
+                                                   f"{host}:{session_name}", expected_generation, closed_at)
             stream_id = f"{host}:{session_name}"
             if (attribution or {}).get("actor_kind") == "front_desk":
                 # Commit custody with the generation-fenced close, never on a
@@ -7369,6 +7377,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         def _op(conn: sqlite3.Connection) -> bool:
             source_fields = dict(fields)
             prior = _decode_spawn_outcome(_row(conn.execute("SELECT * FROM v2_spawn_outcomes WHERE host=? AND session_name=?", (host, session_name)).fetchone()))
+            if (prior and prior["state"] == "delivered" and prior.get("request_id") == fields.get("request_id")
+                    and (prior.get("delivery_receipt") or {}).get("handoff")):
+                # In particular, cancellation between publication and the
+                # caller receiving its result cannot demote this receipt.
+                return False
             prior_exchange = ((prior or {}).get("delivery_receipt") or {}).get("exchange")
             if prior_exchange and (prior or {}).get("request_id") == fields.get("request_id"):
                 source_fields["delivery_receipt"] = {**(fields.get("delivery_receipt") or {}), "exchange": prior_exchange}
@@ -7397,22 +7410,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                      (source_stream_id, source_generation)).fetchone())
         return await self.submit(op)
 
-    async def record_handoff_outcome(self, host: str, session_name: str, request_id: str,
-                                     disposition: dict[str, Any]) -> bool:
-        """Attach post-step truth to this request's existing delivered receipt."""
-        def op(conn: sqlite3.Connection) -> bool:
-            row = conn.execute("SELECT delivery_receipt FROM v2_spawn_outcomes"
-                               " WHERE host=? AND session_name=? AND request_id=?",
-                               (host, session_name, request_id)).fetchone()
-            if row is None:
-                return False
-            receipt = json.loads(row[0] or "{}")
-            receipt["handoff"] = disposition
-            conn.execute("UPDATE v2_spawn_outcomes SET delivery_receipt=?"
-                         " WHERE host=? AND session_name=? AND request_id=?",
-                         (json.dumps(receipt), host, session_name, request_id))
-            conn.commit()
-            return True
+    async def record_handoff_outcome(self, host, session_name, request_id, prior, changes):
+        """Only the current revision of this exact delivery can finish."""
+        if (prior["successor"], prior["request_id"]) != (f"{host}:{session_name}", request_id):
+            raise handoff_receipts.LostClaim
+
+        def op(conn):
+            with conn:
+                return handoff_receipts.advance_conn(conn, prior, **changes)
         return await self.submit(op)
 
     async def cancel_reservation_fenced(
@@ -8105,12 +8110,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def lifecycle_authority_carry_on_handoff(
         self, source: str, source_generation: str, successor: str,
-        successor_generation: str, protected_role: str,
+        successor_generation: str, protected_role: str, *, handoff=None,
     ) -> dict[str, Any] | None:
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             try:
+                if handoff and (handoff["stage"] != "authority_carry" or
+                        (source, source_generation, successor, successor_generation) !=
+                        (handoff["predecessor"], handoff["source_generation"],
+                         handoff["successor"], handoff["successor_generation"])):
+                    raise handoff_receipts.LostClaim
+                if handoff and lifecycle_authority.current(conn) != handoff["authorization"]["grant"]:
+                    raise handoff_receipts.Stop("handoff_grant_changed")
                 moved = lifecycle_authority.carry_on_handoff(
                     conn, source, source_generation, successor, successor_generation, protected_role)
+                if moved and handoff:
+                    handoff_receipts.advance_conn(conn, handoff, stage="receipt",
+                        carried_grant=lifecycle_authority.current(conn),
+                        steps={**handoff["steps"], "authority_carry": "done"})
             except BaseException:
                 conn.rollback()
                 raise

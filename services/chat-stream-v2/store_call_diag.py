@@ -172,7 +172,7 @@ CORE_MODULES = frozenset((
     "server comms tmux_transport boot_ready hosts machines store store_specs session_summary "
     "submission_events receipt_proof tell_proof native_input_lookup retention message_envelopes "
     "send_metadata send_timing blobs store_attachments attachment_locks chat_attachment_types "
-    "sessions spawnctl spawn_creation launch reconciler session_names prockill ingest event_push "
+    "sessions spawnctl spawn_creation handoff launch reconciler session_names prockill ingest event_push "
     "chat_recovery ingest_checkpoint store_ingest_checkpoint claude_jsonl_norm codex_rollout_norm "
     "cursor_stream_norm gemini_jsonl_norm provider_wrappers cursor_admission cursor_receipts "
     "cursor_repl daemon_identity loop_watchdog shutdown_budget store_call_diag v2_runtime "
