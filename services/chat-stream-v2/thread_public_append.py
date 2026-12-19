@@ -41,7 +41,7 @@ def initialize(conn):
         thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
         lock_device INTEGER NOT NULL, lock_inode INTEGER NOT NULL, PRIMARY KEY(request_id,thread_id))""")
     fence_columns = {row["name"] for row in conn.execute("PRAGMA table_info(v2_thread_public_send_fences)")}
-    for column in ("lock_device", "lock_inode"):
+    for column in ("lock_device", "lock_inode", "directory_device", "directory_inode"):
         if column not in fence_columns:
             conn.execute(f"ALTER TABLE v2_thread_public_send_fences ADD COLUMN {column} INTEGER")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_public_send_fence_thread ON v2_thread_public_send_fences(thread_id)")
@@ -49,6 +49,13 @@ def initialize(conn):
         # NULL is an older, uncertain attempt. Only a fresh, unarmed fence
         # gets the empty value. Never infer safety from an upgrade.
         conn.execute("ALTER TABLE v2_thread_public_send_fences ADD COLUMN receiver_receipt TEXT")
+    if "dispatching" not in fence_columns:
+        conn.execute("ALTER TABLE v2_thread_public_send_fences ADD COLUMN dispatching INTEGER NOT NULL DEFAULT 1")
+        # Replace older unconditional global triggers in this migration only.
+        for op in ("insert", "update", "delete"):
+            conn.execute(f"DROP TRIGGER IF EXISTS v2_public_send_fence_setting_{op}")
+        for op in ("insert", "update"):
+            conn.execute(f"DROP TRIGGER IF EXISTS v2_public_send_fence_transfer_attempt_{op}")
     # Every eligibility mutation uses the same database. Durable fences make
     # the writer recheck and the native input one protected interval. A crash
     # leaves a fail-closed fence for explicit recovery, never an expiry guess.
@@ -93,14 +100,14 @@ def initialize(conn):
         "turn_insert": ("INSERT", "v2_thread_direct_turns", "EXISTS(SELECT 1 FROM v2_thread_direct_attempts a JOIN v2_thread_tags t ON t.subject_stream=a.stream_id AND t.target_kind='thread' AND t.retired_at IS NULL JOIN v2_thread_public_send_fences f ON f.thread_id=t.target_id WHERE a.turn_id=NEW.turn_id)"),
         "turn_update": ("UPDATE", "v2_thread_direct_turns", "EXISTS(SELECT 1 FROM v2_thread_direct_attempts a JOIN v2_thread_tags t ON t.subject_stream=a.stream_id AND t.target_kind='thread' AND t.retired_at IS NULL JOIN v2_thread_public_send_fences f ON f.thread_id=t.target_id WHERE a.turn_id IN (OLD.turn_id,NEW.turn_id))"),
         "turn_delete": ("DELETE", "v2_thread_direct_turns", "EXISTS(SELECT 1 FROM v2_thread_direct_attempts a JOIN v2_thread_tags t ON t.subject_stream=a.stream_id AND t.target_kind='thread' AND t.retired_at IS NULL JOIN v2_thread_public_send_fences f ON f.thread_id=t.target_id WHERE a.turn_id=OLD.turn_id)"),
-        "setting_insert": ("INSERT", "kv", "NEW.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences)"),
-        "setting_update": ("UPDATE", "kv", "OLD.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences)"),
-        "setting_delete": ("DELETE", "kv", "OLD.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences)"),
+        "setting_insert": ("INSERT", "kv", "NEW.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE dispatching=1)"),
+        "setting_update": ("UPDATE", "kv", "(OLD.k IN ('thread.filing.enabled','thread.tags.kinds') OR NEW.k IN ('thread.filing.enabled','thread.tags.kinds')) AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE dispatching=1)"),
+        "setting_delete": ("DELETE", "kv", "OLD.k IN ('thread.filing.enabled','thread.tags.kinds') AND EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE dispatching=1)"),
     }
     # authority_state reads every historical attempt. A malformed record can
     # make that check fail for any lead, so it must not appear mid-send.
     def unsafe_attempt(row):
-        return f"""EXISTS(SELECT 1 FROM v2_thread_public_send_fences) AND
+        return f"""EXISTS(SELECT 1 FROM v2_thread_public_send_fences WHERE dispatching=1) AND
             CASE WHEN json_valid({row}.data) THEN
               CASE WHEN json_type({row}.data,'$.state')='text'
                          AND json_type({row}.data,'$.seats')='array' THEN
@@ -350,7 +357,7 @@ def delivery_allowed(conn, ledger, claim):
         return False
 
 
-def acquire_send_fence(conn, ledger, claim, lock_identity):
+def acquire_send_fence(conn, ledger, claim, lock_identity, directory):
     """Atomically recheck eligibility and freeze its database dependencies."""
     if not conn.in_transaction or not delivery_allowed(conn, ledger, claim):
         return False
@@ -359,8 +366,9 @@ def acquire_send_fence(conn, ledger, claim, lock_identity):
     sources = ordinary_sources(conn, ledger, claim["thread_id"])
     conn.execute("UPDATE v2_thread_public_appends SET send_attempted=1 WHERE request_id=?", (claim["request_id"],))
     conn.executemany("""INSERT INTO v2_thread_public_send_fences
-        (request_id,thread_id,lock_device,lock_inode,receiver_receipt) VALUES (?,?,?,?,'')""",
-        ((claim["request_id"], source, *lock_identity) for source in sources))
+        (request_id,thread_id,lock_device,lock_inode,directory_device,directory_inode,receiver_receipt)
+        VALUES (?,?,?,?,?,?,'')""",
+        ((claim["request_id"], source, *lock_identity, *directory) for source in sources))
     return True
 
 
@@ -376,7 +384,7 @@ def arm_receiver(conn, claim, receipt_id):
     if not receipt_id or not conn.in_transaction:
         raise ValueError("thread_public_append_fence_invalid")
     rows = conn.execute("""UPDATE v2_thread_public_send_fences SET receiver_receipt=?
-        WHERE request_id=? AND receiver_receipt=''""", (receipt_id, claim["request_id"]))
+        WHERE request_id=? AND receiver_receipt='' AND dispatching=1""", (receipt_id, claim["request_id"]))
     if not rows.rowcount:
         raise ValueError("thread_public_append_fence_invalid")
 
@@ -407,6 +415,10 @@ def receiver_ack(conn, claim, receipt_id):
 def release_send_fence(conn, claim):
     if not conn.in_transaction:
         raise ValueError("thread_public_append_fence_invalid")
+    # Only called after the transport returned, or with the original OS
+    # witness exclusively held. Unconfirmed drafts still fence the target.
+    conn.execute("""UPDATE v2_thread_public_send_fences SET dispatching=0
+        WHERE request_id=? AND dispatching=1""", (claim["request_id"],))
     ids = {r[0] for r in conn.execute("""SELECT receiver_receipt FROM v2_thread_public_send_fences
         WHERE request_id=?""", (claim["request_id"],))}
     if len(ids) != 1 or None in ids:
@@ -420,7 +432,7 @@ def release_send_fence(conn, claim):
 
 async def recover_send_fences(ledger):
     """An idle sender alone cannot rule out a partial draft at the receiver."""
-    from thread_public_transport import local_barrier
+    from thread_public_transport import dispatch_barrier, local_barrier
 
     rows = await ledger.store.read_feature(lambda conn: [dict(row) for row in conn.execute("""SELECT
         p.request_id,p.thread_id,p.lead_stream_id,p.lead_generation,min(f.lock_device) AS lock_device,
@@ -447,9 +459,22 @@ async def recover_send_fences(ledger):
                     continue
                 await ledger.store.reconcile_send_receipt(claim["stream_id"], claim["request_id"],
                                                           original_generation=claim["generation"])
-        except (OSError, ValueError):
-            # Busy/unreadable lock or missing proof is not permission to send.
-            continue
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, ValueError) and str(exc) == "thread_public_append_fence_busy":
+                continue
+            # A missing request file never releases its target. Separately
+            # prove no active transport owns the original store directory.
+            try:
+                with dispatch_barrier(ledger.store.path, exclusive=True) as directory:
+                    def end_dispatch(conn):
+                        with conn:
+                            conn.execute("""UPDATE v2_thread_public_send_fences SET dispatching=0
+                                WHERE request_id=? AND dispatching=1
+                                  AND directory_device=? AND directory_inode=?""",
+                                (claim["request_id"], *directory))
+                    await ledger.write(end_dispatch)
+            except OSError:
+                continue
     return await ledger.store.read_feature(lambda conn: conn.execute(
         "SELECT count(*) FROM v2_thread_public_send_fences").fetchone()[0])
 

@@ -1,7 +1,7 @@
 """Local-only inherited OS lock for public thread physical submission."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 import fcntl
 import hashlib
@@ -11,7 +11,28 @@ import stat
 import time
 
 
-ACTIVE_FD = ContextVar("thread_public_transport_fd", default=None)
+ACTIVE_FDS = ContextVar("thread_public_transport_fds", default=())
+
+
+@contextmanager
+def dispatch_barrier(store_path, *, exclusive=False):
+    """Independent witness for global settings, even if a request file is lost.
+
+    Every active local sender shares the store directory lock with its child.
+    Exclusive recovery never waits and never clears a destination quarantine.
+    """
+    parent = Path(store_path).absolute().parent
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        info = os.fstat(fd)
+        token = ACTIVE_FDS.set((*ACTIVE_FDS.get(), fd))
+        try:
+            yield info.st_dev, info.st_ino
+        finally:
+            ACTIVE_FDS.reset(token)
+    finally:
+        os.close(fd)
 
 
 def _open_lock(store_path, claim, *, create, expected=None):
@@ -50,10 +71,10 @@ async def local_barrier(store_path, claim, *, timeout=12.0, create=True, expecte
                 if time.monotonic() >= deadline:
                     raise ValueError("thread_public_append_fence_busy") from None
                 await asyncio.sleep(0.05)
-        token = ACTIVE_FD.set(fd)
+        token = ACTIVE_FDS.set((fd,))
         try:
             yield fd
         finally:
-            ACTIVE_FD.reset(token)
+            ACTIVE_FDS.reset(token)
     finally:
         os.close(fd)

@@ -1,7 +1,7 @@
-"""Conservative, read-only evidence checks for pre-standing public origins.
+"""Conservative verification of legacy public origins.
 
-This module does not mutate the database. Any later backfill must rerun these
-checks in its write transaction and is subject to the release owner's gate.
+Only apply_verified writes, inside the release owner's transaction after
+checking both rollback readiness and the pre-standing boundary.
 """
 
 import json

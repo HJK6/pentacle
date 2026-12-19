@@ -610,10 +610,11 @@ def test_crash_holding_fence_recovers_without_stranding_or_double_input(tmp_path
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("armed", [False, True])
+def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeypatch, armed):
+    import sqlite3
     import asyncio
     import hashlib
-    import sqlite3
     from pathlib import Path
     import thread_tags as tags
     from test_assistant_composite_addressing import SENDER
@@ -628,22 +629,33 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
         args = {"thread_id": identity, "request_id": "missing-witness", "expected_lead": view["lead"], "input": "Follow up"}
         send = h.comms._attempt_send_delivery
 
-        async def crash(_plan):
+        original_paste = h.tmux.paste
+
+        async def crash(*args, **kwargs):
             raise asyncio.CancelledError()
 
-        monkeypatch.setattr(h.comms, "_attempt_send_delivery", crash)
+        if armed:
+            monkeypatch.setattr(h.tmux, "paste", crash)
+        else:
+            monkeypatch.setattr(h.comms, "_attempt_send_delivery", crash)
         with pytest.raises(asyncio.CancelledError):
             await ledger.request("thread.append", args, OPERATOR)
         monkeypatch.setattr(h.comms, "_attempt_send_delivery", send)
+        monkeypatch.setattr(h.tmux, "paste", original_paste)
         name = hashlib.sha256((SEAT_B + "\0" + args["request_id"]).encode()).hexdigest()
         lock = Path(h.store.path).absolute().parent / "thread-public-transport-locks" / name
         backup = lock.with_name(lock.name + ".saved")
-        lock.rename(backup)
+        from thread_public_transport import dispatch_barrier
+        with dispatch_barrier(h.store.path):
+            lock.rename(backup)
+            await ledger.initialize()
+            with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
+                await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
         await ledger.initialize()
         assert (await command(h, "show", identity, include_context=True))["append_target"] is None
         assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
-        with pytest.raises(sqlite3.IntegrityError, match="thread_public_append_inflight"):
-            await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         assert h.inputs_at(SEAT_B) == 0
         other = (await command(h, "open", caller=desk, title="Other ordinary"))["thread_id"]
         other_view = await command(h, "lead.set", other, stream=SENDER)
@@ -652,6 +664,8 @@ def test_missing_recovery_witness_keeps_fence_and_blocks_retry(tmp_path, monkeyp
         assert h.inputs_at(SENDER) == 1
         backup.rename(lock)
         await ledger.initialize()
+        target = (await command(h, "show", identity, include_context=True))["append_target"]
+        assert (target is None) == armed
         await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
         assert h.inputs_at(SEAT_B) == 0
 
@@ -995,8 +1009,19 @@ def test_interrupted_message_blocks_next_input_until_receiver_ack(tmp_path, monk
         with pytest.raises(VerbError, match="receiver"):
             await h.comms.tell({"to_stream_id": SEAT_B, "from_stream_id": SENDER,
                                 "tell_id": "blocked-tell", "text": "next input", "_auth_context": h.peer()})
-        async with h.comms._pane_input_lock(SENDER):
-            pass
+        import thread_tags as tags
+        from test_thread_registry import BASE, ENABLED
+        from test_thread_direct import install_transcript
+        for name, setting in ((tags.FILING, "off"), (tags.KINDS, BASE), (tags.KINDS, ENABLED), (tags.FILING, "on")):
+            await ledger.request("setting.set", {"name": name, "value": setting}, OPERATOR)
+        assert (await command(h, "show", identity, include_context=True))["append_target"] is None
+        other = (await command(h, "open", caller=desk, title="Independent"))["thread_id"]
+        other_lead = (await command(h, "lead.set", other, stream=SENDER))["lead"]
+        install_transcript(h, monkeypatch)
+        other_send = await ledger.request("thread.append", {"thread_id": other, "request_id": "other",
+                                         "expected_lead": other_lead, "input": "Independent input"}, OPERATOR)
+        assert other_send["state"] == "landed"
+        assert h.inputs_at(SENDER) == 1 and h.inputs_at(SEAT_B) == 0
         if mismatched:
             await native_event(h, SEAT_B, "abandonedcontrol", "user", "wrong-body")
         await ledger.initialize()

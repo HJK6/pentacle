@@ -30,8 +30,6 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
-_PUBLIC_RECEIVER = ContextVar("thread_public_receiver", default=None)
-
 import qa_dispatch
 
 import asyncio
@@ -360,6 +358,12 @@ class _AttachmentMaterializer:
         return paths
 
 
+@dataclass(frozen=True)
+class _PublicReceiver:
+    arm: Callable[[], Awaitable[None]]
+    release: Callable[[], Awaitable[None]]
+
+
 @dataclass
 class SendPlan:
     message: dict[str, Any]
@@ -376,6 +380,7 @@ class SendPlan:
     #: The send was proven by its queue-map entry (S2 PR 2): provider_queued.
     queued_proof: bool = False
     qa_commission: dict[str, Any] | None = None
+    receiver: _PublicReceiver | None = None
 
 
 @dataclass
@@ -490,44 +495,48 @@ class Comms:
             yield
             return
         from thread_public_append import acquire_send_fence, arm_receiver, delivery_allowed, release_send_fence
-        from thread_public_transport import local_barrier
+        from thread_public_transport import dispatch_barrier, local_barrier
         ledger = getattr(self, "thread_public_ledger", None)
         if ledger is None or not await self.store.read_feature(lambda conn: delivery_allowed(conn, ledger, claim)):
             raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
 
         async with local_barrier(self.store.path, claim) as fd:
-            lock_info = os.fstat(fd)
-            def acquire(conn):
-                with conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    return acquire_send_fence(conn, ledger, claim, (lock_info.st_dev, lock_info.st_ino))
-            if not await self.store.submit(acquire):
-                raise VerbError("thread_public_append_stale_lead", "Thread input changed before submission", phase="not_started")
-            async def arm():
-                def write(conn):
+            with dispatch_barrier(self.store.path) as directory:
+                lock_info = os.fstat(fd)
+                def acquire(conn):
                     with conn:
                         conn.execute("BEGIN IMMEDIATE")
-                        arm_receiver(conn, claim, receipt_id)
-                await self.store.submit(write, settle_on_cancel=True)
-
-            released = False
-            async def release():
-                nonlocal released
-                if released:
-                    return
-                def write(conn):
-                    with conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        return release_send_fence(conn, claim)
-                released = await asyncio.shield(self.store.submit(write, settle_on_cancel=True))
-            token = _PUBLIC_RECEIVER.set((arm, release))
-            try:
-                yield
-                await release()
-            finally:
-                _PUBLIC_RECEIVER.reset(token)
-                if not released:
+                        return acquire_send_fence(conn, ledger, claim, (lock_info.st_dev, lock_info.st_ino), directory)
+                try:
+                    acquired = await self.store.submit(acquire, settle_on_cancel=True)
+                except asyncio.CancelledError:
                     ledger.schedule_public_fence_recovery()
+                    raise
+                if not acquired:
+                    raise VerbError("thread_public_append_stale_lead", "Thread input changed before submission", phase="not_started")
+                async def arm():
+                    def write(conn):
+                        with conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            arm_receiver(conn, claim, receipt_id)
+                    await self.store.submit(write, settle_on_cancel=True)
+
+                released = False
+                async def release():
+                    nonlocal released
+                    if released:
+                        return
+                    def write(conn):
+                        with conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            return release_send_fence(conn, claim)
+                    released = await asyncio.shield(self.store.submit(write, settle_on_cancel=True))
+                try:
+                    yield _PublicReceiver(arm, release)
+                    await release()
+                finally:
+                    if not released:
+                        ledger.schedule_public_fence_recovery()
 
     async def submit_context_compact(
         self, stream_id: str, command: str, *, expected_generation: str,
@@ -2468,29 +2477,26 @@ class Comms:
             watermark = (int(persisted.get("proof_watermark") or 0)
                          if persisted.get("proof_watermark_state") == "reachable"
                          else await self._submission_watermark(target))
+
+        async def submit_once(on_enter=None):
+            if plan.receiver is not None:
+                await plan.receiver.arm()
+            options = {"on_enter": on_enter} if on_enter is not None else {}
+            result = await measure("paste_ms", tmux.paste, name, plan.wire_text, **options)
+            if plan.receiver is not None:
+                await plan.receiver.release()
+            return result
+
         if plan.use_transcript_proof:
-            async def public_paste(on_enter):
-                receiver = _PUBLIC_RECEIVER.get()
-                if receiver is not None:
-                    await receiver[0]()
-                result = await measure("paste_ms", tmux.paste, name, plan.wire_text, on_enter=on_enter)
-                if receiver is not None:
-                    await receiver[1]()
-                return result
             confirmed, pane_mode_reason, plan.queued_proof = await self._transcript_submit(
                 target, plan.wire_text, getattr(timing, "started", None),
-                public_paste,
+                submit_once,
                 input_guard(claim=True, recovery_verb="send"),
                 lambda proof: measure("proof_poll_ms", self._submission_evidence, tmux, name, plan.wire_text,
                                       provider, stream_id=target, watermark=watermark, transcript=proof))
             return confirmed, 1, provider, None if confirmed else pane_mode_reason
-        receiver = _PUBLIC_RECEIVER.get()
         async with input_guard(claim=True, recovery_verb="send"):
-            if receiver is not None:
-                await receiver[0]()
-            pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
-        if receiver is not None:
-            await receiver[1]()
+            pane_mode_reason = await submit_once()
         confirmed = await measure("proof_poll_ms", self._submission_evidence,
             tmux, name, plan.wire_text, provider, baseline=before,
             stream_id=target, watermark=watermark,
@@ -2661,7 +2667,8 @@ class Comms:
             binding_gate = (self.store.front_desk_fence()
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
-            async with binding_gate, lifecycle, self._pane_input_lock(target), self._public_input_fence(public, receipt_id):
+            async with binding_gate, lifecycle, self._pane_input_lock(target), self._public_input_fence(public, receipt_id) as receiver:
+                plan.receiver = receiver
                 if public is not None:
                     from thread_public_append import delivery_allowed
                     ledger = getattr(self, "thread_public_ledger", None)
@@ -2826,7 +2833,7 @@ class Comms:
             # Echo and queue observations can precede consumption. Only a
             # unique, generation-bound application event settles this input.
             from thread_public_append import receiver_ack
-            occurrence = await self.store.read_feature(lambda conn: receiver_ack(conn, public, receipt_id))
+            occurrence = await self.store.read_feature(lambda conn: receiver_ack(conn, public, receipt_id), slow=True)
             if occurrence is None:
                 return await self._send_result(
                     plan, request_id=request_id, receipt_id=receipt_id,

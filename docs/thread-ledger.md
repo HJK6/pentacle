@@ -81,6 +81,23 @@ already have reached the lead. Keep it pending. Only a correlated `reply`
 identifies the answer by `stream_id` and `event_id`. If `source_missing`
 is true, show that the answer is unavailable.
 
+#### Interrupted delivery
+
+An interrupted submission can leave a draft in the receiver. A transport
+return, queue observation, terminal echo or elapsed timeout cannot clear it.
+The service holds further input to that destination across restarts until it
+can match a unique native user event to the exact request, physical receipt,
+lead generation and input. A matching late event can settle the original
+request without a resend. A combined or ambiguous event cannot.
+
+The eligibility check and physical submission share one protected interval.
+Once dispatch stops, global filing and kind settings remain usable. Other
+leads can receive messages while one destination awaits evidence. Loss of
+the original request lock preserves the destination hold. In that case a
+separate exclusive check on the original store directory can restore global
+settings only. If evidence never arrives, the destination stays unavailable.
+Do not rekey the request, clear a pending draft or delete lock files.
+
 ### Start a private conversation
 
 These authenticated daemon operations use the prefix `thread_ledger.thread.`.
