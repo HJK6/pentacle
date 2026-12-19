@@ -253,6 +253,16 @@ async def return_due(composite):
     if not ledger or not ledger.available:
         return
     stream = ledger.composite_stream
+    import thread_lifecycle
+
+    # Reopening is the durable return on the original timeline. Never copy the reason into the desk.
+    def resume(conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            thread_lifecycle.due(conn, stream)
+
+    if await ledger.store.read_feature(lambda conn: bool(thread_lifecycle.due_returns(conn, stream))):
+        await ledger.write(resume)
     messages = await ledger.store.read_feature(lambda conn: [row[0] for row in conn.execute(
         f"SELECT d.message_id {_OPEN} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
     for message in messages:

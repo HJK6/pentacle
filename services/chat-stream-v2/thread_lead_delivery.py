@@ -95,14 +95,23 @@ def admit(conn, stream_id, message_id, thread_id, now, *, classified=False, stor
     lead = leads.current_lead(conn, thread_id)
     if lead is None:
         return record("no_lead")
+    # A native final must only answer its own private turn. Desk follow-ups
+    # retain their single tagged publication without inserting another input.
+    from thread_direct import audience
+    if audience(conn, thread_id):
+        return record("private_lead")
     if not leads.seat_active(conn, **lead):
         return record("lead_not_live")
     if _member_finalized_conn(conn, stream_id, message_id):
         return record("already_answered")
     subject = ("operator_message", stream_id, message_id)
     seat = lead["stream_id"], lead["generation"]
-    if not _resolve(conn, subject, thread_id, seat):
+    decisions = _resolve(conn, subject, thread_id, seat)
+    if not decisions:
         return record("no_row")
+    # A deferred or suppressed copy cannot carry an immediate reply obligation.
+    if any(row.timing != "immediate" for row in decisions):
+        return record("unsupported_timing")
     if tags.setting(conn, tags.LEAD_MODE) != "on":
         return record("observe_only")
 

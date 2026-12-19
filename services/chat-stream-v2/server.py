@@ -19,6 +19,7 @@ from `serve_forever()` so the ordering is enforceable, not aspirational.
 
 from __future__ import annotations
 
+from session_names import is_direct_stream
 import store_host_transfer as host_transfer
 import qa_dispatch
 import desk_stamp
@@ -478,6 +479,7 @@ class ServerHooks:
     on_token_checked: Callable[..., None] = _ignore
     on_spawn_unfrozen: Callable[[], Awaitable[None]] = _ignore_async
     on_assistant_rebound: Callable[[Any], None] = _ignore
+    direct_access: Callable[..., bool] | None = None
     resolve_named_contact: Callable[[str, str, Any], Awaitable[str]] | None = None
 
 
@@ -3550,6 +3552,8 @@ class Server:
     ) -> bool:
         if session is None:
             return True
+        if is_direct_stream(session.get("stream_id") or f"{session.get('host')}:{session.get('session_name')}"):
+            return False
         if (
             str(session.get("provider") or "") == "composite"
             and self._composite_for(session.get("stream_id")) is not None
@@ -3571,6 +3575,8 @@ class Server:
         include_assistant_composite: bool = False,
         *, project_visibility: bool = False,
     ) -> bool:
+        if is_direct_stream(stream_id):
+            return False
         session = self.sessions.get(stream_id) if self.sessions is not None and stream_id else None
         if project_visibility and session is not None:
             session = self._project_assistant_composite_session(session)
@@ -3772,6 +3778,17 @@ class Server:
     ) -> dict[str, Any] | None:
         if websocket in self._operator_rejected or websocket in self._contact_proof_clients:
             return None
+        if frame_type == "notification":
+            notification = payload.get("notification") or {}
+            if ("_thread_direct_audience" in notification
+                    or is_direct_stream((notification.get("question") or {}).get("producer_stream_id"))):
+                owner = notification.get("_thread_direct_audience")
+                trust = self._connection_trust.get(websocket)
+                if (not owner or not self._operator_authenticated(websocket) or websocket in self._client_authenticated_streams
+                        or trust is None or owner != f"operator:{trust.credential_id}"):
+                    return None
+                payload = {**payload, "notification": {k: v for k, v in notification.items()
+                                                            if k != "_thread_direct_audience"}}
         if not (self._is_loopback_client(websocket)
                 or self._operator_authenticated(websocket)
                 or websocket in self._client_authenticated_streams):
@@ -3798,7 +3815,8 @@ class Server:
             sessions = payload.get("sessions") if isinstance(payload.get("sessions"), list) else []
             return {
                 **payload,
-                "sessions": [self._dot_project_session(s) for s in sessions if isinstance(s, dict)],
+                "sessions": [self._dot_project_session(s) for s in sessions if isinstance(s, dict)
+                             and not is_direct_stream(s.get("stream_id"))],
             }
         # Stream-scoped credential (Cosmo): every outbound frame is filtered to the
         # one scope stream; a revoked scoped connection receives nothing.
@@ -4268,7 +4286,7 @@ class Server:
             "error_reporting_credential_id": (msg.get("_auth_context") or {}).get("credential_id") if self.error_alerts is not None and self._operator_authenticated(websocket) and not (msg.get("_auth_context") or {}).get("token_verified") else None,
             "sessions": snapshot_sessions,
             "notifications": (await self.notify.snapshot_notifications(
-                summary=(events_mode == "summary"),
+                summary=(events_mode == "summary"), auth=msg.get("_auth_context") or {},
             ) if self.notify else []) + (
                 # Only a verified operator can receive a consent projection.
                 await self._consent_notifications_for_msg(msg)
@@ -4414,6 +4432,7 @@ class Server:
         """
         host, name = await self.sessions.resolve(msg)
         stream_id = f"{host}:{name}"
+        await self._require_direct_native_access(stream_id, msg.get("_auth_context") or {})
         # An explicit inspect is an administrative, named lookup.  The hello
         # subscription narrows presentation streams (snapshot/list/events), but
         # must not rewrite a known live id to `unknown_session` here.
@@ -4534,6 +4553,13 @@ class Server:
         return await self.store.model_routing.settings(msg, self.operator_credential_registry)
 
     async def _on_spawn(self, msg: dict[str, Any]) -> dict[str, Any]:
+        identity = f"{msg.get('host') or self.local_host}:{msg.get('session_name') or ''}"
+        if is_direct_stream(identity) and not msg.get("_thread_direct_spawn"):
+            raise VerbError("thread_direct_unauthorized", "Use the direct thread start operation")
+        if (msg.get("handoff") or msg.get("resume_session_id")) and any(is_direct_stream(stream) for stream in (
+                (msg.get("_auth_context") or {}).get("stream_id"), msg.get("handoff_from_stream_id"),
+                msg.get("parent_stream_id"))):
+            raise VerbError("thread_direct_unauthorized", "Use direct thread recovery to replace its lead")
         from provider_accounts import AccountError, reject_overrides
         try:
             reject_overrides(msg, allow_account=True)
@@ -4792,6 +4818,8 @@ class Server:
             return await self._alias_tell(msg)
         host, name = await self.sessions.resolve(msg)
         target_stream_id = f"{host}:{name}"
+        if is_direct_stream(target_stream_id):
+            raise VerbError("thread_direct_unauthorized", "Use the direct thread input operation")
         composite = self._composite_for(target_stream_id)
         if composite is not None:
             return await self._composite_tell(composite, target_stream_id, msg)
@@ -5126,6 +5154,8 @@ class Server:
             return await self._alias_send(msg)
         host, name = await self.sessions.resolve(msg)
         stream_id = f"{host}:{name}"
+        if is_direct_stream(stream_id):
+            raise VerbError("thread_direct_unauthorized", "Use the direct thread input operation")
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         composite = self._composite_for(stream_id)
         if composite is not None:
@@ -6215,6 +6245,14 @@ class Server:
                 "operator": True, "text_sha256": hashlib.sha256(row["body"].encode("utf-8")).hexdigest(),
                 "created_at": row.get("created_at")}
 
+    async def _require_direct_native_access(self, stream_id, auth):
+        if not is_direct_stream(stream_id):
+            return False
+        check = self.hooks.direct_access
+        if check is None or self.store is None or not await self.store.read_feature(lambda conn: check(conn, stream_id, auth)):
+            raise VerbError("thread_direct_unauthorized", "Private thread history requires its audience")
+        return True
+
     async def _on_send_receipt_get(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Read the one highest-rowid durable receipt visible to this client."""
         target = str(msg.get("to_stream_id") or "").strip()
@@ -6230,8 +6268,9 @@ class Server:
             owner = await self.store.scoped_owner(kind="request", key=request_id)
             if owner != str(auth.get("credential_id") or ""):
                 raise VerbError(SCOPE_DENIED_CODE, "scoped credential may read only its own request ids")
+        private = await self._require_direct_native_access(target, auth)
         include_subagents, opened_by_host_ids, _excluded, _events_mode = self._subscription_for_message(msg)
-        if not self._stream_is_visible_to_client(
+        if not private and not self._stream_is_visible_to_client(
             target, include_subagents, opened_by_host_ids,
             self._assistant_composite_capable_for_message(msg),
         ):
@@ -6297,6 +6336,7 @@ class Server:
         host, name = await self.sessions.resolve(msg)
         stream_id = f"{host}:{name}"
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        private = await self._require_direct_native_access(stream_id, auth)
         if auth.get("scoped_principal") and stream_id != auth.get("scope_stream"):
             raise VerbError(SCOPE_DENIED_CODE, "scoped credential may read only its own stream")
         history_generation = msg.get("generation")
@@ -6311,7 +6351,7 @@ class Server:
             if not recovered_history and not await self._work_lane_history_readable(msg, stream_id, auth):
                 raise VerbError("unknown_session", "Unknown transcript generation")
         include_subagents, opened_by_host_ids, _excluded, _events_mode = self._subscription_for_message(msg)
-        if not self._stream_is_visible_to_client(
+        if not private and not self._stream_is_visible_to_client(
             stream_id, include_subagents, opened_by_host_ids,
             self._assistant_composite_capable_for_message(msg),
         ) and not recovered_history and not await self._work_lane_history_readable(msg, stream_id, auth):

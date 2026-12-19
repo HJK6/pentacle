@@ -45,9 +45,9 @@ tagged message starts the conversation, even if you opened the thread later.
 The `thread_event` entries have fixed membership. The tag commands refuse
 them and the audit excludes them from `never_tagged`.
 
-Park an open thread, finish an open or parked thread, or reopen a parked or
+With legacy commands, park an open thread, finish an open or parked thread, or reopen a parked or
 finished thread. Parking a finished thread returns `thread_transition_invalid`.
-Titles take one nonblank line. You can rename a thread in any state. Repeating
+Titles take one nonblank line. You can rename an ordinary thread in any state. Repeating
 the current state or title adds no event. The registry uses `v2_threads` for
 identity and `v2_thread_events` for history. The latest state change and the
 latest title are read independently by event sequence. Events from newer
@@ -61,6 +61,94 @@ On unanswered inputs in the assistant's pass, tag corrections and
 `assistant classify --correct` can keep or remove existing thread tags. A removed tag cannot be added back
 while disabled. Already classified replies, retries and deferred filing can
 finish. Add `thread` back to read the retained history.
+
+### Start a private conversation
+
+These authenticated daemon operations use the prefix `thread_ledger.thread.`.
+They require the `thread` tag kind. The operator controls
+`thread.evolution.writes`, which defaults to `off`. Enabling it admits new
+private starts, filing and versioned cleanup. Keep it off during rollout
+until clients support recovery and cleanup.
+
+1. On confirmation, save the draft with its unique request ID in the
+   original operator's private storage. Send `direct.start` with
+   `confirmed: true`, `request_id`, `host`, `provider` and `input`.
+   Include `model` and `effort` only when selected. Cancelling before
+   confirmation sends nothing. Choose a configured host and a Codex or
+   Claude session. Only those transports supply the native final reply
+   evidence used to settle a direct turn.
+2. Retry an uncertain result with the same ID and original fields, even
+   after reconnect. The daemon reserves the host and resolved launch tuple
+   before spawning. A changed request fails. A missing lead can mean the
+   original launch is still starting. Keep the same ID until resolved.
+3. Use `direct.show` with `thread_id` for the first-message title, native
+   input and answer references, delivery attempts and question status.
+   Only the original operator can read this view. Shared listings show
+   “Private thread”. A direct reply stays in its native conversation.
+   A follow-up sent through the assistant can still appear on both
+   timelines through one tagged publication.
+4. Use `direct.send` with the thread ID, a fresh request ID, `input` and
+   the observed `expected_lead` object. After a return with no lead, pass
+   an explicit null to launch on the next message. To recover a pending
+   turn after lead loss, use `direct.recover` with its original request ID,
+   the thread ID and the observed lead. Supply the original input if the
+   first receipt is missing. If the last turn is settled but its lead
+   closed, send the next message with the last observed binding. The
+   daemon checks that binding before replacing the lead. Retry with the
+   original addressed thread ID and key even after a merge or undo.
+   Resolve outstanding questions and let the producer consume any answer
+   before replacing or releasing it.
+5. If the asking lead closed before receiving an answer, check the
+   notification. Only a failed delivery with reason
+   `question_producer_gone` and no attempted input can move. To authorize
+   the replacement to receive those answers, include their question IDs in
+   `recover_answers` on `direct.recover` or the next `direct.send` for a
+   settled turn. Include all outstanding answers and retry with the same
+   list. The original question keeps its source. The same notice waits for
+   the replacement's confirmed input before delivery. An open question
+   or uncertain delivery still blocks replacement.
+
+### File, defer and consolidate
+
+Request `show` with `include_context: true` for filing, question references
+and the current revision. Use `file` with `thread_id`, `expected_filing`
+(the last filing sequence, initially zero), `home_lane`, optional
+`linked_lanes` and `goal`. The home lane supplies the color. A null home
+clears filing. An operator override prevents later automatic changes.
+A question tag can reference an existing `input_id`, `prior_question_id`
+and `change_id` on the same thread through its `context` object.
+For a private question, use the input key from the attempt delivered to
+the asking lead. The original operator can see the native input reference
+on the corresponding question in `direct.show`. The survivor includes
+linked question history until the merge is undone.
+
+For cleanup, send `thread_id`, `expected_revision`, a unique `request_id`
+and a reason. Read again if activity has changed the revision. The
+operator can decide directly. For an ordinary thread the bound desk can
+use `proposal` with the full action name (such as `thread.retire`) and
+`ruling_id`, ask the returned question unchanged and supply the approved
+ruling with that exact decision. A pending reply, commitment or question
+that would lose its lead blocks cleanup.
+
+- `defer` or `park` needs a `due_at` date or an observable `return_event`
+  with another thread's ID and `state: "finished"`. Use a check date for
+  other events. The maintenance pass reopens the same thread once.
+  Rescheduling, reopening or retiring cancels the earlier return.
+- `finish` requires `evidence`. Use `retire` for work that has been
+  dropped or superseded. Parking and finishing release the lead.
+  `reopen` restores the timeline without sending a message.
+- `merge.preview` takes the source thread ID and `survivor_id`. Check
+  both revisions and the references before sending `merge` with those
+  IDs, `expected_revision` and `expected_survivor_revision`. Only
+  compatible audiences can merge. Old links resolve through the survivor.
+  `merge.undo` takes fresh revisions and retains later activity there.
+- `review` lists possible duplicates, settled exchanges, overdue promises
+  and due returns. Reading it neither changes state nor schedules work.
+
+To pause new starts and cleanup, set `thread.evolution.writes` to `off`
+and leave the tag kind enabled. Existing histories, outstanding reply
+recovery and scheduled returns remain available. Untouched legacy threads
+retain their original commands when the switch is off.
 
 ### Start a new idea with a planner
 

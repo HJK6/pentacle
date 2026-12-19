@@ -1,0 +1,8 @@
+{
+  "type": "thread_ledger.thread.direct.start",
+  "confirmed": true,
+  "request_id": "start-one",
+  "host": "localhost",
+  "provider": "claude",
+  "input": "Private input marker 7g0q"
+}
