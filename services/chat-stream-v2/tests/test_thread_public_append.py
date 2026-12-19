@@ -201,6 +201,13 @@ def test_legacy_verifier_requires_backed_unshared_public_sources():
     conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (1,'begin','bart','{}',?,'2026-01-01T00:00:00Z','ok')", (pair,))
     conn.execute("INSERT INTO v2_assistant_rebind_audit VALUES (2,'end','bart',?,'{}','2026-01-03T00:00:00Z','ok')", (pair,))
     assert verify(conn, "bart:assistant", "bart", "thr-one")["sequence"] == 1
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("DELETE FROM v2_thread_tags")
+    with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
+        verify(conn, "bart:assistant", "bart", "thr-one")
+    conn.rollback()
+    assert verify(conn, "bart:assistant", "bart", "thr-one")["sequence"] == 1
     conn.execute("UPDATE v2_assistant_composite_routes SET operator_origin='unknown'")
     with pytest.raises(ValueError, match="thread_origin_evidence_invalid"):
         verify(conn, "bart:assistant", "bart", "thr-one")

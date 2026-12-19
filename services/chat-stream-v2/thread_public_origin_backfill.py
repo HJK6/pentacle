@@ -84,8 +84,11 @@ def verify(conn, stream, binding_name, identity):
         if conn.execute("""SELECT 1 FROM v2_thread_lifecycle_events l JOIN v2_thread_events e USING(sequence)
             WHERE e.thread_id=? OR l.survivor_id=? LIMIT 1""", (identity, identity)).fetchone():
             raise denied
-        for tag in conn.execute("""SELECT subject_kind,subject_stream,subject_id FROM v2_thread_tags
-            WHERE target_kind='thread' AND target_id=?""", (identity,)):
+        subjects = conn.execute("""SELECT subject_kind,subject_stream,subject_id FROM v2_thread_tags
+            WHERE target_kind='thread' AND target_id=?""", (identity,)).fetchall()
+        if not any(tag["subject_kind"] == "operator_message" for tag in subjects):
+            raise denied
+        for tag in subjects:
             kind, source, key = tuple(tag)
             if source != stream or kind not in {"operator_message", "publication"}:
                 raise denied
