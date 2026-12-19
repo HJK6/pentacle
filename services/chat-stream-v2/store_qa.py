@@ -768,6 +768,8 @@ class QaStoreMixin:
                 if existing_reviewer and (governed or governed_prior or "routing" in routing_message):
                     audit = dict(revision=state["revision"], role="qa", spec_id=spec, surface=surface,
                                  cycle=cycle, stream_id=reviewer, generation=generation, msg_id=msg_id,
+                                 actual=dict(provider=target.get("provider"), model=target.get("effective_model"),
+                                             effort=target.get("effective_effort")),
                                  caller_stream_id=actor or None, caller_generation=actor_generation or None)
                     # An already admitted, candidate-bound retry remains readable
                     # after rollback. Never interpret new intent as a legacy send.

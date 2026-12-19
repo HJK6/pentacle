@@ -304,13 +304,23 @@ async def test_real_qa_send_rechecks_the_actual_producer_set():
             owner["stream_id"], extra["stream_id"]}
         assert len(pane.pastes) == 1
         await assign(store, sessions, comms, "second-provider", provider="claude")
-        await reviewer_tuple(store, "qa2", **pair)
+        # Deliberately differ from the preferred effort and change it again
+        # before lookup. The refusal must describe the reviewer at admission.
+        await reviewer_tuple(store, "qa2", model=pair["model"], effort="high")
+        target = await store.fetch_session(HOST, "qa2")
         with pytest.raises(VerbError) as err:
             await comms.send(send_msg("qa2", routing=intent(owner, candidate="d"*40)))
         assert err.value.code == "routing_qa_separation_required"
-        refusal = (await call(ctl, "decision", decision_id=err.value.extra["decision_id"]))["decision"]
+        await reviewer_tuple(store, "qa2", **pair)
+        key = err.value.extra["decision_id"]
+        refusal = (await call(ctl, "decision", decision_id=key))["decision"]
+        assert refusal["decision_id"] == key != result["model_routing"]["decision_id"]
         assert refusal["outcome"] == "refused" and refusal["error_code"] == err.value.code
-        assert refusal["stream_id"].endswith(":qa2") and refusal["revision"] == 1
+        assert refusal["stream_id"] == target["stream_id"] and refusal["revision"] == 1
+        assert refusal["generation"] == target["session_generation"]
+        assert refusal["actual"] == dict(provider=target["provider"], model=target["effective_model"],
+                                         effort=target["effective_effort"])
+        assert "receipt_id" not in refusal and "delivery" not in refusal
         assert await call(ctl, "decision", decision_id=result["model_routing"]["decision_id"]) == decision
         assert len(pane.pastes) == 1
     finally:
