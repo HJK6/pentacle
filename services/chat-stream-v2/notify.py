@@ -469,6 +469,7 @@ class Notify:
         self._assistant_binding = assistant_binding
         self._lane_rulings = lane_rulings
         self._assistant_stream_id = str(assistant_stream_id or "")
+        self._transfer_recovery_after = 0
         self._answer_recovery_after = ""
         #: QuestionGuard (question_guard.py), wired by main; None leaves answers unguarded.
         self.question_guard: Any = None
@@ -878,8 +879,13 @@ class Notify:
         record = await self._db.call("get_notification", nid)
         if not record or await self._owned_answer(record) is None:
             return
-        await self._db.call("consume_answered_agent_question_for_notification", nid)
+        question = await self._db.call("consume_answered_agent_question_for_notification", nid)
         await self._db.call("update_delivery_status", nid, status="delivered", reason="", next_action="")
+        from thread_direct import reserved_name
+        if (self.thread_ledger and question and question["state"] == "consumed"
+                and reserved_name(row["recipient_stream_id"])):
+            from thread_direct_answers import acknowledge
+            await self.thread_ledger.write(lambda conn: acknowledge(conn, row["notice_id"], row["recipient_stream_id"]))
         log.info("answer delivery confirmed nid=%s", nid,
                  extra={"subsystem": "notify", "bug_ref": "notification_answer_disconnect_delivery_2026_09"})
         await self._broadcast_notification_by_id(nid)
@@ -943,6 +949,16 @@ class Notify:
     async def _recover_owned_answers(self) -> None:
         if self._outbound is None:
             return
+        # A failed private answer can have a completed replacement notice after
+        # a crash. Recover by its durable ID independently of the tell history.
+        if self.thread_ledger:
+            from thread_direct_answers import completed
+            batch = await self.thread_ledger.write(lambda conn: completed(
+                conn, self._transfer_recovery_after, ANSWERED_QUESTION_RECOVERY_LIMIT))
+            for row in batch:
+                await self._answer_delivered(row)
+            self._transfer_recovery_after = (batch[-1]["transfer_row"]
+                if len(batch) == ANSWERED_QUESTION_RECOVERY_LIMIT else 0)
         records = await self._db.call("list_v2_answer_deliveries", after=self._answer_recovery_after)
         for record in records:
             await self._queue_answer(record)

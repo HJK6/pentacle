@@ -1,7 +1,7 @@
 """A lost private producer can pass on a definitively unsent answer exactly once."""
 import pytest
 
-from notify import Notify
+from notify import ANSWERED_QUESTION_RECOVERY_LIMIT, ANSWER_TELL_ID_PREFIX, Notify
 from outbound_notices import OutboundNoticeQueue
 from sessions import VerbError
 from test_assistant_composite_addressing import _run
@@ -14,8 +14,8 @@ from test_thread_evolution import decide
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
 
-@pytest.mark.parametrize("action", ["recover", "send"])
-def test_operator_recovers_an_unsent_answer_after_terminal_loss(tmp_path, monkeypatch, action):
+@pytest.mark.parametrize("action,cut", [("send", None), ("recover", None), ("recover", "queue"), ("send", "status")])
+def test_operator_recovers_an_unsent_answer_after_terminal_loss(tmp_path, monkeypatch, action, cut):
     async def body(h):
         _, start = await begin(h, monkeypatch)
         lead, tid = start["lead"], start["thread_id"]
@@ -85,10 +85,49 @@ def test_operator_recovers_an_unsent_answer_after_terminal_loss(tmp_path, monkey
             await native_event(h, resumed["lead"]["stream_id"], "Done", "assistant", "resumed-final")
             with pytest.raises(ValueError, match="thread_question_pending"):
                 await decide(h, "finish", tid, "too-soon", evidence="Confirmed")
-            assert await queue.drain_once(force=True) == 1
+            if cut is None:
+                assert await queue.drain_once(force=True) == 1
+            else:
+                async def interrupted_completion(*args, **kwargs):
+                    raise ConnectionError("completion interrupted")
+
+                if cut == "queue":
+                    for i in range(ANSWERED_QUESTION_RECOVERY_LIMIT):
+                        key = ANSWER_TELL_ID_PREFIX + "older-" + str(i)
+                        proof = {"tell_id": key, "delivery_status": "delivered"}
+                        await h.store.put_tell_delivery(key, {"reply": proof, "delivery": proof})
+                    monkeypatch.setitem(queue._delivered_callbacks, "notification_answer", interrupted_completion)
+                else:
+                    original_call = notify._db.call
+
+                    async def before_status(method, *args, **kwargs):
+                        if method == "update_delivery_status" and kwargs.get("status") == "delivered":
+                            await interrupted_completion()
+                        return await original_call(method, *args, **kwargs)
+
+                    monkeypatch.setattr(notify._db, "call", before_status)
+                with pytest.raises(ConnectionError, match="completion interrupted"):
+                    await queue.drain_once(force=True)
+                tell = await h.store.get_tell_delivery(ANSWER_TELL_ID_PREFIX + nid)
+                assert tell["reply"]["delivery_status"] == "delivered"
+                if cut == "queue":
+                    seen = await h.store.list_delivered_tell_ids(
+                        prefix=ANSWER_TELL_ID_PREFIX, limit=ANSWERED_QUESTION_RECOVERY_LIMIT)
+                    assert len(seen) == ANSWERED_QUESTION_RECOVERY_LIMIT and ANSWER_TELL_ID_PREFIX + nid not in seen
+                await notify.stop()
+                queue = OutboundNoticeQueue(h.store, h.comms)
+                notify = Notify(h.ledger.questions_path, comms=h.comms, sessions=h.sessions,
+                                notice_store=h.store, outbound=queue)
+                notify.thread_ledger = h.ledger
+                await notify.start()
+                await notify.recover_once()
+                await direct(h, action, args)
             assert await queue.drain_once(force=True) == 0
             assert (await notify._db.call("get_agent_question", "q-original"))["state"] == "consumed"
             assert (await notify._db.call("get_notification", nid))["resolution"]["delivery_status"] == "delivered"
+            pending = await h.store.read_feature(lambda c: c.execute(
+                "SELECT acknowledged FROM v2_thread_direct_answers WHERE notification_id=?", (nid,)).fetchone())
+            assert pending["acknowledged"] == 1
             answers = [(name, text) for name, text in h.tmux.inputs if nid in text]
             assert len(answers) == 1 and answers[0][0] == resumed["lead"]["stream_id"].split(":")[1]
             assert "answer=yes" in answers[0][1]
