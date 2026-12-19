@@ -46,14 +46,17 @@ def test_reservation_is_immutable_and_rejects_stale_lead(tmp_path):
                 return thread_public_append.reserve(conn, ledger, value, OPERATOR, is_standing=lambda _c, _i: False)
 
         original = await h.store.submit(lambda conn: reserve(conn, args))
-        assert await h.store.submit(lambda conn: reserve(conn, args)) == original
+        assert not original["reconcile_only"]
+        replay = await h.store.submit(lambda conn: reserve(conn, args))
+        assert replay["request_id"] == original["request_id"] and replay["reconcile_only"]
+        assert replay["state"] == "unresolved"
         with pytest.raises(ValueError, match="thread_public_append_request_conflict"):
             await h.store.submit(lambda conn: reserve(conn, {**args, "input": "Changed"}))
-        with pytest.raises(ValueError, match="thread_public_append_stale_lead"):
+        with pytest.raises(ValueError, match="thread_public_append_request_conflict"):
             await h.store.submit(lambda conn: reserve(conn, {**args, "expected_lead": None}))
         with pytest.raises(ValueError, match="thread_direct_unauthorized"):
             await h.store.submit(lambda conn: thread_public_append.reserve(conn, ledger, args, {}, is_standing=lambda _c, _i: False))
-        assert await h.store.submit(lambda conn: thread_public_append.reserve(conn, ledger, args, OPERATOR)) == original
+        assert (await h.store.submit(lambda conn: thread_public_append.reserve(conn, ledger, args, OPERATOR)))["reconcile_only"]
         with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
             await h.store.submit(lambda conn: thread_public_append.reserve(
                 conn, ledger, args, OPERATOR, is_standing=lambda _c, _i: True))
@@ -69,6 +72,47 @@ def test_reservation_is_immutable_and_rejects_stale_lead(tmp_path):
         await h.store.submit(mark_private)
         with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
             await h.store.submit(lambda conn: reserve(conn, args))
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("change", ["lead_cleared", "parked", "filing_paused", "lead_restarted"])
+def test_interrupted_reservation_reconciles_without_resend_after_state_change(tmp_path, change):
+    import thread_public_append
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Ordinary"))["thread_id"]
+        view = await command(h, "lead.set", identity, stream=SEAT_B)
+        args = {"thread_id": identity, "request_id": "interrupted", "expected_lead": view["lead"], "input": "Follow up"}
+
+        def reserve(conn, value, auth=OPERATOR):
+            with conn:
+                return thread_public_append.reserve(conn, ledger, value, auth)
+
+        await h.store.submit(lambda c: reserve(c, args))
+        if change == "lead_cleared":
+            await command(h, "lead.clear", identity)
+        elif change == "parked":
+            await command(h, "park", identity, request_id="park", reason="Pause",
+                          expected_revision=view["revision"], due_at="2099-01-01T00:00:00Z")
+        elif change == "filing_paused":
+            await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        else:
+            def replace_generation(conn):
+                with conn:
+                    conn.execute("UPDATE v2_session_generations SET generation=? WHERE host || ':' || session_name=?",
+                                 ("replacement-generation", SEAT_B))
+            await h.store.submit(replace_generation)
+        replay = await h.store.submit(lambda c: reserve(c, args))
+        assert replay["reconcile_only"] and replay["state"] == "unresolved"
+        assert h.inputs_at(SEAT_B) == 0
+        with pytest.raises(ValueError):
+            await h.store.submit(lambda c: reserve(c, {**args, "request_id": "new-input"}))
+        with pytest.raises(ValueError):
+            await h.store.submit(lambda c: reserve(c, args, {"operator_authenticated": True, "operator_principal": "operator:other"}))
 
     _run(tmp_path, journey, front_desk=True)
 
