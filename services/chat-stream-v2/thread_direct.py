@@ -32,6 +32,10 @@ def initialize(conn):
         request_id TEXT NOT NULL, input_digest TEXT NOT NULL,
         reply_event_id INTEGER, reply_stream_id TEXT, UNIQUE(thread_id, request_id),
         CHECK((reply_event_id IS NULL) = (reply_stream_id IS NULL)))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_direct_send_keys (
+        addressed_thread_id TEXT NOT NULL REFERENCES v2_thread_direct_starts(thread_id),
+        request_id TEXT NOT NULL, turn_id INTEGER UNIQUE NOT NULL REFERENCES v2_thread_direct_turns(turn_id),
+        PRIMARY KEY(addressed_thread_id, request_id))""")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_direct_attempts (
         attempt_id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES v2_thread_direct_turns(turn_id),
         stream_id TEXT NOT NULL, generation TEXT, send_key TEXT UNIQUE NOT NULL, spawn_key TEXT UNIQUE,
@@ -303,10 +307,17 @@ def _reserve_start(conn, ledger, args, actor, body):
         # A completed reservation is replayable even after a move or archival.
         return existing, turn, _attempts(conn, turn["turn_id"])[0]
     registry.require_evolution(conn)
+    server = ledger.server
+    hosts = getattr(server.spawnctl, "hosts", None)
+    if host != server.local_host and (hosts is None or not hosts.known(host)):
+        raise ValueError("unsupported_host")
     try:
         launch = resolve_fresh_spawn(**intent)
     except SpawnProfileError as exc:
         raise ValueError(exc.code) from exc
+    # Only these native transcript transports can prove a final in _answer.
+    if launch["provider"] not in {"claude", "codex"}:
+        raise ValueError("thread_direct_provider_unsupported")
     launch = {**launch, "host": host}
     start_key = "direct-" + uuid.uuid4().hex
     opened = registry.request(conn, ledger.composite_stream, "thread.open",
@@ -324,44 +335,71 @@ def _same_binding(value, current):
         raise ValueError("thread_direct_stale_lead")
 
 
-def _reserve_send(conn, ledger, args, actor, body):
-    thread_id = args.get("thread_id")
-    _owner(conn, thread_id, actor)
-    thread_id = registry.canonical_thread_id(conn, thread_id)
-    direct = _owner(conn, thread_id, actor)
+def _turn_target(conn, args, actor, *, follow_links):
+    addressed = args.get("thread_id")
+    _owner(conn, addressed, actor)
+    key = _key(args.get("request_id"))
+    turn = conn.execute("""SELECT t.* FROM v2_thread_direct_send_keys k
+        JOIN v2_thread_direct_turns t USING(turn_id) WHERE k.addressed_thread_id=? AND k.request_id=?""",
+        (addressed, key)).fetchone()
+    if turn is not None:
+        return _owner(conn, turn["thread_id"], actor), turn
+    target = registry.canonical_thread_id(conn, addressed) if follow_links else addressed
+    # Starts and turns written before send keys were tracked remain addressable
+    # by their stored identity. An old key on a merged source is still reserved.
+    turn = conn.execute("""SELECT * FROM v2_thread_direct_turns WHERE thread_id IN (?,?) AND request_id=?
+        ORDER BY thread_id=? DESC LIMIT 1""", (addressed, target, key, addressed)).fetchone()
+    if turn is not None:
+        if follow_links and conn.execute("SELECT 1 FROM v2_thread_direct_send_keys WHERE turn_id=?",
+                                         (turn["turn_id"],)).fetchone():
+            raise ValueError("thread_direct_request_conflict")
+        target = turn["thread_id"]
+    return _owner(conn, target, actor), turn
+
+
+def _require_no_pending_questions(ledger, current):
+    # prompt.ask and both replacement paths hold the producer lifecycle lock.
+    registry.require_no_pending_questions(ledger.questions_path, current, "thread_direct_question_pending")
+
+
+def _reserve_send(conn, ledger, args, actor, body, observed):
+    direct, turn = _turn_target(conn, args, actor, follow_links=True)
+    thread_id = direct["thread_id"]
     current = leads.current_lead(conn, thread_id)
     if "expected_lead" not in args:
         raise ValueError("thread_direct_stale_lead")
-    key = _key(args.get("request_id"))
-    turn = conn.execute("SELECT * FROM v2_thread_direct_turns WHERE thread_id=? AND request_id=?", (thread_id, key)).fetchone()
     if turn is not None:
         attempt = _attempts(conn, turn["turn_id"])[-1]
         # A resumed turn may have acquired its lead before the response was lost.
         if not (attempt["spawn_key"] and args["expected_lead"] == _previous(attempt)):
             _same_binding(args["expected_lead"], current)
-        if turn["input_digest"] != _digest(body) or _binding(attempt) != current:
+        binding = _binding(attempt) or _previous(attempt)
+        if turn["input_digest"] != _digest(body) or binding != current:
             raise ValueError("thread_direct_request_conflict")
         return direct, turn, attempt
     _same_binding(args["expected_lead"], current)
-    if current and not leads.qualifies(conn, thread_id):
-        raise ValueError("thread_direct_lead_unavailable")
     settle(conn, thread_id)
     if pending(conn, thread_id):
         raise ValueError("thread_direct_reply_pending")
     if registry._show(conn, ledger.composite_stream, thread_id)["state"] != "open":
         raise ValueError("thread_transition_invalid")
-    turn = _reserve_turn(conn, thread_id, key, body)
-    if current is None:
+    launch = None
+    if current is None or not leads.seat_active(conn, **current):
         registry.require_evolution(conn)
-        return direct, turn, _new_attempt(conn, turn["turn_id"], launch=json.loads(direct["launch_json"]))
-    return direct, turn, _new_attempt(conn, turn["turn_id"], binding=current)
+        _same_binding(observed, current)
+        _require_no_pending_questions(ledger, current)
+        launch = json.loads(direct["launch_json"])
+    turn = _reserve_turn(conn, thread_id, args["request_id"], body)
+    conn.execute("INSERT INTO v2_thread_direct_send_keys VALUES (?,?,?)",
+                 (args["thread_id"], turn["request_id"], turn["turn_id"]))
+    attempt = (_new_attempt(conn, turn["turn_id"], launch=launch, previous=current) if launch
+               else _new_attempt(conn, turn["turn_id"], binding=current))
+    return direct, turn, attempt
 
 
-def _reserve_recovery(conn, ledger, args, actor):
-    thread_id = args.get("thread_id")
-    direct = _owner(conn, thread_id, actor)
-    turn = conn.execute("SELECT * FROM v2_thread_direct_turns WHERE thread_id=? AND request_id=?",
-                        (thread_id, _key(args.get("request_id")))).fetchone()
+def _reserve_recovery(conn, ledger, args, actor, observed):
+    direct, turn = _turn_target(conn, args, actor, follow_links=False)
+    thread_id = direct["thread_id"]
     if turn is None:
         raise ValueError("thread_direct_turn_not_found")
     settle(conn, thread_id)
@@ -391,9 +429,8 @@ def _reserve_recovery(conn, ledger, args, actor):
         _same_binding(_previous(latest), current)
     elif not leads.qualifies(conn, thread_id):
         _same_binding(expected, current)
-        # The old ask remains reachable through its notification. An open
-        # question needs resolution/expiry before discarding its active owner.
-        registry.require_no_pending_questions(ledger.questions_path, current, "thread_direct_question_pending")
+        _same_binding(observed, current)
+        _require_no_pending_questions(ledger, current)
         latest = _new_attempt(conn, turn["turn_id"], launch=json.loads(direct["launch_json"]), previous=current)
     elif _binding(latest) != current:
         raise ValueError("thread_direct_stale_lead")
@@ -516,14 +553,21 @@ async def request(ledger, action, args, auth):
                 raise ValueError("thread_direct_confirmation_required")
             body = _input(args.get("input"))
             direct, turn, attempt = await _write(ledger, _reserve_start, args, actor, body)
-        elif action == SEND:
-            body = _input(args.get("input"))
-            direct, turn, attempt = await _write(ledger, _reserve_send, args, actor, body)
         else:
-            current = await ledger.store.read_feature(lambda c: leads.current_lead(c, args.get("thread_id")))
+            if action == SEND:
+                body = _input(args.get("input"))
+
+            def current_target_lead(conn):
+                target, _ = _turn_target(conn, args, actor, follow_links=action == SEND)
+                return leads.current_lead(conn, target["thread_id"])
+
+            current = await ledger.store.read_feature(current_target_lead)
             lock = ledger.server.sessions._lifecycle_lock(*current["stream_id"].split(":", 1)) if current else nullcontext()
             async with lock:
-                direct, turn, attempt, body = await _write(ledger, _reserve_recovery, args, actor)
+                if action == SEND:
+                    direct, turn, attempt = await _write(ledger, _reserve_send, args, actor, body, current)
+                else:
+                    direct, turn, attempt, body = await _write(ledger, _reserve_recovery, args, actor, current)
         await _deliver(ledger, direct, turn, attempt, actor, body, auth)
         await _write(ledger, lambda conn, _: settle(conn, direct["thread_id"]))
         return await ledger.store.read_feature(lambda c: _show(c, ledger, direct["thread_id"], actor), slow=True)
