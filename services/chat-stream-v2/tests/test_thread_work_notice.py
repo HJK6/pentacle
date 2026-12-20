@@ -94,6 +94,60 @@ def test_registered_work_wakes_only_current_assignment_by_reference(tmp_path, mo
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.parametrize("resolution", ["silent", "answered", "rebound"])
+def test_delivered_work_escalates_once_if_still_unanswered(tmp_path, monkeypatch, resolution):
+    from datetime import datetime
+    import thread_work_notice
+    from test_outbound_notices import _DelayedUserProof
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await setup(h)
+        await return_due(h.composite)
+        proof = h.comms.submission_proof = _DelayedUserProof()
+        await drain(h)
+        assert not (await notices(h))[0]["delivered_at"]
+        proof.landed = True
+        await drain(h)
+        original, = await notices(h)
+        delivered = datetime.fromisoformat(original["delivered_at"]).timestamp()
+        now = delivered + 299
+        monkeypatch.setattr(thread_work_notice, "time", lambda: now)
+        await return_due(h.composite)
+        assert len(await notices(h)) == 1
+        now = delivered + 300
+        await return_due(h.composite)
+        await return_due(h.composite)
+        work, alert = await notices(h)
+        assert alert["recipient_stream_id"] == SEAT_A and "unanswered" in alert["body"]
+        assert BODY not in alert["body"] and h.thread in alert["body"] and "first" in alert["body"]
+        sequence = int(work["notice_id"].rsplit(":", 1)[1])
+        assert f"thread answer {h.thread} first --assignment-sequence {sequence}" in work["body"]
+        if resolution == "answered":
+            seat = dict(token_verified=True, stream_id=SEAT_B, session_generation=h.gen[SEAT_B])
+            ref = dict(thread_id=h.thread, original_request_id="first", assignment_sequence=sequence)
+            view = await rpc(h, "thread.read.v2", seat, request_id="read", **ref)
+            await rpc(h, "thread.answer.v2", seat, request_id="answer", **ref,
+                      dispatch_id=view["dispatch_id"], state="final", message="Done")
+        elif resolution == "rebound":
+            await bind(h, SENDER)
+        await drain(h)
+        await return_due(h.composite)
+        await drain(h)
+        assert h.inputs_at(SEAT_B) == 1
+        assert h.inputs_at(SEAT_A) == (1 if resolution == "silent" else 0)
+        assert h.inputs_at(SENDER) == (1 if resolution == "rebound" else 0)
+        assert await pending(h) == ([] if resolution == "answered" else ["first"])
+        if resolution == "silent":
+            now += 3600
+            await return_due(h.composite)
+            await drain(h)
+            assert len(await notices(h)) == 2 and h.inputs_at(SEAT_A) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_missing_lead_escalates_once_and_rebind_invalidates_unattempted_copies(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 

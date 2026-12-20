@@ -1,6 +1,10 @@
 """Wake one current assignee from durable pending work. No second dispatch queue."""
 
 import json
+from datetime import datetime
+from time import time
+
+from thread_reply_duty import UNANSWERED_AFTER_SECONDS
 
 from store_assistant_binding import _seat_conn
 from store_routing import thread_route_id
@@ -100,12 +104,23 @@ def _decision(conn, ledger, row):
                 from account_pool_control import POOL_ERRORS
                 code = metadata.get("terminal_transport_code")
                 return escalate("provider_unavailable" if code in POOL_ERRORS else "delivery_failed", sequence)
+            if previous["delivered_at"]:
+                try:
+                    delivered = datetime.fromisoformat(previous["delivered_at"]).timestamp()
+                except (TypeError, ValueError, OverflowError, OSError):
+                    return escalate("delivery_time_unavailable", sequence)
+                if time() - delivered >= UNANSWERED_AFTER_SECONDS:
+                    return escalate("unanswered", sequence)
         elif not previous["terminal_at"] and not previous["delivered_at"] and (
                 previous["lease_owner"] or metadata.get("thread_work_prepared") or conn.execute(
                     "SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (previous["tell_id"],)).fetchone()):
             return
     body = (f"Pending thread work. Check prior results before continuing any consequential action.\n"
-            f"agent-orch thread-ledger thread read {thread} {key} --assignment-sequence {sequence} --json")
+            f"agent-orch thread-ledger thread read {thread} {key} --assignment-sequence {sequence} --json\n"
+            "Use the returned dispatch_id to publish the final answer. For a temporary wake, "
+            "include --stay-active-reason only if further work requires it.\n"
+            f'agent-orch thread-ledger thread answer {thread} {key} --assignment-sequence {sequence} '
+            '--dispatch-id "$dispatch_id" --message "$answer"')
     return identity, recipient, body
 
 
