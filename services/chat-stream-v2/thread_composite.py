@@ -83,10 +83,13 @@ class ThreadSource:
     def stream(self):
         return "thread:" + self.identity
 
+    def require_sources(self, conn):
+        _sources(conn, self.ledger, self.identity)
+
     def birth(self, conn, stream):
         if stream != self.stream or not self.composite:
             raise ValueError(UNAUTHORIZED)
-        _sources(conn, self.ledger, self.identity)
+        self.require_sources(conn)
         row = conn.execute(
             """SELECT created_at FROM v2_thread_events
             WHERE thread_id=? AND operation='opened'""",
@@ -320,9 +323,10 @@ def _admission_proven(conn, record, dest):
     ):
         return False
     receipts = tags.receipt_rows(conn, dest.key, dest.stream).fetchall()
-    if len(receipts) != 1:
-        return False
-    receipt = receipts[0]
+    return len(receipts) == 1 and receipt_matches(receipts[0], record, dest)
+
+
+def receipt_matches(receipt, record, dest):
     return (
         tags.direct_receipt(receipt)
         and receipt["optimistic_id"] == dest.key
