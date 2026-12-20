@@ -183,12 +183,37 @@ async def admit(ledger, args, auth):
     return {"thread_id": identity, "request_id": key, **_response(record)}
 
 
+def guard_merge(conn, ledger, origin, target):
+    """A merge must not make existing public records unreadable on either side."""
+    sources = set(registry.thread_source_ids(conn, target)) | {origin}
+    if any(conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=?
+            AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END='thread_v2'
+            LIMIT 1""", ("thread:" + identity,)).fetchone() for identity in sources):
+        checked = composite._sources(conn, ledger, target)
+        if origin not in checked:  # preview precedes the membership change
+            composite._sources(conn, ledger, origin)
+
+
+def pending_rows(conn, sources, after, limit, *, skip_stop=False):
+    """Merge bounded index reads in USER commit order, even across linked sources."""
+    import heapq
+    from itertools import islice
+
+    guard = "AND error_code IS NOT 'thread_work_security_refused'" if skip_stop else ""
+    query = f"""SELECT stream_id,event_id,input_request_id,dispatch_id,error_code
+        FROM {tags.ROUTE_TABLE} INDEXED BY idx_thread_pending_v2
+        WHERE stream_id=? AND event_id>? AND {OUTSTANDING} {guard}
+        ORDER BY event_id LIMIT ?"""
+    cursors = [conn.execute(query, ("thread:" + source, after, limit)) for source in sources]
+    return list(islice(heapq.merge(*cursors, key=lambda row: row["event_id"]), limit))
+
+
 def read(conn, ledger, action, args, auth):
     operator(ledger, auth)
     fields = ("original_request_id",) if action == STATUS else ("limit", "after_key")
     identity, request = _fields(args, *fields)
     registry.require_enabled(conn)
-    composite._sources(conn, ledger, identity)
+    sources = composite._sources(conn, ledger, identity)
     result = {"thread_id": identity, "request_id": request}
     stream = "thread:" + identity
     if action == STATUS:
@@ -207,9 +232,7 @@ def read(conn, ledger, action, args, auth):
         raise ValueError("thread_limit_invalid")
     if "after_key" in args and (type(after) is not int or not 0 < after <= SAFE_INTEGER):
         raise ValueError("thread_after_key_invalid")
-    rows = conn.execute(f"""SELECT event_id,input_request_id,dispatch_id FROM {tags.ROUTE_TABLE}
-        WHERE stream_id=? AND event_id>? AND {OUTSTANDING}
-        ORDER BY event_id LIMIT ?""", (stream, after, limit + 1)).fetchall()
+    rows = pending_rows(conn, sources, after, limit + 1)
     pending = [{"thread_id": identity, "request_id": row["input_request_id"],
                 "dispatch_id": row["dispatch_id"], "state": "saved"} for row in rows[:limit]]
     return result | {"pending": pending, "next_key": rows[limit - 1]["event_id"] if len(rows) > limit else None}

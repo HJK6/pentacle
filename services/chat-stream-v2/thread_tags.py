@@ -541,11 +541,11 @@ def record_heartbeat_failure(conn, failure, written_at):
 
 
 def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, none_reason=None,
-              before_change=None):
+              before_change=None, preserve_source=False):
     """Apply one action inside the caller's write transaction."""
     if action not in {"add", "remove"} or (action == "remove" and target == NONE):
         raise ValueError("thread_tag_invalid")
-    if action == "add" and target[0] == "thread":
+    if action == "add" and target[0] == "thread" and not preserve_source:
         from thread_registry import canonical_thread_id
         target = ("thread", canonical_thread_id(conn, target[1]))
     live = {(row["target_kind"], row["target_id"]): row for row in conn.execute(

@@ -363,7 +363,6 @@ def test_existing_merge_link_changes_only_the_handler(tmp_path, monkeypatch):
         async with setup(h, tmp_path, monkeypatch) as (origin, notify, assets):
             await notify.prompt(ask(h, origin))
             await assets.asset(publish(h, origin))
-            await command(h, "lead.clear", origin)
             target = await opened(h, "Destination")
             assigned = await command(h, "lead.set", target, stream=SEAT_B)
             await decision(h, "merge", origin, "combine", survivor_id=target,

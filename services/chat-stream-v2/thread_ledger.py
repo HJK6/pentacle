@@ -996,12 +996,13 @@ class ThreadLedger:
                                                  questions_path=self.questions_path)
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
+                    thread_record.guard_merge(conn, self, identity, args["survivor_id"])
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,
                                                             result["thread_id"], actor, generation)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
                     pending = thread_direct_answers.pending(conn, self.questions_path, lead)
-                    if action in ("thread.lead.set", "thread.lead.clear"):
+                    if action in ("thread.lead.set", "thread.lead.clear", "thread.merge"):
                         pending = [q for q in pending if not thread_assets.follows_thread(conn, q, identity, lead)]
                     if pending:
                         raise ValueError("thread_question_pending")

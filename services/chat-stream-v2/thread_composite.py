@@ -56,7 +56,7 @@ def _response(record):
 
 
 def _sources(conn, ledger, identity):
-    native._public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
+    return native._public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
 
 
 def _ready(conn, ledger):

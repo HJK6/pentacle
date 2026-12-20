@@ -34,8 +34,9 @@ def _decision(conn, ledger, row):
     key = row["input_request_id"]
     if not tags.THREAD_ID.fullmatch(thread) or not isinstance(key, str) or not thread_direct.KEY.fullmatch(key):
         return
+    effective = thread_registry.canonical_thread_id(conn, thread)
     current = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?",
-                           (ledger.composite_stream, thread)).fetchone()
+                           (ledger.composite_stream, effective)).fetchone()
     if not current or current["state"] != "open":
         return
     token = thread_route_id(key).removeprefix("thread-route-") + ":"
@@ -45,11 +46,11 @@ def _decision(conn, ledger, row):
         if reason in {"no_assignment", "assignment_lost"}:
             # The incident belongs to the binding event, not whichever request
             # happened to reach the scan first.
-            identity = f"{ASSIGNMENT}{thread}:{episode}"
+            identity = f"{ASSIGNMENT}{effective}:{episode}"
             return identity, desk, (
-                f"Thread {thread} needs an assignee. Check the assignment and arrange a successor. "
+                f"Thread {effective} needs an assignee. Check the assignment and arrange a successor. "
                 "The successor must read pending requests and verify prior results before continuing.\n"
-                f"agent-orch thread-ledger thread show {thread} --json")
+                f"agent-orch thread-ledger thread show {effective} --json")
         # Keep the decision even without a desk. In particular, a refusal
         # must still reach terminal settlement when the desk is offline.
         action = ("Stop. Do not reroute this request." if reason == SECURITY else
@@ -73,15 +74,14 @@ def _decision(conn, ledger, row):
         return escalate("assignment_unavailable", "binding")
     if not lead:
         episode = conn.execute("""SELECT max(sequence) FROM v2_thread_events WHERE thread_id=?
-            AND operation IN ('opened','lead_cleared','reopened','merge_undo_open')""", (thread,)).fetchone()[0]
+            AND operation IN ('opened','lead_cleared','reopened','merge_undo_open')""", (effective,)).fetchone()[0]
         return escalate("no_assignment", episode)
     sequence = lead["assignment_sequence"]
     recipient = lead["stream_id"], lead["generation"]
-    if not thread_leads.seat_active(conn, *recipient):
-        return escalate("assignment_lost", sequence)
-    seat = _seat_conn(conn, recipient[0])
-    if seat["pane_status"] != "pane_alive" or seat.get("presumed_dead_at") or seat.get("offline_since_ts"):
-        return escalate("assignment_lost", sequence)
+    seat = _seat_conn(conn, recipient[0]) if thread_leads.seat_active(conn, *recipient) else None
+    if not seat or seat["pane_status"] != "pane_alive" or seat.get("presumed_dead_at") or seat.get("offline_since_ts"):
+        binding = lead if effective == thread else thread_leads.current_assignment(conn, effective)
+        return escalate("assignment_lost", binding["assignment_sequence"])
     if seat["provider"] not in {"claude", "codex"}:
         return escalate("provider_unavailable", sequence)
     identity = WORK + token + f"{sequence:020d}"
@@ -188,10 +188,10 @@ def check_input(ledger, owner, conn, tell_id, delivery):
     if tell_id.startswith(ASSIGNMENT):
         # Any remaining request sustains this incident, even when the first
         # one was answered while its desk alert was waiting for delivery.
-        row = conn.execute(f"""SELECT {FIELDS} FROM {TABLE} INDEXED BY idx_thread_pending_v2
-            WHERE stream_id=(SELECT 'thread:'||thread_id FROM v2_thread_events WHERE sequence=?)
-            AND error_code IS NOT ? AND {thread_record.OUTSTANDING} ORDER BY event_id LIMIT 1""",
-            (key, SECURITY)).fetchone()
+        event = conn.execute("SELECT thread_id FROM v2_thread_events WHERE sequence=?", (key,)).fetchone()
+        sources = thread_registry.thread_source_ids(conn, event[0]) if event else []
+        rows = thread_record.pending_rows(conn, sources, 0, 1, skip_stop=True)
+        row = rows[0] if rows else None
     else:
         row = conn.execute(f"""SELECT {FIELDS} FROM {TABLE}
             WHERE route_id=? AND stream_id=? AND input_request_id=? AND {thread_record.OUTSTANDING}""",

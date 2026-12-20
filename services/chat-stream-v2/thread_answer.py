@@ -94,16 +94,21 @@ def answer(conn, ledger, args, auth):
         return dict(result, state="answered", publication_key=key, event_id=saved["answered_by_event_id"], duplicate=True)
 
     thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (source.composite, source.identity)).fetchone()
-    if not thread or thread["state"] != "open":
+    effective = registry.canonical_thread_id(conn, source.identity)
+    current = thread if effective == source.identity else conn.execute(
+        registry.CURRENT + " AND t.thread_id=?", (source.composite, effective)).fetchone()
+    if not thread or not current or current["state"] != "open":
         raise ValueError("thread_transition_invalid")
     stored = publish.record(conn, stream=source.stream, thread=thread, writer=assignment, key=key,
                             message=message, dispatch_id=source.route_id, message_id=source.key,
                             state="final", destination=source, stay_active_reason=reason)
     if stored["duplicate"]:
         raise ValueError("thread_reply_conflict")
-    tags.add_tags(conn, tags.publication_entry(conn, stored, event=stored["event"]),
-                  [("thread", source.identity)], origin="publish", actor=assignment["stream_id"],
-                  generation=assignment["generation"])
+    # An answer belongs with its original request after Undo. An independent
+    # post to the combined timeline still belongs to the destination.
+    tags.apply_tag(conn, tags.publication_entry(conn, stored, event=stored["event"]),
+                   ("thread", source.identity), "add", origin="publish", actor=assignment["stream_id"],
+                   generation=assignment["generation"], preserve_source=True)
     changed = conn.execute(f"""UPDATE {tags.ROUTE_TABLE} SET answered_by_event_id=?,updated_at=?
         WHERE route_id=? AND {record.OUTSTANDING} AND error_code IS NOT ?""",
         (stored["event_id"], tags.timestamp(), source.route_id, STOP))

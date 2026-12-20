@@ -30,9 +30,12 @@ def _binding(row):
 
 
 def current_assignment(conn, thread_id):
-    """The immutable lead_set sequence also distinguishes a return to the same seat."""
-    row = conn.execute(_CURRENT + " AND t.thread_id=?", (thread_id,)).fetchone()
-    return dict(_binding(row), assignment_sequence=row["sequence"]) if row else None
+    """A fresh binding or a fresh merge invalidates earlier work references."""
+    from thread_registry import thread_membership
+
+    effective, joined = thread_membership(conn, thread_id)
+    row = conn.execute(_CURRENT + " AND t.thread_id=?", (effective,)).fetchone()
+    return dict(_binding(row), assignment_sequence=max(joined, row["sequence"])) if row else None
 
 
 def current_lead(conn, thread_id):

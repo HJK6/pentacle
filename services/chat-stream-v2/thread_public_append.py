@@ -766,10 +766,11 @@ def filing_held(conn, thread_id):
 
 def guard_unfiled_merge(conn, thread_id):
     """Cover the interval before the ordinary direct-tag merge guard can see the turn."""
-    # Composite history has no direct tags. Its outstanding route protects
-    # the original destination both before native reservation and after filing.
+    # Legacy routes depend on the original physical destination. V2 work
+    # follows the effective assignment and has no physical reservation.
     if conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE}
             WHERE stream_id=? AND route_id GLOB 'thread-route-*' AND answered_by_event_id IS NULL
+              AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END IS NOT 'thread_v2'
               AND (error_code IS NULL OR error_code NOT IN ('not_delivered','failed_after_delivery'))
             LIMIT 1""", ("thread:" + thread_id,)).fetchone():
         raise ValueError("thread_pending_reply")

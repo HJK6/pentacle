@@ -77,16 +77,21 @@ CURRENT = f"""SELECT t.thread_id, t.stream_id,
     FROM v2_threads t WHERE t.stream_id=?"""
 
 
-def canonical_thread_id(conn, thread_id):
-    row = conn.execute("""SELECT e.operation,d.survivor_id FROM v2_thread_events e
+def thread_membership(conn, thread_id):
+    """Return the effective thread and the event that joined this source to it."""
+    row = conn.execute("""SELECT e.operation,d.survivor_id,e.sequence FROM v2_thread_events e
         LEFT JOIN v2_thread_lifecycle_events d USING(sequence) WHERE e.thread_id=?
         AND e.operation IN ('merged','merge_undo_open','merge_undo_finished')
         ORDER BY e.sequence DESC LIMIT 1""", (thread_id,)).fetchone()
     if row and row["operation"] == "merged":
         if not row["survivor_id"]:
             raise ValueError("thread_merge_record_incomplete")
-        return row["survivor_id"]
-    return thread_id
+        return row["survivor_id"], row["sequence"]
+    return thread_id, 0
+
+
+def canonical_thread_id(conn, thread_id):
+    return thread_membership(conn, thread_id)[0]
 
 
 def thread_source_ids(conn, thread_id):
