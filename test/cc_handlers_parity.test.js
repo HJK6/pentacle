@@ -1,6 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { buildCc } = require('../renderer/web_cc');
+const { createThreadScopeAuthority } = require('../server/thread_scope');
+const { createThreadRpc } = require('../server/thread_rpc');
+const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
 
 const {
   createCcHandlers,
@@ -17,6 +20,13 @@ function fullTable() {
   const stubClient = new Proxy({}, { get: () => async () => ({}) });
   const collector = createCollector();
   createCcHandlers({ CONFIG: { chatStream: {} }, chatStreamClient: stubClient, harness: true }).register(collector);
+  // The web host registers these scoped handlers alongside the shared table.
+  const authority = createThreadScopeAuthority();
+  collector.handle('thread-scope:get', authority.get);
+  const rpc = createThreadRpc({ client: stubClient, authority });
+  for (const method of ['list', 'show', 'timeline', 'status', 'append']) {
+    collector.handle(`thread-ledger:${method}`, rpc[method]);
+  }
   return collector.table;
 }
 
@@ -27,10 +37,24 @@ const BROWSER_LOCAL = new Set([
   'openMeeting', 'closeMeeting', 'saveImage', 'showContextMenu',
   'chatPopoutContext', 'onReconnect', 'onDisconnect', 'webConnectionState',
 ]);
+const scope = 'a'.repeat(64);
+const threadCalls = new Map([
+  ['threadScopeGet', ['thread-scope:get', []]],
+  ['threadList', ['thread-ledger:list', [scope]]],
+  ['threadShow', ['thread-ledger:show', [scope, wire.show.thread_id]]],
+  ['threadTimeline', ['thread-ledger:timeline', [scope, wire.show.thread_id, null]]],
+  ['threadStatus', ['thread-ledger:status', [scope, wire.show.thread_id, wire.append_request.request_id, 'status-read']]],
+  ['threadAppend', ['thread-ledger:append', [scope, wire.append_request]]],
+]);
+
 function browserSurface() {
   let recorded = [];
   const transport = {
-    call(channel) { recorded.push({ mode: 'invoke', channel }); return Promise.resolve(); },
+    connectionState: { open: true, epoch: 1 },
+    call(channel) {
+      recorded.push({ mode: 'invoke', channel });
+      return Promise.resolve(channel === 'thread-scope:get' ? { namespace: scope } : undefined);
+    },
     fire(channel) { recorded.push({ mode: 'send', channel }); },
     on(channel) { recorded.push({ mode: 'on', channel }); },
     onReconnect() {}, onDisconnect() {},
@@ -43,7 +67,9 @@ function browserSurface() {
   for (const [name, fn] of Object.entries(cc)) {
     if (typeof fn !== 'function') continue;
     recorded = [];
-    fn(() => {});
+    const thread = threadCalls.get(name);
+    if (thread) fn(...thread[1]);
+    else fn(() => {});
     surface.set(name, recorded.slice());
   }
   return surface;
@@ -51,6 +77,13 @@ function browserSurface() {
 
 const TABLE = fullTable();
 const SURFACE = browserSurface();
+
+test('each scoped thread method invokes exactly its web handler', () => {
+  for (const [name, [channel]] of threadCalls) {
+    assert.deepEqual(SURFACE.get(name), [{ mode: 'invoke', channel }], name);
+    assert.equal(TABLE[channel].mode, 'invoke', channel);
+  }
+});
 
 test('every window.cc method is accounted for by exactly one contract', () => {
   const unresolved = [];
