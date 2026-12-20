@@ -383,6 +383,12 @@ ADVERSE_TRANSPORT_CODES = frozenset({
 
 
 def adverse_terminal(kind: str, reason: str, transport_code: str | None, *, notice_id: str = "") -> bool:
+    if kind == "thread_delivery":
+        from thread_work_notice import owns
+        if owns(notice_id):
+            # Pending work owns its single incident at the desk. No second
+            # outcome addressed to a possibly replaced assignee.
+            return False
     # A stale copy or return cannot wake a replacement generation through
     # an outcome addressed by stream alone. Other delivery failures still report.
     if transport_code == "unknown_session":
@@ -4117,6 +4123,9 @@ class _RoutingStoreMixin:
                 if reason.startswith("unproved_after_deadline") and row["tell_id"]:
                     from store import settle_linked_tell_conn
                     settle_linked_tell_conn(conn, row["tell_id"])
+                if row["kind"] == "thread_delivery":
+                    from thread_work_notice import record_stop
+                    record_stop(conn, row, terminal_transport_code)
                 if adverse_terminal(row["kind"], reason, terminal_transport_code, notice_id=row["notice_id"]):
                     enqueue_delivery_outcome_conn(conn, row, reason[:400])
                 return True

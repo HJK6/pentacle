@@ -173,6 +173,12 @@ def may_move(conn, notice, metadata, generation, target, target_generation):
     Never let a stale copy acquire a matching fence on a different seat.
     """
     identity = notice["notice_id"]
+    if notice["kind"] == "thread_delivery":
+        from thread_work_notice import owns
+        if owns(identity):
+            # The assignment event, including its original recipient, is immutable.
+            # A successor gets its own reference after proof reconciliation.
+            return False
     if notice["kind"] != "thread_delivery" or not identity.startswith(PREFIX):
         return True
     if metadata.get("root_generation") != generation:
