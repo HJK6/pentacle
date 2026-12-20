@@ -34,6 +34,7 @@ import thread_registry
 import thread_direct
 import thread_public_append
 import thread_direct_answers
+import thread_assets
 import thread_organization as organization
 import thread_request
 import thread_delivery_resolver as resolver
@@ -941,7 +942,10 @@ class ThreadLedger:
                     thread_public_append.record_public_open(conn, self.composite_stream,
                                                             result["thread_id"], actor, generation)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
-                    if thread_direct_answers.pending(conn, self.questions_path, lead):
+                    pending = thread_direct_answers.pending(conn, self.questions_path, lead)
+                    if action in ("thread.lead.set", "thread.lead.clear"):
+                        pending = [q for q in pending if not thread_assets.follows_thread(conn, q, identity, lead)]
+                    if pending:
                         raise ValueError("thread_question_pending")
                 if action in ("thread.show", "thread.list") and args.get("include_context") is True:
                     for item in result.get("threads", [result]):
@@ -1012,7 +1016,7 @@ class ThreadLedger:
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
-                if name == tags.EVOLUTION and role != "operator":
+                if name in (tags.EVOLUTION, tags.ASSET_WRITES) and role != "operator":
                     raise ValueError(UNAUTHORIZED)
                 value = tags.set_setting(conn, name, args.get("value"), host=getattr(self.server, "local_host", None))
                 text = f"{name} {value}"

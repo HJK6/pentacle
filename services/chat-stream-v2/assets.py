@@ -54,6 +54,7 @@ from _shared.assets_store import (
 from _shared import report_review as review
 from _shared.notifications_store import NotificationResolutionInProgress
 import report_producer
+import thread_assets
 
 log = logging.getLogger("chat_streamd_v2.assets")
 
@@ -312,6 +313,14 @@ class Assets:
             await self._await_ready()
             if verb in ("asset.health", "asset.list", "asset.read.set"):
                 return await getattr(self, "_" + verb.replace(".", "_"))(msg, request_id)
+            if verb == "asset.publish" and "thread_id" in msg:
+                auth = msg.get("_auth_context") or {}
+                sid = auth.get("stream_id")
+                if (self._sessions is None or auth.get("token_verified") is not True
+                        or not self._stream_session_key(sid or "")):
+                    raise ValueError("asset_unauthorized")
+                async with self._sessions._lifecycle_lock(*self._sessions.split(sid)), self._review_lock:
+                    return await self._dispatch_asset(msg, request_id, verb)
             async with self._review_lock:
                 return await self._dispatch_asset(msg, request_id, verb)
         except asyncio.TimeoutError:
@@ -468,6 +477,15 @@ class Assets:
             producer=_nullable_text(msg.get("producer")) or stream_id,
             spec_id=_nullable_text(msg.get("spec_id")),
         )
+        if "origin_thread_id" in msg or "author_generation" in msg:
+            raise InvalidAsset("use thread_id to bind a report")
+        if "thread_id" in msg:
+            if (principal or fields["content_type"] != "report" or fields["producer"] != stream_id
+                    or msg.get("from_stream_id", stream_id) != stream_id):
+                raise ValueError("asset_unauthorized")
+            generation = await thread_assets.admit(getattr(self.notify, "thread_ledger", None),
+                                                    msg["thread_id"], auth, stream_id)
+            fields.update(origin_thread_id=msg["thread_id"], author_generation=generation)
         # Check and write in ONE call on the store's single worker thread, so no
         # other publish can interleave between the ownership check and the write.
         record, unchanged = await self._run(self._publish_checked, producer, principal, fields, msg)
@@ -606,10 +624,27 @@ class Assets:
             records.sort(key=lambda r: (r.get("updated_at") or "", r.get("asset_id") or ""), reverse=True)
             if limit is not None:
                 records = records[:limit]
+        # A stream/spec selector alone must not disclose a bound report title.
+        auth = msg.get("_auth_context") or {}
+        visible = []
+        allowed_origins = set()
+        for record in records:
+            if origin := record.get("origin_thread_id"):
+                if not self._operator(msg) and (auth.get("token_verified") is not True
+                        or not await self.report_may_read(auth.get("stream_id") or "", record)):
+                    continue
+                if origin not in allowed_origins:
+                    try:
+                        await thread_assets.authorized_handler(getattr(self.notify, "thread_ledger", None),
+                                                               origin, auth)
+                    except ValueError:
+                        continue
+                    allowed_origins.add(origin)
+            visible.append(asset_metadata(record))
         return {"type": "asset.list.ok", "request_id": request_id,
                 "session_key": session_key,
                 "scope_stream_ids": scope,
-                "assets": [asset_metadata(r) for r in records]}
+                "assets": visible}
 
     async def _chat_scope(self, viewer: str) -> list[str]:
         """Durable ownership, including closed workers and handoff continuity."""
@@ -778,6 +813,17 @@ class Assets:
     # -- helpers -----------------------------------------------------------
 
     async def _require_record(self, msg: dict, *, allow_front_desk_catalog: bool = False) -> dict:
+        record = await self._authorized_record(msg, allow_front_desk_catalog=allow_front_desk_catalog)
+        if record.get("origin_thread_id"):
+            try:
+                handler = await thread_assets.authorized_handler(
+                    getattr(self.notify, "thread_ledger", None), record["origin_thread_id"], msg.get("_auth_context") or {})
+                record = thread_assets.project(record, handler)
+            except ValueError:
+                raise ValueError("asset_unauthorized") from None
+        return record
+
+    async def _authorized_record(self, msg: dict, *, allow_front_desk_catalog: bool) -> dict:
         asset_id = _asset_id(msg)
         if not asset_id:
             raise InvalidAsset("asset_id is required")
