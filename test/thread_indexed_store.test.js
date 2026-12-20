@@ -78,3 +78,41 @@ test('stub-backed outbox retains separate draft and confirmed intent after reope
   assert.equal(await box.readDraft('thread-b'), null);
   store.close();
 });
+
+test('V2 consumes its draft atomically and preserves the scoped ID, input and terminal receipt after reopen', async () => {
+  const indexedDB = fakeIndexedDB();
+  let store = await openThreadIndexedStore({ indexedDB, name: 'records' });
+  const box = scope => createThreadOutbox({ store, scope, clientId: 'profile' });
+  const first = box('a'), intent = { type: 'thread_ledger.thread.append.v2', thread_id: 't',
+    request_id: 'one', input: '  first\nsecond  ' };
+  const version = await first.saveDraft('t', intent.input);
+  await assert.rejects(first.records.persist({ ...intent, input: 'different' }, version), /does not match/);
+  assert.deepEqual(await first.records.list('t'), []);
+  assert.equal(await first.readDraft('t'), intent.input);
+  await first.records.persist(intent, version);
+  assert.equal(await first.readDraft('t'), '');
+  await first.saveDraft('t', 'newer text');
+  await assert.rejects(first.records.start({ ...intent, input: 'changed' }), /unavailable/);
+  await assert.rejects(first.records.start({ ...intent, thread_id: 'other' }), /Invalid/);
+  await first.records.start(intent);
+  store.close();
+  store = await openThreadIndexedStore({ indexedDB, name: 'records' });
+  const next = box('a');
+  assert.deepEqual(await box('b').records.list('t'), []);
+  assert.deepEqual(await next.records.list('other'), []);
+  assert.deepEqual(await next.records.list('t'), [{ intent, state: 'unknown', dispatchId: null }]);
+  assert.deepEqual(await next.listIntents('t'), []);
+  assert.equal(await next.readDraft('t'), 'newer text');
+  await assert.rejects(next.records.start(intent), /unavailable/);
+  const ack = { type: intent.type + '.ok', thread_id: 't', request_id: 'one', dispatch_id: 'route', state: 'saved' };
+  await next.records.accept(intent, ack);
+  await next.records.accept(intent, { ...ack, state: 'answered', dispatch_id: 'wrong' });
+  assert.equal((await next.records.list('t'))[0].state, 'saved');
+  await next.records.accept(intent, { ...ack, state: 'answered' });
+  await next.records.accept(intent, ack);
+  await assert.rejects(next.records.start(intent), /unavailable/);
+  store.close();
+  store = await openThreadIndexedStore({ indexedDB, name: 'records' });
+  assert.deepEqual(await box('a').records.list('t'), [{ intent, state: 'answered', dispatchId: 'route' }]);
+  store.close();
+});

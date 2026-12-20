@@ -58,3 +58,4 @@ export { buildDirectStart, hostProfile, buildSpawnRequest, createSpawnIntentKeep
 export type { SpawnCatalog, SpawnRequest } from './services/spawnIntent.cjs';
 
 export * from './services/threadTimeline';
+export * from './services/threadRecord';

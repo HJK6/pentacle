@@ -1,0 +1,89 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  canWriteThreadRecord, threadRecordAppend, threadRecordLookup, decodeThreadRecord,
+  threadRecordPresentation, threadPendingLookup, decodeThreadPending,
+} from '../src/services/threadRecord';
+import { hasThreadAppendTarget } from '../src/services/threadTimeline';
+import type { ThreadShow } from '../src/services/threadTimeline';
+
+const show: ThreadShow = {
+  type: 'thread_ledger.thread.show.ok', title: 'Tempo', thread_id: 't',
+  state: 'open', canonical_thread_id: 't', merged_into: null,
+  append_protocol: 'composite_v2', lead_qualifies: false, append_target: null,
+};
+const original = { thread_id: 't', request_id: 'a', input: 'Two\nlines' };
+
+test('only an explicitly capable, freshly selected thread can save without a lead', () => {
+  assert.equal(canWriteThreadRecord(show, 't', true), true);
+  assert.equal(hasThreadAppendTarget(show, 't', true), false);
+  assert.equal(canWriteThreadRecord(show, 't', false), false);
+  assert.equal(canWriteThreadRecord(show, 'other', true), false);
+  for (const patch of [{state: 'finished'}, {state: 'parked'}, {merged_into: 'other'},
+    {canonical_thread_id: 'other'}, {append_protocol: 'composite_v1'}, {append_protocol: undefined}]) {
+    assert.equal(canWriteThreadRecord({...show, ...patch}, 't', true), false);
+  }
+});
+
+test('wire excludes stale lead, retry chain and draft metadata. Retry keeps the same ID', () => {
+  const stale = {...original, expected_lead: {stream_id: 'old'}, retry_of: 'old', local: true};
+  const append = threadRecordAppend(stale);
+  assert.deepEqual(append, {type: 'thread_ledger.thread.append.v2', ...original});
+  assert.deepEqual(threadRecordAppend(original), append);
+  assert.deepEqual(threadRecordLookup(stale, 'b'), {type: 'thread_ledger.thread.append.status.v2',
+    thread_id: 't', request_id: 'b', original_request_id: 'a'});
+  assert.throws(() => threadRecordLookup(stale, 'a'));
+  assert.throws(() => threadRecordLookup(stale, ' '));
+  assert.throws(() => threadRecordAppend({...original, input: ' '}));
+});
+
+const save = {type: 'thread_ledger.thread.append.v2.ok', thread_id: 't',
+  request_id: 'a', dispatch_id: 'route', state: 'saved'};
+const status = {...save, type: 'thread_ledger.thread.append.status.v2.ok', original_request_id: 'a', request_id: 'b'};
+const lookup = threadRecordLookup(original, 'b');
+const append = threadRecordAppend(original);
+
+test('a missing acknowledgment permits lookup only, and only proven pre-submit failure offers Retry', () => {
+  const unknown = {type: status.type, request_id: 'b', thread_id: 't', original_request_id: 'a', state: 'unknown'};
+  assert.equal(decodeThreadRecord(unknown, lookup)?.state, 'unknown');
+  assert.equal(decodeThreadRecord({...unknown, dispatch_id: 'route'}, lookup), null);
+  assert.equal(decodeThreadRecord({...save, state:'unknown'}, append), null);
+  assert.deepEqual(threadRecordPresentation('unknown'), {state:'sending', working:false, retry:false});
+  assert.deepEqual(threadRecordPresentation('not_submitted'), {state:'failed', working:false, retry:true});
+  assert.deepEqual(threadRecordPresentation('draft'), {state:'draft', working:false, retry:false});
+});
+
+test('a saved message stays sent through late lookups. Resolving changes only Working', () => {
+  assert.equal(decodeThreadRecord(save, append)?.state, 'saved');
+  for (const state of ['saved', 'answered', 'dropped'] as const) {
+    const record = decodeThreadRecord({...status, state}, lookup, 'route');
+    assert.equal(record?.state, state);
+    assert.deepEqual(threadRecordPresentation(state), {state:'sent', working:state==='saved', retry:false});
+  }
+  for (const patch of [{state:'not_delivered'}, {state:'delivered'}, {state:'failed_after_delivery'},
+    {dispatch_id:'other'}, {dispatch_id:' '}, {thread_id:'other'}, {request_id:'a'},
+    {original_request_id:'other'}, {type:save.type}, {type:'thread_ledger.thread.append.status.ok'}]) {
+    assert.equal(decodeThreadRecord({...status, ...patch}, lookup, 'route'), null);
+  }
+  assert.equal(decodeThreadRecord(status, append), null);
+  assert.equal(decodeThreadRecord({...save,original_request_id:'other'}, append), null);
+  assert.equal(decodeThreadRecord({...status,state:'unknown',dispatch_id:undefined}, lookup, 'route'), null);
+  const {dispatch_id, ...noDispatch} = status;
+  assert.equal(decodeThreadRecord({...noDispatch,state:'unknown'}, lookup, dispatch_id), null);
+});
+
+test('pending pages cannot mix conversations, repeat IDs, or loop through old cursors', () => {
+  const read = threadPendingLookup('t', 'read', 4);
+  assert.deepEqual(read, {type:'thread_ledger.thread.pending.v2', thread_id:'t', request_id:'read', after_key:4});
+  assert.throws(() => threadPendingLookup('t', 'read', 0));
+  assert.throws(() => threadPendingLookup('t', 'read', Number.MAX_SAFE_INTEGER + 1));
+  const item = {thread_id:'t', request_id:'a', dispatch_id:'route', state:'saved'};
+  const page = {type:read.type+'.ok', thread_id:'t', request_id:'read', pending:[item], next_key:6};
+  assert.deepEqual(decodeThreadPending(page, read), {pending:[item], next_key:6});
+  assert.deepEqual(decodeThreadPending({...page, pending:[], next_key:null}, read), {pending:[], next_key:null});
+  for (const patch of [{thread_id:'elsewhere'}, {request_id:'older'}, {next_key:4}, {next_key:3},
+    {pending:[item,item]}, {pending:[{...item,thread_id:'elsewhere'}]}, {pending:[{...item,state:'answered'}]},
+    {pending:[{...item,request_id:''}]}, {pending:[{...item,dispatch_id:null}]}]) {
+    assert.equal(decodeThreadPending({...page,...patch}, read), null);
+  }
+});

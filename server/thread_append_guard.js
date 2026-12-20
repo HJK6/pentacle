@@ -1,10 +1,13 @@
 'use strict';
 
-// An append may use ordinary queue accounting, but must not leave the queue
-// after the synchronous authorization window closes. No retry is scheduled.
-function dispatchAuthorizedAppend({ client, payload, sender, authorized, destinationCurrent } = {}) {
-  if (!client || typeof client.sendCommand !== 'function' || typeof authorized !== 'function'
-    || typeof destinationCurrent !== 'function' || !payload || payload.type !== 'thread_ledger.thread.append.v1'
+const { threadRecordAppend } = require('../pentacle-chat-core/src/services/threadRecord.ts');
+
+function snapshotAppend(payload) {
+  if (payload?.type === 'thread_ledger.thread.append.v2') {
+    if (Object.hasOwn(payload, 'expected_lead') || Object.hasOwn(payload, 'retry_of')) throw new TypeError('Invalid thread append');
+    return Object.freeze(threadRecordAppend(payload));
+  }
+  if (!payload || payload.type !== 'thread_ledger.thread.append.v1'
     || typeof payload.request_id !== 'string' || !payload.request_id
     || typeof payload.thread_id !== 'string' || !payload.thread_id
     || !payload.expected_lead || typeof payload.expected_lead.stream_id !== 'string'
@@ -12,9 +15,17 @@ function dispatchAuthorizedAppend({ client, payload, sender, authorized, destina
     || !payload.expected_lead.generation || typeof payload.input !== 'string' || !payload.input.trim()
     || (Object.hasOwn(payload, 'retry_of') && (typeof payload.retry_of !== 'string' || !payload.retry_of
       || payload.retry_of === payload.request_id))) throw new TypeError('Invalid thread append');
-  const snapshot = Object.freeze({ type: payload.type, thread_id: payload.thread_id, request_id: payload.request_id,
+  return Object.freeze({ type: payload.type, thread_id: payload.thread_id, request_id: payload.request_id,
     input: payload.input, expected_lead: Object.freeze({ stream_id: payload.expected_lead.stream_id,
       generation: payload.expected_lead.generation }), ...(Object.hasOwn(payload, 'retry_of') ? { retry_of: payload.retry_of } : {}) });
+}
+
+// An append may use ordinary queue accounting, but must not leave the queue
+// after the synchronous authorization window closes. No retry is scheduled.
+function dispatchAuthorizedAppend({ client, payload, sender, authorized, destinationCurrent } = {}) {
+  if (!client || typeof client.sendCommand !== 'function' || typeof authorized !== 'function'
+    || typeof destinationCurrent !== 'function') throw new TypeError('Invalid thread append');
+  const snapshot = snapshotAppend(payload);
   const socket = client._ws;
   let armed = true;
   const beforeSend = () => {
@@ -24,7 +35,7 @@ function dispatchAuthorizedAppend({ client, payload, sender, authorized, destina
   };
   try {
     beforeSend();
-    return client.sendCommand(snapshot, 'thread_ledger.thread.append.v1',
+    return client.sendCommand(snapshot, snapshot.type,
       { requestId: snapshot.request_id, rawResponse: true, beforeSend, timeoutMs: 10000 });
   } finally {
     armed = false;
