@@ -127,7 +127,7 @@ def test_desk_split_rechecks_open_work_and_protects_borrowed_inputs(tmp_path, mo
 
 
 def test_split_assigns_open_question_and_report_independently(tmp_path, monkeypatch):
-    from test_thread_assets import setup as assets_setup, ask, answer, status, get, publish
+    from test_thread_assets import setup as assets_setup, ask, answer, status, get, publish, enable
     from test_thread_close import review
 
     async def journey(h):
@@ -142,10 +142,14 @@ def test_split_assigns_open_question_and_report_independently(tmp_path, monkeypa
             assert len(plan["work_tags"]) == 2
             question, = [r for r in plan["work_tags"] if r["work_id"] == "question:q-public"]
             question["thread_id"] = target
+            await enable(h, "off")
             with monkeypatch.context() as patch:
                 patch.setattr(notify, "report_assets", None)
                 with pytest.raises(VerbError, match="thread_ledger_source_unavailable"):
                     await rpc(h, "thread.merge.undo", **dict(plan, work_tags=[question]))
+                patch.setattr(h.server, "notify", None)
+                with pytest.raises(VerbError, match="thread_ledger_source_unavailable"):
+                    await split(h, target, "incomplete")
             for lock in (assets._review_lock, notify._host_transfer_lock):
                 async with lock:
                     with pytest.raises(VerbError, match="thread_review_busy"):

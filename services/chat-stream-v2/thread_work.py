@@ -6,6 +6,7 @@ import sqlite3
 
 from _shared.assets_store import report_work_id, thread_report_work
 from _shared.notifications_store import thread_card_consumed
+import thread_tags as tags
 
 PREVIEW = "thread.merge.undo.preview"
 UNDO = "thread.merge.undo"
@@ -97,10 +98,11 @@ def plan(conn, ledger, args, stack, *, writing=False):
     try:
         notify = getattr(ledger.server, "notify", None)
         assets = getattr(notify, "report_assets", None)
-        # A configured service must account for both stores even during
-        # rollback. A ledger running entirely without notifications has neither.
-        if (notify is not None or ledger.questions_path) and (
-                not ledger.questions_path or not getattr(assets, "_db_path", None)):
+        # A legacy questions-only ledger has no report store. Once thread
+        # assets have been configured, even setting writes off retains the
+        # setting row. Require both stores on that path across rollback.
+        configured = conn.execute("SELECT 1 FROM kv WHERE k=?", (tags.ASSET_WRITES,)).fetchone()
+        if configured and (not ledger.questions_path or not getattr(assets, "_db_path", None)):
             raise ValueError("thread_ledger_source_unavailable")
         questions = _external(stack, ledger.questions_path, writing)
         reports = _external(stack, assets._db_path, writing) if assets else None
