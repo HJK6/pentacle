@@ -2110,6 +2110,7 @@ class _RoutingStoreMixin:
         expected_origin_generation: str | None = None,
         operator_admission: Callable[[], str | None] | None = None,
         destination=None,
+        open_thread=None,
     ) -> dict[str, Any]:
         """Atomically append the visible USER event and its routing receipt.
 
@@ -2150,11 +2151,10 @@ class _RoutingStoreMixin:
         route_id = "assistant-route-" + hashlib.sha256(
             (stream_id + "\x00" + input_identity).encode("utf-8")
         ).hexdigest()[:32]
-        if destination is not None:
-            if direct_primary or desk_dispatch or scoped_credential_id or attachments or not operator_admission:
+        if destination is not None or open_thread is not None:
+            if (direct_primary or desk_dispatch or scoped_credential_id or attachments or not operator_admission
+                    or (destination is not None and open_thread is not None)):
                 raise ValueError("assistant_composite_invalid_destination")
-            route_id = destination.route_id
-            admission_payload.update(destination.metadata())
         host, separator, session_name = stream_id.partition(":")
         if not separator or not host or not session_name:
             raise ValueError("assistant_composite_invalid_stream_id")
@@ -2225,11 +2225,26 @@ class _RoutingStoreMixin:
             )
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            nonlocal stream_id, destination, route_id
             conn.execute("BEGIN IMMEDIATE")
             try:
                 _claim_scoped_request(conn)
+                if open_thread is not None:
+                    # Resolve the destination under the same writer as the USER and receipt.
+                    destination = open_thread(conn)
+                    stream_id = destination.stream
                 if destination is not None:
+                    route_id = destination.route_id
+                    admission_payload.update(destination.metadata())
                     destination.validate(conn, stream_id, input_request_id, actor_stream_id, body)
+                # Check before duplicate handling, which can add a rotated request receipt.
+                elif conn.execute("""
+                        SELECT 1 FROM v2_assistant_composite_routes WHERE route_id IN (?,?)
+                        AND json_extract(route_json,'$.admission_mode')='thread_v2'
+                        AND json_extract(route_json,'$.parent')=?""",
+                        (thread_route_id(input_request_id), thread_route_id(input_identity), stream_id)).fetchone():
+                    operator_origin()
+                    raise ValueError("assistant_send_unauthorized")
                 prior = history_query(conn,
                     "SELECT * FROM v2_assistant_composite_routes WHERE stream_id=? AND input_identity=?",
                     (stream_id, input_identity),

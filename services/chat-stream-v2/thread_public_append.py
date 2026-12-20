@@ -225,16 +225,20 @@ def ordinary_sources(conn, ledger, identity):
     if not sources or sources[0] != canonical or identity not in sources:
         raise ValueError("thread_public_append_audience_unavailable")
     for source in sources:
-        row = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (source,)).fetchone()
+        row = conn.execute("SELECT stream_id,request_id FROM v2_threads WHERE thread_id=?", (source,)).fetchone()
         openings = conn.execute("""SELECT sequence,actor,actor_generation FROM v2_thread_events
             WHERE thread_id=? AND operation='opened' ORDER BY sequence""", (source,)).fetchall()
         origin = conn.execute("SELECT * FROM v2_thread_public_origins WHERE thread_id=?", (source,)).fetchone()
         if (row is None or row["stream_id"] != ledger.composite_stream or len(openings) != 1
-                or origin is None or (origin["stream_id"], origin["actor"], origin["actor_generation"],
-                                      origin["opening_sequence"]) != (
-                    row["stream_id"], openings[0]["actor"], openings[0]["actor_generation"], openings[0]["sequence"])
-                or not origin["actor"] or not origin["actor_generation"]
                 or thread_direct.audience(conn, source) is not None):
+            raise ValueError("thread_public_append_unauthorized")
+        if origin is None:
+            from thread_start import proven
+            if not proven(conn, ledger, source, row["request_id"], openings[0]):
+                raise ValueError("thread_public_append_unauthorized")
+        elif (not origin["actor"] or not origin["actor_generation"]
+              or (origin["stream_id"], origin["actor"], origin["actor_generation"], origin["opening_sequence"])
+              != (row["stream_id"], openings[0]["actor"], openings[0]["actor_generation"], openings[0]["sequence"])):
             raise ValueError("thread_public_append_unauthorized")
         for tag in conn.execute("""SELECT DISTINCT subject_stream FROM v2_thread_tags
                 WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL""", (source,)):

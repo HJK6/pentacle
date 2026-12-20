@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 import json
 
+from retention import history_query
 import thread_composite as composite
 import thread_direct
 import thread_lifecycle as lifecycle
@@ -116,7 +117,7 @@ class Destination(composite.ThreadSource):
         if stream != self.stream or key != self.key:
             raise ValueError(composite.CONFLICT)
         registry.require_enabled(conn)
-        composite._sources(conn, self.ledger, self.identity)
+        self.require_sources(conn)
         prior = composite.route(conn, key)
         if prior:
             composite._bound(prior, actor, self.identity)
@@ -127,6 +128,11 @@ class Destination(composite.ThreadSource):
         current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (self.composite, self.identity)).fetchone()
         _appendable(conn, current)
         if (composite.reservation(conn, key) or tags.receipt_rows(conn, key).fetchone()
+                # Separate predicates let both receipt-history arms use their exact key indexes.
+                or history_query(conn, f"""
+                    SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?
+                    UNION ALL SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_request_id=? LIMIT 1""",
+                    (self.composite, key, self.composite, key)).fetchone()
                 or conn.execute("SELECT 1 FROM v2_thread_direct_turns WHERE request_id=?", (key,)).fetchone()
                 or conn.execute("SELECT 1 FROM v2_thread_direct_attempts WHERE send_key=?", (key,)).fetchone()):
             raise ValueError(composite.CONFLICT)

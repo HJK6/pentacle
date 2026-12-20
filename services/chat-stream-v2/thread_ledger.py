@@ -40,6 +40,7 @@ import thread_request
 import thread_delivery_resolver as resolver
 import thread_composite
 import thread_record
+import thread_start
 import thread_answer
 import thread_subscription
 import thread_source_events as source_events
@@ -49,16 +50,17 @@ import thread_tags as tags
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS
-           | {thread_record.APPEND, thread_answer.READ, thread_answer.ANSWER,
+           | {thread_record.APPEND, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.ANSWER,
                "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES
-          | {thread_record.APPEND, thread_answer.ANSWER,
+          | {thread_record.APPEND, thread_start.START, thread_answer.ANSWER,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "thread.append.status", "subscription.get",
-                             "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS, thread_answer.READ))
+                             "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS,
+                             thread_start.STATUS, thread_answer.READ))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 #: kv key holding the episode of an announced initialize failure until a later boot recovers it.
@@ -887,7 +889,18 @@ class ThreadLedger:
         return self.available
 
     def wire_handlers(self):
-        return {"thread_ledger." + action: self.handle for action in ACTIONS}
+        handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
+        for action in (thread_start.START, thread_start.STATUS):
+            handlers["thread_ledger." + action] = self._handle_start
+        return handlers
+
+    async def _handle_start(self, msg, *, admit_operator=None):
+        # Pin the server's connection-bound proof across queueing and transaction entry.
+        auth = dict(msg.get("_auth_context") or {})
+        auth["current_operator"] = admit_operator() if admit_operator else None
+        return await self.handle(dict(msg, _auth_context=auth))
+
+    _handle_start.takes_operator_admission = True
 
     async def handle(self, msg):
         action = msg["type"].removeprefix("thread_ledger.")
@@ -926,6 +939,8 @@ class ThreadLedger:
             raise ValueError("thread_ledger_unavailable")
         if action in thread_direct.ACTIONS:
             return await thread_direct.request(self, action, args, auth)
+        if action == thread_start.START:
+            return await thread_start.admit(self, args, auth)
         if action == thread_record.APPEND:
             return await thread_record.admit(self, args, auth)
         if action == "thread.append.v1":
@@ -957,6 +972,8 @@ class ThreadLedger:
                 lock = sessions._lifecycle_lock(*sessions.split(lead["stream_id"]))
 
         def operation(conn):
+            if action == thread_start.STATUS:
+                return thread_start.status(conn, self, args, auth)
             if action == thread_answer.READ:
                 return thread_answer.read(conn, self, args, auth)
             if action == thread_answer.ANSWER:
@@ -991,6 +1008,11 @@ class ThreadLedger:
                 if action == "thread.open" and isinstance(args.get("request_id"), str):
                     previous_open = conn.execute("SELECT thread_id FROM v2_threads WHERE stream_id=? AND request_id=?",
                                                  (self.composite_stream, args["request_id"])).fetchone()
+                    if previous_open and thread_start.is_start(
+                            thread_record.lookup(conn, args["request_id"]), self.composite_stream, previous_open[0]):
+                        if role == "operator":
+                            thread_record.operator(self, auth)
+                        raise ValueError(thread_composite.CONFLICT)
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  front_desk=desk,
                                                  questions_path=self.questions_path)
@@ -1212,7 +1234,7 @@ class ThreadLedger:
                 return thread_lead_publish.receipt(result)
             return result
         try:
-            history = (action in {"tags", "audit", "thread.append.status", thread_answer.READ}
+            history = (action in {"tags", "audit", "thread.append.status", thread_start.STATUS, thread_answer.READ}
                        or (action == "timeline" and args.get("full") is True))
             result = await self.store.read_feature(operation, slow=history)
             if action == thread_answer.READ:
