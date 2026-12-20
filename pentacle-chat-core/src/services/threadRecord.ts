@@ -13,7 +13,7 @@ const valid = (value: unknown): value is string => typeof value === 'string' && 
 export function canWriteThreadRecord(show: ThreadShow | null, selected: string, fresh: boolean): boolean {
   return fresh === true && valid(selected) && show?.thread_id === selected
     && show.canonical_thread_id === selected && show.merged_into === null
-    && show.state === 'open' && show.append_protocol === 'composite_v2';
+    && (show.state === 'open' || show.state === 'parked') && show.append_protocol === 'composite_v2';
 }
 
 export function threadRecordAppend({thread_id, request_id, input}: Submission) {

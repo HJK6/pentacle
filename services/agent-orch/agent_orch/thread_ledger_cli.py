@@ -14,7 +14,7 @@ VERBS = frozenset("thread_ledger." + name for name in (
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
           "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
           "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
-          "original_request_id", "assignment_sequence", "dispatch_id")
+          "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason")
 
 
 def _after_key(value):
@@ -84,6 +84,7 @@ def register(subparsers, handler):
     read.add_argument("--after-key", type=_after_key, help="JSON next_key from the previous page")
     answer.add_argument("--dispatch-id", required=True, help="Dispatch ID returned by read")
     answer.add_argument("--message", required=True, help="Final answer to the operator")
+    answer.add_argument("--stay-active-reason", help="Why to keep a temporarily resumed thread active after the last answer")
     answer.set_defaults(state="final")
     reply = verb(threads, "reply", "Answer a delegated operator message", "thread.reply")
     reply.add_argument("message_id")

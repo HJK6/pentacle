@@ -273,6 +273,15 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
     } };
 }
 
+test('Deferred sends once only when the current show advertises V2 admission', async t => {
+  const page = await recordPanel(t, { show: () => ({ ...noLead, state: 'parked' }),
+    reply: frame => frame.type === appendV2 ? { state: 'saved', dispatch_id: 'wake' } : {} });
+  await page.send('Quick question');
+  assert.equal(page.calls(appendV2).length, 1);
+  assert.equal(page.calls('thread_ledger.thread.append.v1').length, 0);
+  assert.match(page.doc.body.textContent, /Working/);
+});
+
 test('Active without a lead sends an exact V2 record from the mounted web composer', async t => {
   const page = await recordPanel(t, { reply: frame => frame.type === appendV2
     ? { state: 'saved', dispatch_id: 'route' } : {} });

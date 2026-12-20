@@ -17,7 +17,7 @@ STOP = "thread_work_security_refused"
 
 def _request(conn, ledger, args, auth, *, final=False):
     writer = publish.writer(auth)
-    fields = ("dispatch_id", "state", "message") if final else ("limit", "after_key")
+    fields = ("dispatch_id", "state", "message", "stay_active_reason") if final else ("limit", "after_key")
     identity, request = record._fields(args, "original_request_id", "assignment_sequence", *fields)
     key = thread_direct._key(args.get("original_request_id"))
     sequence = args.get("assignment_sequence")
@@ -74,6 +74,10 @@ def answer(conn, ledger, args, auth):
     if args.get("state") != "final" or args.get("dispatch_id") != source.route_id:
         raise ValueError("thread_reply_invalid")
     message = record.text(args.get("message"))
+    reason = args.get("stay_active_reason", "")
+    if not isinstance(reason, str):
+        raise ValueError("thread_reply_invalid")
+    reason = record.text(reason.strip()) if reason.strip() else None
     if not composite._admission_proven(conn, saved, source):
         raise ValueError("thread_ledger_source_unavailable")
     key = "thread-answer-" + source.route_id
@@ -85,7 +89,7 @@ def answer(conn, ledger, args, auth):
             (key, source.stream, source.route_id, source.key, saved["answered_by_event_id"])).fetchone()
         payload = json.loads(prior[0]) if prior else {}
         if (payload.get("published_by") != assignment or payload.get("message") != message
-                or payload.get("response_state") != "final"):
+                or payload.get("response_state") != "final" or payload.get("stay_active_reason") != reason):
             raise ValueError("thread_reply_conflict")
         return dict(result, state="answered", publication_key=key, event_id=saved["answered_by_event_id"], duplicate=True)
 
@@ -94,7 +98,7 @@ def answer(conn, ledger, args, auth):
         raise ValueError("thread_transition_invalid")
     stored = publish.record(conn, stream=source.stream, thread=thread, writer=assignment, key=key,
                             message=message, dispatch_id=source.route_id, message_id=source.key,
-                            state="final", destination=source)
+                            state="final", destination=source, stay_active_reason=reason)
     if stored["duplicate"]:
         raise ValueError("thread_reply_conflict")
     tags.add_tags(conn, tags.publication_entry(conn, stored, event=stored["event"]),
@@ -105,4 +109,6 @@ def answer(conn, ledger, args, auth):
         (stored["event_id"], tags.timestamp(), source.route_id, STOP))
     if changed.rowcount != 1:
         raise ValueError("thread_reply_conflict")
+    record.settle_wake(conn, source.identity, saved["event_id"], assignment["stream_id"],
+                       assignment["generation"], stay_active_reason=reason)
     return dict(result, state="answered", **publish.receipt(stored))

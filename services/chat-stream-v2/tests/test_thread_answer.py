@@ -48,6 +48,41 @@ async def status(h, saved):
                      original_request_id=saved["request_id"])
 
 
+@pytest.mark.parametrize("reason", [None, " ", "A follow-up is due"])
+def test_final_answer_settles_temporary_wake(tmp_path, monkeypatch, reason):
+    from test_thread_wake import decide, events, FUTURE, show
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await prepare(h)
+        identity = await opened(h)
+        await enable(h)
+        await decide(h, identity, "defer", "wait", due_at=FUTURE)
+        first = await save(h, identity)
+        second = await save(h, identity, "another")
+        sequence = await bind(h, identity)
+        await rpc(h, ANSWER, seat(h), request_id="early", **answer(first, sequence))
+        assert (await show(h, identity))["state"] == "open"
+        fields = answer(second, sequence)
+        if reason is not None:
+            fields["stay_active_reason"] = reason
+        result = await rpc(h, ANSWER, seat(h), request_id="last", **fields)
+        assert result["state"] == "answered"
+        current = await show(h, identity)
+        if reason and reason.strip():
+            assert current["state"] == "open"
+            assert (await events(h, identity))[-1][1]["reason"] == reason
+            assert (await rpc(h, ANSWER, seat(h), request_id="duplicate", **fields))["duplicate"]
+            with pytest.raises(VerbError, match="conflict"):
+                await rpc(h, ANSWER, seat(h), request_id="changed", **dict(fields, stay_active_reason="changed"))
+        else:
+            assert current["state"] == "parked" and current["return"]["missing_reason"]
+            assert sum(bool(d.get("missing_reason")) for _, d in await events(h, identity)) == 1
+        assert (await status(h, second))["state"] == "answered"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_no_lead_then_assigned_socket_reads_and_answers(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 

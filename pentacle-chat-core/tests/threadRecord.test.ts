@@ -19,7 +19,8 @@ test('only an explicitly capable, freshly selected thread can save without a lea
   assert.equal(hasThreadAppendTarget(show, 't', true), false);
   assert.equal(canWriteThreadRecord(show, 't', false), false);
   assert.equal(canWriteThreadRecord(show, 'other', true), false);
-  for (const patch of [{state: 'finished'}, {state: 'parked'}, {merged_into: 'other'},
+  assert.equal(canWriteThreadRecord({...show, state: 'parked'}, 't', true), true);
+  for (const patch of [{state: 'finished'}, {state: 'parked', append_protocol: undefined}, {merged_into: 'other'},
     {canonical_thread_id: 'other'}, {append_protocol: 'composite_v1'}, {append_protocol: undefined}]) {
     assert.equal(canWriteThreadRecord({...show, ...patch}, 't', true), false);
   }
