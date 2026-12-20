@@ -83,7 +83,7 @@ async def events(h, identity):
             WHERE thread_id=? ORDER BY sequence""", (identity,))])
 
 
-async def settle(h, identity, key, reason=None, *, actor=SEAT_B, generation=None, drop=False, abort=False):
+async def settle(h, identity, key, reason=None, *, actor=SEAT_B, generation=None, drop=False, abort=False, replay=False):
     # Model the answer/drop writer's terminal update and settlement in one transaction.
     def write(conn):
         with conn:
@@ -91,7 +91,8 @@ async def settle(h, identity, key, reason=None, *, actor=SEAT_B, generation=None
             route = thread_record.lookup(conn, key)
             assert route["stream_id"] == "thread:" + identity
             field = "error_code='dropped'" if drop else "answered_by_event_id=123"
-            conn.execute(f"UPDATE {tags.ROUTE_TABLE} SET {field} WHERE dispatch_id=?", (route["dispatch_id"],))
+            if not replay:
+                conn.execute(f"UPDATE {tags.ROUTE_TABLE} SET {field} WHERE dispatch_id=?", (route["dispatch_id"],))
             thread_record.settle_wake(conn, identity, route["event_id"], actor, generation or h.gen[actor],
                                       stay_active_reason=reason)
             if abort:
@@ -225,8 +226,14 @@ def test_override_prevents_stale_restoration(tmp_path, monkeypatch, override):
         await enable(h)
         trigger = {"thread_id": other, "state": "finished"}
         await decide(h, identity, "defer", "wait", due_at=FUTURE, return_event=trigger)
-        await append(h, identity, "wake")
-        resolution = settle(h, identity, "wake")
+        saved = await append(h, identity, "wake")
+        if override == "finish":
+            # Close only after the real final. A late callback cannot restore through it.
+            from test_thread_answer import ANSWER, answer, bind, seat
+            sequence = await bind(h, identity)
+            await rpc(h, ANSWER, seat(h), request_id="final", stay_active_reason="Ready to close",
+                      **answer(saved, sequence))
+        resolution = settle(h, identity, "wake", replay=override == "finish")
         if override == "elapsed":
             stamp = tags.timestamp
             deadline = tags.instant(FUTURE)

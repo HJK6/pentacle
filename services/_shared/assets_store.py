@@ -250,6 +250,10 @@ class AssetStore:
                 for row in self._conn.execute("PRAGMA table_info(asset_comments)").fetchall()
             }
             review.install(self._conn, comment_columns)
+            self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_assets_thread
+                ON assets(origin_thread_id) WHERE origin_thread_id IS NOT NULL""")
+            self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_pending_report_thread
+                ON report_submits(json_extract(receipt,'$.origin_thread_id')) WHERE delivery='pending'""")
             if "resolution_note" not in comment_columns:
                 self._conn.execute("ALTER TABLE asset_comments ADD COLUMN resolution_note TEXT")
             self._conn.execute(
@@ -400,6 +404,34 @@ class AssetStore:
             if new:
                 review.Review(self._conn, record, new).save()
             return record
+
+    def thread_close_cards(self, sources, *, busy):
+        """Return required consumed cards, or None when review or delivery still blocks close."""
+        cards = []
+        with self._lock:
+            for origin in sources:
+                if self._conn.execute("""SELECT 1 FROM report_submits WHERE delivery='pending'
+                        AND json_extract(receipt,'$.origin_thread_id')=? LIMIT 1""", (origin,)).fetchone():
+                    return None
+                for row in self._conn.execute("SELECT * FROM assets WHERE origin_thread_id=?", (origin,)):
+                    if busy:
+                        return None
+                    doc = review.document(row)
+                    if doc is None:
+                        if row["review_status"] == "pending_review":
+                            # A linked card can settle this revision without a standalone decision.
+                            cards.append((origin, row["stream_id"], row["asset_id"], row["revision"]))
+                        continue
+                    # Older receipts have no origin. Require the exact bound publication.
+                    if self._conn.execute("""SELECT 1 FROM report_submits WHERE delivery='pending'
+                            AND stream_id=? AND asset_id=? AND revision=?
+                            AND json_extract(receipt,'$.origin_thread_id') IS NULL LIMIT 1""",
+                            (row["stream_id"], row["asset_id"], row["revision"])).fetchone():
+                        return None
+                    state = review.Review(self._conn, row, doc).snapshot(True)
+                    if state["left"] or state["comments"] or any(state["unsent"].values()):
+                        return None
+        return cards
 
     def review_snapshot(self, record, operator):
         with self._lock:

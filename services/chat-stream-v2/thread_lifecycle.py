@@ -129,6 +129,31 @@ def check_pending(conn, stream, thread_id):
         raise ValueError("thread_commitment_pending")
 
 
+def check_close(conn, thread_id, questions_path, report_error):
+    """Additional work that follows the thread through reassignment and deferral."""
+    from thread_record import OUTSTANDING
+    from thread_registry import thread_source_ids
+
+    sources = thread_source_ids(conn, thread_id)
+    for origin in sources:
+        if conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE}
+                WHERE stream_id=? AND {OUTSTANDING} LIMIT 1""", ("thread:" + origin,)).fetchone():
+            raise ValueError("thread_pending_reply")
+    if questions_path:
+        with tags.open_questions(questions_path) as db:
+            # Legacy stores have no explicit binding. An answer is still owed
+            # to the handler until Notify has proof of delivery (consumed).
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(agent_questions)")}
+            if not columns:
+                raise ValueError("thread_ledger_source_unavailable")
+            if "origin_thread_id" in columns and db.execute("""SELECT 1 FROM agent_questions
+                    WHERE state IN ('open','answered') AND origin_thread_id IN
+                    (SELECT value FROM json_each(?)) LIMIT 1""", (json.dumps(sources),)).fetchone():
+                raise ValueError("thread_question_pending")
+    if report_error:
+        raise ValueError(report_error)
+
+
 def governed(conn, thread_id, action, args):
     return tags.setting(conn, tags.EVOLUTION) == "on" or action in ACTIONS or managed(conn, thread_id) or any(
         key in args for key in ("expected_revision", "reason", "evidence", "due_at", "return_event"))
@@ -249,7 +274,7 @@ def _merge_plan(conn, stream, identity, survivor, questions_path):
             "links": links, "released_lead": leads.current_lead(conn, identity)}
 
 
-def request(conn, stream, action, args, actor, generation, current, *, questions_path=None):
+def request(conn, stream, action, args, actor, generation, current, *, questions_path=None, report_error=None):
     from thread_registry import _show, canonical_thread_id, revision
 
     identity = current["thread_id"]
@@ -292,6 +317,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
                     "SELECT 1 FROM v2_threads WHERE stream_id=? AND thread_id=?", (stream, successor)).fetchone():
                 raise ValueError("thread_successor_invalid")
             decision["successor_id"] = successor
+        check_close(conn, identity, questions_path, report_error)
     elif action == "thread.merge":
         plan = _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path)
         survivor = plan["survivor_id"]

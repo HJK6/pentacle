@@ -961,6 +961,13 @@ class NotificationStore(ErrorNotificationMixin):
                 )
             if "origin_thread_id" not in question_columns:
                 self._conn.execute("ALTER TABLE agent_questions ADD COLUMN origin_thread_id TEXT")
+            self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_pending_thread_questions
+                ON agent_questions(origin_thread_id)
+                WHERE state IN ('open','answered') AND origin_thread_id IS NOT NULL""")
+            self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_consumed_report_card
+                ON agent_questions(origin_thread_id, json_extract(envelope,'$.card.report.stream_id'),
+                    json_extract(envelope,'$.card.report.asset_id'), json_extract(envelope,'$.card.report.revision'))
+                WHERE state='consumed' AND origin_thread_id IS NOT NULL""")
             if "snoozed_until" not in question_columns:
                 self._conn.execute("ALTER TABLE agent_questions ADD COLUMN snoozed_until TEXT")
             # One-shot markers (D3 bounce-A clear): a marker row means the
@@ -1419,6 +1426,19 @@ class NotificationStore(ErrorNotificationMixin):
             if question is not None and is_handoff_approval:
                 question["dedup_key"] = None
             return question
+
+    def thread_cards_consumed(self, cards):
+        """Each proof names one bound publication. Consumed is terminal."""
+        with self._lock:
+            self._require_open()
+            return all(self._conn.execute("""SELECT 1 FROM agent_questions
+                WHERE state='consumed' AND origin_thread_id=?
+                  AND json_extract(envelope,'$.card.kind')='review'
+                  AND json_extract(envelope,'$.card.subkind')='report'
+                  AND json_extract(envelope,'$.card.report.stream_id')=?
+                  AND json_extract(envelope,'$.card.report.asset_id')=?
+                  AND json_extract(envelope,'$.card.report.revision')=? LIMIT 1""", card).fetchone()
+                       for card in cards)
 
     def wait_question_history(self, spec_id=None):
         """Minimal history including prompts answered between two tracking passes."""

@@ -144,11 +144,11 @@ def test_immutable_request_and_current_access(tmp_path, monkeypatch):
         await rpc(h, "thread.lead.clear", thread_id=identity)
         with pytest.raises(VerbError, match="unauthorized"):
             await rpc(h, "timeline", seat, thread=identity, full=True)
-        await rpc(h, "thread.finish", thread_id=identity, request_id="finish", reason="Done",
-                  evidence="receipt:1", expected_revision=(await show(h, identity))["revision"])
-        assert (await show(h, identity, append_protocol="composite_v2"))["append_protocol"] != "composite_v2"
+        await rpc(h, "thread.finish", thread_id=other, request_id="finish", reason="Done",
+                  evidence="receipt:1", expected_revision=(await show(h, other))["revision"])
+        assert (await show(h, other, append_protocol="composite_v2"))["append_protocol"] != "composite_v2"
         with pytest.raises(VerbError, match="thread_transition_invalid"):
-            await rpc(h, APPEND, **dict(args, request_id="closed"))
+            await rpc(h, APPEND, **dict(args, thread_id=other, request_id="closed"))
         await enable(h, "off")
         assert (await show(h, identity, append_protocol="composite_v2"))["pending_protocol"] == "composite_v2"
         assert await rpc(h, APPEND, **args) == saved
