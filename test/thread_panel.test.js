@@ -234,7 +234,7 @@ const threadId = wire.show.thread_id;
 const noLead = { ...wire.show, append_protocol: 'composite_v2', lead: null, lead_qualifies: false, append_target: null };
 
 async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(64), show = () => noLead,
-  reply = () => ({}) } = {}) {
+  reply = () => ({}), list = wire.list, select = true } = {}) {
   const dom = new JSDOM('<div id="host"></div>'), env = dom.window, doc = env.document;
   const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
   env.setTimeout = fn => timers.push(fn);
@@ -243,7 +243,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
   const rpc = createThreadRpc({ authority, client: { _ws: {}, _socketGeneration: 1,
     async sendCommand(frame, prefix, options) {
       options.beforeSend(); frames.push(frame);
-      if (frame.type === 'thread_ledger.thread.list') return wire.list;
+      if (frame.type === 'thread_ledger.thread.list') return list;
       if (frame.type === 'thread_ledger.thread.show') return show(frame);
       if (frame.type === 'thread_ledger.timeline') return wire.timeline;
       return { type: prefix + '.ok', thread_id: threadId, request_id: options.requestId,
@@ -259,7 +259,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
     openStore: async () => store, transcriptView: { renderTranscriptTimelineHtml: () => '' } });
   async function close() { await panel.destroy(); env.close(); }
   t.after(close);
-  doc.querySelector('[aria-label="Open Existing"]').click();
+  if (select) doc.querySelector('[aria-label="Open Existing"]').click();
   await flush();
   const button = label => [...doc.querySelectorAll('button')].find(b => !b.hidden && b.textContent === label);
   const input = doc.querySelector('[data-next-message]');
@@ -272,6 +272,31 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
       button('Send').click(); await flush();
     } };
 }
+
+const startV2 = 'thread_ledger.thread.start.v2';
+const startStatus = 'thread_ledger.thread.start.status.v2';
+test('blank composer recovers the first message by ID after losing its thread ID', async t => {
+  const store = storeFixture(), input = '  Exact first\nmessage  ';
+  const page = await recordPanel(t, { store, select: false, list: { ...wire.list, threads: [], start_protocol: 'composite_v2' },
+    reply: async () => { throw new Error('Lost acknowledgment'); } });
+  assert.ok(page.button('New thread'));
+  page.button('New thread').click(); await flush();
+  const box = page.doc.querySelector('[aria-label="First message"]');
+  box.value = input; box.dispatchEvent(new page.doc.defaultView.Event('input')); await flush();
+  page.button('Send').click(); await flush();
+  const [sent] = page.calls(startV2);
+  assert.deepEqual(sent, { type: startV2, request_id: sent.request_id, input });
+  assert.equal(page.button('Retry'), undefined);
+  await page.close();
+  const restored = await recordPanel(t, { store, select: false,
+    reply: frame => ({ original_request_id: frame.original_request_id, state: 'saved', dispatch_id: 'route' }) });
+  assert.equal(restored.calls(startV2).length, 0);
+  const [read] = restored.calls(startStatus);
+  assert.equal(read.original_request_id, sent.request_id);
+  assert.notEqual(read.request_id, sent.request_id);
+  assert.ok(restored.doc.querySelector('[aria-label="Open Existing"]'));
+  assert.equal(restored.button('New thread'), undefined);
+});
 
 test('Deferred sends once only when the current show advertises V2 admission', async t => {
   const page = await recordPanel(t, { show: () => ({ ...noLead, state: 'parked' }),

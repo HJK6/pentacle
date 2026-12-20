@@ -450,6 +450,8 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     threadPending: (namespace, threadId, requestId, afterKey) =>
       threadCall('thread-ledger:pending', namespace, threadId, requestId, ...(afterKey === undefined ? [] : [afterKey])),
     threadAppend: (namespace, payload) => threadCall('thread-ledger:append', namespace, payload),
+    threadStart: (namespace, payload) => threadCall('thread-ledger:start', namespace, payload),
+    threadStartStatus: (namespace, original, id) => threadCall('thread-ledger:startStatus', namespace, original, id),
     // A secret entry card's values go only here, to the daemon's secret store; the reply names no value.
     secretPut: (args) => call('chat-stream:secret-put', { question_id: args?.question_id, values: args?.values }),
     notificationResolve: (notificationId, actionKind, options) => call('chat-stream:notification-resolve', {

@@ -84,3 +84,64 @@ export function decodeThreadPending(value: unknown, read: ReturnType<typeof thre
   }
   return {pending, next_key: next};
 }
+
+/** One public opening per blank composer. Until the receipt arrives there is no thread ID. */
+export type ThreadOpening = {
+  draft: string;
+  pending?: { request_id: string; input: string; state: 'sending' | 'failed' };
+};
+export type OpeningChange = (previous: ThreadOpening) => ThreadOpening;
+export function validThreadOpening(value: unknown): value is ThreadOpening {
+  const row = value as ThreadOpening;
+  return typeof row?.draft === 'string' && (row.pending === undefined ||
+    (valid(row.pending?.request_id) && valid(row.pending.input) &&
+      (row.pending.state === 'sending' || row.pending.state === 'failed')));
+}
+
+export function startMessage(request_id: string, input: string) {
+  if (!valid(request_id) || !valid(input)) throw new TypeError('Invalid first message');
+  return {type: 'thread_ledger.thread.start.v2', request_id, input} as const;
+}
+export function startLookup(original_request_id: string, request_id: string) {
+  if (!valid(original_request_id) || !valid(request_id) || request_id === original_request_id)
+    throw new TypeError('Invalid opening lookup');
+  return {type: 'thread_ledger.thread.start.status.v2', request_id, original_request_id} as const;
+}
+type OpeningFrame = ReturnType<typeof startMessage> | ReturnType<typeof startLookup>;
+
+export function createThreadOpening(options: {
+  update: (change: OpeningChange) => Promise<ThreadOpening>;
+  nextId: () => string;
+  online: () => boolean;
+  transport: (frame: OpeningFrame) => Promise<unknown>;
+}) {
+  const {update, nextId, online, transport} = options;
+  const load = () => update(previous => previous);
+  const edit = (draft: string) => update(previous => ({...previous, draft}));
+  async function submit(input: string, retryId?: string): Promise<{saved: ThreadOpening; threadId?: string}> {
+    const frame = startMessage(retryId ?? nextId(), input);
+    const saved = await update(({draft, pending}) => {
+      if (retryId ? pending?.request_id !== retryId || pending.state !== 'failed' || pending.input !== input
+        : !!pending || draft !== input) throw new Error('First message changed');
+      return {draft: retryId ? draft : '', pending: {request_id: frame.request_id, input,
+        state: online() ? 'sending' : 'failed'}};
+    });
+    if (saved.pending?.state !== 'sending') return {saved};
+    return exchange(frame, frame.request_id);
+  }
+  async function check(original: string) {
+    return exchange(startLookup(original, nextId()), original);
+  }
+  async function exchange(frame: OpeningFrame, original: string): Promise<{saved: ThreadOpening; threadId?: string}> {
+    // A timeout, unknown status or unrelated response can only lead to another lookup.
+    const row = await transport(frame).catch(() => null) as Record<string, unknown> | null;
+    if (!row || row.type !== frame.type + '.ok' || row.request_id !== frame.request_id ||
+      ('original_request_id' in frame ? row.original_request_id !== original : 'original_request_id' in row) ||
+      !valid(row.thread_id) || !valid(row.dispatch_id) ||
+      (row.state !== 'saved' && row.state !== 'answered' && row.state !== 'dropped')) return {saved: await load()};
+    const saved = await update(previous => previous.pending?.request_id === original
+      ? {draft: previous.draft} : previous);
+    return {saved, threadId: row.thread_id};
+  }
+  return {load, edit, submit, check};
+}

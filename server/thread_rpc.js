@@ -1,7 +1,7 @@
 'use strict';
 
 const { decodeThreadShow, hasThreadAppendTarget } = require('../pentacle-chat-core/src/services/threadTimeline.ts');
-const { canWriteThreadRecord, threadRecordLookup, threadPendingLookup } = require('../pentacle-chat-core/src/services/threadRecord.ts');
+const { canWriteThreadRecord, threadRecordLookup, threadPendingLookup, startLookup } = require('../pentacle-chat-core/src/services/threadRecord.ts');
 const { runScopedThreadOperation } = require('./thread_scope');
 const { dispatchAuthorizedAppend } = require('./thread_append_guard');
 const present = value => typeof value === 'string' && value.length > 0;
@@ -16,8 +16,25 @@ function createThreadRpc({ client, authority } = {}) {
     rawResponse: true, timeoutMs: 10000, ...(requestId ? { requestId } : {}),
     beforeSend() { if (!current(sender, scope)) throw new Error('Thread scope unavailable'); },
   }));
-  function list(event, scope) {
-    return read(event.sender, scope, { type: 'thread_ledger.thread.list', include_context: true, overview: true }, 'thread_ledger.thread.list');
+  const openings = new WeakMap();
+  async function list(event, scope) {
+    const candidate = { scope, socket: client._ws, generation: client._socketGeneration, enabled: false };
+    openings.set(event.sender, candidate);
+    const result = await read(event.sender, scope, { type: 'thread_ledger.thread.list', include_context: true, overview: true }, 'thread_ledger.thread.list');
+    candidate.enabled = result?.type === 'thread_ledger.thread.list.ok' && result.start_protocol === 'composite_v2';
+    return result;
+  }
+  function startStatus(event, scope, original, id) {
+    const request = startLookup(original, id);
+    return read(event.sender, scope, request, request.type, id);
+  }
+  function start(event, scope, payload) {
+    if (payload?.type !== 'thread_ledger.thread.start.v2') throw new TypeError('Invalid first message');
+    const sender = event.sender, accepted = openings.get(sender);
+    return scoped(sender, scope, () => dispatchAuthorizedAppend({ client, sender, payload,
+      authorized: candidate => current(candidate, scope),
+      destinationCurrent: () => accepted?.enabled && openings.get(sender) === accepted &&
+        accepted.scope === scope && accepted.socket === client._ws && accepted.generation === client._socketGeneration }));
   }
   async function show(event, scope, threadId, protocol) {
     if (!present(threadId)) throw new TypeError('Thread unavailable');
@@ -87,7 +104,7 @@ function createThreadRpc({ client, authority } = {}) {
       }
     });
   }
-  function invalidate(sender) { shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
-  return { list, show, timeline, status, statusV2, pending, append, invalidate };
+  function invalidate(sender) { openings.delete(sender); shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
+  return { list, show, timeline, status, statusV2, pending, append, start, startStatus, invalidate };
 }
 module.exports = { createThreadRpc };

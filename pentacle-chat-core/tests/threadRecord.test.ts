@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   canWriteThreadRecord, threadRecordAppend, threadRecordLookup, decodeThreadRecord,
-  threadRecordPresentation, threadPendingLookup, decodeThreadPending,
+  threadRecordPresentation, threadPendingLookup, decodeThreadPending, createThreadOpening, type ThreadOpening,
 } from '../src/services/threadRecord';
 import { hasThreadAppendTarget } from '../src/services/threadTimeline';
 import type { ThreadShow } from '../src/services/threadTimeline';
@@ -13,6 +13,40 @@ const show: ThreadShow = {
   append_protocol: 'composite_v2', lead_qualifies: false, append_target: null,
 };
 const original = { thread_id: 't', request_id: 'a', input: 'Two\nlines' };
+
+test('first message keeps an offline ID, rejects competing changes and preserves a newer draft', async () => {
+  const input = '  One\n two  ';
+  let saved: ThreadOpening = {draft: input};
+  let online = false, id = 0, calls = 0;
+  const service = createThreadOpening({
+    nextId: () => String(++id), online: () => online,
+    update: async change => saved = change(saved),
+    async transport(frame) {
+      calls++;
+      assert.equal(saved.pending?.state, 'sending');
+      if ('input' in frame) {
+        assert.equal(frame.input, input);
+        assert.equal(frame.request_id, '1');
+        throw new Error('Acknowledgment lost');
+      }
+      return {type: frame.type + '.ok', request_id: frame.request_id, state: 'saved',
+        original_request_id: calls === 2 ? 'wrong' : '1', thread_id: 'first', dispatch_id: 'dispatch'};
+    },
+  });
+  assert.equal((await service.submit(input)).saved.pending?.state, 'failed');
+  assert.equal(calls, 0);
+  online = true;
+  await service.edit('newer');
+  await assert.rejects(service.submit('changed', '1'));
+  await service.submit(input, '1');
+  assert.equal(saved.pending?.state, 'sending');
+  await assert.rejects(service.submit(input, '1'));
+  assert.equal((await service.check('1')).threadId, undefined);
+  assert.equal(saved.pending?.input, input);
+  assert.equal((await service.check('1')).threadId, 'first');
+  assert.deepEqual(saved, {draft:'newer'});
+  assert.equal(calls, 3);
+});
 
 test('only an explicitly capable, freshly selected thread can save without a lead', () => {
   assert.equal(canWriteThreadRecord(show, 't', true), true);

@@ -2,7 +2,7 @@
 
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
-function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote } = {}) {
+function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening } = {}) {
   const doc = root.ownerDocument;
   const hostClass = root.className || '';
   const drafts = new Map();
@@ -39,6 +39,7 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
       tab.setAttribute('aria-pressed', String(order === key)); tabs.append(tab);
     }
     head.append(tabs); root.append(head);
+    if (opening) root.append(opening);
     if (!threads.length) { root.append(el('p', 'threads-empty', 'No threads to show.')); return; }
     const items = threads.slice();
     if (order === 'recent') items.sort((a, b) => {
