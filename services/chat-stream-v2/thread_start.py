@@ -21,6 +21,18 @@ def _operator(ledger, auth):
     return actor
 
 
+def available(conn, ledger, auth):
+    """Advertise only on an eligible overview. Admission repeats these checks."""
+    if not ledger.composite_stream or tags.setting(conn, tags.APPEND_V2) != "on":
+        return False
+    try:
+        registry.require_enabled(conn)
+        actor = _operator(ledger, auth)
+        return ledger._authorize(conn, "thread.open", auth) == ("operator", actor, None)
+    except ValueError:
+        return False
+
+
 def _request_id(args, field):
     if set(args) - (record.ENVELOPE - {"thread_id"}) - {field}:
         raise ValueError("thread_public_append_request_invalid")

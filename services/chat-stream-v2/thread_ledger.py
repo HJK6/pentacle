@@ -906,7 +906,7 @@ class ThreadLedger:
 
     def wire_handlers(self):
         handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
-        for action in (thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS):
+        for action in ("thread.list", thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS):
             handlers["thread_ledger." + action] = self._handle_operator_record
         return handlers
 
@@ -1030,7 +1030,11 @@ class ThreadLedger:
                     raise ValueError("thread_revision_conflict")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
-                    return organization.overview(conn, self.composite_stream, args.get("state"), actor, self.questions_path)
+                    overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,
+                                                     self.questions_path)
+                    if role == "operator" and thread_start.available(conn, self, auth):
+                        overview["start_protocol"] = thread_record.PROTOCOL
+                    return overview
                 previous_open = None
                 if action == "thread.open" and isinstance(args.get("request_id"), str):
                     previous_open = conn.execute("SELECT thread_id FROM v2_threads WHERE stream_id=? AND request_id=?",

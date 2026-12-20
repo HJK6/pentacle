@@ -36,6 +36,35 @@ async def clients(h, tmp_path):
         await server.close()
 
 
+def test_empty_overview_only_advertises_public_start_when_authorized(tmp_path, monkeypatch):
+    from test_assistant_composite_addressing import SEAT_A
+    from test_thread_answer import seat
+    from test_thread_record import rpc
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await prepare(h)
+        async with clients(h, tmp_path) as ((_, sender), (_, phone)):
+            for device in (sender, phone):
+                async with operator(h, device) as client:
+                    async def overview():
+                        return await client.rpc("thread_ledger.thread.list", overview=True, include_context=True)
+
+                    assert "start_protocol" not in await overview()
+                    await enable(h)
+                    available = await overview()
+                    assert available.get("start_protocol") == "composite_v2", available
+                    assert available["threads"] == []
+                    assert "start_protocol" not in await client.rpc("thread_ledger.thread.list")
+                    assert "start_protocol" not in await rpc(h, "thread.list", seat(h, SEAT_A), overview=True,
+                                                             include_context=True)
+                    await enable(h, "off")
+                    assert "start_protocol" not in await overview()
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 @pytest.mark.parametrize("mobile_first", [False, True])
 def test_lost_first_reply_then_lookup_only(tmp_path, monkeypatch, mobile_first):
     monkeypatch.chdir(tmp_path)
