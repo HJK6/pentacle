@@ -116,6 +116,22 @@ export function decodeThreadPending(value: unknown, read: ReturnType<typeof thre
   return {pending, next_key: next};
 }
 
+// Account-local and short-lived. Only a correlated V2 miss can advance this
+// clock. A transport failure or missing capability never grants a write.
+export function createThreadReplayBackoff() {
+  const misses = new Map<string, { due: number; delay: number }>();
+  let nextWrite = 0; // Pace a cold backlog even when several IDs become due together.
+  return (id: string, missing: boolean) => {
+    if (!missing) { misses.delete(id); return false; }
+    const now = Date.now(), previous = misses.get(id);
+    if (previous && (now < previous.due || now < nextWrite)) return false;
+    const delay = previous ? Math.min(60_000, previous.delay * 2) : 5000;
+    misses.set(id, {due: now + delay, delay});
+    if (previous) nextWrite = now + 5000;
+    return !!previous;
+  };
+}
+
 /** One public opening per blank composer. Until the receipt arrives there is no thread ID. */
 export type ThreadOpening = {
   draft: string;
@@ -161,6 +177,7 @@ export function createThreadOpening(options: {
   transport: (frame: OpeningFrame) => Promise<unknown>;
 }) {
   const {update, nextId, online, transport} = options;
+  const replayDue = createThreadReplayBackoff();
   const load = () => update(previous => previous);
   const edit = (draft: string) => update(previous => ({...previous, draft}));
   const resume = (id: string) => update(previous => {
@@ -184,9 +201,17 @@ export function createThreadOpening(options: {
     return exchange(startLookup(original, nextId()), original);
   }
   async function exchange(frame: OpeningFrame, original: string): Promise<{saved: ThreadOpening; threadId?: string}> {
-    // A timeout, unknown status or unrelated response can only lead to another lookup.
     const row = await transport(frame).catch(() => null) as Record<string, unknown> | null;
+    if ('original_request_id' in frame && row?.type === frame.type + '.ok' &&
+        row.request_id === frame.request_id && row.original_request_id === original &&
+        row.state === 'unknown' && row.thread_id === undefined && row.dispatch_id === undefined &&
+        online() && replayDue(original, true)) {
+      const saved = await load();
+      if (saved.pending?.state !== 'sending' || saved.pending.request_id !== original || !online()) return {saved};
+      return exchange(startMessage(original, saved.pending.input), original);
+    }
     if ('input' in frame && openingRefusal(row, original)) {
+      replayDue(original, false);
       const saved = await update(previous => {
         if (previous.pending?.request_id !== original) return previous;
         const refused = [...(previous.refused ?? []), {request_id: original, input: frame.input}];
@@ -198,6 +223,7 @@ export function createThreadOpening(options: {
       ('original_request_id' in frame ? row.original_request_id !== original : 'original_request_id' in row) ||
       !valid(row.thread_id) || !valid(row.dispatch_id) ||
       (row.state !== 'saved' && row.state !== 'answered' && row.state !== 'dropped')) return {saved: await load()};
+    replayDue(original, false);
     const saved = await update(({pending, ...other}) => pending?.request_id === original
       ? other : {...other, pending});
     return {saved, threadId: row.thread_id};

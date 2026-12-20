@@ -2,7 +2,7 @@
 
 // Explicitly injected capability only. This module neither creates a bridge
 // nor establishes a principal. The owner must invalidate it on reconnect.
-const { threadRecordLookup, threadPendingLookup, decodeThreadPending } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { createThreadReplayBackoff, decodeThreadRecord, threadRecordLookup, threadPendingLookup, decodeThreadPending } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { prepareThreadAppend, createThreadStatusPreparer } = require('./thread_commands');
 
 function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRead = isCurrent,
@@ -67,14 +67,25 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
     if (confirmed !== true || intent.type !== 'thread_ledger.thread.append.v2') throw new Error('Explicit retry required');
     return startRecord(prepareThreadAppend(intent, show, fresh), guard, onStarted, onHandoff);
   }
-  async function lookupRecord(item) {
+  const replayDue = createThreadReplayBackoff();
+  async function lookupRecord(item, getShow) {
     checkRead(item.intent);
     if (!['unknown', 'saved'].includes(item.state)) throw new Error('Thread record lookup unavailable');
     const request = threadRecordLookup(item.intent, nextId());
     const response = await transport(request.type, request);
     checkRead(item.intent);
     const result = await outbox.records.accept(request, response);
-    checkRead(item.intent); return result;
+    checkRead(item.intent);
+    const missing = result.state === 'unknown' && decodeThreadRecord(response, request)?.state === 'unknown';
+    if (replayDue(request.original_request_id, missing) && getShow && online() && isCurrent(result.intent)) {
+      const show = await getShow(item.intent.thread_id);
+      const guard = captureWrite();
+      const current = await outbox.records.accept(request, response);
+      if (current.state !== 'unknown' || !online()) return current;
+      const command = prepareThreadAppend(current.intent, show, true);
+      return deliver(command, current.intent, guard, () => {});
+    }
+    return result;
   }
   async function readPending(threadId, afterKey) {
     const request = threadPendingLookup(threadId, nextId(), afterKey);

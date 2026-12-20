@@ -1,11 +1,32 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  canWriteThreadRecord, threadRecordAppend, threadRecordLookup, decodeThreadRecord, matchesRecordTarget,
+  createThreadReplayBackoff, canWriteThreadRecord, threadRecordAppend, threadRecordLookup, decodeThreadRecord, matchesRecordTarget,
   threadRecordPresentation, threadPendingLookup, decodeThreadPending, createThreadOpening, type ThreadOpening,
 } from '../src/services/threadRecord';
 import { hasThreadAppendTarget } from '../src/services/threadTimeline';
 import type { ThreadShow } from '../src/services/threadTimeline';
+
+test('recovery paces a cold backlog, backs off and clears the clock on a receipt', t => {
+  let now = 10;
+  t.mock.method(Date, 'now', () => now);
+  const due = createThreadReplayBackoff();
+  assert.equal(due('a', true), false);
+  assert.equal(due('b', true), false);
+  now += 4999;
+  assert.equal(due('a', true), false);
+  now++;
+  assert.equal(due('a', true), true);
+  assert.equal(due('b', true), false);
+  now += 5000;
+  assert.equal(due('a', true), false);
+  assert.equal(due('b', true), true);
+  now += 5000;
+  assert.equal(due('a', true), true);
+  assert.equal(due('a', false), false);
+  now += 60000;
+  assert.equal(due('a', true), false);
+});
 
 const show: ThreadShow = {
   type: 'thread_ledger.thread.show.ok', title: 'Tempo', thread_id: 't',

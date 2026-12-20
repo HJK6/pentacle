@@ -133,8 +133,11 @@ and commits the decision with the message. Success echoes the source
 and includes `destination_thread_id`. If the response is lost, call
 `thread.append.status.v2` with the source and `original_request_id`,
 using a fresh lookup ID. Recovery continues with writes disabled.
-An unknown result permits further lookups only. Never send through V1
-or the blank composer to recover a Closed submission.
+A missing or malformed reply permits only a fresh status lookup.
+For repeated matching unknown results on a writable V2 client, back off
+and replay only the saved request with the identical ID, input and
+decision. A changed source revision blocks replay. Never send through
+V1 or the blank composer to recover a Closed submission.
 
 ### Lead-bound V1 messages
 

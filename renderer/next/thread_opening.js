@@ -4,7 +4,7 @@ const { createThreadOpening, validThreadOpening } = require('../../pentacle-chat
 function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh }) {
   const key = JSON.stringify(['public-opening-v2', namespace]);
   const service = createThreadOpening({
-    nextId: () => env.crypto.randomUUID(), online: () => env.navigator?.onLine !== false,
+    nextId: () => env.crypto.randomUUID(), online: () => enabled && !disposed && env.navigator?.onLine !== false,
     update: change => store.transact(async tx => {
       const previous = (await tx.get(key)) ?? { draft: '' };
       if (!validThreadOpening(previous)) throw new Error('Opening unavailable');
@@ -18,6 +18,7 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
       return cc.threadStart(namespace, frame);
     },
   });
+  let timer, disposed = false;
   let enabled = false, ready = false, busy = false, expanded = false, pending, refused = [];
   const drafts = doc.createElement('div');
   drafts.className = 'thread-recovery';
@@ -57,7 +58,8 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
   const failed = () => { note.textContent = 'Could not access the saved draft.'; render(); };
   box.oninput = () => { void service.edit(box.value).catch(failed); render(); };
   async function run() {
-    if (busy) return;
+    if (busy || disposed) return;
+    env.clearTimeout(timer);
     const input = box.value, original = pending;
     busy = true; note.textContent = 'Sending'; render();
     try {
@@ -69,10 +71,13 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
       note.textContent = result.threadId ? 'Sent' : pending?.state === 'failed' ? 'Failed' : pending ? 'Sending' : '';
       if (result.threadId) { expanded = !!box.value; await refresh(); }
     } catch { failed(); }
-    finally { busy = false; render(); }
+    finally {
+      busy = false; render();
+      if (!disposed && pending?.state === 'sending' && enabled) timer = env.setTimeout(run, 5000);
+    }
   }
   action.onclick = run;
-  return { node, enable(value) { enabled = value; render(); }, async restore() {
+  return { node, dispose() { disposed = true; env.clearTimeout(timer); }, enable(value) { enabled = value; render(); }, async restore() {
     try {
       const saved = await service.load();
       ready = true;

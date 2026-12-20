@@ -173,7 +173,7 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   if (outbox.records && pendingEnabled) {
     recordHost.setAttribute('aria-live', 'polite');
     host.append(recordHost);
-    records = createThreadRecordRecovery({ host: recordHost, threadId: thread.id, records: outbox.records, actions,
+    records = createThreadRecordRecovery({ host: recordHost, threadId: thread.id, records: outbox.records, actions, getShow,
       readable, writable: () => recordEnabled && usable() && !sending, retry: retryRecord, announce, onReply,
       resume: route && (intent => {
         if (!usable() || sending || input.value) return;

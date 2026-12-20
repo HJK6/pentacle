@@ -183,7 +183,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   await session.loadList();
   void opening.restore();
   return { destroy() {
-    if (disposed) return; disposed = true; stopRefresh(); boundary.invalidate();
+    if (disposed) return; disposed = true; stopRefresh(); opening.dispose(); boundary.invalidate();
     const cleanup = view.destroy();
     return Promise.resolve(cleanup).catch(() => {}).then(() => draftQueue.close()).finally(() => store.close());
   } };

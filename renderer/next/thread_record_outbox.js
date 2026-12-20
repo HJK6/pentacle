@@ -63,8 +63,7 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       return intent;
     });
   }
-  // Claim once across tabs. A crash after this commit is ambiguous. All
-  // subsequent operations on the original ID must be reads.
+  // Claim once across tabs. Recovery uses only this persisted V2 frame.
   function start(intent) {
     return transaction(async tx => {
       const prior = await read(tx, intent.thread_id, intent.request_id);

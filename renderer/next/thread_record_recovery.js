@@ -5,7 +5,7 @@ const { threadRecordPresentation } = require('../../pentacle-chat-core/src/servi
 // Local delivery and remote work are independent. Pending pages include
 // requests made on other devices and can be older than the visible transcript.
 function createThreadRecordRecovery({ host, threadId, records, actions, readable, writable,
-  retry, resume, announce, onReply }) {
+  retry, resume, announce, onReply, getShow }) {
   const doc = host.ownerDocument;
   let local = [], revision = 0, reading = false, status = '';
   let pending = new Map(), collecting = new Map(), cursor, lookupOffset = 0;
@@ -92,7 +92,7 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
         if (!readable()) return;
         const item = lookups[lookupOffset++ % lookups.length];
         try {
-          const next = await actions.lookupRecord(item);
+          const next = await actions.lookupRecord(item, writable() ? getShow : undefined);
           if (next.state !== item.state) changed = true;
           if (readable() && next.state === 'answered') onReply(item.intent.request_id);
         } catch (_) { /* An unavailable read never changes delivery. */ }

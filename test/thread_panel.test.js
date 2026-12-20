@@ -336,6 +336,51 @@ test('cold start reads pending work beyond the first authorized page without a l
   assert.equal(page.calls(appendV2).length, 0);
 });
 
+test('a missing append recovers only the immutable frame after backoff', async t => {
+  let now = Date.now(), attempts = 0;
+  t.mock.method(Date, 'now', () => now);
+  const page = await recordPanel(t, { reply(frame) {
+    if (frame.type === lookupV2) return { original_request_id: frame.original_request_id, state: 'unknown' };
+    if (frame.type === appendV2) {
+      if (++attempts === 1) throw new Error('frame lost');
+      return { state: 'saved', dispatch_id: 'one' };
+    }
+  } });
+  await page.send('  exact original  ');
+  const [original] = page.calls(appendV2);
+  await page.refresh();
+  assert.equal(attempts, 1);
+  now += 5000;
+  await page.refresh();
+  assert.deepEqual(page.calls(appendV2), [original, original]);
+  assert.match(page.doc.body.textContent, /Sent/);
+  now += 60000;
+  await page.refresh();
+  assert.equal(attempts, 2);
+});
+
+test('recovery requires a correlated miss and the same Closed revision', async t => {
+  let now = Date.now(), revision = 'original', valid = false;
+  t.mock.method(Date, 'now', () => now);
+  const page = await recordPanel(t, {
+    show: () => ({ ...noLead, state: 'finished', revision, closed_protocol: 'composite_v2',
+      append_protocol: 'composite_v1', pending_protocol: 'composite_v2' }),
+    reply(frame) {
+      if (frame.type === lookupV2) return {original_request_id: valid ? frame.original_request_id : 'wrong', state:'unknown'};
+      if (frame.type === appendV2) throw new Error('lost');
+    },
+  });
+  const routes = page.doc.querySelector('[aria-label="Send destination"]');
+  routes.value = 'new'; routes.dispatchEvent(new page.doc.defaultView.Event('change'));
+  await page.send('Private local text');
+  await page.refresh(); now += 60000; await page.refresh();
+  assert.equal(page.calls(appendV2).length, 1);
+  valid = true;
+  await page.refresh(); revision = 'changed'; now += 60000; await page.refresh();
+  assert.equal(page.calls(appendV2).length, 1);
+  assert.equal(page.calls(startV2).length, 0);
+});
+
 test('a lost acknowledgment survives restart and account switch. Only fresh status reads follow', async t => {
   const first = await recordPanel(t, { reply(frame) {
     if (frame.type === appendV2) throw new Error('connection lost');
@@ -676,6 +721,23 @@ test('definitive refusal during a first send keeps both drafts without a retry o
   restored.button('Resume').click(); await flush();
   assert.equal(box.value, 'First text');
   assert.equal(restored.calls(startV2).length, 0);
+});
+
+test('missing first message reuses its original opening on the blank composer', async t => {
+  let now = Date.now(), attempts = 0;
+  t.mock.method(Date, 'now', () => now);
+  const page = await openFirstMessage(t, { reply(frame) {
+    if (frame.type === startStatus) return { thread_id: undefined, state: 'unknown', original_request_id: frame.original_request_id };
+    if (++attempts === 1) throw new Error('lost');
+    return {state: 'saved', dispatch_id: 'one'};
+  } });
+  await page.edit('A single opening');
+  page.button('Send').click(); await flush();
+  const [original] = page.calls(startV2);
+  now += 5000; await page.refresh();
+  now += 5000; await page.refresh();
+  assert.deepEqual(page.calls(startV2), [original, original]);
+  assert.ok(page.button('New thread'));
 });
 
 test('unknown first-send status and a switched account never mint a replacement operation', async t => {
