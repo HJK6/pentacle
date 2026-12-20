@@ -14,6 +14,8 @@ import thread_source_events as source_events
 import thread_tags as tags
 import thread_direct
 import thread_public_append
+import thread_composite
+import thread_turn_boundary
 from receipt_proof import find_bound_event
 from store_work_index import effective_membership_ids_conn
 from thread_placement import ASSIGNMENT
@@ -183,6 +185,9 @@ def _file_completion(conn, row, state):
 
 def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
     stream, identity = row["to_stream_id"], row["request_id"]
+    composite = thread_composite.route(conn, identity)
+    if composite and stream == composite["stream_id"]:
+        return
     public = conn.execute("SELECT 1 FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
                           (identity, stream)).fetchone() is not None
     if conn.execute(
@@ -190,6 +195,22 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
             (stream, identity)).fetchone():
         if public:
             conn.execute("DELETE FROM v2_thread_public_filing_wait WHERE request_id=?", (identity,))
+        return
+    if composite and public:
+        # Do not construct a direct-message projection from the physical receipt.
+        # A later landed receipt, including a retained one, starts answer filing.
+        if not tags.direct_receipt(row) or not row["submission_confirmed"]:
+            return
+        saved = thread_composite.reservation(conn, identity)
+        if not thread_public_append._matches_reservation(row, saved):
+            return
+        if thread_public_append.filing_held(conn, saved["thread_id"]):
+            conn.execute("INSERT OR IGNORE INTO v2_thread_public_filing_wait VALUES (?,?)", (identity, stream))
+            return
+        conn.execute("DELETE FROM v2_thread_public_filing_wait WHERE request_id=?", (identity,))
+        conn.execute("""INSERT INTO v2_thread_filing_state
+            (source,subject_stream,subject_id,happened_at,reply_state) VALUES ('reply',?,?,?,'waiting')""",
+            (stream, identity, row["created_at"]))
         return
     # A later landed row is the same request, including if the original
     # landing preceded the first enable or has already moved to the archive.
@@ -295,13 +316,17 @@ def find_reply(conn, stream, rows, first_landed, *, archived):
 
 def _reply_decision(conn, row, now, archived, ledger):
     stream, identity = row["subject_stream"], row["subject_id"]
-    public = conn.execute("SELECT thread_id,reply_event_id,reply_stream_id FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
+    public = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
                           (identity, stream)).fetchone()
     if public is not None:
         if thread_public_append.filing_held(conn, public["thread_id"]):
             return None  # Keep this reply waiting without rolling back the rest of the page.
-        if set(tags.live_tags(conn, ("direct_message", stream, identity))) != {("thread", public["thread_id"])}:
+        record = thread_composite.route(conn,identity)
+        subject = ("operator_message",record["stream_id"],identity) if record else ("direct_message",stream,identity)
+        if set(tags.live_tags(conn, subject)) != {("thread", public["thread_id"])}:
             return None
+        if thread_turn_boundary.failed_input(conn, public):
+            return "failed_after_delivery", None
         entry = thread_public_append.find_unambiguous_reply(conn, ledger, row, archived)
         if entry is not None:
             existing = set(tags.live_tags(conn, entry.subject))
@@ -332,9 +357,14 @@ def _reply_decision(conn, row, now, archived, ledger):
     return None
 
 
-def _file_reply(conn, row, decision):
+def _file_reply(conn, row, decision, ledger=None):
     stream, identity = row["subject_stream"], row["subject_id"]
     state, entry = decision
+    record = thread_composite.route(conn,identity)
+    if record and record["route_target"] != stream:
+        record = None
+    if record and state == "failed_after_delivery":
+        thread_composite._finish(conn,record,error=state)
     if state == "direct_answer":
         thread_direct.settle(conn, thread_direct.membership(conn, stream))
         state = "filed"
@@ -345,7 +375,10 @@ def _file_reply(conn, row, decision):
                    else tags.live_tags(conn, ("direct_message", stream, identity)))
         if tags.live_tags(conn, entry.subject):
             targets = [target for target in targets if target != tags.NONE]
-        tags.add_tags(conn, entry, targets, origin="default")
+        if public and record:
+            thread_composite.publish(conn,ledger,record,entry)
+        else:
+            tags.add_tags(conn, entry, targets, origin="default")
         if public is not None:
             conn.execute("""UPDATE v2_thread_public_appends SET reply_event_id=?,reply_stream_id=?
                 WHERE request_id=? AND lead_stream_id=? AND reply_event_id IS NULL""",
@@ -541,7 +574,7 @@ class ThreadLedgerFiling:
             conn.execute("BEGIN IMMEDIATE")
             rows, changes, end = self._replies_decision(conn, start, end, now)
             for row, decision in changes:
-                _file_reply(conn, row, decision)
+                _file_reply(conn, row, decision, self.ledger)
             return self._page_result(rows, end)
 
     @staticmethod
@@ -800,4 +833,8 @@ class ThreadLedgerFiling:
                 checked["replies"] = await self._ask_replies(now)
             except Exception:
                 log.exception("subsystem=thread_filing source=replies action=page_failed")
+            try:
+                await thread_composite.dispatch(self.ledger)
+            except Exception:
+                log.exception("subsystem=thread_filing source=thread_dispatch action=sweep_failed")
             return checked

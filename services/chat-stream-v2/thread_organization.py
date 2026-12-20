@@ -9,6 +9,123 @@ import thread_registry as registry
 import thread_tags as tags
 
 
+VISIBLE_SOURCE = """NOT EXISTS (
+    SELECT 1 FROM v2_thread_direct_attempts a
+    JOIN v2_thread_direct_turns d USING(turn_id)
+    JOIN v2_thread_direct_starts s USING(thread_id)
+    WHERE s.operator IS NOT ? AND a.stream_id IN
+        (e.subject_stream, e.author, json_extract(e.pointer_json,'$.asker'),
+         json_extract(e.pointer_json,'$.recipient_stream_id')))"""
+
+
+def overview(conn, stream, state, actor, path):
+    """One registry snapshot, batch placement and activity. Revision work stays on show."""
+    registry.require_enabled(conn)
+    if not stream:
+        raise ValueError("thread_composite_unavailable")
+    if state is not None and state not in ("open", "parked", "finished"):
+        raise ValueError("thread_state_invalid")
+    canonical = {}
+    for identity, operation, target in conn.execute("""SELECT e.thread_id,e.operation,l.survivor_id
+            FROM v2_thread_events e LEFT JOIN v2_thread_lifecycle_events l USING(sequence)
+            WHERE operation IN ('merged','merge_undo_open','merge_undo_finished') ORDER BY e.sequence"""):
+        canonical[identity] = target if operation == "merged" else identity
+    private = {
+        r[0]
+        for r in conn.execute("SELECT thread_id FROM v2_thread_direct_starts WHERE operator IS NOT ?", (actor,))
+    }
+    items, activity, placements, linked = [], {}, {}, {}
+    for row in conn.execute(registry.CURRENT + " ORDER BY t.rowid DESC", (stream,)):
+        if state is not None and state != row["state"]:
+            continue
+        key = row["thread_id"]
+        survivor = canonical.get(key, key)
+        if not survivor:
+            raise ValueError("thread_merge_record_incomplete")
+        item = dict(row, canonical_thread_id=survivor, merged_into=survivor if survivor != key else None)
+        items.append(registry.shared_view(item) if key in private or survivor in private else item)
+
+    for row in conn.execute("""WITH latest AS (
+            SELECT thread_id,max(sequence) AS sequence FROM v2_thread_events
+            WHERE operation='filed' GROUP BY thread_id)
+            SELECT l.thread_id,l.sequence,e.actor_generation,t.target_kind,t.target_id,a.hue
+            FROM latest l JOIN v2_thread_events e USING(sequence)
+            LEFT JOIN v2_thread_tags t ON t.subject_kind='thread_event' AND t.subject_stream=''
+                AND t.subject_id=CAST(l.sequence AS TEXT) AND t.retired_at IS NULL
+            LEFT JOIN v2_assistant_composite_lanes a ON t.target_kind='lane' AND a.lane_id=t.target_id
+            ORDER BY l.sequence,t.id"""):
+        placement = placements.setdefault(
+            row[0],
+            dict(
+                sequence=row[1],
+                operator_override=row[2] is None,
+                mark=row[0],
+                home_lane=None,
+                linked_lanes=[],
+                goal=None,
+                color_key="gray",
+            ),
+        )
+        if row[3] == "lane":
+            if placement["home_lane"] is None:
+                placement.update(home_lane=row[4], color_key=resolve_hue(row[5]) or "gray")
+            else:
+                placement["linked_lanes"].append(row[4])
+        elif row[3] == "goal":
+            placement["goal"] = row[4]
+
+    for source, stamp, question in conn.execute(
+        f"""
+            SELECT thread_id,max(created_at),NULL FROM v2_thread_events GROUP BY thread_id
+            UNION ALL
+            SELECT json_extract(route_json,'$.thread_id'),max(created_at),NULL
+            FROM v2_assistant_composite_routes WHERE route_id GLOB 'thread-route-*'
+              AND routing_state='queued' GROUP BY stream_id
+            UNION ALL
+            SELECT t.target_id,max(e.happened_at),
+                CASE WHEN e.subject_kind='question' THEN e.subject_id END AS question
+            FROM v2_thread_tags t JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
+            WHERE t.target_kind='thread' AND t.retired_at IS NULL AND e.subject_kind!='thread_event'
+              AND {VISIBLE_SOURCE}
+            GROUP BY t.target_id,question""",
+        (actor,),
+    ):
+        if source in private:
+            continue
+        key = canonical.get(source, source)
+        activity[key] = max(stamp, activity.get(key, ""))
+        if question:
+            linked.setdefault(question, set()).add(key)
+    waiting = set()
+    if path is not None and linked:
+        with tags.open_questions(path) as db:
+            for row in db.execute(
+                f"""SELECT question_id FROM {tags.QUESTION_TABLE}
+                    WHERE question_id IN (SELECT value FROM json_each(?)) AND state='open'""",
+                (json.dumps(list(linked)),),
+            ):
+                waiting.update(linked[row[0]])
+    for item in items:
+        identity, key = item["thread_id"], item["canonical_thread_id"]
+        if key in private or identity in private:
+            continue
+        item.update(
+            last_visible_at=activity.get(key),
+            waiting=key in waiting,
+            filing=placements.get(identity)
+            or dict(
+                sequence=0,
+                home_lane=None,
+                linked_lanes=[],
+                goal=None,
+                operator_override=False,
+                color_key="gray",
+                mark=identity,
+            ),
+        )
+    return {"threads": items, "text": "\n".join(map(registry._line, items)) or "No threads."}
+
+
 def filing(conn, identity):
     row = conn.execute("""SELECT sequence,actor_generation FROM v2_thread_events
         WHERE thread_id=? AND operation='filed' ORDER BY sequence DESC LIMIT 1""", (identity,)).fetchone()

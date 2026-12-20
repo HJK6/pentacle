@@ -90,6 +90,7 @@ from store_work_lane_episodes import WorkLaneEpisodesStoreMixin
 from store_screen_lease import SCREEN_LEASE_DDL, ScreenLeaseStoreMixin, release_holder_conn
 from store_external_work import EXTERNAL_WORK_DDL, _ExternalWorkStoreMixin
 from store_routing import (
+    thread_route_id,
     ASSISTANT_CLASSIFICATION_PASSES_DDL,
     ASSISTANT_CLASSIFICATION_PASSES_OWNER_INDEX_DDL,
     ASSISTANT_DEFERRED_TAG_FILING_DDL,
@@ -9536,6 +9537,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             has_public_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_thread_public_appends'").fetchone()
             public = (conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?", (request,)).fetchone()
                       if has_public_table else None)
+            # A queued composite owns its request key before the native
+            # reservation exists. A generic send cannot claim that gap.
+            if thread_public_claim is None and conn.execute(
+                    """SELECT 1 FROM v2_assistant_composite_routes
+                       WHERE dispatch_id=? AND route_target=? AND input_request_id=?""",
+                    (thread_route_id(request), target, request)).fetchone():
+                raise ValueError("thread_public_append_request_conflict")
             if public is not None and target != public["lead_stream_id"] and thread_public_claim is None:
                 public = None  # Unrelated targets retain their normal key scope.
             if public is not None:

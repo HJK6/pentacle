@@ -1248,13 +1248,41 @@ def _resolve_first_reply_conn(conn, stream_id, payload, tags, tags_present):
     return covered if selector else explicit, group["tags"]
 
 
+def thread_route_id(key: str) -> str:
+    """Bind one logical Send across destinations and both admission and physical claims."""
+    return "thread-route-" + hashlib.sha256(key.encode()).hexdigest()
+
+
+def _projection_birth(conn, stream_id, destination, *, expected_origin_generation=None):
+    """The owning composite must exist even for an internal conversation."""
+    owner = destination.composite if destination is not None else stream_id
+    host, _, session_name = owner.partition(":")
+    session = conn.execute(
+        "SELECT created_at,status,provider FROM sessions WHERE host=? AND session_name=?",
+        (host, session_name),
+    ).fetchone()
+    if expected_origin_generation is not None:
+        current = conn.execute(
+            "SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?",
+            (host, session_name),
+        ).fetchone()
+        if (session is None or session["status"] != "open" or current is None
+                or current["generation"] != expected_origin_generation):
+            raise ValueError("voice_origin_generation_conflict")
+    if session is None or session["status"] != "open" or session["provider"] != "composite":
+        raise ValueError("assistant_composite_projection_unavailable")
+    if destination is not None:
+        return destination.birth(conn, stream_id)
+    return str(session["created_at"])
+
+
 def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication_key, dispatch_id, reply_to_message_id,
                              reply_to_question_id, publish_kind, attachment_ids, evidence_refs,
                              canonical_payload, event, actor_stream_id=None, actor_generation=None,
                              authority_stream_id=None, direct_target_stream_id=None,
                              direct_target_generation=None, direct_single_final=False,
                              proactive_binding_name=None, proactive_env_binding=None,
-                             reply_to_message_ids=None, strict_publication=False) -> dict[str, Any]:
+                             reply_to_message_ids=None, strict_publication=False, destination=None) -> dict[str, Any]:
     """Insert one assistant publication and its receipt on ``conn``.
 
     The caller owns the transaction: it must hold ``BEGIN IMMEDIATE`` and
@@ -1413,12 +1441,7 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
             if any(i not in open_inputs for i in others):
                 raise ValueError("assistant_publish_reply_unverified")
             closing = [open_inputs[i] for i in others]
-    session = conn.execute(
-        "SELECT created_at,status,provider FROM sessions WHERE host=? AND session_name=?",
-        (host, session_name),
-    ).fetchone()
-    if session is None or session["status"] != "open" or session["provider"] != "composite":
-        raise ValueError("assistant_composite_projection_unavailable")
+    birth = _projection_birth(conn, stream_id, destination)
     event_key = hashlib.sha256(event_json.encode("utf-8")).hexdigest()
     identity = "assistant-publish:" + publication_key
     cur = conn.execute(
@@ -1426,7 +1449,7 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
             stream_id,session_created_at,event_key,event_json,event_ts,recorded_at,identity
         ) VALUES (?,?,?,?,?,?,?)""",
         (
-            stream_id, str(session["created_at"]), event_key, event_json,
+            stream_id, birth, event_key, event_json,
             event.get("timestamp"), time.time(), identity,
         ),
     )
@@ -2080,6 +2103,7 @@ class _RoutingStoreMixin:
         voice_answers: dict[str, Any] | None = None,
         expected_origin_generation: str | None = None,
         operator_admission: Callable[[], str | None] | None = None,
+        destination=None,
     ) -> dict[str, Any]:
         """Atomically append the visible USER event and its routing receipt.
 
@@ -2120,6 +2144,11 @@ class _RoutingStoreMixin:
         route_id = "assistant-route-" + hashlib.sha256(
             (stream_id + "\x00" + input_identity).encode("utf-8")
         ).hexdigest()[:32]
+        if destination is not None:
+            if direct_primary or desk_dispatch or scoped_credential_id or attachments or not operator_admission:
+                raise ValueError("assistant_composite_invalid_destination")
+            route_id = destination.route_id
+            admission_payload.update(destination.metadata())
         host, separator, session_name = stream_id.partition(":")
         if not separator or not host or not session_name:
             raise ValueError("assistant_composite_invalid_stream_id")
@@ -2193,6 +2222,8 @@ class _RoutingStoreMixin:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 _claim_scoped_request(conn)
+                if destination is not None:
+                    destination.validate(conn, stream_id, input_request_id, actor_stream_id, body)
                 prior = history_query(conn,
                     "SELECT * FROM v2_assistant_composite_routes WHERE stream_id=? AND input_identity=?",
                     (stream_id, input_identity),
@@ -2209,7 +2240,7 @@ class _RoutingStoreMixin:
                     if frozen_meta is None:
                         # Legacy/no-context admission cannot acquire later page visits.
                         frozen_meta = {"voice": {"duration_s": voice_meta["voice"]["duration_s"]}} if voice_meta else {}
-                    record["receipt_id"] = _ensure_receipt(conn, _routing_iso_now(), frozen_meta) if direct_primary else None
+                    record["receipt_id"] = _ensure_receipt(conn, _routing_iso_now(), frozen_meta) if direct_primary or destination is not None else None
                     record["duplicate"] = True
                     conn.commit()
                     return record
@@ -2230,20 +2261,8 @@ class _RoutingStoreMixin:
                         # queues and replays after the recovery rebind.
                         if not _closed_bound_target_conn(conn, direct_target_stream_id, direct_target_generation):
                             raise ValueError("assistant_direct_generation_conflict") from exc
-                session = conn.execute(
-                    "SELECT created_at,status,provider FROM sessions WHERE host=? AND session_name=?",
-                    (host, session_name),
-                ).fetchone()
-                if expected_origin_generation is not None:
-                    current = conn.execute(
-                        "SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?",
-                        (host, session_name),
-                    ).fetchone()
-                    if (session is None or session["status"] != "open" or current is None
-                            or current["generation"] != expected_origin_generation):
-                        raise ValueError("voice_origin_generation_conflict")
-                if session is None or session["status"] != "open" or session["provider"] != "composite":
-                    raise ValueError("assistant_composite_projection_unavailable")
+                birth = _projection_birth(conn, stream_id, destination,
+                                          expected_origin_generation=expected_origin_generation)
                 timestamp = _routing_iso_now()
                 event = {
                     "stream_id": stream_id,
@@ -2293,7 +2312,7 @@ class _RoutingStoreMixin:
                         stream_id,session_created_at,event_key,event_json,event_ts,recorded_at,identity
                     ) VALUES (?,?,?,?,?,?,?)""",
                     (
-                        stream_id, str(session["created_at"]), event_key, event_json,
+                        stream_id, birth, event_key, event_json,
                         timestamp, time.time(), "assistant-input:" + input_identity,
                     ),
                 )
@@ -2312,7 +2331,9 @@ class _RoutingStoreMixin:
                         timestamp, timestamp, operator_origin(),
                     ),
                 )
-                receipt_id = _ensure_receipt(conn, timestamp) if direct_primary else None
+                receipt_id = _ensure_receipt(conn, timestamp) if direct_primary or destination is not None else None
+                if destination is not None:
+                    destination.link(conn, route_id)
                 row = dict(history_query(conn,
                     "SELECT * FROM v2_assistant_composite_routes WHERE route_id=?", (route_id,),
                 ).fetchone())
@@ -2339,6 +2360,7 @@ class _RoutingStoreMixin:
                 row = conn.execute(
                     """SELECT * FROM v2_assistant_composite_routes
                        WHERE stream_id=? AND routing_state='queued'
+                         AND route_id NOT GLOB 'thread-route-*'
                          AND (lease_until IS NULL OR lease_until<?)
                        ORDER BY created_at,route_id LIMIT 1""",
                     (stream_id, now),

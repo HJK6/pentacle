@@ -775,6 +775,11 @@ def direct_message_entry(conn, row):
     if canonical_dispatch_subject(conn, row):
         return None
     stream = row["to_stream_id"]
+    from thread_composite import route
+    owner = route(conn, row["request_id"])
+    if owner and stream in (owner["stream_id"], owner["route_target"]):
+        # Both admission and physical receipts are witnesses of the same USER.
+        return None
     host, _, seat = stream.partition(":")
     if conn.execute("SELECT 1 FROM sessions WHERE host=? AND session_name=? AND provider='composite'",
                     (host, seat)).fetchone():

@@ -1,0 +1,534 @@
+"""Exercise the public operator boundary, including restarts between native turns."""
+
+import asyncio
+import pytest
+import test_send_semantics
+from store import Store
+from test_assistant_composite_addressing import SEAT_B, _run
+from test_thread_direct import OPERATOR, prepare, install_transcript, native_event
+from test_thread_public_filing import turn
+from test_thread_overlap import restart
+
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+
+
+@pytest.mark.parametrize("mode", ["same", "restart", "restart-delivered", "same-body"])
+def test_serial_composite(tmp_path, monkeypatch, mode):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "pair.db")))
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        a = await turn(h, SEAT_B, "first")
+        b = dict(a, request_id="second", input="Two\nlines")
+
+        if mode == "same-body":
+            b["input"] = a["input"]
+
+        async def send(arg):
+            return await ledger.request("thread.append.v1", arg, OPERATOR)
+
+        async def status(arg):
+            return await ledger.request(
+                "thread.append.status",
+                dict(
+                    thread_id=arg["thread_id"],
+                    request_id="read-" + arg["request_id"],
+                    original_request_id=arg["request_id"],
+                ),
+                OPERATOR,
+            )
+
+        def counts(c):
+            return tuple(
+                c.execute(
+                    "SELECT count(*) FROM " + table + " WHERE stream_id=?", (ledger.composite_stream,)
+                ).fetchone()[0]
+                for table in (
+                    "session_event_tail",
+                    "v2_assistant_composite_routes",
+                    "v2_assistant_composite_publications",
+                )
+            )
+
+        def effects(c):
+            return counts(c), tuple(
+                c.execute("SELECT count(*) FROM " + table).fetchone()[0]
+                for table in (
+                    "v2_assistant_classification_passes",
+                    "v2_outbound_notices",
+                    "v2_thread_lead_returns",
+                    "sessions",
+                )
+            )
+
+        before = await h.store.read_feature(effects)
+        activity = ledger.composite.activity_snapshot()
+        from unittest.mock import Mock
+
+        summary = Mock(wraps=ledger.composite._advance_summary)
+        monkeypatch.setattr(ledger.composite, "_advance_summary", summary)
+        assert (await status(a))["state"] == "unknown"
+        first, second = await asyncio.gather(send(a), send(b))
+        assert first["state"] == second["state"] == "admitted"
+        assert first["dispatch_id"] != second["dispatch_id"]
+        assert await send(a) == first
+        with pytest.raises(ValueError, match="conflict"):
+            await send(dict(a, input="Other"))
+        with pytest.raises(ValueError, match="pending"):
+            await ledger.request("thread.append", dict(a, request_id="legacy"), OPERATOR)
+        assert h.inputs_at(SEAT_B) == 0
+        if mode == "restart":
+            ledger, filing = await restart(h, ledger)
+        await filing.tick()
+        assert h.inputs_at(SEAT_B) == 1
+        if mode == "restart-delivered":
+            ledger, filing = await restart(h, ledger)
+        assert (await status(a))["state"] == "delivered"
+        assert (await status(b))["state"] == "admitted"
+        await filing.tick()
+        assert h.inputs_at(SEAT_B) == 1
+        for args in (a, b):
+            await native_event(h, SEAT_B, "Final " + args["input"], "assistant", "answer-" + args["request_id"])
+            await filing.tick()
+            await filing.tick()
+            assert (await status(args))["state"] == "answered"
+            assert h.inputs_at(SEAT_B) == 2
+        for check in ("reconnect", "restart", "rebuild"):
+            if check == "restart":
+                ledger, filing = await restart(h, ledger)
+            if check == "rebuild":
+                await ledger.request("rebuild", {}, OPERATOR)
+            await filing.tick()
+            for args in (a, b):
+                result = await ledger.request("timeline", {"thread": args["thread_id"], "full": True}, OPERATOR)
+                entries = [e for e in result["entries"] if e["entry_kind"] != "thread_event"]
+                assert not any(e["subject_kind"].startswith("direct") for e in entries)
+                own = [e for e in entries if e.get("request_id") == args["request_id"]]
+                assert [e["text"] for e in own] == ["Final " + args["input"], args["input"]]
+                assert (await send(args))["state"] == "answered"
+            assert h.inputs_at(SEAT_B) == 2
+            assert await h.store.read_feature(effects) == before
+            summary.assert_not_called()
+            assert ledger.composite.activity_snapshot() == activity
+            assert (
+                await h.store.claim_assistant_composite_route(stream_id=ledger.composite_stream, owner="ordinary")
+                is None
+            )
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_overview(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        a = await turn(h, SEAT_B, "first")
+        view = await ledger.request("thread.list", {"overview": True, "include_context": True}, OPERATOR)
+        (row,) = view["threads"]
+        assert "revision" not in row and row["last_visible_at"] and row["waiting"] is False
+        detail = await ledger.request(
+            "thread.show", {"thread_id": a["thread_id"], "include_context": True}, OPERATOR
+        )
+        assert detail["append_protocol"] == "composite_v1"
+        assert detail["append_target"] == a["expected_lead"]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("mode", ["handoff", "retry", "lost-wake", "bypass", "different-lead"])
+def test_dispatch_fences(tmp_path, monkeypatch, mode):
+    from test_assistant_composite_addressing import SENDER
+    from test_thread_registry import command
+    import thread_composite
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "pair.db")))
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        a = await turn(h, SEAT_B, "first")
+        b = dict(a, request_id="second", input="Other")
+
+        async def send(args):
+            return await ledger.request("thread.append.v1", args, OPERATOR)
+
+        async def status(args):
+            return (
+                await ledger.request(
+                    "thread.append.status",
+                    dict(
+                        thread_id=args["thread_id"],
+                        request_id="read-" + args["request_id"],
+                        original_request_id=args["request_id"],
+                    ),
+                    OPERATOR,
+                )
+            )["state"]
+
+        await send(a)
+        if mode == "bypass":
+            with pytest.raises(Exception, match="thread_public_append_request_conflict"):
+                await h.server._on_send(
+                    {
+                        "stream_id": SEAT_B,
+                        "request_id": a["request_id"],
+                        "text": a["input"],
+                        "_auth_context": OPERATOR,
+                    }
+                )
+            assert h.inputs_at(SEAT_B) == 0
+            return
+        if mode == "retry":
+            await command(h, "lead.clear", a["thread_id"])
+            await filing.tick()
+            assert await status(a) == "not_delivered"
+            await command(h, "lead.set", a["thread_id"], stream=SEAT_B)
+            assert (await send(a))["state"] == "not_delivered"
+            retry = dict(a, retry_of="first", request_id="second")
+            results = await asyncio.gather(
+                send(retry), send(dict(retry, request_id="third")), send(a), return_exceptions=True
+            )
+            assert isinstance(results[1], ValueError) and results[0]["state"] == "admitted"
+            assert results[2]["state"] == "not_delivered"
+            await filing.tick()
+            assert h.inputs_at(SEAT_B) == 1
+            return
+        await filing.tick()
+        if mode == "handoff":
+            await command(h, "lead.clear", a["thread_id"])
+            b = await turn(h, SEAT_B, "another-thread")
+        if mode == "different-lead":
+            b = await turn(h, SENDER, "independent-thread")
+        await send(b)
+        await filing.tick()
+        assert h.inputs_at(SEAT_B) == 1
+        if mode == "different-lead":
+            assert h.inputs_at(SENDER) == 1 and await status(b) == "delivered"
+            return
+        assert await status(b) == "admitted"
+        await native_event(h, SEAT_B, "Answer one", "assistant", "answer-one")
+        if mode == "lost-wake":
+
+            async def offline(_ledger):
+                pass
+
+            with monkeypatch.context() as patch:
+                patch.setattr(thread_composite, "dispatch", offline)
+                await filing.tick()
+                assert await status(a) == "answered" and h.inputs_at(SEAT_B) == 1
+            ledger, filing = await restart(h, ledger)
+        await filing.tick()
+        assert await status(a) == "answered" and await status(b) == "delivered"
+        assert h.inputs_at(SEAT_B) == 2
+        await native_event(h, SEAT_B, "Answer two", "assistant", "answer-two")
+        await filing.tick()
+        assert await status(b) == "answered"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_two_sockets_and_reconnect(tmp_path, monkeypatch):
+    from _shared import operator_auth
+    from test_thread_wiring import _socket
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        a = await turn(h, SEAT_B, "socket-a")
+        b = dict(a, request_id="socket-b", input="Second\n" + "b" * 225)
+        server = h.server
+        server.host, server.binds, server.port = "127.0.0.1", ["127.0.0.1"], 0
+        reg = server.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / "ops.json")
+        desktop, mobile = reg.issue("pentacle")[1], reg.issue("pentacle-mobile")[1]
+        url = "ws://127.0.0.1:" + str(await server.bind())
+        try:
+            async with _socket(url, credential=desktop) as web, _socket(url, credential=mobile) as phone:
+                show = await web(
+                    "thread_ledger.thread.show", "show", thread_id=a["thread_id"], include_context=True
+                )
+                assert show.get("append_protocol") == "composite_v1", show
+                assert show["append_target"] == a["expected_lead"]
+
+                async def send(client, arg):
+                    payload = dict(arg)
+                    return await client("thread_ledger.thread.append.v1", payload.pop("request_id"), **payload)
+
+                for client, arg in ((web, a), (phone, b)):
+                    response = await send(client, arg)
+                    assert response.get("state") == "admitted", response
+                await filing.tick()
+                assert h.inputs_at(SEAT_B) == 1
+                await native_event(h, SEAT_B, "First final", "assistant", "answer-first")
+                await filing.tick()
+                assert h.inputs_at(SEAT_B) == 2
+                await native_event(h, SEAT_B, "Second final", "assistant", "answer-second")
+                await filing.tick()
+            for cred, arg in ((desktop, a), (mobile, b)):
+                async with _socket(url, credential=cred) as client:
+                    result = await client(
+                        "thread_ledger.thread.append.status",
+                        "status-id",
+                        original_request_id=arg["request_id"],
+                        thread_id=arg["thread_id"],
+                    )
+                    assert result.get("state") == "answered" and result["request_id"] == "status-id", result
+                    assert result["original_request_id"] == arg["request_id"]
+                    page = await client("thread_ledger.timeline", "read", thread=a["thread_id"], full=True)
+                    assert [e["text"] for e in page["entries"] if e.get("request_id")] == [
+                        "Second final",
+                        "First final",
+                        b["input"],
+                        a["input"],
+                    ]
+            assert h.inputs_at(SEAT_B) == 2
+        finally:
+            await server.close()
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_overview_batch(tmp_path, monkeypatch):
+    from test_thread_registry import opened
+    import thread_organization
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        counts = []
+        last = 0
+        for count in (1, 10, 50):
+            for i in range(count - last):
+                await opened(h, "Example " + str(count) + "/" + str(i))
+
+            def trace(c):
+                selects = []
+                c.set_trace_callback(
+                    lambda sql: selects.append(sql) if sql.lstrip().upper().startswith(("WITH", "SELECT")) else None
+                )
+                try:
+                    result = thread_organization.overview(
+                        c, ledger.composite_stream, None, OPERATOR["operator_principal"], None
+                    )
+                    assert len(result["threads"]) == count
+                    assert not any("revision" in row for row in result["threads"])
+                finally:
+                    c.set_trace_callback(None)
+                return len(selects)
+
+            counts.append(await h.store.read_feature(trace))
+            last = count
+        print("overview SELECTs at 1,10,50", counts)
+        assert 0 < counts[0] == counts[1] == counts[2] <= 10
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "claims",
+        "archive",
+        "uncertain",
+        "inflight",
+        "missing-receipt",
+        "missing-event",
+        "missing-owner",
+        "rollback",
+        "stream-read",
+    ],
+)
+def test_recovery_boundaries(tmp_path, monkeypatch, case):
+    import sqlite3
+    from contextlib import closing
+    from retention import EventSchema, ensure_archive_table, initialize_history_pair
+    import thread_tags as tags
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "pair.db")))
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        a = await turn(h, SEAT_B, "one")
+
+        async def send(arg, actor=OPERATOR):
+            return await ledger.request("thread.append.v1", arg, actor)
+
+        async def status():
+            return await ledger.request(
+                "thread.append.status",
+                dict(request_id="check", original_request_id="one", thread_id=a["thread_id"]),
+                OPERATOR,
+            )
+
+        if case == "rollback":
+
+            def abort(conn):
+                with conn:
+                    conn.execute("""CREATE TRIGGER abort_turn BEFORE INSERT ON v2_thread_tags
+                        WHEN NEW.subject_kind='operator_message' BEGIN SELECT RAISE(ABORT,'rollback-test'); END""")
+
+            await ledger.write(abort)
+            with pytest.raises(sqlite3.IntegrityError, match="rollback-test"):
+                await send(a)
+            assert (await status())["state"] == "unknown"
+            assert await h.receipts("thread:" + a["thread_id"]) == (0, 0)
+            assert not await h.store.read_feature(
+                lambda c: c.execute("SELECT 1 FROM session_event_tail WHERE stream_id LIKE 'thread:%'").fetchone()
+            )
+            return
+        first = await send(a)
+        if case == "claims":
+            from test_assistant_composite_addressing import SENDER
+
+            other = await turn(h, SENDER, "other")
+            with pytest.raises(ValueError, match="unauthorized"):
+                await send(dict(other, request_id="one"))
+            with pytest.raises(ValueError, match="unauthorized"):
+                await send(a, dict(OPERATOR, operator_principal="operator:other"))
+            with pytest.raises(ValueError, match="conflict"):
+                await send(dict(a, expected_lead=other["expected_lead"]))
+            with pytest.raises(ValueError, match="stale"):
+                await send(dict(a, request_id="stale", expected_lead=other["expected_lead"]))
+            with pytest.raises(ValueError, match="invalid"):
+                await send(dict(a, stream_id=ledger.composite_stream))
+            assert (
+                await h.store.claim_assistant_composite_route(
+                    stream_id="thread:" + a["thread_id"], owner="ordinary"
+                )
+                is None
+            )
+            return
+        if case == "stream-read":
+            with pytest.raises(ValueError, match="thread_target_invalid"):
+                await ledger.request("timeline", {"stream": "thread:" + a["thread_id"]}, OPERATOR)
+            return
+        if case.startswith("missing-"):
+            if case == "missing-owner":
+                await filing.tick()
+                await send(dict(a, request_id="two", input="Next"))
+
+            def remove(conn):
+                with conn:
+                    if case == "missing-owner":
+                        conn.execute("DELETE FROM v2_thread_public_appends WHERE request_id='one'")
+                    elif case == "missing-event":
+                        conn.execute("DELETE FROM session_event_tail WHERE stream_id LIKE 'thread:%'")
+                    else:
+                        conn.execute("DELETE FROM v2_send_receipts WHERE request_id='one'")
+
+            await ledger.write(remove)
+            state = "delivered" if case == "missing-owner" else "admitted"
+            reply = await status()
+            assert reply["state"] == state and reply["dispatch_id"] == first["dispatch_id"]
+            if case == "missing-receipt":
+                assert await h.receipts() == (0, 0)
+            await filing.tick()
+            assert h.inputs_at(SEAT_B) == int(case == "missing-owner")
+            return
+        if case == "uncertain":
+
+            async def interrupted(name, text, **kwargs):
+                await kwargs["before_body"]()
+                raise asyncio.CancelledError()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(h.tmux, "paste", interrupted)
+                with pytest.raises(asyncio.CancelledError):
+                    await filing.tick()
+            ledger, filing = await restart(h, ledger)
+            await filing.tick()
+            assert (await status())["state"] == "admitted"
+            assert await send(a) == first
+            assert h.inputs_at(SEAT_B) == 0
+            return
+        if case == "inflight":
+            paste = h.tmux.paste
+
+            async def overlap(name, text, **kwargs):
+                assert (await send(dict(a, request_id="two", input="Next")))["state"] == "admitted"
+                await paste(name, text, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(h.tmux, "paste", overlap)
+                await asyncio.wait_for(filing.tick(), 5)
+            assert h.inputs_at(SEAT_B) == 1
+            reopened = await ledger.request("timeline", {"thread": a["thread_id"], "full": True}, OPERATOR)
+            assert [row["text"] for row in reopened["entries"] if row.get("request_id")] == ["Next", a["input"]]
+            await native_event(h, SEAT_B, "Answer", "assistant", "first-final")
+            await filing.tick()
+            assert h.inputs_at(SEAT_B) == 2
+            return
+        await filing.tick()
+        await native_event(h, SEAT_B, "Answer", "assistant", "answer")
+
+        def archive(conn):
+            initialize_history_pair(conn)
+            conn.commit()
+            schema = EventSchema(conn)
+            ensure_archive_table(conn.history_archive_path, schema.create_sql, schema.table)
+            assert conn.history_archive_path.is_relative_to(tmp_path)
+            events = conn.execute(
+                "SELECT * FROM session_event_tail WHERE stream_id IN (?,?)", (SEAT_B, "thread:" + a["thread_id"])
+            ).fetchall()
+            assert events
+            with closing(sqlite3.connect(conn.history_archive_path)) as db, db:
+                db.executemany(
+                    "INSERT INTO session_event_tail ("
+                    + ",".join(events[0].keys())
+                    + ") VALUES ("
+                    + ",".join("?" for _ in events[0])
+                    + ")",
+                    events,
+                )
+            with conn:
+                conn.executemany(
+                    "DELETE FROM session_event_tail WHERE event_id=?", [(e["event_id"],) for e in events]
+                )
+
+        await ledger.write(archive)
+        ledger, filing = await restart(h, ledger)
+        await filing.tick()
+        assert (await status())["state"] == "answered"
+        await ledger.request("rebuild", {}, OPERATOR)
+        page = await ledger.request("timeline", dict(thread=a["thread_id"], full=True), OPERATOR)
+        assert [r["text"] for r in page["entries"] if r.get("request_id")] == ["Answer", a["input"]]
+        assert not await h.store.read_feature(lambda c: tags.resolve(c, "direct_message", "one", SEAT_B), slow=True)
+        assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("phase", ["admitted", "landed", "filed"])
+def test_pending_merge_never_redirects_a_route(tmp_path, monkeypatch, phase):
+    from test_assistant_composite_addressing import SENDER
+    from test_thread_registry import command
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        a = await turn(h, SEAT_B, "original")
+        other = await turn(h, SENDER, "other")
+        await ledger.request("thread.append.v1", a, OPERATOR)
+        if phase != "admitted":
+            await filing.tick()
+        if phase == "filed":
+            await filing.tick()
+        with pytest.raises(ValueError, match="thread_pending_reply"):
+            await command(h, "merge.preview", a["thread_id"], survivor_id=other["thread_id"])
+        await filing.tick()
+        await native_event(h, SEAT_B, "First final", "assistant", "answer")
+        await filing.tick()
+        assert (await ledger.request("thread.append.v1", a, OPERATOR))["state"] == "answered"
+        assert h.inputs_at(SEAT_B) == 1 and h.inputs_at(SENDER) == 0
+
+    _run(tmp_path, journey, front_desk=True)
