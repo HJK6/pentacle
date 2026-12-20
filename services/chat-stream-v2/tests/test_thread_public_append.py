@@ -1473,3 +1473,168 @@ def test_receiver_cancel_during_writer_settlement(tmp_path, monkeypatch, commit)
         assert h.inputs_at(SEAT_B) == (0 if commit else 1)
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_full_public_exchange_after_reconnect(tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    import test_send_semantics
+    from sessions import VerbError
+    from store import Store
+    from test_thread_direct import install_transcript, native_event
+    from thread_ledger import ThreadLedger
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "reconnect.db")))
+    question = "Public question\n\n" + "many   words " * 20 + "\nEND-QUESTION"
+    answer = "Native answer\n" + "more  words " * 20 + "\nEND-ANSWER"
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
+        identity = (await command(h, "open", caller=desk, title="Resume"))["thread_id"]
+        other = (await command(h, "open", caller=desk, title="Control"))["thread_id"]
+        lead = (await command(h, "lead.set", identity, stream=SEAT_B))["lead"]
+
+        async def wire(action, auth, **fields):
+            name = "thread_ledger." + action
+            return await ledger.wire_handlers()[name]({"type": name, "_auth_context": dict(auth), **fields})
+
+        args = {"thread_id": identity, "request_id": "long-append", "expected_lead": lead, "input": question}
+        assert (await wire("thread.append", OPERATOR, **args))["state"] == "landed"
+        event = await native_event(h, SEAT_B, answer, "assistant", "long-answer")
+        await filing.tick()
+        task = ledger._public_fence_recovery_task
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert h.store.stop()
+        h.store.start()
+        h.comms._pane_input_locks.clear()
+        ledger = h.ledger = h.server.thread_ledger = ThreadLedger(server=h.server)
+        await ledger.initialize()
+
+        # The reconnecting client has the thread ID, not the original request or transcript.
+        page = await wire("timeline", OPERATOR, thread=identity, full=True)
+        rows = {row["subject_kind"]: row for row in page["entries"]}
+        assert rows["direct_message"]["subject_id"] == args["request_id"]
+        assert rows["direct_reply"]["subject_id"] == str(event)
+        with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
+            await wire("timeline", h.peer(), thread=identity, full=True)
+
+        def compact(control):
+            encoded = json.dumps(control)
+            assert "END-QUESTION" not in encoded and "END-ANSWER" not in encoded
+
+        separate = await wire("timeline", OPERATOR, thread=other, full=True)
+        assert not {"direct_message", "direct_reply"} & {row["subject_kind"] for row in separate["entries"]}
+        compact(separate)
+        compact(await wire("timeline", OPERATOR, thread=identity))
+        for caller in (desk, {**OPERATOR, "operator_principal": "operator:other"}, {**OPERATOR, **h.peer()}):
+            compact(await wire("timeline", caller, thread=identity, full=True))
+        for standing in (True, None):
+            ledger.public_append_standing_checker = lambda conn, source: standing
+            compact(await wire("timeline", OPERATOR, thread=identity, full=True))
+        ledger.public_append_standing_checker = None
+        assert h.inputs_at(SEAT_B) == 1
+        for kind, body in (("direct_message", question), ("direct_reply", answer)):
+            row = rows[kind]
+            assert row["opening_words"] == " ".join(body.split())[:160]
+            assert row.get("full_text") is True and row["text"] == body
+            assert body in page["text"]
+
+        # A tag correction can move the index entry, never the reservation's audience.
+        for kind in ("direct_message", "direct_reply"):
+            subject = kind + ":" + rows[kind]["subject_id"]
+            await wire("tag.remove", OPERATOR, subject=subject, stream=SEAT_B, tag="thread:" + identity)
+            await wire("tag.add", OPERATOR, subject=subject, stream=SEAT_B, tag="thread:" + other)
+        moved = await wire("timeline", OPERATOR, thread=other, full=True)
+        assert {"direct_message", "direct_reply"} <= {row["subject_kind"] for row in moved["entries"]}
+        compact(moved)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_pending_distinguishes_initial_outage_from_broken_schema():
+    import sqlite3
+    from contextlib import closing
+
+    from thread_public_append import input_pending
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        assert input_pending(conn, SEAT_B)  # No authoritative fence read is possible.
+        conn.execute("CREATE TABLE v2_thread_public_send_fences(request_id TEXT)")
+        with pytest.raises(sqlite3.OperationalError, match="v2_thread_public_appends"):
+            input_pending(conn, SEAT_B)
+
+
+def test_failed_reinitialization_keeps_existing_receiver_hold(tmp_path, monkeypatch):
+    import thread_tags
+    from sessions import VerbError
+    from thread_ledger import ThreadLedger
+
+    def unavailable(conn):
+        raise RuntimeError("ledger unavailable")
+
+    async def journey(h):
+        ledger, args = await _receiver_case(h)
+        assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "unresolved"
+        monkeypatch.setattr(thread_tags, "initialize", unavailable)
+        restarted = ThreadLedger(server=h.server)
+        await restarted.initialize()
+        assert not restarted.available
+        with pytest.raises(VerbError, match="receiver"):
+            async with h.comms._pane_input_lock(SEAT_B):
+                pytest.fail("unavailable ledger released a pending receiver")
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_first_boot_outage_requires_fence_read_and_recovers_once(tmp_path):
+    import asyncio
+    from smoke.test_assistant_owed_socket import operator_send
+    from test_assistant_batched_replies import daemon, land, query
+
+    key = "boot-recovery"
+    with daemon(tmp_path, ledger_fail=True) as (state, _):
+        assert not query(tmp_path, "SELECT 1 FROM sqlite_master WHERE name='v2_thread_tags'")
+        assert not query(tmp_path, "SELECT * FROM v2_thread_public_send_fences")
+        land(state, tmp_path, key)
+    with daemon(tmp_path) as (state, _):
+        reply = asyncio.run(operator_send(state["port"], state["credential"], key))
+        assert reply["type"] == "send.result"
+    events = query(tmp_path, """SELECT event_id FROM session_event_tail
+        WHERE json_extract(event_json,'$.kind')='USER'
+        AND instr(json_extract(event_json,'$.text'),?)""", ("reply_to_message_id: " + key + "\n",))
+    assert len(events) == 1
+
+
+def test_receiver_bootstrap_is_atomic_and_never_replaces_lost_state(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from retention import HISTORY_SEQUENCE_DDL
+    from thread_public_append import input_pending, prepare_receiver
+
+    def interrupt(action, table, *unused):
+        if action == sqlite3.SQLITE_CREATE_TABLE and table == "v2_thread_public_send_fences":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with closing(sqlite3.connect(tmp_path / "bootstrap.db", isolation_level=None)) as conn:
+        conn.execute(HISTORY_SEQUENCE_DDL)
+        conn.execute("INSERT INTO v2_send_receipt_sequence VALUES (1,0,'fixture','',1)")
+        conn.execute("CREATE TABLE v2_send_receipts(request_id TEXT)")
+        conn.set_authorizer(interrupt)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            prepare_receiver(conn)
+        conn.set_authorizer(None)
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name GLOB 'v2_thread_public_*'").fetchone()
+        assert input_pending(conn, SEAT_B)
+        conn.execute("UPDATE v2_send_receipt_sequence SET high_water=1")
+        prepare_receiver(conn)
+        assert input_pending(conn, SEAT_B)
+        conn.execute("CREATE TABLE v2_thread_public_appends(request_id TEXT)")
+        with pytest.raises(ValueError, match="thread_receiver_state_unavailable"):
+            prepare_receiver(conn)
+        assert input_pending(conn, SEAT_B)

@@ -289,7 +289,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     return rows
 
 
-def _read_full_text(conn, row):
+def _read_full_text(conn, row, identity, public_operator):
     kind, stream, key = row["subject_kind"], row["subject_stream"], row["subject_id"]
     try:
         if kind == "operator_message":
@@ -297,6 +297,10 @@ def _read_full_text(conn, row):
             text = entry.text if entry is not None else None
         elif row["entry_kind"] == "publication" and kind == "publication":
             text = tags.publication_text(conn, stream, key)
+        elif public_operator and kind in {"direct_message", "direct_reply"}:
+            text = thread_public_append.timeline_body(conn, identity, public_operator, row)
+            if text is None:
+                return
         else:
             return
     except SOURCE_READ_ERRORS:
@@ -718,6 +722,8 @@ class ThreadLedger:
         if hooks is not None:
             hooks.public_delivery = thread_public_append.ThreadLedgerPublicDelivery(self)
         def initialize_tables(conn):
+            if hooks is not None:
+                thread_public_append.prepare_receiver(conn)
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
@@ -1018,9 +1024,16 @@ class ThreadLedger:
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
                                      after_key=args.get("after_key"),
                                      kinds=(entry_kind,) if entry_kind else None, actor=actor)
+                public_operator = None
+                if full and role == "operator" and any(
+                        row["subject_kind"] in {"direct_message", "direct_reply"} for row in rows):
+                    try:
+                        public_operator = thread_public_append.timeline_operator(conn, self, target[1], auth)
+                    except SOURCE_READ_ERRORS:
+                        pass  # Unverified public origin or audience keeps the compact projection.
                 for row in rows:
                     if full:
-                        _read_full_text(conn, row)
+                        _read_full_text(conn, row, target[1], public_operator)
                     if row["subject_kind"] != "delivery":
                         continue
                     for source in row["pointer"].get("sources", ()):

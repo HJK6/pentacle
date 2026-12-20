@@ -15,6 +15,37 @@ import thread_tags as tags
 from store_assistant_binding import _seat_conn
 
 
+def _create_receiver_tables(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_public_appends (
+        request_id TEXT PRIMARY KEY NOT NULL,
+        thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
+        operator TEXT NOT NULL, lead_stream_id TEXT NOT NULL,
+        lead_generation TEXT NOT NULL, input_digest TEXT NOT NULL,
+        reply_event_id INTEGER, reply_stream_id TEXT, send_attempted INTEGER NOT NULL DEFAULT 0,
+        CHECK((reply_event_id IS NULL)=(reply_stream_id IS NULL)))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_public_send_fences (
+        request_id TEXT NOT NULL REFERENCES v2_thread_public_appends(request_id),
+        thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
+        lock_device INTEGER NOT NULL, lock_inode INTEGER NOT NULL, PRIMARY KEY(request_id,thread_id))""")
+
+
+def prepare_receiver(conn):
+    """A first boot needs an authoritative receiver read even if optional filing fails."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        names = {r[0] for r in conn.execute("""SELECT name FROM sqlite_master
+            WHERE name GLOB 'v2_thread_*' OR name GLOB 'v2_public_send_fence_*'""")}
+        if not names and conn.execute("""SELECT 1 FROM v2_send_receipt_sequence
+                WHERE singleton=1 AND high_water=0
+                AND NOT EXISTS (SELECT 1 FROM v2_send_receipts)""").fetchone():
+            # This commit is independent of the optional ledger transaction. Never
+            # fill in a missing half of an existing receiver store with empty state.
+            _create_receiver_tables(conn)
+        elif any(name.startswith(("v2_thread_public_", "v2_public_send_fence_")) for name in names):
+            if not {"v2_thread_public_appends", "v2_thread_public_send_fences"} <= names:
+                raise ValueError("thread_receiver_state_unavailable")
+
+
 def initialize(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_public_origins (
         thread_id TEXT PRIMARY KEY NOT NULL REFERENCES v2_threads(thread_id),
@@ -24,13 +55,7 @@ def initialize(conn):
         BEFORE UPDATE ON v2_thread_public_origins BEGIN SELECT RAISE(ABORT,'immutable thread origin'); END""")
     conn.execute("""CREATE TRIGGER IF NOT EXISTS v2_thread_public_origins_no_delete
         BEFORE DELETE ON v2_thread_public_origins BEGIN SELECT RAISE(ABORT,'immutable thread origin'); END""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_public_appends (
-        request_id TEXT PRIMARY KEY NOT NULL,
-        thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
-        operator TEXT NOT NULL, lead_stream_id TEXT NOT NULL,
-        lead_generation TEXT NOT NULL, input_digest TEXT NOT NULL,
-        reply_event_id INTEGER, reply_stream_id TEXT, send_attempted INTEGER NOT NULL DEFAULT 0,
-        CHECK((reply_event_id IS NULL)=(reply_stream_id IS NULL)))""")
+    _create_receiver_tables(conn)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(v2_thread_public_appends)")}
     for column, kind in (("reply_event_id", "INTEGER"), ("reply_stream_id", "TEXT"),
                          ("send_attempted", "INTEGER NOT NULL DEFAULT 0")):
@@ -39,10 +64,6 @@ def initialize(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_public_filing_wait (
         request_id TEXT PRIMARY KEY NOT NULL REFERENCES v2_thread_public_appends(request_id),
         stream_id TEXT NOT NULL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_public_send_fences (
-        request_id TEXT NOT NULL REFERENCES v2_thread_public_appends(request_id),
-        thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
-        lock_device INTEGER NOT NULL, lock_inode INTEGER NOT NULL, PRIMARY KEY(request_id,thread_id))""")
     fence_columns = {row["name"] for row in conn.execute("PRAGMA table_info(v2_thread_public_send_fences)")}
     for column in ("lock_device", "lock_inode", "directory_device", "directory_inode"):
         if column not in fence_columns:
@@ -305,6 +326,44 @@ def _matches_reservation(row, reservation):
         return False
 
 
+def timeline_operator(conn, ledger, identity, auth):
+    """Only the original operator may resume a public append on another client."""
+    actor = thread_direct.operator(auth)
+    _public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
+    return actor
+
+
+def timeline_body(conn, identity, operator, row):
+    """A tag alone cannot grant access to a direct source or a different thread."""
+    kind, stream, key = row["subject_kind"], row["subject_stream"], row["subject_id"]
+    if set(tags.live_tags(conn, (kind, stream, key))) != {("thread", identity)}:
+        return None
+    if kind == "direct_message":
+        reservation = conn.execute("""SELECT * FROM v2_thread_public_appends
+            WHERE request_id=? AND lead_stream_id=? AND thread_id=? AND operator=?""",
+            (key, stream, identity, operator)).fetchone()
+        if reservation is None:
+            return None
+        for receipt in tags.receipt_rows(conn, key, stream):
+            if (receipt["submission_confirmed"] == 1 and tags.direct_receipt(receipt)
+                    and _matches_reservation(receipt, reservation)):
+                return receipt["display_text"]
+    elif kind == "direct_reply":
+        event_id = row["pointer"].get("event_id")
+        if type(event_id) is not int or str(event_id) != key:
+            return None
+        if not conn.execute("""SELECT 1 FROM v2_thread_public_appends
+                WHERE reply_event_id=? AND reply_stream_id=? AND lead_stream_id=?
+                AND thread_id=? AND operator=?""", (event_id, stream, stream, identity, operator)).fetchone():
+            return None
+        event = tags.bound_event(conn, event_id)
+        if (event is not None and event["stream_id"] == stream
+                and event["session_created_at"] == row["pointer"].get("session_created_at")):
+            entry = tags.direct_reply_entry(event)
+            return entry.text if entry else None
+    return None
+
+
 def reconcile(conn, ledger, args, auth, *, is_standing=None):
     """Read one reservation without authorizing another physical send."""
     actor = thread_direct.operator(auth)
@@ -449,17 +508,21 @@ def close_blocked(conn, target):
     """Serialize with dispatch even on startup, before the optional ledger is attached."""
     with conn:
         conn.execute("BEGIN IMMEDIATE")
+        # Cold close also runs on stores without the optional Threads feature.
         if not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-                AND name='v2_thread_public_send_fences'""").fetchone():
+                AND name GLOB 'v2_thread_public_*'""").fetchone():
             return False
         return input_pending(conn, target)
 
 
 def input_pending(conn, target):
     """A partial submission belongs to the destination, across all input routes."""
+    if not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
+            AND name='v2_thread_public_send_fences'""").fetchone():
+        return True  # No affirmative receiver check is possible.
     return conn.execute("""SELECT 1 FROM v2_thread_public_send_fences f
-        JOIN v2_thread_public_appends p USING(request_id)
-        WHERE p.lead_stream_id=? LIMIT 1""", (target,)).fetchone() is not None
+        LEFT JOIN v2_thread_public_appends p USING(request_id)
+        WHERE p.lead_stream_id=? OR p.lead_stream_id IS NULL LIMIT 1""", (target,)).fetchone() is not None
 
 
 def arm_receiver(conn, claim, receipt_id):

@@ -178,14 +178,15 @@ def test_close_cancellation_at_store_lock_preserves_enqueue_boundary(monkeypatch
             async def __aexit__(self, *args): return await self.inner.__aexit__(*args)
         monkeypatch.setattr(env.store, 'routing_integrity_lifecycle_lock', lambda stream_id: Lock())
         submit, calls = env.store.submit, []
-        async def submission(callback):
-            if callback.__qualname__ == 'Store.mark_closed.<locals>.transaction':
-                calls.append(callback.__qualname__)
-            return await submit(callback)
+        async def submission(fn, *, settle_on_cancel=False, send_trace=None):
+            if fn.__qualname__ == 'Store.mark_closed.<locals>.transaction':
+                calls.append(fn.__qualname__)
+            return await submit(fn, settle_on_cancel=settle_on_cancel, send_trace=send_trace)
         monkeypatch.setattr(env.store, 'submit', submission)
         task = asyncio.create_task(sessions.close(*lead[0].split(':', 1), **kwargs))
         try:
             await asyncio.wait_for(attempted.wait(), 5)
+            assert not calls and not task.done()
             task.cancel()
             await asyncio.sleep(0)
         finally:
