@@ -9507,6 +9507,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         content_kind: str | None = None,
         created_at: str | None = None,
         meta_json: str = "{}",
+        thread_public_claim: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Observe an exact key, or atomically bind a new alias or physical claim."""
         target = str(to_stream_id or "").strip()
@@ -9530,6 +9531,22 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             from account_pool_control import POOL_ERRORS
 
+            # The same serialized writer owns both the explicit reservation
+            # and the native send claim; generic sends cannot steal its key.
+            has_public_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_thread_public_appends'").fetchone()
+            public = (conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?", (request,)).fetchone()
+                      if has_public_table else None)
+            if public is not None and target != public["lead_stream_id"] and thread_public_claim is None:
+                public = None  # Unrelated targets retain their normal key scope.
+            if public is not None:
+                expected_claim = {"thread_id": public["thread_id"], "request_id": request,
+                                  "stream_id": public["lead_stream_id"], "generation": public["lead_generation"]}
+                if (thread_public_claim != expected_claim or target != public["lead_stream_id"]
+                        or actor != public["operator"] or not actor_trusted or normalized_attachments
+                        or hashlib.sha256(str(display_text or "").encode()).hexdigest() != public["input_digest"]):
+                    raise ValueError("thread_public_append_request_conflict")
+            elif thread_public_claim is not None:
+                raise ValueError("thread_public_append_request_conflict")
             scope = _history_lifecycle_conn(conn, target, None)
             identity = (target, actor, actor_trusted, opt or None, str(display_text or ""), encoded_attachments)
             history = _send_receipt_history(conn, target, request, receipt_stream=target)

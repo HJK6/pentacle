@@ -496,6 +496,7 @@ def assemble_sessions(store, **kwargs) -> Sessions:
     from assistant_policy import AssistantPolicy
     from notify import offline_close_notification
     from routing_integrity import overlay_inventory_episode
+    from thread_ledger import ThreadLedger
     sessions = Sessions(store, **kwargs)
     sessions.assistant = AssistantPolicy(store, sessions.local_host)
 
@@ -508,6 +509,8 @@ def assemble_sessions(store, **kwargs) -> Sessions:
             await sessions.alerts.record(kind, **fields)
 
     sessions.hooks = SessionsHooks(
+        # Local close is reachable before server assembly or ledger startup.
+        close_blocked=ThreadLedger(store=store).close_blocked,
         on_condition=condition, on_durable_condition=durable_condition,
         on_row_rebuilt=lambda sid, row: overlay_inventory_episode(sessions.store, sid, row),
         on_offline_close=lambda notify, deferred: offline_close_notification(notify, sessions.store, deferred),
@@ -721,7 +724,8 @@ def attach_comms_reactions(comms: Comms) -> Comms:
     def tell_delivery_fields(binding: dict | None, tell_id: str, body: str, enqueued_at: str) -> dict:
         return {"exchange": source(binding, "tell", tell_id, strip_peer_delivery_envelope(body), enqueued_at)}
 
-    comms.hooks = CommsHooks(on_tell_prerequisite_ready=tell_prerequisite_ready,
+    comms.hooks = CommsHooks(public_delivery=comms.hooks.public_delivery,
+                            on_tell_prerequisite_ready=tell_prerequisite_ready,
                             tell_delivery_fields=tell_delivery_fields)
     return comms
 

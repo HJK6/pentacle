@@ -37,6 +37,15 @@ Private question admission, card audience lookup and answer delivery use
 their callers can hold the asking seat's lifecycle lock. Ordinary question
 reads stay on the feature reader.
 
+Public thread dispatch uses an advisory feature-reader eligibility check before Comms takes
+the lifecycle and pane locks. Fence acquisition rechecks eligibility in the writer
+transaction. After that transaction commits, a final check through ThreadLedger.write runs
+before input while both locks remain held. When an external standing-audience checker is
+supplied, its decision is outside the protected thread tables. The final check can observe a
+change between fence commit and that check. The pending-input check under the pane lock and
+the pre-termination check under the lifecycle lock also use ThreadLedger.write to observe
+committed receiver holds. These locked checks run on the writer.
+
 Protected scheduled handoffs are an exception to the lock rule. They retain
 authority and lifecycle locks across account selection. The advisory pool
 preflight in `AccountRuntime._pool_launch` may wait up to one second on the

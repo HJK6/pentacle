@@ -359,6 +359,13 @@ class _AttachmentMaterializer:
 
 
 @dataclass
+class PublicReceiver:
+    arm: Callable[[], Awaitable[None]]
+    release: Callable[[], Awaitable[None]]
+    armed: bool = False
+
+
+@dataclass
 class SendPlan:
     message: dict[str, Any]
     route: dict[str, Any]
@@ -374,6 +381,7 @@ class SendPlan:
     #: The send was proven by its queue-map entry (S2 PR 2): provider_queued.
     queued_proof: bool = False
     qa_commission: dict[str, Any] | None = None
+    receiver: PublicReceiver | None = None
 
 
 @dataclass
@@ -399,6 +407,27 @@ class CommsHooks:
 
     on_tell_prerequisite_ready: Callable[[dict, tuple[str, str, str]], Awaitable[None]] = _ignore_tell_prerequisite
     tell_delivery_fields: Callable[[dict | None, str, str, str], dict] = _no_tell_delivery_fields
+    public_delivery: Any = None
+
+
+class _PaneInputLock(asyncio.Lock):
+    """Check durable receiver state after taking the existing per-target lock."""
+
+    def __init__(self, comms, target):
+        super().__init__()
+        self.comms = comms
+        self.target = target
+
+    async def acquire(self):
+        await super().acquire()
+        try:
+            delivery = self.comms.hooks.public_delivery
+            if delivery is not None and await delivery.pending(self.target):
+                raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation", phase="not_started")
+            return True
+        except BaseException:
+            self.release()
+            raise
 
 
 class Comms:
@@ -459,7 +488,7 @@ class Comms:
 
     def _pane_input_lock(self, target: str) -> asyncio.Lock:
         """Return the Comms-owned lock for one resolved ``host:session``."""
-        return self._pane_input_locks.setdefault(target, asyncio.Lock())
+        return self._pane_input_locks.setdefault(target, _PaneInputLock(self, target))
 
     async def submit_context_compact(
         self, stream_id: str, command: str, *, expected_generation: str,
@@ -1338,6 +1367,9 @@ class Comms:
         direct = msg.get("_thread_direct_delivery")
         if direct is not None and direct["stream_id"] != target:
             raise VerbError("thread_direct_stale_lead", "Direct input cannot follow another seat")
+        public = msg.get("_thread_public_delivery")
+        if public is not None and (not isinstance(public, dict) or public.get("stream_id") != target):
+            raise VerbError("thread_public_append_stale_lead", "Thread input cannot follow another seat")
         # Self-requested compaction must not follow a caller that retired after
         # authentication into another seat's handoff successor.
         if msg.get("_self_compact_stream_id") not in {None, target}:
@@ -2341,6 +2373,8 @@ class Comms:
         host, name = self.sessions.split(target)
         row = self.sessions.get(target) or await self.store.fetch_session(host, name)
         provider = str((row or {}).get("provider") or "")
+        if plan.message.get("_thread_public_delivery") is not None and provider not in {"codex", "claude"}:
+            raise VerbError("thread_public_append_provider_unsupported", "Thread input provider is unsupported", phase="not_started")
         tmux = self.hosts.tmux_for(host) if self.hosts is not None else self.spawnctl.tmux
         entered = False
 
@@ -2395,16 +2429,26 @@ class Comms:
             watermark = (int(persisted.get("proof_watermark") or 0)
                          if persisted.get("proof_watermark_state") == "reachable"
                          else await self._submission_watermark(target))
+
+        async def submit_once(on_enter=None):
+            options = {"on_enter": on_enter} if on_enter is not None else {}
+            if plan.receiver is not None:
+                options["before_body"] = plan.receiver.arm
+            result = await measure("paste_ms", tmux.paste, name, plan.wire_text, **options)
+            if plan.receiver is not None:
+                await plan.receiver.release()
+            return result
+
         if plan.use_transcript_proof:
             confirmed, pane_mode_reason, plan.queued_proof = await self._transcript_submit(
                 target, plan.wire_text, getattr(timing, "started", None),
-                lambda on_enter: measure("paste_ms", tmux.paste, name, plan.wire_text, on_enter=on_enter),
+                submit_once,
                 input_guard(claim=True, recovery_verb="send"),
                 lambda proof: measure("proof_poll_ms", self._submission_evidence, tmux, name, plan.wire_text,
                                       provider, stream_id=target, watermark=watermark, transcript=proof))
             return confirmed, 1, provider, None if confirmed else pane_mode_reason
         async with input_guard(claim=True, recovery_verb="send"):
-            pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
+            pane_mode_reason = await submit_once()
         confirmed = await measure("proof_poll_ms", self._submission_evidence,
             tmux, name, plan.wire_text, provider, baseline=before,
             stream_id=target, watermark=watermark,
@@ -2548,6 +2592,40 @@ class Comms:
                 })
         return result
 
+    async def _send_failure(self, plan, request_id, receipt_id, exc):
+        """Use the committed arm for public sends, including cancellation during staging."""
+        phase = "body_maybe_pasted"
+        if isinstance(exc, VerbError):
+            phase = str(exc.extra.get("phase") or phase)
+        if plan.message.get("_thread_public_delivery") is not None:
+            # Receipt metadata may be missing or describe a later operation.
+            # Only this attempt's durable arm determines whether input was possible.
+            if plan.receiver is None or not plan.receiver.armed:
+                phase = "not_started"
+            elif phase != "enter_failed":
+                phase = "body_maybe_pasted"
+        if phase == "not_started":
+            from account_pool_control import POOL_ERRORS
+            plan.meta["pool_input_not_started"] = True
+            if isinstance(exc, VerbError):
+                reason = str(exc.code)
+                if exc.code in POOL_ERRORS:
+                    plan.meta["pool_refusal"] = {**exc.extra, "error": str(exc)}
+            elif isinstance(exc, asyncio.CancelledError):
+                reason = "cancelled_before_submission"
+            else:
+                reason = "failed_before_submission"
+            return await self._send_result(
+                plan, request_id=request_id, receipt_id=receipt_id,
+                state="not_landed", delivery="not_landed", submission_confirmed=False,
+                reason=reason,
+            )
+        return await self._send_result(
+            plan, request_id=request_id, receipt_id=receipt_id,
+            state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False,
+            reason=phase, action_committed=True, confirmation_pending=True,
+        )
+
     async def _submit_send_plan(
         self, plan: SendPlan, *, request_id: str, receipt_id: str,
         qa_generation: str | None = None,
@@ -2560,12 +2638,18 @@ class Comms:
             host, name = self.sessions.split(target)
             row = await self.store.fetch_session(host, name)
             direct = plan.message.get("_thread_direct_delivery")
+            public = plan.message.get("_thread_public_delivery")
+            delivery = self.hooks.public_delivery
+            if public is not None:
+                if delivery is None:
+                    raise VerbError("thread_public_append_stale_lead", "Thread input is no longer eligible", phase="not_started")
+                await delivery.check(public, locked=False)
             queued_binding = (getattr(self, "queued_send_now", None) is not None
                 and (plan.message.get("_auth_context") or {}).get("operator_authenticated"))
             lifecycle = (
                 self.sessions._lifecycle_lock(host, name)
                 if qa_generation is not None or assistant_generation is not None or voice_generation is not None
-                or direct is not None or queued_binding
+                or direct is not None or public is not None or queued_binding
                 or (row or {}).get("provider") == "claude" else nullcontext()
             )
             # An alias send holds the FD gate through physical input, so a
@@ -2574,7 +2658,11 @@ class Comms:
             binding_gate = (self.store.front_desk_fence()
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
-            async with binding_gate, lifecycle, self._pane_input_lock(target):
+            input_fence = delivery.fence(public, receipt_id) if public is not None else nullcontext()
+            async with binding_gate, lifecycle, self._pane_input_lock(target), input_fence as receiver:
+                plan.receiver = receiver
+                if public is not None:
+                    await delivery.check(public, locked=True)
                 if direct is not None:
                     # Admission already verified the pending turn, which blocks lead changes.
                     # Recheck the physical generation under the lifecycle and pane locks.
@@ -2705,34 +2793,31 @@ class Comms:
                         and (plan.message.get("_auth_context") or {}).get("operator_authenticated")):
                     current = await self.store.fetch_session(host, name) or {}
                     await queued_policy.bind_receipt_locked(target, current.get("session_generation"), request_id, receipt_id)
-        except VerbError as exc:
-            phase = str(exc.extra.get("phase") or "body_maybe_pasted")
-            if phase == "not_started":
-                plan.meta['pool_input_not_started']=True
-                from account_pool_control import POOL_ERRORS
-                if exc.code in POOL_ERRORS:
-                    plan.meta["pool_refusal"] = {**exc.extra, "error": str(exc)}
+        except asyncio.CancelledError as exc:
+            if plan.message.get("_thread_public_delivery") is not None:
+                try:
+                    await self._send_failure(plan, request_id, receipt_id, exc)
+                except Exception as secondary:
+                    log.warning("Cancelled thread receipt failed: %s", type(secondary).__name__)
+            raise
+        except Exception as exc:
+            return await self._send_failure(plan, request_id, receipt_id, exc)
+
+        if public is not None:
+            # Echo and queue observations can precede consumption. Only a
+            # unique, generation-bound application event settles this input.
+            occurrence = await delivery.acknowledgement(public, receipt_id)
+            if occurrence is None:
                 return await self._send_result(
                     plan, request_id=request_id, receipt_id=receipt_id,
-                    state="not_landed", delivery="not_landed", submission_confirmed=False,
-                    reason=str(exc.code),
-                )
-            return await self._send_result(
-                plan, request_id=request_id, receipt_id=receipt_id,
-                state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False,
-                reason=phase, action_committed=True, confirmation_pending=True,
-            )
-        except Exception:  # noqa: BLE001 - body may have reached the pane
-            return await self._send_result(
-                plan, request_id=request_id, receipt_id=receipt_id,
-                state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False,
-                reason="body_maybe_pasted",
-                action_committed=True, confirmation_pending=True,
-            )
+                    state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False,
+                    reason="submit_unconfirmed", attempts=attempts, action_committed=True,
+                    confirmation_pending=True)
+            confirmed, provider_queued = True, False
 
         reason = pane_mode_reason or "submit_unconfirmed"
         if confirmed:
-            anchor = getattr(request_timing.get(), "owned_user_anchor", None)
+            anchor = occurrence.anchor if public is not None else getattr(request_timing.get(), "owned_user_anchor", None)
             if anchor is not None and not provider_queued:
                 plan.meta["_input_proof"].update(proof_state="proven", proof_event_id=anchor)
             # A prompt held in the provider's native queue is delivered (the TUI
@@ -2955,6 +3040,9 @@ class Comms:
             request_timing.get().physical_send = (request_id, receipt_id)
         # Store binds a new alias or claims input in the same serialized decision.
         from_stream_id, actor_stream_id, actor_trusted = self._send_provenance(plan.message)
+        public_claim = msg.get("_thread_public_delivery")
+        if public_claim is not None:
+            plan.meta["_thread_public_append"] = public_claim
         if self.front_desk_digest is not None:
             fact = self.front_desk_digest.delivery(target, msg, "send", request_id)
             if fact is not None:
@@ -2972,6 +3060,7 @@ class Comms:
             actor_stream_id=actor_stream_id,
             actor_trusted=actor_trusted,
             meta_json=json.dumps(plan.meta, separators=(",", ":"), sort_keys=True),
+            thread_public_claim=public_claim,
         )
         if claim.get("coalesced"):
             return await self._coalesced_send_result(

@@ -426,22 +426,31 @@ class QueuedSendNow:
         self.scan_offset = start + len(selected)
         for operation in selected:
             if self.closed: return
-            key, sid = operation["key"], operation["stream_id"]
-            host, name = self.sessions.split(sid)
-            async with self.sessions._lifecycle_lock(host, name), self.comms._pane_input_lock(sid):
-                current, _ = await self._record(key)
-                if not current or current["state"] in {"completed", "cancelled"}:
-                    continue
-                row = await self.store.fetch_session(host, name) or {}
-                if row.get("status") != "open" or row.get("session_generation") != current["generation"]:
-                    await self._record(key, update={"state": "cancelled", "reason": "generation_closed_or_replaced"})
-                    continue
-                if current["state"] == "dispatch_claimed":
-                    if current["owner"] == self.owner: continue
-                    current, _ = await self._record(key, update={"state": "indeterminate", "reason": "key_dispatch_crash"})
-                if current["state"] == "indeterminate":
-                    if self._intake(await self._events(sid), current["original_request_id"]):
-                        await self._record(key, expected={"indeterminate"}, update={"state": "completed", "reason": "native_intake_observed"})
+            try:
+                await self._reconcile_one(operation)
+            except VerbError as exc:
+                if exc.code != "thread_receiver_pending":
+                    raise
+                # Only this receiver is held. Keep its operation runnable.
+                self.may_have_work = True
+
+    async def _reconcile_one(self, operation):
+        key, sid = operation["key"], operation["stream_id"]
+        host, name = self.sessions.split(sid)
+        async with self.sessions._lifecycle_lock(host, name), self.comms._pane_input_lock(sid):
+            current, _ = await self._record(key)
+            if not current or current["state"] in {"completed", "cancelled"}:
+                return
+            row = await self.store.fetch_session(host, name) or {}
+            if row.get("status") != "open" or row.get("session_generation") != current["generation"]:
+                await self._record(key, update={"state": "cancelled", "reason": "generation_closed_or_replaced"})
+                return
+            if current["state"] == "dispatch_claimed":
+                if current["owner"] == self.owner: return
+                current, _ = await self._record(key, update={"state": "indeterminate", "reason": "key_dispatch_crash"})
+            if current["state"] == "indeterminate":
+                if self._intake(await self._events(sid), current["original_request_id"]):
+                    await self._record(key, expected={"indeterminate"}, update={"state": "completed", "reason": "native_intake_observed"})
 
     async def close(self):
         self.closed = True

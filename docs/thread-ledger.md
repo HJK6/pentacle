@@ -62,6 +62,51 @@ On unanswered inputs in the assistant's pass, tag corrections and
 while disabled. Already classified replies, retries and deferred filing can
 finish. Add `thread` back to read the retained history.
 
+### Follow up in an existing public thread
+
+For the selected thread, request `thread.show` with `include_context: true`.
+An authenticated operator can receive an `append_target` containing the
+eligible local lead's `stream_id` and `generation`. If the field is missing
+or null, keep the draft and disable sending. The list and the presence of a
+lead alone cannot establish that a thread accepts public follow-ups.
+
+For `thread.append`, save the `thread_id`, a unique `request_id`, the
+exact `input` and that target as `expected_lead` together. The service
+checks the binding again before delivery. Keep all four values unchanged
+when reconnecting. Never switch to a generic send or a different lead.
+
+The response identifies the thread and request. A `landed` input has a
+delivery receipt and matching input evidence. An `unresolved` input may
+already have reached the lead. Keep it pending. Only a correlated `reply`
+identifies the answer by `stream_id` and `event_id`. If `source_missing`
+is true, show that the answer is unavailable.
+
+#### Interrupted delivery
+
+An interrupted submission can leave a draft in the receiver. A transport
+return, queue observation, terminal echo or elapsed timeout cannot clear it.
+The service holds further input to that destination across restarts until it
+can match a unique native user event to the exact request, physical receipt,
+lead generation and input. A matching late event can settle the original
+request without a resend. A combined or ambiguous event cannot.
+
+The service records a durable hold immediately before the first possible
+body write. A staging error or cancellation before that point permits an
+explicit retry with the original request only after recovery confirms the
+sender has stopped and the service has saved a receipt proving input never
+started. Recovery alone never sends a message. Once the hold commits, even
+a timeout or cancellation requires receiver confirmation. Normal close and
+handoff refuse before terminating a held receiver. Queued operations for
+other destinations continue to reconcile.
+
+The eligibility check and physical submission share one protected interval.
+Once dispatch stops, global filing and kind settings remain usable. Other
+leads can receive messages while one destination awaits evidence. Loss of
+the original request lock preserves the destination hold. In that case a
+separate exclusive check on the original store directory can restore global
+settings only. If evidence never arrives, the destination stays unavailable.
+Do not rekey the request, clear a pending draft or delete lock files.
+
 ### Start a private conversation
 
 These authenticated daemon operations use the prefix `thread_ledger.thread.`.

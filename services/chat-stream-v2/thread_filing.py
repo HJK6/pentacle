@@ -13,6 +13,7 @@ import thread_subscription
 import thread_source_events as source_events
 import thread_tags as tags
 import thread_direct
+import thread_public_append
 from receipt_proof import find_bound_event
 from store_work_index import effective_membership_ids_conn
 from thread_placement import ASSIGNMENT
@@ -180,17 +181,29 @@ def _file_completion(conn, row, state):
     return entry
 
 
-def _file_receipt(conn, row, start, front_desk, snapshot):
+def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
     stream, identity = row["to_stream_id"], row["request_id"]
+    public = conn.execute("SELECT 1 FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
+                          (identity, stream)).fetchone() is not None
     if conn.execute(
             "SELECT 1 FROM v2_thread_filing_state WHERE source='reply' AND subject_stream=? AND subject_id=?",
             (stream, identity)).fetchone():
+        if public:
+            conn.execute("DELETE FROM v2_thread_public_filing_wait WHERE request_id=?", (identity,))
         return
     # A later landed row is the same request, including if the original
     # landing preceded the first enable or has already moved to the archive.
     entry = tags.resolve(conn, "direct_message", identity, stream)
     if entry is None or entry.pointer.get("tell_id") or tags.instant(entry.happened_at) < start:
+        if public:
+            conn.execute("INSERT OR IGNORE INTO v2_thread_public_filing_wait VALUES (?,?)", (identity, stream))
         return
+    explicit = thread_public_append.file_receipt(conn, ledger, row, entry)
+    if explicit is False:
+        conn.execute("INSERT OR IGNORE INTO v2_thread_public_filing_wait VALUES (?,?)", (identity, stream))
+        return
+    if explicit is True:
+        conn.execute("DELETE FROM v2_thread_public_filing_wait WHERE request_id=?", (identity,))
     direct = thread_direct.membership(conn, stream)
     if direct is not None:
         turn = conn.execute("""SELECT t.turn_id FROM v2_thread_direct_turns t JOIN v2_thread_direct_attempts a USING(turn_id)
@@ -280,8 +293,24 @@ def find_reply(conn, stream, rows, first_landed, *, archived):
     return None
 
 
-def _reply_decision(conn, row, now, archived):
+def _reply_decision(conn, row, now, archived, ledger):
     stream, identity = row["subject_stream"], row["subject_id"]
+    public = conn.execute("SELECT thread_id,reply_event_id,reply_stream_id FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
+                          (identity, stream)).fetchone()
+    if public is not None:
+        if thread_public_append.filing_held(conn, public["thread_id"]):
+            return None  # Keep this reply waiting without rolling back the rest of the page.
+        if set(tags.live_tags(conn, ("direct_message", stream, identity))) != {("thread", public["thread_id"])}:
+            return None
+        entry = thread_public_append.find_unambiguous_reply(conn, ledger, row, archived)
+        if entry is not None:
+            existing = set(tags.live_tags(conn, entry.subject))
+            if existing and existing != {("thread", public["thread_id"])}:
+                return None
+            if public["reply_event_id"] is not None and (public["reply_event_id"], public["reply_stream_id"]) != (
+                    int(entry.subject[2]), entry.subject[1]):
+                return None
+        return ("filed", entry) if entry is not None else None
     direct = thread_direct.membership(conn, stream)
     if direct is not None:
         # Direct duties never expire into the ordinary shared reply route.
@@ -310,10 +339,17 @@ def _file_reply(conn, row, decision):
         thread_direct.settle(conn, thread_direct.membership(conn, stream))
         state = "filed"
     if entry is not None:
-        targets = tags.live_tags(conn, ("direct_message", stream, identity))
+        public = conn.execute("SELECT thread_id FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
+                              (identity, stream)).fetchone()
+        targets = ([("thread", public["thread_id"])] if public is not None
+                   else tags.live_tags(conn, ("direct_message", stream, identity)))
         if tags.live_tags(conn, entry.subject):
             targets = [target for target in targets if target != tags.NONE]
         tags.add_tags(conn, entry, targets, origin="default")
+        if public is not None:
+            conn.execute("""UPDATE v2_thread_public_appends SET reply_event_id=?,reply_stream_id=?
+                WHERE request_id=? AND lead_stream_id=? AND reply_event_id IS NULL""",
+                         (int(entry.subject[2]), entry.subject[1], identity, stream))
     conn.execute("""UPDATE v2_thread_filing_state SET reply_state=?
         WHERE source='reply' AND subject_stream=? AND subject_id=?""", (state, stream, identity))
 
@@ -329,6 +365,37 @@ class ThreadLedgerFiling:
         self.question_start = 0
         self.question_end = None
         self.tell_wait_after = self.tell_wait_end = None
+        self.public_wait_after = ""
+
+    async def _ask_public_receipts(self):
+        after = self.public_wait_after
+        waiting = await self.ledger.store.read_feature(lambda conn: conn.execute(
+            "SELECT 1 FROM v2_thread_public_filing_wait WHERE request_id>? LIMIT 1", (after,)).fetchone() is not None)
+        if not waiting:
+            self.public_wait_after = ""
+            return 0
+
+        def write(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if tags.setting(conn, tags.FILING) != "on":
+                    return 0, ""
+                start = conn.execute("SELECT happened_at FROM v2_thread_filing_state WHERE source='started'").fetchone()
+                if start is None:
+                    return 0, ""
+                cutoff = source_cutoff("receipts", tags.instant(start[0]).replace(microsecond=0))
+                pending = conn.execute("""SELECT request_id,stream_id FROM v2_thread_public_filing_wait
+                    WHERE request_id>? ORDER BY request_id LIMIT ?""", (after, PAGE_SIZE)).fetchall()
+                for item in pending:
+                    for receipt in tags.receipt_rows(conn, item["request_id"], item["stream_id"]).fetchall():
+                        _file_receipt(conn, receipt, cutoff, None, None, self.ledger)
+                        if not conn.execute("SELECT 1 FROM v2_thread_public_filing_wait WHERE request_id=?",
+                                            (item["request_id"],)).fetchone():
+                            break
+                return len(pending), pending[-1]["request_id"] if len(pending) == PAGE_SIZE else ""
+
+        count, self.public_wait_after = await self.ledger.write(write)
+        return count
 
     def _source_decision(self, conn, source, *, probe=False):
         if tags.setting(conn, tags.FILING) != "on":
@@ -412,7 +479,7 @@ class ThreadLedgerFiling:
                             thread_delivery_cutover.lane_update(conn, self.ledger.composite, entry,
                                                                lane, row["filing_rowid"])
                 elif source == "receipts":
-                    _file_receipt(conn, row, started, front_desk, snapshot)
+                    _file_receipt(conn, row, started, front_desk, snapshot, self.ledger)
                 elif source == "lane_events":
                     if entry := _file_completion(conn, row, state):
                         thread_delivery_cutover.subscription(conn, self.ledger.composite, entry, selected,
@@ -462,7 +529,7 @@ class ThreadLedgerFiling:
         if rows:
             archived = tags.archived_event_table(conn)
             for row in rows:
-                decision = _reply_decision(conn, row, now, archived)
+                decision = _reply_decision(conn, row, now, archived, self.ledger)
                 if decision is not None:
                     changes.append((row, decision))
                     if probe:
@@ -714,6 +781,10 @@ class ThreadLedgerFiling:
                     checked[source] = await self._ask_source(source)
                 except Exception:
                     log.exception("subsystem=thread_filing source=%s action=page_failed", source)
+            try:
+                checked["public_receipts"] = await self._ask_public_receipts()
+            except Exception:
+                log.exception("subsystem=thread_filing source=public_receipts action=page_failed")
             try:
                 await self.delivery_filing.tick(self.delivery_sources)
             except Exception:

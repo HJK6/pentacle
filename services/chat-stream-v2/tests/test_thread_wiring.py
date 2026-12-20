@@ -45,7 +45,7 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
         writer, feature, history = store.call_diag, store.feature_read_diag, store.history_read_diag
         await h.ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         initial = _ledger_ops(writer)
-        assert await filing.tick() == (dict.fromkeys(thread_filing.SOURCES, 0) | {"answers": 0, "replies": 0})
+        assert await filing.tick() == (dict.fromkeys(thread_filing.SOURCES, 0) | {"answers": 0, "replies": 0, "public_receipts": 0})
         assert _ledger_ops(writer) == initial
         assert _ledger_ops(feature)["ThreadLedgerFiling._ask_source.locals.question"] == len(thread_filing.SOURCES) - 1
         assert _ledger_ops(feature)["ThreadLedgerFiling._ask_answers.locals.question"] == 1
@@ -121,9 +121,9 @@ def test_reply_round_advances_without_writes_and_resets(monkeypatch, tmp_path):
         assert len(saved) == 201
         visited = []
         decision = thread_filing._reply_decision
-        def record(conn, row, instant, archive):
+        def record(conn, row, instant, archive, ledger):
             visited.append(row["subject_id"])
-            return decision(conn, row, instant, archive)
+            return decision(conn, row, instant, archive, ledger)
         monkeypatch.setattr(thread_filing, "_reply_decision", record)
         filing = thread_filing.ThreadLedgerFiling(h.ledger)
         before_writer = _ledger_ops(h.store.call_diag)

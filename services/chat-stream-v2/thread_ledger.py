@@ -32,6 +32,7 @@ import thread_reply_duty
 import thread_lead_reply
 import thread_registry
 import thread_direct
+import thread_public_append
 import thread_direct_answers
 import thread_organization as organization
 import thread_request
@@ -43,9 +44,9 @@ import thread_tags as tags
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
-           | thread_registry.ACTIONS | thread_direct.ACTIONS | {"thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply"})
+           | thread_registry.ACTIONS | thread_direct.ACTIONS | {"thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
-          | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {"thread.file", "thread.post", "thread.reply"})
+          | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {"thread.file", "thread.post", "thread.reply", "thread.append"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get",
@@ -288,7 +289,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     return rows
 
 
-def _read_full_text(conn, row):
+def _read_full_text(conn, row, identity, public_operator):
     kind, stream, key = row["subject_kind"], row["subject_stream"], row["subject_id"]
     try:
         if kind == "operator_message":
@@ -296,6 +297,10 @@ def _read_full_text(conn, row):
             text = entry.text if entry is not None else None
         elif row["entry_kind"] == "publication" and kind == "publication":
             text = tags.publication_text(conn, stream, key)
+        elif public_operator and kind in {"direct_message", "direct_reply"}:
+            text = thread_public_append.timeline_body(conn, identity, public_operator, row)
+            if text is None:
+                return
         else:
             return
     except SOURCE_READ_ERRORS:
@@ -612,6 +617,7 @@ class ThreadLedger:
         self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
         self.direct_lock = asyncio.Lock()
+        self._public_fence_recovery_task = None
         self.available = False
         self.init_error = None
         self.subscriber_timing = False
@@ -629,8 +635,29 @@ class ThreadLedger:
         composite = self.composite
         return composite.config.stream_id if composite is not None else None
 
-    async def write(self, fn):
-        return await self.store.submit(fn)
+    async def write(self, fn, *, settle_on_cancel=False):
+        return await self.store.submit(fn, settle_on_cancel=settle_on_cancel)
+
+    async def close_blocked(self, target):
+        return await self.write(lambda conn: thread_public_append.close_blocked(conn, target))
+
+    def schedule_public_fence_recovery(self):
+        """Retry nonblocking witness checks while abandoned fences remain."""
+        if self._public_fence_recovery_task is not None and not self._public_fence_recovery_task.done():
+            return
+
+        async def recover():
+            while True:
+                try:
+                    if not await thread_public_append.recover_send_fences(self):
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("subsystem=thread_ledger action=public_fence_recovery_failed")
+                await asyncio.sleep(1)
+
+        self._public_fence_recovery_task = asyncio.create_task(recover())
 
     async def record_assistant_classification(
         self, *, stream_id: str, dispatch_id: str, request_id: str, inputs: dict,
@@ -691,12 +718,21 @@ class ThreadLedger:
         return await self.write(_op)
 
     async def initialize(self):
+        hooks = getattr(getattr(self.server, "comms", None), "hooks", None)
+        if hooks is not None:
+            delivery_hook = thread_public_append.ThreadLedgerPublicDelivery(self)
+            hooks.public_delivery = delivery_hook
+
+        def prepare(conn):
+            return thread_public_append.prepare_receiver(conn)
+
         def initialize_tables(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
                 thread_registry.initialize(conn)
                 thread_direct.initialize(conn)
+                thread_public_append.initialize(conn)
                 organization.initialize(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
@@ -710,10 +746,21 @@ class ThreadLedger:
                 if tags.setting(conn, tags.FILING) == "on":
                     tags.ensure_filing_started(conn)
                 suffix = tags.tag_argument(conn)
+                certified = thread_public_append.receiver_ready(conn)
             self.store.no_reply_final_suffix = suffix
             self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
+            return certified
         try:
-            await self.write(initialize_tables)
+            if hooks is not None:
+                prepared = await self.write(prepare)
+                if hooks.public_delivery is delivery_hook and prepared is True:
+                    delivery_hook.ready = True
+            certified = await self.write(initialize_tables)
+            if hooks is not None and hooks.public_delivery is delivery_hook and certified is True:
+                delivery_hook.ready = True
+            if self.server is not None:
+                if await thread_public_append.recover_send_fences(self):
+                    self.schedule_public_fence_recovery()
             if self.shadow is not None:
                 await self.shadow.start(self)
             # Do not admit newer ledger corrections until pending projections commit.
@@ -826,6 +873,8 @@ class ThreadLedger:
             raise ValueError("thread_ledger_unavailable")
         if action in thread_direct.ACTIONS:
             return await thread_direct.request(self, action, args, auth)
+        if action == "thread.append":
+            return await thread_public_append.request(self, args, auth)
         if action == "rebuild":
             return await self._rebuild(auth)
         if action == "brief":
@@ -871,9 +920,18 @@ class ThreadLedger:
                 if releasing and isinstance(identity, str) and thread_leads.current_lead(conn, identity) != lead:
                     raise ValueError("thread_revision_conflict")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
+                previous_open = None
+                if action == "thread.open" and isinstance(args.get("request_id"), str):
+                    previous_open = conn.execute("SELECT thread_id FROM v2_threads WHERE stream_id=? AND request_id=?",
+                                                 (self.composite_stream, args["request_id"])).fetchone()
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  front_desk=desk,
                                                  questions_path=self.questions_path)
+                if action in {"thread.merge.preview", "thread.merge"}:
+                    thread_public_append.guard_unfiled_merge(conn, identity)
+                if action == "thread.open" and role == "desk" and previous_open is None:
+                    thread_public_append.record_public_open(conn, self.composite_stream,
+                                                            result["thread_id"], actor, generation)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
                     if thread_direct_answers.pending(conn, self.questions_path, lead):
                         raise ValueError("thread_question_pending")
@@ -883,6 +941,7 @@ class ThreadLedger:
                             continue
                         item["filing"] = organization.filing(conn, item["thread_id"])
                         if role == "operator" and action == "thread.show":
+                            item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
                             context = organization.question_context(conn, item["thread_id"], self.questions_path)
                             item["question_context"] = context["questions"]
                             item["waiting_for_operator"] = context["waiting"]
@@ -978,9 +1037,16 @@ class ThreadLedger:
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
                                      after_key=args.get("after_key"),
                                      kinds=(entry_kind,) if entry_kind else None, actor=actor)
+                public_operator = None
+                if full and role == "operator" and any(
+                        row["subject_kind"] in {"direct_message", "direct_reply"} for row in rows):
+                    try:
+                        public_operator = thread_public_append.timeline_operator(conn, self, target[1], auth)
+                    except SOURCE_READ_ERRORS:
+                        pass  # Unverified public origin or audience keeps the compact projection.
                 for row in rows:
                     if full:
-                        _read_full_text(conn, row)
+                        _read_full_text(conn, row, target[1], public_operator)
                     if row["subject_kind"] != "delivery":
                         continue
                     for source in row["pointer"].get("sources", ()):

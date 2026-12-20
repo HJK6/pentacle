@@ -12,11 +12,12 @@ import os
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from machines import ssh_command, ssh_tmux_command
 from prockill import spawn_options, terminate_and_reap
@@ -81,6 +82,7 @@ def _atomic_stage_local(path: Path, data: bytes) -> None:
         raise
 
 
+INPUT_GUARD_FDS: ContextVar[tuple[int, ...]] = ContextVar("thread_public_transport_fds", default=())
 _ACTIVE_LAUNCH_TMUX: ContextVar[Any] = ContextVar(
     "active_launch_tmux", default=None
 )
@@ -239,13 +241,21 @@ class Tmux:
         proc = None
         try:
             argv = self._argv(args)
+            public_fds = INPUT_GUARD_FDS.get()
+            options = spawn_options(argv)
+            if public_fds:
+                if self.ssh_target is not None:
+                    raise VerbError("thread_public_append_remote_deferred", "Public thread input is local only")
+                guard = str(Path(__file__).with_name("thread_public_send_guard.py"))
+                argv = [sys.executable, guard, ",".join(map(str, public_fds)), str(max(0.1, timeout - 1.0)), *argv]
+                options = {**spawn_options(argv), "close_fds": True, "pass_fds": public_fds}
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 # Remote calls run ssh, whose environment never reaches the peer's tmux.
                 env=_local_tmux_env() if self.ssh_target is None else None,
-                **spawn_options(argv),
+                **options,
             )
             out, _ = await asyncio.wait_for(proc.communicate(stdin), timeout=timeout)
         except asyncio.TimeoutError as exc:
@@ -484,6 +494,7 @@ class Tmux:
 
     async def paste(self, name: str, text: str, *, reject_mode: bool = False,
                     preserve_newlines: bool = False,
+                    before_body: Callable[[], Awaitable[None]] | None = None,
                     on_enter: Callable[[float], None] | None = None) -> str | None:
         """Human-equivalent injection (ledger req 1): ONE atomic bracketed
         paste of the whole message, then Enter.
@@ -516,6 +527,17 @@ class Tmux:
             rc, out = await self.run("load-buffer", "-b", buf, paste_path)
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "load-buffer failed", phase=phase)
+            # Staging cannot reach the receiver. Persist the hold only once
+            # staging succeeds and before submitting any body to the pane.
+            if before_body is not None:
+                try:
+                    await before_body()
+                except BaseException:
+                    try:
+                        await self.run("delete-buffer", "-b", buf)
+                    except Exception as cleanup_error:
+                        log.warning("Staged buffer cleanup failed: %s", type(cleanup_error).__name__)
+                    raise
             phase = "body_maybe_pasted"
             command = ("paste-buffer", "-b", buf, "-t", _target(name), "-d", "-p")
             if preserve_newlines:
@@ -542,7 +564,13 @@ class Tmux:
                 on_enter(time.monotonic())
         finally:
             if local_path is not None:
-                await asyncio.to_thread(Path(local_path).unlink, missing_ok=True)
+                primary = sys.exception()
+                try:
+                    await asyncio.to_thread(Path(local_path).unlink, missing_ok=True)
+                except Exception as cleanup_error:
+                    if primary is None:
+                        raise
+                    log.warning("Local paste cleanup failed: %s", type(cleanup_error).__name__)
             elif paste_path is not None and self.ssh_target is not None:
                 cleanup = (
                     f"rm -f -- {shlex.quote(paste_path)}; "

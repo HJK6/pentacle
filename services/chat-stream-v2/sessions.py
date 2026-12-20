@@ -310,6 +310,7 @@ class SessionsHooks:
     on_durable_condition: Callable[..., Awaitable[None]] = _ignore_async
     on_row_rebuilt: Callable[[str, dict[str, Any]], Awaitable[None]] = _ignore_async
     on_offline_close: Callable[[Any, dict[str, Any]], Awaitable[None]] = _ignore_async  # (caller's notify, deferred)
+    close_blocked: Callable[[str], Awaitable[bool]] | None = None
 
 
 class Sessions:
@@ -1966,6 +1967,11 @@ class Sessions:
             if expected_generation is not None and current_generation != expected_generation:
                 return await self._stale_close_result(sid, row)
             expected_generation = current_generation
+        # Ordinary close and handoff both enter here with the same lifecycle
+        # lock public dispatch needs to create a hold. Check on the writer
+        # before any termination. The lock covers the durable close as well.
+        if self.hooks.close_blocked is not None and await self.hooks.close_blocked(sid):
+            raise VerbError("thread_receiver_pending", "Waiting for receiver confirmation")
         # Hidden-only fence, under the lifecycle lock: fail closed if the
         # authoritative row is no longer hidden (a set_visibility flip after the
         # sweep's pre-lock recheck). Refuse, never kill.
