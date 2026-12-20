@@ -685,13 +685,32 @@ async def recover_send_fences(ledger):
         "SELECT count(*) FROM v2_thread_public_send_fences").fetchone()[0])
 
 
+def filing_held(conn, thread_id):
+    """The tag trigger protects the entire thread, including older arrivals."""
+    return conn.execute("SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id=? LIMIT 1",
+                        (thread_id,)).fetchone() is not None
+
+
+def guard_unfiled_merge(conn, thread_id):
+    """Cover the interval before the ordinary direct-tag merge guard can see the turn."""
+    for row in conn.execute("""SELECT p.* FROM v2_thread_public_appends p
+            WHERE p.thread_id=? AND NOT EXISTS (
+                SELECT 1 FROM v2_thread_filing_state f WHERE f.source='reply'
+                AND f.subject_stream=p.lead_stream_id AND f.subject_id=p.request_id)""", (thread_id,)):
+        receipts = tags.receipt_rows(conn, row["request_id"], row["lead_stream_id"]).fetchall()
+        if not row["send_attempted"] and not receipts:
+            continue  # A reservation alone has no input or answer to preserve.
+        if not _definitely_not_started(conn, row, receipts):
+            raise ValueError("thread_pending_reply")
+
+
 def file_receipt(conn, ledger, row, entry):
     """Apply an explicit reservation before ordinary default filing runs."""
     reservation = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?",
                                (row["request_id"],)).fetchone()
     if reservation is None or row["to_stream_id"] != reservation["lead_stream_id"]:
         return None
-    if not _matches_reservation(row, reservation):
+    if filing_held(conn, reservation["thread_id"]) or not _matches_reservation(row, reservation):
         return False
     try:
         _public_sources(conn, ledger, reservation["thread_id"], getattr(ledger, "public_append_standing_checker", None))
@@ -706,7 +725,7 @@ def file_receipt(conn, ledger, row, entry):
 
 
 def find_unambiguous_reply(conn, ledger, filing_row, archived):
-    """Return a final only if no competing native USER overlaps this input."""
+    """Never cross another input or a native turn boundary to claim a final."""
     from thread_filing import _first_final, _proven_input
 
     reservation = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
@@ -733,14 +752,14 @@ def find_unambiguous_reply(conn, ledger, filing_row, archived):
         final = min((item for item in finals if item is not None), key=lambda item: item["event_id"], default=None)
         if final is None:
             return None
-        previous_user = previous_final = 0
+        previous_input = previous_final = 0
         for table in tables:
             params = (source["stream_id"], source["session_created_at"], transcript, source["event_id"])
             prior = conn.execute(f"""SELECT coalesce(max(event_id),0) FROM {table}
                 WHERE stream_id=? AND session_created_at=?
-                AND event_id<? AND json_extract(event_json,'$.kind')='USER'""",
+                AND event_id<? AND json_extract(event_json,'$.kind') IN ('USER','TELL')""",
                 (source["stream_id"], source["session_created_at"], source["event_id"])).fetchone()[0]
-            previous_user = max(previous_user, prior)
+            previous_input = max(previous_input, prior)
             prior = conn.execute(f"""SELECT coalesce(max(event_id),0) FROM {table}
                 WHERE stream_id=? AND session_created_at=? AND json_extract(event_json,'$.raw.source_session_identity')=?
                 AND event_id<? AND json_extract(event_json,'$.kind')='ASSIST_TEXT'
@@ -750,11 +769,13 @@ def find_unambiguous_reply(conn, ledger, filing_row, archived):
             previous_final = max(previous_final, prior)
             overlap = conn.execute(f"""SELECT 1 FROM {table} WHERE stream_id=? AND session_created_at=?
                 AND event_id>? AND event_id<?
-                AND json_extract(event_json,'$.kind')='USER' LIMIT 1""",
+                AND (json_extract(event_json,'$.kind') IN ('USER','TELL')
+                     OR json_extract(event_json,'$.raw.subtype') IN ('provider-turn-error','provider-turn-control'))
+                LIMIT 1""",
                 (source["stream_id"], source["session_created_at"], source["event_id"], final["event_id"])).fetchone()
             if overlap:
                 return None
-        if previous_user > previous_final:
+        if previous_input > previous_final:
             return None
         return tags.direct_reply_entry(final)
     except (ValueError, TypeError, KeyError, AttributeError):

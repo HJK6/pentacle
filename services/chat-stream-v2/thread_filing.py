@@ -298,6 +298,8 @@ def _reply_decision(conn, row, now, archived, ledger):
     public = conn.execute("SELECT thread_id,reply_event_id,reply_stream_id FROM v2_thread_public_appends WHERE request_id=? AND lead_stream_id=?",
                           (identity, stream)).fetchone()
     if public is not None:
+        if thread_public_append.filing_held(conn, public["thread_id"]):
+            return None  # Keep this reply waiting without rolling back the rest of the page.
         if set(tags.live_tags(conn, ("direct_message", stream, identity))) != {("thread", public["thread_id"])}:
             return None
         entry = thread_public_append.find_unambiguous_reply(conn, ledger, row, archived)

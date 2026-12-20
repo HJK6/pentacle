@@ -927,6 +927,8 @@ class ThreadLedger:
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  front_desk=desk,
                                                  questions_path=self.questions_path)
+                if action in {"thread.merge.preview", "thread.merge"}:
+                    thread_public_append.guard_unfiled_merge(conn, identity)
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,
                                                             result["thread_id"], actor, generation)
