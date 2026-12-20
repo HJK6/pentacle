@@ -1,0 +1,325 @@
+{
+  "list_request": {
+    "type": "thread_ledger.thread.list",
+    "include_context": true,
+    "overview": true
+  },
+  "list": {
+    "type": "thread_ledger.thread.list.ok",
+    "threads": [
+      {
+        "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+        "title": "Existing",
+        "canonical_thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+        "merged_into": null,
+        "state": "open",
+        "stream_id": "assistant:assistant",
+        "filing": {
+          "color_key": "gray",
+          "goal": null,
+          "home_lane": null,
+          "linked_lanes": [],
+          "mark": "thr-ea5c56881ef3437291bc3d8609d3441e",
+          "operator_override": false,
+          "sequence": 0
+        },
+        "last_visible_at": "2026-12-20T03:00:06Z",
+        "waiting": false
+      },
+      {
+        "thread_id": "thr-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "title": "Prior",
+        "canonical_thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+        "merged_into": "thr-ea5c56881ef3437291bc3d8609d3441e",
+        "state": "finished",
+        "stream_id": "assistant:assistant",
+        "filing": {
+          "color_key": "gray",
+          "goal": null,
+          "home_lane": null,
+          "linked_lanes": [],
+          "mark": "thr-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "operator_override": false,
+          "sequence": 0
+        },
+        "last_visible_at": "2026-12-20T03:00:06Z",
+        "waiting": false
+      }
+    ]
+  },
+  "show_request": {
+    "include_context": true,
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "type": "thread_ledger.thread.show"
+  },
+  "show": {
+    "append_target": {
+      "generation": "d4b4fce95c0147e190837d3c4621fe56",
+      "stream_id": "localhost:seat-b"
+    },
+    "canonical_thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "delivery": null,
+    "filing": {
+      "color_key": "gray",
+      "goal": null,
+      "home_lane": null,
+      "linked_lanes": [],
+      "mark": "thr-ea5c56881ef3437291bc3d8609d3441e",
+      "operator_override": false,
+      "sequence": 0
+    },
+    "held": [],
+    "lead": {
+      "generation": "d4b4fce95c0147e190837d3c4621fe56",
+      "stream_id": "localhost:seat-b"
+    },
+    "lead_qualifies": true,
+    "merged_into": null,
+    "question_context": {},
+    "resolution": null,
+    "return": null,
+    "returned": [],
+    "revision": "950e9866e0af1d1400f6e07ebb66429ba85bee22516e9895e6bc81722089e338",
+    "state": "open",
+    "stream_id": "assistant:assistant",
+    "text": "thr-ea5c56881ef3437291bc3d8609d3441e open Existing\nLead localhost:seat-b @ d4b4fce95c0147e190837d3c4621fe56 (qualifies)",
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "title": "Existing",
+    "type": "thread_ledger.thread.show.ok",
+    "waiting_for_operator": [],
+    "append_protocol": "composite_v1"
+  },
+  "stale_show": {
+    "append_target": null,
+    "canonical_thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "delivery": null,
+    "filing": {
+      "color_key": "gray",
+      "goal": null,
+      "home_lane": null,
+      "linked_lanes": [],
+      "mark": "thr-ea5c56881ef3437291bc3d8609d3441e",
+      "operator_override": false,
+      "sequence": 0
+    },
+    "held": [],
+    "lead": {
+      "generation": "d4b4fce95c0147e190837d3c4621fe56",
+      "stream_id": "localhost:seat-b"
+    },
+    "lead_qualifies": false,
+    "merged_into": null,
+    "question_context": {},
+    "resolution": null,
+    "return": null,
+    "returned": [],
+    "revision": "950e9866e0af1d1400f6e07ebb66429ba85bee22516e9895e6bc81722089e338",
+    "state": "open",
+    "stream_id": "assistant:assistant",
+    "text": "thr-ea5c56881ef3437291bc3d8609d3441e open Existing\nLead localhost:seat-b @ d4b4fce95c0147e190837d3c4621fe56 (qualifies)",
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "title": "Existing",
+    "type": "thread_ledger.thread.show.ok",
+    "waiting_for_operator": [],
+    "append_protocol": "composite_v1"
+  },
+  "append_request": {
+    "expected_lead": {
+      "generation": "d4b4fce95c0147e190837d3c4621fe56",
+      "stream_id": "localhost:seat-b"
+    },
+    "input": "Please follow up\nwith both checks.",
+    "request_id": "fixture-request",
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "type": "thread_ledger.thread.append.v1"
+  },
+  "append": {
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "request_id": "fixture-request",
+    "type": "thread_ledger.thread.append.v1.ok",
+    "state": "admitted",
+    "dispatch_id": "thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa"
+  },
+  "status_request": {
+    "type": "thread_ledger.thread.append.status",
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "original_request_id": "fixture-request",
+    "request_id": "read-01"
+  },
+  "status": {
+    "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "request_id": "read-01",
+    "original_request_id": "fixture-request",
+    "type": "thread_ledger.thread.append.status.ok",
+    "state": "answered",
+    "dispatch_id": "thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa"
+  },
+  "status_examples": [
+    {
+      "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+      "request_id": "read-10",
+      "original_request_id": "fixture-request",
+      "type": "thread_ledger.thread.append.status.ok",
+      "state": "unknown"
+    },
+    {
+      "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+      "request_id": "read-11",
+      "original_request_id": "fixture-request",
+      "type": "thread_ledger.thread.append.status.ok",
+      "state": "admitted",
+      "dispatch_id": "thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa"
+    },
+    {
+      "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+      "request_id": "read-12",
+      "original_request_id": "fixture-request",
+      "type": "thread_ledger.thread.append.status.ok",
+      "state": "delivered",
+      "dispatch_id": "thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa"
+    },
+    {
+      "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+      "request_id": "read-13",
+      "original_request_id": "fixture-request",
+      "type": "thread_ledger.thread.append.status.ok",
+      "state": "answered",
+      "dispatch_id": "thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa"
+    },
+    {
+      "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+      "request_id": "read-14",
+      "original_request_id": "fixture-request",
+      "type": "thread_ledger.thread.append.status.ok",
+      "state": "failed_after_delivery",
+      "dispatch_id": "thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa"
+    },
+    {
+      "thread_id": "thr-ea5c56881ef3437291bc3d8609d3441e",
+      "request_id": "read-15",
+      "original_request_id": "fixture-request",
+      "type": "thread_ledger.thread.append.status.ok",
+      "state": "not_delivered",
+      "dispatch_id": "thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa"
+    }
+  ],
+  "timeline_request": {
+    "type": "thread_ledger.timeline",
+    "thread": "thr-ea5c56881ef3437291bc3d8609d3441e",
+    "full": true,
+    "limit": 6
+  },
+  "timeline": {
+    "type": "thread_ledger.timeline.ok",
+    "entries": [
+      {
+        "subject_kind": "publication",
+        "entry_kind": "publication",
+        "subject_stream": "thread:thr-ea5c56881ef3437291bc3d8609d3441e",
+        "subject_id": "thread-answer-thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa",
+        "author": "localhost:seat-b",
+        "happened_at": "2026-12-20T03:00:06Z",
+        "written_at": "2026-12-20T03:00:06Z",
+        "opening_words": "Both checks passed. Ready.",
+        "pointer": {
+          "publication_key": "thread-answer-thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa"
+        },
+        "detail": "",
+        "source_missing": false,
+        "full_text": true,
+        "text": "Both checks passed.\nReady.",
+        "request_id": "fixture-request"
+      },
+      {
+        "subject_kind": "operator_message",
+        "entry_kind": "operator_message",
+        "subject_stream": "thread:thr-ea5c56881ef3437291bc3d8609d3441e",
+        "subject_id": "fixture-request",
+        "author": "operator",
+        "happened_at": "2026-12-20T03:00:05Z",
+        "written_at": "2026-12-20T03:00:05Z",
+        "opening_words": "Please follow up with both checks.",
+        "pointer": {
+          "route_id": "thread-route-df888653ff06b055a0272aec6e0bbd81c42ea82437f237c027932bd679aef6aa"
+        },
+        "detail": "",
+        "source_missing": false,
+        "full_text": true,
+        "text": "Please follow up\nwith both checks.",
+        "request_id": "fixture-request"
+      },
+      {
+        "subject_kind": "delivery",
+        "entry_kind": "delivery",
+        "subject_stream": "assistant:assistant",
+        "subject_id": "4",
+        "author": "daemon",
+        "happened_at": "2026-12-20T03:00:04Z",
+        "written_at": "2026-12-20T03:00:04Z",
+        "opening_words": "Sent",
+        "pointer": {
+          "delivery_id": "4"
+        },
+        "detail": "",
+        "source_missing": false
+      },
+      {
+        "subject_kind": "publication",
+        "entry_kind": "publication",
+        "subject_stream": "assistant:assistant",
+        "subject_id": "3",
+        "author": "unknown",
+        "happened_at": "2026-12-20T03:00:03Z",
+        "written_at": "2026-12-20T03:00:03Z",
+        "opening_words": "Source missing",
+        "pointer": {
+          "publication_key": "3"
+        },
+        "detail": "",
+        "source_missing": true,
+        "full_text": false,
+        "text": "Source missing"
+      },
+      {
+        "subject_kind": "operator_message",
+        "entry_kind": "operator_message",
+        "subject_stream": "assistant:assistant",
+        "subject_id": "2",
+        "author": "operator",
+        "happened_at": "2026-12-20T03:00:02Z",
+        "written_at": "2026-12-20T03:00:02Z",
+        "opening_words": "Original idea",
+        "pointer": {
+          "route_id": "original"
+        },
+        "detail": "",
+        "source_missing": false,
+        "full_text": true,
+        "text": "Original idea"
+      },
+      {
+        "subject_kind": "publication",
+        "entry_kind": "publication",
+        "subject_stream": "assistant:assistant",
+        "subject_id": "1",
+        "author": "localhost:seat-b",
+        "happened_at": "2026-12-20T03:00:01Z",
+        "written_at": "2026-12-20T03:00:01Z",
+        "opening_words": "Context",
+        "pointer": {
+          "publication_key": "1"
+        },
+        "detail": "",
+        "source_missing": false,
+        "full_text": true,
+        "text": "Context"
+      }
+    ],
+    "next_key": [
+      "2026-12-20T03:00:01Z",
+      "1",
+      "publication",
+      "assistant:assistant"
+    ]
+  }
+}

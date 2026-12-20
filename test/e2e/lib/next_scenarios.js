@@ -24,10 +24,13 @@ const chatHistoryWindow = async ctx => {
     }
   }
 };
+const normalRail = `document.querySelectorAll('.rail-button').length === 8
+  && document.querySelectorAll('.rail-button[aria-label="Threads"]').length === 1`;
+
 async function visit(ctx, width = 1440) {
   await ctx.session.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
   await ctx.session.send('Page.navigate', { url: new URL('/', ctx.url).href });
-  await ctx.session.waitFor("!!window.cc && !!window.PentacleChatStore && document.querySelectorAll('.rail-button').length === 7", { timeoutMs: ctx.timeoutMs });
+  await ctx.session.waitFor(`!!window.cc && !!window.PentacleChatStore && ${normalRail}`, { timeoutMs: ctx.timeoutMs });
   await ctx.session.eval("document.documentElement.dataset.theme='dark'; localStorage.setItem('pentacle.next.theme','dark'); true");
   await ctx.session.waitFor("window.cc.getChatStreamState().then(s => s.connected === true && (s.sessions || []).length > 0)", { timeoutMs: ctx.timeoutMs });
 }
@@ -43,8 +46,9 @@ async function homeRail(ctx) {
       return new Set(open.map(question => question.question_id)).size;
     })()`);
     const expectedLabel = expectedCount ? `Questions (${expectedCount})` : 'Questions';
-    const expectedNames = ['Assistant Fixture', 'Lanes', 'Dashboards', 'Chats', expectedLabel, 'Limits and machines', 'Settings'];
-    await session.waitFor(`document.querySelectorAll('.rail-button')[4]?.dataset.count === ${JSON.stringify(String(expectedCount))}`,
+    const expectedNames = ['Assistant Fixture', 'Lanes', 'Dashboards', 'Chats', 'Threads', expectedLabel, 'Limits and machines', 'Settings'];
+    await session.waitFor(`document.querySelectorAll('.rail-button')[5]?.getAttribute('aria-label') === ${JSON.stringify(expectedLabel)}
+      && document.querySelectorAll('.rail-button')[5]?.dataset.count === ${JSON.stringify(String(expectedCount))}`,
       { timeoutMs: ctx.timeoutMs, label: `home rail hydrates the daemon's ${expectedCount} open questions at ${width}` });
     const info = await session.eval(`(() => {
       const rail = document.querySelector('.rail');
@@ -52,6 +56,7 @@ async function homeRail(ctx) {
       return {
         names: buttons.map(button => button.getAttribute('aria-label')),
         counts: buttons.filter(button => button.hasAttribute('data-count')).map(button => [button.getAttribute('aria-label'), button.dataset.count]),
+        threadIcon: buttons[4]?.querySelector('[aria-hidden="true"]')?.textContent,
         text: rail.innerText, input: !!rail.querySelector('input'),
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
         assistant: document.querySelector('.pane .thread-inner').dataset.streamId,
@@ -59,9 +64,10 @@ async function homeRail(ctx) {
         chatLit: rail.querySelector('.chats-button').classList.contains('on'),
       };
     })()`);
-    report.ok(`rail has seven icon-only controls at ${width}`, JSON.stringify(info.names) === JSON.stringify(expectedNames)
+    report.ok(`rail has eight icon-only controls at ${width}`, JSON.stringify(info.names) === JSON.stringify(expectedNames)
       && JSON.stringify(info.counts) === JSON.stringify([[expectedLabel, String(expectedCount)]])
-      && !info.text.trim() && !info.input && !info.overflow && info.assistant === 'local:web-gate-assistant' && info.lit && !info.chatLit,
+      && info.threadIcon === '∿' && info.text.trim() === info.threadIcon
+      && !info.input && !info.overflow && info.assistant === 'local:web-gate-assistant' && info.lit && !info.chatLit,
       { ...info, expectedCount });
     if (width === 1440) await session.screenshot(path.join(report.dir, 'next-home.png'));
     if (width === 440) await session.screenshot(path.join(report.dir, 'next-phone-home.png'));
@@ -78,11 +84,12 @@ async function homeRail(ctx) {
         inside: box.left >= frame.left && box.right <= frame.right && box.top >= frame.top && box.bottom <= frame.bottom && box.width > 0,
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth };
     })()`);
-    report.ok(`a newer build adds an eighth rail control above Limits at ${width}`, update.names.length === 8 && update.names.includes('Load the latest version')
+    const updatedNames = [...expectedNames.slice(0, -2), 'Load the latest version', ...expectedNames.slice(-2)];
+    report.ok(`a newer build adds a ninth rail control above Limits at ${width}`, JSON.stringify(update.names) === JSON.stringify(updatedNames)
       && update.next === 'Limits and machines' && update.accent && update.inside && !update.overflow, update);
     if (width === 440) await session.screenshot(path.join(report.dir, 'next-phone-update.png'));
     await served('window.__PENTACLE_CONFIG__.buildId');
-    await session.waitFor("!document.querySelector('.rail .update-button') && document.querySelectorAll('.rail-button').length === 7", { timeoutMs: ctx.timeoutMs, label: `update control leaves at ${width}` });
+    await session.waitFor(`!document.querySelector('.rail .update-button') && ${normalRail}`, { timeoutMs: ctx.timeoutMs, label: `update control leaves at ${width}` });
   }
   await session.send('Emulation.clearDeviceMetricsOverride');
 }

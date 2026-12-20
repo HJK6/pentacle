@@ -41,11 +41,15 @@ const { createMicrophonePreference } = require('./microphone');
 const { mountSettingsFields } = require('./settings_fields');
 const { trackScroll } = require('./scroll_activity');
 const { createShellBridge } = require('./shell_bridge');
+const { createThreadPopover } = require('./thread_popover');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, createChatHistory } = require('./chat_history');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
 const core = window.PentacleChatCore;
 const cc = window.cc;
+// Thread access remains inert until the host supplies a verified scope and the
+// thread face explicitly opens. Disconnect invalidates every captured target.
+const mountThreadPopover = createThreadPopover(cc);
 const config = window.__PENTACLE_CONFIG__ || {};
 const catalogLoader = createSpawnCatalogLoader(() => cc.chatSpawnCatalog());
 const root = document.getElementById('app');
@@ -273,14 +277,20 @@ const lanesCard = node('section', 'card lanes-card', stage); lanesCard.hidden = 
 const lanesFace = node('div', 'seat-face lanes-face', lanesCard);
 const questionsFace = node('div', 'seat-face questions-face', lanesCard); questionsFace.hidden = true;
 let seatFace = 'lanes';
-const brand = button('Assistant', '<span class="logo"></span>', 'rail-button brand on'); const group = node('div', 'rail-group', rail); const lanesButton = button('Lanes', icons.lanes, 'rail-button'); const dashboardsButton = button('Dashboards', icons.dashboards, 'rail-button'); const chatsButton = button('Chats', icons.chats, 'rail-button'); const questionsButton = button('Questions', icons.questions, 'rail-button'); group.append(lanesButton, dashboardsButton, chatsButton, questionsButton); rail.prepend(brand); node('div', 'rail-spacer', rail); const limitsButton = button('Limits and machines', icons.limits, 'rail-button'); const settingsButton = button('Settings', icons.settings, 'rail-button'); rail.append(limitsButton, settingsButton);
+const brand = button('Assistant', '<span class="logo"></span>', 'rail-button brand on'); const group = node('div', 'rail-group', rail); const lanesButton = button('Lanes', icons.lanes, 'rail-button'); const dashboardsButton = button('Dashboards', icons.dashboards, 'rail-button'); const chatsButton = button('Chats', icons.chats, 'rail-button'); const threadsButton = button('Threads', '<span aria-hidden="true">∿</span>', 'rail-button'); const questionsButton = button('Questions', icons.questions, 'rail-button'); group.append(lanesButton, dashboardsButton, chatsButton, threadsButton, questionsButton); rail.prepend(brand); node('div', 'rail-spacer', rail); const limitsButton = button('Limits and machines', icons.limits, 'rail-button'); const settingsButton = button('Settings', icons.settings, 'rail-button'); rail.append(limitsButton, settingsButton);
 const popover = node('div', 'popover', root.querySelector('.next-app')); popover.hidden = true; popover.id = 'next-workspace-popover';
 chatsButton.classList.add('chats-button');
 chatsButton.setAttribute('aria-expanded', 'false');
 chatsButton.setAttribute('aria-controls', popover.id);
 let assistantComposerControl = null; let assistantComposerStream = null; let limitsControl = null;
+let threadsControl = null;
 function mountAssistantComposer(id) { if (!id || id === assistantComposerStream) return; assistantComposerControl?.dispose(); assistantComposerStream = id; assistantComposerControl = mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id, drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions }); }
 function closePopover() {
+  if (state.popover === 'threads') {
+    threadsControl?.destroy();
+    threadsControl = null;
+    popover.classList.remove('threads-popover');
+  }
   if (shellBridge && state.popover === 'chats') {
     queueMicrotask(paintChatStatus);
   }
@@ -289,8 +299,8 @@ function closePopover() {
   if (switchSeat) cards[switchSeat].title.setAttribute('aria-expanded', 'false');
   switchSeat = null;
   chatsButton.setAttribute('aria-expanded', 'false');
-  limitsControl?.destroy(); limitsControl = null; state.popover = null; popover.hidden = true; dashboardsButton.classList.remove('open'); dashboardsButton.setAttribute('aria-expanded', 'false'); chatsButton.classList.remove('open'); limitsButton.classList.remove('open'); settingsButton.classList.remove('open'); }
-function showPopover(name) { if (state.popover === name) return; closePopover(); state.popover = name; popover.hidden = false; popover.classList.remove('chat-switch'); ({ dashboards: dashboardsButton, chats: chatsButton, limits: limitsButton, settings: settingsButton })[name].classList.add('open'); popover.classList.toggle('bottom', name === 'limits' || name === 'settings'); popover.classList.toggle('limits-popover', name === 'limits'); renderPopover(); anchorPopover(); }
+  limitsControl?.destroy(); limitsControl = null; state.popover = null; popover.hidden = true; dashboardsButton.classList.remove('open'); dashboardsButton.setAttribute('aria-expanded', 'false'); chatsButton.classList.remove('open'); threadsButton.classList.remove('open'); threadsButton.setAttribute('aria-expanded', 'false'); limitsButton.classList.remove('open'); settingsButton.classList.remove('open'); }
+function showPopover(name) { if (state.popover === name) return; closePopover(); state.popover = name; popover.hidden = false; popover.classList.remove('chat-switch'); ({ dashboards: dashboardsButton, chats: chatsButton, threads: threadsButton, limits: limitsButton, settings: settingsButton })[name].classList.add('open'); popover.classList.toggle('bottom', name === 'limits' || name === 'settings'); popover.classList.toggle('limits-popover', name === 'limits'); popover.classList.toggle('threads-popover', name === 'threads'); renderPopover(); anchorPopover(); }
 function togglePopover(name) {
   if (state.popover === name) closePopover();
   else showPopover(name);
@@ -813,6 +823,14 @@ function attachTranscript(transcript, source) {
 attachTranscript(assistantInner, 'assistant');
 assistantInner.addEventListener('keydown', event => { const update = event.target.closest('.slot-chat-lane-update[data-lane-id]'); if (update && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openLaneTarget(update.dataset.laneId); } });
 function renderPopover() {
+  if (state.popover === 'threads') {
+    popover.classList.remove('next-chat-list-popover');
+    if (!threadsControl) threadsControl = mountThreadPopover(popover, {
+      transcriptView: view, env: window, onClose: closePopover, onReady: anchorPopover,
+      getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
+    });
+    return;
+  }
   const isChatList = state.popover === 'chats' || state.popover === 'switch';
   popover.classList.toggle('next-chat-list-popover', isChatList);
   if (isChatList) {
@@ -1101,7 +1119,7 @@ function anchorPopover() {
     popover.style.setProperty('--switch-y', Math.min(low + 6, innerHeight - 70) + 'px');
     return;
   }
-  const anchor = ({ dashboards: dashboardsButton, chats: chatsButton,
+  const anchor = ({ dashboards: dashboardsButton, chats: chatsButton, threads: threadsButton,
     limits: limitsButton, settings: settingsButton })[state.popover].getBoundingClientRect();
   const top = rail.getBoundingClientRect().bottom;
   const maxLeft = innerWidth - popover.offsetWidth - 8;
@@ -1213,6 +1231,8 @@ function showShellView(destination) {
   }
 }
 chatsButton.onclick = () => togglePopover('chats');
+threadsButton.setAttribute('aria-controls', popover.id); threadsButton.setAttribute('aria-expanded', 'false');
+threadsButton.onclick = () => { togglePopover('threads'); threadsButton.setAttribute('aria-expanded', String(state.popover === 'threads')); };
 questionsButton.onclick = () => seatButton('questions');
 limitsButton.onclick = () => togglePopover('limits');
 settingsButton.onclick = () => togglePopover('settings');
@@ -1345,6 +1365,7 @@ async function loadSnapshot() {
   } finally { recoveryPending = false; if (recoveryEpoch !== null && readySignals !== signal && cc.webConnectionState?.()?.open) void loadSnapshot().catch(() => {}); }
 }
 cc.onDisconnect?.(({ epoch }) => {
+  if (state.popover === 'threads') closePopover();
   recoveryEpoch = null;
   inventoryIds = null;
   laneInventoryCurrent = false;

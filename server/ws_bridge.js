@@ -35,7 +35,7 @@ function publicSessionUsageFrame(frame) {
   }) };
 }
 
-function createWsBridge({ table, logger = console } = {}) {
+function createWsBridge({ table, logger = console, authorizeScopedResponse } = {}) {
   const connections = new Map();
   const authorizedSenders = new WeakSet();
   let nextSenderId = 1;
@@ -138,9 +138,20 @@ function createWsBridge({ table, logger = console } = {}) {
       try {
         const result = await entry.handler(connection.event, ...args);
         if (entry.mode === 'send') return undefined;  // fire-and-forget, like ipcRenderer.send
+        if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
+          if (connections.get(socket) !== connection || !authorizedSenders.has(connection.sender)) return undefined;
+          if (result != null && (typeof authorizeScopedResponse !== 'function'
+            || !authorizeScopedResponse(connection.sender, method, args, result))) {
+            return rawSend(socket, errorPayload(id, 'thread_unavailable', 'Thread scope unavailable'));
+          }
+        }
         const outward = method === 'chat-stream:get-state' ? publicSessionUsageFrame(result) : result;
         return rawSend(socket, { id, ok: true, result: outward === undefined ? null : outward });
       } catch (e) {
+        if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
+          if (connections.get(socket) !== connection || !authorizedSenders.has(connection.sender)) return undefined;
+          return rawSend(socket, errorPayload(id, 'thread_unavailable', 'Thread unavailable'));
+        }
         logger.warn(`[web] ${method} threw: ${e && e.message}`);
         if (entry.mode === 'send') return undefined;
         return rawSend(socket, errorPayload(id, 'handler_error', String((e && e.message) || e)));

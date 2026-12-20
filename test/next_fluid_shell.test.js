@@ -894,9 +894,10 @@ test('a newer build on the host adds one rail control that reloads, and only whi
   });
   const look = async () => { s.window.document.dispatchEvent(new s.window.Event('visibilitychange')); await flush(); await flush(); };
   const names = () => [...s.window.document.querySelectorAll('.rail-button')].map(button => button.getAttribute('aria-label'));
+  const normal = [s.rows[0].assistant_display_name, 'Lanes', 'Dashboards', 'Chats', 'Threads', 'Questions', 'Limits and machines', 'Settings'];
   await look();
   assert.equal(s.$('.update-button'), null, 'a page on the served build shows nothing');
-  assert.equal(names().length, 7);
+  assert.deepEqual(names(), normal);
 
   s.window.servedBuild = { buildId: 'two' };
   await look();
@@ -904,7 +905,7 @@ test('a newer build on the host adds one rail control that reloads, and only whi
   assert.ok(update, 'the page notices the newer build when it becomes visible');
   assert.equal(update.getAttribute('aria-label'), 'Load the latest version');
   assert.equal(update.nextElementSibling.getAttribute('aria-label'), 'Limits and machines', 'it sits above Limits');
-  assert.equal(names().length, 8);
+  assert.deepEqual(names(), [...normal.slice(0, -2), 'Load the latest version', ...normal.slice(-2)]);
   assert.ok(!s.calls.some(call => call[0] === 'reload'), 'nothing reloads by itself');
   update.click();
   assert.deepEqual(s.calls.filter(call => call[0] === 'reload'), [['reload']]);
@@ -912,7 +913,7 @@ test('a newer build on the host adds one rail control that reloads, and only whi
   s.window.servedBuild = { buildId: 'one' };
   await look();
   assert.equal(s.$('.update-button'), null, 'a host rolled back to this build withdraws it');
-  assert.equal(names().length, 7);
+  assert.deepEqual(names(), normal);
 });
 
 

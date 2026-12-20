@@ -61,6 +61,8 @@ const CONTENT_TYPES = {
 };
 
 const { createOperatorViewer } = require('./operator_viewer');
+const { approvedPrivateProfile, readThreadScope, createThreadScopeAuthority } = require('./thread_scope');
+const { createThreadRpc } = require('./thread_rpc');
 const { createPrivateModules } = require('./private_modules');
 const upgradedViewers = new WeakMap();
 
@@ -501,7 +503,7 @@ async function main(argv = process.argv.slice(2), snapshot) {
 
   // Freeze the served dist and derive the build id once, before any request.
   const frozen = snapshot ?? freezeWebDist(WEB_DIST);
-  let bridge;
+  let bridge, threadScope;
   const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, configError, configWarnings,
     authorizeLaneShow: sender => bridge?.isAuthorizedSender(sender) === true,
     hostedDashboardAuthMode: hostedDashboardAuthMode(auth),
@@ -511,7 +513,8 @@ async function main(argv = process.argv.slice(2), snapshot) {
     terminalOptions: { maxPtysPerConnection: MAX_PTYS_PER_CONNECTION } });
   const collector = createCollector();
   const stopTerminals = ccHandlers.register(collector);
-  bridge = createWsBridge({ table: collector.table });
+  bridge = createWsBridge({ table: collector.table, authorizeScopedResponse: (sender, method, args, result) =>
+    threadScope?.isCurrent(sender, method === 'thread-scope:get' ? result?.namespace : args[0]) === true });
 
   // One daemon connection per host process, exactly as the desktop does; every
   // browser tab shares it and receives the frames as `chat-stream:frame` pushes.
@@ -528,6 +531,20 @@ async function main(argv = process.argv.slice(2), snapshot) {
   const designs = createDesignRoutes({ libraryRoot: CONFIG.dashboards?.designLibraryRoot || process.env.PENTACLE_DESIGN_LIBRARY_ROOT || null, pollMs: CONFIG.dashboards?.designLibraryPollMs, sweepMs: CONFIG.dashboards?.designLibrarySweepMs });
   const viewers = createOperatorViewer(args.operatorLogin);
   const identityAuth = auth?.mode === 'tailscale';
+  const senderViewers = new WeakMap();
+  threadScope = createThreadScopeAuthority({ identityAuth,
+    viewerForSender: sender => senderViewers.get(sender), isOperator: viewers.isOperator,
+    isAuthorizedSender: sender => bridge.isAuthorizedSender(sender),
+    readScope: () => readThreadScope({ profilePath: configError ? null : configPath,
+      operatorLogin: args.operatorLogin, allowLogins: args.allowLogins,
+      isPrivateProfile: profile => approvedPrivateProfile({ configuredPath: process.env.PENTACLE_CONFIG,
+        selectedPath: configPath, appRoot: ROOT }) && profile === configPath }),
+  });
+  collector.handle('thread-scope:get', threadScope.get);
+  const threadRpc = createThreadRpc({ client: chatStreamClient, authority: threadScope });
+  for (const method of ['list', 'show', 'timeline', 'status', 'append']) {
+    collector.handle(`thread-ledger:${method}`, threadRpc[method]);
+  }
   // Profile-declared private server modules load only on an identity host with
   // an operator login (server/private_modules.js).
   const privateModules = createPrivateModules({
@@ -640,11 +657,13 @@ async function main(argv = process.argv.slice(2), snapshot) {
         ? done(true) : done(false, 403, 'origin_refused'),
   });
   wss.on('connection', (socket, req) => {
-    upgradedViewers.set(socket, viewers.viewerFor(req, auth));
-    bridge.addSocket(socket, { micStartAllowed: micStartSameOrigin(req) });
+    const viewer = viewers.viewerFor(req, auth);
+    upgradedViewers.set(socket, viewer);
+    const sender = bridge.addSocket(socket, { micStartAllowed: micStartSameOrigin(req) });
+    if (viewer) senderViewers.set(sender, viewer);
     socket.on('message', (raw) => { bridge.handleMessage(socket, raw.toString()); });
-    socket.on('close', () => bridge.removeSocket(socket));
-    socket.on('error', () => bridge.removeSocket(socket));
+    socket.on('close', () => { threadRpc.invalidate(sender); threadScope.invalidate(sender); bridge.removeSocket(socket); });
+    socket.on('error', () => { threadRpc.invalidate(sender); threadScope.invalidate(sender); bridge.removeSocket(socket); });
   });
 
   await new Promise((resolve, reject) => {

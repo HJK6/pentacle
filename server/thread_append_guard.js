@@ -1,0 +1,33 @@
+'use strict';
+
+// An append may use ordinary queue accounting, but must not leave the queue
+// after the synchronous authorization window closes. No retry is scheduled.
+function dispatchAuthorizedAppend({ client, payload, sender, authorized, destinationCurrent } = {}) {
+  if (!client || typeof client.sendCommand !== 'function' || typeof authorized !== 'function'
+    || typeof destinationCurrent !== 'function' || !payload || payload.type !== 'thread_ledger.thread.append.v1'
+    || typeof payload.request_id !== 'string' || !payload.request_id
+    || typeof payload.thread_id !== 'string' || !payload.thread_id
+    || !payload.expected_lead || typeof payload.expected_lead.stream_id !== 'string'
+    || !payload.expected_lead.stream_id || typeof payload.expected_lead.generation !== 'string'
+    || !payload.expected_lead.generation || typeof payload.input !== 'string' || !payload.input.trim()
+    || (Object.hasOwn(payload, 'retry_of') && (typeof payload.retry_of !== 'string' || !payload.retry_of
+      || payload.retry_of === payload.request_id))) throw new TypeError('Invalid thread append');
+  const snapshot = Object.freeze({ type: payload.type, thread_id: payload.thread_id, request_id: payload.request_id,
+    input: payload.input, expected_lead: Object.freeze({ stream_id: payload.expected_lead.stream_id,
+      generation: payload.expected_lead.generation }), ...(Object.hasOwn(payload, 'retry_of') ? { retry_of: payload.retry_of } : {}) });
+  const socket = client._ws;
+  let armed = true;
+  const beforeSend = () => {
+    if (!armed || client._ws !== socket || !authorized(sender) || !destinationCurrent(sender, snapshot)) {
+      throw new Error('Thread append authority unavailable');
+    }
+  };
+  try {
+    beforeSend();
+    return client.sendCommand(snapshot, 'thread_ledger.thread.append.v1',
+      { requestId: snapshot.request_id, rawResponse: true, beforeSend, timeoutMs: 10000 });
+  } finally {
+    armed = false;
+  }
+}
+module.exports = { dispatchAuthorizedAppend };

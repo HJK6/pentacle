@@ -1,0 +1,71 @@
+'use strict';
+
+// The shared decoder is the sole interpretation of the frozen v1 wire. This
+// view adapter keeps the original subject and destination metadata intact.
+const {
+  decodeThreadList, decodeThreadShow, decodeThreadTimeline,
+  hasThreadAppendTarget, threadEntryBody, threadEntryPresentation,
+} = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
+
+function lanePresentation(filing, inventory, inventoryCurrent) {
+  if (!filing) return { lane: 'Lane unavailable', laneState: 'unknown', homeLaneId: null };
+  const id = filing.home_lane;
+  if (id === null) return { lane: 'No lane', laneState: 'none', homeLaneId: null };
+  const found = inventoryCurrent && Array.isArray(inventory?.lanes)
+    ? inventory.lanes.find(item => item?.lane_id === id) : null;
+  if (!found || typeof found.title !== 'string' || !found.title) {
+    return { lane: 'Lane unavailable', laneState: 'unknown', homeLaneId: id };
+  }
+  return { lane: found.title, laneState: 'known', homeLaneId: id };
+}
+
+function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
+  const list = decodeThreadList(reply);
+  if (!list) throw new TypeError('Invalid thread list response');
+  return list.threads.map(row => {
+    const updatedAt = typeof row.last_visible_at === 'string' ? Date.parse(row.last_visible_at) : NaN;
+    return {
+      id: row.thread_id, title: row.title, threadState: row.state,
+      canonicalThreadId: row.canonical_thread_id, mergedInto: row.merged_into,
+      ...lanePresentation(row.filing, inventory, inventoryCurrent), hue: row.filing?.color_key || 'neutral',
+      lastVisibleAt: row.last_visible_at, waiting: row.waiting,
+      state: row.waiting === true ? 'ask' : '',
+      updatedAt: Number.isFinite(updatedAt) ? updatedAt : null,
+    };
+  });
+}
+
+function readTimelinePage(reply) {
+  const page = decodeThreadTimeline(reply);
+  if (!page) throw new TypeError('Invalid thread timeline response or cursor');
+  return {
+    entries: page.entries.map(row => {
+      const body = threadEntryBody(row), presentation = threadEntryPresentation(row);
+      return {
+        identity: [row.subject_kind, row.subject_stream, row.subject_id],
+        kind: presentation === 'activity' ? 'event' : presentation,
+        text: body.text, fullText: body.full, preview: presentation !== 'activity' && !body.full,
+        sourceMissing: body.sourceMissing, happenedAt: row.happened_at, detail: row.detail,
+        author: row.author, pointer: row.pointer, requestId: row.request_id,
+        subjectKind: row.subject_kind, subjectStream: row.subject_stream, subjectId: row.subject_id,
+      };
+    }),
+    nextKey: page.next_key && page.next_key.slice(),
+  };
+}
+
+function readThreadContext(reply, threadId, { fresh = false, inventory, inventoryCurrent = false } = {}) {
+  const show = decodeThreadShow(reply, threadId);
+  if (!show) throw new TypeError('Invalid thread show response');
+  const allowed = hasThreadAppendTarget(show, threadId, fresh);
+  return {
+    threadId: show.thread_id, title: show.title, threadState: show.state,
+    canonicalThreadId: show.canonical_thread_id, mergedInto: show.merged_into,
+    ...lanePresentation(show.filing, inventory, inventoryCurrent), hue: show.filing?.color_key || 'neutral',
+    appendProtocol: show.append_protocol,
+    appendTarget: allowed && show.append_target
+      ? { stream_id: show.append_target.stream_id, generation: show.append_target.generation } : null,
+  };
+}
+
+module.exports = { readThreadList, readTimelinePage, readThreadContext };
