@@ -14,8 +14,10 @@ Adaptations at the two seams the reuse map allows:
     their own row or a row carrying one of their raw server-known spec ids; a
     targetless shared-spec lookup must be unique. Caller identity/spec claims
     never authorize a row. This intentionally does not reproduce v1's broader
-    qualified/equivalent-spec plane. The `approved`/`send_to_chat` review tell
-    rides `comms.tell` (v2's one injection path) best-effort. The delete
+    qualified/equivalent-spec plane. A bound report also permits its current
+    handler to read the exact revision and act on submitted comments. Its
+    review uses durable submission receipts. Unbound schema-1 review tells
+    ride `comms.tell` best-effort. The delete
     `audit_id` is synthesized (no lifecycle_audit subsystem in v2).
 
 Version 1 wire shapes (types + fields + error vocabulary) are byte-identical - verified
@@ -65,6 +67,12 @@ DEFAULT_DASHBOARD_CATALOG_SPEC_ID = "pentacle__dashboard_catalog"
 def _nullable_text(value: object) -> str | None:
     text = str(value).strip() if isinstance(value, str) else str(value or "").strip()
     return text or None
+
+
+# Additional handler access is confined to one exact publication. Operator
+# decisions, deletion, publication, listing and arbitrary edits are excluded.
+_HANDLER_READS = {"asset.get", "asset.review.get", "asset.comments.list"}
+_HANDLER_WRITES = {"asset.comment.add", "asset.comment.resolve"}
 
 
 class Assets:
@@ -313,8 +321,11 @@ class Assets:
             await self._await_ready()
             if verb in ("asset.health", "asset.list", "asset.read.set"):
                 return await getattr(self, "_" + verb.replace(".", "_"))(msg, request_id)
-            if verb == "asset.publish" and "thread_id" in msg:
-                auth = msg.get("_auth_context") or {}
+            # Match the outgoing handler fence used by lead.set and lead.clear.
+            auth = msg.get("_auth_context") or {}
+            handler_write = (verb in _HANDLER_WRITES and "expected_revision" in msg and not self._operator(msg)
+                             and auth.get("token_verified") is True and hasattr(self._sessions, "_lifecycle_lock"))
+            if handler_write or (verb == "asset.publish" and "thread_id" in msg):
                 sid = auth.get("stream_id")
                 if (self._sessions is None or auth.get("token_verified") is not True
                         or not self._stream_session_key(sid or "")):
@@ -380,9 +391,25 @@ class Assets:
             prior = await self._call("submit_replay", msg=dict(msg, stream_id=target["stream_id"],
                                                                asset_id=_asset_id(msg)))
             if prior:
-                return {**ok, **prior}
+                if prior.get("origin_thread_id"):
+                    record = await self._require_record(msg, replay=True)
+                    if not self.same_publication(record, prior):
+                        raise review.ReviewError("submit_id_conflict")
+                return {**ok, **prior["result"]}
         record = await self._require_record(msg)
-        if not await self._run(review.document, record):
+        doc = await self._run(review.document, record)
+        # Both schemas use the same submitted-comment filter and handler writes.
+        bound_comments = (record.get("origin_thread_id") and not operator
+                          and verb in _HANDLER_WRITES | {"asset.comments.list"})
+        if not doc and not bound_comments:
+            if record.get("origin_thread_id"):
+                if verb in {"asset.review.set", "asset.comments.send_to_chat"}:
+                    return await self._standalone_review(record, msg, ok)
+                if verb.startswith("asset.comment."):
+                    review.check_revision(record, msg)
+                    if record["review_status"] != "pending_review":
+                        raise review.ReviewError("report_already_reviewed")
+                    msg = dict(msg, author="operator", from_stream_id="operator", resolved_by="operator")
             if (verb in ("asset.review.get", "asset.review.submit", "asset.section.accept")
                     or (verb == "asset.comment.add" and msg.get("parent_comment_id") and not msg.get("block_id"))):
                 return self._error(request_id, "report_version_1", message="use asset comments for version 1")
@@ -406,7 +433,8 @@ class Assets:
             review.check_revision(record, msg)
             if self.notify:
                 question = await self.notify.open_report_question(record["stream_id"], record["asset_id"])
-            if (not question or question["envelope"]["card"]["report"]["revision"] != record["revision"]
+            if (not question or question.get("origin_thread_id") != record.get("origin_thread_id")
+                    or question["envelope"]["card"]["report"]["revision"] != record["revision"]
                     or (verb == "asset.review.submit" and msg.get("question_id") != question["question_id"])):
                 raise review.ReviewError("report_card_missing")
         if verb == "asset.review.submit":
@@ -422,8 +450,38 @@ class Assets:
             result = result["result"]
         return {**ok, **result}
 
-    async def recover_submits(self, record=None):
+    async def _standalone_review(self, record, msg, ok):
+        review.check_revision(record, msg)
+        if msg["type"] == "asset.comments.send_to_chat":
+            status = "changes_requested"
+        elif (msg.get("review_status") or msg.get("status")) == "approved":
+            status = "approved"
+        else:
+            raise InvalidAsset("approve the revision or submit feedback with asset.comments.send_to_chat")
+        async with self.notify.standalone_review(record):
+            updated, receipt = await self._call("submit_bound_review", record=record, status=status)
+        await self._broadcast_update(updated)
+        await self._deliver_submit(receipt)
+        pending = await self._call("submit_pending", submit_id=receipt["result"]["submit_id"])
+        return dict(ok, asset=asset_metadata(updated), unresolved=receipt["unresolved"],
+                    delivery={"delivered": not pending, "status": "pending" if pending else "delivered"})
+
+    @staticmethod
+    def same_publication(record, receipt):
+        return (record and record["revision"] == receipt["result"]["revision"]
+                and all(record.get(key) == receipt[key] for key in
+                        ("stream_id", "asset_id", "origin_thread_id", "author_generation")))
+
+    async def pending_feedback(self, submit_id):
+        return await self._call("pending_submit", submit_id=submit_id)
+
+    async def feedback_delivered(self, submit_id):
+        await self._call("finish_submit", submit_id=submit_id, status="delivered")
+
+    async def recover_submits(self, record=None, *, bound_only=False):
         for pending in await self._call("pending_submits", record=record):
+            if bound_only and not pending.get("origin_thread_id"):
+                continue
             try:
                 await self._deliver_submit(pending)
             except Exception:
@@ -447,11 +505,13 @@ class Assets:
                     sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL,
                 ):
                     raise
-                if receipt["result"]["left"] or not await self._call("record_submit_failure", submit_id=submit_id):
+                if (receipt.get("origin_thread_id") or receipt["result"]["left"]
+                        or not await self._call("record_submit_failure", submit_id=submit_id)):
                     raise
                 log.error("final Submit delivery failed submit_id=%r error=%s", submit_id, type(exc).__name__)
                 return
-            await self._call("finish_submit", submit_id=submit_id, status=status)
+            if status != "pending":
+                await self._call("finish_submit", submit_id=submit_id, status=status)
 
     def answer_guard(self, report):
         self._store.guard_answer(report)
@@ -497,8 +557,10 @@ class Assets:
             # A new publication of a report clears any card that names an older one. The row is
             # written, so the publish stands if this fails; the next ask for the report clears it.
             try:
-                await self.notify.report_published(f"{record['host']}:{record['session_name']}", record["asset_id"],
-                                                   int(record.get("revision") or 1))
+                published = (self.notify.bound_report_published if record.get("origin_thread_id")
+                             else self.notify.report_published)
+                await published(f"{record['host']}:{record['session_name']}", record["asset_id"],
+                                int(record.get("revision") or 1))
             except Exception as exc:  # noqa: BLE001
                 log.error("report_published hook failed after publish: %s", type(exc).__name__)
         return {"type": "asset.publish.ok", "request_id": request_id, "asset": record}
@@ -812,15 +874,36 @@ class Assets:
 
     # -- helpers -----------------------------------------------------------
 
-    async def _require_record(self, msg: dict, *, allow_front_desk_catalog: bool = False) -> dict:
+    async def _require_record(self, msg: dict, *, allow_front_desk_catalog: bool = False, replay=False) -> dict:
         record = await self._authorized_record(msg, allow_front_desk_catalog=allow_front_desk_catalog)
         if record.get("origin_thread_id"):
             try:
                 handler = await thread_assets.authorized_handler(
-                    getattr(self.notify, "thread_ledger", None), record["origin_thread_id"], msg.get("_auth_context") or {})
+                    getattr(self.notify, "thread_ledger", None), record["origin_thread_id"], msg.get("_auth_context") or {},
+                    feedback_write=not replay and msg["type"] not in _HANDLER_READS | {"asset.read.set"})
                 record = thread_assets.project(record, handler)
             except ValueError:
                 raise ValueError("asset_unauthorized") from None
+            auth = msg.get("_auth_context") or {}
+            if auth.get("scope") or auth.get("service_authenticated"):
+                raise ValueError("asset_unauthorized")
+            if self._operator(msg):
+                if not (auth.get("operator_principal") or "").startswith("operator:"):
+                    raise ValueError("asset_unauthorized")
+            else:
+                if (not handler or auth.get("token_verified") is not True
+                        or auth.get("stream_id") != handler["stream_id"]
+                        or auth.get("session_generation") != handler["generation"]):
+                    raise ValueError("asset_unauthorized")
+                if msg["type"] not in _HANDLER_READS | _HANDLER_WRITES:
+                    raise ValueError("asset_unauthorized")
+                if msg["type"] in _HANDLER_WRITES and (
+                        not self._target_session_key(msg, required=False) or "expected_revision" not in msg
+                        or not hasattr(self._sessions, "_lifecycle_lock")
+                        or msg["type"] == "asset.comment.add" and not msg.get("parent_comment_id")):
+                    raise ValueError("asset_unauthorized")
+            if "expected_revision" in msg:
+                review.check_revision(record, msg)
         return record
 
     async def _authorized_record(self, msg: dict, *, allow_front_desk_catalog: bool) -> dict:
@@ -869,6 +952,11 @@ class Assets:
             )
             if record is not None and (self._record_in_session(record, owner_key)
                                        or _nullable_text(record.get("spec_id")) in owner_spec_ids):
+                return record
+            # This is a candidate only. _require_record rechecks the actual
+            # thread, caller generation and revision before granting access.
+            if (record and record.get("origin_thread_id") and "expected_revision" in msg
+                    and msg.get("type") in _HANDLER_READS | _HANDLER_WRITES):
                 return record
         else:
             # Without a target the caller's own row wins before the shared-spec fallback.

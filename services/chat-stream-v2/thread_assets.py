@@ -49,7 +49,7 @@ async def admit(ledger, origin, auth, publisher):
     return await ledger.write(check)
 
 
-async def authorized_handler(ledger, origin, auth, *, allow_lead=True):
+async def authorized_handler(ledger, origin, auth, *, allow_lead=True, feedback_write=False):
     """Check thread access in addition to each item's existing audience rules."""
     if not ledger or not ledger.available:
         raise ValueError(DENIED)
@@ -57,6 +57,11 @@ async def authorized_handler(ledger, origin, auth, *, allow_lead=True):
     def read(conn):
         role, actor, generation = ledger._authorize(conn, "thread.show", auth)
         effective = _public(conn, ledger, origin)
+        if feedback_write:
+            current = conn.execute(registry.CURRENT + " AND t.thread_id=?",
+                                   (ledger.composite_stream, effective)).fetchone()
+            if not current or current["state"] == "finished":
+                raise ValueError(DENIED)
         handler = _handler(conn, effective)
         if role == "seat" and (not allow_lead or handler != {"stream_id": actor, "generation": generation}):
             raise ValueError(DENIED)
@@ -92,13 +97,13 @@ async def answer_handler(ledger, origin):
         return None
 
 
-def refresh_answer(conn, ledger, tell_id, body, owner):
+def refresh_notice(conn, ledger, kind, tell_id, body, owner):
     """Follow a new binding only before any possible tell, retaining the one queue key.
 
     A claimed notice is deferred by the delivery guard. The next recovery pass
     can then move it. A prior transport attempt always needs reconciliation.
     """
-    from outbound_notices import NOTICE_KIND_NOTIFICATION_ANSWER, ensure_notice_marker
+    from outbound_notices import ensure_notice_marker
     from store_host_transfer import _UNATTEMPTED_NOTICES, _readdress
     from store_routing import outbound_notice_unchanged_conn
 
@@ -106,7 +111,7 @@ def refresh_answer(conn, ledger, tell_id, body, owner):
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id=?", (tell_id,)).fetchone()
         if not row:
-            return False
+            return None
         previous = json.loads(row["metadata"])
         prior_recipient = row["recipient_stream_id"]
         target = owner["producer_stream_id"]
@@ -117,12 +122,12 @@ def refresh_answer(conn, ledger, tell_id, body, owner):
                 or dict(previous, producer_stream_id=target, producer_session_generation=generation) != owner
                 or not outbound_notice_unchanged_conn(
                     conn, notice_id=tell_id, tell_id=tell_id, dedupe_key=tell_id,
-                    kind=NOTICE_KIND_NOTIFICATION_ANSWER, recipient_stream_id=prior_recipient,
+                    kind=kind, recipient_stream_id=prior_recipient,
                     metadata=previous, body=ensure_notice_marker(tell_id, body))):
-            return False
+            return None
         if conn.execute(_UNATTEMPTED_NOTICES + " AND n.notice_id=?", (prior_recipient, tell_id)).fetchone():
             # Another recovery may already have enqueued for a newer binding.
             effective = _public(conn, ledger, owner["origin_thread_id"])
             if leads.lead_may_read(conn, target, generation, effective):
                 _readdress(conn, row, target, owner)
-        return True
+        return dict(row)

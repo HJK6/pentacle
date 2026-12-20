@@ -484,7 +484,7 @@ class Notify:
             outbound.register_kind(NOTICE_KIND_NOTIFICATION_SNOOZED, guard=self._snooze_delivery_guard,
                                    lock_factory=self._answer_delivery_lock)
             outbound.register_kind(NOTICE_KIND_NOTIFICATION_SUPERSEDED, guard=self._superseded_delivery_guard,
-                                   lock_factory=self._answer_delivery_lock)
+                                   lock_factory=self._answer_delivery_lock, on_delivered=self._feedback_delivered)
         configured_recovery_age = (
             DEFAULT_NOTIFICATION_RECOVERY_STALE_AFTER_S
             if recovery_stale_after_s is None
@@ -548,6 +548,8 @@ class Notify:
         if recovered:
             log.info("recovered %s stale notification resolution claim(s)", recovered)
         await self._recover_owned_answers()
+        if self.thread_ledger and self.report_assets:
+            await self.report_assets.recover_submits(bound_only=True)
         return recovered
 
     async def _reconcile_answered_question_deliveries(self) -> int:
@@ -877,6 +879,15 @@ class Notify:
             str(row["tell_id"]), owner["producer_stream_id"], owner["producer_session_generation"])
         if prior is not None and prior.get("reply", {}).get("delivery_status") == "delivered":
             return None
+        if owner.get("origin_thread_id") and owner.get("report_submit_id"):
+            if prior is not None or row["attempts"] > 1 or row.get("proof_binding"):
+                return NoticeDecision.defer("thread_feedback_uncertain", "reconcile the original attempt")
+            if not self.report_assets:
+                return NoticeDecision.defer("thread_feedback_pending")
+            receipt = await self.report_assets.pending_feedback(owner["report_submit_id"])
+            if (not receipt or receipt.get("notification_id") != owner["notification_id"]
+                    or not await self._feedback_owner(receipt)):
+                return NoticeDecision.defer("thread_feedback_pending", "check the original publication")
         host, name = self._sessions.split(owner["producer_stream_id"])
         from thread_direct import reserved_name, membership
         if reserved_name(owner["producer_stream_id"]):
@@ -905,6 +916,7 @@ class Notify:
             return
         question = await self._db.call("consume_answered_agent_question_for_notification", nid)
         await self._db.call("update_delivery_status", nid, status="delivered", reason="", next_action="")
+        await self._feedback_delivered(row)
         from thread_direct import reserved_name
         if (self.thread_ledger and question and question["state"] == "consumed"
                 and reserved_name(row["recipient_stream_id"])):
@@ -947,15 +959,7 @@ class Notify:
         nid = str(record["notification_id"])
         tell_id = ANSWER_TELL_ID_PREFIX + nid
         body = build_message_envelope("notification_answer", notice_id=tell_id, body=_answer_back_text(answer))
-        try:
-            row = await self._outbound.enqueue(kind=NOTICE_KIND_NOTIFICATION_ANSWER,
-                dedupe_key=tell_id, recipient_stream_id=owner["producer_stream_id"],
-                body=body, tell_id=tell_id, metadata=owner)
-        except OutboundNoticeConflict:
-            if not owner.get("origin_thread_id") or not await self.thread_ledger.write(
-                    lambda conn: thread_assets.refresh_answer(conn, self.thread_ledger, tell_id, body, owner)):
-                raise
-            return
+        row = await self._enqueue_owned_notice(NOTICE_KIND_NOTIFICATION_ANSWER, tell_id, body, owner)
         if row.get("created"):
             log.info("saved answer queued nid=%s", nid,
                      extra={"subsystem": "notify", "bug_ref": "notification_answer_disconnect_delivery_2026_09"})
@@ -1384,6 +1388,19 @@ class Notify:
                 request_id=str(msg.get("request_id") or ""))
             return "closed" if already else "saved"
 
+    async def _bound_review_exists(self, record, *, include_open=False):
+        return await self._db.call("bound_report_review_exists", record["origin_thread_id"],
+                                   record["stream_id"], record["asset_id"], record["revision"],
+                                   include_open=include_open)
+
+    @asynccontextmanager
+    async def standalone_review(self, record):
+        # A linked question and a standalone review must not both decide this revision.
+        async with self._wait_question_input:
+            if await self._bound_review_exists(record, include_open=True):
+                raise ReviewError("report_card_exists")
+            yield
+
     async def _require_report(self, envelope: dict, origin_thread_id: str | None) -> None:
         """A report card names a current report its asker may read and no other open card names.
 
@@ -1401,6 +1418,9 @@ class Notify:
                 may_read = await self.report_assets.report_may_read(str(envelope.get("producer_stream_id") or ""), row)
                 if may_read and row.get("origin_thread_id") != origin_thread_id:
                     raise ValueError("report_thread_mismatch")
+                if may_read and origin_thread_id and (row["review_status"] != "pending_review"
+                                                      or await self._bound_review_exists(row)):
+                    raise ValueError("report_already_reviewed")
         if row is not None and isinstance(row.get("revision"), int):
             # A publish whose hook failed left a card for an older publication: clear it now.
             await self._clear_report_cards(report["stream_id"], report["asset_id"], row["revision"])
@@ -1427,6 +1447,12 @@ class Notify:
             if _same_report(_card_report(question.get("envelope")), target):
                 return question
         return None
+
+    async def bound_report_published(self, stream_id, asset_id, revision):
+        # Bound questions never transfer with the publisher. Serialize with
+        # card creation without taking the transfer lock under the seat lock.
+        async with self._wait_question_input:
+            return await self._clear_report_cards(stream_id, asset_id, revision)
 
     async def report_published(self, stream_id: str, asset_id: str, revision: int) -> list[str]:
         """The report row was published again: clear the cards that name an older publication.
@@ -1480,8 +1506,10 @@ class Notify:
                      selections=["accept"], _auth_context=msg["_auth_context"])
         if "source_message_id" in msg:
             probe["source_message_id"] = msg["source_message_id"]
-        async with self._host_transfer_lock:
-            await self.project_host_transfer()
+        bound = question.get("origin_thread_id")
+        async with self._wait_question_input if bound else self._host_transfer_lock:
+            if not bound:
+                await self.project_host_transfer()
             try:
                 result = await self._prompt_answer(probe, msg.get("request_id", ""), preflight=True)
             except ReportPreflightPassed:
@@ -1490,14 +1518,73 @@ class Notify:
                 return self._prompt_error("", "prompt_invalid", message=str(exc))
             return result if result.get("error_code") else self._prompt_error("", "report_card_missing")
 
+    async def _feedback_delivered(self, row):
+        metadata = self._notice_metadata(row)
+        if self.report_assets and metadata.get("origin_thread_id") and metadata.get("report_submit_id"):
+            await self.report_assets.feedback_delivered(metadata["report_submit_id"])
+
+    async def _feedback_owner(self, receipt):
+        """Derive the recipient only from the durable review and current assignment."""
+        report = await self.report_assets.report_row(receipt["stream_id"], receipt["asset_id"])
+        if not self.report_assets.same_publication(report, receipt):
+            return None
+        if receipt.get("standalone"):
+            if report["review_status"] != receipt["result"]["outcome"]:
+                return None
+        else:
+            question = await self._db.call("get_agent_question", receipt["question_id"])
+            if not question or any(question.get(key) != receipt[key] for key in (
+                    "notification_id", "origin_thread_id", "producer_stream_id", "producer_session_generation")):
+                return None
+            card = _card_report(question["envelope"])
+            if not card or any(card.get(k) != report[k] for k in ("stream_id", "asset_id", "revision")):
+                return None
+        handler = await thread_assets.answer_handler(self.thread_ledger, receipt["origin_thread_id"])
+        if not handler:
+            return None
+        return dict(origin_thread_id=receipt["origin_thread_id"], stream_id=receipt["stream_id"],
+                    asset_id=receipt["asset_id"], revision=report["revision"],
+                    report_submit_id=receipt["result"]["submit_id"],
+                    question_id=receipt.get("question_id"), notification_id=receipt.get("notification_id"),
+                    producer_stream_id=handler["stream_id"], producer_session_generation=handler["generation"])
+
+    async def _enqueue_owned_notice(self, kind, notice, body, owner):
+        try:
+            return await self._outbound.enqueue(
+                kind=kind, dedupe_key=notice, tell_id=notice, body=body,
+                recipient_stream_id=owner["producer_stream_id"], metadata=owner)
+        except OutboundNoticeConflict:
+            if not owner.get("origin_thread_id"):
+                raise
+            prior = await self.thread_ledger.write(lambda conn: thread_assets.refresh_notice(
+                conn, self.thread_ledger, kind, notice, body, owner))
+            if not prior:
+                raise
+            # Only confirmed proof can settle a prior recipient's notice.
+            return prior if prior.get("delivered_at") else {}
+
+    async def _queue_feedback(self, receipt, notice, body):
+        owner = await self._feedback_owner(receipt)
+        if not owner or not self._outbound:
+            return "pending"
+        row = await self._enqueue_owned_notice(NOTICE_KIND_NOTIFICATION_SUPERSEDED, notice, body, owner)
+        # A restart can interrupt the callback after the outbox commits proof.
+        return "delivered" if row.get("delivered_at") else "pending"
+
     async def deliver_report_submit(self, receipt):
         result = receipt["result"]
         submit_id = result["submit_id"]
-        if result["left"]:
+        if result["left"] or receipt.get("standalone"):
             notice = "report-submitted-" + hashlib.sha256(submit_id.encode()).hexdigest()
+            if receipt.get("standalone"):
+                body = (f"[asset.review] {result['outcome']} stream_id={receipt['stream_id']} "
+                        f"asset_id={receipt['asset_id']} revision={result['revision']} unresolved={receipt['unresolved']}")
+                return await self._queue_feedback(receipt, notice, body)
             nid, aid = receipt["notification_id"], receipt["asset_id"]
             body = (f"[report.submitted] notification_id={nid} asset_id={aid} revision={result['revision']} "
                     f"accepted={result['accepted']} comments={result['comments']} left={result['left']}")
+            if receipt.get("origin_thread_id"):
+                return await self._queue_feedback(receipt, notice, body)
             await self._outbound.enqueue(
                 kind=NOTICE_KIND_NOTIFICATION_SUPERSEDED, dedupe_key=notice, tell_id=notice,
                 recipient_stream_id=receipt["producer_stream_id"], body=body,
@@ -1521,7 +1608,11 @@ class Notify:
                 pass  # Another answer won. Check the durable owner below.
         stored = await self._db.call("get_notification", receipt["notification_id"])
         owner = ((stored or {}).get("resolution") or {}).get("v2_answer_delivery") or {}
-        return "delivered" if owner.get("report_submit_id") == submit_id else "superseded"
+        if owner.get("report_submit_id") != submit_id:
+            return "superseded"
+        if receipt.get("origin_thread_id") and stored["resolution"].get("delivery_status") != "delivered":
+            return "pending"
+        return "delivered"
 
     async def _queue_superseded_notice(self, question: dict, asset_id: str, revision: int) -> None:
         producer = _nullable_text(question.get("producer_stream_id"))
@@ -1540,6 +1631,17 @@ class Notify:
 
     async def _superseded_delivery_guard(self, row: dict) -> NoticeDecision | None:
         metadata = self._notice_metadata(row)
+        if metadata.get("origin_thread_id"):
+            if not self.report_assets:
+                return NoticeDecision.defer("thread_feedback_pending")
+            receipt = await self.report_assets.pending_feedback(metadata["report_submit_id"])
+            if (not receipt or row["recipient_stream_id"] != metadata["producer_stream_id"]
+                    or await self._feedback_owner(receipt) != metadata):
+                return NoticeDecision.defer("thread_feedback_pending", "await the current authorized handler")
+            if (row["attempts"] > 1 or row.get("proof_binding")
+                    or await self._comms.store.get_tell_delivery(row["tell_id"])):
+                return NoticeDecision.defer("thread_feedback_uncertain", "reconcile the original attempt")
+            return None
         host, name = self._sessions.split(metadata["producer_stream_id"])
         current = await self._comms.store.fetch_session(host, name)
         if (current is None or current.get("status") != "open"
@@ -1608,8 +1710,12 @@ class Notify:
                 "question": existing, "notification": client_notification,
             }
 
-        await self._require_report(envelope, frozen.get("origin_thread_id"))
+        origin = frozen.get("origin_thread_id")
+        if not origin:
+            await self._require_report(envelope, origin)
         async with self._wait_question_input:
+            if origin:
+                await self._require_report(envelope, origin)
             question = await self._db.call(
                 "create_agent_question", envelope=envelope, actions=actions,
                 severity=frozen["severity"], origin_thread_id=frozen.get("origin_thread_id"),
