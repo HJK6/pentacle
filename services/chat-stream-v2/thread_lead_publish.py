@@ -25,7 +25,7 @@ def data_fields(args):
 
 
 def record(conn, *, stream, thread, writer, key, message, dispatch_id=None, message_id=None,
-           state=None, classified_set=None, status=False):
+           state=None, classified_set=None, status=False, destination=None):
     """Store on the caller's transaction after it has checked authority."""
     kind = "status" if status or state == "acknowledged" else "prose"
     payload = {"composite_stream_id": stream, "publish_kind": kind, "message": message,
@@ -51,7 +51,7 @@ def record(conn, *, stream, thread, writer, key, message, dispatch_id=None, mess
     return _record_publication_conn(
         conn, stream_id=stream, publication_key=key, dispatch_id=dispatch_id or "",
         reply_to_message_id=message_id, reply_to_question_id=None, publish_kind=kind,
-        attachment_ids=[], evidence_refs=[], canonical_payload=payload, event=event)
+        attachment_ids=[], evidence_refs=[], canonical_payload=payload, event=event, destination=destination)
 
 
 def post(conn, stream, args, auth):

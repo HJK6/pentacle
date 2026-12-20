@@ -9,6 +9,7 @@ import hashlib
 import os
 import json
 
+import thread_turn_boundary as boundary
 import thread_direct
 import thread_registry
 import thread_tags as tags
@@ -314,7 +315,7 @@ def append_target(conn, ledger, current, auth):
         return None
 
 
-def reserve(conn, ledger, args, auth, *, is_standing=None):
+def reserve(conn, ledger, args, auth, *, is_standing=None, dispatch=None):
     """Reserve the immutable target and payload in the caller's transaction."""
     actor = thread_direct.operator(auth)
     key = thread_direct._key(args.get("request_id"))
@@ -325,6 +326,10 @@ def reserve(conn, ledger, args, auth, *, is_standing=None):
     _public_sources(conn, ledger, identity, is_standing)
     digest = hashlib.sha256(body.encode()).hexdigest()
     prior = conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?", (key,)).fetchone()
+    from thread_composite import block_legacy, route
+    record = route(conn, key)
+    if record is not None and dispatch != record["dispatch_id"]:
+        raise ValueError("thread_public_append_request_conflict")
     if prior is not None:
         if prior["operator"] != actor or prior["thread_id"] != identity:
             raise ValueError("thread_public_append_unauthorized")
@@ -351,6 +356,11 @@ def reserve(conn, ledger, args, auth, *, is_standing=None):
     lead = _eligible_lead(conn, ledger, current)
     if args.get("expected_lead") != lead:
         raise ValueError("thread_public_append_stale_lead")
+    if dispatch is None:
+        block_legacy(conn, lead)
+    if (boundary.occupied(conn, lead["stream_id"], lead["generation"])
+            or boundary.prior_failure_uncertain(conn, lead["stream_id"], lead["generation"])):
+        raise ValueError("thread_receiver_pending")
     expected = (identity, actor, lead["stream_id"], lead["generation"], digest)
     if tags.receipt_rows(conn, key, lead["stream_id"]).fetchone() is not None:
         raise ValueError("thread_public_append_request_conflict")
@@ -457,6 +467,8 @@ def delivery_allowed(conn, ledger, claim):
     if row is None or (row["thread_id"], row["lead_stream_id"], row["lead_generation"]) != (
             claim["thread_id"], claim["stream_id"], claim["generation"]):
         return False
+    if boundary.occupied(conn, claim["stream_id"], claim["generation"], skip=claim["request_id"]):
+        return False
     try:
         thread_registry.require_enabled(conn)
         _public_sources(conn, ledger, row["thread_id"], getattr(ledger, "public_append_standing_checker", None))
@@ -470,6 +482,8 @@ def delivery_allowed(conn, ledger, claim):
 def acquire_send_fence(conn, ledger, claim, lock_identity, directory):
     """Atomically recheck eligibility and freeze its database dependencies."""
     if not conn.in_transaction or not delivery_allowed(conn, ledger, claim):
+        return False
+    if boundary.prior_failure_uncertain(conn, claim["stream_id"], claim["generation"], skip=claim["request_id"]):
         return False
     if conn.execute("SELECT 1 FROM v2_thread_public_send_fences WHERE request_id=?", (claim["request_id"],)).fetchone():
         return False  # A previous uncertain attempt needs explicit recovery.
@@ -693,6 +707,13 @@ def filing_held(conn, thread_id):
 
 def guard_unfiled_merge(conn, thread_id):
     """Cover the interval before the ordinary direct-tag merge guard can see the turn."""
+    # Composite history has no direct tags. Its outstanding route protects
+    # the original destination both before native reservation and after filing.
+    if conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE}
+            WHERE stream_id=? AND route_id GLOB 'thread-route-*' AND answered_by_event_id IS NULL
+              AND (error_code IS NULL OR error_code NOT IN ('not_delivered','failed_after_delivery'))
+            LIMIT 1""", ("thread:" + thread_id,)).fetchone():
+        raise ValueError("thread_pending_reply")
     for row in conn.execute("""SELECT p.* FROM v2_thread_public_appends p
             WHERE p.thread_id=? AND NOT EXISTS (
                 SELECT 1 FROM v2_thread_filing_state f WHERE f.source='reply'
@@ -776,7 +797,10 @@ def find_unambiguous_reply(conn, ledger, filing_row, archived):
             if overlap:
                 return None
         if previous_input > previous_final:
-            return None
+            if not any(boundary.failed_input(conn, other, successor=source) == previous_input
+                       for other in boundary.unanswered(conn, source["stream_id"], reservation["lead_generation"],
+                                                        skip=reservation["request_id"])):
+                return None
         return tags.direct_reply_entry(final)
     except (ValueError, TypeError, KeyError, AttributeError):
         return None

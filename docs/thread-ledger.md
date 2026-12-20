@@ -70,6 +70,53 @@ eligible local lead's `stream_id` and `generation`. If the field is missing
 or null, keep the draft and disable sending. The list and the presence of a
 lead alone cannot establish that a thread accepts public follow-ups.
 
+#### Composite Send
+
+The following actions use the `thread_ledger.` prefix. Check for
+`append_protocol: "composite_v1"` on contextual show and a matching
+`append_target`. A missing capability disables Send. The versioned verb
+also makes a server downgrade refuse a new Send before writing anything.
+
+Use `thread.list` with `include_context: true` and `overview: true` for
+an unpaged list. Each authorized row includes `filing.home_lane`,
+`last_visible_at` and `waiting`. Open `thread.show` for the revision.
+Keep the selected ID separate from its canonical ID and merge link.
+
+Save the exact text as `input`, `thread_id`, `expected_lead` and a stable
+`request_id` before sending `thread.append.v1`. The daemon admits one
+USER event, receipt and route together in the original thread. Its
+private conversation key has no public session. Ordinary chat routing,
+classification, notifications and reply duties do not own these turns.
+
+After interruption, read `thread.append.status` with a fresh transport
+`request_id`, the original Send ID as `original_request_id` and the
+unchanged `thread_id`. The response echoes both IDs. This lookup never
+submits input. Every known result includes the same `dispatch_id`.
+
+| State | Evidence and action |
+| --- | --- |
+| `unknown` | Keep the attempt pending. Absence does not establish non-delivery. |
+| `admitted` | A committed route exists. Native delivery may still be waiting or uncertain. |
+| `delivered` | A receipt and native USER confirm the input. Wait for the final. |
+| `answered` | Read `timeline` with `thread` and `full: true`. The USER and publication carry the original `request_id`. Display exact bodies only when `full_text` is true. |
+| `failed_after_delivery` | Matching native lifecycle evidence closed the delivered turn without a reply. Never replay that input. |
+| `not_delivered` | A confirmed refusal before input permits one explicit retry with a fresh Send ID, `retry_of` set to the original ID and the same actor, text, thread and lead. |
+
+Two distinct Sends can be admitted before the first reply. Only the
+dispatcher can start the next turn for a given lead and generation. It
+checks admission evidence, destination, ownership and eligibility again
+after restart. The physical receiver hold protects input until native
+confirmation. The answer slot remains occupied until durable final
+linkage or a proven terminal outcome. A typed failure requires a matching
+start and terminal surrounding the sole receipt-bound native USER in the
+same session and transcript. An ambiguous interval remains pending.
+
+#### Legacy direct append
+
+A competing `thread.append` receives `thread_receiver_pending` before
+reservation. It never creates a second queue. Preserve this path for
+existing clients and their original reservation keys.
+
 For `thread.append`, save the `thread_id`, a unique `request_id`, the
 exact `input` and that target as `expected_lead` together. The service
 checks the binding again before delivery. Keep all four values unchanged

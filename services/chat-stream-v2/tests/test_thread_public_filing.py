@@ -38,6 +38,12 @@ def test_hold_defers_only_the_affected_thread(tmp_path, monkeypatch, phase):
         if phase == "replies":
             await filing.tick()
         first = await native_event(h, SEAT_B, "First answer", "assistant", "first-final")
+        # A second hold before filing now needs a different native owner. Use
+        # an ordinary lead change on X, leaving its original receipt intact.
+        host = SEAT_B.partition(":")[0]
+        await h.sessions.open(host, "replacement", provider="claude", pane_status="pane_alive")
+        replacement = host + ":replacement"
+        new_lead = (await command(h, "lead.set", x["thread_id"], stream=replacement))["lead"]
         captured = []
 
         async def interrupted(name, text, **kwargs):
@@ -48,7 +54,7 @@ def test_hold_defers_only_the_affected_thread(tmp_path, monkeypatch, phase):
         with monkeypatch.context() as cut:
             cut.setattr(h.tmux, "paste", interrupted)
             with pytest.raises(asyncio.CancelledError):
-                await send({**x, "request_id": "b-interrupted", "input": "Another question"})
+                await send({**x, "expected_lead": new_lead, "request_id": "b-interrupted", "input": "Another question"})
         assert (await send(y))["state"] == "landed"
         other = await native_event(h, SENDER, "Free answer", "assistant", "other-final")
         if phase == "deferred":
@@ -67,7 +73,7 @@ def test_hold_defers_only_the_affected_thread(tmp_path, monkeypatch, phase):
 
         await check(y, other)
         assert not await timeline(h, x["thread_id"], kind="direct_reply")
-        await native_event(h, SEAT_B, captured[0], "user", "receiver-proof")
+        await native_event(h, replacement, captured[0], "user", "receiver-proof")
         await asyncio.wait_for(ledger._public_fence_recovery_task, 4)
         for _ in range(3):
             await filing.tick()

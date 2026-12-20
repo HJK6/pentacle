@@ -1058,6 +1058,12 @@ def test_interrupted_message_blocks_next_input_until_receiver_ack(tmp_path, monk
         assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
         assert len(calls) == 1 and h.inputs_at(SEAT_B) == 0
         following = {**args, "request_id": "after-recovery", "input": "One new input"}
+        with pytest.raises(ValueError, match="thread_receiver_pending"):
+            await ledger.request("thread.append", following, OPERATOR)
+        assert h.inputs_at(SEAT_B) == 0
+        from thread_filing import ThreadLedgerFiling
+        await native_event(h, SEAT_B, "Recovered answer", "assistant", "recovered-final")
+        await ThreadLedgerFiling(ledger).tick()
         for _ in range(2):
             assert (await ledger.request("thread.append", following, OPERATOR))["state"] == "landed"
         assert h.inputs_at(SEAT_B) == 1

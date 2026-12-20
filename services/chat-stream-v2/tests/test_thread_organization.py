@@ -34,6 +34,8 @@ def test_lane_filing_replay_override_and_history(tmp_path):
         from _shared.lane_hues import LANE_HUE_KEYS
         assert filed["color_key"] == LANE_HUE_KEYS[2] and filed["mark"] == tid
         assert filed["linked_lanes"] == [SECOND] and filed["goal"] == GOAL
+        overview = await command(h, "list", include_context=True, overview=True)
+        assert overview["threads"][0]["filing"] == {key: filed[key] for key in initial["filing"]}
         assert await command(h, "file", tid, caller=auth(h), **args) == filed
         with pytest.raises(ValueError, match="thread_filing_stale"):
             await command(h, "file", tid, home_lane=SECOND, expected_filing=0)
@@ -89,12 +91,14 @@ def test_question_links_survive_rebuild_and_waiting_is_not_unread(tmp_path):
                                          "tag": "thread:" + tid}, OPERATOR)
         show = await command(h, "show", tid, include_context=True)
         assert show["waiting_for_operator"] == ["q-example"]
+        assert (await command(h, "list", include_context=True, overview=True))["threads"][0]["waiting"]
         assert "unread" not in show
         from test_thread_filing import set_stored_answer
         set_stored_answer(db, "q-example", {"text": "Proceed"})
         await h.ledger.request("rebuild", {}, OPERATOR)
         after = await command(h, "show", tid, include_context=True)
         assert after["waiting_for_operator"] == []
+        assert not (await command(h, "list", include_context=True, overview=True))["threads"][0]["waiting"]
         assert after["question_context"] == {"q-example": context}
         assert any(r["subject_id"] == "q-example" for r in await timeline(h, tid))
     run_with_questions(tmp_path, body)
