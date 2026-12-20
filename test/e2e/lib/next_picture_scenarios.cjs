@@ -90,7 +90,8 @@ const desktop = isolated(async ctx => {
     `(() => { const pane=document.querySelector('.pane'), picture=document.querySelector('${card}');
       return !pane.hidden && Math.abs(pane.clientWidth-picture.clientWidth)<3 &&
       !document.querySelector('.rail [aria-label="Dashboards"]').classList.contains('on')
-      && document.querySelectorAll('.rail .rail-button').length === 7; })()`);
+      && document.querySelectorAll('.rail .rail-button').length === 8
+      && document.querySelectorAll('.rail .rail-button[aria-label="Threads"]').length === 1; })()`);
   await shot(ctx, 'next-picture-wide');
   await session.click(thumb('.pane', wide));
   await check(ctx, 'clicking the open thumbnail closes and unmarks it', `!document.querySelector('${shown}') &&
