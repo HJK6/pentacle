@@ -408,6 +408,69 @@ test('offline preflight permits only explicit same-ID Retry with the exact origi
   assert.match(resumed.doc.body.textContent, /Sent/);
 });
 
+test('closed send requires a choice and preserves the ID through a lost destination receipt', async t => {
+  const show = () => ({ ...noLead, state: 'finished', revision: 'rev', closed_protocol: 'composite_v2',
+    append_protocol: 'composite_v1', pending_protocol: 'composite_v2' });
+  const page = await recordPanel(t, { show, reply(frame) {
+    if (frame.type === appendV2) throw Error('Lost reply');
+  } });
+  await page.send('Separate topic');
+  assert.equal(page.calls(appendV2).length, 0);
+  const routes = page.doc.querySelector('[aria-label="Send destination"]');
+  assert.ok(routes);
+  routes.value = 'new'; routes.dispatchEvent(new page.doc.defaultView.Event('change'));
+  page.button('Send').click(); await flush();
+  const [sent] = page.calls(appendV2);
+  assert.deepEqual(sent.closed_decision, { route: 'new', expected_revision: 'rev' });
+  await page.close();
+  const next = await recordPanel(t, { store: page.store, show: () => ({ ...show(), closed_protocol: undefined }),
+    reply: f => f.type === lookupV2 ? { original_request_id: f.original_request_id, state: 'saved',
+      dispatch_id: 'route', destination_thread_id: 'dest' } : {} });
+  assert.equal(next.calls(appendV2).length, 0);
+  assert.equal(next.calls(lookupV2)[0].original_request_id, sent.request_id);
+  assert.match(next.doc.body.textContent, /Sent/);
+});
+
+test('closed send reuses a definitively refused draft ID on an explicit new choice', async t => {
+  const page = await recordPanel(t, { reply(frame) {
+    if (frame.type === appendV2) throw { type: appendV2 + '.error', request_id: frame.request_id,
+      error_code: 'thread_transition_invalid' };
+  } });
+  await page.send('After closure');
+  const [original] = page.calls(appendV2);
+  await page.close();
+  const reopen = () => recordPanel(t, { store: page.store, show: () => ({ ...noLead, state: 'finished', revision: 'rev',
+    closed_protocol: 'composite_v2', append_protocol: 'composite_v1', pending_protocol: 'composite_v2' }),
+    reply: () => ({ state: 'saved', dispatch_id: 'r', destination_thread_id: 'dest' }) });
+  const resumed = await reopen();
+  resumed.button('Resume').click(); await flush();
+  await resumed.close();
+  const next = await reopen();
+  assert.equal(next.input.value, 'After closure');
+  const routes = next.doc.querySelector('[aria-label="Send destination"]');
+  routes.value = 'new'; routes.dispatchEvent(new next.doc.defaultView.Event('change'));
+  next.button('Send').click(); await flush();
+  const [sent] = next.calls(appendV2);
+  assert.equal(sent.request_id, original.request_id);
+  assert.equal((await next.box.records.list(threadId))[0].destinationThreadId, 'dest');
+});
+
+test('closed send to an existing thread keeps both identities', async t => {
+  const destination = 'thr-' + '1'.repeat(32);
+  const list = { ...wire.list, threads: [...wire.list.threads, { ...wire.list.threads[0], title: 'Follow-up',
+    thread_id: destination, canonical_thread_id: destination, state: 'open', merged_into: null }] };
+  const page = await recordPanel(t, {list, show: () => ({ ...noLead, state: 'finished', revision: 'rev',
+    closed_protocol: 'composite_v2', append_protocol: 'composite_v1', pending_protocol: 'composite_v2' }),
+    reply: () => ({ state:'saved',dispatch_id:'r',destination_thread_id:destination }) });
+  const routes = page.doc.querySelector('[aria-label="Send destination"]');
+  routes.value = destination; routes.dispatchEvent(new page.doc.defaultView.Event('change'));
+  await page.send('Follow up');
+  const [sent] = page.calls(appendV2);
+  assert.equal(sent.thread_id, threadId);
+  assert.deepEqual(sent.closed_decision, { route: 'existing', expected_revision: 'rev', destination_id: destination });
+  assert.equal((await page.box.records.list(threadId))[0].destinationThreadId, destination);
+});
+
 test('a definitive closed refusal leaves an account-local draft without automatic submission', async t => {
   const first = await recordPanel(t, { reply(frame) {
     if (frame.type === appendV2) throw { type: appendV2 + '.error', request_id: frame.request_id,

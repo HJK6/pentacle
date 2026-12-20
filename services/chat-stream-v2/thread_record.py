@@ -102,6 +102,9 @@ def advertise(conn, ledger, current, auth):
         operator(ledger, auth)
         composite._sources(conn, ledger, current["thread_id"])
         current["pending_protocol"] = PROTOCOL
+        if (current["state"] == "finished" and not current.get("merged_into")
+                and tags.setting(conn, tags.APPEND_V2) == "on" and tags.setting(conn, tags.EVOLUTION) == "on"):
+            current["closed_protocol"] = PROTOCOL
         _appendable(conn, current)
     except ValueError:
         return
@@ -111,9 +114,13 @@ def advertise(conn, ledger, current, auth):
 @dataclass(frozen=True)
 class Destination(composite.ThreadSource):
     auth: dict = field(repr=False)
+    decision: dict | None = field(default=None, kw_only=True)
 
     def metadata(self):
-        return {"admission_mode": "thread_v2", "thread_id": self.identity, "parent": self.composite}
+        result = {"admission_mode": "thread_v2", "thread_id": self.identity, "parent": self.composite}
+        if self.decision:
+            result["closed_decision"] = self.decision
+        return result
 
     def validate(self, conn, stream, key, actor, body):
         # Check current authority inside the writer before any replay or conflict lookup.
@@ -189,6 +196,9 @@ def text(value):
 
 
 async def admit(ledger, args, auth):
+    if "closed_decision" in args:
+        import thread_closed
+        return await thread_closed.admit(ledger, args, auth)
     actor = thread_direct.operator(auth)
     identity, key = _fields(args, "input")
     destination = Destination(ledger, identity, key, auth)
@@ -248,6 +258,9 @@ def read(conn, ledger, action, args, auth):
             raise ValueError("thread_public_append_request_invalid")
         result["original_request_id"] = key
         record = lookup(conn, key)
+        if record and "closed_decision" in json.loads(record["route_json"]):
+            import thread_closed
+            return result | thread_closed.resolve(conn, ledger, auth, identity, key, record)
         if not record or record["stream_id"] != stream:
             return result | {"state": "unknown"}
         return result | _response(record)

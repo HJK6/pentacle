@@ -52,12 +52,18 @@ def proven(conn, ledger, identity, key, opening):
     saved = record.lookup(conn, key)
     if not is_start(saved, source.composite, identity):
         return False
+    metadata = json.loads(saved["route_json"])
+    if "closed_decision" in metadata:
+        decision = metadata.pop("closed_decision")
+        if (not isinstance(decision, dict) or decision.get("route") != "new"
+                or not decision.get("source_id") or not decision.get("expected_revision")):
+            return False
     receipts = conn.execute(f"""SELECT * FROM {tags.RECEIPT_TABLE}
         WHERE to_stream_id=? AND request_id=? LIMIT 2""", (source.stream, key)).fetchall()
     return (saved["operator_origin"] == OPERATOR_ORIGIN and saved["actor_stream_id"] == opening["actor"]
             and saved["input_identity"] == saved["input_request_id"] == key
             and saved["dispatch_id"] == source.route_id
-            and json.loads(saved["route_json"]) == _metadata(source.composite, identity, opening["sequence"])
+            and metadata == _metadata(source.composite, identity, opening["sequence"])
             and len(receipts) == 1 and composite.receipt_matches(receipts[0], saved, source))
 
 
@@ -67,7 +73,7 @@ class Destination(record.Destination):
     fresh: bool
 
     def metadata(self):
-        return _metadata(self.composite, self.identity, self.sequence)
+        return dict(super().metadata(), public_start=self.sequence)
 
     def require_sources(self, conn):
         # A fresh opening cannot prove its own first USER until link, still inside BEGIN IMMEDIATE.
@@ -153,7 +159,9 @@ def status(conn, ledger, args, auth):
     if not saved:
         return unknown
     identity = saved["stream_id"].removeprefix("thread:")
-    if not is_start(saved, ledger.composite_stream, identity):
+    # Closed decisions use source-scoped recovery, even when they create
+    # a new thread. The blank composer has no proof of that source.
+    if not is_start(saved, ledger.composite_stream, identity) or "closed_decision" in json.loads(saved["route_json"]):
         return unknown
     try:
         source = composite.ThreadSource(ledger, identity, key)

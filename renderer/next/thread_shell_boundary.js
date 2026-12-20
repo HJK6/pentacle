@@ -1,6 +1,6 @@
 'use strict';
 
-const { canWriteThreadRecord } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { canWriteThreadRecord, closedRevision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { bindThreadCapability } = require('./thread_capability');
 const { decodeThreadShow, hasThreadAppendTarget } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 
@@ -31,12 +31,14 @@ function createThreadShellBoundary({ readScope, onInvalidate = () => {} } = {}) 
     showRevision++; show = null;
     if (!scope || !selected) return false;
     const decoded = decodeThreadShow(response, selected);
-    if (!hasThreadAppendTarget(decoded, selected, true) && !canWriteThreadRecord(decoded, selected, true)) return false;
+    if (!hasThreadAppendTarget(decoded, selected, true) && !canWriteThreadRecord(decoded, selected, true)
+      && !closedRevision(decoded, selected)) return false;
     show = decoded; return true;
   }
   function current() {
     return { verified: !!scope && !!show, scope: scope?.namespace, connectionGeneration: scope?.connectionGeneration,
-      threadId: selected, selectionGeneration: String(selectionRevision), showRevision: String(showRevision), record: show?.append_protocol === 'composite_v2', lead: show?.append_target };
+      threadId: selected, selectionGeneration: String(selectionRevision), showRevision: String(showRevision),
+      record: show?.append_protocol === 'composite_v2' || !!closedRevision(show, selected), lead: show?.append_target };
   }
   function capture() { const captured = current(); return bindThreadCapability({ captured, current }); }
   function captureRead() {

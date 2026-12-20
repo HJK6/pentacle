@@ -1310,7 +1310,8 @@ class ThreadLedger:
                 return thread_lead_publish.receipt(result)
             return result
         try:
-            history = (action in {"tags", "audit", "thread.append.status", thread_start.STATUS, thread_answer.READ}
+            history = (action in {"tags", "audit", "thread.append.status", thread_record.STATUS,
+                                  thread_start.STATUS, thread_answer.READ}
                        or (action == "timeline" and args.get("full") is True))
             result = await self.store.read_feature(operation, slow=history)
             if action == thread_answer.READ:

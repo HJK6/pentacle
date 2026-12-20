@@ -2,8 +2,11 @@
 import type { ThreadShow } from './threadTimeline';
 
 type Identity = { readonly thread_id: string; readonly request_id: string };
-type Submission = Identity & { readonly input: string };
-type Receipt = { readonly state: 'saved' | 'answered' | 'dropped'; readonly dispatch_id: string };
+export type ClosedDecision = { readonly expected_revision: string } &
+  ({readonly route: 'reopen' | 'new'; readonly destination_id?: never} |
+   {readonly route: 'existing'; readonly destination_id: string});
+type Submission = Identity & { readonly input: string; readonly closed_decision?: ClosedDecision };
+type Receipt = { readonly state: 'saved' | 'answered' | 'dropped'; readonly dispatch_id: string; readonly destination_thread_id?: string };
 export type ThreadRecordResult = Receipt | { readonly state: 'unknown' };
 
 const append = 'thread_ledger.thread.append.v2';
@@ -16,9 +19,30 @@ export function canWriteThreadRecord(show: ThreadShow | null, selected: string, 
     && (show.state === 'open' || show.state === 'parked') && show.append_protocol === 'composite_v2';
 }
 
-export function threadRecordAppend({thread_id, request_id, input}: Submission) {
+export function closedRevision(show: ThreadShow | null, id: string): string | undefined {
+  const row = show as (ThreadShow & {closed_protocol?: string; revision?: string}) | null;
+  return row?.closed_protocol === 'composite_v2' && row.state === 'finished' && row.thread_id === id
+    && row.canonical_thread_id === id && row.merged_into === null && valid(row.revision) ? row.revision : undefined;
+}
+
+export function validDecision(value: unknown, source: string): value is ClosedDecision {
+  if (!value || typeof value !== 'object') return false;
+  const d = value as ClosedDecision;
+  return valid(d.expected_revision) && (d.route === 'existing'
+    ? valid(d.destination_id) && d.destination_id !== source && Object.keys(d).length === 3
+    : (d.route === 'new' || d.route === 'reopen') && Object.keys(d).length === 2);
+}
+
+export function matchesRecordTarget(show: ThreadShow | null, id: string, fresh: boolean, decision?: ClosedDecision) {
+  return decision === undefined ? canWriteThreadRecord(show, id, fresh)
+    : fresh && validDecision(decision, id) && closedRevision(show, id) === decision.expected_revision;
+}
+
+export function threadRecordAppend({thread_id, request_id, input, closed_decision}: Submission) {
   if (!valid(thread_id) || !valid(request_id) || !valid(input)) throw new TypeError('Invalid thread submission');
-  return {type: append, thread_id, request_id, input} as const;
+  if (closed_decision !== undefined && !validDecision(closed_decision, thread_id)) throw new TypeError('Invalid destination');
+  return {type: append, thread_id, request_id, input,
+    ...(closed_decision ? {closed_decision: Object.freeze({...closed_decision})} : {})} as const;
 }
 
 export function threadRecordLookup({thread_id, request_id}: Identity, readId: string) {
@@ -30,19 +54,26 @@ export function threadRecordLookup({thread_id, request_id}: Identity, readId: st
 type Request = ReturnType<typeof threadRecordAppend> | ReturnType<typeof threadRecordLookup>;
 
 /** Match the outstanding RPC in its original account. A miss never clears a confirmed save. */
-export function decodeThreadRecord(value: unknown, request: Request, expectedDispatchId?: string): ThreadRecordResult | null {
+export function decodeThreadRecord(value: unknown, request: Request, expectedDispatchId?: string,
+  choice = request.type === append ? request.closed_decision : undefined): ThreadRecordResult | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
   if (row.type !== request.type + '.ok' || row.thread_id !== request.thread_id
       || row.request_id !== request.request_id) return null;
   if (request.type === lookup) {
     if (row.original_request_id !== request.original_request_id) return null;
-    if (row.state === 'unknown' && expectedDispatchId === undefined && !('dispatch_id' in row))
+    if (row.state === 'unknown' && expectedDispatchId === undefined && !('dispatch_id' in row) && !('destination_thread_id' in row))
       return {state: 'unknown'};
   } else if ('original_request_id' in row) return null;
   if (!valid(row.dispatch_id) || (expectedDispatchId !== undefined && row.dispatch_id !== expectedDispatchId)
       || (row.state !== 'saved' && row.state !== 'answered' && row.state !== 'dropped')) return null;
-  return {state: row.state, dispatch_id: row.dispatch_id};
+  if (choice) {
+    const target = row.destination_thread_id;
+    if (!valid(target) || (choice.route === 'existing' && target !== choice.destination_id)
+        || (choice.route === 'reopen') !== (target === request.thread_id)) return null;
+    return {state: row.state, dispatch_id: row.dispatch_id, destination_thread_id: target};
+  }
+  return 'destination_thread_id' in row ? null : {state: row.state, dispatch_id: row.dispatch_id};
 }
 
 /** Only local evidence that no write was submitted can enable Retry. */

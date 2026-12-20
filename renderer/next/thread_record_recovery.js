@@ -5,7 +5,7 @@ const { threadRecordPresentation } = require('../../pentacle-chat-core/src/servi
 // Local delivery and remote work are independent. Pending pages include
 // requests made on other devices and can be older than the visible transcript.
 function createThreadRecordRecovery({ host, threadId, records, actions, readable, writable,
-  retry, announce, onReply }) {
+  retry, resume, announce, onReply }) {
   const doc = host.ownerDocument;
   let local = [], revision = 0, reading = false, status = '';
   let pending = new Map(), collecting = new Map(), cursor, lookupOffset = 0;
@@ -29,6 +29,11 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
       const label = doc.createElement('b');
       label.textContent = { sending: 'Sending', failed: 'Failed', draft: 'Draft' }[presentation.state];
       copy.append(text, label); row.append(copy); host.append(row);
+      if (presentation.state === 'draft' && resume) {
+        const button = doc.createElement('button'); button.type = 'button'; button.textContent = 'Resume';
+        button.onclick = () => resume(item.intent);
+        row.append(button);
+      }
       if (presentation.retry && writable()) {
         const button = doc.createElement('button'); button.type = 'button'; button.textContent = 'Retry';
         button.addEventListener('click', () => { if (!button.disabled) { button.disabled = true; void retry(item.intent); } });

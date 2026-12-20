@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  canWriteThreadRecord, threadRecordAppend, threadRecordLookup, decodeThreadRecord,
+  canWriteThreadRecord, threadRecordAppend, threadRecordLookup, decodeThreadRecord, matchesRecordTarget,
   threadRecordPresentation, threadPendingLookup, decodeThreadPending, createThreadOpening, type ThreadOpening,
 } from '../src/services/threadRecord';
 import { hasThreadAppendTarget } from '../src/services/threadTimeline';
@@ -13,6 +13,24 @@ const show: ThreadShow = {
   append_protocol: 'composite_v2', lead_qualifies: false, append_target: null,
 };
 const original = { thread_id: 't', request_id: 'a', input: 'Two\nlines' };
+
+test('closed decisions bind the original source, revision and destination through recovery', () => {
+  const closed = {...show, state:'finished', revision:'r', closed_protocol:'composite_v2'};
+  const choice = {route:'existing', expected_revision:'r', destination_id:'d'} as const;
+  assert.equal(matchesRecordTarget(closed, 't', true), false);
+  assert.equal(matchesRecordTarget(closed, 't', true, choice), true);
+  assert.equal(matchesRecordTarget(show, 't', true, choice), false);
+  assert.equal(matchesRecordTarget({...closed, merged_into:'other'}, 't', true, choice), false);
+  assert.equal(matchesRecordTarget(closed, 't', true, {...choice,expected_revision:'old'}), false);
+  assert.throws(() => threadRecordAppend({...original,closed_decision:{...choice,destination_id:'t'}}));
+  const write = threadRecordAppend({...original, closed_decision:choice});
+  const read = threadRecordLookup(original, 'b');
+  const saved = {type:read.type+'.ok',request_id:'b',thread_id:'t',original_request_id:'a',state:'saved',dispatch_id:'work'};
+  assert.equal(decodeThreadRecord(saved, read, undefined, choice), null);
+  assert.equal(decodeThreadRecord({...saved,destination_thread_id:'wrong'}, read, undefined, choice), null);
+  assert.deepEqual(decodeThreadRecord({...saved,destination_thread_id:'d'}, read, undefined, write.closed_decision),
+    {state:'saved', dispatch_id:'work', destination_thread_id:'d'});
+});
 
 test('first message keeps an offline ID, rejects competing changes and preserves a newer draft', async () => {
   const input = '  One\n two  ';

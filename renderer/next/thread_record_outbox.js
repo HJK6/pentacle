@@ -23,7 +23,8 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       || (sent ? typeof row.dispatchId !== 'string' || !row.dispatchId.trim() : row.dispatchId !== null)) {
       throw new Error('Invalid stored thread record');
     }
-    return { intent: Object.freeze(intent), state: row.state, dispatchId: row.dispatchId };
+    return { intent: Object.freeze(intent), state: row.state, dispatchId: row.dispatchId,
+      ...(row.destinationThreadId && {destinationThreadId: row.destinationThreadId}) };
   }
   async function index(tx, thread) {
     const ids = await tx.get(indexKey(thread)) ?? [];
@@ -47,7 +48,14 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
     const intent = Object.freeze(threadRecordAppend(source));
     return transaction(async tx => {
       const ids = await index(tx, intent.thread_id);
-      if (ids.includes(intent.request_id) || await tx.get(rowKey(intent.request_id)) != null
+      if (ids.includes(intent.request_id)) {
+        const prior = await read(tx, intent.thread_id, intent.request_id);
+        if (prior?.state !== 'draft' || prior.intent.input !== intent.input) throw new Error('Draft changed');
+        await consumeDraft(tx, intent, draftVersion);
+        await tx.put(rowKey(intent.request_id), {intent, state: 'not_submitted', dispatchId: null});
+        return intent;
+      }
+      if (await tx.get(rowKey(intent.request_id)) != null
         || await tx.get(key('request', intent.request_id)) != null) throw new Error('Thread record already exists');
       await consumeDraft(tx, intent, draftVersion);
       await tx.put(rowKey(intent.request_id), { intent, state: 'not_submitted', dispatchId: null });
@@ -60,7 +68,8 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
   function start(intent) {
     return transaction(async tx => {
       const prior = await read(tx, intent.thread_id, intent.request_id);
-      if (prior?.state !== 'not_submitted' || prior.intent.input !== intent.input) throw new Error('Thread retry unavailable');
+      if (prior?.state !== 'not_submitted' || prior.intent.input !== intent.input
+        || JSON.stringify(prior.intent.closed_decision) !== JSON.stringify(intent.closed_decision)) throw new Error('Thread retry unavailable');
       await tx.put(rowKey(intent.request_id), { ...prior, state: 'unknown' });
       return prior.intent;
     });
@@ -73,10 +82,14 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       if (!['unknown', 'saved'].includes(prior.state)) return prior;
       const refused = request.type === prior.intent.type && response?.type === request.type + '.error'
         && response.thread_id === request.thread_id && response.request_id === id && response.refused === true;
-      const result = decodeThreadRecord(response, request, prior.dispatchId ?? undefined);
+      const result = decodeThreadRecord(response, request, prior.dispatchId ?? undefined, prior.intent.closed_decision);
       let next;
       if (refused && prior.state === 'unknown') next = { ...prior, state: 'draft' };
-      else if (result && result.state !== 'unknown') next = { ...prior, state: result.state, dispatchId: result.dispatch_id };
+      else if (result && result.state !== 'unknown') {
+        if (prior.destinationThreadId && prior.destinationThreadId !== result.destination_thread_id) return prior;
+        next = { ...prior, state: result.state, dispatchId: result.dispatch_id,
+          ...(result.destination_thread_id && {destinationThreadId: result.destination_thread_id}) };
+      }
       else return prior;
       await tx.put(rowKey(id), next);
       return next;
@@ -88,7 +101,7 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
     return transaction(async tx => {
       for (const [id, dispatchId] of matches) {
         const prior = await read(tx, thread, id);
-        if (prior?.state !== 'unknown') continue;
+        if (prior?.state !== 'unknown' || prior.intent.closed_decision) continue;
         await tx.put(rowKey(id), { ...prior, state: 'saved', dispatchId });
       }
     });

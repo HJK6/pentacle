@@ -82,6 +82,36 @@ an unpaged list. Each authorized row includes `filing.home_lane`,
 `last_visible_at` and `waiting`. Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
 
+### Closed messages in V2
+
+With V2 writes and lifecycle changes enabled, a contextual public
+`thread.show` that opted into `composite_v2` can return
+`closed_protocol: "composite_v2"` and the source revision. Keep the
+draft on the originating device. A refusal alone grants no routing
+permission. Refresh the source before presenting the choices.
+
+For an explicit operator Send, use `thread.append.v2` with the source
+`thread_id`, original `request_id`, exact `input` and a `closed_decision`
+containing the source `expected_revision` and one `route`.
+
+| Route | Additional field | Committed change |
+| --- | --- | --- |
+| `reopen` | None | Reopen and save on the source |
+| `new` | None | Open one public thread with its first message |
+| `existing` | `destination_id` | Save on the selected eligible thread |
+
+The latter two keep the source closed. No previous history or work
+changes ownership. The desk can advise via chat. Only the authenticated
+operator client submits the local draft. The daemon checks both audiences
+and commits the decision with the message. Success echoes the source
+and includes `destination_thread_id`. If the response is lost, call
+`thread.append.status.v2` with the source and `original_request_id`,
+using a fresh lookup ID. Recovery continues with writes disabled.
+An unknown result permits further lookups only. Never send through V1
+or the blank composer to recover a Closed submission.
+
+### Lead-bound V1 messages
+
 Save the exact text as `input`, `thread_id`, `expected_lead` and a stable
 `request_id` before sending `thread.append.v1`. The daemon admits one
 USER event, receipt and route together in the original thread. Its

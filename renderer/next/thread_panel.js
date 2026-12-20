@@ -1,5 +1,5 @@
 'use strict';
-const { threadRecordAppend } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { threadRecordAppend, closedRevision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { mountThreads } = require('./threads');
 const { createFixtureReadAdapter } = require('./thread_read_session');
 const { openThreadIndexedStore } = require('./thread_indexed_store');
@@ -143,6 +143,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
       const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env,
         recordEnabled: selectionRecord,
+        closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
         pendingEnabled: selectionRecord || (selectedState.context && lastShow?.pending_protocol === 'composite_v2'),
         onReply: () => { void session.refreshLatest(); },
         isCurrent: () => !selectionLocked && writeCapability?.isCurrent() === true, isCurrentRead: readCurrent, acquirePreparation,
@@ -157,8 +158,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           if (!writeCapability?.isCurrent() || !lastShow) throw new Error('Thread unavailable');
           return lastShow;
         },
-        makeIntent: (id, input, show) => {
-          const intent = { thread_id: id, request_id: env.crypto.randomUUID(), input };
+        makeIntent: (id, input, show, decision) => {
+          const intent = { thread_id: id, request_id: env.crypto.randomUUID(), input, ...(decision && {closed_decision: decision}) };
           return selectionRecord ? threadRecordAppend(intent) : { ...intent, expected_lead: { ...show.append_target } };
         } });
       if (closed || disposed || !readCurrent()) { actions.invalidate(); await mounted.dispose(); }

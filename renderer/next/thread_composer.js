@@ -5,6 +5,7 @@ const { createThreadRecordRecovery } = require('./thread_record_recovery');
 const { mountComposer } = require('./composer');
 
 async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, makeIntent, getShow, isCurrent, isCurrentRead = isCurrent,
+  closedRevision, destinations = [],
   recordEnabled = false, pendingEnabled = false, onReply = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView }) {
   if (!thread?.id || !outbox || !draftQueue || !actions || typeof makeIntent !== 'function' || typeof getShow !== 'function'
       || typeof isCurrent !== 'function' || typeof isCurrentRead !== 'function' || typeof acquirePreparation !== 'function') throw new TypeError('Thread composer dependencies required');
@@ -20,11 +21,33 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   const recovery = host.ownerDocument.createElement('div'); recovery.setAttribute('aria-label', 'Pending thread inputs');
   recovery.className = 'thread-recovery';
   const saveAgain = host.ownerDocument.createElement('button'); saveAgain.type = 'button'; saveAgain.textContent = 'Save draft';
+  let route;
+  if (closedRevision) {
+    route = host.ownerDocument.createElement('select');
+    route.setAttribute('aria-label', 'Send destination');
+    const option = (value, label) => {
+      const node = host.ownerDocument.createElement('option');
+      node.value = value; node.textContent = label; route.append(node);
+    };
+    option('', 'Choose a destination');
+    option('reopen', 'Reopen this thread'); option('new', 'Start a new thread');
+    for (const item of destinations) {
+      if (item.id !== thread.id && !item.mergedInto && item.threadState !== 'finished'
+        && item.id?.startsWith('thr-')) option(item.id, 'Post in ' + item.title);
+    }
+    route.onchange = () => update();
+    host.append(route);
+  }
   host.append(send, status, saveAgain, recovery);
   const recordHost = host.ownerDocument.createElement('div'); recordHost.className = 'thread-recovery';
   let records;
   let pending = Promise.resolve(), disposed = false, sending = false, storageFailed = draft.failed === true;
   let draftVersion = 0, attemptedVersion = -1, sendGeneration = 0, intentError = '', resumedIntent = null;
+  if (draft.resumeId) {
+    const prior = (await outbox.records.list(thread.id)).find(item => item.intent.request_id === draft.resumeId);
+    if (prior?.state !== 'draft' || prior.intent.input !== draft.text) throw new Error('Draft no longer available');
+    resumedIntent = prior.intent;
+  }
   const savedVersions = new Map();
   const turnStates = new Map(restored.map(item => [item.intent.request_id, item.state]));
   let statusChecks = new Map(), recoveryRevision = 0;
@@ -151,16 +174,22 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
     recordHost.setAttribute('aria-live', 'polite');
     host.append(recordHost);
     records = createThreadRecordRecovery({ host: recordHost, threadId: thread.id, records: outbox.records, actions,
-      readable, writable: () => recordEnabled && usable() && !sending, retry: retryRecord, announce, onReply });
+      readable, writable: () => recordEnabled && usable() && !sending, retry: retryRecord, announce, onReply,
+      resume: route && (intent => {
+        if (!usable() || sending || input.value) return;
+        composer.setText(intent.input); resumedIntent = intent; draftVersion++; intentError = ''; saveCurrent();
+      }) });
     void records.refresh().catch(() => {});
   }
   renderRecovery(restored, true);
-  const update = () => { send.disabled = !usable() || sending || attemptedVersion === draftVersion || storageFailed || !input.value.trim();
+  const update = () => { send.disabled = !usable() || sending || attemptedVersion === draftVersion || storageFailed || !input.value.trim() || !!(route && !route.value);
+    if (route) route.disabled = sending;
     saveAgain.hidden = !storageFailed; saveAgain.disabled = !readable(); };
   const saveCurrent = () => {
     if (!readable()) { storageFailed = true; announce(); update(); return; }
     const value = input.value, localVersion = draftVersion;
-    pending = draftQueue.save(thread.id, value);
+    const id = resumedIntent?.type === 'thread_ledger.thread.append.v2' ? resumedIntent.request_id : undefined;
+    pending = draftQueue.save(thread.id, value, id);
     pending.then(savedVersion => { savedVersions.set(localVersion, savedVersion);
       if (localVersion === draftVersion) { storageFailed = false; if (!disposed) {
         announce(); update();
@@ -170,6 +199,10 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   };
   const changed = () => { resumedIntent = null; draftVersion++; intentError = ''; saveCurrent(); };
   const clicked = async () => {
+    if (route && !route.value) return;
+    const choice = route?.value;
+    const decision = choice && { expected_revision: closedRevision,
+      ...(choice.startsWith('thr-') ? {route: 'existing', destination_id: choice} : {route: choice}) };
     if (!usable() || sending || attemptedVersion === draftVersion || storageFailed || !input.value.trim()) return;
     sending = true; intentError = ''; announce(); update();
     const text = input.value, version = draftVersion, generation = ++sendGeneration;
@@ -181,13 +214,18 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
       if (!usable()) throw new Error('Thread scope unavailable');
       const show = await getShow(thread.id);
       if (!usable()) throw new Error('Thread scope unavailable');
-      const resumed = resumedIntent && resumedIntent.input === text ? resumedIntent : null;
-      intent = resumed || makeIntent(thread.id, text, show);
+      const prior = resumedIntent && resumedIntent.input === text ? resumedIntent : null;
+      const recordDraft = prior?.type === 'thread_ledger.thread.append.v2';
+      if (recordDraft && !recordEnabled) throw new Error('Thread unavailable');
+      const resumed = prior && !recordDraft ? prior : null;
+      intent = resumed || makeIntent(thread.id, text, show, decision);
+      if (recordDraft) intent = { ...intent, request_id: prior.request_id };
       record = intent.type === 'thread_ledger.thread.append.v2';
       const callbacks = {
         onBeforePersist() { persisting = true; },
         onCommitted() {
           committed = true; attemptedVersion = version;
+          resumedIntent = null; if (route) route.value = '';
           if (!record) turnStates.set(intent.request_id, 'pending');
           if (readable() && draftVersion === version) { composer.setText(''); draftVersion++; }
           if (sendGeneration === generation) { sending = false; update(); }
