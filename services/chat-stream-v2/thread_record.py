@@ -65,7 +65,15 @@ def operator(ledger, auth):
 def authorize_subject(conn, ledger, subject, role, auth):
     """Apply the public audience to both original text and tag metadata."""
     kind, stream, key = subject
-    if kind != "operator_message" or not stream.startswith("thread:") or not lookup(conn, key):
+    if not stream.startswith("thread:"):
+        return False
+    if kind == "publication":
+        item = conn.execute(f"""SELECT reply_to_message_id FROM {tags.PUBLICATION_TABLE}
+            WHERE stream_id=? AND publication_key=?""", (stream, key)).fetchone()
+        key = item and item[0]
+    elif kind != "operator_message":
+        return False
+    if not key or not lookup(conn, key):
         return False
     if role == "operator":
         operator(ledger, auth)
@@ -154,11 +162,24 @@ def _fields(args, *fields):
     return composite._identity(args), thread_direct._key(args.get("request_id"))
 
 
+def text(value):
+    from server import WS_MAX_SIZE
+
+    value = thread_direct._input(value)
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError("thread_message_invalid") from exc
+    if size > WS_MAX_SIZE:
+        raise ValueError("thread_message_too_large")
+    return value
+
+
 async def admit(ledger, args, auth):
     actor = thread_direct.operator(auth)
     identity, key = _fields(args, "input")
     destination = Destination(ledger, identity, key, auth)
-    record = await destination.save(actor, thread_direct._input(args.get("input")), auth)
+    record = await destination.save(actor, text(args.get("input")), auth)
     return {"thread_id": identity, "request_id": key, **_response(record)}
 
 

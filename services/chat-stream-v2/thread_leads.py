@@ -14,7 +14,7 @@ class ThreadLeadError(ValueError):
 
 # Only a set that is still the last binding decision counts. Keep broken
 # records visible even in a reverse lookup, where the seat cannot be known.
-_CURRENT = f"""SELECT t.thread_id, l.lead_stream_id, l.lead_generation
+_CURRENT = f"""SELECT t.thread_id, l.lead_stream_id, l.lead_generation, e.sequence
     FROM v2_threads t JOIN v2_thread_events e ON e.sequence=(
         SELECT sequence FROM v2_thread_events WHERE thread_id=t.thread_id
         AND operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
@@ -27,6 +27,12 @@ def _binding(row):
     if not row["lead_stream_id"] or not row["lead_generation"]:
         raise ThreadLeadError("thread_lead_record_incomplete")
     return {"stream_id": row["lead_stream_id"], "generation": row["lead_generation"]}
+
+
+def current_assignment(conn, thread_id):
+    """The immutable lead_set sequence also distinguishes a return to the same seat."""
+    row = conn.execute(_CURRENT + " AND t.thread_id=?", (thread_id,)).fetchone()
+    return dict(_binding(row), assignment_sequence=row["sequence"]) if row else None
 
 
 def current_lead(conn, thread_id):
