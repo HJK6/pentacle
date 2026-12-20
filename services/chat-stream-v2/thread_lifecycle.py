@@ -276,7 +276,10 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     state = current["state"]
     if action in TRANSITIONS:
         _, operation, allowed = TRANSITIONS[action]
-        if state not in allowed:
+        if action == "thread.reopen" and state == "open" and current_wake(conn, identity):
+            # A permanent return supersedes the wake without a second activation.
+            operation = "wake_confirmed"
+        elif state not in allowed:
             raise ValueError("thread_transition_invalid")
     if action in {"thread.defer", "thread.park"}:
         decision.update(_return(conn, stream, identity, args))
@@ -312,15 +315,44 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     return _show(conn, stream, identity, questions_path=questions_path)
 
 
+def _returns(conn, column, key):
+    # A wake keeps the original schedule until an explicit decision, a due
+    # return or settlement. Non-state events (including lead changes) do not.
+    rows = conn.execute(f"""SELECT t.thread_id,e.sequence,e.operation,d.decision_json
+        FROM v2_threads t JOIN v2_thread_events e ON e.sequence=(
+            SELECT sequence FROM v2_thread_events WHERE thread_id=t.thread_id
+            AND operation IN ({STATE_EVENTS},'wake_confirmed') ORDER BY sequence DESC LIMIT 1)
+        JOIN v2_thread_lifecycle_events d USING(sequence)
+        WHERE t.{column}=? AND e.operation IN ('parked','reopened') ORDER BY e.sequence""", (key,))
+    for row in rows:
+        decision = json.loads(row["decision_json"])
+        if row["operation"] == "parked":
+            yield {"thread_id": row["thread_id"], "return_id": row["sequence"], **decision}
+        elif decision.get("action") == "message_wake":
+            original = decision["return_id"]
+            yield {"thread_id": row["thread_id"], "return_id": original, **details(conn, original),
+                   "wake_id": row["sequence"], "first_event_id": decision["first_event_id"]}
+
+
 def pending_returns(conn, stream):
-    rows = conn.execute(f"""SELECT e.thread_id,e.sequence,d.decision_json FROM v2_thread_events e
-        JOIN v2_thread_lifecycle_events d USING(sequence) JOIN v2_threads t USING(thread_id)
-        WHERE t.stream_id=? AND e.operation='parked' AND e.sequence=(
-            SELECT max(sequence) FROM v2_thread_events WHERE thread_id=e.thread_id
-            AND operation IN ({STATE_EVENTS}))
-        ORDER BY e.sequence""", (stream,))
-    return [{"thread_id": row["thread_id"], "return_id": row["sequence"], **json.loads(row["decision_json"])}
-            for row in rows]
+    return list(_returns(conn, "stream_id", stream))
+
+
+def current_wake(conn, thread_id):
+    item = next(_returns(conn, "thread_id", thread_id), None)
+    if item and "wake_id" in item:
+        return item
+
+
+def _ready(conn, item, stamp):
+    trigger = item.get("observed_event_sequence")
+    if trigger is None and item.get("observable"):
+        row = conn.execute("""SELECT sequence FROM v2_thread_events WHERE thread_id=?
+            AND operation IN ('finished','merged','merge_undo_finished') AND sequence>?
+            ORDER BY sequence LIMIT 1""", (item["return_event"]["thread_id"], item["return_id"])).fetchone()
+        trigger = row[0] if row else None
+    if trigger is not None or item["due_at"] is not None and item["due_at"] <= stamp:
+        return item | {"trigger_sequence": trigger}
 
 
 def due_returns(conn, stream, now=None):
@@ -328,17 +360,14 @@ def due_returns(conn, stream, now=None):
     if isinstance(now, (float, int)):
         now = datetime.fromtimestamp(now, timezone.utc)
     stamp = _date(now) if isinstance(now, str) else tags.timestamp(now)
-    ready = []
-    for item in pending_returns(conn, stream):
-        trigger = item.get("observed_event_sequence")
-        if trigger is None and item.get("observable"):
-            row = conn.execute("""SELECT sequence FROM v2_thread_events WHERE thread_id=?
-                AND operation IN ('finished','merged','merge_undo_finished') AND sequence>?
-                ORDER BY sequence LIMIT 1""", (item["return_event"]["thread_id"], item["return_id"])).fetchone()
-            trigger = row[0] if row else None
-        if trigger is not None or item["due_at"] is not None and item["due_at"] <= stamp:
-            ready.append(item | {"trigger_sequence": trigger})
-    return ready
+    return [ready for item in pending_returns(conn, stream) if (ready := _ready(conn, item, stamp))]
+
+
+def _consume(conn, item):
+    operation = "wake_confirmed" if "wake_id" in item else "reopened"
+    _write(conn, item["thread_id"], operation, {"action": "due_return", "return_id": item["return_id"],
+           "reason": item["reason"], "due_at": item["due_at"], "trigger_sequence": item["trigger_sequence"]},
+           "daemon", None)
 
 
 def due(conn, stream, now=None):
@@ -347,7 +376,32 @@ def due(conn, stream, now=None):
         raise RuntimeError("thread returns require the writer transaction")
     ready = due_returns(conn, stream, now)
     for item in ready:
-        _write(conn, item["thread_id"], "reopened", {"action": "due_return", "return_id": item["return_id"],
-               "reason": item["reason"], "due_at": item["due_at"], "trigger_sequence": item["trigger_sequence"]},
-               "daemon", None)
+        _consume(conn, item)
     return ready
+
+
+def wake_on_message(conn, thread_id, event_id, actor):
+    """Only called for a new operator route, inside its admission transaction."""
+    item = next(_returns(conn, "thread_id", thread_id), None)
+    if not item or "wake_id" in item:
+        return
+    if ready := _ready(conn, item, tags.timestamp()):
+        _consume(conn, ready)
+    else:
+        _write(conn, thread_id, "reopened", {"action": "message_wake", "return_id": item["return_id"],
+               "first_event_id": event_id}, actor, None)
+
+
+def settle_return(conn, item, actor, generation, reason):
+    from thread_leads import lead_may_read
+
+    identity = item["thread_id"]
+    if ready := _ready(conn, item, tags.timestamp()):
+        _consume(conn, ready)
+    elif isinstance(reason, str) and reason.strip() and lead_may_read(conn, actor, generation, identity):
+        _write(conn, identity, "wake_confirmed", {"action": "stay_active", "wake_id": item["wake_id"],
+               "reason": reason.strip()}, actor, generation)
+    else:
+        decision = {k: item[k] for k in ("reason", "due_at", "return_event", "observable", "observed_event_sequence")}
+        decision.update(action="restore_defer", restored_wake_id=item["wake_id"], missing_reason=True)
+        _write(conn, identity, "parked", decision, "daemon", None)
