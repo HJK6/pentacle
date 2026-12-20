@@ -60,6 +60,14 @@ def test_publish_parser_supports_repeated_tag(tail):
     (["thread", "reopen", "key"], "thread.reopen", {"thread_id": "key"}),
     (["thread", "finish", "key"], "thread.finish", {"thread_id": "key"}),
     (["thread", "show", "key"], "thread.show", {"thread_id": "key"}),
+    (["thread", "read", "key", "sent-1", "--assignment-sequence", "27", "--limit", "5", "--after-key",
+      '["2026-12-13T05:00:00Z","id","operator_message","thread:key"]'], "thread.read.v2",
+     {"thread_id": "key", "original_request_id": "sent-1", "assignment_sequence": 27, "limit": 5,
+      "after_key": ["2026-12-13T05:00:00Z", "id", "operator_message", "thread:key"]}),
+    (["thread", "answer", "key", "sent-1", "--assignment-sequence", "27", "--dispatch-id", "route-1",
+      "--message", "Done.\nTwo lines."], "thread.answer.v2",
+     {"thread_id": "key", "original_request_id": "sent-1", "assignment_sequence": 27,
+      "dispatch_id": "route-1", "state": "final", "message": "Done.\nTwo lines."}),
     (["thread", "list", "--state", "parked"], "thread.list", {"state": "parked"}),
     (["timeline", "--thread", "key", "--kind", "thread_event"], "timeline", {"thread": "key", "kind": "thread_event"}),
     (["thread", "lead", "set", "key", "--stream", "fixture:seat"], "thread.lead.set",
@@ -130,9 +138,10 @@ def test_legacy_child_thread_forwards_cursor_and_returns_thread_page(monkeypatch
     assert json.loads(capsys.readouterr().out) == wire
 
 
-def test_thread_ledger_seat_does_not_load_an_operator_credential(monkeypatch, tmp_path):
+@pytest.mark.parametrize("verb", ["timeline", "thread.read.v2", "thread.answer.v2"])
+def test_thread_ledger_seat_does_not_load_an_operator_credential(monkeypatch, tmp_path, verb):
     _assert_no_operator_credential(monkeypatch, tmp_path, {
-        "type": "thread_ledger.timeline", "stream": "fixture:seat",
+        "type": "thread_ledger." + verb, "stream": "fixture:seat",
     })
 
 

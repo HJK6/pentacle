@@ -9,10 +9,12 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "request", "rows.list", "rows.set", "rows.remove",
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list",
     "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply",
+    "thread.read.v2", "thread.answer.v2",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
           "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
-          "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status")
+          "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
+          "original_request_id", "assignment_sequence", "dispatch_id")
 
 
 def _after_key(value):
@@ -72,6 +74,17 @@ def register(subparsers, handler):
         command.add_argument("thread_id")
         if action == "rename":
             command.add_argument("--title", required=True, help="One plain line")
+    read = verb(threads, "read", "Read a pending request and its thread history", "thread.read.v2")
+    answer = verb(threads, "answer", "Publish a final answer to a saved thread request", "thread.answer.v2")
+    for command in (read, answer):
+        command.add_argument("thread_id")
+        command.add_argument("original_request_id", help="Saved request ID from the assignment notice")
+        command.add_argument("--assignment-sequence", required=True, type=int, help="Sequence from the assignment notice")
+    read.add_argument("--limit", type=int, help="History entries per page (1 to 100)")
+    read.add_argument("--after-key", type=_after_key, help="JSON next_key from the previous page")
+    answer.add_argument("--dispatch-id", required=True, help="Dispatch ID returned by read")
+    answer.add_argument("--message", required=True, help="Final answer to the operator")
+    answer.set_defaults(state="final")
     reply = verb(threads, "reply", "Answer a delegated operator message", "thread.reply")
     reply.add_argument("message_id")
     state = reply.add_mutually_exclusive_group(required=True)
