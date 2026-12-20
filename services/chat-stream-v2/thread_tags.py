@@ -20,6 +20,7 @@ from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
 APPEND_V2 = "thread.append.v2.enabled"
+ASSET_WRITES = "thread.assets.writes"
 EVOLUTION = "thread.evolution.writes"
 PLANNER = "thread.new_idea.planner"
 REQUIRED = "thread.tags.required"
@@ -51,6 +52,7 @@ CHECK_WITHDRAWN = (CHECK_OFF_REASON, "fleet_gap_released")
 CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
     APPEND_V2: "off",
+    ASSET_WRITES: "off",
     EVOLUTION: "off",
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off",

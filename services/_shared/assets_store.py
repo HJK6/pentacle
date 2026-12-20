@@ -37,6 +37,8 @@ ASSET_COLUMNS = (
     "body",
     "tags",
     "producer",
+    "origin_thread_id",
+    "author_generation",
     "review_status",
     "read_at",
     "spec_id",
@@ -97,6 +99,8 @@ def _iso_now() -> str:
 
 def _row_to_dict(row: sqlite3.Row) -> dict:
     record = {column: row[column] for column in ASSET_COLUMNS}
+    if record["origin_thread_id"] is None:
+        del record["origin_thread_id"], record["author_generation"]
     tags_raw = record.get("tags")
     if tags_raw:
         decoded = json.loads(tags_raw)
@@ -195,6 +199,8 @@ class AssetStore:
                 ("read_at", "ALTER TABLE assets ADD COLUMN read_at TEXT"),
                 ("spec_id", "ALTER TABLE assets ADD COLUMN spec_id TEXT"),
                 ("revision", "ALTER TABLE assets ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"),
+                ("origin_thread_id", "ALTER TABLE assets ADD COLUMN origin_thread_id TEXT"),
+                ("author_generation", "ALTER TABLE assets ADD COLUMN author_generation TEXT"),
             ):
                 if column not in columns:
                     self._conn.execute(ddl)
@@ -282,6 +288,8 @@ class AssetStore:
         body: str,
         tags: list[str] | None = None,
         producer: str | None = None,
+        origin_thread_id: str | None = None,
+        author_generation: str | None = None,
         spec_id: str | None = None,
         asset_id: str | None = None,
         now: str | None = None,
@@ -334,6 +342,15 @@ class AssetStore:
                 # spec miss must still take the original insert path.
                 if not spec_id or new:
                     existing = predecessor
+            # Check the actual upsert target, including spec aliases. A new
+            # publication cannot adopt an old row or change its original author.
+            if origin_thread_id is not None or author_generation is not None:
+                if (not origin_thread_id or not author_generation or content_type != "report"
+                        or producer != stream_id or stream_id != f"{host}:{session_name}"):
+                    raise InvalidAsset("invalid thread report author")
+            if predecessor is not None and (predecessor["origin_thread_id"] != origin_thread_id
+                                            or predecessor["author_generation"] != author_generation):
+                raise InvalidAsset("immutable thread report binding")
             old = review.document(predecessor)
             if old:
                 review.check_changes(old, new)
@@ -342,8 +359,9 @@ class AssetStore:
                 """
                 INSERT INTO assets (
                     host, session_name, stream_id, asset_id, title, content_type,
-                    body, tags, producer, review_status, read_at, spec_id, revision, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    body, tags, producer, review_status, read_at, spec_id, revision, created_at, updated_at,
+                    origin_thread_id, author_generation
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 ON CONFLICT(host, session_name, asset_id) DO UPDATE SET
                     revision = assets.revision + 1,
                     title = excluded.title,
@@ -369,6 +387,8 @@ class AssetStore:
                     spec_id,
                     created_at,
                     ts,
+                    origin_thread_id,
+                    author_generation,
                 ),
             )
             record = self._get_locked(host, session_name, aid)

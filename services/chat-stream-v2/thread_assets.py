@@ -1,0 +1,128 @@
+"""Public thread ownership for explicitly bound operator questions and reports."""
+
+import json
+
+import thread_direct
+import thread_leads as leads
+import thread_registry as registry
+import thread_tags as tags
+
+DENIED = "thread_asset_unauthorized"
+
+
+def _public(conn, ledger, origin):
+    if not isinstance(origin, str) or not tags.THREAD_ID.fullmatch(origin):
+        raise ValueError(DENIED)
+    effective = registry.canonical_thread_id(conn, origin)
+    for identity in {origin, effective}:
+        if (thread_direct.audience(conn, identity) is not None
+                or not conn.execute("SELECT 1 FROM v2_threads WHERE stream_id=? AND thread_id=?",
+                                    (ledger.composite_stream, identity)).fetchone()):
+            raise ValueError(DENIED)
+    return effective
+
+
+def _handler(conn, identity):
+    lead = leads.current_lead(conn, identity)
+    if (lead and leads.seat_active(conn, **lead)
+            and not thread_direct.reserved_name(lead["stream_id"])
+            and not thread_direct.membership(conn, lead["stream_id"])):
+        return lead
+    return None
+
+
+async def admit(ledger, origin, auth, publisher):
+    """Run inside the producer lifecycle lock shared with lead.set/clear."""
+    if not ledger or not ledger.available or auth.get("token_verified") is not True:
+        raise ValueError(DENIED)
+
+    def check(conn):
+        registry.require_enabled(conn)
+        if tags.setting(conn, tags.ASSET_WRITES) != "on":
+            raise ValueError("thread_assets_disabled")
+        role, actor, generation = ledger._authorize(conn, "thread.show", auth)
+        if (role != "seat" or actor != publisher or _public(conn, ledger, origin) != origin
+                or _handler(conn, origin) != {"stream_id": actor, "generation": generation}):
+            raise ValueError(DENIED)
+        return generation
+
+    return await ledger.write(check)
+
+
+async def authorized_handler(ledger, origin, auth, *, allow_lead=True):
+    """Check thread access in addition to each item's existing audience rules."""
+    if not ledger or not ledger.available:
+        raise ValueError(DENIED)
+
+    def read(conn):
+        role, actor, generation = ledger._authorize(conn, "thread.show", auth)
+        effective = _public(conn, ledger, origin)
+        handler = _handler(conn, effective)
+        if role == "seat" and (not allow_lead or handler != {"stream_id": actor, "generation": generation}):
+            raise ValueError(DENIED)
+        return handler
+
+    return await ledger.write(read)
+
+
+def project(record, handler):
+    if "producer_stream_id" in record:
+        author = {"stream_id": record["producer_stream_id"], "generation": record["producer_session_generation"]}
+    else:
+        author = {"stream_id": record["stream_id"], "generation": record["author_generation"]}
+    return {**record, "author": author, "handler": handler}
+
+
+def follows_thread(conn, question, identity, lead):
+    """Exempt only this departing public binding. Older question DBs lack the column."""
+    return ("origin_thread_id" in question.keys() and question["origin_thread_id"] == identity
+            and question["producer_stream_id"] == lead["stream_id"]
+            and question["producer_session_generation"] == lead["generation"]
+            and not thread_direct.reserved_name(lead["stream_id"])
+            and thread_direct.audience(conn, identity) is None)
+
+
+async def answer_handler(ledger, origin):
+    if not ledger or not ledger.available:
+        return None
+    try:
+        return await ledger.write(lambda conn: _handler(conn, _public(conn, ledger, origin)))
+    except ValueError:
+        # Inaccessible provenance is never permission to tell the author.
+        return None
+
+
+def refresh_answer(conn, ledger, tell_id, body, owner):
+    """Follow a new binding only before any possible tell, retaining the one queue key.
+
+    A claimed notice is deferred by the delivery guard. The next recovery pass
+    can then move it. A prior transport attempt always needs reconciliation.
+    """
+    from outbound_notices import NOTICE_KIND_NOTIFICATION_ANSWER, ensure_notice_marker
+    from store_host_transfer import _UNATTEMPTED_NOTICES, _readdress
+    from store_routing import outbound_notice_unchanged_conn
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id=?", (tell_id,)).fetchone()
+        if not row:
+            return False
+        previous = json.loads(row["metadata"])
+        prior_recipient = row["recipient_stream_id"]
+        target = owner["producer_stream_id"]
+        generation = owner["producer_session_generation"]
+        # The recipient pair is the only permissible difference. Preserve all
+        # ordinary queue conflicts, including a different body or answer intent.
+        if (not isinstance(previous, dict) or previous.get("producer_stream_id") != prior_recipient
+                or dict(previous, producer_stream_id=target, producer_session_generation=generation) != owner
+                or not outbound_notice_unchanged_conn(
+                    conn, notice_id=tell_id, tell_id=tell_id, dedupe_key=tell_id,
+                    kind=NOTICE_KIND_NOTIFICATION_ANSWER, recipient_stream_id=prior_recipient,
+                    metadata=previous, body=ensure_notice_marker(tell_id, body))):
+            return False
+        if conn.execute(_UNATTEMPTED_NOTICES + " AND n.notice_id=?", (prior_recipient, tell_id)).fetchone():
+            # Another recovery may already have enqueued for a newer binding.
+            effective = _public(conn, ledger, owner["origin_thread_id"])
+            if leads.lead_may_read(conn, target, generation, effective):
+                _readdress(conn, row, target, owner)
+        return True

@@ -70,11 +70,13 @@ from _shared.notifications_store import (
     QUESTION_STATE_OPEN,
     TERMINAL_STATES,
 )
+import thread_assets
 from secret_entry import SecretEntry
 from v2_runtime import env_number
 from message_envelopes import build_message_envelope
 from outbound_notices import (
-    NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NOTICE_KIND_NOTIFICATION_SUPERSEDED, NoticeDecision,
+    NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NOTICE_KIND_NOTIFICATION_SUPERSEDED,
+    NoticeDecision, OutboundNoticeConflict,
 )
 import voice_answers as voice_answers_v1
 
@@ -633,6 +635,12 @@ class Notify:
 
     async def _private_question_allowed(self, question, auth, *, allow_lead=True, admitting=False):
         from thread_direct import native_access, reserved_name
+        if (question or {}).get("origin_thread_id"):
+            try:
+                await thread_assets.authorized_handler(self.thread_ledger, question["origin_thread_id"],
+                                                       auth, allow_lead=allow_lead)
+            except ValueError:
+                return False
         producer = (question or {}).get("producer_stream_id")
         if not reserved_name(producer):
             return True
@@ -801,7 +809,8 @@ class Notify:
         generation = self._stored_generation(question) or (row or {}).get("session_generation")
         if not generation:
             return None
-        producer, generation = await self._effective_host_owner(producer, generation)
+        if not question.get("origin_thread_id"):
+            producer, generation = await self._effective_host_owner(producer, generation)
         return {"schema": "v2_notification_answer_v1", "producer_stream_id": producer,
                 "producer_session_generation": generation,
                 "notification_id": question["notification_id"], "question_id": question["question_id"]}
@@ -818,6 +827,18 @@ class Notify:
                 or owner.get("canonical_intent") != resolution.get("canonical_intent")):
             return None
         stored = self._stored_generation(question)
+        if origin := question.get("origin_thread_id"):
+            # The durable answer is tied to its original question. Only the
+            # transient queue recipient tracks the current thread assignment.
+            if (owner["producer_stream_id"] != question["producer_stream_id"]
+                    or record.get("answer_to_stream_id") != question["producer_stream_id"]
+                    or owner["producer_session_generation"] != stored):
+                return None
+            handler = await thread_assets.answer_handler(self.thread_ledger, origin)
+            if not handler:
+                return None
+            return {**owner, "origin_thread_id": origin, "producer_stream_id": handler["stream_id"],
+                    "producer_session_generation": handler["generation"]}
         effective = await self._effective_host_owner(owner['producer_stream_id'], owner['producer_session_generation'])
         question_owner = await self._effective_host_owner(question.get('producer_stream_id'), stored or owner['producer_session_generation'])
         record_owner = await self._effective_host_owner(record.get('answer_to_stream_id'), owner['producer_session_generation'])
@@ -844,6 +865,9 @@ class Notify:
         metadata = self._notice_metadata(row)
         record = await self._db.call("get_notification", metadata["notification_id"])
         owner = await self._owned_answer(record) if record else None
+        if metadata.get("origin_thread_id") and record:
+            if owner != metadata or row["recipient_stream_id"] != metadata["producer_stream_id"]:
+                return NoticeDecision.defer("thread_answer_pending", "await the current authorized thread handler")
         effective = await self._effective_host_owner(metadata.get('producer_stream_id'), metadata.get('producer_session_generation'))
         if effective != (metadata.get('producer_stream_id'), metadata.get('producer_session_generation')):
             return NoticeDecision.retry('answer_owner_transferred', 'retry the durable successor recipient')
@@ -922,11 +946,16 @@ class Notify:
             return
         nid = str(record["notification_id"])
         tell_id = ANSWER_TELL_ID_PREFIX + nid
-        row = await self._outbound.enqueue(kind=NOTICE_KIND_NOTIFICATION_ANSWER,
-            dedupe_key=tell_id, recipient_stream_id=owner["producer_stream_id"],
-            body=build_message_envelope(
-                "notification_answer", notice_id=tell_id, body=_answer_back_text(answer),
-            ), tell_id=tell_id, metadata=owner)
+        body = build_message_envelope("notification_answer", notice_id=tell_id, body=_answer_back_text(answer))
+        try:
+            row = await self._outbound.enqueue(kind=NOTICE_KIND_NOTIFICATION_ANSWER,
+                dedupe_key=tell_id, recipient_stream_id=owner["producer_stream_id"],
+                body=body, tell_id=tell_id, metadata=owner)
+        except OutboundNoticeConflict:
+            if not owner.get("origin_thread_id") or not await self.thread_ledger.write(
+                    lambda conn: thread_assets.refresh_answer(conn, self.thread_ledger, tell_id, body, owner)):
+                raise
+            return
         if row.get("created"):
             log.info("saved answer queued nid=%s", nid,
                      extra={"subsystem": "notify", "bug_ref": "notification_answer_disconnect_delivery_2026_09"})
@@ -1080,15 +1109,26 @@ class Notify:
             await self._await_ready()
             if verb in {"prompt.status", "prompt.cancel", "prompt.disposition", "prompt.snooze"}:
                 question = await self._db.call("get_agent_question", str(msg.get("question_id") or ""))
+                if verb == "prompt.status" and (question or {}).get("origin_thread_id"):
+                    try:
+                        handler = await thread_assets.authorized_handler(
+                            self.thread_ledger, question["origin_thread_id"], msg.get("_auth_context") or {})
+                    except ValueError:
+                        return self._prompt_error(request_id, "question_unauthorized")
+                    return {"type": "prompt.status.ok", "request_id": request_id, "ok": True,
+                            "question": thread_assets.project(question, handler)}
                 if not await self._private_question_allowed(question, msg.get("_auth_context") or {},
                         allow_lead=verb in {"prompt.status", "prompt.cancel"}):
                     return self._prompt_error(request_id, "question_unauthorized")
             if verb == "prompt.ask":
+                raw = msg.get("envelope")
+                if "origin_thread_id" in msg or (isinstance(raw, dict)
+                                                 and ("origin_thread_id" in raw or "thread_id" in raw)):
+                    return self._prompt_error(request_id, "prompt_invalid", message="use top-level thread_id")
                 # A known replay is resolved before the producer lifecycle lock:
                 # publication holds that lock, and an approved replay must still
                 # return its in-flight state without waiting for publication.
                 auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
-                raw = msg.get("envelope")
                 from thread_direct import reserved_name
                 if (self._lane_rulings is not None and isinstance(raw, dict)
                         and not reserved_name(raw.get("producer_stream_id"))
@@ -1100,6 +1140,8 @@ class Notify:
                     envelope, actions = self._validate_prompt_envelope_and_actions(raw, msg.get("actions"))
                     row = await self._lane_rulings.question_row(str(auth["stream_id"]), str(auth["session_generation"]), str(envelope.get("question_id") or ""))
                     if row:
+                        if "thread_id" in msg:
+                            return self._prompt_error(request_id, "assistant_ruling_intent_changed")
                         original = json.loads(row["intent_json"])["envelope"]
                         if not envelope.get("spec_id"):
                             envelope = {**envelope, "spec_id": original.get("spec_id")}
@@ -1115,7 +1157,6 @@ class Notify:
                     return await self._prompt_ask(msg, request_id)
             if verb == "prompt.status":
                 qid = str(msg.get("question_id") or "")
-                question = await self._db.call("get_agent_question", qid)
                 if question is None:
                     auth = msg.get("_auth_context") or {}
                     row = await self._lane_rulings.question_row(str(auth.get("stream_id") or ""), str(auth.get("session_generation") or ""), qid) if self._lane_rulings and auth.get("token_verified") else None
@@ -1201,6 +1242,11 @@ class Notify:
                                       message="invalid goal disposition key")
         from thread_direct import reserved_name
         private = reserved_name(producer)
+        if "thread_id" in msg:
+            if (private or goal_question or assistant_proxy or _is_secret_envelope(envelope)
+                    or self._sessions is None):
+                return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
+            await thread_assets.admit(self.thread_ledger, msg["thread_id"], auth, producer)
         if private and not await self._private_question_allowed({"producer_stream_id": producer}, auth, admitting=True):
             return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
         # Private question cards use the direct owner audience, never a
@@ -1226,6 +1272,8 @@ class Notify:
                     and auth.get("session_generation") == generation == binding.get("generation")
                 )
                 if not bound_assistant:
+                    if "thread_id" in msg:
+                        return self._prompt_error(request_id, "ask_parent", question_id=question_id)
                     parent = _nullable_text(row.get("parent_stream_id")) or None
                     if not parent and self.thread_ledger is not None:
                         # No parent to ask: file it as a request, which reaches the lane lead or the front desk.
@@ -1259,6 +1307,10 @@ class Notify:
                 envelope = {**envelope, "spec_id": assigned}
 
         frozen = {"envelope": envelope, "actions": actions, "severity": str(msg.get("severity") or "info")}
+        if "thread_id" in msg:
+            if generation != auth.get("session_generation"):
+                return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
+            frozen["origin_thread_id"] = msg["thread_id"]
         if goal_question:
             async with self._goal_question_input:
                 if not await self._is_bound_front_desk(auth):
@@ -1269,7 +1321,7 @@ class Notify:
         if self._lane_rulings is not None and not assistant_proxy and not private:
             if await self._db.call("get_agent_question", question_id) is None:
                 # A held ask is checked now, as well as when it is released.
-                await self._require_report(envelope)
+                await self._require_report(envelope, frozen.get("origin_thread_id"))
             try:
                 held = await self._lane_rulings.request_question(frozen, auth, spec_omitted=spec_omitted)
             except ValueError as exc:
@@ -1332,7 +1384,7 @@ class Notify:
                 request_id=str(msg.get("request_id") or ""))
             return "closed" if already else "saved"
 
-    async def _require_report(self, envelope: dict) -> None:
+    async def _require_report(self, envelope: dict, origin_thread_id: str | None) -> None:
         """A report card names a current report its asker may read and no other open card names.
 
         Run when the question is asked, when a held ask is released and when it is published,
@@ -1347,6 +1399,8 @@ class Notify:
             row = await self.report_assets.report_row(report["stream_id"], report["asset_id"])
             if row is not None:
                 may_read = await self.report_assets.report_may_read(str(envelope.get("producer_stream_id") or ""), row)
+                if may_read and row.get("origin_thread_id") != origin_thread_id:
+                    raise ValueError("report_thread_mismatch")
         if row is not None and isinstance(row.get("revision"), int):
             # A publish whose hook failed left a card for an older publication: clear it now.
             await self._clear_report_cards(report["stream_id"], report["asset_id"], row["revision"])
@@ -1517,6 +1571,8 @@ class Notify:
         generation = envelope.get("producer_session_generation")
         existing = await self._db.call("get_agent_question", question_id)
         if isinstance(existing, dict):
+            if existing.get("origin_thread_id") != frozen.get("origin_thread_id"):
+                return self._prompt_error(request_id, "prompt_question_replay_conflict", question_id=question_id)
             existing_envelope = (
                 existing.get("envelope")
                 if isinstance(existing.get("envelope"), dict) else {}
@@ -1552,11 +1608,11 @@ class Notify:
                 "question": existing, "notification": client_notification,
             }
 
-        await self._require_report(envelope)
+        await self._require_report(envelope, frozen.get("origin_thread_id"))
         async with self._wait_question_input:
             question = await self._db.call(
                 "create_agent_question", envelope=envelope, actions=actions,
-                severity=frozen["severity"],
+                severity=frozen["severity"], origin_thread_id=frozen.get("origin_thread_id"),
             )
         notification = await self._db.call("get_notification", str(question.get("notification_id") or ""))
         client_notification = await self._serialize(notification)
@@ -2655,9 +2711,9 @@ class Notify:
         daemon always has a registry. A missing/NULL producer is left to the
         bounce-A clear, not treated as stale here.
         """
-        if _is_assistant_composite_question(question):
-            # The producer is historical provenance. Current-lane validation at
-            # composite reply admission prevents stale automatic consent.
+        if question.get("origin_thread_id") or _is_assistant_composite_question(question):
+            # The producer is historical provenance. Thread and composite
+            # questions retain their own access and delivery checks.
             return True
         if self._sessions is None:
             return True
