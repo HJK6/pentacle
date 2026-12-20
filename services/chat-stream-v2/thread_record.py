@@ -9,6 +9,7 @@ import thread_direct
 import thread_lifecycle as lifecycle
 import thread_registry as registry
 import thread_tags as tags
+import thread_work
 
 APPEND = "thread.append.v2"
 STATUS = "thread.append.status.v2"
@@ -198,12 +199,17 @@ async def admit(ledger, args, auth):
 def guard_merge(conn, ledger, origin, target):
     """A merge must not make existing public records unreadable on either side."""
     sources = set(registry.thread_source_ids(conn, target)) | {origin}
-    if any(conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=?
+    # A thread may own a request whose immutable USER row lives elsewhere.
+    borrowed = {original for (original, _), owner in thread_work.assignments(conn, sources, "request").items()
+                if owner in sources and original not in sources}
+    if borrowed or any(conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=?
             AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END='thread_v2'
             LIMIT 1""", ("thread:" + identity,)).fetchone() for identity in sources):
         checked = composite._sources(conn, ledger, target)
         if origin not in checked:  # preview precedes the membership change
             composite._sources(conn, ledger, origin)
+        for original in borrowed:
+            composite._sources(conn, ledger, original)
 
 
 def pending_rows(conn, sources, after, limit, *, skip_stop=False):
@@ -212,12 +218,20 @@ def pending_rows(conn, sources, after, limit, *, skip_stop=False):
     from itertools import islice
 
     guard = "AND error_code IS NOT 'thread_work_security_refused'" if skip_stop else ""
+    changes = thread_work.assignments(conn, sources, "request")
+    # Filter before applying the page limit. Look up only source streams
+    # that can contribute a current member, never the global history.
+    membership = """AND COALESCE((SELECT thread_id FROM v2_thread_work_tags
+        WHERE work_id='request:'||input_request_id), substr(stream_id,8))
+        IN (SELECT value FROM json_each(?))""" if changes else ""
     query = f"""SELECT stream_id,event_id,input_request_id,dispatch_id,error_code
         FROM {tags.ROUTE_TABLE} INDEXED BY idx_thread_pending_v2
-        WHERE stream_id=? AND event_id>? AND {OUTSTANDING} {guard}
+        WHERE stream_id=? AND event_id>? AND {OUTSTANDING} {guard} {membership}
         ORDER BY event_id LIMIT ?"""
-    cursors = [conn.execute(query, ("thread:" + source, after, limit)) for source in sources]
-    return list(islice(heapq.merge(*cursors, key=lambda row: row["event_id"]), limit))
+    streams = set(sources) | {key[0] for key in changes}
+    extra = (json.dumps(sources),) if changes else ()
+    cursors = [conn.execute(query, ("thread:" + source, after, *extra, limit)) for source in streams]
+    return list(islice(heapq.merge(*cursors, key=lambda row: row["event_id"]), None if limit == -1 else limit))
 
 
 def read(conn, ledger, action, args, auth):
@@ -245,6 +259,8 @@ def read(conn, ledger, action, args, auth):
     if "after_key" in args and (type(after) is not int or not 0 < after <= SAFE_INTEGER):
         raise ValueError("thread_after_key_invalid")
     rows = pending_rows(conn, sources, after, limit + 1)
+    for origin in {row["stream_id"].removeprefix("thread:") for row in rows} - set(sources):
+        composite._sources(conn, ledger, origin)
     pending = [{"thread_id": identity, "request_id": row["input_request_id"],
                 "dispatch_id": row["dispatch_id"], "state": "saved"} for row in rows[:limit]]
     return result | {"pending": pending, "next_key": rows[limit - 1]["event_id"] if len(rows) > limit else None}

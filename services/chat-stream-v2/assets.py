@@ -689,19 +689,16 @@ class Assets:
         # A stream/spec selector alone must not disclose a bound report title.
         auth = msg.get("_auth_context") or {}
         visible = []
-        allowed_origins = set()
         for record in records:
             if origin := record.get("origin_thread_id"):
                 if not self._operator(msg) and (auth.get("token_verified") is not True
                         or not await self.report_may_read(auth.get("stream_id") or "", record)):
                     continue
-                if origin not in allowed_origins:
-                    try:
-                        await thread_assets.authorized_handler(getattr(self.notify, "thread_ledger", None),
-                                                               origin, auth)
-                    except ValueError:
-                        continue
-                    allowed_origins.add(origin)
+                try:
+                    await thread_assets.authorized_handler(getattr(self.notify, "thread_ledger", None),
+                                                           origin, auth, item=record)
+                except ValueError:
+                    continue
             visible.append(asset_metadata(record))
         return {"type": "asset.list.ok", "request_id": request_id,
                 "session_key": session_key,
@@ -878,10 +875,11 @@ class Assets:
         record = await self._authorized_record(msg, allow_front_desk_catalog=allow_front_desk_catalog)
         if record.get("origin_thread_id"):
             try:
-                handler = await thread_assets.authorized_handler(
+                binding = await thread_assets.authorized_handler(
                     getattr(self.notify, "thread_ledger", None), record["origin_thread_id"], msg.get("_auth_context") or {},
-                    feedback_write=not replay and msg["type"] not in _HANDLER_READS | {"asset.read.set"})
-                record = thread_assets.project(record, handler)
+                    item=record, feedback_write=not replay and msg["type"] not in _HANDLER_READS | {"asset.read.set"})
+                record = thread_assets.project(record, binding)
+                handler = record["handler"]
             except ValueError:
                 raise ValueError("asset_unauthorized") from None
             auth = msg.get("_auth_context") or {}

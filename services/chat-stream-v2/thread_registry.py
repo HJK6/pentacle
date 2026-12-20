@@ -223,7 +223,8 @@ def _set_lead(conn, current, sid, actor, generation, front_desk):
         leads.write_lead_set(conn, identity, sid, target_generation, current["lead"], actor, generation)
 
 
-def request(conn, stream, action, args, actor, generation, *, front_desk=None, questions_path=None, report_error=None):
+def request(conn, stream, action, args, actor, generation, *, front_desk=None, questions_path=None, report_error=None,
+            desk_merge=False, validate_split=None):
     require_enabled(conn)
     if not stream:
         raise ValueError("thread_composite_unavailable")
@@ -266,7 +267,8 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
         if (action in lifecycle.ACTIONS or action == lifecycle.PREVIEW
                 or action in lifecycle.LEGACY and lifecycle.governed(conn, identity, action, args)):
             return lifecycle.request(conn, stream, action, args, actor, generation, current,
-                                     questions_path=questions_path, report_error=report_error)
+                                     questions_path=questions_path, report_error=report_error,
+                                     desk_merge=desk_merge, validate_split=validate_split if owner is None else None)
         if current["merged_into"] is not None:
             raise ValueError("thread_merged")
         if action == "thread.lead.set":

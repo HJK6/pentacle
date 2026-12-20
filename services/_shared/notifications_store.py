@@ -183,6 +183,17 @@ AGENT_QUESTION_COLUMNS = (
 QUESTION_CLEAR_MARKER_A = "daemon_updates_A_question_clear_v1"
 
 
+def thread_card_consumed(db, card):
+    """Consumed is terminal for this exact thread, publisher, asset and revision."""
+    return db.execute("""SELECT 1 FROM agent_questions
+        WHERE state='consumed' AND origin_thread_id=?
+          AND json_extract(envelope,'$.card.kind')='review'
+          AND json_extract(envelope,'$.card.subkind')='report'
+          AND json_extract(envelope,'$.card.report.stream_id')=?
+          AND json_extract(envelope,'$.card.report.asset_id')=?
+          AND json_extract(envelope,'$.card.report.revision')=? LIMIT 1""", card).fetchone() is not None
+
+
 class NotificationStoreError(Exception):
     """Base for notification store errors."""
 
@@ -1431,14 +1442,7 @@ class NotificationStore(ErrorNotificationMixin):
         """Each proof names one bound publication. Consumed is terminal."""
         with self._lock:
             self._require_open()
-            return all(self._conn.execute("""SELECT 1 FROM agent_questions
-                WHERE state='consumed' AND origin_thread_id=?
-                  AND json_extract(envelope,'$.card.kind')='review'
-                  AND json_extract(envelope,'$.card.subkind')='report'
-                  AND json_extract(envelope,'$.card.report.stream_id')=?
-                  AND json_extract(envelope,'$.card.report.asset_id')=?
-                  AND json_extract(envelope,'$.card.report.revision')=? LIMIT 1""", card).fetchone()
-                       for card in cards)
+            return all(thread_card_consumed(self._conn, card) for card in cards)
 
     def wait_question_history(self, spec_id=None):
         """Minimal history including prompts answered between two tracking passes."""

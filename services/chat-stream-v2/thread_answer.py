@@ -9,6 +9,7 @@ import thread_leads
 import thread_record as record
 import thread_registry as registry
 import thread_tags as tags
+import thread_work
 
 READ = "thread.read.v2"
 ANSWER = "thread.answer.v2"
@@ -24,10 +25,13 @@ def _request(conn, ledger, args, auth, *, final=False):
     if request == key or type(sequence) is not int or not 0 < sequence <= record.SAFE_INTEGER:
         raise ValueError("thread_request_invalid")
     registry.require_enabled(conn)
-    assignment = thread_leads.current_assignment(conn, identity)
+    assignment = thread_leads.current_assignment(conn, identity, key)
     if assignment != dict(writer, assignment_sequence=sequence) or not thread_leads.seat_active(conn, **writer):
         raise ValueError("thread_lead_unverified")
     composite._sources(conn, ledger, identity)
+    assigned, _ = thread_work.owner(conn, identity, "request:" + key)
+    if assigned != identity:
+        composite._sources(conn, ledger, assigned)
     source = composite.ThreadSource(ledger, identity, key)
     saved = record.lookup(conn, key)
     if (not saved or saved["stream_id"] != source.stream or saved["dispatch_id"] != source.route_id
@@ -39,7 +43,7 @@ def _request(conn, ledger, args, auth, *, final=False):
         raise ValueError("thread_request_settled")
     result = dict(thread_id=identity, request_id=request, original_request_id=key,
                   assignment_sequence=sequence, dispatch_id=source.route_id)
-    return source, saved, assignment, result
+    return source, saved, assignment, result, assigned
 
 
 def confirm(conn, ledger, args, auth, entries):
@@ -56,21 +60,21 @@ def read(conn, ledger, args, auth):
     from server import WS_MAX_SIZE
     from thread_ledger import enrich_timeline, timeline_key, timeline_rows
 
-    source, saved, assignment, result = _request(conn, ledger, args, auth)
+    source, saved, assignment, result, assigned = _request(conn, ledger, args, auth)
     limit = args.get("limit", 50)
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("thread_limit_invalid")
     if not composite._admission_proven(conn, saved, source):
         raise ValueError("thread_ledger_source_unavailable")
-    rows = timeline_rows(conn, ("thread", source.identity), limit=limit, after_key=args.get("after_key"),
+    rows = timeline_rows(conn, ("thread", assigned), limit=limit, after_key=args.get("after_key"),
                          actor=assignment["stream_id"], work=True)
-    enrich_timeline(conn, ledger, rows, source.identity, "seat", auth, True, byte_budget=WS_MAX_SIZE)
+    enrich_timeline(conn, ledger, rows, assigned, "seat", auth, True, byte_budget=WS_MAX_SIZE)
     return dict(result, state="saved", input=saved["body"], entries=rows,
                 next_key=timeline_key(rows[-1]) if rows else None)
 
 
 def answer(conn, ledger, args, auth):
-    source, saved, assignment, result = _request(conn, ledger, args, auth, final=True)
+    source, saved, assignment, result, assigned = _request(conn, ledger, args, auth, final=True)
     if args.get("state") != "final" or args.get("dispatch_id") != source.route_id:
         raise ValueError("thread_reply_invalid")
     message = record.text(args.get("message"))
@@ -94,7 +98,7 @@ def answer(conn, ledger, args, auth):
         return dict(result, state="answered", publication_key=key, event_id=saved["answered_by_event_id"], duplicate=True)
 
     thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (source.composite, source.identity)).fetchone()
-    effective = registry.canonical_thread_id(conn, source.identity)
+    effective = registry.canonical_thread_id(conn, assigned)
     current = thread if effective == source.identity else conn.execute(
         registry.CURRENT + " AND t.thread_id=?", (source.composite, effective)).fetchone()
     if not thread or not current or current["state"] != "open":

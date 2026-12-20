@@ -640,7 +640,7 @@ class Notify:
         if (question or {}).get("origin_thread_id"):
             try:
                 await thread_assets.authorized_handler(self.thread_ledger, question["origin_thread_id"],
-                                                       auth, allow_lead=allow_lead)
+                                                       auth, item=question, allow_lead=allow_lead)
             except ValueError:
                 return False
         producer = (question or {}).get("producer_stream_id")
@@ -836,7 +836,7 @@ class Notify:
                     or record.get("answer_to_stream_id") != question["producer_stream_id"]
                     or owner["producer_session_generation"] != stored):
                 return None
-            handler = await thread_assets.answer_handler(self.thread_ledger, origin)
+            handler = await thread_assets.answer_handler(self.thread_ledger, origin, question)
             if not handler:
                 return None
             return {**owner, "origin_thread_id": origin, "producer_stream_id": handler["stream_id"],
@@ -1116,7 +1116,7 @@ class Notify:
                 if verb == "prompt.status" and (question or {}).get("origin_thread_id"):
                     try:
                         handler = await thread_assets.authorized_handler(
-                            self.thread_ledger, question["origin_thread_id"], msg.get("_auth_context") or {})
+                            self.thread_ledger, question["origin_thread_id"], msg.get("_auth_context") or {}, item=question)
                     except ValueError:
                         return self._prompt_error(request_id, "question_unauthorized")
                     return {"type": "prompt.status.ok", "request_id": request_id, "ok": True,
@@ -1539,7 +1539,7 @@ class Notify:
             card = _card_report(question["envelope"])
             if not card or any(card.get(k) != report[k] for k in ("stream_id", "asset_id", "revision")):
                 return None
-        handler = await thread_assets.answer_handler(self.thread_ledger, receipt["origin_thread_id"])
+        handler = await thread_assets.answer_handler(self.thread_ledger, receipt["origin_thread_id"], report)
         if not handler:
             return None
         return dict(origin_thread_id=receipt["origin_thread_id"], stream_id=receipt["stream_id"],

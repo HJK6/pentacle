@@ -6,15 +6,24 @@ import thread_direct
 import thread_leads as leads
 import thread_registry as registry
 import thread_tags as tags
+import thread_work
+from _shared.assets_store import report_work_id
 
 DENIED = "thread_asset_unauthorized"
 
 
-def _public(conn, ledger, origin):
+def work_id(item):
+    if item.get("asset_id") and item.get("revision") is not None:
+        return report_work_id(item["stream_id"], item["asset_id"], item["revision"])
+    return "question:" + item["question_id"]
+
+
+def _public(conn, ledger, origin, item=None):
     if not isinstance(origin, str) or not tags.THREAD_ID.fullmatch(origin):
         raise ValueError(DENIED)
-    effective = registry.canonical_thread_id(conn, origin)
-    for identity in {origin, effective}:
+    assigned = thread_work.owner(conn, origin, work_id(item))[0] if item else origin
+    effective = registry.canonical_thread_id(conn, assigned)
+    for identity in {origin, registry.canonical_thread_id(conn, origin), assigned, effective}:
         if (thread_direct.audience(conn, identity) is not None
                 or not conn.execute("SELECT 1 FROM v2_threads WHERE stream_id=? AND thread_id=?",
                                     (ledger.composite_stream, identity)).fetchone()):
@@ -49,14 +58,14 @@ async def admit(ledger, origin, auth, publisher):
     return await ledger.write(check)
 
 
-async def authorized_handler(ledger, origin, auth, *, allow_lead=True, feedback_write=False):
+async def authorized_handler(ledger, origin, auth, *, item, allow_lead=True, feedback_write=False):
     """Check thread access in addition to each item's existing audience rules."""
     if not ledger or not ledger.available:
         raise ValueError(DENIED)
 
     def read(conn):
         role, actor, generation = ledger._authorize(conn, "thread.show", auth)
-        effective = _public(conn, ledger, origin)
+        effective = _public(conn, ledger, origin, item)
         if feedback_write:
             current = conn.execute(registry.CURRENT + " AND t.thread_id=?",
                                    (ledger.composite_stream, effective)).fetchone()
@@ -65,17 +74,18 @@ async def authorized_handler(ledger, origin, auth, *, allow_lead=True, feedback_
         handler = _handler(conn, effective)
         if role == "seat" and (not allow_lead or handler != {"stream_id": actor, "generation": generation}):
             raise ValueError(DENIED)
-        return handler
+        return effective, handler
 
     return await ledger.write(read)
 
 
-def project(record, handler):
+def project(record, binding):
+    current, handler = binding
     if "producer_stream_id" in record:
         author = {"stream_id": record["producer_stream_id"], "generation": record["producer_session_generation"]}
     else:
         author = {"stream_id": record["stream_id"], "generation": record["author_generation"]}
-    return {**record, "author": author, "handler": handler}
+    return {**record, "author": author, "handler": handler, "current_thread_id": current}
 
 
 def follows_thread(conn, question, identity, lead):
@@ -87,11 +97,11 @@ def follows_thread(conn, question, identity, lead):
             and thread_direct.audience(conn, identity) is None)
 
 
-async def answer_handler(ledger, origin):
+async def answer_handler(ledger, origin, item):
     if not ledger or not ledger.available:
         return None
     try:
-        return await ledger.write(lambda conn: _handler(conn, _public(conn, ledger, origin)))
+        return await ledger.write(lambda conn: _handler(conn, _public(conn, ledger, origin, item)))
     except ValueError:
         # Inaccessible provenance is never permission to tell the author.
         return None
@@ -127,7 +137,7 @@ def refresh_notice(conn, ledger, kind, tell_id, body, owner):
             return None
         if conn.execute(_UNATTEMPTED_NOTICES + " AND n.notice_id=?", (prior_recipient, tell_id)).fetchone():
             # Another recovery may already have enqueued for a newer binding.
-            effective = _public(conn, ledger, owner["origin_thread_id"])
+            effective = _public(conn, ledger, owner["origin_thread_id"], owner)
             if leads.lead_may_read(conn, target, generation, effective):
                 _readdress(conn, row, target, owner)
         return dict(row)

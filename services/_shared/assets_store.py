@@ -22,6 +22,46 @@ from .asset_schema import (
 )
 
 
+def report_work_id(stream, asset, revision):
+    return "report:" + json.dumps([stream, asset, revision], separators=(",", ":"))
+
+
+def thread_report_work(db, sources, assignments=None, *, busy=False):
+    """Open reviews and receipts for the exact bound publication, including earlier revisions."""
+    assignments = assignments or {}
+
+    def owned(key):
+        origin, *publication = key
+        return assignments.get((origin, report_work_id(*publication)), origin) in sources
+
+    for origin in set(sources) | {key[0] for key in assignments}:
+        for pending in db.execute("""SELECT stream_id,asset_id,revision FROM report_submits
+                WHERE delivery='pending' AND json_extract(receipt,'$.origin_thread_id')=?""", (origin,)):
+            key = (origin, *pending)
+            if owned(key):
+                yield key, False
+        for row in db.execute("SELECT * FROM assets WHERE origin_thread_id=?", (origin,)):
+            key = (origin, row["stream_id"], row["asset_id"], row["revision"])
+            if not owned(key):
+                continue
+            if busy:
+                yield key, False
+                continue
+            doc = review.document(row)
+            if doc is None:
+                if row["review_status"] == "pending_review":
+                    yield key, True
+                continue
+            if db.execute("""SELECT 1 FROM report_submits WHERE delivery='pending'
+                    AND stream_id=? AND asset_id=? AND revision=?
+                    AND json_extract(receipt,'$.origin_thread_id') IS NULL LIMIT 1""", key[1:]).fetchone():
+                yield key, False
+                continue
+            state = review.Review(db, row, doc).snapshot(True)
+            if state["left"] or state["comments"] or any(state["unsent"].values()):
+                yield key, False
+
+
 DEFAULT_DB_PATH = Path.home() / ".local/share/pentacle-stream/assets.db"
 DB_PATH_ENV = "PENTACLE_STREAM_ASSETS_DB"
 REVIEW_STATUSES = frozenset({"pending_review", "changes_requested", "approved"})
@@ -405,32 +445,14 @@ class AssetStore:
                 review.Review(self._conn, record, new).save()
             return record
 
-    def thread_close_cards(self, sources, *, busy):
+    def thread_close_cards(self, sources, *, busy, assignments=None):
         """Return required consumed cards, or None when review or delivery still blocks close."""
         cards = []
         with self._lock:
-            for origin in sources:
-                if self._conn.execute("""SELECT 1 FROM report_submits WHERE delivery='pending'
-                        AND json_extract(receipt,'$.origin_thread_id')=? LIMIT 1""", (origin,)).fetchone():
+            for key, needs_card in thread_report_work(self._conn, sources, assignments, busy=busy):
+                if not needs_card:
                     return None
-                for row in self._conn.execute("SELECT * FROM assets WHERE origin_thread_id=?", (origin,)):
-                    if busy:
-                        return None
-                    doc = review.document(row)
-                    if doc is None:
-                        if row["review_status"] == "pending_review":
-                            # A linked card can settle this revision without a standalone decision.
-                            cards.append((origin, row["stream_id"], row["asset_id"], row["revision"]))
-                        continue
-                    # Older receipts have no origin. Require the exact bound publication.
-                    if self._conn.execute("""SELECT 1 FROM report_submits WHERE delivery='pending'
-                            AND stream_id=? AND asset_id=? AND revision=?
-                            AND json_extract(receipt,'$.origin_thread_id') IS NULL LIMIT 1""",
-                            (row["stream_id"], row["asset_id"], row["revision"])).fetchone():
-                        return None
-                    state = review.Review(self._conn, row, doc).snapshot(True)
-                    if state["left"] or state["comments"] or any(state["unsent"].values()):
-                        return None
+                cards.append(key)
         return cards
 
     def review_snapshot(self, record, operator):

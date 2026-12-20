@@ -60,6 +60,18 @@ def test_publish_parser_supports_repeated_tag(tail):
     (["thread", "reopen", "key"], "thread.reopen", {"thread_id": "key"}),
     (["thread", "finish", "key"], "thread.finish", {"thread_id": "key"}),
     (["thread", "show", "key"], "thread.show", {"thread_id": "key"}),
+    (["thread", "merge-preview", "a", "b"], "thread.merge.preview", {"thread_id": "a", "survivor_id": "b"}),
+    (["thread", "undo-preview", "a", "b"], "thread.merge.undo.preview", {"thread_id": "a", "survivor_id": "b"}),
+    (["thread", "merge", "a", "b", "--request-id", "join", "--reason", "Related",
+      "--expected-revision", "x", "--expected-survivor-revision", "y"], "thread.merge",
+     {"thread_id": "a", "survivor_id": "b", "request_id": "join", "reason": "Related",
+      "expected_revision": "x", "expected_survivor_revision": "y"}),
+    (["thread", "undo", "a", "b", "--request-id", "split", "--reason", "Separate",
+      "--expected-revision", "x", "--expected-survivor-revision", "y",
+      "--work-tags", '[{"work_id":"request:r","origin_thread_id":"a","thread_id":"b"}]'], "thread.merge.undo",
+     {"thread_id": "a", "survivor_id": "b", "request_id": "split", "reason": "Separate",
+      "expected_revision": "x", "expected_survivor_revision": "y",
+      "work_tags": [{"work_id": "request:r", "origin_thread_id": "a", "thread_id": "b"}]}),
     (["thread", "read", "key", "sent-1", "--assignment-sequence", "27", "--limit", "5", "--after-key",
       '["2026-12-13T05:00:00Z","id","operator_message","thread:key"]'], "thread.read.v2",
      {"thread_id": "key", "original_request_id": "sent-1", "assignment_sequence": 27, "limit": 5,
@@ -138,7 +150,8 @@ def test_legacy_child_thread_forwards_cursor_and_returns_thread_page(monkeypatch
     assert json.loads(capsys.readouterr().out) == wire
 
 
-@pytest.mark.parametrize("verb", ["timeline", "thread.read.v2", "thread.answer.v2"])
+@pytest.mark.parametrize("verb", ["timeline", "thread.read.v2", "thread.answer.v2", "thread.merge.preview",
+                                  "thread.merge", "thread.merge.undo.preview", "thread.merge.undo"])
 def test_thread_ledger_seat_does_not_load_an_operator_credential(monkeypatch, tmp_path, verb):
     _assert_no_operator_credential(monkeypatch, tmp_path, {
         "type": "thread_ledger." + verb, "stream": "fixture:seat",

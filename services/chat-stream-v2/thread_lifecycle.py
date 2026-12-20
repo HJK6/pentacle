@@ -5,6 +5,7 @@ import hashlib
 import json
 
 import thread_tags as tags
+import thread_work
 
 ACTIONS = frozenset({"thread.defer", "thread.retire", "thread.merge", "thread.merge.undo"})
 PREVIEW = "thread.merge.preview"
@@ -23,6 +24,7 @@ TRANSITIONS["thread.retire"] = TRANSITIONS["thread.finish"]
 
 
 def initialize(conn):
+    thread_work.initialize(conn)
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_lifecycle_events (
         sequence INTEGER PRIMARY KEY REFERENCES v2_thread_events(sequence),
         request_id TEXT UNIQUE, request_json TEXT, decision_json TEXT NOT NULL,
@@ -83,7 +85,7 @@ def proposal(conn, stream, action, args):
     frozen = _request_json(action, dict(args, request_id=qid))
     values = json.loads(frozen)
     body = [f"{thread['title']} ({identity})"]
-    for key in ("reason", "evidence", "due_at", "return_event", "survivor_id", "successor_id"):
+    for key in ("reason", "evidence", "due_at", "return_event", "survivor_id", "successor_id", "work_tags"):
         if key in values:
             body.append(key.replace("_", " ").capitalize() + " – " + str(values[key]))
     return {"question_id": qid, "dedup_key": "thread-decision-" + hashlib.sha256(frozen.encode()).hexdigest(),
@@ -131,24 +133,17 @@ def check_pending(conn, stream, thread_id):
 
 def check_close(conn, thread_id, questions_path, report_error):
     """Additional work that follows the thread through reassignment and deferral."""
-    from thread_record import OUTSTANDING
+    from thread_record import pending_rows
     from thread_registry import thread_source_ids
 
     sources = thread_source_ids(conn, thread_id)
-    for origin in sources:
-        if conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE}
-                WHERE stream_id=? AND {OUTSTANDING} LIMIT 1""", ("thread:" + origin,)).fetchone():
-            raise ValueError("thread_pending_reply")
+    if pending_rows(conn, sources, 0, 1):
+        raise ValueError("thread_pending_reply")
     if questions_path:
         with tags.open_questions(questions_path) as db:
             # Legacy stores have no explicit binding. An answer is still owed
             # to the handler until Notify has proof of delivery (consumed).
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(agent_questions)")}
-            if not columns:
-                raise ValueError("thread_ledger_source_unavailable")
-            if "origin_thread_id" in columns and db.execute("""SELECT 1 FROM agent_questions
-                    WHERE state IN ('open','answered') AND origin_thread_id IN
-                    (SELECT value FROM json_each(?)) LIMIT 1""", (json.dumps(sources),)).fetchone():
+            if next(thread_work.question_work(conn, db, sources), None):
                 raise ValueError("thread_question_pending")
     if report_error:
         raise ValueError(report_error)
@@ -159,13 +154,14 @@ def governed(conn, thread_id, action, args):
         key in args for key in ("expected_revision", "reason", "evidence", "due_at", "return_event"))
 
 
-def transition_guard(conn, stream, thread_id, action, args, actor, generation, questions_path):
+def transition_guard(conn, stream, thread_id, action, args, actor, generation, questions_path, *, desk_merge=False):
     """Shared commit-time guard. Legacy unmanaged actions retain their old contract."""
     from thread_registry import revision
 
     if not governed(conn, thread_id, action, args):
         return False
-    require_authority(conn, stream, action, args, actor, generation, questions_path)
+    if not desk_merge:
+        require_authority(conn, stream, action, args, actor, generation, questions_path)
     if args.get("expected_revision") != revision(conn, thread_id, questions_path):
         raise ValueError("thread_revision_conflict")
     if action in {"thread.park", "thread.defer", "thread.finish", "thread.retire", "thread.merge",
@@ -184,7 +180,7 @@ def _request_json(action, args):
     # Ignore transport fields (the same request enters through request() or handle()).
     fields = {key: args[key] for key in ("thread_id", "request_id", "expected_revision", "reason", "evidence",
                                        "due_at", "return_event", "successor_id", "survivor_id",
-                                       "expected_survivor_revision", "ruling_id") if key in args}
+                                       "expected_survivor_revision", "ruling_id", "work_tags") if key in args}
     return json.dumps({"action": action, **fields}, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
@@ -274,7 +270,8 @@ def _merge_plan(conn, stream, identity, survivor, questions_path):
             "links": links, "released_lead": leads.current_lead(conn, identity)}
 
 
-def request(conn, stream, action, args, actor, generation, current, *, questions_path=None, report_error=None):
+def request(conn, stream, action, args, actor, generation, current, *, questions_path=None, report_error=None,
+            desk_merge=False, validate_split=None):
     from thread_registry import _show, canonical_thread_id, revision
 
     identity = current["thread_id"]
@@ -286,7 +283,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
         return _show(conn, stream, identity, questions_path=questions_path)
     from thread_registry import require_evolution
     require_evolution(conn)
-    transition_guard(conn, stream, identity, action, args, actor, generation, questions_path)
+    transition_guard(conn, stream, identity, action, args, actor, generation, questions_path, desk_merge=desk_merge)
     _text(args.get("request_id"), "thread_request_id_invalid")
     if canonical_thread_id(conn, identity) != identity and action != "thread.merge.undo":
         raise ValueError("thread_merged")
@@ -334,10 +331,16 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
             raise ValueError("thread_revision_conflict")
         merge = details(conn, _latest_state(conn, identity)["sequence"])
         decision.update(survivor_id=survivor, expected_survivor_revision=args["expected_survivor_revision"])
+        if validate_split:
+            decision["work_tags"] = validate_split(conn, dict(args, survivor_id=survivor))
+        elif "work_tags" in args:
+            raise ValueError(thread_work.INVALID)
         operation = "merge_undo_" + merge["source_state"]
     elif action not in TRANSITIONS:
         raise ValueError("thread_action_invalid")
-    _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
+    sequence = _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
+    if decision.get("work_tags"):
+        thread_work.apply(conn, identity, sequence, decision["work_tags"])
     return _show(conn, stream, identity, questions_path=questions_path)
 
 

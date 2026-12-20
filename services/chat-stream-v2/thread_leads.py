@@ -29,13 +29,14 @@ def _binding(row):
     return {"stream_id": row["lead_stream_id"], "generation": row["lead_generation"]}
 
 
-def current_assignment(conn, thread_id):
+def current_assignment(conn, thread_id, request_id=None):
     """A fresh binding or a fresh merge invalidates earlier work references."""
     from thread_registry import thread_membership
-
-    effective, joined = thread_membership(conn, thread_id)
+    from thread_work import owner
+    assigned, changed = owner(conn, thread_id, "request:" + request_id) if request_id else (thread_id, 0)
+    effective, joined = thread_membership(conn, assigned)
     row = conn.execute(_CURRENT + " AND t.thread_id=?", (effective,)).fetchone()
-    return dict(_binding(row), assignment_sequence=max(joined, row["sequence"])) if row else None
+    return dict(_binding(row), assignment_sequence=max(changed, joined, row["sequence"])) if row else None
 
 
 def current_lead(conn, thread_id):

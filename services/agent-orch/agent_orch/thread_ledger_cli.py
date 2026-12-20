@@ -10,11 +10,13 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list",
     "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply",
     "thread.read.v2", "thread.answer.v2",
+    "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
           "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
           "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
-          "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason")
+          "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
+          "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags")
 
 
 def _after_key(value):
@@ -74,6 +76,19 @@ def register(subparsers, handler):
         command.add_argument("thread_id")
         if action == "rename":
             command.add_argument("--title", required=True, help="One plain line")
+    for name, action in (("merge", "thread.merge"), ("undo", "thread.merge.undo")):
+        preview = verb(threads, name + "-preview", "Inspect revisions and affected work", action + ".preview")
+        change = verb(threads, name, "Apply the reviewed " + name + " decision", action)
+        for command in (preview, change):
+            command.add_argument("thread_id", help="Source thread")
+            command.add_argument("survivor_id", help="Destination thread")
+        change.add_argument("--request-id", required=True)
+        change.add_argument("--reason", required=True)
+        change.add_argument("--expected-revision", required=True)
+        change.add_argument("--expected-survivor-revision", required=True)
+        if name == "undo":
+            change.add_argument("--work-tags", required=True, type=json.loads,
+                                help="Complete JSON work_tags array from undo-preview with chosen thread IDs")
     read = verb(threads, "read", "Read a pending request and its thread history", "thread.read.v2")
     answer = verb(threads, "answer", "Publish a final answer to a saved thread request", "thread.answer.v2")
     for command in (read, answer):

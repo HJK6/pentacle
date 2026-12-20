@@ -373,7 +373,8 @@ def test_existing_merge_link_changes_only_the_handler(tmp_path, monkeypatch):
             for item in (await get(assets), await status(notify)):
                 assert item["origin_thread_id"] == origin
                 assert item["handler"] == assigned["lead"]
-            await decision(h, "merge.undo", origin, "undo", survivor_id=target,
+            preview = await command(h, "merge.undo.preview", origin, survivor_id=target)
+            await decision(h, "merge.undo", origin, "undo", survivor_id=target, work_tags=preview["work_tags"],
                            expected_survivor_revision=(await command(h, "show", target))["revision"])
             for item in (await get(assets), await status(notify)):
                 assert item["origin_thread_id"] == origin and item["handler"] is None

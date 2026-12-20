@@ -10,6 +10,7 @@ import thread_leads
 import thread_record
 import thread_registry
 import thread_subscription
+import thread_work
 import thread_tags as tags
 
 WORK = "thread-work:"
@@ -34,7 +35,8 @@ def _decision(conn, ledger, row):
     key = row["input_request_id"]
     if not tags.THREAD_ID.fullmatch(thread) or not isinstance(key, str) or not thread_direct.KEY.fullmatch(key):
         return
-    effective = thread_registry.canonical_thread_id(conn, thread)
+    assigned, _ = thread_work.owner(conn, thread, "request:" + key)
+    effective = thread_registry.canonical_thread_id(conn, assigned)
     current = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?",
                            (ledger.composite_stream, effective)).fetchone()
     if not current or current["state"] != "open":
@@ -62,6 +64,8 @@ def _decision(conn, ledger, row):
     try:
         thread_registry.require_enabled(conn)
         thread_composite._sources(conn, ledger, thread)
+        if assigned != thread:
+            thread_composite._sources(conn, ledger, assigned)
     except ValueError as exc:
         if str(exc) == "thread_public_append_unauthorized":
             conn.execute(f"UPDATE {TABLE} SET error_code=? WHERE route_id=? AND {thread_record.OUTSTANDING}",
@@ -69,7 +73,7 @@ def _decision(conn, ledger, row):
             return escalate(SECURITY, "security")
         return escalate("audience_unavailable", "audience")
     try:
-        lead = thread_leads.current_assignment(conn, thread)
+        lead = thread_leads.current_assignment(conn, thread, key)
     except thread_leads.ThreadLeadError:
         return escalate("assignment_unavailable", "binding")
     if not lead:
@@ -80,7 +84,7 @@ def _decision(conn, ledger, row):
     recipient = lead["stream_id"], lead["generation"]
     seat = _seat_conn(conn, recipient[0]) if thread_leads.seat_active(conn, *recipient) else None
     if not seat or seat["pane_status"] != "pane_alive" or seat.get("presumed_dead_at") or seat.get("offline_since_ts"):
-        binding = lead if effective == thread else thread_leads.current_assignment(conn, effective)
+        binding = thread_leads.current_assignment(conn, effective)
         return escalate("assignment_lost", binding["assignment_sequence"])
     if seat["provider"] not in {"claude", "codex"}:
         return escalate("provider_unavailable", sequence)

@@ -233,7 +233,22 @@ that would lose its lead blocks cleanup.
   both revisions and the references before sending `merge` with those
   IDs, `expected_revision` and `expected_survivor_revision`. Only
   compatible audiences can merge. Old links resolve through the survivor.
-  `merge.undo` takes fresh revisions and retains later activity there.
+  Later posts stay there if the merge is undone.
+- For public V2 threads, the operator or the current desk can decide
+  Merge or Undo. Leads refer the decision to the desk. Run
+  `agent-orch thread-ledger thread undo-preview SOURCE SURVIVOR --json`
+  to read both revisions and the complete `work_tags` array. The default
+  keeps each pending request, question and report revision on its side
+  of the split. To choose the other side, change only its `thread_id`.
+  A linked review question and its open report must stay together.
+  Send the entire array with `thread undo SOURCE SURVIVOR --work-tags JSON`,
+  including `[]` for no open work. Both `thread undo` and `thread merge`
+  require `--expected-revision`, `--expected-survivor-revision`,
+  `--reason` and `--request-id`. Use `thread merge-preview` before Merge.
+  Reuse the exact decision and ID after a lost response. If a revision
+  or the open items changed, preview again. A busy or unavailable review
+  store leaves membership unchanged. Undo preserves original authors,
+  request IDs and history. The chosen thread determines the handler.
 - `review` lists possible duplicates, settled exchanges, overdue promises
   and due returns. Reading it neither changes state nor schedules work.
 
