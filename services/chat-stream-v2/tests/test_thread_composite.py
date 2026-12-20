@@ -532,3 +532,271 @@ def test_pending_merge_never_redirects_a_route(tmp_path, monkeypatch, phase):
         assert h.inputs_at(SEAT_B) == 1 and h.inputs_at(SENDER) == 0
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def _historical_cap_writer(append, case):
+    """Produce the old receipt shape and its negative controls before persistence."""
+    import json
+
+    async def original_writer(**kwargs):
+        meta = json.loads(kwargs["meta_json"])
+        if case != "marked-armed":
+            meta.pop("pool_input_not_started", None)
+        if case == "missing-refusal":
+            meta.pop("pool_refusal")
+        if case == "missing-phase":
+            meta["pool_refusal"].pop("phase")
+        if case == "missing-confirmation":
+            meta["pool_refusal"].pop("submission_confirmed")
+        if case == "wrong-body":
+            kwargs["display_text"] = "Different"
+        if case == "wrong-actor":
+            kwargs["actor_stream_id"] = "operator:other"
+        if case == "wrong-phase":
+            meta["pool_refusal"]["phase"] = "enter_failed"
+        if case == "false-marker":
+            meta["pool_input_not_started"] = False
+        if case == "proof":
+            meta["_input_proof"] = {"proof_event_id": 12}
+        if case == "contradiction":
+            meta["pool_refusal"]["submission_confirmed"] = True
+        if case == "wrong-claim":
+            meta["_thread_public_append"]["generation"] = "other"
+        if case == "wrong-receipt":
+            kwargs["receipt_id"] = "other"
+        if case in ("attempt", "missing-attempts"):
+            kwargs["attempts"] = 1 if case == "attempt" else None
+        kwargs["meta_json"] = json.dumps(meta)
+        if case == "extra":
+            await append(**kwargs)
+        return await append(**kwargs)
+
+    return original_writer
+
+
+@pytest.mark.parametrize("case", [
+    "new", "missing-marker", "queued", "legacy", "armed", "fence", "other-refusal", "wrong-phase", "false-marker",
+    "attempt", "missing-attempts", "proof", "contradiction", "wrong-claim", "wrong-receipt", "extra",
+    "missing-phase", "missing-refusal", "missing-confirmation", "wrong-body", "wrong-actor", "marked-armed",
+])
+def test_composite_cap_refusal(tmp_path, monkeypatch, case):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from provider_accounts import AccountError
+    from thread_composite import ThreadLedgerDispatcher
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "pair.db")))
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        first = await turn(h, SEAT_B, "first")
+
+        async def send(args):
+            return await ledger.request("thread.append.v1", args, OPERATOR)
+
+        async def status():
+            return (await ledger.request(
+                "thread.append.status",
+                dict(thread_id=first["thread_id"], request_id="read", original_request_id="first"),
+                OPERATOR,
+            ))["state"]
+
+        def history(conn):
+            return [dict(row) for row in conn.execute(
+                """SELECT state, delivery, attempts, submission_confirmed, reason, meta_json, receipt_id
+                FROM v2_send_receipts WHERE to_stream_id=? AND request_id='first' ORDER BY rowid""", (SEAT_B,)
+            )]
+
+        if case != "legacy":
+            assert (await send(first))["state"] == "admitted"
+        if case == "queued":
+            successor = dict(first, request_id="second", input="Independent question")
+            assert (await send(successor))["state"] == "admitted"
+        code = "pool_blocked" if case == "other-refusal" else "pool_at_cap"
+        refusal = AccountError(code, submission_confirmed=False, delivery="not_landed",
+                               do_not_retry=True, queued_for_redelivery=False)
+        pool = SimpleNamespace(
+            maintenance_row=h.store.fetch_session,
+            cap_ingress=AsyncMock(side_effect=refusal),
+            record_pool_input_refusal=AsyncMock(),
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(h.comms, "account_runtime", pool, raising=False)
+            if case == "legacy":
+                assert (await ledger.request("thread.append", first, OPERATOR))["state"] == "unresolved"
+                replay = AsyncMock(wraps=h.comms.send)
+                patch.setattr(h.comms, "send", replay)
+                assert (await ledger.request("thread.append", first, OPERATOR))["state"] == "unresolved"
+                replay.assert_not_awaited()
+                assert h.inputs_at(SEAT_B) == 0
+                return
+            if case != "new":
+                # Lose the first observation. Only the shipped dispatch sweep may settle it.
+                patch.setattr(ThreadLedgerDispatcher, "observe", lambda self, conn: None)
+                patch.setattr(h.store, "append_send_receipt", _historical_cap_writer(h.store.append_send_receipt, case))
+            await filing.tick()
+        pool.cap_ingress.assert_awaited_once()
+        receipts = await h.store.read_feature(history)
+        assert receipts[0]["state"] == "accepted"
+        refused = receipts[-1]
+        assert refused["reason"] == code and refused["state"] == refused["delivery"] == "not_landed"
+        meta = json.loads(refused["meta_json"])
+        if case == "new":
+            assert meta.get("pool_input_not_started") is True
+            assert await status() == "not_delivered"
+        else:
+            assert await status() == "admitted"
+            if case not in ("false-marker", "marked-armed"):
+                assert "pool_input_not_started" not in meta
+        ledger, filing = await restart(h, ledger)
+        if case in ("armed", "marked-armed", "fence"):
+
+            def hold(conn):
+                with conn:
+                    if case != "fence":
+                        conn.execute("UPDATE v2_thread_public_appends SET send_attempted=1 WHERE request_id='first'")
+                    else:
+                        conn.execute("""INSERT INTO v2_thread_public_send_fences
+                            (request_id,thread_id,lock_device,lock_inode) VALUES ('first',?,1,1)""",
+                            (first["thread_id"],))
+
+            await ledger.write(hold)
+        await filing.tick()
+        if case not in ("new", "missing-marker", "queued"):
+            assert await status() == "admitted"
+            assert h.inputs_at(SEAT_B) == 0
+            return
+        assert len(receipts) == 2 and receipts[0]["receipt_id"] == refused["receipt_id"]
+        assert refused["attempts"] == 0 and not refused["submission_confirmed"]
+        assert meta["pool_refusal"]["phase"] == "not_started"
+        assert await status() == "not_delivered"
+        assert (await send(first))["state"] == "not_delivered"
+        await filing.tick()
+        assert await h.store.read_feature(history) == receipts
+        if case == "queued":
+            assert (await send(successor))["state"] == "delivered"
+            assert h.inputs_at(SEAT_B) == 1
+            return
+        assert h.inputs_at(SEAT_B) == 0
+        retry = dict(first, request_id="retry", retry_of="first")
+        assert (await send(retry))["state"] == "admitted"
+        with pytest.raises(ValueError, match="conflict"):
+            await send(dict(retry, request_id="duplicate"))
+        await filing.tick()
+        await filing.tick()
+        assert h.inputs_at(SEAT_B) == 1
+        assert (await send(retry))["state"] == "delivered"
+        assert await status() == "not_delivered"
+        assert await h.store.read_feature(history) == receipts
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("case", ["guard", "armed", "missing-marker", "conflicting-proof", "wrong-watermark"])
+def test_composite_cap_after_watermark(tmp_path, monkeypatch, case):
+    import json
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from provider_accounts import AccountError
+    from thread_public_append import recover_send_fences
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "pair.db")))
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+        first = await turn(h, SEAT_B, "first")
+        second = dict(first, request_id="second", input="Independent question")
+
+        async def status(args):
+            return (await ledger.request("thread.append.status", dict(
+                thread_id=args["thread_id"], request_id="read-" + args["request_id"],
+                original_request_id=args["request_id"]), OPERATOR))["state"]
+
+        def history(conn):
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM v2_send_receipts WHERE to_stream_id=? AND request_id='first' ORDER BY rowid",
+                (SEAT_B,),
+            )]
+
+        for args in (first, second):
+            assert (await ledger.request("thread.append.v1", args, OPERATOR))["state"] == "admitted"
+        refusal = AccountError("pool_at_cap", submission_confirmed=False, delivery="not_landed",
+                               do_not_retry=True, queued_for_redelivery=False)
+
+        @asynccontextmanager
+        async def guard(row, **kwargs):
+            assert kwargs["claim"] and kwargs["phase"] == "not_started"
+            if case != "armed":
+                raise refusal
+            yield
+
+        async def interrupt_after_arm(name, text, **kwargs):
+            await kwargs["before_body"]()
+            raise refusal
+
+        runtime = SimpleNamespace(maintenance_row=h.store.fetch_session, cap_ingress=AsyncMock(return_value=None),
+                                  before_input=AsyncMock(), input_guard=guard, record_pool_input_refusal=AsyncMock())
+        append = h.store.append_send_receipt
+
+        async def write(**kwargs):
+            if kwargs["state"] == "not_landed":
+                meta = json.loads(kwargs["meta_json"])
+                if case == "missing-marker":
+                    meta.pop("pool_input_not_started")
+                if case == "conflicting-proof":
+                    meta["_input_proof"]["proof_event_id"] = 77
+                if case == "wrong-watermark":
+                    meta["_input_proof"]["proof_watermark"] += 1
+                kwargs["meta_json"] = json.dumps(meta)
+            return await append(**kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.comms, "account_runtime", runtime, raising=False)
+            patch.setattr(h.store, "append_send_receipt", write)
+            # Hold recovery until the dispatcher's first observation sees the fence.
+            scheduled = Mock()
+            patch.setattr(ledger, "schedule_public_fence_recovery", scheduled)
+            if case == "armed":
+                patch.setattr(h.tmux, "paste", interrupt_after_arm)
+            await filing.tick()
+        runtime.cap_ingress.assert_awaited_once()
+        runtime.record_pool_input_refusal.assert_awaited_once()
+        scheduled.assert_called_once()
+        assert await status(first) == "admitted" and h.inputs_at(SEAT_B) == 0
+        fenced = await h.store.read_feature(lambda c: c.execute(
+            """SELECT p.send_attempted, f.receiver_receipt FROM v2_thread_public_appends p
+            JOIN v2_thread_public_send_fences f USING(request_id) WHERE p.request_id='first'"""
+        ).fetchone())
+        assert fenced["send_attempted"] == 1
+        rows = await h.store.read_feature(history)
+        assert fenced["receiver_receipt"] == (rows[0]["receipt_id"] if case == "armed" else "")
+        assert len(rows) == 3 and len({r["receipt_id"] for r in rows}) == 1
+        assert [r["state"] for r in rows[:2]] == ["accepted", "accepted"]
+        proof = json.loads(rows[1]["meta_json"])["_input_proof"]
+        assert "proof_watermark" in proof and not proof.get("proof_event_id")
+        terminal = json.loads(rows[-1]["meta_json"])
+        if case == "armed":
+            assert rows[-1]["state"] == "accepted" and "pool_input_not_started" not in terminal
+        else:
+            assert rows[-1]["reason"] == "pool_at_cap" and rows[-1]["state"] == "not_landed"
+            assert rows[-1]["attempts"] is None and terminal["pool_refusal"]["phase"] == "not_started"
+            if case == "guard":
+                assert terminal["_input_proof"] == proof
+            if case != "missing-marker":
+                assert terminal["pool_input_not_started"] is True
+        assert await recover_send_fences(ledger) == int(case == "armed")
+        await filing.tick()
+        assert h.inputs_at(SEAT_B) == 0
+        assert await status(first) == ("not_delivered" if case == "guard" else "admitted")
+        await filing.tick()
+        assert await h.store.read_feature(history) == rows
+        assert h.inputs_at(SEAT_B) == int(case == "guard")
+        assert await status(second) == ("delivered" if case == "guard" else "admitted")
+
+    _run(tmp_path, journey, front_desk=True)

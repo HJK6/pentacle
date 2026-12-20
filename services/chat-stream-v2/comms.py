@@ -3078,6 +3078,9 @@ class Comms:
             from account_pool_control import POOL_ERRORS
             if exc.code not in POOL_ERRORS: raise
             plan.meta["pool_refusal"] = {**exc.extra, "error": str(exc)}
+            if public_claim is not None and exc.code == "pool_at_cap" and exc.extra.get("phase") == "not_started":
+                # This refusal precedes materialization, receiver arming and provider input.
+                plan.meta["pool_input_not_started"] = True
             return await self._send_result(plan,request_id=request_id,receipt_id=receipt_id,
                 state="not_landed",delivery="not_landed",submission_confirmed=False,reason=exc.code,attempts=0)
         if self.front_desk_digest is not None:

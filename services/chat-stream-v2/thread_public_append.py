@@ -244,8 +244,65 @@ def ordinary_sources(conn, ledger, identity):
     return sources
 
 
-def _definitely_not_started(conn, reservation, receipts):
-    """Only fully witnessed pre-input refusals permit another claim."""
+def _composite_cap_refusal(conn, reservation, receipts, route):
+    """Only composite settlement may consume a witnessed cap refusal."""
+    if (route is None or len(receipts) not in (2, 3)
+            or reservation["reply_event_id"] is not None or route["answered_by_event_id"] is not None
+            or route["routing_state"] != "queued" or route["delivery_state"] is not None or route["error_code"] is not None
+            or route["input_request_id"] != reservation["request_id"] or route["actor_stream_id"] != reservation["operator"]
+            or route["route_target"] != reservation["lead_stream_id"]
+            or route["route_target_generation"] != reservation["lead_generation"]):
+        return False
+    accepted, refused = receipts[0], receipts[-1]
+    if (not accepted["receipt_id"] or accepted["receipt_id"] != refused["receipt_id"]
+            or accepted["state"] != "accepted" or accepted["delivery"] != "accepted"
+            or accepted["attempts"] is not None or accepted["reason"] is not None
+            or refused["state"] != "not_landed" or refused["delivery"] != "not_landed"
+            or refused["reason"] != "pool_at_cap"
+            or accepted["wire_digest"] != refused["wire_digest"]):
+        return False
+    for row in receipts:
+        if (not _matches_reservation(row, reservation) or row["display_text"] != route["body"]
+                or row["submission_confirmed"] != 0):
+            return False
+    first, last = (json.loads(row["meta_json"]) for row in (accepted, refused))
+    seat = _seat_conn(conn, reservation["lead_stream_id"])
+    if (not seat or seat["session_generation"] != reservation["lead_generation"]
+            or first.get("_send_lifecycle") != [seat["created_at"], reservation["lead_generation"]]
+            or "_input_proof" in first or "pool_refusal" in first or "pool_input_not_started" in first):
+        return False
+    refusal = last.get("pool_refusal")
+    if (not isinstance(refusal, dict) or refusal.get("phase") != "not_started"
+            or refusal.get("delivery") != "not_landed" or refusal.get("submission_confirmed") is not False
+            or refusal.get("queued_for_redelivery") is not False):
+        return False
+    if len(receipts) == 2:
+        # Only the old ingress pair may lack the top-level marker.
+        return (reservation["send_attempted"] == 0 and refused["attempts"] == 0
+                and "_input_proof" not in last and last.get("pool_input_not_started", True) is True)
+
+    # Fence acquisition precedes the watermark. A guard refusal after it requires
+    # the explicit unarmed marker from _send_failure and the same pre-paste proof.
+    staged = receipts[1]
+    meta = json.loads(staged["meta_json"])
+    proof = meta.get("_input_proof")
+    return (reservation["send_attempted"] == 1 and refused["attempts"] is None
+            and last.get("pool_input_not_started") is True
+            and staged["receipt_id"] == accepted["receipt_id"] and staged["wire_digest"] == refused["wire_digest"]
+            and staged["state"] == staged["delivery"] == "accepted"
+            and staged["attempts"] == 0 and staged["reason"] is None
+            and "pool_refusal" not in meta and "pool_input_not_started" not in meta
+            and isinstance(proof, dict) and proof == last.get("_input_proof")
+            and proof.get("to_stream_id") == reservation["lead_stream_id"]
+            and proof.get("proof_generation") == reservation["lead_generation"]
+            and proof.get("proof_session_created_at") == seat["created_at"]
+            and type(proof.get("proof_watermark")) is int and proof["proof_watermark"] >= 0
+            and proof.get("proof_watermark_state") == "reachable"
+            and "proof_event_id" not in proof and "proof_state" not in proof)
+
+
+def _definitely_not_started(conn, reservation, receipts, *, composite_route=None):
+    """A pool cap may settle a composite route, never authorize direct replay."""
     if not receipts or conn.execute("SELECT 1 FROM v2_thread_public_send_fences WHERE request_id=?",
                                     (reservation["request_id"],)).fetchone():
         return False
@@ -253,6 +310,8 @@ def _definitely_not_started(conn, reservation, receipts):
              "stream_id": reservation["lead_stream_id"], "generation": reservation["lead_generation"]}
     groups = {}
     try:
+        if any(row["reason"] == "pool_at_cap" for row in receipts):
+            return _composite_cap_refusal(conn, reservation, receipts, composite_route)
         for row in receipts:
             meta = json.loads(row["meta_json"] or "{}")
             if (not row["receipt_id"] or row["actor_trusted"] != 1 or row["actor_stream_id"] != reservation["operator"]
