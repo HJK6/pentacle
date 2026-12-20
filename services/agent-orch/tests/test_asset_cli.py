@@ -257,6 +257,32 @@ def test_asset_cli_over_cap_surfaces_stable_code(monkeypatch, tmp_path, capsys):
     assert "asset_body_too_large" in captured.err
 
 
+def test_bound_report_preserves_author_and_thread_to_rpc(monkeypatch, tmp_path):
+    from agent_orch import wsclient
+
+    thread = "thr-" + "a" * 32
+    calls = []
+
+    async def rpc(config, payload, **kwargs):
+        calls.append((payload, kwargs["from_stream_id"]))
+        return {"type": "asset.publish.ok", "asset": {"asset_id": "a"}}
+
+    monkeypatch.setattr(cli, "load_config", lambda: object())
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _: "hostb:codex-a")
+    monkeypatch.setattr(wsclient, "_one_shot_rpc", rpc)
+    parser = cli.build_parser()
+    publish = ["asset", "publish", "--title", "Review", "--type", "report",
+               "--content-file", str(_report_file(tmp_path)), "--thread-id", thread]
+    assert cli.asset(parser.parse_args(publish)) == 0
+    payload, sender = calls[0]
+    assert sender == payload["producer"] == payload["stream_id"] == "hostb:codex-a"
+    assert payload["thread_id"] == thread
+    assert cli.asset(parser.parse_args(publish + ["--session", "hostb:other"])) == 2
+    assert cli.asset(parser.parse_args(publish + ["--type", "dashboard-catalog"])) == 2
+    assert cli.asset(parser.parse_args(["asset", "list", "--thread-id", thread])) == 2
+    assert len(calls) == 1
+
+
 def test_asset_cli_publishes_default_session(monkeypatch, tmp_path, capsys):
     calls = []
 
@@ -275,6 +301,7 @@ def test_asset_cli_publishes_default_session(monkeypatch, tmp_path, capsys):
 
     assert calls[0][1]["stream_id"] == "hostb:codex-a"
     assert calls[0][1]["asset_id"] == "asset-1"
+    assert "thread_id" not in calls[0][1]
     assert calls[0][2] == 1.0
     assert json.loads(capsys.readouterr().out)["type"] == "asset.publish.ok"
 

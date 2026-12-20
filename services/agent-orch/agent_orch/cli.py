@@ -311,6 +311,12 @@ def _ttl_arg(value: str) -> int:
     return ttl
 
 
+def _thread_id_arg(value: str) -> str:
+    if not re.fullmatch(r"thr-[0-9a-f]{32}", value):
+        raise argparse.ArgumentTypeError("expected a thread ID (thr- and 32 lowercase hex digits)")
+    return value
+
+
 def _spec_id_arg(value: str) -> str:
     if "\x00" in value or value.count("__") != 1 or not SPEC_ID_RE.fullmatch(value):
         raise argparse.ArgumentTypeError("spec_id must match <repo>__<topic> using only letters, digits, underscore, and dash")
@@ -3248,6 +3254,8 @@ def prompt_ask(args: argparse.Namespace) -> int:
         envelope = _prompt_envelope_from_args(args)
         payload = {"type": "prompt.ask", "envelope": envelope,
                    "actions": prompt_protocol.notification_actions(envelope), "severity": "info"}
+        if getattr(args, "thread_id", None) is not None:
+            payload["thread_id"] = args.thread_id
         config = load_config()
         timeout = float(getattr(args, "timeout", 30.0) or 30.0)
         deadline = time.monotonic() + timeout
@@ -3338,6 +3346,13 @@ def prompt_ask(args: argparse.Namespace) -> int:
             print("agent-orch prompt ask: the daemon could not be reached; the secret card was not asked",
                   file=sys.stderr)
             return 1
+        if getattr(args, "thread_id", None) is not None:
+            # A lost acknowledgement must not create a second, unbound question.
+            response, exit_code, _ = _direct_rpc_transport_error("prompt", None, exc)
+            if envelope:
+                response["question_id"] = envelope["question_id"]
+            _print_response(response)
+            return exit_code
         envelope = prompt_protocol.without_card(envelope) if envelope else _prompt_envelope_from_args(args, with_card=False)
         response, _exit_code, message = _direct_rpc_transport_error("prompt", None, exc)
         fallback = prompt_protocol.fallback_response(envelope, error_code=str(response.get("error_code") or response.get("error") or "daemon_unreachable"), message=message)
@@ -3674,6 +3689,9 @@ def _asset_publish_payload_from_args(
     except OSError as exc:
         raise ValueError(f"--content-file is unreadable: {exc}") from exc
     content_type = str(getattr(args, "content_type", "") or "")
+    thread_id = getattr(args, "thread_id", None)
+    if thread_id is not None and (content_type != "report" or session_stream_id != caller_stream_id):
+        raise ValueError("--thread-id requires a report published by the current seat")
     body = validate_asset_payload(content_type, raw_body)
     payload: dict[str, object] = {
         "type": "asset.publish",
@@ -3691,6 +3709,8 @@ def _asset_publish_payload_from_args(
     spec_id = getattr(args, "spec_id", None)
     if spec_id:
         payload["spec_id"] = str(spec_id)
+    if thread_id is not None:
+        payload["thread_id"] = thread_id
     return payload
 
 
@@ -3800,6 +3820,8 @@ def asset(args: argparse.Namespace) -> int:
     timeout = float(getattr(args, "timeout", 30.0) or 30.0)
     command = getattr(args, "asset_command", None) or "publish"
     try:
+        if command != "publish" and getattr(args, "thread_id", None) is not None:
+            raise ValueError("--thread-id is only available for asset publish")
         config = load_config()
         caller_stream_id = discover_leader_stream_id_short(config)
         if command == "health":
@@ -7449,6 +7471,7 @@ def build_parser() -> argparse.ArgumentParser:
     prompt_ask_parser.add_argument("--body", required=True)
     prompt_ask_parser.add_argument("--context")
     prompt_ask_parser.add_argument("--question-id")
+    prompt_ask_parser.add_argument("--thread-id", type=_thread_id_arg, help="Bind this question to the public thread you lead")
     prompt_ask_parser.add_argument("--spec-id", type=_spec_id_arg)
     prompt_ask_parser.add_argument("--from", dest="from_stream_id")
     prompt_ask_parser.add_argument("--provider")
@@ -7648,6 +7671,7 @@ def build_parser() -> argparse.ArgumentParser:
     asset_parser.add_argument("--session")
     asset_parser.add_argument("--spec-id", type=_spec_id_arg)
     asset_parser.add_argument("--asset-id")
+    asset_parser.add_argument("--thread-id", type=_thread_id_arg, help="Bind a published report to the public thread you lead")
     asset_parser.add_argument("--unresolved", action="store_true")
     asset_parser.add_argument("--note")
     asset_parser.add_argument("--text")

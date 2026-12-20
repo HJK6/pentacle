@@ -265,6 +265,48 @@ def test_prompt_ask_prints_fallback_json_and_inline_block(monkeypatch, capsys):
     assert "inline fallback only" in captured.err
 
 
+@pytest.mark.parametrize("outcome", ["ok", "refused", "offline"])
+def test_thread_question_reaches_rpc_without_an_unbound_fallback(monkeypatch, capsys, outcome):
+    from agent_orch import wsclient
+
+    thread = "thr-" + "a" * 32
+    producer = "hostb:codex-a"
+    monkeypatch.setenv("PENTACLE_STREAM_ID", producer)
+    monkeypatch.setattr(cli, "load_config", lambda: object())
+    calls = []
+
+    async def rpc(config, payload, **kwargs):
+        calls.append((payload, kwargs["from_stream_id"]))
+        if outcome == "offline":
+            raise ConnectionError("unavailable")
+        if outcome == "refused":
+            return {"type": "prompt.error", "error_code": "thread_assets_disabled"}
+        return {"type": "prompt.ask.ok", "question": {"question_id": "q-1", "state": "open"}}
+
+    monkeypatch.setattr(wsclient, "_one_shot_rpc", rpc)
+    args = cli.build_parser().parse_args([
+        "prompt", "ask", "--thread-id", thread, "--question-id", "q-1",
+        "--title", "Choose", "--body", "Pick one", "--option", "Proceed=proceed",
+    ])
+    result = cli.prompt_ask(args)
+    assert len(calls) == 1
+    payload, sender = calls[0]
+    assert sender == producer == payload["envelope"]["producer_stream_id"]
+    assert payload["thread_id"] == thread and "thread_id" not in payload["envelope"]
+    assert (result == 0) == (outcome == "ok")
+    response = json.loads(capsys.readouterr().out)
+    assert "inline_prompt" not in response
+    if outcome == "offline":
+        assert response["question_id"] == "q-1"
+
+
+@pytest.mark.parametrize("verb", [["prompt", "ask", "--title", "Choose", "--body", "Why"], ["asset", "publish"]])
+def test_explicit_invalid_thread_is_never_treated_as_unbound(verb):
+    with pytest.raises(SystemExit) as exc:
+        cli.build_parser().parse_args([*verb, "--thread-id", ""])
+    assert exc.value.code == 2
+
+
 def test_prompt_ask_publishes_to_daemon(monkeypatch, capsys):
     monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "hostb:codex-a")
     monkeypatch.setattr(cli, "load_config", lambda: object())
@@ -305,6 +347,7 @@ def test_prompt_ask_publishes_to_daemon(monkeypatch, capsys):
     response = json.loads(capsys.readouterr().out)
     assert response["type"] == "prompt.ask.ok"
     assert seen["payload"]["type"] == "prompt.ask"
+    assert "thread_id" not in seen["payload"]
     assert seen["payload"]["actions"][0]["value"]["answer"] == "proceed"
     assert seen["timeout"] == 5.0
 
