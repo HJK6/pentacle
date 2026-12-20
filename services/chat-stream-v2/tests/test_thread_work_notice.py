@@ -14,23 +14,6 @@ pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 BODY = "Never copy this operator body into a tell."
 
 
-@pytest.fixture(autouse=True)
-def assignment_contract(monkeypatch):
-    # The assignment accessor is integrated separately. Exercise its actual
-    # implementation whenever present, otherwise project the same immutable event.
-    import thread_leads
-
-    if not hasattr(thread_leads, "current_assignment"):
-        def current(conn, thread_id):
-            lead = thread_leads.current_lead(conn, thread_id)
-            if lead:
-                sequence = conn.execute("""SELECT max(sequence) FROM v2_thread_events
-                    WHERE thread_id=? AND operation='lead_set'""", (thread_id,)).fetchone()[0]
-                return dict(lead, assignment_sequence=sequence)
-
-        monkeypatch.setattr(thread_leads, "current_assignment", current, raising=False)
-
-
 async def setup(h, lead=SEAT_B):
     ledger, _ = await prepare(h)
     h.composite.thread_ledger = ledger
@@ -89,6 +72,24 @@ def test_registered_work_wakes_only_current_assignment_by_reference(tmp_path, mo
         assert h.inputs_at(SEAT_B) == 1
         assert BODY not in str(h.tmux.inputs)
         assert await pending(h) == ["first"]
+
+        # Use the emitted reference for the real read and final. Neither the
+        # next sweep nor a replacement should wake an already answered request.
+        thread, key, flag, sequence, output = notice["body"].split("thread read ")[1].split()[:5]
+        assert (flag, output) == ("--assignment-sequence", "--json")
+        seat = dict(token_verified=True, stream_id=SEAT_B, session_generation=h.gen[SEAT_B])
+        ref = dict(thread_id=thread, original_request_id=key, assignment_sequence=int(sequence))
+        view = await rpc(h, "thread.read.v2", seat, request_id="read", **ref)
+        assert view["input"] == BODY
+        answer = await rpc(h, "thread.answer.v2", seat, request_id="answer", **ref,
+                           dispatch_id=view["dispatch_id"], state="final", message="Done")
+        assert answer["state"] == "answered"
+        assert await pending(h) == []
+        await bind(h, SENDER)
+        await return_due(h.composite)
+        await drain(h)
+        assert not h.inputs_at(SENDER)
+        assert len(await notices(h)) == 1
 
     _run(tmp_path, journey, front_desk=True)
 
