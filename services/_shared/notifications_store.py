@@ -1436,6 +1436,20 @@ class NotificationStore(ErrorNotificationMixin):
             self._require_open()
             return self._get_agent_question_locked(question_id)
 
+    def bound_report_review_exists(self, origin, publisher, asset_id, revision, *, include_open=False):
+        """Check a single publication without loading other questions or their answers."""
+        with self._lock:
+            self._require_open()
+            return self._conn.execute("""
+                SELECT 1 FROM agent_questions WHERE origin_thread_id=?
+                  AND (state IN ('answered','consumed') OR (? AND state='open'))
+                  AND json_extract(envelope,'$.card.kind')='review'
+                  AND json_extract(envelope,'$.card.subkind')='report'
+                  AND json_extract(envelope,'$.card.report.stream_id')=?
+                  AND json_extract(envelope,'$.card.report.asset_id')=?
+                  AND json_extract(envelope,'$.card.report.revision')=? LIMIT 1""",
+                (origin, include_open, publisher, asset_id, revision)).fetchone() is not None
+
     def get_agent_question_for_notification(self, notification_id: str) -> dict | None:
         with self._lock:
             self._require_open()

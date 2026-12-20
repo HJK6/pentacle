@@ -354,6 +354,8 @@ class Review:
             if row["sent_revision"] is None:
                 raise ReviewError("comment_unsent")
             resolved = msg.get("resolved", True)
+            if self.record.get("origin_thread_id") and not operator and (row["resolved"] or resolved is not True):
+                raise ReviewError("comment_already_resolved")
             if not isinstance(resolved, bool):
                 raise ReviewError("asset_invalid", message="resolved must be boolean")
             self.conn.execute("""UPDATE asset_comments SET resolved=?, resolved_by=?, resolved_at=?,
@@ -392,6 +394,9 @@ class Review:
                        question_id=question["question_id"], notification_id=question["notification_id"],
                        producer_stream_id=question["producer_stream_id"],
                        producer_session_generation=question["producer_session_generation"], unresolved=count)
+        if self.record.get("origin_thread_id"):
+            receipt.update(origin_thread_id=self.record["origin_thread_id"],
+                           author_generation=self.record["author_generation"])
         self.conn.execute("""INSERT INTO report_submits
                           (submit_id,stream_id,asset_id,revision,question_id,receipt,delivery)
                           VALUES (?,?,?,?,?,?,'pending')""",

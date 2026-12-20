@@ -420,7 +420,11 @@ class AssetStore:
                 raise review.ReviewError("report_stale")
             if actor == "operator":
                 review.check_revision(current, msg)
-            state = review.Review(self._conn, current, review.document(current))
+            doc = review.document(current)
+            if not doc and current.get("origin_thread_id") and actor != "operator":
+                # A submitted V1 comment has the same author, parent and resolution rules.
+                return review.Review(self._conn, current, json.loads(current["body"])).comment(msg, actor, _iso_now())
+            state = review.Review(self._conn, current, doc)
             if msg["type"] == "asset.review.submit":
                 return state.submit(msg, question)
             if msg["type"] == "asset.section.accept":
@@ -430,15 +434,51 @@ class AssetStore:
             state.save()
             return result
 
+    def submit_bound_review(self, record, status):
+        """Commit one standalone schema-1 decision and its existing outbox receipt together."""
+        if status not in {"approved", "changes_requested"}:
+            raise InvalidAsset("review requires approved or changes_requested")
+        key = review.row_key(record)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._get_locked(*key)
+            if (not current or not current.get("origin_thread_id") or review.document(current)
+                    or any(current[k] != record[k] for k in ("origin_thread_id", "author_generation", "revision"))):
+                raise review.ReviewError("report_stale")
+            if current["review_status"] != "pending_review":
+                raise review.ReviewError("report_already_reviewed")
+            self._conn.execute(f"UPDATE assets SET review_status=?, updated_at=? WHERE {review.SCOPE}",
+                               (status, _iso_now(), *key))
+            count = 0
+            if status == "changes_requested":
+                count = self._conn.execute(f"""UPDATE asset_comments SET sent_revision=?
+                    WHERE {review.SCOPE} AND resolved=0""", (record["revision"], *key)).rowcount
+            result = dict(submit_id=str(uuid.uuid4()), revision=record["revision"], outcome=status, left=0)
+            receipt = dict(result=result, stream_id=record["stream_id"], asset_id=record["asset_id"],
+                           origin_thread_id=record["origin_thread_id"], author_generation=record["author_generation"],
+                           standalone=True, unresolved=count)
+            self._conn.execute("""INSERT INTO report_submits
+                (submit_id,stream_id,asset_id,revision,receipt,delivery) VALUES (?,?,?,?,?,'pending')""",
+                (result["submit_id"], record["stream_id"], key[2], record["revision"], json.dumps(receipt)))
+            return self._get_locked(*key), receipt
+
     def submit_replay(self, msg):
         with self._lock:
             row = self._conn.execute("SELECT * FROM report_submits WHERE submit_id=?", (msg["submit_id"],)).fetchone()
             if row is None:
                 return None
-            if (type(msg.get("expected_revision")) is not int or msg["expected_revision"] != row["revision"]
+            if (row["question_id"] is None or type(msg.get("expected_revision")) is not int
+                    or msg["expected_revision"] != row["revision"]
                     or any(msg.get(k) != row[k] for k in ("stream_id", "asset_id", "question_id"))):
                 raise review.ReviewError("submit_id_conflict")
-            return json.loads(row["receipt"])["result"]
+            return json.loads(row["receipt"])
+
+    def pending_submit(self, submit_id):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT receipt FROM report_submits WHERE submit_id=? AND delivery='pending'",
+                (submit_id,)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def pending_submits(self, record=None):
         sql = "SELECT receipt FROM report_submits WHERE delivery='pending'"
