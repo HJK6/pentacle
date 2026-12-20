@@ -1082,6 +1082,31 @@ try {
     return this.sendCommand(payload, 'work_lanes.show', { rawResponse: true, timeoutMs: 120000 });
   }
 
+  // Read methods only. The web bridge must independently establish a verified
+  // principal boundary before exposing these replies to a viewer.
+  threadList() {
+    return this.sendCommand({ type: 'thread_ledger.thread.list', include_context: true, overview: true },
+      'thread_ledger.thread.list', { rawResponse: true });
+  }
+
+  threadShow(threadId) {
+    if (typeof threadId !== 'string' || !threadId) throw new TypeError('threadId is required');
+    return this.sendCommand({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true },
+      'thread_ledger.thread.show', { rawResponse: true });
+  }
+
+  threadTimeline(threadId, afterKey) {
+    if (typeof threadId !== 'string' || !threadId) throw new TypeError('threadId is required');
+    const payload = { type: 'thread_ledger.timeline', thread: threadId, full: true };
+    if (afterKey != null) {
+      if (!Array.isArray(afterKey) || afterKey.length !== 4 || afterKey.some(part => typeof part !== 'string')) {
+        throw new TypeError('invalid thread timeline cursor');
+      }
+      payload.after_key = afterKey.slice();
+    }
+    return this.sendCommand(payload, 'thread_ledger.timeline', { rawResponse: true });
+  }
+
   _mergeStreamEvents(events) {
     if (!Array.isArray(events) || events.length === 0) return 0;
     const seen = new Set();

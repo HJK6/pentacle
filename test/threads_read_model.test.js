@@ -1,0 +1,56 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
+const { readThreadList, readThreadContext, readTimelinePage } = require('../renderer/next/threads_read_model');
+
+test('list preserves projected destination, state, activity and missing lane context', () => {
+  const rows = readThreadList(wire.list);
+  assert.equal(rows[0].id, wire.list.threads[0].thread_id);
+  assert.equal(rows[1].canonicalThreadId, rows[0].id);
+  assert.equal(rows[1].mergedInto, rows[0].id);
+  assert.equal(rows[1].threadState, 'finished');
+  assert.equal(rows[0].waiting, false);
+  assert.equal(rows[0].lastVisibleAt, '2026-12-20T03:00:06Z');
+  assert.equal(rows[0].laneState, 'none');
+  assert.ok(rows.every(row => !Object.hasOwn(row, 'appendTarget')));
+  const redacted = structuredClone(wire.list); delete redacted.threads[0].filing;
+  assert.equal(readThreadList(redacted)[0].laneState, 'unknown');
+});
+
+test('filing lane resolves only from current authorized inventory', () => {
+  const list = structuredClone(wire.list); list.threads[0].filing.home_lane = 'lane-a';
+  const inventory = { lanes: [{ lane_id: 'lane-a', title: 'Home' }] };
+  assert.deepEqual([readThreadList(list, { inventory, inventoryCurrent: true })[0].lane,
+    readThreadList(list, { inventory, inventoryCurrent: true })[0].laneState], ['Home', 'known']);
+  for (const options of [{ inventory, inventoryCurrent: false }, { inventory: { lanes: [] }, inventoryCurrent: true }]) {
+    const result = readThreadList(list, options)[0];
+    assert.equal(result.laneState, 'unknown'); assert.equal(result.homeLaneId, 'lane-a');
+    assert.notEqual(result.lane, 'No lane');
+  }
+});
+
+test('writable target requires a fresh show with v1 capability for the selected thread', () => {
+  const id = wire.show.thread_id;
+  assert.equal(readThreadContext(wire.show, id).appendTarget, null);
+  assert.deepEqual(readThreadContext(wire.show, id, { fresh: true }).appendTarget, wire.show.append_target);
+  assert.equal(readThreadContext(wire.stale_show, id, { fresh: true }).appendTarget, null);
+  assert.equal(readThreadContext({ ...wire.show, append_protocol: undefined }, id, { fresh: true }).appendTarget, null);
+  assert.equal(readThreadContext({ ...wire.show, merged_into: 'other', canonical_thread_id: 'other' }, id, { fresh: true }).appendTarget, null);
+  assert.throws(() => readThreadContext(wire.show, 'other', { fresh: true }), /Invalid/);
+});
+
+test('timeline keeps full body, author, pointer, attribution and opaque continuation', () => {
+  const page = readTimelinePage(wire.timeline);
+  assert.equal(page.entries.length, 6);
+  assert.equal(page.entries[0].text, 'Both checks passed.\nReady.');
+  assert.equal(page.entries[0].author, wire.timeline.entries[0].author);
+  assert.deepEqual(page.entries[0].pointer, wire.timeline.entries[0].pointer);
+  assert.equal(page.entries[0].requestId, wire.timeline.entries[0].request_id);
+  assert.equal(page.entries[2].kind, 'event');
+  assert.equal(page.entries[3].sourceMissing, true);
+  assert.equal(page.entries[3].author, 'unknown');
+  assert.equal(page.entries[3].preview, true);
+  assert.deepEqual(page.nextKey, wire.timeline.next_key);
+  assert.throws(() => readTimelinePage({ ...wire.timeline, next_key: ['bad'] }), /cursor/);
+});

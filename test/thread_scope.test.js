@@ -1,0 +1,100 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const { approvedPrivateProfile, readThreadScope, createThreadScopeAuthority, createThreadScopeHandler, runScopedThreadOperation } = require('../server/thread_scope');
+const { createWsBridge } = require('../server/ws_bridge');
+
+test('profile admission requires canonical explicit config outside an unambiguous release container', t => {
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'thread-profile-test-')));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const root = path.join(temp, 'releases', `${'a'.repeat(40)}-web`, 'app');
+  const sibling = path.join(temp, 'releases', `${'b'.repeat(40)}-web`, 'app');
+  const privateDir = path.join(temp, 'private');
+  fs.mkdirSync(root, { recursive: true }); fs.mkdirSync(sibling, { recursive: true }); fs.mkdirSync(privateDir);
+  const profile = path.join(privateDir, 'profile.js'), inApp = path.join(root, 'profile.js'), inSibling = path.join(sibling, 'profile.js');
+  for (const file of [profile, inApp, inSibling]) fs.writeFileSync(file, '');
+  const check = (configuredPath, selectedPath = configuredPath, appRoot = root) => approvedPrivateProfile({ configuredPath, selectedPath, appRoot });
+  assert.equal(check(profile), true); assert.equal(check(inApp), false); assert.equal(check(inSibling), false);
+  assert.equal(check(profile, null), false); assert.equal(check(profile, profile, privateDir), false);
+  const alias = path.join(privateDir, 'alias.js'); fs.symlinkSync(profile, alias); assert.equal(check(alias), false);
+  assert.equal(check(path.relative(process.cwd(), profile)), false);
+});
+
+test('private scope reader accepts only a bounded owner-only, exact operator binding', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thread-scope-test-')); fs.chmodSync(dir, 0o700);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const profilePath = path.join(dir, 'profile.json'), file = path.join(dir, 'thread-storage-scope.v1.json');
+  fs.writeFileSync(profilePath, '{}');
+  const args = { profilePath, operatorLogin: 'operator', allowLogins: ['operator'], isPrivateProfile: () => true };
+  const write = value => { fs.writeFileSync(file, value, { mode: 0o600 }); fs.chmodSync(file, 0o600); };
+  const valid = { version: 1, operator_login: 'operator', namespace: 'a'.repeat(64) };
+  write(JSON.stringify(valid)); assert.equal(readThreadScope(args), valid.namespace);
+  assert.equal(readThreadScope({ ...args, isPrivateProfile: () => false }), null);
+  assert.equal(readThreadScope({ ...args, allowLogins: ['operator', 'other'] }), null);
+  assert.equal(readThreadScope({ ...args, operatorLogin: 'other' }), null);
+  for (const value of [ { ...valid, version: 2 }, { ...valid, operator_login: 'other' },
+    { ...valid, namespace: 'A'.repeat(64) }, { ...valid, extra: true } ]) {
+    write(JSON.stringify(value)); assert.equal(readThreadScope(args), null);
+  }
+  write('{"version":1,"version":1,"operator_login":"operator","namespace":"' + 'a'.repeat(64) + '"}');
+  assert.equal(readThreadScope(args), null);
+  write('x'.repeat(513)); assert.equal(readThreadScope(args), null);
+  write(JSON.stringify(valid)); fs.chmodSync(file, 0o644); assert.equal(readThreadScope(args), null);
+  fs.chmodSync(file, 0o600); fs.chmodSync(dir, 0o755); assert.equal(readThreadScope(args), null);
+  fs.chmodSync(dir, 0o700); fs.unlinkSync(file); fs.symlinkSync(profilePath, file); assert.equal(readThreadScope(args), null);
+});
+
+test('scope is returned only to the requesting socket and not after it is removed', async () => {
+  const namespace = 'a'.repeat(64), table = {}, viewers = new WeakMap();
+  const bridge = createWsBridge({ table, logger: { warn() {} }, authorizeScopedResponse: () => true });
+  const socket = () => ({ frames: [], send(data) { this.frames.push(JSON.parse(data)); } });
+  const a = socket(), b = socket(), senderA = bridge.addSocket(a), senderB = bridge.addSocket(b), operator = {};
+  viewers.set(senderA, operator); viewers.set(senderB, {});
+  const scopeHandler = createThreadScopeHandler({ identityAuth: true, viewerForSender: sender => viewers.get(sender),
+    isOperator: viewer => viewer === operator, isAuthorizedSender: sender => bridge.isAuthorizedSender(sender), readScope: () => namespace });
+  table['thread-scope:get'] = { mode: 'invoke', handler: scopeHandler };
+  await bridge.handleMessage(a, JSON.stringify({ id: 1, method: 'thread-scope:get' }));
+  assert.deepEqual(a.frames, [{ id: 1, ok: true, result: { namespace } }]); assert.deepEqual(b.frames, []);
+  await bridge.handleMessage(b, JSON.stringify({ id: 2, method: 'thread-scope:get' }));
+  assert.deepEqual(b.frames, [{ id: 2, ok: true, result: null }]);
+  let release; table['thread-scope:get'].handler = async event => { const value = scopeHandler(event); await new Promise(resolve => { release = resolve; }); return value; };
+  const waiting = bridge.handleMessage(a, JSON.stringify({ id: 3, method: 'thread-scope:get' }));
+  bridge.removeSocket(a); release(); await waiting;
+  assert.equal(a.frames.length, 1);
+});
+
+test('scope response is direct, operator-only and requires the current authorized sender', () => {
+  const sender = {}, viewer = {}, namespace = 'a'.repeat(64); let authorized = true, identityAuth = true, operator = true;
+  const make = () => createThreadScopeHandler({ identityAuth, viewerForSender: candidate => candidate === sender ? viewer : null,
+    isOperator: candidate => operator && candidate === viewer, isAuthorizedSender: candidate => authorized && candidate === sender,
+    readScope: () => namespace });
+  assert.deepEqual(make()({ sender }), { namespace });
+  assert.equal(make()({ sender: {} }), null);
+  authorized = false; assert.equal(make()({ sender }), null); authorized = true;
+  operator = false; assert.equal(make()({ sender }), null); operator = true;
+  identityAuth = false; assert.equal(make()({ sender }), null);
+  identityAuth = true;
+  const stale = createThreadScopeHandler({ identityAuth, viewerForSender: () => viewer, isOperator: () => true,
+    isAuthorizedSender: () => authorized, readScope: () => { authorized = false; return namespace; } });
+  assert.equal(stale({ sender }), null);
+});
+
+test('removal or rotation on an open sender suppresses in-flight scoped results and invalidates the old namespace', async () => {
+  const sender = {}, first = 'a'.repeat(64), second = 'b'.repeat(64); let current = first, release, entered;
+  const authority = createThreadScopeAuthority({ identityAuth: true, viewerForSender: () => ({}), isOperator: () => true,
+    isAuthorizedSender: candidate => candidate === sender, readScope: () => current });
+  assert.deepEqual(authority.get({ sender }), { namespace: first });
+  const ready = new Promise(resolve => { entered = resolve; });
+  const pending = runScopedThreadOperation({ authority, sender, namespace: first, operation: async () => {
+    entered(); await new Promise(resolve => { release = resolve; }); return 'private result';
+  } });
+  await ready; current = null; release(); await assert.rejects(pending, /scope unavailable/);
+  assert.equal(authority.isCurrent(sender, first), false);
+  current = second; assert.equal(authority.isCurrent(sender, first), false);
+  assert.deepEqual(authority.get({ sender }), { namespace: second });
+  assert.equal(authority.isCurrent(sender, first), false); assert.equal(authority.isCurrent(sender, second), true);
+  await assert.rejects(runScopedThreadOperation({ authority, sender, namespace: second, operation: async () => {
+    current = null; throw new Error('private daemon detail');
+  } }), error => error.message === 'Thread scope unavailable');
+});

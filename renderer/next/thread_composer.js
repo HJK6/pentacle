@@ -1,0 +1,206 @@
+'use strict';
+
+// Thread-only composition, mounted only after an authenticated scope is acquired.
+const { mountComposer } = require('./composer');
+
+async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, makeIntent, getShow, isCurrent, isCurrentRead = isCurrent,
+  onReply = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView }) {
+  if (!thread?.id || !outbox || !draftQueue || !actions || typeof makeIntent !== 'function' || typeof getShow !== 'function'
+      || typeof isCurrent !== 'function' || typeof isCurrentRead !== 'function' || typeof acquirePreparation !== 'function') throw new TypeError('Thread composer dependencies required');
+  const draft = await draftQueue.load(thread.id, outbox);
+  const restored = await actions.restore(thread.id);
+  if (isCurrentRead() !== true) throw new Error('Thread scope unavailable');
+  const drafts = new Map([[`thread:${thread.id}`, { text: draft.text ?? '', attachments: [], version: 0 }]]);
+  const composer = mountComposer({ host, streamId: '', draftKey: `thread:${thread.id}`, drafts, draftOnly: true,
+    placeholder: `Message ${thread.title}`, env, cc: {}, chatStore: { sendTurn() { throw new Error('Generic send unavailable'); } } });
+  const input = host.querySelector('[data-next-message]');
+  const send = host.ownerDocument.createElement('button'); send.type = 'button'; send.textContent = 'Send';
+  const status = host.ownerDocument.createElement('span'); status.setAttribute('aria-live', 'polite');
+  const recovery = host.ownerDocument.createElement('div'); recovery.setAttribute('aria-label', 'Pending thread inputs');
+  recovery.className = 'thread-recovery';
+  const saveAgain = host.ownerDocument.createElement('button'); saveAgain.type = 'button'; saveAgain.textContent = 'Save draft';
+  host.append(send, status, saveAgain, recovery);
+  let pending = Promise.resolve(), disposed = false, sending = false, storageFailed = draft.failed === true;
+  let draftVersion = 0, attemptedVersion = -1, sendGeneration = 0, intentError = '', resumedIntent = null;
+  const savedVersions = new Map();
+  const turnStates = new Map(restored.map(item => [item.intent.request_id, item.state]));
+  let statusChecks = new Map(), recoveryRevision = 0;
+  if (draft.version > 0) savedVersions.set(0, draft.version);
+  function announce() {
+    if (storageFailed) { status.textContent = 'Draft could not be saved.'; return; }
+    if (intentError) { status.textContent = intentError; return; }
+    const states = [...turnStates.values()];
+    if (states.some(value => value === 'unresolved')) status.textContent = 'Delivery unresolved.';
+    else if (states.some(value => value === 'pending')) status.textContent = 'Pending.';
+    else if (states.some(value => value === 'admitted')) status.textContent = 'Admitted.';
+    else if (states.some(value => value === 'delivered')) status.textContent = 'Delivered.';
+    else if (states.some(value => value === 'not_delivered')) status.textContent = 'Not delivered.';
+    else if (states.some(value => value === 'failed_after_delivery')) status.textContent = 'Delivery failed after admission.';
+    else if (states.some(value => value === 'refused_stale_lead')) status.textContent = 'Not sent: thread lead changed.';
+    else if (states.some(value => value === 'answered')) status.textContent = 'Answered.';
+    else if (states.some(value => value === 'unstarted')) status.textContent = 'Unsent draft.';
+    else status.textContent = '';
+  }
+  if (restored.some(item => ['pending', 'admitted', 'delivered'].includes(item.state))) status.textContent = 'Pending.';
+  const usable = () => !disposed && isCurrent() === true;
+  const readable = () => !disposed && isCurrentRead() === true;
+  async function refreshRecovery() {
+    const ticket = ++recoveryRevision;
+    const saved = await actions.restore(thread.id);
+    if (readable() && ticket === recoveryRevision) renderRecovery(saved, true);
+  }
+  function renderRecovery(items, refresh = false) {
+    const rowRevision = ++recoveryRevision;
+    recovery.replaceChildren(); statusChecks = new Map();
+    const hasSuccessor = new Set(items.map(item => item.intent.retry_of).filter(Boolean));
+    for (const item of items) {
+      if (hasSuccessor.has(item.intent.request_id)) { turnStates.set(item.intent.request_id, 'superseded'); continue; }
+      const unstarted = item.started === false && item.state === 'pending';
+      turnStates.set(item.intent.request_id, unstarted ? 'unstarted' : item.state);
+      if (!['pending', 'admitted', 'delivered', 'failed_after_delivery', 'not_delivered', 'refused_stale_lead'].includes(item.state)) continue;
+      const row = host.ownerDocument.createElement('div'); row.className = 'thread-recovery-card'; row.dataset.threadRequestId = item.intent.request_id;
+      const copy = host.ownerDocument.createElement('div'); copy.className = 'thread-recovery-copy';
+      const inputText = host.ownerDocument.createElement('span'); inputText.textContent = item.intent.input;
+      const heading = host.ownerDocument.createElement('b'), detail = host.ownerDocument.createElement('span');
+      const action = host.ownerDocument.createElement('button'); action.type = 'button';
+      copy.append(inputText, heading, detail); row.append(copy, action); recovery.append(row);
+      let mode = unstarted ? 'resume' : 'check', proof = null;
+      function setState(state, unresolved = false) {
+        const labels = {
+          unstarted: ['Unsent draft', 'Saved on this device'], resumed: ['Draft restored', 'Unsent'],
+          pending: ['Pending', 'Delivery unknown'], admitted: ['Pending', 'Waiting for delivery'],
+          delivered: ['Delivered', 'Waiting for a reply'], not_delivered: ['Not delivered', `Original message · ${thread.title}`],
+          refused_stale_lead: ['Refused', 'Request declined'], failed_after_delivery: ['Failed after delivery', 'No reply received'],
+          answered: ['Settled', 'Reply received'],
+        };
+        const pair = labels[unresolved ? 'pending' : state] || labels.pending;
+        heading.textContent = pair[0]; detail.textContent = pair[1];
+        mode = state === 'unstarted' ? 'resume' : state === 'not_delivered' && !unresolved && proof && !hasSuccessor.has(item.intent.request_id)
+          ? 'retry' : ['refused_stale_lead', 'failed_after_delivery', 'answered', 'resumed'].includes(state) ? '' : 'check';
+        action.hidden = !mode; action.textContent = mode === 'resume' ? 'Resume' : mode === 'retry' ? 'Retry' : 'Check status';
+      }
+      setState(unstarted ? 'unstarted' : item.state);
+      const checkStatus = async () => {
+        if (!readable() || action.disabled || unstarted) return; action.disabled = true; proof = null;
+        try {
+          const result = await actions.reconcile(thread.id, item.intent.request_id);
+          if (!readable() || rowRevision !== recoveryRevision) return;
+          proof = result; const state = result.state.state, unresolved = result.response?.state === 'unknown';
+          turnStates.set(item.intent.request_id, unresolved ? 'unresolved' : state); announce(); setState(state, unresolved);
+          if (!unresolved && ['answered', 'not_delivered', 'failed_after_delivery'].includes(state)) statusChecks.delete(item.intent.request_id);
+          if (!unresolved && state === 'answered') { row.remove(); onReply(item.intent.request_id); }
+        } catch (_) { if (readable() && rowRevision === recoveryRevision) { turnStates.set(item.intent.request_id, 'unresolved'); announce(); setState('pending', true); } }
+        finally { if (readable()) action.disabled = false; }
+      };
+      const retryNow = async () => {
+        if (!usable() || !proof || sending) return; action.disabled = true; sending = true; update();
+        const generation = ++sendGeneration; let nextId = null, committed = false, release = () => {};
+        try {
+          release = await acquirePreparation();
+          const show = await getShow(thread.id); if (!usable()) throw new Error('Thread scope unavailable');
+          const next = makeIntent(thread.id, item.intent.input, show); nextId = next.request_id;
+          const result = await actions.retry({ threadId: thread.id, originalRequestId: item.intent.request_id, newRequestId: nextId,
+            statusRequestId: proof.statusRequestId, response: proof.response, show, fresh: true, confirmed: true,
+            onCommitted() { committed = true; turnStates.set(nextId, 'unstarted'); announce();
+              if (sendGeneration === generation) { sending = false; update(); } },
+            onStarted() { void refreshRecovery().catch(() => {}); }, onHandoff() { release(); } });
+          if (readable()) { turnStates.set(nextId, result.state); announce(); if (result.state === 'answered') onReply(nextId); }
+        } catch (_) { if (readable() && committed) { turnStates.set(nextId, 'unresolved'); announce(); } }
+        finally {
+          release();
+          if (nextId && readable()) { try { await refreshRecovery(); } catch (_) {} }
+          if (sendGeneration === generation) sending = false; if (readable()) { action.disabled = false; update(); }
+        }
+      };
+      action.addEventListener('click', () => {
+        if (mode === 'check') { void checkStatus(); return; }
+        if (mode === 'retry') { void retryNow(); return; }
+        if (mode !== 'resume' || !readable()) return;
+        if (input.value) { intentError = 'A newer draft is already open.'; announce(); return; }
+        resumedIntent = item.intent; composer.setText(item.intent.input); draftVersion++; attemptedVersion = -1;
+        intentError = ''; setState('resumed'); update();
+      });
+      if (!unstarted && ['pending', 'admitted', 'delivered'].includes(item.state)) statusChecks.set(item.intent.request_id, checkStatus);
+      if (refresh && !unstarted && mode === 'check') void checkStatus();
+    }
+    announce();
+  }
+  renderRecovery(restored, true);
+  const update = () => { send.disabled = !usable() || sending || attemptedVersion === draftVersion || storageFailed || !input.value.trim();
+    saveAgain.hidden = !storageFailed; saveAgain.disabled = !readable(); };
+  const saveCurrent = () => {
+    if (!readable()) { storageFailed = true; announce(); update(); return; }
+    const value = input.value, localVersion = draftVersion;
+    pending = draftQueue.save(thread.id, value);
+    pending.then(savedVersion => { savedVersions.set(localVersion, savedVersion);
+      if (localVersion === draftVersion) { storageFailed = false; if (!disposed) {
+        announce(); update();
+      } } },
+    () => { if (localVersion === draftVersion) { storageFailed = true; if (!disposed) { announce(); update(); } } });
+    update();
+  };
+  const changed = () => { resumedIntent = null; draftVersion++; intentError = ''; saveCurrent(); };
+  const clicked = async () => {
+    if (!usable() || sending || attemptedVersion === draftVersion || storageFailed || !input.value.trim()) return;
+    sending = true; intentError = ''; announce(); update();
+    const text = input.value, version = draftVersion, generation = ++sendGeneration;
+    let intent, committed = false, persisting = false, release = () => {};
+    try {
+      await pending;
+      if (!usable()) throw new Error('Thread scope unavailable');
+      release = await acquirePreparation();
+      if (!usable()) throw new Error('Thread scope unavailable');
+      const show = await getShow(thread.id);
+      if (!usable()) throw new Error('Thread scope unavailable');
+      const resumed = resumedIntent && resumedIntent.input === text ? resumedIntent : null;
+      intent = resumed || makeIntent(thread.id, text, show);
+      const callbacks = {
+        onBeforePersist() { persisting = true; },
+        onCommitted() {
+          committed = true; attemptedVersion = version; turnStates.set(intent.request_id, 'pending'); announce();
+          if (readable() && draftVersion === version) { composer.setText(''); draftVersion++; }
+          if (sendGeneration === generation) { sending = false; update(); }
+          void refreshRecovery().catch(() => {});
+        },
+        onStarted() { void refreshRecovery().catch(() => {}); },
+        onHandoff() { release(); },
+      };
+      const result = resumed
+        ? await actions.sendUnstarted({ threadId: thread.id, requestId: resumed.request_id, input: text, show, fresh: true,
+          draftVersion: savedVersions.get(version), confirmed: true, ...callbacks })
+        : await actions.send({ intent, show, fresh: true, draftVersion: savedVersions.get(version), confirmed: true, ...callbacks });
+      if (readable()) { turnStates.set(intent.request_id, result.state); announce(); }
+      if (result?.state === 'answered' && readable()) onReply(intent.request_id);
+    } catch (_) {
+      if (readable()) {
+        if (committed) turnStates.set(intent.request_id, 'unresolved');
+        else if (persisting) intentError = 'Could not save input. Try again.';
+        else intentError = 'Thread unavailable; reselect the thread.';
+        announce();
+      }
+    }
+    finally {
+      release();
+      if (committed && readable()) {
+        try {
+          await refreshRecovery();
+        } catch (_) { if (readable()) { turnStates.set(intent.request_id, 'unresolved'); announce(); } }
+      }
+      if (sendGeneration === generation) sending = false;
+      if (!disposed) update();
+    }
+  };
+  const keydown = event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault(); event.stopImmediatePropagation(); void clicked();
+    }
+  };
+  input.addEventListener('input', changed); input.addEventListener('keydown', keydown, true);
+  send.addEventListener('click', clicked); saveAgain.addEventListener('click', saveCurrent); update();
+  return { async dispose() { disposed = true; input.removeEventListener('input', changed); send.removeEventListener('click', clicked);
+    input.removeEventListener('keydown', keydown, true); saveAgain.removeEventListener('click', saveCurrent);
+    await composer.dispose(); await pending.catch(() => {});
+    send.remove(); status.remove(); saveAgain.remove(); recovery.remove(); }, flush: () => pending,
+  async refreshStatuses() { for (const check of [...statusChecks.values()]) { if (!readable()) return; await check(); } } };
+}
+module.exports = { mountThreadComposer };

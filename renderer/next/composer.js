@@ -120,6 +120,8 @@ function mountComposer({
   env = globalThis,
   recorder,
   recorderOptions,
+  draftOnly = false,
+  placeholder,
 } = {}) {
   if (!host?.ownerDocument) throw new TypeError('Composer host element is required.');
   if (!chatStore || typeof chatStore.sendTurn !== 'function') throw new TypeError('Shared chat store is required.');
@@ -160,6 +162,7 @@ function mountComposer({
   input.rows = 1;
   input.setAttribute('aria-label', 'Message');
   input.dataset.nextMessage = '';
+  if (placeholder) input.placeholder = String(placeholder);
   input.value = draft.text;
   const micButton = makeButton(document, 'next-composer-mic', 'Record voice message', 'nextMic');
   micButton.innerHTML = '<svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-4 0h8"/></svg>';
@@ -222,12 +225,15 @@ function mountComposer({
   function updateControls() {
     const hasText = !!input.value.trim();
     const hasAttachments = draft.attachments.length > 0;
-    sendButton.hidden = !(hasText || hasAttachments);
-    micButton.hidden = hasText || hasAttachments;
-    micButton.disabled = voicePhase === 'starting' || voicePhase === 'stopping'
+    attachButton.hidden = draftOnly;
+    attachButton.disabled = draftOnly;
+    fileInput.disabled = draftOnly;
+    sendButton.hidden = draftOnly || !(hasText || hasAttachments);
+    micButton.hidden = draftOnly || hasText || hasAttachments;
+    micButton.disabled = draftOnly || voicePhase === 'starting' || voicePhase === 'stopping'
       || voicePhase === 'sending' || voicePhase === 'cancelling'
       || !env.isSecureContext || typeof env.navigator?.mediaDevices?.getUserMedia !== 'function';
-    sendButton.disabled = sendPending;
+    sendButton.disabled = draftOnly || sendPending;
   }
 
   function setDraftText(value) {
@@ -276,6 +282,7 @@ function mountComposer({
   }
 
   async function addFiles(files) {
+    if (draftOnly) return;
     const selected = Array.from(files || []);
     if (!selected.length) return;
     const generation = ++attachmentGeneration;
@@ -347,6 +354,7 @@ function mountComposer({
   }
 
   async function sendText() {
+    if (draftOnly) return;
     const stream = currentStreamId();
     const literal = input.value;
     const attachments = draft.attachments.slice();
@@ -550,6 +558,7 @@ function mountComposer({
   }
 
   async function startVoice() {
+    if (draftOnly) return;
     if (disposed || ['starting', 'recording', 'stopping', 'sending', 'cancelling'].includes(voicePhase)) return;
     if (!env.isSecureContext || typeof env.navigator?.mediaDevices?.getUserMedia !== 'function') {
       setError('Microphone recording is unavailable in this browser.');
@@ -720,7 +729,7 @@ function mountComposer({
   });
   on(form, 'submit', event => { event.preventDefault(); void sendText(); });
   on(sendButton, 'click', () => { void sendText(); });
-  on(attachButton, 'click', () => fileInput.click());
+  on(attachButton, 'click', () => { if (!draftOnly) fileInput.click(); });
   on(fileInput, 'change', () => {
     const selected = fileInput.files;
     const generation = ++fileGeneration;
@@ -741,6 +750,8 @@ function mountComposer({
   return {
     element,
     focus() { input.focus(); },
+    // Update only this mounted editor; no synthetic input event or persistence.
+    setText(value) { input.value = String(value ?? ''); setDraftText(input.value); },
     cancelRecording,
     async dispose() {
       if (disposed) return;
