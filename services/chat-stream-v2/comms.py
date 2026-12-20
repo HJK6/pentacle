@@ -1835,7 +1835,9 @@ class Comms:
             delivery["front_desk_delivery"] = fact
         from outbound_notices import TRACKING_INPUT_TOKEN
         envelope = {"payload_digest": payload_digest(target, body), "reply": reply, "delivery": delivery}
-        if "_outcome_claim" in msg:
+        if callable(msg.get("_thread_work_check")):
+            await self.store.put_tell_delivery(tell_id, envelope, thread_work_check=msg["_thread_work_check"])
+        elif "_outcome_claim" in msg:
             await self.store.put_tell_delivery(tell_id, envelope, outcome_token=msg["_outcome_claim"])
         elif msg.get("_tracking_input_token") is TRACKING_INPUT_TOKEN:
             tracking_target = (target, msg["_notification_answer_generation"])

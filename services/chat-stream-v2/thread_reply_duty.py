@@ -12,6 +12,8 @@ INSTRUCTION = "You answer this message. Acknowledge or answer within 60 seconds 
 
 
 def initialize(conn):
+    import thread_work_notice
+    thread_work_notice.initialize(conn)
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_lead_returns (
         stream_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT NOT NULL,
         returned_at TEXT NOT NULL, reason TEXT NOT NULL, acknowledged INTEGER NOT NULL,
@@ -267,3 +269,5 @@ async def return_due(composite):
         f"SELECT d.message_id {_OPEN} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
     for message in messages:
         await ledger.write(lambda conn: _return_one(conn, ledger.store, stream, message))
+    from thread_work_notice import tick
+    await tick(ledger)
