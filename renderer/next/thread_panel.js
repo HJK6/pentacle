@@ -1,4 +1,5 @@
 'use strict';
+const { threadRecordAppend } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { mountThreads } = require('./threads');
 const { createFixtureReadAdapter } = require('./thread_read_session');
 const { openThreadIndexedStore } = require('./thread_indexed_store');
@@ -21,7 +22,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   }
   let disposed = false, view, session, lastShow = null, selectedReady = Promise.resolve(), activeComposer = null;
   let refreshTimer = null, refreshEpoch = 0;
-  let selectionLead = null, selectionObserved = false, selectionLocked = false, preparationTail = Promise.resolve();
+  let selectionLead = null, selectionRecord = false, selectionObserved = false, selectionLocked = false, preparationTail = Promise.resolve();
   function acquirePreparation() {
     const selected = boundary.current(), previous = preparationTail;
     let release; preparationTail = new Promise(resolve => { release = resolve; });
@@ -69,15 +70,17 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     try {
       if (payload.type === 'thread_ledger.thread.list') return await cc.threadList(namespace);
       if (payload.type === 'thread_ledger.thread.show') {
-        const selection = boundary.current(); const result = await cc.threadShow(namespace, payload.thread_id);
+        const selection = boundary.current(); const result = await cc.threadShow(namespace, payload.thread_id, 'composite_v2');
         const current = boundary.current();
         if (!disposed && current.threadId === payload.thread_id && current.selectionGeneration === selection.selectionGeneration) {
-          const eligible = boundary.applyShow(result), lead = boundary.current().lead;
+          const eligible = boundary.applyShow(result), { lead, record } = boundary.current();
           if (!selectionObserved) {
             selectionObserved = true;
-            if (eligible && lead) selectionLead = { ...lead }; else selectionLocked = true;
-          } else if (!eligible || !selectionLead || !lead || selectionLead.stream_id !== lead.stream_id
-            || selectionLead.generation !== lead.generation) selectionLocked = true;
+            selectionRecord = record;
+            if (lead) selectionLead = { ...lead };
+          }
+          if (!eligible || record !== selectionRecord || (!record && (!lead || !selectionLead
+            || selectionLead.stream_id !== lead.stream_id || selectionLead.generation !== lead.generation))) selectionLocked = true;
           lastShow = result;
         }
         return result;
@@ -114,34 +117,44 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       const readCurrent = boundary.captureRead();
       let writeCapability = null;
       try { if (!selectionLocked) writeCapability = boundary.capture(); } catch (_) {}
-      const originalLead = selectionLead && { ...selectionLead };
       const outbox = createThreadOutbox({ store: scopedStore, scope: namespace, clientId: 'web-profile' });
       const actions = createThreadActions({ outbox, isCurrent: intent => !selectionLocked && writeCapability?.isCurrent(intent) === true,
         captureWrite: () => { const captured = writeCapability; return intent => !selectionLocked && captured?.isCurrent(intent) === true; },
         isCurrentRead: readCurrent, allowDetachedReceipts: true, nextId: () => env.crypto.randomUUID(),
-        transport: (prefix, payload) => prefix === 'thread_ledger.thread.append.v1'
-          ? cc.threadAppend(namespace, payload)
-          : cc.threadStatus(namespace, payload.thread_id, payload.original_request_id, payload.request_id) });
+        online: () => env.navigator?.onLine !== false,
+        transport(prefix, payload) {
+          const { thread_id, original_request_id, request_id } = payload;
+          switch (prefix) {
+            case 'thread_ledger.thread.append.v1':
+            case 'thread_ledger.thread.append.v2': return cc.threadAppend(namespace, payload);
+            case 'thread_ledger.thread.append.status': return cc.threadStatus(namespace, thread_id, original_request_id, request_id);
+            case 'thread_ledger.thread.append.status.v2': return cc.threadStatusV2(namespace, thread_id, original_request_id, request_id);
+            case 'thread_ledger.thread.pending.v2': return cc.threadPending(namespace, thread_id, request_id, payload.after_key);
+            default: throw new Error('Unsupported thread command');
+          }
+        } });
       const selectedState = session.snapshot();
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
       const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env,
+        recordEnabled: selectionRecord,
+        pendingEnabled: selectionRecord || (selectedState.context && lastShow?.pending_protocol === 'composite_v2'),
         onReply: () => { void session.refreshLatest(); },
         isCurrent: () => !selectionLocked && writeCapability?.isCurrent() === true, isCurrentRead: readCurrent, acquirePreparation,
         getShow: async () => {
           if (!readCurrent() || selectionLocked) throw new Error('Thread unavailable');
           await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true });
           if (!readCurrent()) throw new Error('Thread unavailable');
-          const currentLead = boundary.current().lead;
-          if (selectionLocked || !originalLead || !currentLead || originalLead.stream_id !== currentLead.stream_id
-            || originalLead.generation !== currentLead.generation) {
-            writeCapability = null; throw new Error('Thread lead changed; reselect the thread');
+          if (selectionLocked) {
+            writeCapability = null; throw new Error('Thread destination changed. Reselect the thread.');
           }
           try { writeCapability = boundary.capture(); } catch (_) { writeCapability = null; }
           if (!writeCapability?.isCurrent() || !lastShow) throw new Error('Thread unavailable');
           return lastShow;
         },
-        makeIntent: (id, input, show) => ({ thread_id: id, request_id: env.crypto.randomUUID(), input,
-          expected_lead: { ...show.append_target } }) });
+        makeIntent: (id, input, show) => {
+          const intent = { thread_id: id, request_id: env.crypto.randomUUID(), input };
+          return selectionRecord ? threadRecordAppend(intent) : { ...intent, expected_lead: { ...show.append_target } };
+        } });
       if (closed || disposed || !readCurrent()) { actions.invalidate(); await mounted.dispose(); }
       else composer = { async dispose() { actions.invalidate(); await mounted.dispose(); },
         async refreshStatuses() { await mounted.refreshStatuses(); } };
@@ -154,7 +167,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
     onSelect(id) {
       stopRefresh();
-      selectionLead = null; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
+      selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
       boundary.select(id); lastShow = null;
       if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }
       const epoch = refreshEpoch;

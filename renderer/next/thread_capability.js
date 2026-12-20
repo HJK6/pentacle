@@ -8,21 +8,23 @@ function bindThreadCapability({ captured, current } = {}) {
   if (typeof current !== 'function' || !captured || captured.verified !== true
     || !present(captured.scope) || !present(captured.connectionGeneration)
     || !present(captured.threadId) || !present(captured.selectionGeneration)
-    || !present(captured.showRevision) || !present(captured.lead?.stream_id)
-    || !present(captured.lead?.generation)) throw new TypeError('Verified thread capability required');
+    || !present(captured.showRevision) || (captured.record !== true && (!present(captured.lead?.stream_id)
+    || !present(captured.lead?.generation)))) throw new TypeError('Verified thread capability required');
   const snapshot = { scope: captured.scope, connectionGeneration: captured.connectionGeneration,
     threadId: captured.threadId, selectionGeneration: captured.selectionGeneration, showRevision: captured.showRevision,
-    leadStream: captured.lead.stream_id, leadGeneration: captured.lead.generation };
+    record: captured.record === true, leadStream: captured.lead?.stream_id, leadGeneration: captured.lead?.generation };
   let active = true;
   function isCurrent(intent) {
     if (!active) return false;
     const value = current();
     return (intent === undefined || (intent.thread_id === snapshot.threadId
-      && intent.expected_lead?.stream_id === snapshot.leadStream && intent.expected_lead?.generation === snapshot.leadGeneration))
+      && (snapshot.record ? intent.type === 'thread_ledger.thread.append.v2'
+        : intent.expected_lead?.stream_id === snapshot.leadStream && intent.expected_lead?.generation === snapshot.leadGeneration)))
       && value?.verified === true && value.scope === snapshot.scope
       && value.connectionGeneration === snapshot.connectionGeneration && value.threadId === snapshot.threadId
       && value.selectionGeneration === snapshot.selectionGeneration && value.showRevision === snapshot.showRevision
-      && value.lead?.stream_id === snapshot.leadStream && value.lead?.generation === snapshot.leadGeneration;
+      && (value.record === true) === snapshot.record
+      && (snapshot.record || (value.lead?.stream_id === snapshot.leadStream && value.lead?.generation === snapshot.leadGeneration));
   }
   return { isCurrent, invalidate() { active = false; } };
 }

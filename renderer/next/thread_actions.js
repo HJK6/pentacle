@@ -2,10 +2,11 @@
 
 // Explicitly injected capability only. This module neither creates a bridge
 // nor establishes a principal. The owner must invalidate it on reconnect.
+const { threadRecordLookup, threadPendingLookup, decodeThreadPending } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { prepareThreadAppend, createThreadStatusPreparer } = require('./thread_commands');
 
 function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRead = isCurrent,
-  captureWrite = () => isCurrent, allowDetachedReceipts = false } = {}) {
+  online = () => true, captureWrite = () => isCurrent, allowDetachedReceipts = false } = {}) {
   if (!outbox || typeof transport !== 'function' || typeof nextId !== 'function' || typeof isCurrent !== 'function'
     || typeof isCurrentRead !== 'function' || typeof captureWrite !== 'function') {
     throw new TypeError('Thread action dependencies are required');
@@ -24,9 +25,14 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
       // Receipt authority is read-only: it ignores later show revisions but
       // still requires the original scope, connection, selection and request.
       if ((!active && !allowDetachedReceipts) || isCurrentRead(saved) !== true) throw new Error('Thread scope unavailable');
-      const state = response?.type === 'thread_ledger.thread.append.v1.error'
-        ? await outbox.recordRefusal({ threadId: saved.thread_id, requestId: saved.request_id, response })
-        : await outbox.recordAppend({ threadId: saved.thread_id, requestId: saved.request_id, response });
+      let state;
+      if (command.prefix === 'thread_ledger.thread.append.v2') {
+        state = await outbox.records.accept(command.payload, response);
+      } else {
+        const evidence = { threadId: saved.thread_id, requestId: saved.request_id, response };
+        state = response?.type === 'thread_ledger.thread.append.v1.error'
+          ? await outbox.recordRefusal(evidence) : await outbox.recordAppend(evidence);
+      }
       if ((!active && !allowDetachedReceipts) || isCurrentRead(saved) !== true) throw new Error('Thread scope unavailable');
       return state;
     } finally { outstandingReceipts--; closeWhenIdle(); }
@@ -38,11 +44,46 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
     if (!Number.isSafeInteger(draftVersion) || draftVersion < 1) throw new TypeError('Persisted draft version is required');
     const command = prepareThreadAppend(intent, show, fresh);
     onBeforePersist();
+    if (command.prefix === 'thread_ledger.thread.append.v2') {
+      const persisted = await outbox.records.persist(command.payload, draftVersion);
+      check(persisted, guard); onCommitted(persisted);
+      return startRecord(command, guard, onStarted, onHandoff);
+    }
     const saved = await outbox.persistConfirmedIntent(intent, { confirmed: true, requireNew: true, draftVersion });
     check(saved, guard); onCommitted(saved);
     await outbox.markTransportStarted({ threadId: saved.thread_id, requestId: saved.request_id });
     check(saved, guard); onStarted(saved);
     return await deliver(command, saved, guard, onHandoff);
+  }
+  async function startRecord(command, guard, onStarted, onHandoff) {
+    check(command.payload, guard);
+    if (!online()) return { state: 'not_submitted' };
+    const saved = await outbox.records.start(command.payload);
+    check(saved, guard); onStarted(saved);
+    return deliver(command, saved, guard, onHandoff);
+  }
+  async function retryRecord({ intent, show, fresh, confirmed, onStarted = () => {}, onHandoff = () => {} }) {
+    const guard = captureWrite(); check(intent, guard);
+    if (confirmed !== true || intent.type !== 'thread_ledger.thread.append.v2') throw new Error('Explicit retry required');
+    return startRecord(prepareThreadAppend(intent, show, fresh), guard, onStarted, onHandoff);
+  }
+  async function lookupRecord(item) {
+    checkRead(item.intent);
+    if (!['unknown', 'saved'].includes(item.state)) throw new Error('Thread record lookup unavailable');
+    const request = threadRecordLookup(item.intent, nextId());
+    const response = await transport(request.type, request);
+    checkRead(item.intent);
+    const result = await outbox.records.accept(request, response);
+    checkRead(item.intent); return result;
+  }
+  async function readPending(threadId, afterKey) {
+    const request = threadPendingLookup(threadId, nextId(), afterKey);
+    checkRead(request);
+    const response = await transport(request.type, request);
+    checkRead(request);
+    const page = decodeThreadPending(response, request);
+    if (!page) throw new Error('Invalid pending thread page');
+    return page;
   }
   async function restore(threadId) { const identity = { thread_id: threadId }; checkRead(identity); const saved = await outbox.listIntents(threadId); checkRead(identity); return saved; }
   async function reconcile(threadId, requestId) {
@@ -86,7 +127,7 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
     check(saved, guard); onCommitted(saved); onStarted(saved);
     return await deliver(command, saved, guard, onHandoff);
   }
-  return { send, sendUnstarted, restore, reconcile, retry, invalidate() {
+  return { send, sendUnstarted, restore, reconcile, retry, retryRecord, lookupRecord, readPending, invalidate() {
     active = false;
     if (!allowDetachedReceipts && !outboxClosed) { outboxClosed = true; outbox.invalidate(); }
     else closeWhenIdle();

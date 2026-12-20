@@ -222,3 +222,294 @@ test('minimal unregistered show keeps its original private draft without history
   assert.deepEqual(calls, [['show', wire.show.thread_id]]);
   assert.equal(await box.readDraft(wire.show.thread_id), 'private draft');
 });
+
+// Exercise the mounted composer, browser adapter and scoped server handlers
+// together. Only the daemon, authenticated socket and storage are fixtures.
+const { buildCc } = require('../renderer/web_cc');
+const { createThreadRpc } = require('../server/thread_rpc');
+const appendV2 = 'thread_ledger.thread.append.v2';
+const lookupV2 = 'thread_ledger.thread.append.status.v2';
+const pendingV2 = 'thread_ledger.thread.pending.v2';
+const threadId = wire.show.thread_id;
+const noLead = { ...wire.show, append_protocol: 'composite_v2', lead: null, lead_qualifies: false, append_target: null };
+
+async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(64), show = () => noLead,
+  reply = () => ({}) } = {}) {
+  const dom = new JSDOM('<div id="host"></div>'), env = dom.window, doc = env.document;
+  const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
+  env.setTimeout = fn => timers.push(fn);
+  env.clearTimeout = () => {};
+  const authority = { isCurrent: (s, ns) => s === sender && ns === namespace && connectionState.open };
+  const rpc = createThreadRpc({ authority, client: { _ws: {}, _socketGeneration: 1,
+    async sendCommand(frame, prefix, options) {
+      options.beforeSend(); frames.push(frame);
+      if (frame.type === 'thread_ledger.thread.list') return wire.list;
+      if (frame.type === 'thread_ledger.thread.show') return show(frame);
+      if (frame.type === 'thread_ledger.timeline') return wire.timeline;
+      return { type: prefix + '.ok', thread_id: threadId, request_id: options.requestId,
+        ...(frame.type === pendingV2 ? { pending: [], next_key: null } : {}), ...await reply(frame) };
+    } } });
+  const cc = buildCc({ connectionState, on() {}, fire() {},
+    call(channel, ...args) {
+      if (channel === 'thread-scope:get') return Promise.resolve({ namespace });
+      return rpc[channel.split(':')[1]]({ sender }, ...args);
+    } }, {});
+  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc, env,
+    boundary: createThreadShellBoundary({ readScope: cc.threadScopeGet }),
+    openStore: async () => store, transcriptView: { renderTranscriptTimelineHtml: () => '' } });
+  async function close() { await panel.destroy(); env.close(); }
+  t.after(close);
+  doc.querySelector('[aria-label="Open Existing"]').click();
+  await flush();
+  const button = label => [...doc.querySelectorAll('button')].find(b => !b.hidden && b.textContent === label);
+  const input = doc.querySelector('[data-next-message]');
+  return { doc, frames, close, button, input, connectionState, store,
+    box: createThreadOutbox({ store, scope: namespace, clientId: 'web-profile' }),
+    calls: type => frames.filter(f => f.type === type),
+    async refresh() { await timers.shift()(); await flush(); },
+    async send(text) {
+      input.value = text; input.dispatchEvent(new env.Event('input', { bubbles: true }));
+      button('Send').click(); await flush();
+    } };
+}
+
+test('Active without a lead sends an exact V2 record from the mounted web composer', async t => {
+  const page = await recordPanel(t, { reply: frame => frame.type === appendV2
+    ? { state: 'saved', dispatch_id: 'route' } : {} });
+  await page.send('  first\nsecond  ');
+  assert.equal(page.calls(appendV2).length, 1);
+  const [frame] = page.calls(appendV2);
+  assert.deepEqual(frame, { type: appendV2, thread_id: threadId, request_id: frame.request_id, input: '  first\nsecond  ' });
+  assert.equal((await page.box.records.list(threadId))[0].intent.input, frame.input);
+  assert.equal(page.input.value, '');
+  assert.match(page.doc.body.textContent, /Sent/);
+  assert.match(page.doc.body.textContent, /Working/);
+  assert.equal(page.button('Retry'), undefined);
+  assert.equal(page.calls('thread_ledger.thread.append.v1').length, 0);
+  for (const show of page.calls('thread_ledger.thread.show')) {
+    assert.equal(show.include_context, true);
+    assert.equal(show.append_protocol, 'composite_v2');
+  }
+});
+
+test('cold start reads pending work beyond the first authorized page without a local outbox', async t => {
+  const page = await recordPanel(t, { reply: frame => frame.after_key === 7
+    ? { pending: [{ thread_id: threadId, request_id: 'from-phone', dispatch_id: 'route', state: 'saved' }], next_key: null }
+    : { pending: [], next_key: 7 } });
+  assert.deepEqual(page.calls(pendingV2).map(frame => frame.after_key), [undefined, 7]);
+  assert.match(page.doc.body.textContent, /Sent/);
+  assert.match(page.doc.body.textContent, /Working/);
+  assert.equal(page.calls(appendV2).length, 0);
+});
+
+test('a lost acknowledgment survives restart and account switch. Only fresh status reads follow', async t => {
+  const first = await recordPanel(t, { reply(frame) {
+    if (frame.type === appendV2) throw new Error('connection lost');
+  } });
+  await first.send('private original');
+  const [original] = first.calls(appendV2);
+  assert.ok(original);
+  assert.match(first.doc.body.textContent, /Sending/);
+  assert.equal(first.button('Retry'), undefined);
+  await first.close();
+
+  const other = await recordPanel(t, { store: first.store, namespace: 'b'.repeat(64) });
+  assert.doesNotMatch(other.doc.body.textContent, /private original|Sending/);
+  assert.equal(other.calls(lookupV2).length, 0);
+  assert.equal(other.input.value, '');
+  await other.close();
+
+  let state = 'unknown';
+  const restarted = await recordPanel(t, { store: first.store, reply(frame) {
+    if (frame.type === lookupV2) return { original_request_id: original.request_id, state,
+      ...(state !== 'unknown' ? { dispatch_id: 'route' } : {}) };
+  } });
+  assert.match(restarted.doc.body.textContent, /private original/);
+  assert.match(restarted.doc.body.textContent, /Sending/);
+  assert.equal(restarted.button('Retry'), undefined);
+  state = 'saved'; await restarted.refresh();
+  assert.match(restarted.doc.body.textContent, /Sent/);
+  assert.match(restarted.doc.body.textContent, /Working/);
+  state = 'unknown'; await restarted.refresh();
+  assert.match(restarted.doc.body.textContent, /Sent/);
+  assert.doesNotMatch(restarted.doc.body.textContent, /Sending/);
+  state = 'answered'; await restarted.refresh();
+  assert.match(restarted.doc.body.textContent, /Sent/);
+  assert.doesNotMatch(restarted.doc.body.textContent, /Working/);
+  assert.equal(restarted.calls(appendV2).length, 0);
+  assert.equal(restarted.calls('thread_ledger.thread.append.v1').length, 0);
+  const reads = restarted.calls(lookupV2);
+  assert.equal(reads.length, 4);
+  assert.equal(new Set(reads.map(frame => frame.request_id)).size, 4);
+  for (const frame of reads) {
+    assert.equal(frame.original_request_id, original.request_id);
+    assert.notEqual(frame.request_id, original.request_id);
+    assert.equal('input' in frame, false);
+  }
+});
+
+test('offline preflight permits only explicit same-ID Retry with the exact original body', async t => {
+  const first = await recordPanel(t);
+  Object.defineProperty(first.doc.defaultView.navigator, 'onLine', { value: false });
+  await first.send('  offline\noriginal  ');
+  assert.equal(first.calls(appendV2).length, 0);
+  assert.match(first.doc.body.textContent, /Failed/);
+  assert.ok(first.button('Retry'));
+  const [saved] = await first.box.records.list(threadId);
+  assert.equal(saved.state, 'not_submitted');
+  assert.equal(saved.intent.input, '  offline\noriginal  ');
+  await first.refresh(); assert.equal(first.calls(lookupV2).length, 0);
+  await first.close();
+
+  const resumed = await recordPanel(t, { store: first.store, reply(frame) {
+    if (frame.type === appendV2) return { state: 'saved', dispatch_id: 'route' };
+  } });
+  assert.equal(resumed.calls(appendV2).length, 0);
+  assert.equal(resumed.calls(lookupV2).length, 0);
+  const retry = resumed.button('Retry');
+  retry.click(); retry.click(); await flush();
+  assert.deepEqual(resumed.calls(appendV2), [saved.intent]);
+  assert.equal('retry_of' in saved.intent, false);
+  assert.equal(resumed.button('Retry'), undefined);
+  assert.match(resumed.doc.body.textContent, /Sent/);
+});
+
+test('a definitive closed refusal leaves an account-local draft without automatic submission', async t => {
+  const first = await recordPanel(t, { reply(frame) {
+    if (frame.type === appendV2) throw { type: appendV2 + '.error', request_id: frame.request_id,
+      error_code: 'thread_transition_invalid', message: 'internal detail' };
+  } });
+  await first.send('keep this text');
+  assert.match(first.doc.body.textContent, /Draft/);
+  assert.match(first.doc.body.textContent, /keep this text/);
+  assert.doesNotMatch(first.doc.body.textContent, /internal detail|Sending/);
+  assert.equal(first.button('Retry'), undefined);
+  await first.close();
+  const closed = await recordPanel(t, { store: first.store, show: () => ({ ...wire.show, state: 'finished',
+    pending_protocol: 'composite_v2' }) });
+  assert.match(closed.doc.body.textContent, /keep this text/);
+  assert.equal(closed.calls(lookupV2).length, 0);
+  assert.equal(closed.calls(appendV2).length, 0);
+  assert.equal(closed.button('Send').disabled, true);
+});
+
+test('legacy capability keeps the V1 fixture and a mid-send downgrade leaves the draft in place', async t => {
+  const legacy = await recordPanel(t, { show: () => wire.show, reply: () => ({ state: 'admitted', dispatch_id: 'v1' }) });
+  await legacy.send('existing protocol');
+  const [frame] = legacy.calls('thread_ledger.thread.append.v1');
+  assert.deepEqual(frame.expected_lead, wire.show.append_target);
+  assert.equal(legacy.calls(pendingV2).length, 0);
+  assert.equal(legacy.calls(appendV2).length, 0);
+  let count = 0;
+  const changed = await recordPanel(t, { show: () => ++count === 1 ? noLead : wire.show });
+  await changed.send('do not downgrade');
+  assert.equal(changed.input.value, 'do not downgrade');
+  assert.equal(changed.calls('thread_ledger.thread.append.v1').length, 0);
+  assert.equal(changed.calls(appendV2).length, 0);
+});
+
+test('a late save cannot reopen a dropped request or revert the next request', async t => {
+  let release, stale = false;
+  const page = await recordPanel(t, { reply(frame) {
+    if (frame.type === appendV2) return frame.input === 'one'
+      ? new Promise(resolve => { release = () => resolve({ state: 'saved', dispatch_id: 'first' }); })
+      : { state: 'answered', dispatch_id: 'second' };
+    if (frame.type === lookupV2) return { original_request_id: frame.original_request_id, state: 'dropped', dispatch_id: 'first' };
+    if (frame.type === pendingV2 && stale) return { pending: [{ thread_id: threadId, state: 'saved', dispatch_id: 'first',
+      request_id: page.calls(appendV2)[0].request_id }], next_key: null };
+  } });
+  await page.send('one'); await page.send('two');
+  assert.deepEqual(page.calls(appendV2).map(f => f.input), ['one', 'two']);
+  await page.refresh(); release(); await flush();
+  stale = true; await page.refresh();
+  assert.deepEqual((await page.box.records.list(threadId)).map(item => item.state), ['dropped', 'answered']);
+  assert.match(page.doc.body.textContent, /Sent/);
+  assert.doesNotMatch(page.doc.body.textContent, /Sending|Working|Retry/);
+});
+
+test('rollback supports pending reads without enabling V2 writes and rejects a mismatched pending page', async t => {
+  let phase = 'open';
+  const page = await recordPanel(t, { show: () => ({ ...wire.show, pending_protocol: 'composite_v2' }),
+    reply(frame) {
+      if (frame.type !== pendingV2) return;
+      if (phase === 'invalid') return { thread_id: 'wrong' };
+      if (phase === 'done') return { pending: [], next_key: null };
+      return { pending: [{ state: 'saved', request_id: 'other-device', dispatch_id: 'remote', thread_id: threadId }], next_key: null };
+    } });
+  assert.match(page.doc.body.textContent, /Working/);
+  phase = 'invalid'; await page.refresh();
+  assert.match(page.doc.body.textContent, /Working/);
+  phase = 'done'; await page.refresh();
+  assert.match(page.doc.body.textContent, /Sent/);
+  assert.doesNotMatch(page.doc.body.textContent, /Working/);
+  assert.equal(page.calls(appendV2).length, 0);
+});
+
+test('a pending page proves a lost write was saved even if status is unavailable', async t => {
+  let id;
+  const page = await recordPanel(t, { reply(frame) {
+    if (frame.type === appendV2) { id = frame.request_id; throw new Error('lost'); }
+    if (frame.type === lookupV2) throw new Error('status unavailable');
+    if (frame.type === pendingV2 && id) return { pending: [{ thread_id: threadId, request_id: id, dispatch_id: 'proof', state: 'saved' }] };
+  } });
+  await page.send('persisted');
+  await page.refresh();
+  assert.match(page.doc.body.textContent, /Sent/);
+  assert.match(page.doc.body.textContent, /Working/);
+  assert.doesNotMatch(page.doc.body.textContent, /Sending/);
+  assert.equal((await page.box.records.list(threadId))[0].dispatchId, 'proof');
+});
+
+test('a scope change during handoff cannot apply a late V2 receipt to a new account', async t => {
+  let finish;
+  const page = await recordPanel(t, { reply(frame) {
+    if (frame.type === appendV2) return new Promise(resolve => {
+      finish = () => resolve({ state: 'saved', dispatch_id: 'late' });
+    });
+  } });
+  await page.send('only in this account');
+  page.connectionState.epoch++;
+  finish(); await flush();
+  assert.equal((await page.box.records.list(threadId))[0].state, 'unknown');
+  const other = await recordPanel(t, { store: page.store, namespace: 'c'.repeat(64) });
+  assert.deepEqual(await other.box.records.list(threadId), []);
+  assert.doesNotMatch(other.doc.body.textContent, /only in this account|Working/);
+  assert.equal(other.calls(lookupV2).length, 0);
+});
+
+test('long pending reads resume from their cursor on the next refresh and keep IDs distinct', async t => {
+  const page = await recordPanel(t, { reply(frame) {
+    if (frame.type !== pendingV2) return;
+    const key = frame.after_key || 0;
+    if (key === 9) return { pending: [{ thread_id: threadId, request_id: 'old', dispatch_id: 'route', state: 'saved' }], next_key: null };
+    return { pending: [], next_key: key + 1 };
+  } });
+  assert.equal(page.calls(pendingV2).length, 8);
+  await page.refresh();
+  const calls = page.calls(pendingV2);
+  assert.deepEqual(calls.map(frame => frame.after_key), [undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(new Set(calls.map(frame => frame.request_id)).size, 10);
+  assert.match(page.doc.body.textContent, /Working/);
+});
+
+test('a fresh draft survives a missing acknowledgment and the original keeps its ID through rollback', async t => {
+  let lose;
+  const first = await recordPanel(t, { reply(frame) {
+    if (frame.type === appendV2) return new Promise((_, reject) => { lose = () => reject(new Error('lost')); });
+  } });
+  await first.send('original');
+  first.input.value = 'different draft';
+  first.input.dispatchEvent(new first.doc.defaultView.Event('input', { bubbles: true }));
+  await flush(); lose(); await flush();
+  const [original] = first.calls(appendV2);
+  assert.equal(first.input.value, 'different draft');
+  await first.close();
+  const resumed = await recordPanel(t, { store: first.store, show: () => ({ ...wire.show, pending_protocol: 'composite_v2' }),
+    reply: frame => frame.type === lookupV2 ? { original_request_id: original.request_id, state: 'saved', dispatch_id: 'recovered' } : {} });
+  assert.equal(resumed.input.value, 'different draft');
+  assert.equal(resumed.calls(lookupV2)[0].original_request_id, original.request_id);
+  assert.equal(resumed.calls('thread_ledger.thread.append.v1').length, 0);
+  assert.match(resumed.doc.body.textContent, /Sent/);
+  assert.match(resumed.doc.body.textContent, /Working/);
+  assert.equal(resumed.button('Retry'), undefined);
+});
