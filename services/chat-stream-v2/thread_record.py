@@ -1,0 +1,176 @@
+"""Thread-owned operator requests. The composite route is also the durable work item."""
+
+from dataclasses import dataclass, field
+import json
+
+import thread_composite as composite
+import thread_direct
+import thread_registry as registry
+import thread_tags as tags
+
+APPEND = "thread.append.v2"
+STATUS = "thread.append.status.v2"
+PENDING = "thread.pending.v2"
+READS = frozenset({STATUS, PENDING})
+PROTOCOL = "composite_v2"
+ENVELOPE = {"type", "request_id", "_auth_context", "msg_id", "_client_websocket", "client", "thread_id"}
+SAFE_INTEGER = 2**53 - 1
+# Routing ends at the thread. Only a correlated answer or an explicit drop ends the work.
+OUTSTANDING = """route_id GLOB 'thread-route-*'
+    AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END='thread_v2'
+    AND answered_by_event_id IS NULL AND error_code IS NOT 'dropped'"""
+
+
+def initialize(conn):
+    conn.execute(f"""CREATE INDEX IF NOT EXISTS idx_thread_pending_v2
+        ON {tags.ROUTE_TABLE}(stream_id,event_id) WHERE {OUTSTANDING}""")
+
+
+def lookup(conn, key):
+    record = composite.route(conn, key)
+    if record and json.loads(record["route_json"] or "{}").get("admission_mode") == "thread_v2":
+        return record
+
+
+def _response(record):
+    state = "saved"
+    if record["answered_by_event_id"] is not None:
+        state = "answered"
+    elif record["error_code"] == "dropped":
+        state = "dropped"
+    return {"state": state, "dispatch_id": record["dispatch_id"]}
+
+
+def operator(ledger, auth):
+    """A connection can outlive the registration that authorized it."""
+    actor = thread_direct.operator(auth)
+    if auth.get("scope") or auth.get("operator_authority_source"):
+        raise ValueError(composite.UNAUTHORIZED)
+    if "credential_id" in auth:
+        credential = auth["credential_id"]
+        if (not isinstance(credential, str) or not credential or actor != "operator:" + credential
+                or auth.get("transport") != "v2" or auth.get("operator_trusted") is not True):
+            raise ValueError(composite.UNAUTHORIZED)
+        try:
+            record = ledger.server.operator_credential_registry.load().credentials.get(credential)
+        except (OSError, ValueError) as exc:
+            raise ValueError(composite.UNAUTHORIZED) from exc
+        if (not record or record.get("revoked_at") or record.get("scope")
+                or record["client_kind"] != auth.get("connection_client")):
+            raise ValueError(composite.UNAUTHORIZED)
+    return actor
+
+
+def authorize_subject(conn, ledger, subject, role, auth):
+    """Apply the public audience to both original text and tag metadata."""
+    kind, stream, key = subject
+    if kind != "operator_message" or not stream.startswith("thread:") or not lookup(conn, key):
+        return False
+    if role == "operator":
+        operator(ledger, auth)
+    registry.require_enabled(conn)
+    composite._sources(conn, ledger, stream.removeprefix("thread:"))
+    return True
+
+
+def _active(conn, current):
+    if tags.setting(conn, tags.APPEND_V2) != "on":
+        raise ValueError("thread_append_v2_disabled")
+    if not current or current["state"] != "open":
+        raise ValueError("thread_transition_invalid")
+
+
+def advertise(conn, ledger, current, auth):
+    try:
+        operator(ledger, auth)
+        composite._sources(conn, ledger, current["thread_id"])
+        current["pending_protocol"] = PROTOCOL
+        _active(conn, current)
+    except ValueError:
+        return
+    current.update(append_protocol=PROTOCOL, append_target=None)
+
+
+@dataclass(frozen=True)
+class Destination(composite.ThreadSource):
+    auth: dict = field(repr=False)
+
+    def metadata(self):
+        return {"admission_mode": "thread_v2", "thread_id": self.identity, "parent": self.composite}
+
+    def validate(self, conn, stream, key, actor, body):
+        # Check current authority inside the writer before any replay or conflict lookup.
+        if operator(self.ledger, self.auth) != actor:
+            raise ValueError(composite.UNAUTHORIZED)
+        if stream != self.stream or key != self.key:
+            raise ValueError(composite.CONFLICT)
+        registry.require_enabled(conn)
+        composite._sources(conn, self.ledger, self.identity)
+        prior = composite.route(conn, key)
+        if prior:
+            composite._bound(prior, actor, self.identity)
+            if (prior["input_request_id"] != key or prior["body"] != body
+                    or json.loads(prior["route_json"]) != self.metadata()):
+                raise ValueError(composite.CONFLICT)
+            return
+        current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (self.composite, self.identity)).fetchone()
+        _active(conn, current)
+        if (composite.reservation(conn, key) or tags.receipt_rows(conn, key).fetchone()
+                or conn.execute("SELECT 1 FROM v2_thread_direct_turns WHERE request_id=?", (key,)).fetchone()
+                or conn.execute("SELECT 1 FROM v2_thread_direct_attempts WHERE send_key=?", (key,)).fetchone()):
+            raise ValueError(composite.CONFLICT)
+
+    def link(self, conn, dispatch):
+        # No physical target or delivery. Neither native nor fallback sweeps own this route.
+        conn.execute(f"UPDATE {tags.ROUTE_TABLE} SET dispatch_id=?,routing_state='resolved' WHERE route_id=?",
+                     (dispatch, dispatch))
+        record = composite.route(conn, self.key)
+        if not 0 < record["event_id"] <= SAFE_INTEGER:
+            raise ValueError("thread_cursor_overflow")
+        self.file(conn, record)
+
+
+def _fields(args, *fields):
+    if set(args) - ENVELOPE - set(fields):
+        raise ValueError("thread_public_append_request_invalid")
+    return composite._identity(args), thread_direct._key(args.get("request_id"))
+
+
+async def admit(ledger, args, auth):
+    actor = thread_direct.operator(auth)
+    identity, key = _fields(args, "input")
+    destination = Destination(ledger, identity, key, auth)
+    record = await destination.save(actor, thread_direct._input(args.get("input")), auth)
+    return {"thread_id": identity, "request_id": key, **_response(record)}
+
+
+def read(conn, ledger, action, args, auth):
+    operator(ledger, auth)
+    fields = ("original_request_id",) if action == STATUS else ("limit", "after_key")
+    identity, request = _fields(args, *fields)
+    registry.require_enabled(conn)
+    composite._sources(conn, ledger, identity)
+    result = {"thread_id": identity, "request_id": request}
+    stream = "thread:" + identity
+    if action == STATUS:
+        key = thread_direct._key(args.get("original_request_id"))
+        if key == request:
+            raise ValueError("thread_public_append_request_invalid")
+        result["original_request_id"] = key
+        record = lookup(conn, key)
+        if not record or record["stream_id"] != stream:
+            return result | {"state": "unknown"}
+        return result | _response(record)
+
+    limit = args.get("limit", 50)
+    after = args.get("after_key", 0)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("thread_limit_invalid")
+    if "after_key" in args and (type(after) is not int or not 0 < after <= SAFE_INTEGER):
+        raise ValueError("thread_after_key_invalid")
+    rows = conn.execute(f"""SELECT event_id,input_request_id,dispatch_id FROM {tags.ROUTE_TABLE}
+        WHERE stream_id=? AND event_id>? AND {OUTSTANDING}
+        ORDER BY event_id LIMIT ?""", (stream, after, limit + 1)).fetchall()
+    pending = [{"thread_id": identity, "request_id": row["input_request_id"],
+                "dispatch_id": row["dispatch_id"], "state": "saved"} for row in rows[:limit]]
+    return result | {"pending": pending, "next_key": rows[limit - 1]["event_id"] if len(rows) > limit else None}

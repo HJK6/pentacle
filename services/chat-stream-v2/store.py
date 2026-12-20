@@ -9537,12 +9537,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             has_public_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_thread_public_appends'").fetchone()
             public = (conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?", (request,)).fetchone()
                       if has_public_table else None)
-            # A queued composite owns its request key before the native
-            # reservation exists. A generic send cannot claim that gap.
+            # A queued V1 route owns the native target before reservation.
+            # A thread-owned V2 request must never become a native input.
             if thread_public_claim is None and conn.execute(
                     """SELECT 1 FROM v2_assistant_composite_routes
-                       WHERE dispatch_id=? AND route_target=? AND input_request_id=?""",
-                    (thread_route_id(request), target, request)).fetchone():
+                       WHERE dispatch_id=? AND input_request_id=? AND
+                         (route_target=? OR json_extract(route_json,'$.admission_mode')='thread_v2')""",
+                    (thread_route_id(request), request, target)).fetchone():
                 raise ValueError("thread_public_append_request_conflict")
             if public is not None and target != public["lead_stream_id"] and thread_public_claim is None:
                 public = None  # Unrelated targets retain their normal key scope.
