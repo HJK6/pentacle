@@ -15,35 +15,83 @@ import thread_tags as tags
 from store_assistant_binding import _seat_conn
 
 
-def _create_receiver_tables(conn):
-    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_public_appends (
+_APPENDS_DDL = """CREATE TABLE IF NOT EXISTS v2_thread_public_appends (
         request_id TEXT PRIMARY KEY NOT NULL,
         thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
         operator TEXT NOT NULL, lead_stream_id TEXT NOT NULL,
         lead_generation TEXT NOT NULL, input_digest TEXT NOT NULL,
         reply_event_id INTEGER, reply_stream_id TEXT, send_attempted INTEGER NOT NULL DEFAULT 0,
-        CHECK((reply_event_id IS NULL)=(reply_stream_id IS NULL)))""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_public_send_fences (
+        CHECK((reply_event_id IS NULL)=(reply_stream_id IS NULL)))"""
+_FENCES_DDL = """CREATE TABLE IF NOT EXISTS v2_thread_public_send_fences (
         request_id TEXT NOT NULL REFERENCES v2_thread_public_appends(request_id),
         thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
-        lock_device INTEGER NOT NULL, lock_inode INTEGER NOT NULL, PRIMARY KEY(request_id,thread_id))""")
+        lock_device INTEGER NOT NULL, lock_inode INTEGER NOT NULL, PRIMARY KEY(request_id,thread_id))"""
+
+
+def _create_receiver_tables(conn):
+    conn.execute(_APPENDS_DDL)
+    conn.execute(_FENCES_DDL)
+
+
+def _stored_ddl(sql):
+    # SQLite removes IF NOT EXISTS and inserts ALTERed columns before the key.
+    return " ".join(sql.replace("IF NOT EXISTS ", "", 1).split())
+
+
+_APPENDS = _stored_ddl(_APPENDS_DDL)
+_BASE_FENCES = _stored_ddl(_FENCES_DDL)
+_FULL_FENCES = _BASE_FENCES.replace(
+    "PRIMARY KEY(",
+    "directory_device INTEGER, directory_inode INTEGER, receiver_receipt TEXT, "
+    "dispatching INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(")
+
+
+def _receiver_state(conn):
+    """Classify both catalogs. Only an empty catalog search proves absence."""
+    markers = """lower(name) GLOB 'v2_thread_public_*' OR lower(name) GLOB 'v2_public_send_fence_*'"""
+    if conn.execute(f"SELECT 1 FROM temp.sqlite_master WHERE {markers} LIMIT 1").fetchone():
+        return "invalid"
+    # Only fetch the pair's SQL. Receiver triggers also witness installation.
+    rows = conn.execute(f"""SELECT type, name,
+        CASE WHEN lower(name) IN ('v2_thread_public_appends','v2_thread_public_send_fences') THEN sql END
+        FROM main.sqlite_master WHERE {markers}""")
+    tables = {}
+    present = False
+    for kind, name, sql in rows:
+        present = True
+        if name.lower() in ("v2_thread_public_appends", "v2_thread_public_send_fences"):
+            if kind != "table" or not sql:
+                return "invalid"
+            tables[name] = " ".join(sql.split())
+    if not present:
+        return "absent"
+    if (tables.get("v2_thread_public_appends") == _APPENDS
+            and tables.get("v2_thread_public_send_fences") in (_BASE_FENCES, _FULL_FENCES)):
+        return "supported"
+    return "invalid"
+
+
+def receiver_ready(conn):
+    state = _receiver_state(conn)
+    if state == "invalid":
+        raise ValueError("thread_receiver_state_unavailable")
+    return state == "supported"
 
 
 def prepare_receiver(conn):
-    """A first boot needs an authoritative receiver read even if optional filing fails."""
+    """Commit independent receiver readiness before optional filing setup."""
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        names = {r[0] for r in conn.execute("""SELECT name FROM sqlite_master
-            WHERE name GLOB 'v2_thread_*' OR name GLOB 'v2_public_send_fence_*'""")}
-        if not names and conn.execute("""SELECT 1 FROM v2_send_receipt_sequence
+        if receiver_ready(conn):
+            return True
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name GLOB 'v2_thread_*'").fetchone():
+            return False
+        if not conn.execute("""SELECT 1 FROM v2_send_receipt_sequence
                 WHERE singleton=1 AND high_water=0
                 AND NOT EXISTS (SELECT 1 FROM v2_send_receipts)""").fetchone():
-            # This commit is independent of the optional ledger transaction. Never
-            # fill in a missing half of an existing receiver store with empty state.
-            _create_receiver_tables(conn)
-        elif any(name.startswith(("v2_thread_public_", "v2_public_send_fence_")) for name in names):
-            if not {"v2_thread_public_appends", "v2_thread_public_send_fences"} <= names:
-                raise ValueError("thread_receiver_state_unavailable")
+            return False
+        _create_receiver_tables(conn)
+        return receiver_ready(conn)
 
 
 def initialize(conn):
@@ -439,9 +487,23 @@ class ThreadLedgerPublicDelivery:
 
     def __init__(self, ledger):
         self.ledger = ledger
+        self.ready = False
+
+    def _current(self):
+        return self.ready and self.ledger.server.comms.hooks.public_delivery is self
 
     async def pending(self, target):
-        return await self.ledger.write(lambda conn: input_pending(conn, target))
+        if not self._current():
+            return True
+
+        def read(conn):
+            with conn:
+                conn.execute("BEGIN")
+                return input_pending(conn, target)
+
+        blocked = await self.ledger.write(read)
+        # A replacement can attach while the completed writer result is queued.
+        return blocked is not False or not self._current()
 
     async def check(self, claim, *, locked):
         from sessions import VerbError
@@ -508,20 +570,18 @@ def close_blocked(conn, target):
     """Serialize with dispatch even on startup, before the optional ledger is attached."""
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        # Cold close also runs on stores without the optional Threads feature.
-        if not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-                AND name GLOB 'v2_thread_public_*'""").fetchone():
-            return False
-        return input_pending(conn, target)
+        return input_pending(conn, target, cold_close=True)
 
 
-def input_pending(conn, target):
-    """A partial submission belongs to the destination, across all input routes."""
-    if not conn.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
-            AND name='v2_thread_public_send_fences'""").fetchone():
-        return True  # No affirmative receiver check is possible.
-    return conn.execute("""SELECT 1 FROM v2_thread_public_send_fences f
-        LEFT JOIN v2_thread_public_appends p USING(request_id)
+def input_pending(conn, target, *, cold_close=False):
+    """Only a proven no-feature cold close may skip the receiver read."""
+    state = _receiver_state(conn)
+    if cold_close and state == "absent":
+        return False
+    if state != "supported":
+        return True
+    return conn.execute("""SELECT f.request_id FROM main.v2_thread_public_send_fences f
+        LEFT JOIN main.v2_thread_public_appends p ON p.request_id=f.request_id
         WHERE p.lead_stream_id=? OR p.lead_stream_id IS NULL LIMIT 1""", (target,)).fetchone() is not None
 
 

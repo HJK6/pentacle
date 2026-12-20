@@ -1057,6 +1057,10 @@ def test_interrupted_message_blocks_next_input_until_receiver_ack(tmp_path, monk
         assert (await command(h, "show", identity, include_context=True))["append_target"] == view["lead"]
         assert (await ledger.request("thread.append", args, OPERATOR))["state"] == "landed"
         assert len(calls) == 1 and h.inputs_at(SEAT_B) == 0
+        following = {**args, "request_id": "after-recovery", "input": "One new input"}
+        for _ in range(2):
+            assert (await ledger.request("thread.append", following, OPERATOR))["state"] == "landed"
+        assert h.inputs_at(SEAT_B) == 1
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -1565,8 +1569,7 @@ def test_pending_distinguishes_initial_outage_from_broken_schema():
     with closing(sqlite3.connect(":memory:")) as conn:
         assert input_pending(conn, SEAT_B)  # No authoritative fence read is possible.
         conn.execute("CREATE TABLE v2_thread_public_send_fences(request_id TEXT)")
-        with pytest.raises(sqlite3.OperationalError, match="v2_thread_public_appends"):
-            input_pending(conn, SEAT_B)
+        assert input_pending(conn, SEAT_B)  # Incomplete definitions are rejected before the join.
 
 
 def test_failed_reinitialization_keeps_existing_receiver_hold(tmp_path, monkeypatch):

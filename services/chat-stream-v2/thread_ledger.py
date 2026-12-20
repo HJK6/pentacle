@@ -720,10 +720,13 @@ class ThreadLedger:
     async def initialize(self):
         hooks = getattr(getattr(self.server, "comms", None), "hooks", None)
         if hooks is not None:
-            hooks.public_delivery = thread_public_append.ThreadLedgerPublicDelivery(self)
+            delivery_hook = thread_public_append.ThreadLedgerPublicDelivery(self)
+            hooks.public_delivery = delivery_hook
+
+        def prepare(conn):
+            return thread_public_append.prepare_receiver(conn)
+
         def initialize_tables(conn):
-            if hooks is not None:
-                thread_public_append.prepare_receiver(conn)
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
@@ -743,10 +746,18 @@ class ThreadLedger:
                 if tags.setting(conn, tags.FILING) == "on":
                     tags.ensure_filing_started(conn)
                 suffix = tags.tag_argument(conn)
+                certified = thread_public_append.receiver_ready(conn)
             self.store.no_reply_final_suffix = suffix
             self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
+            return certified
         try:
-            await self.write(initialize_tables)
+            if hooks is not None:
+                prepared = await self.write(prepare)
+                if hooks.public_delivery is delivery_hook and prepared is True:
+                    delivery_hook.ready = True
+            certified = await self.write(initialize_tables)
+            if hooks is not None and hooks.public_delivery is delivery_hook and certified is True:
+                delivery_hook.ready = True
             if self.server is not None:
                 if await thread_public_append.recover_send_fences(self):
                     self.schedule_public_fence_recovery()
