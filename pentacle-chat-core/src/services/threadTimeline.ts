@@ -55,15 +55,16 @@ export interface ThreadTimelinePage {
   readonly text?: string;
 }
 export type ThreadTurnState = 'unknown' | 'admitted' | 'delivered' | 'answered' | 'failed_after_delivery' | 'not_delivered';
-export interface ThreadTurnResponse {
+export type ThreadTurnResponse = {
   readonly type: 'thread_ledger.thread.append.v1.ok' | 'thread_ledger.thread.append.status.ok';
   readonly thread_id: string;
   readonly request_id: string;
   readonly original_request_id?: string;
-  readonly state: ThreadTurnState;
-  readonly dispatch_id?: string;
   readonly [key: string]: unknown;
-}
+} & (
+  | { readonly state: 'unknown'; readonly dispatch_id?: never }
+  | { readonly state: Exclude<ThreadTurnState, 'unknown'>; readonly dispatch_id: string }
+);
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const nonempty = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
@@ -158,19 +159,25 @@ export function threadEntryPresentation(entry: ThreadTimelineEntry): ThreadEntry
 }
 
 const states = new Set<ThreadTurnState>(['unknown', 'admitted', 'delivered', 'answered', 'failed_after_delivery', 'not_delivered']);
-function turn(value: unknown, type: ThreadTurnResponse['type'], threadId: string, requestId: string): value is ThreadTurnResponse {
-  return record(value) && nonempty(threadId) && nonempty(requestId) && value.type === type
-    && value.thread_id === threadId && value.request_id === requestId
-    && typeof value.state === 'string' && states.has(value.state as ThreadTurnState)
-    && (value.dispatch_id === undefined || nonempty(value.dispatch_id));
+/** Supply the first confirmed dispatch ID for this logical request on every later read. */
+function turn(value: unknown, type: ThreadTurnResponse['type'], threadId: string, requestId: string,
+  expectedDispatchId?: string): value is ThreadTurnResponse {
+  if (!record(value) || !nonempty(threadId) || !nonempty(requestId) || value.type !== type
+    || value.thread_id !== threadId || value.request_id !== requestId
+    || typeof value.state !== 'string' || !states.has(value.state as ThreadTurnState)) return false;
+  if (value.state === 'unknown') return !('dispatch_id' in value);
+  return nonempty(value.dispatch_id) && value.dispatch_id.trim().length > 0
+    && (expectedDispatchId === undefined || value.dispatch_id === expectedDispatchId);
 }
-export function decodeThreadAppend(value: unknown, threadId: string, requestId: string): ThreadTurnResponse | null {
-  return turn(value, 'thread_ledger.thread.append.v1.ok', threadId, requestId) ? value : null;
+export function decodeThreadAppend(value: unknown, threadId: string, requestId: string,
+  expectedDispatchId?: string): ThreadTurnResponse | null {
+  return turn(value, 'thread_ledger.thread.append.v1.ok', threadId, requestId, expectedDispatchId) ? value : null;
 }
 /** A status read must use a distinct correlation ID and echo both IDs and the thread. */
-export function decodeThreadAppendStatus(value: unknown, threadId: string, requestId: string, originalRequestId: string): ThreadTurnResponse | null {
+export function decodeThreadAppendStatus(value: unknown, threadId: string, requestId: string, originalRequestId: string,
+  expectedDispatchId?: string): ThreadTurnResponse | null {
   if (!nonempty(originalRequestId) || requestId === originalRequestId
-    || !turn(value, 'thread_ledger.thread.append.status.ok', threadId, requestId)
+    || !turn(value, 'thread_ledger.thread.append.status.ok', threadId, requestId, expectedDispatchId)
     || value.original_request_id !== originalRequestId) return null;
   return value;
 }

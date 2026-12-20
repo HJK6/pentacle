@@ -111,3 +111,39 @@ test('recent sorts waiting first, then supplied activity, with deterministic tie
   assert.deepEqual(orderThreadsByRecent(rows).map(row => row.thread_id), ['w', 'a', 'b', 'z']);
   assert.deepEqual(rows.map(row => row.thread_id), ['z', 'b', 'a', 'w']);
 });
+
+for (const operation of ['append', 'status'] as const) {
+  const decode = (value: unknown, expected?: string) => operation === 'append'
+    ? decodeThreadAppend(value, thread, original, expected)
+    : decodeThreadAppendStatus(value, thread, fixture.status.request_id, original, expected);
+  const base = fixture[operation];
+  const dispatch = fixture.append.dispatch_id;
+
+  test(operation + ' requires a dispatch ID for every known state', () => {
+    for (const { state } of fixture.status_examples) {
+      if (state === 'unknown') continue;
+      const valid = { ...base, state };
+      assert.equal(decode(valid)?.dispatch_id, dispatch);
+      assert.equal(decode(valid, dispatch)?.state, state);
+      const missing = { ...valid };
+      delete missing.dispatch_id;
+      assert.equal(decode(missing), null, state);
+      for (const invalid of [null, '', '   ', 42]) {
+        assert.equal(decode({ ...valid, dispatch_id: invalid }), null, state);
+      }
+    }
+  });
+
+  test(operation + ' rejects a changed dispatch ID for the same request', () => {
+    assert.equal(decode({ ...base, dispatch_id: dispatch + '-other' }, dispatch), null);
+  });
+
+  test(operation + ' treats unknown as pending without accepting a dispatch ID', () => {
+    const unknown = { ...base, state: 'unknown' };
+    delete unknown.dispatch_id;
+    assert.equal(threadTurnDisplayState(decode(unknown)!), 'pending');
+    assert.equal(threadTurnDisplayState(decode(unknown, dispatch)!), 'pending');
+    assert.equal(decode({ ...unknown, dispatch_id: dispatch }), null);
+    assert.equal(decode({ ...unknown, dispatch_id: null }), null);
+  });
+}
