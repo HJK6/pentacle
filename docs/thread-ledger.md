@@ -62,7 +62,33 @@ On unanswered inputs in the assistant's pass, tag corrections and
 while disabled. Already classified replies, retries and deferred filing can
 finish. Add `thread` back to read the retained history.
 
+### Thread questions and reports in V2
+
+On a compatible daemon with thread asset writes enabled, the currently
+assigned lead can pass the public thread ID to either command.
+
+```sh
+agent-orch prompt ask --thread-id "$thread_id" --question-id "$question_id" --title "Scope" --body "Include examples?" --option "Yes=yes" --option "No=no"
+agent-orch asset publish --thread-id "$thread_id" --type report --title "Findings" --content-file report.json
+```
+
+Both send a top-level `thread_id`. The daemon verifies the assignment
+and keeps the author even if a different lead later handles the answer
+or feedback. If the question acknowledgment is lost, use
+`agent-orch prompt status "$question_id"`. Never recreate it in chat.
+The setting `thread.assets.writes` defaults to off.
+
 ### Follow up in an existing public thread
+
+For V2, opt into `append_protocol: "composite_v2"` on contextual
+`thread.show`. A matching response permits `thread.append.v2` even
+with a null target. Send the thread ID, stable request ID and exact input.
+A saved receipt completes submission. Use `thread.append.status.v2` for
+uncertain submissions and `thread.pending.v2` when the separate
+`pending_protocol` is advertised. Neither lookup sends a message.
+Keep drafts if the relevant write capability is missing.
+
+#### V1 follow-up
 
 For the selected thread, request `thread.show` with `include_context: true`.
 An authenticated operator can receive an `append_target` containing the
@@ -70,7 +96,7 @@ eligible local lead's `stream_id` and `generation`. If the field is missing
 or null, keep the draft and disable sending. The list and the presence of a
 lead alone cannot establish that a thread accepts public follow-ups.
 
-#### Composite Send
+#### V1 composite send
 
 The following actions use the `thread_ledger.` prefix. Check for
 `append_protocol: "composite_v1"` on contextual show and a matching
