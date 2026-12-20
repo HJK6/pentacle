@@ -18,21 +18,40 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
       return cc.threadStart(namespace, frame);
     },
   });
-  let enabled = false, ready = false, busy = false, expanded = false, pending;
+  let enabled = false, ready = false, busy = false, expanded = false, pending, refused = [];
+  const drafts = doc.createElement('div');
+  drafts.className = 'thread-recovery';
   const node = doc.createElement('div'), box = doc.createElement('textarea'), note = doc.createElement('span');
   const open = doc.createElement('button'), action = doc.createElement('button');
   node.hidden = true; node.className = 'threads-compose';
   box.setAttribute('aria-label', 'First message'); box.placeholder = 'First message in a public thread';
   open.type = action.type = 'button'; open.textContent = 'New thread';
   note.className = 'threads-compose-note'; note.setAttribute('role', 'status');
-  node.append(open, box, note, action);
+  node.append(open, box, note, action, drafts);
   function render() {
-    node.hidden = !ready || (!enabled && !pending && !note.textContent);
+    node.hidden = !ready || (!enabled && !pending && !refused.length && !note.textContent);
     open.hidden = !enabled || expanded || !!pending;
     box.hidden = !expanded || !enabled;
     action.hidden = !pending && box.hidden;
     action.textContent = !pending ? 'Send' : pending.state === 'failed' ? 'Retry' : 'Check status';
     action.disabled = busy || (pending ? pending.state === 'failed' && !enabled : !enabled || !box.value.trim());
+    drafts.replaceChildren();
+    for (const item of refused) {
+      const body = doc.createElement('p'), resume = doc.createElement('button');
+      body.textContent = 'Draft · ' + item.input;
+      body.style.whiteSpace = 'pre-wrap';
+      resume.type = 'button'; resume.textContent = 'Resume';
+      resume.disabled = busy || !enabled || !!pending || !!box.value;
+      resume.onclick = async () => {
+        busy = true; box.readOnly = true; render();
+        try {
+          const saved = await service.resume(item.request_id);
+          refused = saved.refused ?? []; box.value = saved.draft; expanded = true; note.textContent = '';
+        } catch { failed(); }
+        finally { box.readOnly = false; busy = false; render(); box.focus(); }
+      };
+      drafts.append(body, resume);
+    }
   }
   open.onclick = () => { expanded = true; render(); box.focus(); };
   const failed = () => { note.textContent = 'Could not access the saved draft.'; render(); };
@@ -45,8 +64,9 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
       const result = original?.state === 'sending' ? await service.check(original.request_id)
         : await service.submit(original?.input ?? input, original?.request_id);
       pending = result.saved.pending;
+      refused = result.saved.refused ?? [];
       if (!original && box.value === input) box.value = result.saved.draft;
-      note.textContent = result.threadId ? 'Sent' : pending?.state === 'failed' ? 'Failed' : 'Sending';
+      note.textContent = result.threadId ? 'Sent' : pending?.state === 'failed' ? 'Failed' : pending ? 'Sending' : '';
       if (result.threadId) { expanded = !!box.value; await refresh(); }
     } catch { failed(); }
     finally { busy = false; render(); }
@@ -58,6 +78,7 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
       ready = true;
       box.value = saved.draft; expanded = !!box.value;
       pending = saved.pending;
+      refused = saved.refused ?? [];
       if (pending?.state === 'sending') void run();
       if (pending?.state === 'failed') note.textContent = 'Failed';
       render();

@@ -88,12 +88,15 @@ export function decodeThreadPending(value: unknown, read: ReturnType<typeof thre
 /** One public opening per blank composer. Until the receipt arrives there is no thread ID. */
 export type ThreadOpening = {
   draft: string;
+  refused?: { request_id: string; input: string }[];
   pending?: { request_id: string; input: string; state: 'sending' | 'failed' };
 };
 export type OpeningChange = (previous: ThreadOpening) => ThreadOpening;
 export function validThreadOpening(value: unknown): value is ThreadOpening {
   const row = value as ThreadOpening;
-  return typeof row?.draft === 'string' && (row.pending === undefined ||
+  return typeof row?.draft === 'string' &&
+    (row.refused === undefined || (Array.isArray(row.refused) && row.refused.every(r => valid(r?.request_id) && valid(r.input)))) &&
+    (row.pending === undefined ||
     (valid(row.pending?.request_id) && valid(row.pending.input) &&
       (row.pending.state === 'sending' || row.pending.state === 'failed')));
 }
@@ -109,6 +112,17 @@ export function startLookup(original_request_id: string, request_id: string) {
 }
 type OpeningFrame = ReturnType<typeof startMessage> | ReturnType<typeof startLookup>;
 
+/** Only a correlated rejection of the initial write is proof of non-admission. */
+export function openingRefusal(value: unknown, id: string) {
+  const r = value as Record<string, unknown>;
+  if (r?.type !== 'thread_ledger.thread.start.v2.error' || r.request_id !== id || !valid(id)
+    || 'thread_id' in r || 'dispatch_id' in r || 'original_request_id' in r
+    || typeof r.error_code !== 'string' || !['thread_append_v2_disabled', 'thread_disabled',
+      'thread_message_too_large', 'thread_message_invalid', 'thread_title_invalid',
+      'thread_public_append_unauthorized', 'thread_ledger_unauthorized'].includes(r.error_code)) return null;
+  return {type: r.type, request_id: id, error_code: r.error_code};
+}
+
 export function createThreadOpening(options: {
   update: (change: OpeningChange) => Promise<ThreadOpening>;
   nextId: () => string;
@@ -118,12 +132,18 @@ export function createThreadOpening(options: {
   const {update, nextId, online, transport} = options;
   const load = () => update(previous => previous);
   const edit = (draft: string) => update(previous => ({...previous, draft}));
+  const resume = (id: string) => update(previous => {
+    const item = previous.refused?.find(r => r.request_id === id);
+    if (!item || previous.draft || previous.pending) throw new Error('First message changed');
+    return {draft: item.input, refused: previous.refused?.filter(r => r.request_id !== id)};
+  });
   async function submit(input: string, retryId?: string): Promise<{saved: ThreadOpening; threadId?: string}> {
     const frame = startMessage(retryId ?? nextId(), input);
-    const saved = await update(({draft, pending}) => {
+    const saved = await update(previous => {
+      const {draft, pending} = previous;
       if (retryId ? pending?.request_id !== retryId || pending.state !== 'failed' || pending.input !== input
         : !!pending || draft !== input) throw new Error('First message changed');
-      return {draft: retryId ? draft : '', pending: {request_id: frame.request_id, input,
+      return {...previous, draft: retryId ? draft : '', pending: {request_id: frame.request_id, input,
         state: online() ? 'sending' : 'failed'}};
     });
     if (saved.pending?.state !== 'sending') return {saved};
@@ -135,13 +155,21 @@ export function createThreadOpening(options: {
   async function exchange(frame: OpeningFrame, original: string): Promise<{saved: ThreadOpening; threadId?: string}> {
     // A timeout, unknown status or unrelated response can only lead to another lookup.
     const row = await transport(frame).catch(() => null) as Record<string, unknown> | null;
+    if ('input' in frame && openingRefusal(row, original)) {
+      const saved = await update(previous => {
+        if (previous.pending?.request_id !== original) return previous;
+        const refused = [...(previous.refused ?? []), {request_id: original, input: frame.input}];
+        return {draft: previous.draft, refused};
+      });
+      return {saved};
+    }
     if (!row || row.type !== frame.type + '.ok' || row.request_id !== frame.request_id ||
       ('original_request_id' in frame ? row.original_request_id !== original : 'original_request_id' in row) ||
       !valid(row.thread_id) || !valid(row.dispatch_id) ||
       (row.state !== 'saved' && row.state !== 'answered' && row.state !== 'dropped')) return {saved: await load()};
-    const saved = await update(previous => previous.pending?.request_id === original
-      ? {draft: previous.draft} : previous);
+    const saved = await update(({pending, ...other}) => pending?.request_id === original
+      ? other : {...other, pending});
     return {saved, threadId: row.thread_id};
   }
-  return {load, edit, submit, check};
+  return {load, edit, submit, check, resume};
 }

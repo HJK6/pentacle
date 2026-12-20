@@ -547,3 +547,91 @@ test('a fresh draft survives a missing acknowledgment and the original keeps its
   assert.match(resumed.doc.body.textContent, /Working/);
   assert.equal(resumed.button('Retry'), undefined);
 });
+
+const blankList = { ...wire.list, threads: [], start_protocol: 'composite_v2' };
+async function openFirstMessage(t, options) {
+  const panel = await recordPanel(t, { select: false, list: blankList, ...options });
+  panel.button('New thread').click();
+  await flush();
+  const box = panel.doc.querySelector('[aria-label="First message"]');
+  const edit = async text => {
+    box.value = text;
+    box.dispatchEvent(new panel.doc.defaultView.Event('input'));
+    await flush();
+  };
+  return { ...panel, edit, box };
+}
+
+test('offline public opening keeps its own ID and sends once only on explicit Retry', async t => {
+  let before;
+  const store = storeFixture(async rows => {
+    const current = [...rows.values()].find(r => r?.pending?.state === 'failed');
+    if (current) before = current.pending;
+  });
+  const page = await openFirstMessage(t, { store });
+  Object.defineProperty(page.doc.defaultView.navigator, 'onLine', { value: false });
+  const original = '  Not submitted\nexact ';
+  await page.edit(original);
+  page.button('Send').click(); await flush();
+  assert.equal(page.calls(startV2).length, 0);
+  assert.ok(before?.request_id);
+  assert.equal(before.input, original);
+  await page.close();
+  const other = await recordPanel(t, { store, select: false, list: blankList, namespace: 'b'.repeat(64) });
+  assert.equal(other.button('Retry'), undefined);
+  assert.equal(other.calls(startStatus).length, 0);
+  assert.doesNotMatch(other.doc.body.textContent, /Not submitted/);
+  await other.close();
+  const again = await recordPanel(t, { store, select: false, list: blankList,
+    reply: () => ({ state: 'saved', dispatch_id: 'route' }) });
+  assert.equal(again.calls(startV2).length + again.calls(startStatus).length, 0);
+  const retry = again.button('Retry');
+  retry.click(); retry.click(); await flush();
+  assert.deepEqual(again.calls(startV2), [{ type: startV2, request_id: before.request_id, input: original }]);
+});
+
+test('definitive refusal during a first send keeps both drafts without a retry or lookup', async t => {
+  let reject;
+  const page = await openFirstMessage(t, { reply: () => new Promise((_, no) => { reject = no; }) });
+  await page.edit('First text');
+  page.button('Send').click(); await flush();
+  const [first] = page.calls(startV2);
+  await page.edit('Newer text');
+  reject({ type: startV2 + '.error', request_id: first.request_id,
+    error_code: 'thread_append_v2_disabled', message: 'internal detail' });
+  await flush();
+  await page.close();
+  const restored = await recordPanel(t, { store: page.store, select: false, list: blankList });
+  assert.equal(restored.calls(startStatus).length + restored.calls(startV2).length, 0);
+  assert.equal(restored.doc.querySelector('[aria-label="First message"]').value, 'Newer text');
+  assert.match(restored.doc.body.textContent, /First text/);
+  assert.doesNotMatch(restored.doc.body.textContent, /internal detail|Sending/);
+  assert.equal(restored.button('Retry'), undefined);
+  assert.equal(restored.button('Resume').disabled, true);
+  const box = restored.doc.querySelector('[aria-label="First message"]');
+  box.value = ''; box.dispatchEvent(new restored.doc.defaultView.Event('input')); await flush();
+  restored.button('Resume').click(); await flush();
+  assert.equal(box.value, 'First text');
+  assert.equal(restored.calls(startV2).length, 0);
+});
+
+test('unknown first-send status and a switched account never mint a replacement operation', async t => {
+  const page = await openFirstMessage(t, { reply: async () => { throw new Error('late'); } });
+  await page.edit('Account A private draft');
+  page.button('Send').click(); await flush();
+  const [first] = page.calls(startV2);
+  await page.close();
+  const second = await recordPanel(t, { store: page.store, namespace: 'b'.repeat(64), select: false, list: blankList });
+  assert.equal(second.calls(startStatus).length + second.calls(startV2).length, 0);
+  assert.doesNotMatch(second.doc.body.textContent, /Account A/);
+  await second.close();
+  const back = await recordPanel(t, { store: page.store, select: false, list: blankList,
+    reply: frame => ({ thread_id: undefined, state: 'unknown', original_request_id: frame.original_request_id }) });
+  back.button('Check status').click(); await flush();
+  assert.equal(back.calls(startV2).length, 0);
+  assert.equal(back.button('Retry'), undefined);
+  const reads = back.calls(startStatus);
+  assert.equal(reads.length, 2);
+  assert.ok(reads.every(r => r.original_request_id === first.request_id && r.request_id !== first.request_id));
+  assert.notEqual(reads[0].request_id, reads[1].request_id);
+});

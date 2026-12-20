@@ -1,7 +1,7 @@
 'use strict';
 
 const { decodeThreadShow, hasThreadAppendTarget } = require('../pentacle-chat-core/src/services/threadTimeline.ts');
-const { canWriteThreadRecord, threadRecordLookup, threadPendingLookup, startLookup } = require('../pentacle-chat-core/src/services/threadRecord.ts');
+const { canWriteThreadRecord, threadRecordLookup, threadPendingLookup, startLookup, openingRefusal } = require('../pentacle-chat-core/src/services/threadRecord.ts');
 const { runScopedThreadOperation } = require('./thread_scope');
 const { dispatchAuthorizedAppend } = require('./thread_append_guard');
 const present = value => typeof value === 'string' && value.length > 0;
@@ -31,10 +31,19 @@ function createThreadRpc({ client, authority } = {}) {
   function start(event, scope, payload) {
     if (payload?.type !== 'thread_ledger.thread.start.v2') throw new TypeError('Invalid first message');
     const sender = event.sender, accepted = openings.get(sender);
-    return scoped(sender, scope, () => dispatchAuthorizedAppend({ client, sender, payload,
-      authorized: candidate => current(candidate, scope),
-      destinationCurrent: () => accepted?.enabled && openings.get(sender) === accepted &&
-        accepted.scope === scope && accepted.socket === client._ws && accepted.generation === client._socketGeneration }));
+    const original = payload.request_id;
+    return scoped(sender, scope, async () => {
+      try {
+        return await dispatchAuthorizedAppend({ client, sender, payload,
+          authorized: candidate => current(candidate, scope),
+          destinationCurrent: () => accepted?.enabled && openings.get(sender) === accepted &&
+            accepted.scope === scope && accepted.socket === client._ws && accepted.generation === client._socketGeneration });
+      } catch (error) {
+        const refused = openingRefusal(error, original);
+        if (refused) return refused;
+        throw error;
+      }
+    });
   }
   async function show(event, scope, threadId, protocol) {
     if (!present(threadId)) throw new TypeError('Thread unavailable');

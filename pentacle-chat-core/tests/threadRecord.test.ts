@@ -48,6 +48,20 @@ test('first message keeps an offline ID, rejects competing changes and preserves
   assert.equal(calls, 3);
 });
 
+test('ambiguous start errors cannot unlock a new submission, even across restart', async () => {
+  const denied = {type: 'thread_ledger.thread.start.v2.error', request_id: 'opening', error_code: 'thread_append_v2_disabled'};
+  for (const patch of [{type:'error'}, {request_id:'other'}, {error_code:'timeout'}, {dispatch_id:'route'},
+    {thread_id:'somewhere'}, {error_code:'thread_public_append_request_conflict'}]) {
+    let saved: ThreadOpening = {draft:'exact'};
+    const service = createThreadOpening({online: () => true, nextId: () => 'opening',
+      update: async change => saved = change(saved), transport: async () => ({...denied, ...patch})});
+    await service.submit('exact');
+    assert.deepEqual(saved.pending, {request_id:'opening', input:'exact', state:'sending'});
+    await assert.rejects(service.resume('opening'));
+    await assert.rejects(service.submit('exact', 'opening'));
+  }
+});
+
 test('only an explicitly capable, freshly selected thread can save without a lead', () => {
   assert.equal(canWriteThreadRecord(show, 't', true), true);
   assert.equal(hasThreadAppendTarget(show, 't', true), false);
