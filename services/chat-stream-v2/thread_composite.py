@@ -402,7 +402,7 @@ def _reconcile(conn, ledger, record, dest, saved):
     if status["state"] == "landed":
         _finish(conn, record)
     elif native._definitely_not_started(
-        conn, saved, tags.receipt_rows(conn, key, saved["lead_stream_id"]).fetchall()
+        conn, saved, tags.receipt_rows(conn, key, saved["lead_stream_id"]).fetchall(), composite_route=record
     ):
         _finish(conn, record, error="not_delivered")
 
