@@ -42,6 +42,8 @@ async def services(h, tmp_path):
     notify = Notify(h.ledger.questions_path, comms=h.comms, sessions=h.sessions,
                     notice_store=h.store, outbound=h.queue)
     notify.thread_ledger = h.ledger
+    previous = getattr(h.server, "notify", None)
+    h.server.notify = notify
     await notify.start()
     assets = Assets(str(tmp_path / "assets.db"), sessions=h.sessions)
     try:
@@ -50,6 +52,7 @@ async def services(h, tmp_path):
         notify.report_assets = assets
         yield notify, assets
     finally:
+        h.server.notify = previous
         await assets.stop()
         await notify.stop()
 

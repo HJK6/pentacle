@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import Counter
-from contextlib import ExitStack, nullcontext
+from contextlib import AsyncExitStack, ExitStack, nullcontext
 import json
 import logging
 import sqlite3
@@ -91,6 +91,22 @@ def _actor_role(conn, composite, server, auth):
                 and (advisor.get("stream_id"), advisor.get("generation")) == (stream, generation)):
             return "advisor", stream, generation
     return "seat", stream, generation
+
+
+async def _closing_reports(stack, assets, sources):
+    # Publish takes lifecycle then review. Never queue here: submit takes
+    # review then host transfer, while ask takes host transfer then lifecycle.
+    busy = False
+    try:
+        async with asyncio.timeout(0):
+            await stack.enter_async_context(assets._review_lock)
+    except TimeoutError:
+        busy = True
+    # The lifecycle lock prevents first publication even when an unrelated
+    # review owns the lock. A bound report needs a stable review snapshot.
+    cards = await assets._call("thread_close_cards", sources=sources, busy=busy)
+    if cards is None or (cards and not await assets.notify._db.call("thread_cards_consumed", cards)):
+        return "thread_review_busy" if busy else "thread_report_pending"
 
 
 def _require_lead(conn, actor, generation, identity):
@@ -944,14 +960,25 @@ class ThreadLedger:
         # prompt.ask holds this same producer lock from admission through its separate store commit.
         releasing = action in {"thread.park", "thread.defer", "thread.finish", "thread.retire",
                                "thread.merge", "thread.lead.clear", "thread.lead.set"}
-        lead = None
+        closing = action in ("thread.finish", "thread.retire")
+        assets = getattr(getattr(self.server, "notify", None), "report_assets", None) if closing else None
+        report_error = None
+        lead = scope = None
         lock = nullcontext()
         identity = args.get("thread_id")
         if releasing and isinstance(identity, str):
+            def current_binding(conn):
+                current = thread_leads.current_lead(conn, identity)
+                if not closing:
+                    return current, None
+                # Include a clear followed by a return to the same seat (or no seat).
+                version = conn.execute("SELECT max(sequence) FROM v2_thread_events WHERE thread_id=?",
+                                       (identity,)).fetchone()[0]
+                return current, (version, thread_registry.thread_source_ids(conn, identity))
             def binding(conn):
                 self._authorize(conn, action, auth)
-                return thread_leads.current_lead(conn, identity)
-            lead = await self.store.read_feature(binding)
+                return current_binding(conn)
+            lead, scope = await self.store.read_feature(binding)
             sessions = getattr(self.server, "sessions", None)
             if lead and sessions is not None:
                 lock = sessions._lifecycle_lock(*sessions.split(lead["stream_id"]))
@@ -982,7 +1009,7 @@ class ThreadLedger:
             if action in thread_registry.ACTIONS:
                 if role == "seat":
                     _require_lead(conn, actor, generation, args.get("thread_id"))
-                if releasing and isinstance(identity, str) and thread_leads.current_lead(conn, identity) != lead:
+                if releasing and isinstance(identity, str) and current_binding(conn) != (lead, scope):
                     raise ValueError("thread_revision_conflict")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
@@ -993,7 +1020,7 @@ class ThreadLedger:
                                                  (self.composite_stream, args["request_id"])).fetchone()
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  front_desk=desk,
-                                                 questions_path=self.questions_path)
+                                                 questions_path=self.questions_path, report_error=report_error)
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
                 if action == "thread.open" and role == "desk" and previous_open is None:
@@ -1001,7 +1028,12 @@ class ThreadLedger:
                                                             result["thread_id"], actor, generation)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
                     pending = thread_direct_answers.pending(conn, self.questions_path, lead)
-                    if action in ("thread.lead.set", "thread.lead.clear"):
+                    if closing:
+                        # Bound questions were checked by pre-close origin. A reused
+                        # producer can still have open questions on another thread.
+                        pending = [q for q in pending if "origin_thread_id" not in q.keys()
+                                   or not q["origin_thread_id"]]
+                    elif action in ("thread.lead.set", "thread.lead.clear"):
                         pending = [q for q in pending if not thread_assets.follows_thread(conn, q, identity, lead)]
                     if pending:
                         raise ValueError("thread_question_pending")
@@ -1202,8 +1234,14 @@ class ThreadLedger:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result
             try:
-                async with lock:
-                    result = await self.write(mutate)
+                if not closing:
+                    async with lock:
+                        result = await self.write(mutate)
+                else:
+                    async with lock, AsyncExitStack() as stack:
+                        if assets and scope:
+                            report_error = await _closing_reports(stack, assets, scope[1])
+                        result = await self.write(mutate, settle_on_cancel=True)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
             if action in {"thread.post", "thread.reply"}:
