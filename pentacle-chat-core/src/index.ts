@@ -56,3 +56,5 @@ export type { DashboardLink, DesignPresentation, DesignTarget } from './services
 
 export { buildDirectStart, hostProfile, buildSpawnRequest, createSpawnIntentKeeper, classifySpawnFailure } from './services/spawnIntent.cjs';
 export type { SpawnCatalog, SpawnRequest } from './services/spawnIntent.cjs';
+
+export * from './services/threadTimeline';
