@@ -5,6 +5,7 @@ import json
 
 import thread_composite as composite
 import thread_direct
+import thread_lifecycle as lifecycle
 import thread_registry as registry
 import thread_tags as tags
 
@@ -73,9 +74,11 @@ def authorize_subject(conn, ledger, subject, role, auth):
     return True
 
 
-def _active(conn, current):
+def _appendable(conn, current):
     if tags.setting(conn, tags.APPEND_V2) != "on":
         raise ValueError("thread_append_v2_disabled")
+    if current and current["state"] == "parked" and lifecycle.projection(conn, current["thread_id"])["return"]:
+        return
     if not current or current["state"] != "open":
         raise ValueError("thread_transition_invalid")
 
@@ -85,7 +88,7 @@ def advertise(conn, ledger, current, auth):
         operator(ledger, auth)
         composite._sources(conn, ledger, current["thread_id"])
         current["pending_protocol"] = PROTOCOL
-        _active(conn, current)
+        _appendable(conn, current)
     except ValueError:
         return
     current.update(append_protocol=PROTOCOL, append_target=None)
@@ -114,7 +117,7 @@ class Destination(composite.ThreadSource):
                 raise ValueError(composite.CONFLICT)
             return
         current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (self.composite, self.identity)).fetchone()
-        _active(conn, current)
+        _appendable(conn, current)
         if (composite.reservation(conn, key) or tags.receipt_rows(conn, key).fetchone()
                 or conn.execute("SELECT 1 FROM v2_thread_direct_turns WHERE request_id=?", (key,)).fetchone()
                 or conn.execute("SELECT 1 FROM v2_thread_direct_attempts WHERE send_key=?", (key,)).fetchone()):
@@ -127,7 +130,22 @@ class Destination(composite.ThreadSource):
         record = composite.route(conn, self.key)
         if not 0 < record["event_id"] <= SAFE_INTEGER:
             raise ValueError("thread_cursor_overflow")
+        lifecycle.wake_on_message(conn, self.identity, record["event_id"], record["actor_stream_id"])
         self.file(conn, record)
+
+
+def settle_wake(conn, thread_id, event_id, actor, generation, *, stay_active_reason=None):
+    """After marking a V2 route terminal, in the same writer. Use its original USER event ID."""
+    if not conn.in_transaction:
+        raise RuntimeError("thread settlement requires the writer transaction")
+    wake = lifecycle.current_wake(conn, thread_id)
+    if not wake or event_id < wake["first_event_id"]:
+        return
+    # USER IDs increase in commit order. Earlier work is independent of this wake.
+    if conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND event_id>=?
+            AND {OUTSTANDING} LIMIT 1""", ("thread:" + thread_id, wake["first_event_id"])).fetchone():
+        return
+    lifecycle.settle_return(conn, wake, actor, generation, stay_active_reason)
 
 
 def _fields(args, *fields):
