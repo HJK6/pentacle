@@ -12,7 +12,7 @@ from test_advisor_rule_forward import operator
 from test_assistant_composite_addressing import _run
 from test_thread_direct import prepare
 from test_thread_overlap import restart
-from test_thread_record import enable
+from test_thread_record import enable, opened
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 START = "thread_ledger.thread.start.v2"
@@ -275,6 +275,8 @@ def test_no_partial_open_or_work_on_interruption(tmp_path, monkeypatch):
 def test_competing_clients_and_changed_intent(tmp_path, monkeypatch):
     from test_thread_answer import ANSWER, answer, bind, seat
     from test_thread_record import rpc
+    from test_thread_work_notice import notices
+    from thread_reply_duty import return_due
 
     monkeypatch.chdir(tmp_path)
 
@@ -304,8 +306,17 @@ def test_competing_clients_and_changed_intent(tmp_path, monkeypatch):
                 assert "error_code" in await a.rpc("thread_ledger.thread.append.v1", thread_id=identity,
                                                    request_id=KEY, input=BODY, expected_lead=None)
                 assert await h.receipts() == (1, 1)
+                h.composite.thread_ledger = h.ledger
+                await return_due(h.composite)
+                alert, = await notices(h)
+                assert f"thread show {identity} " in alert["body"]
                 sequence = await bind(h, identity)
+                await return_due(h.composite)
+                _, notice = await notices(h)
+                assert f"thread read {identity} {KEY} --assignment-sequence {sequence} " in notice["body"]
                 await rpc(h, ANSWER, seat(h), request_id="answer", **answer(first, sequence))
+                await return_due(h.composite)
+                assert len(await notices(h)) == 2
                 assert (await peer.rpc(STATUS, original_request_id=KEY))["state"] == "answered"
                 assert await start(a) == dict(first, state="answered")
                 other = await peer.rpc("thread_ledger.thread.append.v2", request_id="other",
@@ -395,7 +406,8 @@ def test_current_audience_and_origin_proof(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_connection_loses_trust_before_insert(tmp_path, monkeypatch):
+@pytest.mark.parametrize("new_thread", [True, False])
+def test_connection_loses_trust_before_insert(tmp_path, monkeypatch, new_thread):
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
@@ -403,6 +415,9 @@ def test_connection_loses_trust_before_insert(tmp_path, monkeypatch):
         await enable(h)
         async with clients(h, tmp_path) as ((_, sender), _):
             async with operator(h, sender) as client:
+                args = dict(type=START, request_id=KEY, input=BODY)
+                if not new_thread:
+                    args.update(type="thread_ledger.thread.append.v2", thread_id=await opened(h))
                 original = h.store.admit_assistant_composite_input
                 paused, resume = asyncio.Event(), asyncio.Event()
 
@@ -412,7 +427,7 @@ def test_connection_loses_trust_before_insert(tmp_path, monkeypatch):
                     return await original(**kwargs)
 
                 monkeypatch.setattr(h.store, "admit_assistant_composite_input", pause)
-                await client.send(dict(type=START, request_id=KEY, input=BODY))
+                await client.send(args)
                 try:
                     await asyncio.wait_for(paused.wait(), 3)
                     refused = await client.rpc("hello", client="pentacle", auth_v2={})
@@ -422,6 +437,7 @@ def test_connection_loses_trust_before_insert(tmp_path, monkeypatch):
                 reply = await client.recv()
                 assert reply["request_id"] == KEY and "error_code" in reply and "thread_id" not in reply
                 assert await h.receipts() == (0, 0)
-                assert not await h.store.read_feature(lambda c: c.execute("SELECT 1 FROM v2_threads").fetchone())
+                assert await h.store.read_feature(
+                    lambda c: c.execute("SELECT count(*) FROM v2_threads").fetchone()[0]) == int(not new_thread)
 
     _run(tmp_path, journey, front_desk=True)

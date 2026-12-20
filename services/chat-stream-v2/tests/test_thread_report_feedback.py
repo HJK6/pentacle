@@ -282,6 +282,10 @@ def test_finished_binding_allows_read_and_replay_only(tmp_path, monkeypatch):
             assert (await call(assets, "review.submit", question_id="review", submit_id="end"))["left"] == 0
             await h.queue.drain_once(force=True)
             from test_thread_lifecycle import decision
+            with pytest.raises(ValueError, match="thread_report_pending"):
+                await decision(h, "finish", identity, "too-early", evidence="unresolved")
+            resolved = await call(assets, "comment.resolve", actor(h, SENDER), comment_id="note")
+            assert resolved["type"] == "asset.comment.resolve.ok", resolved
             await decision(h, "finish", identity, "finish", evidence="resolved")
             assert await partial(assets) == first
             assert (await call(assets, "review.get"))["type"] == "asset.review.get.ok"

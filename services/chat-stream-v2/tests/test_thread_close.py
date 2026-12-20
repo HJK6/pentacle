@@ -123,6 +123,22 @@ async def review(assets, verb, **args):
                                "asset_id": "findings", "expected_revision": 1, **args})
 
 
+def test_closed_report_stays_readable_without_new_decisions(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        async with setup(h, tmp_path, monkeypatch) as (identity, _, assets):
+            assert (await assets.asset(publish(h, identity)))["type"] == "asset.publish.ok"
+            assert (await review(assets, "review.set", review_status="approved"))["type"] == "asset.review.set.ok"
+            await h.queue.drain_once(force=True)
+            assert (await decide(h, identity, "finish", "close", evidence="receipt"))["state"] == "finished"
+            assert (await review(assets, "get"))["type"] == "asset.get.ok"
+            after = await review(assets, "review.set", review_status="pending_review")
+            assert after["error_code"] == "asset_unauthorized", after
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 @pytest.mark.parametrize("kind", ["question", "report"])
 def test_unassigned_item_survives_switch_off_then_resolves(tmp_path, monkeypatch, kind):
     monkeypatch.chdir(tmp_path)

@@ -906,17 +906,17 @@ class ThreadLedger:
 
     def wire_handlers(self):
         handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
-        for action in (thread_start.START, thread_start.STATUS):
-            handlers["thread_ledger." + action] = self._handle_start
+        for action in (thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS):
+            handlers["thread_ledger." + action] = self._handle_operator_record
         return handlers
 
-    async def _handle_start(self, msg, *, admit_operator=None):
+    async def _handle_operator_record(self, msg, *, admit_operator=None):
         # Pin the server's connection-bound proof across queueing and transaction entry.
         auth = dict(msg.get("_auth_context") or {})
         auth["current_operator"] = admit_operator() if admit_operator else None
         return await self.handle(dict(msg, _auth_context=auth))
 
-    _handle_start.takes_operator_admission = True
+    _handle_operator_record.takes_operator_admission = True
 
     async def handle(self, msg):
         action = msg["type"].removeprefix("thread_ledger.")

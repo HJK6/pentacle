@@ -112,6 +112,8 @@ def test_unassigned_merge_alert_and_pending_pages(tmp_path, monkeypatch):
         await return_due(h.composite)
         await drain(h)
         assert h.inputs_at(SEAT_A) == 1
+        with pytest.raises(VerbError, match="thread_pending_reply"):
+            await decide(h, target, "finish", "premature", evidence="original still pending")
         assert f"thread show {target} " in (await notices(h))[0]["body"]
         await rpc(h, APPEND, thread_id=target, request_id="second", input="separate item")
         await return_due(h.composite)

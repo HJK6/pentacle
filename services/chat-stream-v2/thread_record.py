@@ -50,6 +50,10 @@ def operator(ledger, auth):
         raise ValueError(composite.UNAUTHORIZED)
     if "credential_id" in auth:
         credential = auth["credential_id"]
+        if "current_operator" in auth:
+            current = auth["current_operator"]
+            if not callable(current) or current() != actor:
+                raise ValueError(composite.UNAUTHORIZED)
         if (not isinstance(credential, str) or not credential or actor != "operator:" + credential
                 or auth.get("transport") != "v2" or auth.get("operator_trusted") is not True):
             raise ValueError(composite.UNAUTHORIZED)
@@ -146,6 +150,8 @@ class Destination(composite.ThreadSource):
             raise ValueError("thread_cursor_overflow")
         lifecycle.wake_on_message(conn, self.identity, record["event_id"], record["actor_stream_id"])
         self.file(conn, record)
+        if operator(self.ledger, self.auth) != record["actor_stream_id"]:
+            raise ValueError(composite.UNAUTHORIZED)
 
 
 def settle_wake(conn, thread_id, event_id, actor, generation, *, stay_active_reason=None):
