@@ -23,8 +23,7 @@ not tasks the agent should pretend it completed.
 
 Early in setup, ask the owner these simple questions and apply the answers:
 
-- Do you want the **always-on assistant**? If so, what **name** and **icon**
-  should it use? (Default name in this kit is **Zephyr**.)
+- Keep **Zephyr** as the name of the built-in assistant or choose another name?
 - Do you want to connect a **ChatGPT "Dot"** agent for large assignments?
 - Do you want to change the app **icons or colours** from the shipped defaults?
 - What do you want to **call your machines** (display names)?
@@ -42,6 +41,9 @@ Keep the defaults if the owner has no preference.
    Node.js 22.12+, Python 3.11+, tmux, dependencies and provider paths. Use a
    private workspace outside this checkout. For mobile-only use, the daemon
    needs the Python dependencies, tmux and provider CLI; the web host is optional.
+   For a fresh installation with Zephyr, use the [assistant setup steps](#name-and-bootstrap-your-own-assistant)
+   in place of steps 3 and 4, then continue at step 5. Confirm a reply from
+   Zephyr in the assistant chat. Preserve existing installations and bindings.
 3. **Configure one consistent host.** Use `--local-host local`, `local` in client
    host lists, the real provider executable paths, and the real transcript
    directory. Store the database/config/credentials outside the public repo.
@@ -108,7 +110,7 @@ or change the vendored dependency to make installation work.
 ## Name and bootstrap your own assistant
 
 Follow the exact [two-phase own-assistant recipe](docs/assistant.md#bootstrap-your-own-assistant)
-after ordinary daemon/provider setup. Run the checked-in wrapper with explicit
+after installing dependencies and signing in to the provider. Run the checked-in wrapper with explicit
 endpoint, owner-only operator credential, physical host label, name,
 provider/model/effort, private workspace and instructions file. Dry-run has no
 mutation. Activation uses authenticated operator spawn, returns the actual ready

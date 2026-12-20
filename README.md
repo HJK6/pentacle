@@ -1,9 +1,12 @@
 # Pentacle
 
 Run coding agents on one machine or several. Pentacle keeps their chats,
-terminals, questions and work history in one workspace. Start a session
-yourself or [set up an assistant](docs/assistant.md) to delegate work,
-follow up and bring decisions back to you.
+terminals, questions and work history in one workspace. **Zephyr**, Pentacle’s
+built-in assistant, can delegate work, follow up and bring decisions back to you.
+
+[Watch the 45-second demo](https://pentacle.bot/#demo) to see Zephyr coordinate
+two agents building offline maps. Follow a conversation in a thread, check
+progress in Lanes and decide when the app should download maps.
 
 ## Explore the workspace
 
@@ -57,6 +60,11 @@ mkdir -p "$HOME/.config/pentacle" "$HOME/workspace"
 chmod 700 "$HOME/.config/pentacle"
 cp pentacle.config.example.js "$HOME/.config/pentacle/pentacle.config.js"
 ```
+
+**Starting with Zephyr?** After step 1, follow the
+[assistant setup guide](docs/assistant.md#bootstrap-your-own-assistant)
+instead of steps 2–4. It starts its own daemon and web host with private
+state and shows you how to verify a reply from Zephyr.
 
 **2. Issue the web host's daemon credential** without printing it.
 This command refuses to overwrite an existing file. The path matches `chatStream.tokenPath` in the example config.

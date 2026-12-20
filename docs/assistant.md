@@ -1,8 +1,17 @@
-# Optional persistent assistant
+# Zephyr, Pentacle’s built-in assistant
 
-The assistant is an ordinary top-level session identified by a configured role. It uses the existing chat view, transcripts, reports, questions, spawn reservations and handoff. This option adds no service, database or model router. It is disabled by default.
+Zephyr runs as a persistent top-level session. It can delegate tasks to other
+agents and bring questions and reports back to your chat. In the
+[product demo](https://pentacle.bot/#demo), Zephyr coordinates two agents
+working on offline maps.
 
-You give the assistant a name and an icon. This guide uses the default name **Zephyr**, shown with a machine sigil as its icon (see the screenshots in the mobile README). Both are yours to change: set the name when you bootstrap the assistant (the `--name` value below), and the icon follows the host's sigil/colour. The display name is data, never authorization. The public default is Zephyr. Set `PENTACLE_ASSISTANT_COMPOSITE_TITLE` privately to retain your own display name; clients prefer the daemon-provided name. Microphone recognition has its own single private override, `MIC_ASSISTANT_NAME` (see [microphone setup](../mic-server/README.md)); its default is also Zephyr. Existing composite addresses and stored identity keys remain protocol identifiers.
+The assistant ships with Pentacle. The example configuration leaves the
+assistant role unset. After step 1 of the [quick start](../README.md#quick-start),
+[connect the assistant](#bootstrap-your-own-assistant) to your provider and
+private workspace. The configured role identifies the session. It uses the
+same chats, transcripts, reports, questions and handoffs as other sessions.
+
+The default name is **Zephyr**. Choose another name with `--name` during setup. The icon follows the host’s sigil and colour. The display name grants no permissions. Set `PENTACLE_ASSISTANT_COMPOSITE_TITLE` privately to retain your own display name; clients prefer the daemon-provided name. Microphone recognition has its own single private override, `MIC_ASSISTANT_NAME` (see [microphone setup](../mic-server/README.md)); its default is also Zephyr. Existing composite addresses and stored identity keys remain protocol identifiers.
 
 ## Configuration
 
@@ -12,7 +21,13 @@ Clients pin an exact role match ahead of the normal attention order while retain
 
 ## Bootstrap your own assistant
 
-Run this from a public checkout with its Python dependencies and candidate `agent-orch` installed, tmux and a working provider CLI. In every shell used below, activate the installed environment (`source .venv-dev/bin/activate` after [developer installation](developer_onboarding.md#1-install-prerequisites)), or use that environment's Python executable explicitly. The provider account must already be logged in and support your explicit model/effort; check the installed `agent-orch models` catalog as well as your account. The assistant's name (for example Zephyr), physical host label (`local` here), provider/model and protected task role (`assistant`) are distinct. Keep instructions, process memory, credentials, config and stores outside the checkout. [Agent setup](../AGENT_SETUP.md) covers ordinary installation; this wrapper adds the named protected backend and exact composite configuration.
+This recipe is for a fresh installation. It uses a separate database and
+the same ports as the quick start. If you just tried the quick start, stop
+only the web host and daemon you started for that trial before continuing.
+Your trial history stays in its original database. For an existing assistant,
+keep its configuration and stores and use [binding readback and recovery](#binding-readback-and-recovery).
+
+Run this from a public checkout with its Python dependencies and candidate `agent-orch` installed, tmux and a working provider CLI. In every shell used below, activate the installed environment (`source .venv/bin/activate` after quick start step 1 or `source .venv-dev/bin/activate` after [developer installation](developer_onboarding.md#1-install-prerequisites)), or use that environment's Python executable explicitly. The provider account must already be logged in and support your explicit model/effort; check the installed `agent-orch models` catalog as well as your account. The assistant's name (for example Zephyr), physical host label (`local` here), provider/model and protected task role (`assistant`) are distinct. Keep instructions, process memory, credentials, config and stores outside the checkout. [Agent setup](../AGENT_SETUP.md) covers ordinary installation; this wrapper adds the named protected backend and exact composite configuration.
 
 1. Prepare a private working directory and a compact instructions file. The example paths below are operator-chosen variables, not host defaults. Do not overwrite existing files. Include references to your private `soul.md`, process `MEMORY.md`, active work and commitments; the soul owns local paths/capabilities, while memory owns facts/preferences/decisions. Copy [the process kit](../process/README.md) separately when desired, and configure the daemon's `PENTACLE_MEMORY_ROOT` and CLI's `AGENT_ORCH_MEMORY_REPO` to that copy. Role discovery uses `agents/assistant_baseline.md` in the CLI memory root when you author one privately; the bootstrap passes the explicit instructions file to initial spawn without modifying it.
 
@@ -54,7 +69,7 @@ python3 services/chat-stream-v2/main.py \
   --spawn-cwd "$PRIVATE_WORKSPACE"
 ```
 
-4. In another shell, invoke the actual [bootstrap tool](../tools/bootstrap_assistant.py). All authority-bearing inputs are explicit; it never selects an inherited endpoint or invents an operator CLI flag. It uses the daemon's operator nonce challenge/proof, requests a top-level protected role, and inspects the ready backend's actual stream, generation and effective tuple. Optional `--account` selects an alias and verifies its actual binding, retained in the intent and receipt. It refuses existing outputs/bindings rather than replace an installation. `--dry-run` validates inputs and prints a plan with no network, spawn or file mutation; remove that flag to provision. The tool preserves the instructions and writes `assistant.env`, `assistant-config.json`, `assistant-receipt.json`, `assistant-client.cjs` and a durable `assistant-bootstrap-intent.json` with mode 0600. The intent records the exact request/backend before spawn so an ambiguous failure cannot create a second owner. Partial failure is an inspect/recover action, not permission to blindly spawn again.
+4. In another shell, activate the same environment and set the same four path variables from step 1. Invoke the actual [bootstrap tool](../tools/bootstrap_assistant.py). All authority-bearing inputs are explicit; it never selects an inherited endpoint or invents an operator CLI flag. It uses the daemon's operator nonce challenge/proof, requests a top-level protected role, and inspects the ready backend's actual stream, generation and effective tuple. Optional `--account` selects an alias and verifies its actual binding, retained in the intent and receipt. It refuses existing outputs/bindings rather than replace an installation. `--dry-run` validates inputs and prints a plan with no network, spawn or file mutation; remove that flag to provision. The tool preserves the instructions and writes `assistant.env`, `assistant-config.json`, `assistant-receipt.json`, `assistant-client.cjs` and a durable `assistant-bootstrap-intent.json` with mode 0600. The intent records the exact request/backend before spawn so an ambiguous failure cannot create a second owner. Partial failure is an inspect/recover action, not permission to blindly spawn again.
 
 ```sh
 python3 tools/bootstrap_assistant.py \
