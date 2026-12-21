@@ -213,3 +213,23 @@ test('Done has a lifecycle word but never enters the open board', () => {
   const frame = applyWorkLanesFrame(emptyWorkLanesInventory(), { ...fixture.inventory_frame, lanes: [{ ...source, state: 'done' }] });
   assert.equal(frame.lanes.length, 0);
 });
+
+test('lane detail and sidebar separate the owning thread from the current executor', () => {
+  const owner = 'thr-' + 'b'.repeat(32);
+  for (const executor of [null, { stream_id: 'sample:replacement', generation: 'g2' }]) {
+    const source = fixture.inventory_frame.lanes[0];
+    const single = applyWorkLanesFrame(emptyWorkLanesInventory(), {
+      ...fixture.inventory_frame, lanes: [{ ...source, accountable_thread_id: owner, executor }],
+    });
+    const classic = mount(renderWorkLanesPanelHtml(single, helpers));
+    const next = mount('').getElementById('root')!;
+    const control = mountLanesCard(next, { getState: () => ({ inventory: single }) });
+    control.openLane(source.lane_id);
+    for (const root of [classic, next]) {
+      const row = root.querySelector('.lane-ownership')!;
+      assert.ok(row?.textContent?.includes(owner));
+      assert.ok(row.textContent.includes(executor?.stream_id ?? 'Unassigned'));
+    }
+    control.destroy();
+  }
+});

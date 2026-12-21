@@ -296,3 +296,18 @@ test('web Later uses the existing answer route and can bring back a question', a
   await new Promise(done => setImmediate(done));
   assert.deepEqual(snooze.mock.calls.map(call => call.arguments[0]), [{ question_id: 'return', until: null }]);
 });
+
+test('switched Later preserves presets and opens Threads without disclosing question text', t => {
+  const open = t.mock.fn(), send = t.mock.fn(), snooze = t.mock.fn();
+  const { card } = questionControls(t, {
+    notifications: [cardQuestion('current', { snoozed_until: null })],
+    cc: { promptSnooze: snooze }, sendLaterMessage: send, threadHome: () => true, openThreads: open,
+  });
+  clickText(card, 'Later');
+  assert.match(card.textContent, /1 hour/);
+  assert.doesNotMatch(card.textContent, /Something else/);
+  clickText(card, 'Open Threads');
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(send.mock.callCount(), 0);
+  assert.equal(snooze.mock.callCount(), 0);
+});

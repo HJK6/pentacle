@@ -276,6 +276,27 @@ test('14, 24, 31: adjacent clicks survive a pending write and a Submit retry use
   assert.notEqual(ids()[2], ids()[0]);
 });
 
+test('a saved final Submit shows its delivery state and retries the existing receipt', async t => {
+  const { $, open, state, click } = await setup(t);
+  await open();
+  await click('.rv-rest');
+  state.submitDelivery = 'pending';
+  await click('.nq-report-submit');
+  let receipt = $('.nq-report-sent');
+  assert.ok(receipt && !receipt.hidden);
+  assert.equal(receipt.textContent, 'Delivery pending');
+  assert.ok($('.nq-report-submit'));
+
+  state.submitDelivery = 'superseded';
+  await click('.nq-report-submit');
+  receipt = $('.nq-report-sent');
+  assert.ok(receipt && !receipt.hidden);
+  assert.equal(receipt.textContent, 'Submission superseded');
+  const ids = state.log.filter(([verb]) => verb === 'assetReviewSubmit').map(([, call]) => call.submit_id);
+  assert.equal(ids.length, 2);
+  assert.equal(ids[1], ids[0]);
+});
+
 test('14, 28, 33: replacing the publication while transcribing cannot send old words to the new report', async t => {
   let finish;
   const { $, open, state, click, frame } = await setup(t, publication(), {

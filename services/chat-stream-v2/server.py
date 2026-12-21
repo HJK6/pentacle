@@ -1038,6 +1038,7 @@ class Server:
         #: Scoped connections whose latest per-RPC recheck found the credential
         #: revoked, so egress (broadcasts) stops within one heartbeat too.
         self._client_scoped_revoked: set[Any] = set()
+        self._client_home_history: set[Any] = set()
         #: Wire-provided client names are claims only. A UI principal enters this
         #: connection-local map only after an auth-v2 proof checks against the
         #: existing operator credential registry.
@@ -2254,6 +2255,7 @@ class Server:
         self._client_dot_connections.discard(websocket)
         self._client_scoped_connections.discard(websocket)
         self._client_scoped_revoked.discard(websocket)
+        self._client_home_history.discard(websocket)
         self._tls_connections.discard(websocket)
         self._operator_challenges.pop(websocket, None)
         self._operator_rejected.discard(websocket)
@@ -2832,7 +2834,7 @@ class Server:
                     websocket in self.work_lanes.update_clients):
                 dispatch_msg["_client_websocket"] = websocket
             if verb in {
-                "hello", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
+                "hello", "ping", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
                 "work.item.seats", "work.lane.state",
                 "work_lanes.updates", "work_lanes.updates.seen",
                 # Upload verbs carry the owning connection so an interrupted
@@ -2912,6 +2914,9 @@ class Server:
         if hasattr(reply, "__aiter__"):
             return reply
         frames = list(reply) if isinstance(reply, list) else [reply]
+        if (websocket in self._clients and verb == "thread_ledger.assistant.home.history"
+                and frames and frames[0].get("type") == "thread_ledger.assistant.home.history.ok"):
+            self._client_home_history.add(websocket)
         # Record blob ownership when a scoped credential completes an upload, so a
         # later fetch/transcribe/send-attachment can be confined to its own blobs.
         if (verb == "upload_blob_chunk" and websocket in self._client_scoped_connections
@@ -3518,7 +3523,14 @@ class Server:
 
     # -- handlers (no business logic lives here) ---------------------------
 
-    async def _on_ping(self, _msg: dict[str, Any]) -> dict[str, Any]:
+    async def _on_ping(self, msg: dict[str, Any]) -> dict[str, Any]:
+        websocket = msg.get("_client_websocket")
+        if websocket in self._client_home_history:
+            try:
+                await self.thread_ledger.verify_home_history_operator(msg["_auth_context"])
+            except ValueError:
+                self._unregister_client(websocket)
+                await self._close_ws(websocket, 1008, "operator_credential_revoked")
         return {"type": "pong"}
 
     @staticmethod
@@ -5663,6 +5675,8 @@ class Server:
             envelope = payload.get("envelope")
             if not isinstance(envelope, dict):
                 raise ValueError("assistant_question_envelope_required")
+            if "thread_id" in payload and self._composite_for_message(msg) is not self.assistant_composite:
+                raise ValueError("assistant_question_actor_unverified")
             # The established question store retains issuer provenance.  This
             # server-only marker permits a hidden composite lead to ask while
             # keeping response delivery on the current lane binding.
@@ -5680,6 +5694,14 @@ class Server:
             "_auth_context": {**auth, "assistant_composite_question_proxy": True},
         })
 
+    async def _assistant_home_question_state(self, stream_id: str, question_id: str) -> str | None:
+        if self.notify is None:
+            return None
+        return await self.notify.home_question_state(stream_id, question_id)
+
+    async def _recover_assistant_home_question(self, stream_id: str, input_id: str, question_id: str) -> bool:
+        return self.notify is not None and await self.notify.recover_home_question(stream_id, input_id, question_id)
+
     async def _assistant_question_answer(
         self, question_id: str, body: str, source_msg: dict[str, Any],
     ) -> dict[str, Any]:
@@ -5695,6 +5717,7 @@ class Server:
         if auth.get("operator_authenticated") is not True:
             return {"ok": False, "error_code": "assistant_question_answer_unauthorized"}
         request_id = str(source_msg.get("request_id") or source_msg.get("optimistic_id") or question_id)
+        answer_source = {"message_id": request_id, "body": body, "verified": True, "route": "assistant_composite_reply"}
         reply = await self.notify.prompt({
             "type": "prompt.answer",
             "request_id": "assistant-question-answer:" + request_id,
@@ -5702,10 +5725,11 @@ class Server:
             "text": body,
             "_auth_context": {**auth, "assistant_composite_question_answer_proxy": True},
             # The operator's own authenticated reply is the answer's source.
-            "_answer_source": {"message_id": request_id, "body": body, "verified": True,
-                               "route": "assistant_composite_reply"},
+            "_answer_source": answer_source,
         })
-        return {"ok": bool(str(reply.get("type") or "").endswith(".ok")), "reply": reply}
+        stored_answer = ((reply.get("question") or {}).get("answer") or {})
+        return {"ok": bool(str(reply.get("type") or "").endswith(".ok")), "reply": reply,
+                "source_confirmed": stored_answer.get("source") == answer_source}
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_work_lanes import (WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,

@@ -69,6 +69,7 @@ function transport(data) {
       if (name === 'assetReviewSubmit') {
         const result = { ok: true, accepted: review.unsent.accepts, comments: review.unsent.entries,
           left: review.left, outcome: review.left ? 'partial' : review.comments.length ? 'feedback' : 'accept' };
+        if (state.submitDelivery) result.delivery_status = state.submitDelivery;
         review.accepts.forEach(a => { a.sent = true; });
         entries.forEach(e => { e.sent_revision ??= asset.revision; });
         review.unsent = { accepts: 0, entries: 0 };

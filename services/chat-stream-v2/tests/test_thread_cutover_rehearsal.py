@@ -1,4 +1,6 @@
 """Rehearse both rollback boundaries on a disposable chat, notification and asset store."""
+import asyncio
+import json
 from time import perf_counter
 
 import pytest
@@ -6,19 +8,24 @@ import pytest
 import test_send_semantics
 import thread_composite
 import thread_leads
+import thread_home
 import thread_record
 import thread_tags
 from sessions import VerbError
 from store import Store
+from store_routing import _open_direct_dispatches_conn
 from store_work_lanes import require_accountable_lane_census
-from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_B, SENDER, _run
+from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, SENDER, _run
+from test_advisor_rule_forward import input_row, operator
+from test_assistant_home_protection import seat as assistant_seat
 from test_thread_answer import ANSWER, answer, bind, save, seat, status
 from test_thread_assets import ask, enable as assets_enabled, get, publish, services, status as question
 from test_thread_cutover import cutoff
-from test_thread_direct import OPERATOR
+from test_thread_direct import OPERATOR, prepare
 from test_thread_lane_continuity import mapped
 from test_thread_overlap import restart
 from test_thread_record import enable, rpc
+from test_thread_start import clients
 from test_work_lane_thread_authority import mode
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -140,4 +147,111 @@ def test_rollback_before_acceptance_and_reconcile_after(tmp_path, monkeypatch, r
             assert (await status(h, saved))["state"] == "answered"
             assert not await h.ledger.write(lambda c: list(thread_record.pending_rows(c, [h.thread], 0, -1)))
             await check_hold()
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("mobile_first", [False, True])
+def test_protected_home_rollback_reopens_original_after_lost_ack(tmp_path, monkeypatch, mobile_first):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "rollback-home.db")))
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        await enable(h)
+        await cutoff(h)
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        async with clients(h, tmp_path) as devices:
+            with_hold = devices[int(mobile_first)][1]
+            after_reopen = devices[int(not mobile_first)][1]
+            async with operator(h, with_hold) as web:
+                async def switch(value, *, revision=None):
+                    return await web.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME,
+                                         value=value, **({"home_revision": revision} if revision else {}))
+
+                assert (await switch("on"))["value"] == "on"
+                assert (await switch("off"))["value"] == "off"
+                assert (await switch("on"))["value"] == "on"
+                await web.rpc("thread_ledger.setting.set", name=thread_tags.SHARED_HOME_HISTORY, value="on")
+
+            accepted = asyncio.Event()
+            release_ack = asyncio.Event()
+            original_broadcast = h.composite.broadcast
+
+            async def hold_ack(frame):
+                if frame.get("event", {}).get("message_id") == "accepted-home-input":
+                    accepted.set()
+                    await release_ack.wait()
+                if original_broadcast:
+                    await original_broadcast(frame)
+
+            h.composite.broadcast = hold_ack
+            frame = dict(stream_id=COMPOSITE_CHAT, msg_id="accepted-home-input", thread_home_v2=True,
+                         protected_home_v1=True, message="Example saved request")
+            try:
+                async with operator(h, with_hold) as lost:
+                    await lost.send(dict(type="send", request_id="lost-request", **frame))
+                    await asyncio.wait_for(accepted.wait(), timeout=5)
+                    original = await input_row(h, frame["msg_id"])
+                    saved_home = json.loads(original["route_json"])["home_thread_id"]
+                    receipt = await h.store.submit(lambda conn: thread_home.original_receipt(conn, COMPOSITE_CHAT, frame["msg_id"]))
+                    assert receipt and original["routing_state"] == "queued"
+                    lost.ws.transport.abort()
+                    release_ack.set()
+            finally:
+                release_ack.set()
+                h.composite.broadcast = original_broadcast
+
+            async with operator(h, after_reopen) as writer:
+                unrelated = await writer.rpc("thread_ledger.thread.open", title="Independent operation",
+                                             request_id="created-after-lost-ack")
+                unrelated_id = unrelated["thread_id"]
+                before_view = await writer.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
+                await writer.rpc("thread_ledger.setting.set", name=thread_tags.SHARED_HOME_HISTORY, value="off")
+                legacy_view = await writer.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
+                assert [(item.get("message_id"), item.get("daemon_seq")) for item in legacy_view["events"]] == [
+                    (item.get("message_id"), item.get("daemon_seq")) for item in before_view["events"]]
+                assert thread_home.SHARED_HISTORY_CAPABILITY not in h.composite.project_session({})["capabilities"]
+                old_request = dict(stream_id=COMPOSITE_CHAT, msg_id="legacy-client-after-view-rollback",
+                                   message="Example legacy client request")
+                old_client = await writer.rpc("send", **old_request)
+                assert old_client.get("error_code") == "thread_writer_upgrade_required"
+                assert not await input_row(h, old_request["msg_id"])
+                paused = await writer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="off")
+                assert paused["value"] == "paused"
+
+            h.composite.thread_ledger, _ = await restart(h, h.ledger)
+            h.server.handlers.update(h.ledger.wire_handlers())
+            async with operator(h, after_reopen) as reader:
+                allowed = await reader.rpc("thread_ledger.thread.show", thread_id=unrelated_id)
+                assert allowed["title"] == "Independent operation"
+                assert (await reader.rpc("thread_ledger.thread.show", thread_id=saved_home))["error_code"] == "thread_not_found"
+                assert (await reader.rpc("send", **dict(frame, msg_id="pause-refusal")))["error_code"] == thread_home.PAUSED
+                replay = await reader.rpc("send", request_id="rotated-after-reopen", **frame)
+                assert replay["receipt_id"] == receipt
+                assert replay["assistant_composite"]["event_id"] == original["event_id"]
+                assert replay["assistant_composite"]["duplicate"]
+                assert await input_row(h, frame["msg_id"]) == original
+                caps = h.composite.project_session({})["capabilities"]
+                assert caps[thread_home.CAPABILITY] is True and thread_home.SHARED_HISTORY_CAPABILITY not in caps
+
+                async def deliver(route):
+                    assert route["route_target"] == SEAT_A
+                    return {"delivery": "landed"}
+
+                h.composite.dispatch = deliver
+                await h.composite._run_worker()
+                dispatched = await input_row(h, frame["msg_id"])
+                async with assistant_seat(h, SEAT_A) as desk:
+                    args = dict(request_id="publish:" + dispatched["dispatch_id"], composite_stream_id=COMPOSITE_CHAT,
+                                dispatch_id=dispatched["dispatch_id"], reply_to_message_id=frame["msg_id"],
+                                publish_kind="prose", response_state="final", message="Example settled reply", owes="none")
+                    final = await desk("assistant.publish", **args)
+                    assert final.get("event_id"), final
+                    assert (await desk("assistant.publish", **args))["duplicate"]
+                outstanding = await h.store.submit(lambda conn: _open_direct_dispatches_conn(conn, COMPOSITE_CHAT))
+                assert dispatched["dispatch_id"] not in {item["dispatch_id"] for item in outstanding}
+                history = await reader.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
+                replies = [item for item in history["events"] if item.get("reply_to_message_id") == frame["msg_id"]]
+                assert [item["daemon_seq"] for item in replies] == [final["event_id"]]
+
     _run(tmp_path, journey, front_desk=True)

@@ -55,8 +55,10 @@ def _response(record):
     return {"state": state, "dispatch_id": record["route_id"]}
 
 
-def _sources(conn, ledger, identity):
-    return native._public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
+def _sources(conn, ledger, identity, *, allow_home=False):
+    return native._public_sources(conn, ledger, identity,
+                                  getattr(ledger, "public_append_standing_checker", None),
+                                  allow_home=allow_home)
 
 
 def _ready(conn, ledger):

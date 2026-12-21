@@ -3,9 +3,19 @@
 // Pure command preparation only: callers must persist an authorized immutable
 // intent before invoking a transport. No send, retry or storage occurs here.
 const { decodeThreadShow, hasThreadAppendTarget, decodeThreadAppendStatus } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
+const { matchesRecordTarget, threadRecordAppend } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const present = value => typeof value === 'string' && value.length > 0;
 
 function prepareThreadAppend(intent, showResponse, fresh, retryEvidence) {
+  if (intent?.type === 'thread_ledger.thread.append.v2') {
+    if (retryEvidence || Object.hasOwn(intent, 'retry_of') || Object.hasOwn(intent, 'expected_lead')
+      || !matchesRecordTarget(decodeThreadShow(showResponse, intent.thread_id), intent.thread_id, fresh, intent.closed_decision)) {
+      throw new TypeError('Thread record unavailable');
+    }
+    const payload = Object.freeze(threadRecordAppend(intent));
+    return Object.freeze({ payload, prefix: payload.type,
+      options: Object.freeze({ requestId: intent.request_id, rawResponse: true }) });
+  }
   if (!intent || !present(intent.thread_id) || !present(intent.request_id)
     || typeof intent.input !== 'string' || !intent.input.trim()
     || !intent.expected_lead || !present(intent.expected_lead.stream_id)

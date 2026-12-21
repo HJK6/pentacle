@@ -298,7 +298,7 @@ def _merge_plan(conn, stream, identity, survivor, questions_path):
 
 
 def request(conn, stream, action, args, actor, generation, current, *, questions_path=None, report_error=None,
-            desk_merge=False, validate_split=None):
+            desk_merge=False, validate_split=None, register_detached=None):
     from thread_registry import _show, canonical_thread_id, revision
 
     identity = current["thread_id"]
@@ -372,6 +372,9 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     sequence = _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
     if decision.get("work_tags"):
         thread_work.apply(conn, identity, sequence, decision["work_tags"])
+    if action == thread_work.UNDO and register_detached:
+        assigned = any(item["thread_id"] == identity for item in decision.get("work_tags", ()))
+        register_detached(conn, identity, assigned)
     return _show(conn, stream, identity, questions_path=questions_path)
 
 

@@ -45,3 +45,16 @@ test('authority and captured destination are rechecked at dispatch', async () =>
     destinationCurrent: (_, captured) => current && captured.expected_lead.generation === 'gen' }), 'ok');
   assert.equal(frames, 1);
 });
+
+test('a linked opening forwards only a valid, immutable source reference', async () => {
+  const payload = { type: 'thread_ledger.thread.start.v2', request_id: 'open', input: 'Question',
+    linked_from: 'thr-' + 'a'.repeat(32) };
+  const client = { _ws: {}, sendCommand(frame) { return frame; } };
+  const send = value => dispatchAuthorizedAppend({ client, payload: value, sender: {},
+    authorized: () => true, destinationCurrent: () => true });
+  const frame = send(payload);
+  assert.deepEqual(frame, payload);
+  assert.ok(Object.isFrozen(frame));
+  for (const linked_from of [null, 'bad', '', 1]) assert.throws(() => send({...payload, linked_from}));
+  assert.throws(() => send({...payload, source_title: 'Hidden'}));
+});

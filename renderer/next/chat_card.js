@@ -1,5 +1,6 @@
 'use strict';
 
+const { mountChatFrame, setChatFullScreen } = require('./chat_frame');
 const { mountComposer } = require('./composer');
 const { mountNewChatForm } = require('./new_chat');
 const { statusRollup, nextMode } = require('./status_card');
@@ -22,16 +23,14 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   const card = node('section', 'card chat-card', stage);
   card.dataset.pane = key;
   card.hidden = true;
-  const head = node('header', 'card-head', card);
-  head.dataset.grab = key;
-  const machine = node('span', 'next-chat-machine', head); machine.hidden = true;
-  const heading = node('div', 'card-title', head);
-  const titleRow = node('div', 'next-chat-title-row', heading);
-  const title = button('Switch chat', '', 'next-chat-title');
-  const titleName = node('span', '', title);
-  const chevron = node('i', 'next-title-chevron', title);
-  chevron.setAttribute('aria-hidden', 'true');
-  titleRow.append(title);
+  const machine = node('span', 'next-chat-machine'); machine.hidden = true;
+  const statusButton = button('Status', icons.status, 'icon-button');
+  const terminalButton = button('Terminal', icons.terminal, 'icon-button');
+  const renameButton = button('Rename', icons.rename, 'icon-button');
+  const deleteButton = button('Delete', icons.trash, 'icon-button');
+  const { head, heading, titleRow, title, titleName, subtitle: model, fullButton, closeButton, body, inner, composerMount } =
+    mountChatFrame(card, { icons, leading: machine, tools: [statusButton, terminalButton, renameButton, deleteButton],
+      onSwitch: () => onSwitch(key), onFullScreen: () => onFullScreen(key), onClose: () => onClose(key) });
   const copyButton = button('Copy agent ID', COPY, 'next-chat-copy');
   titleRow.append(copyButton);
   let copyPending = false, copyTimer = null;
@@ -49,29 +48,15 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     copyButton.setAttribute('aria-label', ok ? 'Copied' : 'Copy failed'); copyButton.title = copyButton.getAttribute('aria-label');
     copyTimer = setTimeout(resetCopy, 1200);
   };
-  title.setAttribute('aria-expanded', 'false');
-  title.setAttribute('aria-controls', 'next-workspace-popover');
-  const model = node('div', 'next-chat-model', heading);
-  model.hidden = true;
-  title.onclick = () => onSwitch(key);
-  const statusButton = button('Status', icons.status, 'icon-button');
-  const terminalButton = button('Terminal', icons.terminal, 'icon-button');
-  const renameButton = button('Rename', icons.rename, 'icon-button');
-  const deleteButton = button('Delete', icons.trash, 'icon-button');
-  const fullButton = button('Full screen', icons.full, 'icon-button fullscreen');
-  const closeButton = button('Close', icons.close, 'icon-button');
-  head.append(statusButton, terminalButton, renameButton, deleteButton, fullButton, closeButton);
   // Rename and Delete follow the chat list: Enter or blur saves, Escape cancels,
   // and Delete asks in place before closing the session.
   const controls = [statusButton, terminalButton, renameButton, deleteButton, fullButton, closeButton];
   let editing = null, asking = null, wasSolo = false, wasCovered = false;
 
-  const body = node('div', 'thread', card);
-  const inner = node('div', 'thread-inner', body);
   const voice = node('div', 'voice-host', body);
   const terminalMount = node('div', 'terminal', card);
   const statusMount = node('div', 'status', card);
-  const composerMount = node('div', 'composer-host', card);
+  card.append(composerMount);
   const newChatMount = node('div', 'new-chat-host', card);
   const showWorking = mountWorkingRow(composerMount);
   for (const el of [terminalMount, statusMount, newChatMount]) el.hidden = true;
@@ -369,17 +354,13 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     wasSolo = solo;
     wasCovered = covered;
     card.hidden = !visible;
-    fullButton.setAttribute('aria-label', solo ? 'Leave full screen' : 'Full screen');
-    fullButton.title = fullButton.getAttribute('aria-label');
-    fullButton.innerHTML = solo ? icons.unfull : icons.full;
+    setChatFullScreen(fullButton, icons, solo);
     if (visible && mode === 'terminal' && (!wasVisible || !terminal)) startTerminal();
     if (!wasVisible && visible) render();
   }
 
   attachTranscript(inner, key);
   for (const event of ['focusin', 'pointerdown']) card.addEventListener(event, () => onUse(key));
-  closeButton.onclick = () => onClose(key);
-  fullButton.onclick = () => onFullScreen(key);
   statusButton.onclick = () => setMode('status');
   terminalButton.onclick = () => setMode('terminal');
   renameButton.onclick = startRename;

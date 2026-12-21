@@ -37,6 +37,7 @@ import sqlite3
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -325,15 +326,34 @@ class Assets:
             auth = msg.get("_auth_context") or {}
             handler_write = (verb in _HANDLER_WRITES and "expected_revision" in msg and not self._operator(msg)
                              and auth.get("token_verified") is True and hasattr(self._sessions, "_lifecycle_lock"))
-            if handler_write or (verb == "asset.publish" and "thread_id" in msg):
-                sid = auth.get("stream_id")
+            bound_publish = verb == "asset.publish" and "thread_id" in msg
+            sid = auth.get("stream_id")
+            if handler_write or bound_publish:
                 if (self._sessions is None or auth.get("token_verified") is not True
                         or not self._stream_session_key(sid or "")):
                     raise ValueError("asset_unauthorized")
-                async with self._sessions._lifecycle_lock(*self._sessions.split(sid)), self._review_lock:
-                    return await self._dispatch_asset(msg, request_id, verb)
-            async with self._review_lock:
-                return await self._dispatch_asset(msg, request_id, verb)
+            for recovered in (False, True):
+                pending_receipts = {}
+                fence = (thread_assets.admission_fence(getattr(self.notify, "thread_ledger", None))
+                         if bound_publish else nullcontext())
+                producer = (self._sessions._lifecycle_lock(*self._sessions.split(sid))
+                            if handler_write or bound_publish else nullcontext())
+                async with fence, producer, self._review_lock:
+                    result = await self._dispatch_asset(msg, request_id, verb, pending_receipts=pending_receipts,
+                                                        recovered=recovered)
+                # Recover older receipts before retrying a mutation and recheck
+                # the card after taking the locks again. Delivery can take the
+                # composite binding lock, so it always happens here.
+                for receipt in pending_receipts.values():
+                    await self._deliver_submit(receipt)
+                if result is not None:
+                    break
+            standalone_id = result.pop("_standalone_submit_id", None)
+            if standalone_id:
+                pending = await self._call("submit_pending", submit_id=standalone_id)
+                return {**result, "delivery": {"delivered": not pending, "status": "pending" if pending else "delivered"}}
+            current_submit = pending_receipts.get(result.get("submit_id"))
+            return {**result, **await self._submit_result(current_submit)} if current_submit else result
         except asyncio.TimeoutError:
             return self._error(request_id, "asset_store_not_ready")
         except review.ReviewError as exc:
@@ -363,7 +383,7 @@ class Assets:
         auth = msg.get("_auth_context") or {}
         return auth.get("operator_authenticated") is True and auth.get("operator_authority_source") != "stream_token"
 
-    async def _dispatch_asset(self, msg, request_id, verb):
+    async def _dispatch_asset(self, msg, request_id, verb, *, pending_receipts, recovered):
         handler = getattr(self, "_" + verb.replace(".", "_"), None)
         if handler is None and verb not in {"asset.review.get", "asset.section.accept", "asset.review.submit"}:
             return self._error(request_id, "asset_unknown_command", command=verb)
@@ -395,7 +415,9 @@ class Assets:
                     record = await self._require_record(msg, replay=True)
                     if not self.same_publication(record, prior):
                         raise review.ReviewError("submit_id_conflict")
-                return {**ok, **prior["result"]}
+                if prior.get("home_answer_actor"):
+                    pending_receipts[prior["result"]["submit_id"]] = prior
+                return {**ok, **await self._submit_result(prior)}
         record = await self._require_record(msg)
         doc = await self._run(review.document, record)
         # Both schemas use the same submitted-comment filter and handler writes.
@@ -404,7 +426,7 @@ class Assets:
         if not doc and not bound_comments:
             if record.get("origin_thread_id"):
                 if verb in {"asset.review.set", "asset.comments.send_to_chat"}:
-                    return await self._standalone_review(record, msg, ok)
+                    return await self._standalone_review(record, msg, ok, pending_receipts)
                 if verb.startswith("asset.comment."):
                     review.check_revision(record, msg)
                     if record["review_status"] != "pending_review":
@@ -427,8 +449,12 @@ class Assets:
                              or (verb == "asset.comment.add" and not msg.get("parent_comment_id"))):
             raise review.ReviewError("review_operator_only")
         actor = "operator" if operator else msg["_auth_context"]["stream_id"]
-        await self.recover_submits(record)
+        pending = await self._call("pending_submits", record=record)
+        if pending and not recovered:
+            pending_receipts.update((receipt["result"]["submit_id"], receipt) for receipt in pending)
+            return None
         question = None
+        home_answer_actor = None
         if operator:
             review.check_revision(record, msg)
             if self.notify:
@@ -437,20 +463,32 @@ class Assets:
                     or question["envelope"]["card"]["report"]["revision"] != record["revision"]
                     or (verb == "asset.review.submit" and msg.get("question_id") != question["question_id"])):
                 raise review.ReviewError("report_card_missing")
+        if any(not receipt["result"]["left"] and receipt["result"]["revision"] == record["revision"]
+               for receipt in pending):
+            raise review.ReviewError("report_unsent_pending")
         if verb == "asset.review.submit":
             if not isinstance(msg.get("submit_id"), str) or not msg["submit_id"].strip():
                 raise review.ReviewError("asset_invalid", message="submit_id is required")
-            failure = await self.notify.check_report_submit(msg, question)
+            home_answer_actor = await self.notify.home_report_submit_actor(question, msg["_auth_context"])
+            failure = await self.notify.check_report_submit(msg, question, home_answer_actor=home_answer_actor)
             if failure:
                 return self._error(request_id, failure["error_code"], message=failure.get("message", ""))
-        result = await self._call("review_write", record=record, actor=actor, msg=msg, question=question)
+        result = await self._call("review_write", record=record, actor=actor, msg=msg, question=question,
+                                  home_answer_actor=home_answer_actor)
         await self._broadcast_update(record)
         if verb == "asset.review.submit":
-            await self._deliver_submit(result)
-            result = result["result"]
+            pending_receipts[result["result"]["submit_id"]] = result
+            result = await self._submit_result(result)
         return {**ok, **result}
 
-    async def _standalone_review(self, record, msg, ok):
+    async def _submit_result(self, receipt):
+        result = receipt["result"]
+        if not receipt.get("home_answer_actor"):
+            return result
+        status = await self._call("submit_delivery", submit_id=result["submit_id"])
+        return {**result, "delivery_status": status}
+
+    async def _standalone_review(self, record, msg, ok, pending_receipts):
         review.check_revision(record, msg)
         if msg["type"] == "asset.comments.send_to_chat":
             status = "changes_requested"
@@ -461,10 +499,10 @@ class Assets:
         async with self.notify.standalone_review(record):
             updated, receipt = await self._call("submit_bound_review", record=record, status=status)
         await self._broadcast_update(updated)
-        await self._deliver_submit(receipt)
-        pending = await self._call("submit_pending", submit_id=receipt["result"]["submit_id"])
+        submit_id = receipt["result"]["submit_id"]
+        pending_receipts[submit_id] = receipt
         return dict(ok, asset=asset_metadata(updated), unresolved=receipt["unresolved"],
-                    delivery={"delivered": not pending, "status": "pending" if pending else "delivered"})
+                    _standalone_submit_id=submit_id)
 
     @staticmethod
     def same_publication(record, receipt):
@@ -491,7 +529,11 @@ class Assets:
                 log.exception("report Submit delivery pending until next review write")
 
     async def _deliver_submit(self, receipt):
-        async with self._delivery_lock:
+        # The home route deduplicates its saved receipt in the composite and
+        # question stores. It must not carry the ordinary delivery lock into
+        # the composite binding while another answer is recovering feedback.
+        delivery_lock = nullcontext() if receipt.get("home_answer_actor") else self._delivery_lock
+        async with delivery_lock:
             submit_id = receipt["result"]["submit_id"]
             # An older answer and recovery can both queue the same receipt.
             if not await self._call("submit_pending", submit_id=submit_id):
@@ -513,8 +555,8 @@ class Assets:
             if status != "pending":
                 await self._call("finish_submit", submit_id=submit_id, status=status)
 
-    def answer_guard(self, report):
-        self._store.guard_answer(report)
+    def answer_guard(self, report, *, accepted_home_question=None):
+        self._store.guard_answer(report, accepted_home_question=accepted_home_question)
 
     async def _asset_publish(self, msg: dict, request_id: str) -> dict:
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
@@ -554,6 +596,7 @@ class Assets:
         # Check and write in ONE call on the store's single worker thread, so no
         # other publish can interleave between the ownership check and the write.
         record, unchanged = await self._run(self._publish_checked, producer, principal, fields, msg)
+        await thread_assets.finish_admission(getattr(self.notify, "thread_ledger", None), record, "report")
         if unchanged:
             return {"type": "asset.publish.ok", "request_id": request_id,
                     "asset": record, "unchanged": True}

@@ -1,6 +1,8 @@
 'use strict';
 
-const { decodeThreadShow, hasThreadAppendTarget } = require('../pentacle-chat-core/src/services/threadTimeline.ts');
+const { decodeThreadShow, decodeThreadTimelineKey, hasThreadAppendTarget } = require('../pentacle-chat-core/src/services/threadTimeline.ts');
+const { canWriteThreadRecord, threadRecordLookup, threadPendingLookup, startLookup, openingRefusal,
+  closedRevision, matchesRecordTarget } = require('../pentacle-chat-core/src/services/threadRecord.ts');
 const { runScopedThreadOperation } = require('./thread_scope');
 const { dispatchAuthorizedAppend } = require('./thread_append_guard');
 const present = value => typeof value === 'string' && value.length > 0;
@@ -15,18 +17,51 @@ function createThreadRpc({ client, authority } = {}) {
     rawResponse: true, timeoutMs: 10000, ...(requestId ? { requestId } : {}),
     beforeSend() { if (!current(sender, scope)) throw new Error('Thread scope unavailable'); },
   }));
-  function list(event, scope) {
-    return read(event.sender, scope, { type: 'thread_ledger.thread.list', include_context: true, overview: true }, 'thread_ledger.thread.list');
+  const openings = new WeakMap();
+  async function list(event, scope) {
+    const candidate = { scope, socket: client._ws, generation: client._socketGeneration, enabled: false };
+    openings.set(event.sender, candidate);
+    const result = await read(event.sender, scope, { type: 'thread_ledger.thread.list', include_context: true, overview: true }, 'thread_ledger.thread.list');
+    candidate.enabled = result?.type === 'thread_ledger.thread.list.ok' && result.start_protocol === 'composite_v2';
+    return result;
   }
-  async function show(event, scope, threadId) {
+  function startStatus(event, scope, original, id) {
+    const request = startLookup(original, id);
+    return read(event.sender, scope, request, request.type, id);
+  }
+  function start(event, scope, payload) {
+    if (payload?.type !== 'thread_ledger.thread.start.v2') throw new TypeError('Invalid first message');
+    const sender = event.sender, accepted = openings.get(sender);
+    const original = payload.request_id;
+    return scoped(sender, scope, async () => {
+      try {
+        return await dispatchAuthorizedAppend({ client, sender, payload,
+          authorized: candidate => current(candidate, scope),
+          destinationCurrent: () => accepted?.enabled && openings.get(sender) === accepted &&
+            accepted.scope === scope && accepted.socket === client._ws && accepted.generation === client._socketGeneration });
+      } catch (error) {
+        const refused = openingRefusal(error, original);
+        if (refused) return refused;
+        throw error;
+      }
+    });
+  }
+  async function show(event, scope, threadId, protocol) {
     if (!present(threadId)) throw new TypeError('Thread unavailable');
     const sender = event.sender, epoch = (showEpoch.get(sender) || 0) + 1;
     showEpoch.set(sender, epoch); shows.delete(sender);
-    const reply = await read(sender, scope, { type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true }, 'thread_ledger.thread.show');
-    if (showEpoch.get(sender) !== epoch || !current(sender, scope)) throw new Error('Thread scope unavailable');
+    const optedIn = protocol === 'composite_v2';
+    const daemonSocket = client._ws, daemonGeneration = client._socketGeneration;
+    const reply = await read(sender, scope, { type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true,
+      ...(optedIn ? { append_protocol: protocol } : {}) }, 'thread_ledger.thread.show');
+    if (showEpoch.get(sender) !== epoch || !current(sender, scope)
+      || daemonSocket !== client._ws || daemonGeneration !== client._socketGeneration) throw new Error('Thread scope unavailable');
     const decoded = decodeThreadShow(reply, threadId);
-    if (hasThreadAppendTarget(decoded, threadId, true)) shows.set(sender, { scope, threadId, lead: { ...decoded.append_target },
-      daemonSocket: client._ws, daemonGeneration: client._socketGeneration });
+    const record = optedIn && (canWriteThreadRecord(decoded, threadId, true) || !!closedRevision(decoded, threadId));
+    if (record || hasThreadAppendTarget(decoded, threadId, true)) {
+      shows.set(sender, { scope, threadId, record, show: { ...decoded }, lead: record ? null : { ...decoded.append_target },
+        daemonSocket, daemonGeneration });
+    }
     return reply;
   }
   function timeline(event, scope, threadId, afterKey) {
@@ -35,10 +70,36 @@ function createThreadRpc({ client, authority } = {}) {
     return read(event.sender, scope, { type: 'thread_ledger.timeline', thread: threadId, full: true,
       ...(afterKey ? { after_key: afterKey.slice() } : {}) }, 'thread_ledger.timeline');
   }
+  function validTimelineKey(key) {
+    return key == null || decodeThreadTimelineKey(key) !== null;
+  }
+  function homeResolve(event, scope, threadId, messageId, ledgerAnchor) {
+    if (!present(threadId) || (messageId != null && !present(messageId)) || !validTimelineKey(ledgerAnchor)
+      || (messageId && ledgerAnchor)) throw new TypeError('Thread unavailable');
+    const type = 'thread_ledger.assistant.home.resolve';
+    return read(event.sender, scope,
+      { type, thread_id: threadId, ...(messageId ? { message_id: messageId } : ledgerAnchor ? { ledger_anchor: ledgerAnchor.slice() } : {}) }, type);
+  }
+  function homeHistory(event, scope, threadId, afterKey, anchorKey) {
+    if (!present(threadId) || !validTimelineKey(afterKey) || !validTimelineKey(anchorKey) || (afterKey && anchorKey)) {
+      throw new TypeError('Thread unavailable');
+    }
+    const type = 'thread_ledger.assistant.home.history';
+    return read(event.sender, scope, { type, thread_id: threadId,
+      ...(afterKey ? { after_key: afterKey.slice() } : anchorKey ? { anchor_key: anchorKey.slice() } : {}) }, type);
+  }
   function status(event, scope, threadId, originalRequestId, requestId) {
     if (![threadId, originalRequestId, requestId].every(present) || originalRequestId === requestId) throw new TypeError('Thread unavailable');
     return read(event.sender, scope, { type: 'thread_ledger.thread.append.status', thread_id: threadId,
       original_request_id: originalRequestId, request_id: requestId }, 'thread_ledger.thread.append.status', requestId);
+  }
+  function statusV2(event, scope, threadId, originalRequestId, requestId) {
+    const request = threadRecordLookup({ thread_id: threadId, request_id: originalRequestId }, requestId);
+    return read(event.sender, scope, request, request.type, requestId);
+  }
+  function pending(event, scope, threadId, requestId, afterKey) {
+    const request = threadPendingLookup(threadId, requestId, afterKey);
+    return read(event.sender, scope, request, request.type, requestId);
   }
   function append(event, scope, payload) {
     const sender = event.sender;
@@ -48,10 +109,21 @@ function createThreadRpc({ client, authority } = {}) {
         const accepted = shows.get(candidate);
         return !!accepted && accepted.scope === scope && accepted.threadId === snapshot.thread_id
           && accepted.daemonSocket === client._ws && accepted.daemonGeneration === client._socketGeneration
-          && accepted.lead.stream_id === snapshot.expected_lead.stream_id
-          && accepted.lead.generation === snapshot.expected_lead.generation;
+          && (accepted.record ? snapshot.type === 'thread_ledger.thread.append.v2'
+            && matchesRecordTarget(accepted.show, accepted.threadId, true, snapshot.closed_decision)
+            : snapshot.type === 'thread_ledger.thread.append.v1'
+              && accepted.lead.stream_id === snapshot.expected_lead.stream_id
+              && accepted.lead.generation === snapshot.expected_lead.generation);
       } }); }
       catch (error) {
+        if (payload?.type === 'thread_ledger.thread.append.v2' && error?.type === payload.type + '.error'
+          && error.request_id === payload.request_id && (error.thread_id === undefined || error.thread_id === payload.thread_id)
+          && ['thread_transition_invalid', 'thread_append_v2_disabled', 'thread_revision_conflict', 'thread_evolution_disabled',
+            'thread_public_append_unauthorized', 'thread_direct_unauthorized', 'thread_public_append_audience_unavailable',
+            'thread_not_found']
+            .includes(error.error_code)) {
+          return { type: error.type, thread_id: payload.thread_id, request_id: error.request_id, refused: true };
+        }
         // Only the exact request-bound daemon refusal is known to precede a
         // new admission. Never forward its raw message or infer from .code.
         if (error?.type === 'thread_ledger.thread.append.v1.error'
@@ -62,7 +134,7 @@ function createThreadRpc({ client, authority } = {}) {
       }
     });
   }
-  function invalidate(sender) { shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
-  return { list, show, timeline, status, append, invalidate };
+  function invalidate(sender) { openings.delete(sender); shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
+  return { list, show, timeline, homeResolve, homeHistory, status, statusV2, pending, append, start, startStatus, invalidate };
 }
 module.exports = { createThreadRpc };

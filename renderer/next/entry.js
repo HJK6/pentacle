@@ -21,6 +21,7 @@ const { hydrateDesignPreviews, markDesignLinks } = require('./design_links');
 const { createImageAttachments } = require('./image_attachments');
 const { parseDesignRoute } = require('../../lib/design_routes.cjs');
 const { mountComposer } = require('./composer');
+const { setChatFullScreen } = require('./chat_frame');
 const { mountChatCard, NEW_CHAT } = require('./chat_card');
 const { mountStageLayout } = require('./stage_layout');
 const { mountLimitsView } = require('./limits_view');
@@ -42,6 +43,8 @@ const { mountSettingsFields } = require('./settings_fields');
 const { trackScroll } = require('./scroll_activity');
 const { createShellBridge } = require('./shell_bridge');
 const { createThreadPopover } = require('./thread_popover');
+const { decodeThreadTimelineKey, readAssistantHistoryPage } = require('./threads_read_model');
+const { renderThreadHistory } = require('./thread_history');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, createChatHistory } = require('./chat_history');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
@@ -58,6 +61,7 @@ const panes = new WeakMap();
 let laneInventory = core.emptyWorkLanesInventory();
 let laneInventoryCurrent = false;
 let pendingLaneLink = new URLSearchParams(location.search).get('lane');
+let pendingThreadLink = new URLSearchParams(location.search).get('thread');
 const laneReads = createLaneReads({ show: (laneId, options) => cc.workLanesShow(laneId, options) });
 const laneConnection = { stateVersion: null, connected: false, error: null };
 const laneListeners = new Set();
@@ -122,6 +126,7 @@ const icons = {
   lanes: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 12m-2.2 0a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0-4.4 0M5 6m-1.8 0a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0M19 6m-1.8 0a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0M12 20m-1.8 0a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0M6.4 7.2l3.9 3.3M17.6 7.2l-3.9 3.3M12 14.2v4"/></svg>',
   questions: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9.6a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.2 1-1.2 1.8M12 16.8h.01"/></svg>',
   dashboards: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></svg>',
+  threads: '<svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="8.1"/><path d="M3.5 6.5Q12 7 14.6 17.4M6.5 3.6Q15.4 5.5 17.7 14M9.6 8.9Q5 10.2 3.7 14.6M12.1 12Q8.7 12.8 7.1 17.5M10.5 18.6c2.6 0 3.7 3 6.6 3 2.7 0 3.6-3.1 5-3.1"/></svg>',
   chats: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 5h12a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H9l-4 3v-3a3 3 0 0 1-2-3V8a3 3 0 0 1 1-3Z"/><path d="M19 9h1a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2v2l-3-2"/></svg>',
   limits: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="11" width="4" height="8" rx="2"/><rect x="10" y="6" width="4" height="13" rx="2"/><rect x="17" y="14" width="4" height="5" rx="2"/></svg>',
   settings: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 7h16M4 17h16M9 4v6m6 4v6"/></svg>',
@@ -161,6 +166,7 @@ const assistantThread = node('div', 'thread', assistant);
 const assistantInner = node('div', 'thread-inner', assistantThread);
 const assistantVoice = node('div', 'voice-host', assistantThread);
 const assistantComposer = node('div', 'composer-host', assistant);
+let earlierAssistantReader = null;
 const showAssistantWorking = mountWorkingRow(assistantComposer);
 const chatHistory = new Map();
 const usePane = key => { state.layout = layout.markUsed(state.layout, key); };
@@ -277,16 +283,61 @@ const lanesCard = node('section', 'card lanes-card', stage); lanesCard.hidden = 
 const lanesFace = node('div', 'seat-face lanes-face', lanesCard);
 const questionsFace = node('div', 'seat-face questions-face', lanesCard); questionsFace.hidden = true;
 let seatFace = 'lanes';
-const brand = button('Assistant', '<span class="logo"></span>', 'rail-button brand on'); const group = node('div', 'rail-group', rail); const lanesButton = button('Lanes', icons.lanes, 'rail-button'); const dashboardsButton = button('Dashboards', icons.dashboards, 'rail-button'); const chatsButton = button('Chats', icons.chats, 'rail-button'); const threadsButton = button('Threads', '<span aria-hidden="true">∿</span>', 'rail-button'); const questionsButton = button('Questions', icons.questions, 'rail-button'); group.append(lanesButton, dashboardsButton, chatsButton, threadsButton, questionsButton); rail.prepend(brand); node('div', 'rail-spacer', rail); const limitsButton = button('Limits and machines', icons.limits, 'rail-button'); const settingsButton = button('Settings', icons.settings, 'rail-button'); rail.append(limitsButton, settingsButton);
+const brand = button('Assistant', '<span class="logo"></span>', 'rail-button brand on'); const group = node('div', 'rail-group', rail); const lanesButton = button('Lanes', icons.lanes, 'rail-button'); const dashboardsButton = button('Dashboards', icons.dashboards, 'rail-button'); const chatsButton = button('Chats', icons.chats, 'rail-button'); const threadsButton = button('Threads', icons.threads, 'rail-button'); const questionsButton = button('Questions', icons.questions, 'rail-button'); group.append(lanesButton, dashboardsButton, chatsButton, threadsButton, questionsButton); rail.prepend(brand); node('div', 'rail-spacer', rail); const limitsButton = button('Limits and machines', icons.limits, 'rail-button'); const settingsButton = button('Settings', icons.settings, 'rail-button'); rail.append(limitsButton, settingsButton);
 const popover = node('div', 'popover', root.querySelector('.next-app')); popover.hidden = true; popover.id = 'next-workspace-popover';
 chatsButton.classList.add('chats-button');
 chatsButton.setAttribute('aria-expanded', 'false');
 chatsButton.setAttribute('aria-controls', popover.id);
 let assistantComposerControl = null; let assistantComposerStream = null; let limitsControl = null;
-let threadsControl = null;
-function mountAssistantComposer(id) { if (!id || id === assistantComposerStream) return; assistantComposerControl?.dispose(); assistantComposerStream = id; assistantComposerControl = mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id, drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions }); }
+let threadsProtection = false;
+// Use a chat seat for layout only. The Web bridge accepts one selected thread
+// per connection, and its scoped composer must never receive a session ID.
+const THREAD_PANE = Symbol('thread');
+const threadCard = node('section', 'card chat-card thread-card', stage);
+threadCard.hidden = true;
+let threadsControl = null, activeThread = null;
+const threadSeat = () => Object.keys(cards).find(key => state.layout[key] === THREAD_PANE);
+const seatElement = key => state.layout[key] === THREAD_PANE ? threadCard : cards[key].element;
+for (const event of ['focusin', 'pointerdown']) threadCard.addEventListener(event, () => usePane(threadSeat()));
+function closeThread() {
+  const key = threadSeat();
+  if (key) closeCard(key);
+}
+function navigateThread(control, id) {
+  if (id && control === threadsControl) {
+    activeThread?.destroy();
+    activeThread = control;
+    threadsControl = null;
+    control.moveTo(threadCard);
+    closePopover();
+    state.layout = layout.show(pictures.leavePicture(state.layout, innerWidth), 'chat', THREAD_PANE, innerWidth);
+    syncLayout();
+  } else if (id && control === activeThread) {
+    syncLayout();
+  } else if (!id && control === activeThread) {
+    // Keep the same draft and source when starting a linked thread.
+    closePopover();
+    threadsControl = control;
+    activeThread = null;
+    control.moveTo(popover);
+    closeThread();
+    openThreads();
+  }
+}
+function openThreads() {
+  showPopover('threads');
+  threadsButton.setAttribute('aria-expanded', 'true');
+}
+function mountAssistantComposer(id) {
+  if (!id || id === assistantComposerStream) return;
+  assistantComposerControl?.dispose();
+  assistantComposerStream = id;
+  assistantComposerControl = mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id,
+    drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions });
+}
 function closePopover() {
   if (state.popover === 'threads') {
+    threadCard.querySelector('.next-chat-title')?.setAttribute('aria-expanded', 'false');
     threadsControl?.destroy();
     threadsControl = null;
     popover.classList.remove('threads-popover');
@@ -735,7 +786,7 @@ async function showEarlier(element) {
   }
   paintTranscript(element, id);
 }
-function attachTranscript(transcript, source) {
+function attachTranscriptScroll(transcript, resetWindow) {
   const scroller = transcript.parentElement;
   const pane = paneFor(transcript);
   const bottom = pane.bottom = button('Scroll to bottom', '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v15m-6-6 6 6 6-6"/></svg>', 'next-scroll-bottom');
@@ -743,7 +794,7 @@ function attachTranscript(transcript, source) {
   scroller.parentElement.insertBefore(bottom, scroller.nextSibling);
   bottom.addEventListener('click', () => {
     pane.fillDone = true; pane.expanded = false; pane.holding = false; pane.rows = FIRST_ROWS; pane.pinned = true;
-    paintTranscript(transcript, transcript.dataset.streamId);
+    resetWindow?.();
     moveTo(scroller, pane, scroller.scrollHeight); updateBottom(transcript);
   });
   for (const type of ['wheel', 'touchstart']) scroller.addEventListener(type, () => { pane.fillDone = true; }, { passive: true });
@@ -772,15 +823,23 @@ function attachTranscript(transcript, source) {
   }, { passive: true });
   // Late pictures, a new width or a returning card change the height; a reader at the latest message stays there.
   // A row the reader just opened is theirs to read, so that growth does not move them.
-  if (window.ResizeObserver) new ResizeObserver(() => {
+  const observer = window.ResizeObserver && new ResizeObserver(() => {
     updateBottom(transcript);
     if (!pane.fillDone && !pane.fillPending) scheduleFill(transcript, transcript.dataset.streamId);
     if (!pane.pinned || pane.anchor || !scroller.clientHeight) return;
     if (Date.now() - pane.touched < 500) pane.pinned = atLatest(scroller);
     else moveTo(scroller, pane, scroller.scrollHeight);
-  }).observe(transcript);
+  });
+  observer?.observe(transcript);
+  observer?.observe(scroller);
   transcript.addEventListener('click', event => {
-  if (event.target.closest('summary')) pane.touched = Date.now();
+    if (event.target.closest('summary')) pane.touched = Date.now();
+  });
+  return () => observer?.disconnect();
+}
+function attachTranscript(transcript, source) {
+  attachTranscriptScroll(transcript, () => paintTranscript(transcript, transcript.dataset.streamId));
+  transcript.addEventListener('click', event => {
   const historyButton = event.target.closest('.next-history-retry,.next-history-earlier');
   // A selection holds the transcript still; asking for history lets go of it.
   if (historyButton && selecting(transcript)) document.getSelection().removeAllRanges();
@@ -824,9 +883,11 @@ attachTranscript(assistantInner, 'assistant');
 assistantInner.addEventListener('keydown', event => { const update = event.target.closest('.slot-chat-lane-update[data-lane-id]'); if (update && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openLaneTarget(update.dataset.laneId); } });
 function renderPopover() {
   if (state.popover === 'threads') {
+    threadCard.querySelector('.next-chat-title')?.setAttribute('aria-expanded', 'true');
     popover.classList.remove('next-chat-list-popover');
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
-      transcriptView: view, env: window, onClose: closePopover, onReady: anchorPopover,
+      transcriptView: view, env: window, onClose: closeThread, onReady: anchorPopover,
+      onNavigate: navigateThread, onSwitch: openThreads, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
     });
     return;
@@ -930,6 +991,21 @@ function focusOnScreen() {
 }
 function render() {
   const a = assistantSession();
+  const protectedHome = a?.capabilities?.protected_home_v1 === true;
+  if (threadsProtection !== protectedHome) {
+    threadsProtection = protectedHome;
+    if (activeThread) closeThread();
+    if (state.popover === 'threads') {
+      threadsControl?.destroy();
+      threadsControl = null;
+      popover.replaceChildren();
+    }
+  }
+  if (earlierAssistantReader && (a?.stream_id !== earlierAssistantReader.streamId
+      || a?.capabilities?.shared_home_history_v1 !== true)) earlierAssistantReader.close();
+  earlierAssistantReader?.refresh();
+  void earlierAssistantReader?.checkScope();
+  if (protectedHome && pendingThreadLink) void openProtectedThreadLink(a);
   focusOnScreen();
   paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a?.stream_id);
   const assistantName = a?.assistant_display_name || a?.display_name || a?.title || 'Assistant'; brand.setAttribute('aria-label', assistantName); brand.title = assistantName;
@@ -959,9 +1035,20 @@ function syncLayout(admitted = null) {
   for (const [key, card] of Object.entries(cards)) if (card.id !== state.layout[key]) card.saveHistory();
   layingOut = true;
   for (const [key, card] of Object.entries(cards)) {
-    const id = state.layout[key];
+    if (state.layout[key] === THREAD_PANE) delete card.element.dataset.pane;
+    else card.element.dataset.pane = key;
+    const id = state.layout[key] === THREAD_PANE ? null : state.layout[key];
     card.setStream(id, id && admitted?.stream_id === id ? admitted : null);
-    card.setVisible(visible.cards.includes(key), state.layout.solo === key, overlay);
+    card.setVisible(!!id && visible.cards.includes(key), state.layout.solo === key, overlay);
+  }
+  const seat = threadSeat();
+  if (!seat) delete threadCard.dataset.pane;
+  if (!seat && activeThread) { activeThread.destroy(); activeThread = null; }
+  threadCard.hidden = !seat || !visible.cards.includes(seat);
+  threadsButton.classList.toggle('on', !threadCard.hidden);
+  if (seat) {
+    threadCard.dataset.pane = seat;
+    setChatFullScreen(threadCard.querySelector('.fullscreen'), icons, state.layout.solo === seat);
   }
   designCard.hidden = !visible.cards.includes('dash') || !state.layout.dash.startsWith('design:');
   const catalogId = visible.cards.includes('dash') ? catalogSlotId(state.layout.dash) : null;
@@ -1010,7 +1097,7 @@ function syncLayout(admitted = null) {
   for (const card of Object.values(cards)) card.settle();
   brand.classList.toggle('on', visible.assistant || overlay);
   brand.setAttribute('aria-pressed', String(visible.assistant || overlay));
-  chatsButton.classList.toggle('on', visible.cards.some(key => key === 'chat' || key === 'chat2'));
+  chatsButton.classList.toggle('on', Object.values(cards).some(card => !card.element.hidden));
   dashboardsButton.classList.toggle('on', dashboardVisible);
   dashboardsButton.setAttribute('aria-pressed', String(dashboardVisible));
   paintSeatFace();
@@ -1099,7 +1186,7 @@ function closeDashboard() {
 }
 
 const stageLayout = mountStageLayout({
-  stage, brand, onAssistantDrop: () => { if (!assistant.hidden) assistantComposerControl?.focus(); }, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
+  stage, brand, onAssistantDrop: () => { if (!assistant.hidden) assistantComposerControl?.focus(); }, panes: () => ({ assistant, chat: seatElement('chat'), chat2: seatElement('chat2'),
     dash: !pictureCard.hidden ? pictureCard : !hostedCard.hidden ? hostedCard : !reportCard.hidden ? reportCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
@@ -1162,6 +1249,143 @@ function showAssistant() {
   state.layout = layout.toAssistant(state.layout, innerWidth);
   syncLayout();
   if (!wasOnStage && !wasOverlay && !assistant.hidden && innerWidth >= layout.PHONE_WIDTH) assistantComposerControl?.focus();
+}
+function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey) {
+  earlierAssistantReader?.close();
+  const dialog = node('dialog', 'threads-view assistant-earlier-history', document.body);
+  dialog.setAttribute('aria-label', 'Earlier history');
+  const frame = node('section', 'threads-detail', dialog);
+  const closeButton = node('button', 'threads-older', frame);
+  closeButton.textContent = 'Back to conversation';
+  const body = node('div', 'thread threads-history', frame);
+  const older = node('button', 'threads-older', body);
+  older.textContent = 'Load earlier messages';
+  older.hidden = true;
+  const transcript = node('div', 'thread-inner', body);
+  const entries = new Map();
+  let cursor, loading = false, checkingScope = false, rendered;
+  function matchesScope(current) {
+    return current?.namespace === scope.namespace && current.connectionGeneration === scope.connectionGeneration;
+  }
+  async function checkScope() {
+    if (!dialog.open || earlierAssistantReader !== reader || checkingScope) return;
+    checkingScope = true;
+    try {
+      if (!matchesScope(await cc.threadScopeGet?.())) reader.close();
+    } catch { reader.close(); }
+    finally { checkingScope = false; }
+  }
+  function refresh() {
+    if (!dialog.open || earlierAssistantReader !== reader) return;
+    const visible = new Set(store.selectSessionDetail(streamId, { visibleCount: 'all', includeDraft: false })
+      ?.transcriptItems.map(item => item.messageId));
+    const rows = [...entries.values()].filter(entry => {
+      const message = entry.subjectKind === 'publication' ? `publication:${entry.subjectId}` : entry.subjectId;
+      return entry.subjectStream !== streamId || !visible.has(message);
+    });
+    const stamp = JSON.stringify(rows.map(row => row.identity));
+    if (stamp === rendered) return;
+    rendered = stamp;
+    renderThreadHistory(transcript, rows.reverse(), view);
+    if (!rows.length && cursor === null) transcript.textContent = 'Earlier history unavailable';
+  }
+  const reader = { streamId, refresh, checkScope, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
+  earlierAssistantReader = reader;
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    if (earlierAssistantReader !== reader) return;
+    earlierAssistantReader = null;
+    if (place && assistantSession()?.stream_id === streamId) assistantThread.scrollTop = restoreTranscriptPlace(assistantInner, place);
+  }, { once: true });
+  closeButton.onclick = reader.close;
+  async function load() {
+    if (!dialog.open || loading || cursor === null || anchorKey === null) return;
+    loading = true;
+    older.disabled = true;
+    try {
+      const first = cursor === undefined;
+      const reply = await cc.threadHomeHistory(scope.namespace, sourceId, cursor ?? null, first ? anchorKey : undefined);
+      const current = await cc.threadScopeGet();
+      if (!dialog.open || earlierAssistantReader !== reader) return;
+      if (!matchesScope(current)) {
+        reader.close(); return;
+      }
+      const page = readAssistantHistoryPage(reply, sourceId, streamId, first ? anchorKey : undefined);
+      if (cursor && JSON.stringify(page.nextKey) === JSON.stringify(cursor)) throw new Error('History cursor did not advance');
+      const top = body.scrollTop, height = body.scrollHeight;
+      for (const entry of page.entries) entries.set(JSON.stringify(entry.identity), entry);
+      cursor = page.nextKey;
+      older.hidden = cursor === null;
+      rendered = undefined;
+      refresh();
+      if (first && anchorKey) body.scrollTop = body.scrollHeight;
+      else if (!first) body.scrollTop = top + body.scrollHeight - height;
+    } catch {
+      if (!dialog.open || earlierAssistantReader !== reader) return;
+      entries.clear();
+      older.hidden = true;
+      cursor = null;
+      rendered = undefined;
+      refresh();
+    } finally {
+      loading = false;
+      older.disabled = false;
+    }
+  }
+  older.onclick = () => void load();
+  dialog.showModal();
+  if (anchorKey === null) {
+    cursor = null;
+    refresh();
+  } else void load();
+}
+async function openProtectedThreadLink(session) {
+  const threadId = pendingThreadLink;
+  pendingThreadLink = null;
+  const query = new URLSearchParams(location.search);
+  let messageId = query.get('message');
+  try {
+    const ledgerParam = query.get('ledgerAnchor');
+    const requestedAnchor = ledgerParam && decodeThreadTimelineKey(JSON.parse(ledgerParam));
+    if (ledgerParam && (!requestedAnchor || messageId)) return;
+    const scope = await cc.threadScopeGet?.();
+    if (!scope) return;
+    const resolved = await cc.threadHomeResolve?.(scope.namespace, threadId, messageId, ...(requestedAnchor ? [requestedAnchor] : []));
+    const current = await cc.threadScopeGet?.();
+    const anchor = decodeThreadTimelineKey(resolved?.ledger_anchor);
+    if (current?.namespace !== scope.namespace || current.connectionGeneration !== scope.connectionGeneration
+        || assistantSession()?.stream_id !== session.stream_id
+        || resolved?.type !== 'thread_ledger.assistant.home.resolve.ok' || resolved.source_thread_id !== threadId
+        || resolved.stream_id !== session.stream_id || messageId && resolved.message_id !== messageId
+        || requestedAnchor && JSON.stringify(requestedAnchor) !== JSON.stringify(anchor)) return;
+    if (!messageId && typeof resolved.message_id === 'string') messageId = resolved.message_id;
+    if (assistant.hidden) showAssistant();
+    const place = transcriptPlace(assistantInner) || { top: assistantThread.scrollTop };
+    const pane = paneFor(assistantInner);
+    const sameReader = () => assistantSession()?.stream_id === session.stream_id
+      && assistantInner.dataset.streamId === session.stream_id && !assistant.hidden;
+    let oldest;
+    while (messageId && sameReader()) {
+      const detail = store.selectSessionDetail(session.stream_id, { visibleCount: 'all', includeDraft: false });
+      const index = detail?.transcriptItems.findIndex(item => item.messageId === messageId) ?? -1;
+      if (index >= 0) {
+        pane.rows = detail.transcriptItems.length;
+        pane.expanded = true;
+        paintRows(assistantInner, session.stream_id);
+        const key = JSON.stringify([session.stream_id, detail.transcriptItems[index].id]);
+        transcriptRows(assistantInner).find(row => row.dataset.transcriptKey === key)?.scrollIntoView({ block: 'center' });
+        return;
+      }
+      const retained = historyReads.retained(session.stream_id).oldest;
+      if (!historyReads.hasOlder(session.stream_id) || retained === oldest) break;
+      oldest = retained;
+      const page = await historyReads.loadOlderPage(session.stream_id, sameReader);
+      if (!page?.ok || !page.received) break;
+    }
+    if (sameReader() && resolved.earlier_history === true && assistantSession()?.capabilities?.shared_home_history_v1 === true) {
+      openEarlierAssistantHistory(session.stream_id, threadId, scope, place, messageId ? anchor : anchor ?? undefined);
+    }
+  } catch { /* Treat an unavailable protected link like an unavailable thread. */ }
 }
 brand.onclick = showAssistant;
 keepButton.onclick = () => {
@@ -1323,6 +1547,17 @@ const questionReport = {
 };
 questionsControl = createQuestions({ document, cc, buildId: config.buildId, laneReads, renderLaneIcon, storage, design: questionDesign, report: questionReport, recorderOptions: microphone.recorderOptions,
   notificationStore: questionNotifications,
+  threadHome: () => assistantSession()?.capabilities?.thread_home_v2 === true, openThreads,
+  protectedHome: () => assistantSession()?.capabilities?.protected_home_v1 === true,
+  openHomeDiscussion: message => {
+    const session = assistantSession();
+    if (!session) return;
+    if (assistant.hidden) showAssistant();
+    mountAssistantComposer(session.stream_id);
+    const prior = drafts.get(session.stream_id)?.text;
+    assistantComposerControl?.setText([prior, message].filter(Boolean).join('\n\n'));
+    assistantComposerControl?.focus();
+  },
   sendLaterMessage: message => { const assistant = assistantSession(); return assistant ? store.sendTurn(assistant.stream_id, message) : ''; },
   retryLaterMessage: id => store.retryOptimisticSend(id), laterMessageState,
  getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),
@@ -1337,7 +1572,24 @@ store.subscribe(() => { questionsControl.update({ sessions: sessions() }); rende
 laneListeners.add(() => { questionsControl.update({ inventory: laneInventory }); lanesControl?.render(); render(); });
 laneReads.subscribe(() => render());
 let recoveryEpoch = null; let recoveryPending = false; let readySignals = 0;
-cc.onChatStreamFrame(frame => { beforeStoreFrame(frame); store.applyFrame(frame); applyLaneFrame(frame); historyReads.setConnected(laneConnection.connected); if (frame?.type === '__reconnect') historyReads.reconnected(); questionNotifications.frame(frame); questionsControl?.assetFrame(frame); if (frame?.type === 'hosts.stats' && frame.hosts) { state.hosts = frame.hosts; render(); } if (state.popover === 'limits') renderPopover(); if (frame?.connected === true || frame?.type === '__reconnect') { readySignals++; if (recoveryEpoch !== null) void loadSnapshot().catch(() => {}); } });
+cc.onChatStreamFrame(frame => {
+  beforeStoreFrame(frame);
+  store.applyFrame(frame);
+  applyLaneFrame(frame);
+  const reconnected = frame?.type === '__reconnect';
+  if (reconnected || (frame?.connected === false && !laneConnection.connected)) earlierAssistantReader?.close();
+  if (frame?.type === 'pong') void earlierAssistantReader?.checkScope();
+  historyReads.setConnected(laneConnection.connected);
+  if (reconnected) historyReads.reconnected();
+  questionNotifications.frame(frame);
+  questionsControl?.assetFrame(frame);
+  if (frame?.type === 'hosts.stats' && frame.hosts) { state.hosts = frame.hosts; render(); }
+  if (state.popover === 'limits') renderPopover();
+  if (frame?.connected === true || reconnected) {
+    readySignals++;
+    if (recoveryEpoch !== null) void loadSnapshot().catch(() => {});
+  }
+});
 async function loadSnapshot() {
   if (recoveryPending) return; recoveryPending = true;
   const signal = readySignals;
@@ -1365,7 +1617,9 @@ async function loadSnapshot() {
   } finally { recoveryPending = false; if (recoveryEpoch !== null && readySignals !== signal && cc.webConnectionState?.()?.open) void loadSnapshot().catch(() => {}); }
 }
 cc.onDisconnect?.(({ epoch }) => {
+  earlierAssistantReader?.close();
   if (state.popover === 'threads') closePopover();
+  closeThread();
   recoveryEpoch = null;
   inventoryIds = null;
   laneInventoryCurrent = false;

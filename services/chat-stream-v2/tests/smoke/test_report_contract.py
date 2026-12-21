@@ -570,6 +570,20 @@ def test_a8_submit(c):
     assert len([p for p in c.control('drain') if 'answer=accept' in p]) == 2
 
 
+def test_a8_pending_final_fences_late_comment(c):
+    c.publish(report('pool'))
+    c.ask()
+    c.accept()
+    assert c.control('defer')
+    assert c.submit('original')['outcome'] == 'accept'
+    assert c.state() == 'open'
+
+    c.add('late-feedback', error='report_card_missing')
+    assert c.state() == 'answered'
+    with sqlite3.connect(c.root / 'assets.db') as db:
+        assert not db.execute("SELECT 1 FROM asset_comments WHERE comment_id='late-feedback'").fetchone()
+
+
 def test_a8_replay_by_session(c):
     c.publish(report('pool'))
     c.ask()

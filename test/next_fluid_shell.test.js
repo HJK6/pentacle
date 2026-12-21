@@ -1197,13 +1197,14 @@ const chatCoreBundle = require('esbuild').buildSync({
   bundle: true, format: 'iife', platform: 'browser', write: false,
 }).outputFiles[0].text;
 
-async function openCustomLater(t, sendBridge) {
+async function openCustomLater(t, sendBridge, protectedHome = false) {
   const attempts = [];
   const streamId = 'fixture:front-desk';
   const question = {
     question_id: 'later-question', title: 'Which option?', body: 'Review the fixture.',
     producer_stream_id: 'fixture:asker', spec_id: null, state: 'open', snoozed_until: null,
     response_mode: 'single_choice', options: [{ label: 'Approve', value: 'yes' }],
+    ...(protectedHome ? { assistant_home: true } : {}),
   };
   const snooze = t.mock.fn(async () => ({ ok: true }));
   let frames;
@@ -1221,7 +1222,8 @@ async function openCustomLater(t, sendBridge) {
     onChatStreamFrame(listener) { frames = listener; },
     getChatStreamState: async () => ({
       connected: true,
-      sessions: [{ stream_id: streamId, host: 'fixture', provider: 'composite', session_kind: 'assistant_composite' }],
+      sessions: [{ stream_id: streamId, host: 'fixture', provider: 'composite', session_kind: 'assistant_composite',
+        ...(protectedHome ? { capabilities: { thread_home_v2: true, protected_home_v1: true } } : {}) }],
       events: [],
       notifications: [{
         notification_id: 'later-notice', producer: 'agent_question.v1', title: question.title,
@@ -1237,6 +1239,7 @@ async function openCustomLater(t, sendBridge) {
   const action = label => [...s.window.document.querySelectorAll('.questions-face button')]
     .find(button => button.textContent === label);
   action('Later').click();
+  if (protectedHome) return { s, action, attempts, snooze };
   action('Something else').click();
   const input = s.$('.questions-face .next-question-later textarea');
   input.value = 'After the review';
@@ -1272,6 +1275,19 @@ async function openCustomLater(t, sendBridge) {
   }
   return { action, attempts, echo, frames, assertSent, $: s.$ };
 }
+
+test('Later opens the existing assistant composer for a verified home question', async t => {
+  const { s, action, attempts, snooze } = await openCustomLater(t, null, true);
+  const pane = '[data-pane=assistant]';
+  const input = draft(s, pane, 'Existing draft');
+  assert.ok(action('1 hour'));
+  action('Open Assistant').click();
+  assert.equal(s.$(pane + ' [data-next-message]'), input);
+  assert.equal(s.$(pane).hidden, false);
+  assert.equal(input.value, 'Existing draft\n\nDiscuss when to revisit question later-question.');
+  assert.equal(attempts.length, 0);
+  assert.equal(snooze.mock.callCount(), 0);
+});
 
 test('custom Later confirms a correlated assistant USER event after the send row is pruned', async t => {
   const later = await openCustomLater(t);
@@ -1429,4 +1445,170 @@ test('under 600 px the Questions face takes the stage like Lanes and the seat sh
   const reloaded = await openSeatShell(t);
   assert.equal(reloaded.s.$('.lanes-face').hidden, false);
   assert.equal(reloaded.s.$('.questions-face').hidden, true);
+});
+
+test('the assistant keeps the direct composer and draft across the Threads switch', async t => {
+  const s = openShell(t);
+  await flush();
+  const pane = '[data-pane=assistant]';
+  const input = draft(s, pane, 'What is next?');
+  s.rows[0].capabilities = { thread_home_v2: true };
+  s.inventory();
+  await flush();
+  assert.equal(s.$(pane + ' [data-next-message]'), input);
+  s.$(pane + ' [data-next-send]').click();
+  await flush();
+  assert.deepEqual(s.calls.filter(call => call[0] === 'send').map(call => call.slice(1, 3)),
+    [['fixture:assistant', 'What is next?']]);
+});
+
+async function openEarlierHome(t, ledgerOnly = false) {
+  const stream = 'fixture:assistant', source = 'thr-earlier', message = 'earlier-message';
+  const kind = ledgerOnly ? 'thread_event' : 'operator_message';
+  const row = { subject_kind: kind, subject_stream: ledgerOnly ? '' : stream, subject_id: message,
+    entry_kind: kind, happened_at: '2026-12-21T08:00:00Z', author: 'operator',
+    opening_words: 'Earlier ledger message', detail: '', source_missing: false, pointer: {},
+    full_text: true, text: 'Earlier ledger message' };
+  const anchor = [row.happened_at, message, row.subject_kind, row.subject_stream];
+  const calls = [];
+  const resolutions = [];
+  const visible = [];
+  let browserScope = { namespace: 'a'.repeat(64), connectionGeneration: 1 };
+  let finishResolution;
+  const resolution = new Promise(resolve => { finishResolution = resolve; });
+  const shell = openShell(t, 1440, null, false, window => {
+    const link = ledgerOnly ? `ledgerAnchor=${encodeURIComponent(JSON.stringify(anchor))}` : `message=${message}`;
+    window.history.replaceState(null, '', `/next/?thread=${source}&${link}`);
+    window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true, shared_home_history_v1: true };
+    const detail = window.PentacleChatStore.selectSessionDetail;
+    window.PentacleChatStore.selectSessionDetail = id => id === stream ? { transcriptItems: visible } : detail(id);
+    const render = window.PentacleChatView.renderTranscriptTimelineHtml;
+    window.PentacleChatView.renderTranscriptTimelineHtml = (model, ...args) => model?.transcriptItems
+      ? model.transcriptItems.map(item => `<p>${item.text ?? ''}</p>`).join('') : render(model, ...args);
+    window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event('close')); };
+    Object.assign(window.cc, {
+      async threadScopeGet() { return browserScope; },
+      threadHomeResolve: (...args) => { resolutions.push(args); return resolution; },
+      async threadHomeHistory(...args) {
+        calls.push(args);
+        return { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream,
+          source_thread_id: source, entries: [row], next_key: anchor };
+      },
+    });
+  });
+  for (let turn = 0; turn < 20 && resolutions.length === 0; turn++) await flush();
+  await flush();
+  const scroller = shell.$('[data-pane=assistant] .thread');
+  const scroll = reader(shell, scroller);
+  scroll(1600);
+  scroll(240);
+  finishResolution({ type: 'thread_ledger.assistant.home.resolve.ok', stream_id: stream,
+    source_thread_id: source, ...(ledgerOnly ? {} : { message_id: message }), earlier_history: true, ledger_anchor: anchor });
+  for (let turn = 0; turn < 20 && calls.length === 0; turn++) await flush();
+  await flush();
+  assert.ok(shell.$('.assistant-earlier-history')?.textContent.includes(row.text));
+  return { shell, calls, anchor, row, visible, scroller, resolutions,
+    changeScope: scope => { browserScope = scope; } };
+}
+
+test('the earlier ledger reader sends the resolved anchor instead of starting at the newest page', async t => {
+  const { shell, calls, anchor, scroller } = await openEarlierHome(t);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][3], anchor);
+  scroller.scrollTop = 0;
+  shell.$('.assistant-earlier-history button').click();
+  assert.equal(scroller.scrollTop, 240);
+});
+
+test('the earlier ledger reader removes live overlap and clears on daemon disconnect', async t => {
+  const { shell, calls, row, visible } = await openEarlierHome(t);
+  visible.push({ id: row.subject_id, messageId: row.subject_id });
+  shell.update();
+  assert.ok(!shell.$('.assistant-earlier-history').textContent.includes(row.text));
+  shell.frame({ connected: false, state_version: 2 });
+  assert.equal(shell.$('.assistant-earlier-history'), null);
+  assert.equal(calls.length, 1);
+});
+
+test('an earlier ledger link can seek a row without an assistant stream occurrence', async t => {
+  const { resolutions, calls, anchor } = await openEarlierHome(t, true);
+  assert.deepEqual(resolutions[0].slice(2), [null, anchor]);
+  assert.deepEqual(calls[0][3], anchor);
+});
+
+test('rolling back the earlier ledger view clears the page without changing the direct draft', async t => {
+  const { shell, calls } = await openEarlierHome(t);
+  const composer = draft(shell, '[data-pane=assistant]', 'Keep my direct draft.');
+  shell.rows[0].capabilities = { protected_home_v1: true };
+  shell.inventory();
+  assert.equal(shell.$('.assistant-earlier-history'), null);
+  assert.equal(shell.$('[data-pane=assistant] [data-next-message]'), composer);
+  assert.equal(composer.value, 'Keep my direct draft.');
+  assert.equal(calls.length, 1);
+});
+
+test('an earlier ledger page clears when the browser scope is lost or rotated on the same connection', async t => {
+  for (const change of ['loss', 'rotation']) {
+    const { shell, calls, changeScope } = await openEarlierHome(t);
+    changeScope(change === 'loss' ? null : { namespace: 'b'.repeat(64), connectionGeneration: 1 });
+    if (change === 'loss') shell.update();
+    else shell.frame({ type: 'pong' });
+    await flush();
+    assert.equal(shell.$('.assistant-earlier-history'), null, change);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('Threads opens a chat pane, sends in its own scope and survives other menus and full screen', async t => {
+  const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
+  const { fakeIndexedDB } = require('./helpers/thread_indexed_db');
+  const sent = [];
+  let disconnect;
+  const s = openShell(t, 1080, null, false, window => {
+    window.indexedDB = fakeIndexedDB();
+    Object.assign(window.cc, {
+      onDisconnect(fn) { disconnect = fn; },
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadList() { return wire.list; },
+      async threadShow() { return wire.show; },
+      async threadTimeline() { return wire.timeline; },
+      async threadAppend(scope, frame) { sent.push(frame); return { ...wire.append, request_id: frame.request_id }; },
+    });
+  });
+  const until = async read => {
+    for (let i = 0; i < 80 && !read(); i++) await flush();
+    assert.ok(read(), String(read));
+  };
+  const rail = s.$('[aria-label=Threads]');
+  rail.click();
+  await until(() => s.$('.popover .threads-row'));
+  s.$('.popover .threads-row').click();
+  await until(() => s.$('.stage .threads-detail [data-next-message]'));
+  assert.ok(rail.querySelector('svg circle'));
+  assert.equal(s.$('.popover').hidden, true);
+  const pane = s.$('.stage .threads-detail').closest('.chat-card');
+  assert.ok(pane.querySelector('.card-head'));
+  assert.ok(pane.querySelector('.thread .thread-inner'));
+  assert.equal(pane.querySelector('.terminal,.status,[aria-label=Delete],[aria-label=Rename]'), null);
+  const input = draft(s, '.threads-detail', 'first\nsecond');
+  input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', shiftKey:true, bubbles:true }));
+  assert.equal(sent.length, 0);
+  s.$('[aria-label=Settings]').click();
+  s.$('.stage').click();
+  pane.querySelector('[aria-label="Full screen"]').click();
+  assert.equal(s.$('.pane').hidden, true);
+  pane.querySelector('[aria-label="Leave full screen"]').click();
+  assert.equal(s.$('.threads-detail [data-next-message]'), input);
+  input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', bubbles:true }));
+  await until(() => sent.length === 1);
+  assert.equal(sent[0].input, 'first\nsecond');
+  assert.equal(sent[0].thread_id, wire.show.thread_id);
+  assert.equal(s.calls.some(([name]) => name === 'send'), false);
+  s.choose('a');
+  assert.equal(s.shown().length, 2);
+  assert.ok(s.shown().includes(pane));
+  disconnect({ epoch: 1 });
+  assert.equal(s.$('.threads-detail'), null);
+  assert.equal(s.shown().length, 1);
 });
