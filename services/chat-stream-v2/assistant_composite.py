@@ -1813,6 +1813,14 @@ class AssistantComposite:
                 log.info("assistant dispatch receipt stale custody route=%s dispatch=%s target=%s receipt=%s",
                          route.get("route_id"), route.get("dispatch_id"), route.get("route_target"), state)
 
+        # A claim may predate the cutoff. Keep its original intent for reconciliation,
+        # including on recovery. Never convert a held attempt into a new failure/retry.
+        if (self.config.name == primary_assistant_name()
+                and not str(route.get("actor_stream_id") or "").startswith("scoped:")
+                and not json.loads(route.get("route_json") or "{}").get("desk_dispatch")):
+            import thread_tags
+            if await self.store.submit(lambda conn: thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on"):
+                return
         if self.dispatch is None:
             await receipt("uncertain", "assistant_dispatch_unconfigured")
             return
@@ -2066,6 +2074,8 @@ class AssistantComposite:
             owed_flags={k: msg[k] for k in ("owes", "owes_due", "owes_spec", "owes_shipped", "owes_kind", "owes_lane", "closes")
                         if k in msg},
             owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
+            public_home=self.config.name == primary_assistant_name(),
+            publication_ledger=self.thread_ledger if primary else None,
             thread_tags_enabled=primary, tags=msg.get("tags"), tags_present="tags" in msg,
             none_reason=msg.get("none_reason"), none_reason_present="none_reason" in msg,
         )

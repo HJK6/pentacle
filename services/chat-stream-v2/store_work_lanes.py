@@ -1377,6 +1377,9 @@ def _publish_update_conn(conn, *, lane: dict[str, Any], kind: str, source_type: 
                    "owner_kind": lane.get("owner_kind"), "title": lane.get("title"), "ts": stamp}
     canonical = {"composite_stream_id": lane["stream_id"], "publish_kind": "lane_update",
                  "message": summary, "lane_update": lane_update}
+    # Freeze membership at publication. Filing may run after a lane has closed.
+    if lane.get("accountable_thread_id"):
+        canonical["thread_id"] = lane["accountable_thread_id"]
     event = {
         "stream_id": lane["stream_id"], "provider": "composite", "kind": "ASSIST_TEXT", "text": summary,
         "message_id": "publication:" + update_id, "reply_to_message_id": None, "reply_to_question_id": None,

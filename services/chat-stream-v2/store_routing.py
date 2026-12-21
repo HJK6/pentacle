@@ -2866,6 +2866,8 @@ class _RoutingStoreMixin:
         desk_binding=None,
         owed_flags: dict | None = None,
         owed_authorize=None,
+        public_home: bool = False,
+        publication_ledger=None,
         thread_tags_enabled: bool = False,
         tags=None,
         tags_present: bool = False,
@@ -2923,6 +2925,13 @@ class _RoutingStoreMixin:
                     saved_payload = {k: v for k, v in canonical_payload.items() if k not in NOTE_FIELDS}
                     saved_event = {k: v for k, v in event.items() if k not in NOTE_FIELDS}
                     saved_event["raw"] = {k: v for k, v in event["raw"].items() if k not in NOTE_FIELDS}
+                if public_home:
+                    import thread_record
+                    target = thread_record.publication_target(
+                        conn, publication_ledger, stream_id, publication_tags, prior_payload,
+                        dispatch_id, effective_reply_ids or [reply_to_message_id])
+                    if target:
+                        saved_payload = dict(saved_payload, thread_id=target)
                 stored = _record_publication_conn(
                     conn, stream_id=stream_id, publication_key=publication_key,
                     dispatch_id=dispatch_id, reply_to_message_id=reply_to_message_id,

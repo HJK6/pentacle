@@ -97,6 +97,41 @@ def _appendable(conn, current):
         raise ValueError("thread_transition_invalid")
 
 
+def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
+    """Bind the existing desk publication key to one verified public destination."""
+    if prior is not None:
+        if "thread_id" not in prior:
+            return None  # Existing receipts keep their original digest.
+    elif tags.setting(conn, tags.LEGACY_CUTOFF) != "on":
+        return None
+    if dispatch and not conn.execute("""
+            SELECT 1 FROM v2_assistant_composite_routes WHERE stream_id=? AND dispatch_id=?
+            AND actor_stream_id NOT GLOB 'scoped:*' AND NOT coalesce(json_extract(route_json,'$.desk_dispatch'),0)
+            """, (stream, dispatch)).fetchone():
+        return None
+    values = targets if isinstance(targets, list) else ()
+    identities = {value[7:] for value in values if isinstance(value, str) and value.startswith("thread:")}
+    if len(identities) != 1 or ledger is None or ledger.composite_stream != stream:
+        raise ValueError("thread_writer_upgrade_required")
+    identity, = identities
+    if prior is not None and prior["thread_id"] != identity:
+        raise ValueError("assistant_publish_conflict")
+    current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
+    if not current:
+        raise ValueError("thread_writer_upgrade_required")
+    composite._sources(conn, ledger, identity)
+    if prior is None:
+        if dispatch:
+            # Only settle the already mapped group, even while fresh admission is paused.
+            for member in members:
+                bound = tags.live_tags(conn, ("operator_message", stream, member))
+                if {key for kind, key in bound if kind == "thread"} != {identity}:
+                    raise ValueError("thread_writer_upgrade_required")
+        else:
+            _appendable(conn, current)
+    return identity
+
+
 def advertise(conn, ledger, current, auth):
     try:
         operator(ledger, auth)

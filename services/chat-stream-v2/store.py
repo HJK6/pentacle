@@ -4724,6 +4724,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             self._notice_unanswered_turn_conn(conn, binding[0], source_stream_id,
                                                source_generation, source_event, source_event_id)
             return
+        # Automatic prose has no explicit thread destination or publication key.
+        if binding[4] == primary_assistant_name():
+            import thread_tags
+            if thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on":
+                return
         if not self._assistant_mirror_state_conn(conn, binding[0])["enabled"]:
             return
         if source_event.get("kind") != "ASSIST_TEXT" or source_event.get("attachments"):

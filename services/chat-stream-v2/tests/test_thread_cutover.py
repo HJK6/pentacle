@@ -122,3 +122,138 @@ def test_cutoff_keeps_existing_home_receipt_without_dispatching_again(tmp_path, 
         assert await h.store.get_assistant_composite_route(stream_id=COMPOSITE_CHAT, input_identity="home-two") is None
         assert not h.tmux.inputs
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_proactive_updates_use_one_public_thread_and_keep_original_receipts(tmp_path):
+    from test_assistant_owed import ROOT, auth, note
+    from test_thread_registry import OPERATOR, UNKNOWN, command, configure, run, timeline
+
+    async def body(h):
+        await configure(h)
+        await h.route("reference")
+        first, other = [(await command(h, "open", caller=auth(h), title=title))["thread_id"]
+                        for title in ("First", "Other")]
+
+        async def publish(key, *targets):
+            fields = {"tags": list(targets)} if targets else {}
+            return await h.composite.publish(note(h, key, ref="message:reference", **fields), actor_stream_id=ROOT)
+
+        old = await publish("before")
+        await h.ledger.request("setting.set", {"name": CUTOFF, "value": "on"}, OPERATOR)
+        assert (await publish("before"))["event_id"] == old["event_id"]
+        tag = "thread:" + first
+        for i, targets in enumerate([(), ("idea",), ("thread:" + UNKNOWN,), (tag, "thread:" + other)]):
+            with pytest.raises(ValueError, match="thread_writer_upgrade_required"):
+                await publish("invalid-" + str(i), *targets)
+        with pytest.raises(ValueError, match="thread_append_v2_disabled"):
+            await publish("valid", tag)
+        await h.ledger.request("setting.set", {"name": "thread.append.v2.enabled", "value": "on"}, OPERATOR)
+        receipt = await publish("valid", tag, "issue")
+        assert (await publish("valid", tag, "issue"))["event_id"] == receipt["event_id"]
+        with pytest.raises(ValueError, match="assistant_publish_conflict"):
+            await publish("valid", "thread:" + other)
+        entry, = await timeline(h, first, kind="publication")
+        assert entry["subject_id"] == "valid"
+        assert not await timeline(h, other, kind="publication")
+        assert len(await h.answers()) == 2
+    run(tmp_path, body)
+
+
+def test_cutoff_holds_already_selected_home_dispatch_and_recovery(tmp_path):
+    from test_thread_registry import OPERATOR, run
+
+    async def body(h):
+        route = await h.route("selected", delivery="intent")
+        calls = []
+
+        async def dispatch(item):
+            calls.append(item["dispatch_id"])
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = dispatch
+        await h.ledger.request("setting.set", {"name": CUTOFF, "value": "on"}, OPERATOR)
+        await h.composite._dispatch_one(route)
+        await h.composite.redeliver_carried(route)
+        assert calls == []
+        saved = await h.store.find_assistant_composite_route_by_dispatch(route["dispatch_id"])
+        assert saved["delivery_state"] == "intent"
+    run(tmp_path, body)
+
+
+def test_preexisting_reply_settles_only_in_its_original_group(tmp_path):
+    from test_assistant_owed import ROOT, auth, reply
+    from test_thread_registry import OPERATOR, command, configure, run, tag, timeline
+
+    async def body(h):
+        await configure(h)
+        route = await h.route("existing")
+        first, other = [(await command(h, "open", caller=auth(h), title=title))["thread_id"]
+                        for title in ("First", "Other")]
+        await tag(h, "existing", first)
+        await h.ledger.request("setting.set", {"name": CUTOFF, "value": "on"}, OPERATOR)
+        with pytest.raises(ValueError, match="thread_writer_upgrade_required"):
+            await h.composite.publish(reply(h, route, tags=["thread:" + other]), actor_stream_id=ROOT)
+        assert not await h.answers()
+        message = reply(h, route, tags=["thread:" + first])
+        result = await h.composite.publish(message, actor_stream_id=ROOT)
+        assert (await h.composite.publish(message, actor_stream_id=ROOT))["duplicate"]
+        entry, = await timeline(h, first, kind="publication")
+        assert entry["subject_id"] == result["publication_key"]
+        assert len(await h.answers()) == 1
+    run(tmp_path, body)
+
+
+def test_mirror_cannot_add_unthreaded_prose_after_cutoff(tmp_path):
+    import asyncio
+    from assistant_composite import AssistantComposite
+    from test_assistant_prose_mirror import _config, _operator_trigger, _append, _answer_rows
+
+    async def body():
+        store = Store(str(tmp_path / "mirror.db"))
+        store.start()
+        try:
+            root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
+            composite = AssistantComposite(store, config=_config(root["session_generation"]))
+            await composite.ensure_projection()
+            await _operator_trigger(store, composite)
+            await store.put(CUTOFF, "on")
+            await _append(store, "unbound")
+            assert not await _answer_rows(store)
+        finally:
+            await composite.stop()
+            store.stop()
+    asyncio.run(body())
+
+
+def test_lane_update_reuses_its_publication_and_thread(tmp_path, monkeypatch):
+    from test_assistant_composite_addressing import COMPOSITE_CHAT
+    from test_thread_answer import seat
+    from test_thread_lane_continuity import mapped
+    from test_thread_registry import timeline
+    from thread_filing import _file_publication
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        lane, _ = await mapped(h)
+        await cutoff(h)
+        message = {"type": "assistant.operation", "request_id": "update", "composite_stream_id": COMPOSITE_CHAT,
+                   "operation": "work_lane.update", "_auth_context": seat(h, SEAT_A),
+                   "lane_id": lane, "expected_lane_version": 1,
+                   "payload": {"kind": "milestone", "source_id": "proof", "summary": "Local checks passed"}}
+        result = await h.composite.operation(message, actor_stream_id=SEAT_A)
+        assert (await h.composite.operation(message, actor_stream_id=SEAT_A))["duplicate"]
+        key = result["update"]["update_id"]
+
+        def file(conn):
+            with conn:
+                row = conn.execute("SELECT * FROM v2_assistant_composite_publications WHERE publication_key=?",
+                                   (key,)).fetchone()
+                _file_publication(conn, row, COMPOSITE_CHAT)
+
+        await h.ledger.write(file)
+        await h.ledger.write(file)
+        entries = await timeline(h, h.thread, kind="lane_update")
+        assert [e["subject_id"] for e in entries] == [key]
+        assert entries[0]["pointer"]["lane_event_id"] == "update"
+    _run(tmp_path, journey, front_desk=True)
