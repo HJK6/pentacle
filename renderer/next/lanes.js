@@ -612,7 +612,7 @@ function buildLanesViewModel({ inventory, reads, questions = {}, route = { level
   }
   const lane = lanes.find(item => item.lane_id === currentRoute.laneId);
   if (!lane) return buildHome({ inventory, lanes, reads, questions, now, current, held });
-  if (currentRoute.level === 'lane') return laneDetailView(lane, reads, questions, now, expanded, inventory);
+  if (currentRoute.level === 'lane') return { ...laneDetailView(lane, reads, questions, now, expanded, inventory), current };
   if (currentRoute.level === 'goal') return goalDetailView(lane, currentRoute, reads, questions, expanded, now);
   if (currentRoute.level === 'spec') return specDetailView(lane, currentRoute, reads, questions, now);
   return buildHome({ inventory, lanes, reads, questions, now, current, held });
@@ -859,6 +859,12 @@ function drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, dep
   } else if (model.level === 'lane') {
     if (model.questions.length) appendQuestionCards(doc, body, questions, { level: 'lane', laneId: model.lane.lane_id }, addUnmount);
     if (model.parkedReason) { const reason = el(doc, 'p', 'next-lanes-parked-reason', body); reason.dataset.testid = 'lane-parked-reason'; reason.textContent = model.parkedReason; }
+    if (model.lane.accountable_thread_id) {
+      const owner = el(doc, 'p', 'next-lanes-summary lane-ownership', body);
+      owner.style.overflowWrap = 'anywhere';
+      const agent = model.lane.executor === null ? 'Unassigned' : model.lane.executor?.stream_id || 'Assignment unavailable';
+      owner.textContent = `Thread ${model.lane.accountable_thread_id} · ${model.current ? agent : 'Last known · ' + agent}`;
+    }
     drawLanePage(doc, body, model, ui, deps);
     if (model.more) { const more = el(doc, 'p', 'next-lanes-more-stops', body); more.textContent = `+${model.more} more`; }
     appendRetry(doc, body, model.retry, model.lane.lane_id, 'members');

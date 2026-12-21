@@ -198,8 +198,12 @@ def test_final_review_follows_assignment_and_resolves_once(tmp_path, monkeypatch
     _run(tmp_path, body, front_desk=True)
 
 
-@pytest.mark.parametrize("submit_id", ["part", "final"])
-def test_ambiguous_feedback_is_never_retried_or_redirected(tmp_path, monkeypatch, submit_id):
+@pytest.mark.parametrize("submit_id,restrict", [
+    pytest.param("part", False, id="part"),
+    pytest.param("final", False, id="final"),
+    pytest.param("final", True, id="final-restricted"),
+])
+def test_ambiguous_feedback_is_never_retried_or_redirected(tmp_path, monkeypatch, submit_id, restrict):
     async def body(h):
         async with setup(h, tmp_path, monkeypatch) as (identity, notify, assets):
             await start(h, identity, notify, assets, monkeypatch)
@@ -212,9 +216,19 @@ def test_ambiguous_feedback_is_never_retried_or_redirected(tmp_path, monkeypatch
                                                next_action="inspect", next_attempt_at=0)
             assert await h.queue.drain_once(force=True) == 0
             await command(h, "lead.set", identity, stream=SEAT_B)
+            if restrict:
+                def change_audience(conn):
+                    with conn:
+                        conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?,?,?,?,?)",
+                                     (identity, "restricted", "operator:other", "fixture", "{}"))
+
+                await h.store.submit(change_audience)
+                replay = await call(assets, "review.submit", question_id="review", submit_id=submit_id)
+                assert replay["error_code"] == "asset_unauthorized"
             await notify.recover_once()
             assert await h.queue.drain_once(force=True) == 0
             assert await assets.pending_feedback(submit_id)
+            assert await h.store.list_outbound_notice_ids(force=True) == [notice]
             assert not h.tmux.inputs
     _run(tmp_path, body, front_desk=True)
 

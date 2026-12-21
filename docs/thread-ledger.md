@@ -62,7 +62,144 @@ On unanswered inputs in the assistant's pass, tag corrections and
 while disabled. Already classified replies, retries and deferred filing can
 finish. Add `thread` back to read the retained history.
 
+### Assistant home at the V2 switch
+
+The first tab keeps the assistant composer and history. When the primary
+session advertises `thread_home_v2`, Web and Mobile add `thread_home_v2: true`
+to the existing composite `send` frame. Keep the same `msg_id` through
+reconnects. A transport retry can have a different `request_id`.
+
+With `thread.legacy.cutoff` on, fresh public home input requires this
+capability, a registered operator, direct primary delivery and
+`thread.append.v2.enabled`. The daemon files the input with the open,
+unstaffed public group of the previous home admission or opens a group
+in the same transaction. The title grants no authority. The direct
+dispatch goes to the bound desk. No second worker receives the input.
+
+When classifying pending replies, include the tag listed under
+`required_thread_tags` for each corresponding input. Use the returned
+reply commands. A desk final must name the original dispatch and message
+ID. An acknowledgment, a staffing alert and a proactive note with a
+reference leave the request open. Reopening either home shows the same
+message and answer.
+
+After the switch, a fresh proactive desk post needs one open, canonical
+public thread. The daemon checks the audience and destination inside
+the publication transaction. If the thread closes, defers or merges
+after lookup, refresh the destination before deciding how to proceed.
+A post cannot wake a deferred thread or silently follow a merge.
+
+For a reversible trial, check direct input and the matching answer from
+both homes. Allow a brief reconnect. On failure stop fresh writes and
+use the existing rollback procedure. Keep the original receipts, groups
+and handlers for accepted work. Reconcile held legacy dispatches by ID
+before resuming them.
+
+### Protected assistant home
+
+`assistant.home.protection` gives the configured primary assistant's registered
+operator audience one durable thread owner. Its direct session advertises
+`protected_home_v1` independently of `thread_home_v2`. Current clients echo
+both capabilities when offered and reuse their stable logical message ID.
+The authenticated direct route and its receipt remain the source of delivery.
+The current desk acts for new home work. An outstanding direct dispatch keeps
+its original authority, including a recorded continuation.
+
+Before enabling, run the read-only `thread_ledger.assistant.home.census`
+using the current desk or an authenticated registered operator. If a reviewed
+map is necessary, the setting write takes the census `home_revision` and,
+where the choice is ambiguous, the explicit `home_thread_id`. Choose `new`
+only when there is no safe existing live home and the map has been reviewed.
+The writer recomputes the census. Mixed sources keep their ordinary thread
+while verified assistant occurrences retain their physical reply destinations.
+The revision covers original inputs, publications, file references, specialist
+records and pending reply envelopes. Report review changes and missing specialist
+assignments affect the census even before filing. An unverified source or
+incompatible pending envelope stops activation. Undo checks the same specialist
+inventory so a settled, unfiled report can keep its ordinary source visible.
+
+The assistant session's existing event read and subscription keep transcript
+order. `thread_ledger.assistant.home.resolve` checks the current operator before
+returning a home link or an original message anchor. The associated
+`thread_ledger.assistant.home.history` uses a separate ledger cursor while the
+shared view is enabled. Web and Mobile prefer an original assistant-stream
+occurrence. If it is unavailable, the first earlier-history page starts at the
+verified ledger anchor. A link to a ledger-only row can supply its complete
+`ledger_anchor` to the resolver instead of a message ID. Subsequent pages use
+the returned ledger cursor. The reader filters occurrences already visible in the assistant stream, including
+ones that arrive while the page is open. The existing transport heartbeat
+closes the authorized connection if its credential is revoked. Web also uses
+that heartbeat to recheck the browser's thread scope. Scope loss or rotation
+closes the reader and clears its pages. Closing the reader returns to the
+existing assistant session and transcript position.
+
+Turning protection off before an accepted effect removes the prepared binding
+and its reviewed empty opening if it still has only the recorded opening event.
+After an admitted effect, the same setting switches to `paused`.
+Fresh home admissions stop and original receipts and authorized settlements
+remain valid. `assistant.home.shared_history` independently controls the
+shared history representation. Turning it off restores the previous view
+using the same assistant-stream position.
+
+An accepted home question reply can recover by its original USER receipt after
+an interrupted specialist write. Submit on a home report uses the existing
+report revision and submission receipt. When the associated question uses the
+composite route, that receipt owns one USER answer. Delivery can remain pending
+during a pause and resume with the same source after the home reopens.
+
+### Thread questions and reports in V2
+
+On a compatible daemon with thread asset writes enabled, the currently
+assigned lead can pass the public thread ID to either command.
+
+```sh
+agent-orch prompt ask --thread-id "$thread_id" --question-id "$question_id" --title "Scope" --body "Include examples?" --option "Yes=yes" --option "No=no"
+agent-orch asset publish --thread-id "$thread_id" --type report --title "Findings" --content-file report.json
+```
+
+Both send a top-level `thread_id`. The daemon verifies the assignment
+and keeps the author even if a different lead later handles the answer
+or feedback. If the question acknowledgment is lost, use
+`agent-orch prompt status "$question_id"`. Never recreate it in chat.
+The setting `thread.assets.writes` defaults to off. For a one-off
+question or report the desk can use `--thread-id new` with a stable
+`--question-id` or `--asset-id`. Retry with the original item ID to recover
+the same group.
+
+### Start and settle a V2 request
+
+The wire actions below use the `thread_ledger.` prefix. On an authorized
+overview with `start_protocol: "composite_v2"`, send `thread.start.v2`
+with a stable `request_id` and exact `input`. To start a separate linked
+conversation, add the selected source ID as `linked_from`. The source
+keeps its history and work. The detail view checks access to the source
+again before returning the link.
+
+If the opening response is lost, use `thread.start.status.v2` with a
+fresh lookup ID and the `original_request_id`. Recover the destination
+from the receipt. Preserve the draft until the save is confirmed. After
+repeated matching unknown results, only the original writable client
+can replay its saved frame with the same ID. Keep newer edits intact.
+
+For assigned work, use the read and final commands in the delivered tell.
+They carry the request and assignment sequence. A successor reads the same
+request. A scheduled deferral retains the candidate while fresh work is
+parked. A previously authorized final can still settle that request.
+Only the operator can drop a security-stopped request via `thread.answer.v2`
+with `state: "dropped"`, a distinct stable operation ID in `request_id`,
+the original request ID, thread ID, dispatch ID and reason.
+
 ### Follow up in an existing public thread
+
+For V2, opt into `append_protocol: "composite_v2"` on contextual
+`thread.show`. A matching response permits `thread.append.v2` even
+with a null target. Send the thread ID, stable request ID and exact input.
+A saved receipt completes submission. Use `thread.append.status.v2` for
+uncertain submissions and `thread.pending.v2` when the separate
+`pending_protocol` is advertised. Neither lookup sends a message.
+Keep drafts if the relevant write capability is missing.
+
+#### V1 follow-up
 
 For the selected thread, request `thread.show` with `include_context: true`.
 An authenticated operator can receive an `append_target` containing the
@@ -70,7 +207,7 @@ eligible local lead's `stream_id` and `generation`. If the field is missing
 or null, keep the draft and disable sending. The list and the presence of a
 lead alone cannot establish that a thread accepts public follow-ups.
 
-#### Composite Send
+#### V1 composite send
 
 The following actions use the `thread_ledger.` prefix. Check for
 `append_protocol: "composite_v1"` on contextual show and a matching
@@ -81,6 +218,39 @@ Use `thread.list` with `include_context: true` and `overview: true` for
 an unpaged list. Each authorized row includes `filing.home_lane`,
 `last_visible_at` and `waiting`. Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
+
+### Closed messages in V2
+
+With V2 writes and lifecycle changes enabled, a contextual public
+`thread.show` that opted into `composite_v2` can return
+`closed_protocol: "composite_v2"` and the source revision. Keep the
+draft on the originating device. A refusal alone grants no routing
+permission. Refresh the source before presenting the choices.
+
+For an explicit operator Send, use `thread.append.v2` with the source
+`thread_id`, original `request_id`, exact `input` and a `closed_decision`
+containing the source `expected_revision` and one `route`.
+
+| Route | Additional field | Committed change |
+| --- | --- | --- |
+| `reopen` | None | Reopen and save on the source |
+| `new` | None | Open one public thread with its first message |
+| `existing` | `destination_id` | Save on the selected eligible thread |
+
+The latter two keep the source closed. No previous history or work
+changes ownership. The desk can advise via chat. Only the authenticated
+operator client submits the local draft. The daemon checks both audiences
+and commits the decision with the message. Success echoes the source
+and includes `destination_thread_id`. If the response is lost, call
+`thread.append.status.v2` with the source and `original_request_id`,
+using a fresh lookup ID. Recovery continues with writes disabled.
+A missing or malformed reply permits only a fresh status lookup.
+For repeated matching unknown results on a writable V2 client, back off
+and replay only the saved request with the identical ID, input and
+decision. A changed source revision blocks replay. Never send through
+V1 or the blank composer to recover a Closed submission.
+
+### Lead-bound V1 messages
 
 Save the exact text as `input`, `thread_id`, `expected_lead` and a stable
 `request_id` before sending `thread.append.v1`. The daemon admits one
@@ -233,7 +403,22 @@ that would lose its lead blocks cleanup.
   both revisions and the references before sending `merge` with those
   IDs, `expected_revision` and `expected_survivor_revision`. Only
   compatible audiences can merge. Old links resolve through the survivor.
-  `merge.undo` takes fresh revisions and retains later activity there.
+  Later posts stay there if the merge is undone.
+- For public V2 threads, the operator or the current desk can decide
+  Merge or Undo. Leads refer the decision to the desk. Run
+  `agent-orch thread-ledger thread undo-preview SOURCE SURVIVOR --json`
+  to read both revisions and the complete `work_tags` array. The default
+  keeps each pending request, question and report revision on its side
+  of the split. To choose the other side, change only its `thread_id`.
+  A linked review question and its open report must stay together.
+  Send the entire array with `thread undo SOURCE SURVIVOR --work-tags JSON`,
+  including `[]` for no open work. Both `thread undo` and `thread merge`
+  require `--expected-revision`, `--expected-survivor-revision`,
+  `--reason` and `--request-id`. Use `thread merge-preview` before Merge.
+  Reuse the exact decision and ID after a lost response. If a revision
+  or the open items changed, preview again. A busy or unavailable review
+  store leaves membership unchanged. Undo preserves original authors,
+  request IDs and history. The chosen thread determines the handler.
 - `review` lists possible duplicates, settled exchanges, overdue promises
   and due returns. Reading it neither changes state nor schedules work.
 

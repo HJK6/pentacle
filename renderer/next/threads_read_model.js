@@ -3,7 +3,7 @@
 // The shared decoder is the sole interpretation of the frozen v1 wire. This
 // view adapter keeps the original subject and destination metadata intact.
 const {
-  decodeThreadList, decodeThreadShow, decodeThreadTimeline,
+  decodeThreadList, decodeThreadShow, decodeThreadTimeline, decodeAssistantHomeHistory, decodeThreadTimelineKey,
   hasThreadAppendTarget, threadEntryBody, threadEntryPresentation,
 } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 
@@ -36,7 +36,14 @@ function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
 }
 
 function readTimelinePage(reply) {
-  const page = decodeThreadTimeline(reply);
+  return presentTimelinePage(decodeThreadTimeline(reply));
+}
+
+function readAssistantHistoryPage(reply, sourceId, streamId, anchorKey) {
+  return presentTimelinePage(decodeAssistantHomeHistory(reply, sourceId, streamId, anchorKey));
+}
+
+function presentTimelinePage(page) {
   if (!page) throw new TypeError('Invalid thread timeline response or cursor');
   return {
     entries: page.entries.map(row => {
@@ -68,4 +75,4 @@ function readThreadContext(reply, threadId, { fresh = false, inventory, inventor
   };
 }
 
-module.exports = { readThreadList, readTimelinePage, readThreadContext };
+module.exports = { readThreadList, readTimelinePage, readThreadContext, readAssistantHistoryPage, decodeThreadTimelineKey };

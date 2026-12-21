@@ -466,7 +466,7 @@ class AssetStore:
             return [r for r in rows if (operator or r["sent_revision"] is not None)
                     and (not unresolved or (r["parent_comment_id"] or r["comment_id"]) not in resolved)]
 
-    def review_write(self, record, actor, msg, question):
+    def review_write(self, record, actor, msg, question, *, home_answer_actor=None):
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             current = self._get_locked(*review.row_key(record))
@@ -480,7 +480,7 @@ class AssetStore:
                 return review.Review(self._conn, current, json.loads(current["body"])).comment(msg, actor, _iso_now())
             state = review.Review(self._conn, current, doc)
             if msg["type"] == "asset.review.submit":
-                return state.submit(msg, question)
+                return state.submit(msg, question, home_answer_actor=home_answer_actor)
             if msg["type"] == "asset.section.accept":
                 result = state.accept(msg.get("section_id"), msg.get("accepted"))
             else:
@@ -554,6 +554,11 @@ class AssetStore:
                 "SELECT 1 FROM report_submits WHERE submit_id=? AND delivery='pending'",
                 (submit_id,)).fetchone() is not None
 
+    def submit_delivery(self, submit_id):
+        with self._lock:
+            row = self._conn.execute("SELECT delivery FROM report_submits WHERE submit_id=?", (submit_id,)).fetchone()
+            return row[0] if row else None
+
     def record_submit_failure(self, submit_id):
         with self._lock, self._conn:
             self._conn.execute("""UPDATE report_submits SET failures=failures+1,
@@ -561,7 +566,7 @@ class AssetStore:
                                  WHERE submit_id=? AND delivery='pending'""", (submit_id,))
             return not self.submit_pending(submit_id)
 
-    def guard_answer(self, report):
+    def guard_answer(self, report, *, accepted_home_question=None):
         # Called after notification validation on its worker. Never enter the
         # notification store while holding the asset store lock.
         with self._lock:
@@ -570,7 +575,9 @@ class AssetStore:
                 raise review.ReviewError("report_stale")
             if review.document(current):
                 pending = next((r for r in self.pending_submits(current)
-                                if not r["result"]["left"] and r["result"]["revision"] == current["revision"]), None)
+                                if not r["result"]["left"] and r["result"]["revision"] == current["revision"]
+                                and not (accepted_home_question is not None and r.get("home_answer_actor")
+                                         and r["question_id"] == accepted_home_question)), None)
                 if pending or any(self.review_snapshot(current, True)["unsent"].values()):
                     raise review.ReviewError("report_unsent_pending", pending=pending)
 

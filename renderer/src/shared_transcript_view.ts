@@ -689,7 +689,10 @@ export function renderTranscriptItemHtml(
     const reply = `<button type="button" class="slot-chat-reply-btn" data-reply-message-id="${escapeHtml(item.messageId)}"${item.replyToQuestionId ? ` data-reply-question-id="${escapeHtml(item.replyToQuestionId)}"` : ''} aria-label="Reply to message">Reply</button>`;
     html = html.replace(/<\/article>$/, `${reply}</article>`);
   }
-  return html.replace(/^(<(?:article|div)\b[^>]*)(>)/, (_match, open, close) => `${open} data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}"${item.timestamp ? ` title="${escapeHtml(item.timestamp)}"` : ''}${close}`);
+  const response = item.assistantPublication?.responseState;
+  const description = response === 'acknowledged' ? 'Acknowledgment' : response === 'final' ? 'Final reply' : undefined;
+  return html.replace(/^(<(?:article|div)\b[^>]*)(>)/, (_match, open, close) =>
+    `${open} data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}"${item.timestamp ? ` title="${escapeHtml(item.timestamp)}"` : ''}${description ? ` aria-description="${description}"` : ''}${close}`);
 }
 
 type DisplayedRow = { item: PentacleTranscriptItem; display: WebTranscriptDisplayBody };

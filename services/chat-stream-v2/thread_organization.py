@@ -5,6 +5,7 @@ import json
 from _shared.lane_hues import resolve_hue
 from store_routing import _member_finalized_conn
 import thread_lifecycle as lifecycle
+import thread_home
 import thread_registry as registry
 import thread_tags as tags
 
@@ -35,7 +36,7 @@ def overview(conn, stream, state, actor, path):
         for r in conn.execute("SELECT thread_id FROM v2_thread_direct_starts WHERE operator IS NOT ?", (actor,))
     }
     items, activity, placements, linked = [], {}, {}, {}
-    for row in conn.execute(registry.CURRENT + " ORDER BY t.rowid DESC", (stream,)):
+    for row in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.rowid DESC", (stream,)):
         if state is not None and state != row["state"]:
             continue
         key = row["thread_id"]
@@ -86,7 +87,7 @@ def overview(conn, stream, state, actor, path):
                 CASE WHEN e.subject_kind='question' THEN e.subject_id END AS question
             FROM v2_thread_tags t JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
             WHERE t.target_kind='thread' AND t.retired_at IS NULL AND e.subject_kind!='thread_event'
-              AND {VISIBLE_SOURCE}
+              AND {VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}
             GROUP BY t.target_id,question""",
         (actor,),
     ):
@@ -292,7 +293,7 @@ def review(conn, ledger, actor):
             WHERE stream_id=? AND state='open' ORDER BY due_at,owed_id""", (stream,)):
         for source in json.loads(row["source_ids"]):
             promises.setdefault(source, []).append((row["owed_id"], row["due_at"]))
-    for thread in conn.execute(registry.CURRENT + " ORDER BY t.thread_id", (stream,)):
+    for thread in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.thread_id", (stream,)):
         if thread["state"] != "open":
             continue
         identity = thread["thread_id"]
@@ -305,9 +306,10 @@ def review(conn, ledger, actor):
         if not private or (private["turns"] and (private["turns"][0]["input"] or {}).get("confirmed")):
             titles.setdefault((owner, " ".join(title.casefold().split())), []).append(identity)
         sources = registry.thread_source_ids(conn, identity)
-        inputs = [r[0] for r in conn.execute("""SELECT DISTINCT subject_id FROM v2_thread_tags
+        inputs = [r[0] for r in conn.execute(f"""SELECT DISTINCT e.subject_id FROM v2_thread_tags e
             WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?))
-            AND subject_kind='operator_message' AND subject_stream=? AND retired_at IS NULL ORDER BY id""",
+            AND subject_kind='operator_message' AND subject_stream=? AND retired_at IS NULL
+            AND {thread_home.VISIBLE_SUBJECT} ORDER BY id""",
             (json.dumps(sources), stream))]
         outstanding = {item for source in inputs for item in promises.get(source, ())}
         due = sorted(item for item in outstanding if item[1] and item[1] <= now)

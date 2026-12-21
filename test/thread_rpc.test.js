@@ -73,3 +73,62 @@ test('passive timeline and status requests have bounded daemon waits', async () 
   assert.deepEqual(calls.map(c => c.options.timeoutMs), [10000, 10000]);
   assert.equal(calls[1].options.requestId, 'lookup-id');
 });
+
+test('V2 is opt-in on the daemon wire and cannot borrow a V1, other sender or replaced connection grant', async t => {
+  const singleton = require('../main/chat_stream_client');
+  const client = new singleton.constructor(), sender = {}, other = {}, scope = 'a'.repeat(64), sent = [];
+  client.connected = true;
+  client._ws = { readyState: 1, send: raw => sent.push(JSON.parse(raw)), terminate() {} };
+  t.after(() => client.destroy());
+  const rpc = createThreadRpc({ client, authority: { isCurrent: (_, value) => value === scope } });
+  const id = wire.show.thread_id;
+  const frame = { type: 'thread_ledger.thread.append.v2', thread_id: id, request_id: 'record', input: '  exact\nbody  ' };
+  const show = { ...wire.show, append_protocol: 'composite_v2', append_target: null, lead_qualifies: false, lead: null };
+  function respond(data) {
+    const request = sent.at(-1);
+    assert.equal(client._handleCommandResponse({ type: request.type + '.ok', request_id: request.request_id, ...data }), true);
+  }
+  const legacy = rpc.show({ sender }, scope, id);
+  assert.equal('append_protocol' in sent.at(-1), false);
+  respond(wire.show); await legacy;
+  await assert.rejects(rpc.append({ sender }, scope, frame), /authority/);
+  const detail = rpc.show({ sender }, scope, id, 'composite_v2');
+  assert.equal(sent.at(-1).append_protocol, 'composite_v2');
+  assert.equal(sent.at(-1).include_context, true);
+  respond(show); await detail;
+  await assert.rejects(rpc.append({ other }, scope, frame), /authority/);
+  await assert.rejects(rpc.append({ sender }, scope, wire.append_request), /authority/);
+  await assert.rejects(rpc.append({ sender }, scope, { ...frame, retry_of: 'old' }), /Invalid/);
+  await assert.rejects(rpc.append({ sender }, scope, { ...frame, expected_lead: wire.show.append_target }), /Invalid/);
+  const saving = rpc.append({ sender }, scope, frame);
+  assert.deepEqual(sent.at(-1), frame);
+  respond({ state: 'saved', dispatch_id: 'route', thread_id: id });
+  assert.equal((await saving).state, 'saved');
+  const lookup = rpc.statusV2({ sender }, scope, id, 'record', 'read');
+  assert.deepEqual(sent.at(-1), { type: 'thread_ledger.thread.append.status.v2', thread_id: id,
+    request_id: 'read', original_request_id: 'record' });
+  respond({ state: 'answered', dispatch_id: 'route', thread_id: id, original_request_id: 'record' });
+  await lookup;
+  const page = rpc.pending({ sender }, scope, id, 'page', 8);
+  assert.deepEqual(sent.at(-1), { type: 'thread_ledger.thread.pending.v2', thread_id: id,
+    request_id: 'page', after_key: 8 });
+  respond({ pending: [], next_key: null, thread_id: id }); await page;
+  assert.throws(() => rpc.pending({ sender }, scope, id, 'page', 0), /Invalid/);
+  assert.throws(() => rpc.statusV2({ sender }, scope, id, 'record', 'record'), /separate/);
+  client._socketGeneration++;
+  await assert.rejects(rpc.append({ sender }, scope, frame), /authority/);
+  assert.equal(sent.filter(item => item.type === frame.type).length, 1);
+});
+
+test('show completed across a daemon reconnect cannot grant a V2 append', async () => {
+  const sender = {}, scope = 'a'.repeat(64), id = wire.show.thread_id;
+  let resolve;
+  const client = { _ws: {}, _socketGeneration: 1, sendCommand(_payload, _prefix, options) {
+    options.beforeSend(); return new Promise(done => { resolve = done; });
+  } };
+  const rpc = createThreadRpc({ client, authority: { isCurrent: () => true } });
+  const reading = rpc.show({ sender }, scope, id, 'composite_v2');
+  client._socketGeneration++;
+  resolve({ ...wire.show, append_protocol: 'composite_v2', append_target: null });
+  await assert.rejects(reading, /unavailable/);
+});

@@ -159,6 +159,7 @@ export type PentacleTranscriptItem = {
   assistantActivity?: AssistantInputActivity;
   replyToMessageId?: string;
   replyToQuestionId?: string;
+  assistantPublication?: AssistantHistoryPublication;
   laneId?: string;
   publishKind?: PentacleAssistantPublishKind;
   // Typed lane-update card payload when publish_kind === 'lane_update'; `text` stays the summary.
@@ -294,6 +295,36 @@ export function isPentacleAssistantCompositeSession(
   session: Pick<PentacleSessionSummary, 'session_kind'> | null | undefined,
 ) {
   return session?.session_kind === 'assistant_composite';
+}
+
+type AssistantHistoryPublication = {
+  id: string;
+  sourceStreamId: string;
+  actorStreamId?: string;
+  replyToMessageIds: readonly string[];
+  responseState?: 'acknowledged' | 'final';
+  noteType?: string;
+  ref?: string;
+};
+
+function assistantHistoryPublication(event: PentacleEvent): AssistantHistoryPublication | undefined {
+  const raw = event.raw;
+  const id = event.message_id;
+  if (event.provider !== 'composite' || raw?.assistant_composite !== true || raw.assistant_home !== true
+      || !id?.startsWith('publication:')) return undefined;
+  const list = event.reply_to_message_ids ?? raw.reply_to_message_ids;
+  if (list !== undefined && (!Array.isArray(list) || list.some(id => typeof id !== 'string' || !id))) return undefined;
+  const members = list ?? (event.reply_to_message_id ? [event.reply_to_message_id] : []);
+  const response = raw.response_state;
+  return {
+    id,
+    sourceStreamId: event.stream_id,
+    replyToMessageIds: members,
+    ...(typeof raw.actor_stream_id === 'string' ? { actorStreamId: raw.actor_stream_id } : {}),
+    ...(members.length && (response === 'final' || response === 'acknowledged') ? { responseState: response } : {}),
+    ...(typeof raw.note_type === 'string' ? { noteType: raw.note_type } : {}),
+    ...(typeof raw.ref === 'string' ? { ref: raw.ref } : {}),
+  };
 }
 
 function sameSessionCapabilities(
@@ -758,6 +789,7 @@ function sameTranscriptItem(a: PentacleTranscriptItem, b: PentacleTranscriptItem
     JSON.stringify(a.assistantActivity) === JSON.stringify(b.assistantActivity) &&
     a.replyToMessageId === b.replyToMessageId &&
     a.replyToQuestionId === b.replyToQuestionId &&
+    JSON.stringify(a.assistantPublication) === JSON.stringify(b.assistantPublication) &&
     a.laneId === b.laneId &&
     a.publishKind === b.publishKind &&
     a.laneUpdate?.update_id === b.laneUpdate?.update_id &&
@@ -1802,6 +1834,8 @@ function buildSessionTranscriptRows(
 
     const authoritativeSeq = authoritativeEventSeq(event);
     const dashboardLink = parseDashboardLinkEvent(event);
+    const assistantPublication = isPentacleAssistantCompositeSession(session)
+      && session.capabilities?.shared_home_history_v1 === true ? assistantHistoryPublication(event) : undefined;
     const nextItem: PentacleTranscriptItem = {
       id: event.optimistic_id || (Number.isFinite(authoritativeSeq) ? String(authoritativeSeq) : String(event.daemon_seq)),
       timestampLabel,
@@ -1837,6 +1871,7 @@ function buildSessionTranscriptRows(
         : {}),
       ...(event.lane_id ? { laneId: event.lane_id } : {}),
       ...(event.publish_kind ? { publishKind: event.publish_kind } : {}),
+      ...(assistantPublication ? { assistantPublication } : {}),
       ...laneUpdateField(event),
       ...(dashboardLink ? { dashboardLink } : {}),
       ...(item.notificationId ? { notificationId: item.notificationId } : {}),

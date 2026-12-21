@@ -226,6 +226,14 @@ def test_schema_two_decision_and_delivery_are_distinct(tmp_path, monkeypatch):
 
 
 def test_review_submit_prompt_and_close_do_not_deadlock(tmp_path, monkeypatch):
+    _review_submit_and_close_order(tmp_path, monkeypatch, barrier="preflight")
+
+
+def test_saved_review_submit_delivery_allows_independent_close(tmp_path, monkeypatch):
+    _review_submit_and_close_order(tmp_path, monkeypatch, barrier="delivery")
+
+
+def _review_submit_and_close_order(tmp_path, monkeypatch, *, barrier):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PENTACLE_REPORT_SCHEMA_2", "1")
 
@@ -240,10 +248,13 @@ def test_review_submit_prompt_and_close_do_not_deadlock(tmp_path, monkeypatch):
             await schema_two(h, other, notify, assets, author=SEAT_B)
             accepted = await review(assets, "section.accept", stream_id=SEAT_B, section_id="first", accepted=True)
             assert accepted["type"] == "asset.section.accept.ok"
+
             lifecycle = h.sessions._lifecycle_lock(*h.sessions.split(SENDER))
             acquire = lifecycle.acquire
             check = notify.check_report_submit
-            closing, asking, submitting, release = (asyncio.Event() for _ in range(4))
+            deliver = assets._deliver_submit
+            closing, asking, entered = (asyncio.Event() for _ in range(3))
+            release_close, release_submit = asyncio.Event(), asyncio.Event()
 
             async def hold_close():
                 if closing.is_set():
@@ -251,38 +262,64 @@ def test_review_submit_prompt_and_close_do_not_deadlock(tmp_path, monkeypatch):
                     return await acquire()
                 await acquire()
                 closing.set()
-                await release.wait()
+                await release_close.wait()
                 return True
 
-            async def submit(*args, **kwargs):
-                submitting.set()
+            async def hold_preflight(*args, **kwargs):
+                if barrier == "preflight":
+                    entered.set()
+                    await release_submit.wait()
                 return await check(*args, **kwargs)
+
+            async def hold_delivery(receipt):
+                if barrier == "delivery" and receipt["result"]["submit_id"] == "submitted":
+                    assert await assets.pending_feedback("submitted")
+                    entered.set()
+                    await release_submit.wait()
+                return await deliver(receipt)
 
             with monkeypatch.context() as patch:
                 patch.setattr(lifecycle, "acquire", hold_close)
-                patch.setattr(notify, "check_report_submit", submit)
-                close = asyncio.create_task(decide(h, identity, "finish", "close", evidence="receipt"))
-                await asyncio.wait_for(closing.wait(), 3)
-                prompt = asyncio.create_task(notify.prompt(ask(h, identity)))
-                await asyncio.wait_for(asking.wait(), 3)
-                delivery = asyncio.create_task(review(assets, "review.submit", stream_id=SEAT_B,
-                                                      submit_id="submitted", question_id="review"))
+                patch.setattr(notify, "check_report_submit", hold_preflight)
+                patch.setattr(assets, "_deliver_submit", hold_delivery)
                 try:
-                    await asyncio.wait_for(submitting.wait(), 3)
-                    assert lifecycle.locked() and assets._review_lock.locked() and notify._host_transfer_lock.locked()
+                    close = asyncio.create_task(decide(h, identity, "finish", "close", evidence="receipt"))
+                    await asyncio.wait_for(closing.wait(), 3)
+                    prompt = asyncio.create_task(notify.prompt(ask(h, identity)))
+                    await asyncio.wait_for(asking.wait(), 3)
+                    submit = asyncio.create_task(review(assets, "review.submit", stream_id=SEAT_B,
+                                                        submit_id="submitted", question_id="review"))
+                    await asyncio.wait_for(entered.wait(), 3)
+                    assert lifecycle.locked() and notify._host_transfer_lock.locked()
+                    assert assets._review_lock.locked() is (barrier == "preflight")
                     assert (await decide(h, independent, "retire", "unrelated"))["state"] == "finished"
+                    release_close.set()
+                    if barrier == "preflight":
+                        with pytest.raises(VerbError, match="thread_review_busy"):
+                            await asyncio.wait_for(close, 3)
+                        assert (await show(h, identity))["state"] == "open"
+                    else:
+                        result = await asyncio.wait_for(close, 3)
+                        assert result["state"] == "finished", result
+                        assert await assets.pending_feedback("submitted")
                 finally:
-                    release.set()
-                with pytest.raises(VerbError, match="thread_review_busy"):
-                    await asyncio.wait_for(close, 3)
-                asked, sent = await asyncio.wait_for(asyncio.gather(prompt, delivery), 3)
-                assert asked["type"] == "prompt.ask.ok" and sent["outcome"] == "accept"
+                    release_close.set()
+                    release_submit.set()
+                asked, sent = await asyncio.wait_for(asyncio.gather(prompt, submit), 3)
+                assert sent["outcome"] == "accept", sent
+                if barrier == "preflight":
+                    assert asked["type"] == "prompt.ask.ok", asked
+                else:
+                    assert asked["type"] == "prompt.error", asked
             assert not lifecycle.locked() and not assets._review_lock.locked()
-            assert (await show(h, identity))["state"] == "open"
-            await answer_question(notify)
-            await h.queue.drain_once(force=True)
-            await rpc(h, "thread.lead.clear", thread_id=identity)
-            assert (await decide(h, identity, "finish", "close", evidence="receipt"))["state"] == "finished"
+
+            if barrier == "preflight":
+                assert (await show(h, identity))["state"] == "open"
+                await answer_question(notify)
+                await h.queue.drain_once(force=True)
+                await rpc(h, "thread.lead.clear", thread_id=identity)
+                assert (await decide(h, identity, "finish", "close", evidence="receipt"))["state"] == "finished"
+
     _run(tmp_path, journey, front_desk=True)
 
 

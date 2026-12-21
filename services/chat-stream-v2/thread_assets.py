@@ -1,8 +1,10 @@
 """Public thread ownership for explicitly bound operator questions and reports."""
 
+from contextlib import nullcontext
 import json
 
 import thread_direct
+import thread_home
 import thread_leads as leads
 import thread_public_append
 import thread_registry as registry
@@ -11,6 +13,32 @@ import thread_work
 from _shared.assets_store import report_work_id
 
 DENIED = "thread_asset_unauthorized"
+
+
+def admission_fence(ledger):
+    # All assistant binding writers share this gate. Acquire it before the
+    # producer lifecycle lock so an authorized specialist commit wins in order.
+    return ledger.store.front_desk_fence() if ledger is not None and ledger.available else nullcontext()
+
+
+async def finish_admission(ledger, record, kind):
+    if not ledger or not record.get("origin_thread_id"):
+        return
+    if kind == "question":
+        key, publisher, generation = (record["question_id"], record["producer_stream_id"],
+                                      record["producer_session_generation"])
+    else:
+        key, publisher, generation = record["asset_id"], record["stream_id"], record["author_generation"]
+
+    def finish(conn):
+        with conn:
+            confirmed = conn.execute("""UPDATE v2_assistant_home_specialist_writes SET committed=1
+                WHERE kind=? AND item_id=? AND publisher=? AND generation=? AND thread_id=? AND committed=0""",
+                                     (kind, key, publisher, generation, record["origin_thread_id"])).rowcount
+            if confirmed:
+                thread_home.mark_used(conn, ledger.composite_stream)
+
+    await ledger.write(finish, settle_on_cancel=True)
 
 
 async def require_legacy_writer(ledger):
@@ -29,6 +57,10 @@ def _public(conn, ledger, origin, item=None):
     if not isinstance(origin, str) or not tags.THREAD_ID.fullmatch(origin):
         raise ValueError(DENIED)
     assigned = thread_work.owner(conn, origin, work_id(item))[0] if item else origin
+    if thread_home.source_belongs(conn, ledger.composite_stream, origin):
+        if assigned != origin:
+            raise ValueError(DENIED)
+        return thread_home._owner(conn, ledger.composite_stream)
     effective = registry.canonical_thread_id(conn, assigned)
     for identity in {origin, registry.canonical_thread_id(conn, origin), assigned, effective}:
         if (thread_direct.audience(conn, identity) is not None
@@ -38,7 +70,9 @@ def _public(conn, ledger, origin, item=None):
     return effective
 
 
-def _handler(conn, identity):
+def _handler(conn, ledger, identity):
+    if thread_home.protected(conn, identity):
+        return thread_home.handler(conn, ledger, ledger.composite_stream, identity)
     lead = leads.current_lead(conn, identity)
     if (lead and leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity)
             and not thread_direct.reserved_name(lead["stream_id"])
@@ -75,7 +109,7 @@ def _one_off(conn, ledger, actor, generation, kind, key, title, origin):
         return result["thread_id"]
 
 
-async def admit(ledger, origin, auth, publisher, *, kind, key, title):
+async def admit(ledger, origin, auth, publisher, *, kind, key, title, question_key=None):
     """Run inside the producer lifecycle lock shared with lead.set/clear."""
     if not ledger or not ledger.available or auth.get("token_verified") is not True:
         raise ValueError(DENIED)
@@ -87,10 +121,29 @@ async def admit(ledger, origin, auth, publisher, *, kind, key, title):
         role, actor, generation = ledger._authorize(conn, "thread.show", auth)
         if actor != publisher:
             raise ValueError(DENIED)
+        if thread_home.protected(conn, origin):
+            if (role != "desk" or _handler(conn, ledger, origin) != {"stream_id": actor, "generation": generation}
+                    or tags.setting(conn, tags.PROTECTED_HOME) != "on"):
+                raise ValueError(DENIED)
+            source_kind, source_key = ("question", question_key) if question_key else (kind, key)
+            if not source_key:
+                raise ValueError("thread_asset_id_required")
+            binding = ledger.composite.owed.binding(conn)
+            # Keep the original item and authority across the independent store commit.
+            with conn:
+                conn.execute("""INSERT INTO v2_assistant_home_specialist_writes
+                    (kind,item_id,publisher,generation,thread_id,binding_revision) VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(kind,publisher,item_id) DO NOTHING""",
+                             (source_kind, source_key, actor, generation, origin, binding["revision"]))
+                reserved = conn.execute("""SELECT thread_id,generation FROM v2_assistant_home_specialist_writes
+                    WHERE kind=? AND item_id=? AND publisher=?""", (source_kind, source_key, actor)).fetchone()
+                if tuple(reserved) != (origin, generation):
+                    raise ValueError(DENIED)
+            return origin, generation
         if role == "desk":
             return _one_off(conn, ledger, actor, generation, kind, key, title, origin), generation
         if (role != "seat" or _public(conn, ledger, origin) != origin
-                or _handler(conn, origin) != {"stream_id": actor, "generation": generation}):
+                or _handler(conn, ledger, origin) != {"stream_id": actor, "generation": generation}):
             raise ValueError(DENIED)
         return origin, generation
 
@@ -105,12 +158,19 @@ async def authorized_handler(ledger, origin, auth, *, item, allow_lead=True, fee
     def read(conn):
         role, actor, generation = ledger._authorize(conn, "thread.show", auth)
         effective = _public(conn, ledger, origin, item)
+        if thread_home.protected(conn, effective):
+            if role not in {"operator", "desk"}:
+                raise ValueError(DENIED)
+            if role == "operator":
+                from thread_record import operator
+
+                operator(ledger, auth)
         if feedback_write:
             current = conn.execute(registry.CURRENT + " AND t.thread_id=?",
                                    (ledger.composite_stream, effective)).fetchone()
             if not current or current["state"] == "finished":
                 raise ValueError(DENIED)
-        handler = _handler(conn, effective)
+        handler = _handler(conn, ledger, effective)
         if role == "seat" and (not allow_lead or handler != {"stream_id": actor, "generation": generation}):
             raise ValueError(DENIED)
         return effective, handler
@@ -140,7 +200,7 @@ async def answer_handler(ledger, origin, item):
     if not ledger or not ledger.available:
         return None
     try:
-        return await ledger.write(lambda conn: _handler(conn, _public(conn, ledger, origin, item)))
+        return await ledger.write(lambda conn: _handler(conn, ledger, _public(conn, ledger, origin, item)))
     except ValueError:
         # Inaccessible provenance is never permission to tell the author.
         return None
@@ -177,6 +237,6 @@ def refresh_notice(conn, ledger, kind, tell_id, body, owner):
         if conn.execute(_UNATTEMPTED_NOTICES + " AND n.notice_id=?", (prior_recipient, tell_id)).fetchone():
             # Another recovery may already have enqueued for a newer binding.
             effective = _public(conn, ledger, owner["origin_thread_id"], owner)
-            if leads.lead_may_read(conn, target, generation, effective):
+            if _handler(conn, ledger, effective) == {"stream_id": target, "generation": generation}:
                 _readdress(conn, row, target, owner)
         return dict(row)

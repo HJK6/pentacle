@@ -53,10 +53,18 @@ async function homeRail(ctx) {
     const info = await session.eval(`(() => {
       const rail = document.querySelector('.rail');
       const buttons = [...rail.querySelectorAll('.rail-button')];
+      const yarn = buttons[4]?.querySelector('svg[aria-hidden="true"]');
+      const iconBounds = yarn?.getBoundingClientRect();
+      const threadYarnIcon = Boolean(
+        yarn?.querySelector('circle[cx="10.5"][cy="10.5"][r="8.1"]')
+        && yarn.querySelector('path[d^="M3.5 6.5Q12 7 14.6 17.4"]')
+        && iconBounds.width > 0 && iconBounds.height > 0
+        && getComputedStyle(yarn).visibility === 'visible'
+      );
       return {
         names: buttons.map(button => button.getAttribute('aria-label')),
         counts: buttons.filter(button => button.hasAttribute('data-count')).map(button => [button.getAttribute('aria-label'), button.dataset.count]),
-        threadIcon: buttons[4]?.querySelector('[aria-hidden="true"]')?.textContent,
+        threadYarnIcon,
         text: rail.innerText, input: !!rail.querySelector('input'),
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
         assistant: document.querySelector('.pane .thread-inner').dataset.streamId,
@@ -66,7 +74,7 @@ async function homeRail(ctx) {
     })()`);
     report.ok(`rail has eight icon-only controls at ${width}`, JSON.stringify(info.names) === JSON.stringify(expectedNames)
       && JSON.stringify(info.counts) === JSON.stringify([[expectedLabel, String(expectedCount)]])
-      && info.threadIcon === '∿' && info.text.trim() === info.threadIcon
+      && info.threadYarnIcon && info.text.trim() === ''
       && !info.input && !info.overflow && info.assistant === 'local:web-gate-assistant' && info.lit && !info.chatLit,
       { ...info, expectedCount });
     if (width === 1440) await session.screenshot(path.join(report.dir, 'next-home.png'));

@@ -5,6 +5,7 @@
 // atomically commit a transaction before resolving and roll it back on throw.
 // No origin default, implicit storage, transport, or automatic send exists here.
 const { decodeThreadAppend, decodeThreadAppendStatus } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
+const { createThreadRecordOutbox } = require('./thread_record_outbox');
 const present = value => typeof value === 'string' && value.trim().length > 0;
 function createThreadOutbox({ store, scope, clientId } = {}) {
   if (!store || typeof store.transact !== 'function' || !present(scope) || !present(clientId)) {
@@ -49,10 +50,10 @@ function createThreadOutbox({ store, scope, clientId } = {}) {
     check();
     if (value == null) return { text: null, version: 0 };
     if (!value || typeof value.text !== 'string' || !Number.isSafeInteger(value.version) || value.version < 1) throw new Error('Stored thread draft is invalid');
-    return { text: value.text, version: value.version };
+    return { text: value.text, version: value.version, ...(value.resumeId && {resumeId: value.resumeId}) };
   }
   async function readDraft(threadId) { return (await readDraftSnapshot(threadId)).text; }
-  async function saveDraft(threadId, text) {
+  async function saveDraft(threadId, text, resumeId) {
     check(); const id = threadKey(threadId);
     if (typeof text !== 'string') throw new TypeError('Draft text must be a string');
     const result = await store.transact(async tx => {
@@ -60,10 +61,22 @@ function createThreadOutbox({ store, scope, clientId } = {}) {
       if (previous != null && (typeof previous.text !== 'string' || !Number.isSafeInteger(previous.version) || previous.version < 1)) throw new Error('Stored thread draft is invalid');
       const version = (previous?.version || 0) + 1;
       if (!Number.isSafeInteger(version)) throw new Error('Thread draft version exhausted');
-      await tx.put(key('draft', id), { text, version }); check(); return version;
+      await tx.put(key('draft', id), { text, version, ...(resumeId && {resumeId}) }); check(); return version;
     });
     check(); return result;
   }
+  async function consumeDraft(tx, intent, draftVersion) {
+    if (!Number.isSafeInteger(draftVersion) || draftVersion < 1) throw new TypeError('Invalid draft version');
+    const draftKey = key('draft', intent.thread_id), current = await tx.get(draftKey); check();
+    if (current != null && (typeof current.text !== 'string' || !Number.isSafeInteger(current.version) || current.version < 1)) throw new Error('Stored thread draft is invalid');
+    if (!current || current.version < draftVersion) throw new Error('Thread draft version unavailable');
+    if (current?.version === draftVersion) {
+      if (current.text !== intent.input) throw new Error('Thread draft does not match intent');
+      if (!Number.isSafeInteger(current.version + 1)) throw new Error('Thread draft version exhausted');
+      await tx.put(draftKey, { text: '', version: current.version + 1 }); check();
+    }
+  }
+  const records = createThreadRecordOutbox({ key, check, store, consumeDraft });
   async function persistConfirmedIntent(source, { confirmed = false, requireNew = false, draftVersion } = {}) {
     check();
     if (confirmed !== true) throw new TypeError('Explicit Send is required');
@@ -80,16 +93,7 @@ function createThreadOutbox({ store, scope, clientId } = {}) {
       const threadIndexKey = key('thread-requests', intent.thread_id);
       const requests = await tx.get(threadIndexKey); check();
       if (requests != null && (!Array.isArray(requests) || requests.some(id => !present(id)))) throw new Error('Thread request index is invalid');
-      if (draftVersion !== undefined) {
-        const draftKey = key('draft', intent.thread_id), current = await tx.get(draftKey); check();
-        if (current != null && (typeof current.text !== 'string' || !Number.isSafeInteger(current.version) || current.version < 1)) throw new Error('Stored thread draft is invalid');
-        if (!current || current.version < draftVersion) throw new Error('Thread draft version unavailable');
-        if (current?.version === draftVersion) {
-          if (current.text !== intent.input) throw new Error('Thread draft does not match intent');
-          if (!Number.isSafeInteger(current.version + 1)) throw new Error('Thread draft version exhausted');
-          await tx.put(draftKey, { text: '', version: current.version + 1 }); check();
-        }
-      }
+      if (draftVersion !== undefined) await consumeDraft(tx, intent, draftVersion);
       await tx.put(indexKey, { intent, dispatch_id: null, state: 'pending', last_status_id: null, status_uncertain: false, dispatch_started: false }); check();
       await tx.put(threadIndexKey, [...(requests || []), intent.request_id]); check();
     });
@@ -319,7 +323,7 @@ function createThreadOutbox({ store, scope, clientId } = {}) {
     });
     check(); return freeze(result);
   }
-  return { readDraft, readDraftSnapshot, saveDraft, persistConfirmedIntent, readIntent, readUnstarted, listIntents, markTransportStarted, readStatus, reserveStatusRead, recordAppend, recordRefusal, recordStatus,
+  return { records, readDraft, readDraftSnapshot, saveDraft, persistConfirmedIntent, readIntent, readUnstarted, listIntents, markTransportStarted, readStatus, reserveStatusRead, recordAppend, recordRefusal, recordStatus,
     persistConfirmedRetry, invalidate() { active = false; } };
 }
 module.exports = { createThreadOutbox };
