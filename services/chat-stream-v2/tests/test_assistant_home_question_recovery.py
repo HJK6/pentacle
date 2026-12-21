@@ -209,3 +209,82 @@ def test_recovery_error_does_not_block_other_admitted_inputs(tmp_path, monkeypat
                 "routing_states": rows, "delivered": delivered, "first_item_errors": len(errors)}
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("fault_clears", [True, False], ids=["cleared", "persistent"])
+def test_recovery_read_retries_once_on_wake_during_active_worker(tmp_path, monkeypatch, fault_clears):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "routes.db")))
+
+    async def journey(h):
+        wake = h.composite._wake_worker
+        async with protected_home(h, tmp_path, monkeypatch) as (web, notify, home, delivered):
+            question_id = "wake-question"
+            input_id = "wake-answer"
+            await open_question(h, home, question_id)
+            frame = {**HOME_SEND, "msg_id": input_id, "message": "Example answer",
+                     "reply_to_question_id": question_id}
+
+            async def interrupted_answer(*_args):
+                return {"ok": False}
+
+            with monkeypatch.context() as patch:
+                patch.setattr(h.composite, "question_answer", interrupted_answer)
+                receipt = await web.rpc("send", **frame, request_id="initial-answer")
+            assert receipt.get("receipt_id"), receipt
+            assert await h.store.pending_assistant_home_answers(COMPOSITE_CHAT) == [(input_id, question_id)]
+
+            original_db = notify._db.call
+            original_claim = h.store.claim_assistant_composite_route
+            original_recover = h.composite.home_question_recover
+            claim_started = asyncio.Event()
+            resume_claim = asyncio.Event()
+            attempts = 0
+            unusable = True
+
+            async def recover(*args):
+                nonlocal attempts
+                attempts += 1
+                return await original_recover(*args)
+
+            async def read_question(method, *args, **kwargs):
+                if unusable and method == "get_agent_question" and args == (question_id,):
+                    raise sqlite3.OperationalError("fixture question store read failed")
+                return await original_db(method, *args, **kwargs)
+
+            async def claim(**kwargs):
+                if not claim_started.is_set():
+                    claim_started.set()
+                    await resume_claim.wait()
+                return await original_claim(**kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(h.composite, "_wake_worker", wake)
+                patch.setattr(h.composite, "home_question_recover", recover)
+                patch.setattr(notify._db, "call", read_question)
+                patch.setattr(h.store, "claim_assistant_composite_route", claim)
+                h.composite.wake_route_worker()
+                worker = h.composite._worker
+                try:
+                    await asyncio.wait_for(claim_started.wait(), 2)
+                    assert attempts == 1
+                    unusable = not fault_clears
+                    h.composite.wake_route_worker()
+                    assert h.composite._worker is worker
+                finally:
+                    resume_claim.set()
+                    await asyncio.wait_for(worker, 3)
+
+            assert attempts == 2
+            pending = await h.store.pending_assistant_home_answers(COMPOSITE_CHAT)
+            if fault_clears:
+                assert pending == []
+                assert delivered == ["opening", input_id]
+                replay = await web.rpc("send", **frame, request_id="answer-replay")
+                assert replay.get("receipt_id") == receipt["receipt_id"], replay
+                assert delivered == ["opening", input_id]
+            else:
+                assert pending == [(input_id, question_id)]
+                assert delivered == ["opening"]
+
+    _run(tmp_path, journey, front_desk=True)
