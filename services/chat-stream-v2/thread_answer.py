@@ -6,14 +6,29 @@ import thread_composite as composite
 import thread_direct
 import thread_lead_publish as publish
 import thread_leads
+import thread_lifecycle
 import thread_record as record
 import thread_registry as registry
 import thread_tags as tags
 import thread_work
+import thread_work_notice
 
 READ = "thread.read.v2"
 ANSWER = "thread.answer.v2"
 STOP = "thread_work_security_refused"
+
+
+def _source(conn, ledger, identity, key):
+    composite._sources(conn, ledger, identity)
+    assigned, _ = thread_work.owner(conn, identity, "request:" + key)
+    if assigned != identity:
+        composite._sources(conn, ledger, assigned)
+    source = composite.ThreadSource(ledger, identity, key)
+    saved = record.lookup(conn, key)
+    if (not saved or saved["stream_id"] != source.stream or saved["dispatch_id"] != source.route_id
+            or saved["input_request_id"] != key or saved["input_identity"] != key):
+        raise ValueError("thread_request_not_found")
+    return source, saved, assigned
 
 
 def _request(conn, ledger, args, auth, *, final=False):
@@ -25,22 +40,19 @@ def _request(conn, ledger, args, auth, *, final=False):
     if request == key or type(sequence) is not int or not 0 < sequence <= record.SAFE_INTEGER:
         raise ValueError("thread_request_invalid")
     registry.require_enabled(conn)
-    assignment = thread_leads.current_assignment(conn, identity, key)
+    assignment = thread_leads.current_assignment(conn, identity, key, settling=final)
     if assignment != dict(writer, assignment_sequence=sequence) or not thread_leads.seat_active(conn, **writer):
         raise ValueError("thread_lead_unverified")
-    composite._sources(conn, ledger, identity)
-    assigned, _ = thread_work.owner(conn, identity, "request:" + key)
-    if assigned != identity:
-        composite._sources(conn, ledger, assigned)
-    source = composite.ThreadSource(ledger, identity, key)
-    saved = record.lookup(conn, key)
-    if (not saved or saved["stream_id"] != source.stream or saved["dispatch_id"] != source.route_id
-            or saved["input_request_id"] != key or saved["input_identity"] != key):
-        raise ValueError("thread_request_not_found")
+    source, saved, assigned = _source(conn, ledger, identity, key)
     if saved["error_code"] == STOP:
         raise ValueError(STOP)
     if saved["error_code"] == "dropped" or (not final and saved["answered_by_event_id"] is not None):
         raise ValueError("thread_request_settled")
+    if final and saved["answered_by_event_id"] is None:
+        effective = registry.canonical_thread_id(conn, assigned)
+        if (thread_lifecycle.scheduled_deferral(conn, effective)
+                and not thread_work_notice.authorized_attempt(conn, identity, key, assignment)):
+            raise ValueError("thread_lead_unverified")
     result = dict(thread_id=identity, request_id=request, original_request_id=key,
                   assignment_sequence=sequence, dispatch_id=source.route_id)
     return source, saved, assignment, result, assigned
@@ -73,7 +85,38 @@ def read(conn, ledger, args, auth):
                 next_key=timeline_key(rows[-1]) if rows else None)
 
 
+def _drop(conn, ledger, args, auth):
+    actor = record.operator(ledger, auth)
+    identity, request = record._fields(args, "original_request_id", "dispatch_id", "state", "reason")
+    key = thread_direct._key(args.get("original_request_id"))
+    if request == key:
+        raise ValueError("thread_request_invalid")
+    reason = record.text(args.get("reason")).strip()
+    registry.require_enabled(conn)
+    source, saved, _ = _source(conn, ledger, identity, key)
+    if args.get("dispatch_id") != source.route_id:
+        raise ValueError("thread_reply_invalid")
+    if not composite._admission_proven(conn, saved, source):
+        raise ValueError("thread_ledger_source_unavailable")
+
+    result = dict(thread_id=identity, request_id=request, original_request_id=key,
+                  dispatch_id=source.route_id, state="dropped")
+    args = dict(args, reason=reason)
+    if thread_lifecycle.replay(conn, identity, ANSWER, args, actor, None):
+        return dict(result, duplicate=True)
+    changed = conn.execute(f"""UPDATE {tags.ROUTE_TABLE} SET error_code='dropped',updated_at=?
+        WHERE route_id=? AND {record.OUTSTANDING} AND error_code=?""", (tags.timestamp(), source.route_id, STOP))
+    if changed.rowcount != 1:
+        raise ValueError("thread_work_not_stopped")
+    thread_lifecycle._write(conn, identity, "work_dropped", dict(result, reason=reason), actor, None,
+                            action=ANSWER, args=args)
+    record.settle_wake(conn, identity, saved["event_id"], actor, None)
+    return dict(result, duplicate=False)
+
+
 def answer(conn, ledger, args, auth):
+    if args.get("state") == "dropped":
+        return _drop(conn, ledger, args, auth)
     source, saved, assignment, result, assigned = _request(conn, ledger, args, auth, final=True)
     if args.get("state") != "final" or args.get("dispatch_id") != source.route_id:
         raise ValueError("thread_reply_invalid")
@@ -101,7 +144,8 @@ def answer(conn, ledger, args, auth):
     effective = registry.canonical_thread_id(conn, assigned)
     current = thread if effective == source.identity else conn.execute(
         registry.CURRENT + " AND t.thread_id=?", (source.composite, effective)).fetchone()
-    if not thread or not current or current["state"] != "open":
+    if not thread or not current or (current["state"] != "open"
+                                    and not thread_lifecycle.scheduled_deferral(conn, effective)):
         raise ValueError("thread_transition_invalid")
     stored = publish.record(conn, stream=source.stream, thread=thread, writer=assignment, key=key,
                             message=message, dispatch_id=source.route_id, message_id=source.key,

@@ -83,6 +83,87 @@ def test_final_answer_settles_temporary_wake(tmp_path, monkeypatch, reason):
     _run(tmp_path, journey, front_desk=True)
 
 
+def test_scheduled_deferral_reuses_the_lead_after_two_wakes_and_restart(tmp_path, monkeypatch):
+    from test_thread_wake import decide, events, FUTURE, show
+    from thread_reply_duty import return_due
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "ledger.db")))
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        h.composite.thread_ledger = ledger
+        identity = await opened(h)
+        await enable(h)
+        sequence = await bind(h, identity)
+        await decide(h, identity, "defer", "wait", due_at=FUTURE)
+        other = await opened(h, "Other work")
+        with pytest.raises(VerbError, match="thread_lead_seat_busy"):
+            await bind(h, other)
+        for key in ("first-wake", "second-wake"):
+            saved = await save(h, identity, key)
+            assert (await show(h, identity))["lead"] == {"stream_id": SEAT_B, "generation": h.gen[SEAT_B]}
+            await return_due(h.composite)
+            result = await rpc(h, ANSWER, seat(h), request_id="settle-" + key, **answer(saved, sequence))
+            assert result["state"] == "answered"
+            parked = await show(h, identity)
+            assert parked["state"] == "parked" and parked["lead"] is None
+            assert parked["return"]["due_at"].startswith("2099-01-01")
+            h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        assert sum(d.get("missing_reason", False) for _, d in await events(h, identity)) == 2
+        assert not await h.store.read_feature(lambda c: c.execute(
+            "SELECT 1 FROM v2_outbound_notices WHERE notice_id LIKE 'thread-help:assignment:%'").fetchone())
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_only_previously_delivered_request_can_settle_while_deferred(tmp_path, monkeypatch):
+    from test_outbound_notices import _DelayedUserProof
+    from test_thread_wake import decide, events, FUTURE, show
+    from test_thread_work_notice import drain, notices
+    from thread_reply_duty import return_due
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        h.composite.thread_ledger = ledger
+        identity = await opened(h)
+        await enable(h)
+        sequence = await bind(h, identity)
+        in_flight = await save(h, identity, "in-flight")
+        await return_due(h.composite)
+        proof = h.comms.submission_proof = _DelayedUserProof()
+        await drain(h)
+        proof.landed = True
+        await drain(h)
+        assert (await notices(h))[0]["delivered_at"]
+        undispatched = await save(h, identity, "undispatched")
+        await return_due(h.composite)
+        assert len(await notices(h)) == 2
+        await decide(h, identity, "defer", "wait", due_at=FUTURE)
+        await return_due(h.composite)
+        await drain(h)
+        assert h.inputs_at(SEAT_B) == 1
+        with pytest.raises(VerbError, match="thread_lead_unverified"):
+            await rpc(h, READ, seat(h), request_id="parked-read", **reference(in_flight, sequence))
+        with pytest.raises(VerbError, match="thread_lead_unverified"):
+            await rpc(h, ANSWER, seat(h), request_id="wrong-request", **answer(undispatched, sequence))
+        with pytest.raises(VerbError, match="thread_lead_unverified"):
+            await rpc(h, ANSWER, seat(h, SENDER), request_id="wrong-seat", **answer(in_flight, sequence))
+        fields = dict(answer(in_flight, sequence), stay_active_reason="A follow-up")
+        with pytest.raises(VerbError, match="thread_reply_invalid"):
+            await rpc(h, ANSWER, seat(h), request_id="wrong-dispatch", **dict(fields, dispatch_id="wrong"))
+        result = await rpc(h, ANSWER, seat(h), request_id="in-flight-final", **fields)
+        assert result["state"] == "answered"
+        assert (await rpc(h, ANSWER, seat(h), request_id="replayed-final", **fields))["duplicate"]
+        assert (await status(h, undispatched))["state"] == "saved"
+        assert (await show(h, identity))["state"] == "parked"
+        assert [op for op, _ in await events(h, identity)] == ["parked"]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_no_lead_then_assigned_socket_reads_and_answers(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 

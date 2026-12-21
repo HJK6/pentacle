@@ -2,8 +2,9 @@
 
 from store_assistant_binding import _seat_conn
 from store_host_transfer import authority_state
+import store_work_lanes
 import thread_tags as tags
-from thread_lifecycle import LEAD_RELEASE_EVENTS
+from thread_lifecycle import LEAD_RELEASE_EVENTS, STATE_EVENTS, scheduled_deferral
 
 
 class ThreadLeadError(ValueError):
@@ -14,13 +15,18 @@ class ThreadLeadError(ValueError):
 
 # Only a set that is still the last binding decision counts. Keep broken
 # records visible even in a reverse lookup, where the seat cannot be known.
-_CURRENT = f"""SELECT t.thread_id, l.lead_stream_id, l.lead_generation, e.sequence
+_RETAINED = f"""SELECT t.thread_id, l.lead_stream_id, l.lead_generation, e.sequence
     FROM v2_threads t JOIN v2_thread_events e ON e.sequence=(
-        SELECT sequence FROM v2_thread_events WHERE thread_id=t.thread_id
-        AND operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
-        ORDER BY sequence DESC LIMIT 1)
+        SELECT b.sequence FROM v2_thread_events b
+        LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+        WHERE b.thread_id=t.thread_id AND b.operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
+        AND (b.operation<>'parked' OR json_extract(d.decision_json,'$.retains_staffing') IS NOT 1)
+        ORDER BY b.sequence DESC LIMIT 1)
     LEFT JOIN v2_thread_lead_events l ON l.sequence=e.sequence
     WHERE e.operation='lead_set'"""
+_CURRENT = _RETAINED + f""" AND (SELECT operation FROM v2_thread_events WHERE thread_id=t.thread_id
+    AND operation IN ({STATE_EVENTS}) ORDER BY sequence DESC LIMIT 1)
+    IN ('opened','reopened','merge_undo_open')"""
 
 
 def _binding(row):
@@ -29,14 +35,25 @@ def _binding(row):
     return {"stream_id": row["lead_stream_id"], "generation": row["lead_generation"]}
 
 
-def current_assignment(conn, thread_id, request_id=None):
+def current_assignment(conn, thread_id, request_id=None, *, settling=False):
     """A fresh binding or a fresh merge invalidates earlier work references."""
     from thread_registry import thread_membership
     from thread_work import owner
     assigned, changed = owner(conn, thread_id, "request:" + request_id) if request_id else (thread_id, 0)
     effective, joined = thread_membership(conn, assigned)
-    row = conn.execute(_CURRENT + " AND t.thread_id=?", (effective,)).fetchone()
-    return dict(_binding(row), assignment_sequence=max(changed, joined, row["sequence"])) if row else None
+    # Only final settlement may inspect a parked candidate. The answer
+    # writer must still prove the exact in-flight authorization.
+    deferred = settling and scheduled_deferral(conn, effective)
+    query = _RETAINED if deferred else _CURRENT
+    row = conn.execute(query + " AND t.thread_id=?", (effective,)).fetchone()
+    if not row:
+        return None
+    binding = _binding(row)
+    open_lane = getattr(store_work_lanes, "open_accountable_lane_conn", None)
+    lane = open_lane(conn, effective) if open_lane else None
+    if lane and store_work_lanes.lane_executor_conn(conn, lane, retained=deferred) != binding:
+        return None
+    return dict(binding, assignment_sequence=max(changed, joined, row["sequence"]))
 
 
 def current_lead(conn, thread_id):
@@ -44,10 +61,15 @@ def current_lead(conn, thread_id):
     return _binding(row) if row else None
 
 
+def retained_lead(conn, thread_id):
+    row = conn.execute(_RETAINED + " AND t.thread_id=?", (thread_id,)).fetchone()
+    return _binding(row) if row else None
+
+
 def lead_thread_of(conn, stream_id):
     # A seat is reserved across generation changes until its lead ends.
     found = None
-    for row in conn.execute(_CURRENT):
+    for row in conn.execute(_RETAINED):
         if _binding(row)["stream_id"] == stream_id:
             found = row["thread_id"]
     return found
