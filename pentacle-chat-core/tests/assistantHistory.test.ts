@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyFetchedStreamEvents, applyPentacleEvent, initialPentacleStreamState, selectSessionDetail,
+import { applyFetchedStreamEvents, applyPentacleEvent, decodeAssistantHomeHistory, decodeThreadTimelineKey,
+  initialPentacleStreamState, selectSessionDetail,
   type PentacleEvent, type PentacleStreamState } from '../src/index.ts';
 
 const stream = 'fixture:assistant';
@@ -64,4 +65,20 @@ test('history and live overlap keep one row per original publication at equal ti
   assert.deepEqual(current.map(row => row.messageId), rows(seed(true)).map(row => row.messageId));
   const final = current.find(row => row.messageId === 'publication:batch');
   assert.deepEqual(final?.assistantPublication?.replyToMessageIds, ['input-a', 'input-b']);
+});
+
+test('earlier history validates the first exact ledger anchor independently of its continuation', () => {
+  const source = 'thr-earlier';
+  const row = { subject_kind: 'operator_message', subject_stream: stream, subject_id: 'input-a', happened_at: stamp,
+    entry_kind: 'operator_message', author: 'operator', opening_words: 'First request', detail: '', source_missing: false, pointer: {} };
+  const second = { ...row, subject_id: 'input-b', opening_words: 'Second request' };
+  const anchor = decodeThreadTimelineKey([stamp, row.subject_id, row.subject_kind, stream]);
+  const continuation = decodeThreadTimelineKey([stamp, second.subject_id, row.subject_kind, stream]);
+  assert.ok(anchor && continuation);
+  const page = { type: 'thread_ledger.assistant.home.history.ok', source_thread_id: source, stream_id: stream,
+    entries: [row, second], next_key: continuation };
+  assert.deepEqual(decodeAssistantHomeHistory(page, source, stream, anchor)?.next_key, continuation);
+  assert.equal(decodeAssistantHomeHistory(page, source, stream, continuation), null);
+  assert.equal(decodeAssistantHomeHistory(page, 'thr-other', stream, anchor), null);
+  assert.equal(decodeThreadTimelineKey([stamp, row.subject_id, row.subject_kind, 2]), null);
 });

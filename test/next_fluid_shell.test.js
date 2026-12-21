@@ -1283,6 +1283,7 @@ test('Later opens the existing assistant composer for a verified home question',
   assert.ok(action('1 hour'));
   action('Open Assistant').click();
   assert.equal(s.$(pane + ' [data-next-message]'), input);
+  assert.equal(s.$(pane).hidden, false);
   assert.equal(input.value, 'Existing draft\n\nDiscuss when to revisit question later-question.');
   assert.equal(attempts.length, 0);
   assert.equal(snooze.mock.callCount(), 0);
@@ -1459,6 +1460,90 @@ test('the assistant keeps the direct composer and draft across the Threads switc
   await flush();
   assert.deepEqual(s.calls.filter(call => call[0] === 'send').map(call => call.slice(1, 3)),
     [['fixture:assistant', 'What is next?']]);
+});
+
+async function openEarlierHome(t, ledgerOnly = false) {
+  const stream = 'fixture:assistant', source = 'thr-earlier', message = 'earlier-message';
+  const kind = ledgerOnly ? 'thread_event' : 'operator_message';
+  const row = { subject_kind: kind, subject_stream: ledgerOnly ? '' : stream, subject_id: message,
+    entry_kind: kind, happened_at: '2026-12-21T08:00:00Z', author: 'operator',
+    opening_words: 'Earlier ledger message', detail: '', source_missing: false, pointer: {},
+    full_text: true, text: 'Earlier ledger message' };
+  const anchor = [row.happened_at, message, row.subject_kind, row.subject_stream];
+  const calls = [];
+  const resolutions = [];
+  const visible = [];
+  let finishResolution;
+  const resolution = new Promise(resolve => { finishResolution = resolve; });
+  const shell = openShell(t, 1440, null, false, window => {
+    const link = ledgerOnly ? `ledgerAnchor=${encodeURIComponent(JSON.stringify(anchor))}` : `message=${message}`;
+    window.history.replaceState(null, '', `/next/?thread=${source}&${link}`);
+    window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true, shared_home_history_v1: true };
+    const detail = window.PentacleChatStore.selectSessionDetail;
+    window.PentacleChatStore.selectSessionDetail = id => id === stream ? { transcriptItems: visible } : detail(id);
+    const render = window.PentacleChatView.renderTranscriptTimelineHtml;
+    window.PentacleChatView.renderTranscriptTimelineHtml = (model, ...args) => model?.transcriptItems
+      ? model.transcriptItems.map(item => `<p>${item.text ?? ''}</p>`).join('') : render(model, ...args);
+    window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event('close')); };
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: 1 }; },
+      threadHomeResolve: (...args) => { resolutions.push(args); return resolution; },
+      async threadHomeHistory(...args) {
+        calls.push(args);
+        return { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream,
+          source_thread_id: source, entries: [row], next_key: anchor };
+      },
+    });
+  });
+  for (let turn = 0; turn < 20 && resolutions.length === 0; turn++) await flush();
+  await flush();
+  const scroller = shell.$('[data-pane=assistant] .thread');
+  const scroll = reader(shell, scroller);
+  scroll(1600);
+  scroll(240);
+  finishResolution({ type: 'thread_ledger.assistant.home.resolve.ok', stream_id: stream,
+    source_thread_id: source, ...(ledgerOnly ? {} : { message_id: message }), earlier_history: true, ledger_anchor: anchor });
+  for (let turn = 0; turn < 20 && calls.length === 0; turn++) await flush();
+  await flush();
+  assert.ok(shell.$('.assistant-earlier-history')?.textContent.includes(row.text));
+  return { shell, calls, anchor, row, visible, scroller, resolutions };
+}
+
+test('the earlier ledger reader sends the resolved anchor instead of starting at the newest page', async t => {
+  const { shell, calls, anchor, scroller } = await openEarlierHome(t);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][3], anchor);
+  scroller.scrollTop = 0;
+  shell.$('.assistant-earlier-history button').click();
+  assert.equal(scroller.scrollTop, 240);
+});
+
+test('the earlier ledger reader removes live overlap and clears on daemon disconnect', async t => {
+  const { shell, calls, row, visible } = await openEarlierHome(t);
+  visible.push({ id: row.subject_id, messageId: row.subject_id });
+  shell.update();
+  assert.ok(!shell.$('.assistant-earlier-history').textContent.includes(row.text));
+  shell.frame({ connected: false, state_version: 2 });
+  assert.equal(shell.$('.assistant-earlier-history'), null);
+  assert.equal(calls.length, 1);
+});
+
+test('an earlier ledger link can seek a row without an assistant stream occurrence', async t => {
+  const { resolutions, calls, anchor } = await openEarlierHome(t, true);
+  assert.deepEqual(resolutions[0].slice(2), [null, anchor]);
+  assert.deepEqual(calls[0][3], anchor);
+});
+
+test('rolling back the earlier ledger view clears the page without changing the direct draft', async t => {
+  const { shell, calls } = await openEarlierHome(t);
+  const composer = draft(shell, '[data-pane=assistant]', 'Keep my direct draft.');
+  shell.rows[0].capabilities = { protected_home_v1: true };
+  shell.inventory();
+  assert.equal(shell.$('.assistant-earlier-history'), null);
+  assert.equal(shell.$('[data-pane=assistant] [data-next-message]'), composer);
+  assert.equal(composer.value, 'Keep my direct draft.');
+  assert.equal(calls.length, 1);
 });
 
 test('Threads opens a chat pane, sends in its own scope and survives other menus and full screen', async t => {

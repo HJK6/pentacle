@@ -241,7 +241,7 @@ def timeline_key(row):
 
 
 def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None,
-                  actor=None, work=False, home_stream=None):
+                  actor=None, work=False, home_stream=None, anchor_key=None):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
@@ -314,10 +314,14 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     if before is not None:
         where.append("e.happened_at<?")
         params.append(_date(before))
-    if after_key is not None:
-        happened, *subject = _after_key(after_key)
+    if after_key is not None or anchor_key is not None:
+        if after_key is not None and anchor_key is not None:
+            raise ValueError("thread_after_key_invalid")
+        inclusive = anchor_key is not None
+        happened, *subject = _after_key(anchor_key if inclusive else after_key)
+        compare = ">=" if inclusive else ">"
         where.append("(e.happened_at<? OR (e.happened_at=? AND "
-                     "(e.subject_id,e.subject_kind,e.subject_stream)>(?,?,?)))")
+                     f"(e.subject_id,e.subject_kind,e.subject_stream){compare}(?,?,?)))")
         params.extend((happened, happened, *subject))
     if kinds:
         where.append("e.entry_kind IN (" + ",".join("?" for _ in kinds) + ")")
@@ -331,6 +335,18 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
             owner = thread_direct.audience(conn, row["pointer"]["thread_id"])
             if owner is not None and owner != actor:
                 row["opening_words"] = "Private thread source"
+    return rows
+
+
+def _home_history_rows(conn, ledger, stream, owner, identity, auth, *, limit, after_key=None, anchor_key=None):
+    if (tags.setting(conn, tags.SHARED_HOME_HISTORY) != "on"
+            or not thread_home.earlier_source(conn, stream, owner, identity)):
+        raise ValueError("thread_not_found")
+    actor = thread_record.operator(ledger, auth)
+    rows = timeline_rows(conn, ("thread", identity), actor=actor, home_stream=stream,
+                         limit=limit, after_key=after_key, anchor_key=anchor_key)
+    if anchor_key is not None and (not rows or timeline_key(rows[0]) != anchor_key):
+        raise ValueError("thread_not_found")
     return rows
 
 
@@ -1038,16 +1054,29 @@ class ThreadLedger:
                 if not owner:
                     raise ValueError("thread_not_found")
                 if action == thread_home.RESOLVE:
+                    ledger_anchor = args.get("ledger_anchor")
+                    if ledger_anchor is not None:
+                        if args.get("message_id") is not None:
+                            raise ValueError("thread_not_found")
+                        _home_history_rows(conn, self, stream, owner, identity, auth, limit=1, anchor_key=ledger_anchor)
+                        return {"thread_id": owner, "stream_id": stream, "source_thread_id": identity,
+                                "earlier_history": True, "ledger_anchor": ledger_anchor}
                     resolved = thread_home.resolve_anchor(conn, stream, owner, identity, args.get("message_id"))
+                    source_id = resolved["source_thread_id"]
                     resolved["earlier_history"] = (tags.setting(conn, tags.SHARED_HOME_HISTORY) == "on"
-                                                   and thread_home.earlier_source(conn, stream, owner, identity))
+                                                   and thread_home.earlier_source(conn, stream, owner, source_id))
+                    message_id = resolved.get("message_id")
+                    if resolved["earlier_history"] and message_id:
+                        kind = "publication" if message_id.startswith("publication:") else "operator_message"
+                        key = message_id.removeprefix("publication:") if kind == "publication" else message_id
+                        row = conn.execute("""SELECT happened_at,subject_id,subject_kind,subject_stream
+                            FROM v2_thread_entries WHERE subject_kind=? AND subject_stream=? AND subject_id=?""",
+                                           (kind, stream, key)).fetchone()
+                        if row:
+                            resolved["ledger_anchor"] = timeline_key(row)
                     return resolved
-                if (tags.setting(conn, tags.SHARED_HOME_HISTORY) != "on"
-                        or not thread_home.earlier_source(conn, stream, owner, identity)):
-                    raise ValueError("thread_not_found")
-                actor = thread_record.operator(self, auth)
-                rows = timeline_rows(conn, ("thread", identity), actor=actor, home_stream=stream,
-                                     limit=args.get("limit", 50), after_key=args.get("after_key"))
+                rows = _home_history_rows(conn, self, stream, owner, identity, auth, limit=args.get("limit", 50),
+                                          after_key=args.get("after_key"), anchor_key=args.get("anchor_key"))
                 enrich_timeline(conn, self, rows, identity, "operator", auth, True)
                 return {"stream_id": stream, "source_thread_id": identity,
                         "entries": rows, "next_key": timeline_key(rows[-1]) if rows else None}
@@ -1116,6 +1145,8 @@ class ThreadLedger:
                                                  desk_merge=desk_merge,
                                                  validate_split=(lambda c, a: thread_work.validate(c, self, a, external))
                                                  if splitting else None,
+                                                 register_detached=(lambda c, source, assigned: thread_home.register_detached_source(
+                                                     c, self, self.composite_stream, source, assigned)) if splitting else None,
                                                  questions_path=self.questions_path, report_error=report_error)
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)

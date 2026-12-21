@@ -1038,6 +1038,7 @@ class Server:
         #: Scoped connections whose latest per-RPC recheck found the credential
         #: revoked, so egress (broadcasts) stops within one heartbeat too.
         self._client_scoped_revoked: set[Any] = set()
+        self._client_home_history: set[Any] = set()
         #: Wire-provided client names are claims only. A UI principal enters this
         #: connection-local map only after an auth-v2 proof checks against the
         #: existing operator credential registry.
@@ -2254,6 +2255,7 @@ class Server:
         self._client_dot_connections.discard(websocket)
         self._client_scoped_connections.discard(websocket)
         self._client_scoped_revoked.discard(websocket)
+        self._client_home_history.discard(websocket)
         self._tls_connections.discard(websocket)
         self._operator_challenges.pop(websocket, None)
         self._operator_rejected.discard(websocket)
@@ -2832,7 +2834,7 @@ class Server:
                     websocket in self.work_lanes.update_clients):
                 dispatch_msg["_client_websocket"] = websocket
             if verb in {
-                "hello", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
+                "hello", "ping", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
                 "work.item.seats", "work.lane.state",
                 "work_lanes.updates", "work_lanes.updates.seen",
                 # Upload verbs carry the owning connection so an interrupted
@@ -2912,6 +2914,9 @@ class Server:
         if hasattr(reply, "__aiter__"):
             return reply
         frames = list(reply) if isinstance(reply, list) else [reply]
+        if (websocket in self._clients and verb == "thread_ledger.assistant.home.history"
+                and frames and frames[0].get("type") == "thread_ledger.assistant.home.history.ok"):
+            self._client_home_history.add(websocket)
         # Record blob ownership when a scoped credential completes an upload, so a
         # later fetch/transcribe/send-attachment can be confined to its own blobs.
         if (verb == "upload_blob_chunk" and websocket in self._client_scoped_connections
@@ -3518,7 +3523,16 @@ class Server:
 
     # -- handlers (no business logic lives here) ---------------------------
 
-    async def _on_ping(self, _msg: dict[str, Any]) -> dict[str, Any]:
+    async def _on_ping(self, msg: dict[str, Any]) -> dict[str, Any]:
+        websocket = msg.get("_client_websocket")
+        if websocket in self._client_home_history:
+            from thread_record import operator
+
+            try:
+                await asyncio.to_thread(operator, self.thread_ledger, msg["_auth_context"])
+            except ValueError:
+                self._unregister_client(websocket)
+                await self._close_ws(websocket, 1008, "operator_credential_revoked")
         return {"type": "pong"}
 
     @staticmethod

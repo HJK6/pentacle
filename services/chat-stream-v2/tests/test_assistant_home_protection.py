@@ -1,10 +1,11 @@
 """The primary assistant stays on its direct route across the writer switch."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import hashlib
 import json
 
 import pytest
+from websockets.exceptions import ConnectionClosed
 
 import test_send_semantics
 from store import Store, STREAM_TOKEN_HASH_VERSION
@@ -13,6 +14,7 @@ from store_routing import _open_direct_dispatches_conn
 import thread_home
 import thread_assets
 import thread_tags
+import thread_work
 from test_advisor_rule_forward import input_row, operator
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, _run
 from test_thread_cutover import cutoff
@@ -209,10 +211,12 @@ def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("check", ["publication", "undo", "pending_envelope"])
+@pytest.mark.parametrize("check", ["publication", "undo", "pending_envelope", "settled_report", "unproved_specialist", "review_changed"])
 def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path, monkeypatch, check):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "mixed-home.db")))
+    if check == "review_changed":
+        monkeypatch.setenv("PENTACLE_REPORT_SCHEMA_2", "1")
 
     async def journey(h):
         h.composite.thread_ledger, _ = await prepare(h)
@@ -221,11 +225,24 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
         ordinary = await opened(h, "Ordinary work")
         h.composite.dispatch = _landed
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
-        async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as peer:
+        specialist = check in {"settled_report", "unproved_specialist", "review_changed"}
+        if specialist:
+            h.ledger.questions_path = str(tmp_path / "notifications.db")
+        workers = services(h, tmp_path) if specialist else nullcontext((None, None))
+        async with workers as (_, assets), clients(h, tmp_path) as devices, operator(h, devices[0][1]) as peer:
             saved = await peer.rpc("send", stream_id=COMPOSITE_CHAT, msg_id="home-input",
                                    request_id="legacy-home", message="Example assistant question", thread_home_v2=True)
             route = await input_row(h, "home-input")
             legacy = json.loads(route["route_json"])["home_thread_id"]
+            if check == "settled_report":
+                # A report saved before filing remains an ordinary source even
+                # after its review is settled and excluded from pending work.
+                host, session = SEAT_B.split(":", 1)
+                await assets._call("publish_asset", host=host, session_name=session, stream_id=SEAT_B,
+                                   title="Settled ordinary report", asset_id="settled", content_type="report",
+                                   body=_body(), origin_thread_id=legacy, author_generation=h.gen[SEAT_B])
+                await assets._call("set_review_status", host=host, session_name=session, asset_id="settled",
+                                   review_status="approved")
             appended = await peer.rpc("thread_ledger.thread.append.v2", thread_id=ordinary,
                                       request_id="ordinary-input", input="Example work item")
             assert appended.get("state") == "saved", appended
@@ -250,6 +267,41 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
                     assert refused.get("error_code") == thread_home.AMBIGUOUS, refused
                     assert not h.ledger.protected_home
                     return
+                if check == "unproved_specialist":
+                    before = await desk("thread_ledger." + thread_home.CENSUS)
+                    key = thread_work.report_work_id(SEAT_B, "missing-report", 1)
+
+                    def orphaned_assignment(conn):
+                        with conn:
+                            conn.execute("INSERT INTO v2_thread_work_tags(work_id,origin,thread_id) VALUES (?,?,?)",
+                                         (key, legacy, ordinary))
+
+                    await h.store.submit(orphaned_assignment)
+                    rejected = await desk("thread_ledger." + thread_home.CENSUS)
+                    assert rejected.get("error_code") == thread_home.AMBIGUOUS, rejected
+                    refused = await peer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="on",
+                                             home_revision=before["revision"], home_thread_id="new")
+                    assert refused.get("error_code") == thread_home.AMBIGUOUS, refused
+                    assert not await h.store.read_feature(lambda conn: conn.execute(
+                        "SELECT 1 FROM v2_assistant_home_threads LIMIT 1").fetchone())
+                    assert not h.ledger.protected_home
+                    return
+                if check == "review_changed":
+                    host, session = SEAT_B.split(":", 1)
+                    record = await assets._call("publish_asset", host=host, session_name=session, stream_id=SEAT_B,
+                                                title="Ordinary report", asset_id="draft-changes", content_type="report",
+                                                body=json.dumps(report_document("pool")), origin_thread_id=legacy,
+                                                author_generation=h.gen[SEAT_B])
+                    before = await desk("thread_ledger." + thread_home.CENSUS)
+                    await assets._call("review_write", record=record, actor="operator", question=None,
+                                       msg={"type": "asset.section.accept", "section_id": "pool", "accepted": True,
+                                            "expected_revision": record["revision"]})
+                    after = await desk("thread_ledger." + thread_home.CENSUS)
+                    assert after["revision"] != before["revision"], after
+                    refused = await peer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="on",
+                                             home_revision=before["revision"], home_thread_id="new")
+                    assert refused.get("error_code") == thread_home.AMBIGUOUS, refused
+                    return
                 plan = await desk("thread_ledger." + thread_home.CENSUS)
                 assert plan["eligible"] == []
                 assert plan["mixed"] == [["operator_message", "home-input", legacy]]
@@ -263,6 +315,16 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
                 current = await desk("thread_ledger." + thread_home.CENSUS)
                 enabled = await peer.rpc("thread_ledger.setting.set", **activation, home_revision=current["revision"])
                 assert enabled.get("value") == "on", enabled
+                if check == "publication":
+                    h.composite.thread_ledger, _ = await restart(h, h.ledger)
+                    h.server.handlers.update(h.ledger.wire_handlers())
+                    retried = await peer.rpc("send", stream_id=COMPOSITE_CHAT, msg_id="home-input",
+                                             request_id="rotated-legacy-home", message="Example assistant question",
+                                             thread_home_v2=True)
+                    assert retried.get("receipt_id") == saved["receipt_id"], retried
+                    assert retried["assistant_composite"]["event_id"] == saved["assistant_composite"]["event_id"]
+                    assert retried["assistant_composite"]["duplicate"]
+                    assert json.loads((await input_row(h, "home-input"))["route_json"])["home_thread_id"] == legacy
 
                 resolved = await peer.rpc("thread_ledger." + thread_home.RESOLVE,
                                           thread_id=legacy, message_id="home-input")
@@ -340,9 +402,18 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
                                     work_tags=undone["work_tags"])
                 assert result.get("thread_id") == legacy, result
                 threads = await peer.rpc("thread_ledger.thread.list")
-                assert ordinary in {item["thread_id"] for item in threads["threads"]}
-                assert legacy not in {item["thread_id"] for item in threads["threads"]}
-                assert (await peer.rpc("thread_ledger.timeline", thread=legacy, full=True))["error_code"] == "thread_not_found"
+                ids = {item["thread_id"] for item in threads["threads"]}
+                assert ordinary in ids
+                source = await peer.rpc("thread_ledger.timeline", thread=legacy, full=True)
+                if check == "settled_report":
+                    assert legacy in ids
+                    assert all(item["subject_id"] != "home-input" for item in source["entries"])
+                    plan = await desk("thread_ledger." + thread_home.CENSUS)
+                    [report] = [item for item in plan["specialist_records"] if item[0] == "asset"]
+                    assert report[2:6] == [legacy, legacy, 0, "ordinary"]
+                else:
+                    assert legacy not in ids
+                    assert source["error_code"] == "thread_not_found"
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -547,7 +618,8 @@ def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkey
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tmp_path, monkeypatch):
+@pytest.mark.parametrize("revocation", ["page", "heartbeat"])
+def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tmp_path, monkeypatch, revocation):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "earlier-home.db")))
 
@@ -591,15 +663,38 @@ def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tm
             second = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, limit=1, after_key=first["next_key"])
             assert first["entries"] and second["entries"] and first["next_key"] != second["next_key"]
             assert identify(first) != identify(second)
+            ledger_anchor = anchored.get("ledger_anchor")
+            assert ledger_anchor and ledger_anchor[1:] == ["earlier", "operator_message", COMPOSITE_CHAT], anchored
+            assert first["next_key"] != ledger_anchor
+            seek = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, anchor_key=ledger_anchor, limit=1)
+            assert identify(seek) == ("operator_message", COMPOSITE_CHAT, "earlier")
+            assert seek["next_key"] == ledger_anchor
+            forged = [ledger_anchor[0], "latest", *ledger_anchor[2:]]
+            wrong_source = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, anchor_key=forged, limit=1)
+            assert wrong_source["error_code"] == "thread_not_found"
+            page = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias)
+            event = next(row for row in page["entries"] if row["subject_kind"] == "thread_event")
+            ledger_only = [event[name] for name in ("happened_at", "subject_id", "subject_kind", "subject_stream")]
+            linked = await peer.rpc("thread_ledger." + thread_home.RESOLVE, thread_id=alias, ledger_anchor=ledger_only)
+            assert linked.get("ledger_anchor") == ledger_only and not linked.get("message_id"), linked
+            fetched = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, anchor_key=ledger_only, limit=1)
+            assert identify(fetched) == (event["subject_kind"], event["subject_stream"], event["subject_id"])
             assert (first["source_thread_id"], first["stream_id"]) == (alias, COMPOSITE_CHAT)
             assert (await peer.rpc("thread_ledger.timeline", thread=alias))["error_code"] == "thread_not_found"
             no_other_scope = await peer.rpc("thread_ledger." + thread_home.RESOLVE, thread_id=alias, message_id="latest")
             assert no_other_scope["error_code"] == "thread_not_found"
             stream = await peer.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
             assert [event["message_id"] for event in stream["events"] if event.get("message_id") == "earlier"] == ["earlier"]
+            if revocation == "heartbeat":
+                assert (await peer.rpc("ping"))["type"] == "pong"
             h.server.operator_credential_registry.revoke(devices[0][0])
-            denied = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, after_key=first["next_key"])
-            assert denied.get("error_code") and "entries" not in denied and "next_key" not in denied
+            if revocation == "heartbeat":
+                with pytest.raises(ConnectionClosed) as closed:
+                    await peer.rpc("ping")
+                assert closed.value.rcvd.code == 1008
+            else:
+                denied = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, after_key=first["next_key"])
+                assert denied.get("error_code") and "entries" not in denied and "next_key" not in denied
             async with operator(h, devices[1][1]) as current:
                 preserved = await current.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, limit=1,
                                               after_key=first["next_key"])

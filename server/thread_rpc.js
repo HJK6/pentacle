@@ -1,6 +1,6 @@
 'use strict';
 
-const { decodeThreadShow, hasThreadAppendTarget } = require('../pentacle-chat-core/src/services/threadTimeline.ts');
+const { decodeThreadShow, decodeThreadTimelineKey, hasThreadAppendTarget } = require('../pentacle-chat-core/src/services/threadTimeline.ts');
 const { canWriteThreadRecord, threadRecordLookup, threadPendingLookup, startLookup, openingRefusal,
   closedRevision, matchesRecordTarget } = require('../pentacle-chat-core/src/services/threadRecord.ts');
 const { runScopedThreadOperation } = require('./thread_scope');
@@ -70,18 +70,23 @@ function createThreadRpc({ client, authority } = {}) {
     return read(event.sender, scope, { type: 'thread_ledger.timeline', thread: threadId, full: true,
       ...(afterKey ? { after_key: afterKey.slice() } : {}) }, 'thread_ledger.timeline');
   }
-  function homeResolve(event, scope, threadId, messageId) {
-    if (!present(threadId) || (messageId != null && !present(messageId))) throw new TypeError('Thread unavailable');
+  function validTimelineKey(key) {
+    return key == null || decodeThreadTimelineKey(key) !== null;
+  }
+  function homeResolve(event, scope, threadId, messageId, ledgerAnchor) {
+    if (!present(threadId) || (messageId != null && !present(messageId)) || !validTimelineKey(ledgerAnchor)
+      || (messageId && ledgerAnchor)) throw new TypeError('Thread unavailable');
     const type = 'thread_ledger.assistant.home.resolve';
     return read(event.sender, scope,
-      { type, thread_id: threadId, ...(messageId ? { message_id: messageId } : {}) }, type);
+      { type, thread_id: threadId, ...(messageId ? { message_id: messageId } : ledgerAnchor ? { ledger_anchor: ledgerAnchor.slice() } : {}) }, type);
   }
-  function homeHistory(event, scope, threadId, afterKey) {
-    if (!present(threadId) || (afterKey != null && (!Array.isArray(afterKey) || afterKey.length !== 4
-      || afterKey.some(value => typeof value !== 'string')))) throw new TypeError('Thread unavailable');
+  function homeHistory(event, scope, threadId, afterKey, anchorKey) {
+    if (!present(threadId) || !validTimelineKey(afterKey) || !validTimelineKey(anchorKey) || (afterKey && anchorKey)) {
+      throw new TypeError('Thread unavailable');
+    }
     const type = 'thread_ledger.assistant.home.history';
     return read(event.sender, scope, { type, thread_id: threadId,
-      ...(afterKey ? { after_key: afterKey.slice() } : {}) }, type);
+      ...(afterKey ? { after_key: afterKey.slice() } : anchorKey ? { anchor_key: anchorKey.slice() } : {}) }, type);
   }
   function status(event, scope, threadId, originalRequestId, requestId) {
     if (![threadId, originalRequestId, requestId].every(present) || originalRequestId === requestId) throw new TypeError('Thread unavailable');

@@ -92,7 +92,7 @@ def reviewed_open(conn, stream, identity, opening):
                         (stream, identity, opening["sequence"])).fetchone() is not None
 
 
-def register_detached_source(conn, stream, identity, ordinary_assignments):
+def register_detached_source(conn, ledger, stream, identity, ordinary_assignments):
     """Hide a detached source if its remaining work belongs entirely to the home."""
     if _owner(conn, stream) is None or ordinary_assignments or not conn.execute("""
         SELECT 1 FROM v2_assistant_home_occurrences WHERE stream_id=? AND source_thread_id=?""",
@@ -105,6 +105,10 @@ def register_detached_source(conn, stream, identity, ordinary_assignments):
         AND NOT EXISTS(SELECT 1 FROM v2_assistant_home_occurrences m WHERE m.source_thread_id=t.target_id
             AND m.kind=t.subject_kind AND m.stream_id=t.subject_stream AND m.occurrence_id=t.subject_id)
         UNION ALL SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? LIMIT 1""", (identity, "thread:" + identity)).fetchone():
+        return
+    # Undo already holds the specialist writer fences for the affected group.
+    # Pending-work choices deliberately omit settled, unfiled records.
+    if _specialist_inventory(conn, ledger, {identity}, set(), None):
         return
     conn.execute("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical) VALUES (?,?,0)",
                  (stream, identity))
@@ -354,6 +358,15 @@ def _settle_specialist_reservations(conn, stream, inventory):
     return True
 
 
+def _report_review_revision(db, host, session, asset):
+    key = host, session, asset
+    review = db.execute("""SELECT revision,accepts,asked FROM report_reviews
+        WHERE host=? AND session_name=? AND asset_id=?""", key).fetchone()
+    comments = [tuple(row) for row in db.execute("""SELECT comment_id,parent_comment_id,updated_at,resolved,resolved_at,sent_revision
+        FROM asset_comments WHERE host=? AND session_name=? AND asset_id=? ORDER BY comment_id""", key)]
+    return sha256(json.dumps((tuple(review) if review else None, comments)).encode()).hexdigest()
+
+
 def _specialist_inventory(conn, ledger, sources, aliases, external):
     """Version the authoritative rows even when the filing worker has not tagged them."""
     import thread_work
@@ -366,8 +379,9 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
     if configured and (not ledger.questions_path or not reports_path):
         raise ValueError(AMBIGUOUS)
     source_ids = json.dumps(sorted(sources))
-    assigned_origins = {origin for kind in ("question", "report")
-                        for origin, _ in thread_work.assignments(conn, sorted(sources), kind)}
+    question_assignments = thread_work.assignments(conn, sorted(sources), "question")
+    report_assignments = thread_work.assignments(conn, sorted(sources), "report")
+    assigned_origins = {origin for origin, _ in question_assignments.keys() | report_assignments.keys()}
     identities = json.dumps(sorted(sources | assigned_origins))
     tagged_questions = {}
     for row in conn.execute("""SELECT subject_id,target_id FROM v2_thread_tags
@@ -377,6 +391,9 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
     reservations = conn.execute("""SELECT * FROM v2_assistant_home_specialist_writes
         WHERE thread_id IN (SELECT value FROM json_each(?)) ORDER BY kind,publisher,item_id""", (identities,)).fetchall()
     items = []
+    verified_questions = set()
+    verified_reports = set()
+    report_revisions = {}
     writing = external is not None
     try:
         with ExitStack() as readers:
@@ -400,6 +417,7 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
                                 items.append(("question", identity, target, target, 0, "ordinary", *row[2:]))
                             continue
                         assigned, version = thread_work.owner(conn, origin, "question:" + identity)
+                        verified_questions.add((origin, "question:" + identity))
                         if origin not in sources and assigned not in sources and identity not in tagged_questions:
                             continue
                         if origin in aliases and assigned != origin:
@@ -409,27 +427,42 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
             reports = thread_work._external(stack, reports_path, writing)
             if reports:
                 for row in reports.execute("""SELECT stream_id,asset_id,revision,origin_thread_id,
-                            author_generation,review_status,updated_at
+                            author_generation,review_status,updated_at,host,session_name
                         FROM assets WHERE origin_thread_id IN (SELECT value FROM json_each(?))
                         ORDER BY stream_id,asset_id,revision""", (identities,)):
                     publisher, asset, revision, origin = row[:4]
                     identity = thread_work.report_work_id(publisher, asset, revision)
+                    verified_reports.add((origin, identity))
+                    report_revisions[origin, publisher, asset] = revision
                     assigned, version = thread_work.owner(conn, origin, identity)
                     if origin not in sources and assigned not in sources:
                         continue
                     if origin in aliases and assigned != origin:
                         raise ValueError(AMBIGUOUS)
+                    review_revision = _report_review_revision(reports, row["host"], row["session_name"], asset)
                     items.append(("asset", identity, origin, assigned, version,
-                                  "home" if origin in aliases else "ordinary", *row[4:]))
-                for row in reports.execute("""SELECT submit_id,delivery,json_extract(receipt,'$.origin_thread_id') AS origin
+                                  "home" if origin in aliases else "ordinary", *row[4:7], review_revision))
+                for row in reports.execute("""SELECT submit_id,delivery,stream_id,asset_id,revision,
+                            json_extract(receipt,'$.origin_thread_id') AS origin
                         FROM report_submits WHERE origin IN (SELECT value FROM json_each(?)) ORDER BY submit_id""",
                                            (identities,)):
+                    verified_reports.add((row["origin"], thread_work.report_work_id(row["stream_id"], row["asset_id"], row["revision"])))
                     items.append(("report_submit", row["submit_id"], row["origin"], row["delivery"]))
             items.extend(("reservation", row["item_id"], row["thread_id"], row["kind"], row["publisher"],
                           row["generation"], row["binding_revision"], row["committed"],
                           _specialist_reservation_state(row, questions, reports)) for row in reservations)
     except (OSError, sqlite3.Error) as exc:
         raise ValueError(AMBIGUOUS) from exc
+    if question_assignments.keys() - verified_questions:
+        raise ValueError(AMBIGUOUS)
+    for origin, key in sorted(report_assignments.keys() - verified_reports):
+        try:
+            publisher, asset, revision = json.loads(key.removeprefix("report:"))
+            if type(revision) is not int or report_revisions.get((origin, publisher, asset), 0) <= revision:
+                raise ValueError(AMBIGUOUS)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(AMBIGUOUS) from exc
+        items.append(("report_assignment", key, origin, report_assignments[origin, key], "superseded"))
     return items
 
 
@@ -511,7 +544,8 @@ def census(conn, ledger, *, external=None):
         return _versioned_plan({"eligible": [owner], "aliases": aliases, "mixed": occurrences,
                                 "source_revisions": revisions, **facts})
     ordinary_questions = {item[1] for item in specialist if item[0] == "question"}
-    ordinary_sources = {item[2] for item in specialist} | {item[3] for item in specialist if item[0] in {"question", "asset"}}
+    ordinary_sources = {item[2] for item in specialist} | {
+        item[3] for item in specialist if item[0] in {"question", "asset", "report_assignment"}}
     live, pure, mixed = [], [], []
     for thread_id in sorted(sources):
         row = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, thread_id)).fetchone()

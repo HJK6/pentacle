@@ -1511,6 +1511,7 @@ try {
     this._clearRestartRecovery();
     this._isAlive = true;
     this._clearWelcomeTimer();
+    this._checkHistoryCredential = false;
     if (this._heartbeatTimer) clearInterval(this._heartbeatTimer);
     this._heartbeatTimer = setInterval(() => this._heartbeatTick(), this._heartbeatMs);
     const runtimeDir = runtimeDirectory();
@@ -1711,12 +1712,14 @@ try {
         }
       }
       if (this._handshakeState !== 'ready') return;
+      if (msg.type === 'thread_ledger.assistant.home.history.ok') this._checkHistoryCredential = true;
       if (this._handleFetchBlobChunk(msg)) {
         return;
       }
       if (this._handleCommandResponse(msg)) {
         return;
       }
+      if (msg.type === 'pong' && !msg.request_id) return;
       if (msg.type === 'ping') {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'pong' }));
         return;
@@ -1827,6 +1830,7 @@ try {
     }
     this._isAlive = false;
     ws.ping();
+    if (this._checkHistoryCredential) ws.send(JSON.stringify({ type: 'ping' }));
   }
 
   _scheduleReconnect() {

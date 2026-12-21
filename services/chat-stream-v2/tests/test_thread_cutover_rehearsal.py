@@ -205,7 +205,17 @@ def test_protected_home_rollback_reopens_original_after_lost_ack(tmp_path, monke
                 unrelated = await writer.rpc("thread_ledger.thread.open", title="Independent operation",
                                              request_id="created-after-lost-ack")
                 unrelated_id = unrelated["thread_id"]
+                before_view = await writer.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
                 await writer.rpc("thread_ledger.setting.set", name=thread_tags.SHARED_HOME_HISTORY, value="off")
+                legacy_view = await writer.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
+                assert [(item.get("message_id"), item.get("daemon_seq")) for item in legacy_view["events"]] == [
+                    (item.get("message_id"), item.get("daemon_seq")) for item in before_view["events"]]
+                assert thread_home.SHARED_HISTORY_CAPABILITY not in h.composite.project_session({})["capabilities"]
+                old_request = dict(stream_id=COMPOSITE_CHAT, msg_id="legacy-client-after-view-rollback",
+                                   message="Example legacy client request")
+                old_client = await writer.rpc("send", **old_request)
+                assert old_client.get("error_code") == "thread_writer_upgrade_required"
+                assert not await input_row(h, old_request["msg_id"])
                 paused = await writer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="off")
                 assert paused["value"] == "paused"
 
