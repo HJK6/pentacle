@@ -473,3 +473,100 @@ def test_pages_do_not_scan_unrelated_history(tmp_path, monkeypatch):
         assert all(new <= old * 2 + 500 for old, new in zip(before, after))
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("kind", ["photo", "voice", "opening"])
+def test_media_bound_to_saved_thread_request(tmp_path, monkeypatch, kind):
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        identity = await opened(h)
+        await enable(h)
+        image = dict(key=test_send_semantics.SHA, mime="image/png", bytes=len(test_send_semantics.PNG))
+        action = "thread.start.v2" if kind == "opening" else APPEND
+        request = dict(request_id="media-request", input="Original message")
+        if kind != "opening":
+            request["thread_id"] = identity
+        media = dict(voice=dict(duration_s=4)) if kind == "voice" else dict(attachments=[image])
+        args = dict(request, **media)
+        from test_thread_start import clients, operator
+        async with clients(h, tmp_path) as ((_, desktop), (_, phone)):
+            async with operator(h, desktop) as web:
+                command = "thread_ledger." + action
+                saved = await web.rpc(command, **args)
+                assert saved.get("state") == "saved", saved
+                assert await web.rpc(command, **args) == saved
+                assert (await web.rpc(command, **request))["type"].endswith(".error")
+            thread = saved["thread_id"]
+            async with operator(h, phone) as reader:
+                history = await reader.rpc("thread_ledger.timeline", thread=thread, full=True)
+                messages = [row for row in history["entries"] if row.get("request_id") == request["request_id"]]
+                assert len(messages) == 1 and messages[0]["text"] == request["input"]
+                for name, value in media.items():
+                    assert messages[0][name] == value
+                ledger.public_append_standing_checker = lambda conn, key: key == thread
+                denied = await reader.rpc("thread_ledger.timeline", thread=thread, full=True)
+                assert denied.get("error_code") == "thread_public_append_unauthorized", denied
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_media_follows_assignment_after_restart(tmp_path, monkeypatch):
+    from test_assistant_composite_addressing import SENDER
+    from test_thread_answer import READ, bind, reference, seat
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "media.db")))
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        identity = await opened(h)
+        await enable(h)
+        photos = [dict(key=test_send_semantics.SHA, mime="image/png")]
+        saved = await rpc(h, APPEND, thread_id=identity, input="", request_id="photo", attachments=photos)
+        seq = await bind(h, identity)
+        read = await rpc(h, READ, seat(h), request_id="first", **reference(saved, seq))
+        assert read["attachments"] == photos and read["input"] == ""
+        await restart(h, ledger)
+        replacement = await bind(h, identity, SENDER)
+        with pytest.raises(VerbError):
+            await rpc(h, READ, seat(h), request_id="stale", **reference(saved, seq))
+        view = await rpc(h, READ, seat(h, SENDER), request_id="reassigned", **reference(saved, replacement))
+        assert view["attachments"] == photos
+        assert [r["attachments"] for r in view["entries"] if r.get("request_id") == "photo"] == [photos]
+        preview = await rpc(h, "timeline", thread=identity, full=False)
+        assert all("attachments" not in r for r in preview["entries"])
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_media_refusal_precedes_new_thread_and_closed_decision(tmp_path, monkeypatch):
+    from test_thread_wake import decide
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await prepare(h)
+        source = await opened(h)
+        await decide(h, source, "finish", "close", evidence="Done")
+        await enable(h)
+        current = await show(h, source, append_protocol="composite_v2")
+        assert current["media_protocol"] == "thread_media_v1"
+        decision = dict(route="new", expected_revision=current["revision"])
+        request = dict(thread_id=source, input="Caption", request_id="closed", closed_decision=decision)
+        photos = [dict(key=test_send_semantics.SHA, mime="image/png")]
+        from test_thread_start import clients, operator, START
+        append = "thread_ledger." + APPEND
+        async with clients(h, tmp_path) as ((_, desktop), _), operator(h, desktop) as web:
+            for bad in (dict(voice={"duration_s": True}), dict(voice={"duration_s": 0.0001}),
+                        dict(attachments=photos, voice={"duration_s": 3}), dict(attachments=[]),
+                        dict(attachments=[dict(key="not-a-blob", mime="image/jpeg")])):
+                for name, args in ((append, request), (START, dict(input="First", request_id="first"))):
+                    refused = await web.rpc(name, **args, **bad)
+                    assert refused.get("error_code") in ("thread_media_invalid", "attachment_invalid"), refused
+            saved = await web.rpc(append, **request, attachments=photos)
+            assert saved.get("destination_thread_id") and saved["destination_thread_id"] != source, saved
+            assert await web.rpc(append, **request, attachments=photos) == saved
+            target = await web.rpc("thread_ledger.timeline", thread=saved["destination_thread_id"], full=True)
+            assert [r["attachments"] for r in target["entries"] if r.get("request_id") == "closed"] == [photos]
+
+    _run(tmp_path, journey, front_desk=True)

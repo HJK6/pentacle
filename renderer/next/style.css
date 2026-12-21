@@ -1051,7 +1051,7 @@ html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=neutral]{--threa
 .threads-entry.day::before,.threads-entry.event::before{content:'';position:absolute;left:-7px;top:3px;width:12px;height:12px;border-radius:50%;background:var(--surface);box-shadow:inset 0 0 0 2px var(--thread-hue)}.threads-entry.day::before{background:var(--thread-hue)}
 
 /* A separate scroll area keeps pending turns reachable without displacing history. */
-.threads-detail .threads-compose{max-height:52%;overflow:auto;flex:none;padding-top:2px}
+.threads-detail .threads-compose:has(> .thread-recovery:not(:empty),> select,> button:not([hidden])){max-height:52%;overflow:auto;flex:none}
 .threads-compose .thread-recovery{max-height:clamp(84px,18dvh,160px);overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
 .thread-recovery-card{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--line);padding:14px 0;line-height:1.4}
 .thread-recovery-copy{display:grid;gap:3px;min-width:0;overflow-wrap:anywhere}
@@ -1061,3 +1061,13 @@ html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=neutral]{--threa
 .threads-view .thread-recovery-card button{position:sticky;top:0;align-self:flex-start;flex:none;min-height:44px;padding:0 14px;border-radius:10px;background:var(--accent);color:var(--ink);font-size:14px;font-weight:600;white-space:nowrap}
 .threads-view .thread-recovery-card button[hidden]{display:none}
 .thread-recovery-card button:focus-visible{outline-offset:-4px;outline-color:var(--ink)}
+
+/* Align transcript and composer independently of the platform scrollbar gutter. */
+.threads-list .threads-compose .next-composer {width:100%;margin:0}
+@media (min-width:600px) {
+  .pane, .thread-card > .threads-detail {container-type:inline-size}
+  :is(.pane,.thread-card) .thread {padding-inline:0}
+  :is(.pane,.thread-card) .thread-inner {width:calc(100cqi - 48px)}
+  .thread-card :is(.next-working,.next-composer) {width:calc(100% - 48px)}
+  .thread-card .next-composer {margin-bottom:12px}
+}

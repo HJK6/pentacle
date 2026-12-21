@@ -67,3 +67,16 @@ test('earlier assistant history keeps its source and continuation scoped', () =>
   assert.throws(() => readAssistantHistoryPage(reply, source, 'other-stream'), /Invalid/);
   assert.throws(() => readTimelinePage(reply), /Invalid/);
 });
+
+test('only a full current input exposes its media in the thread conversation', () => {
+  const input = { ...wire.timeline.entries[1], subject_kind: 'operator_message', full_text: true, text: '',
+    source_missing: false, attachments: [{key: 'a'.repeat(64), mime: 'image/png'}] };
+  const page = { ...wire.timeline, entries: [input, ...wire.timeline.entries] };
+  assert.deepEqual(readTimelinePage(page).entries[0].attachments, input.attachments);
+  for (const patch of [{source_missing: true}, {full_text: false}, {subject_kind: 'publication'}]) {
+    assert.equal(readTimelinePage({...page, entries: [{...input, ...patch}, ...wire.timeline.entries]}).entries[0].attachments, undefined);
+  }
+  const earlier = {...page, type: 'thread_ledger.assistant.home.history.ok',
+    stream_id: 'fixture:assistant', source_thread_id: wire.show.thread_id};
+  assert.equal(readAssistantHistoryPage(earlier, earlier.source_thread_id, earlier.stream_id).entries[0].attachments, undefined);
+});

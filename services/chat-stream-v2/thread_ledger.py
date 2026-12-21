@@ -388,6 +388,11 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                 checked.add(stream)
         if full:
             _read_full_text(conn, row, identity, public_operator)
+            if (row["subject_kind"] == "operator_message" and row["subject_stream"] in checked
+                    and row.get("full_text") and not row.get("source_missing")):
+                saved = thread_record.lookup(conn, row["request_id"])
+                if saved and saved["stream_id"] == row["subject_stream"]:
+                    row.update(thread_record.media(conn, saved))
         if byte_budget is not None:
             # Always return one whole entry so a large message cannot stall the cursor.
             byte_budget -= len(json.dumps(row, ensure_ascii=False).encode())
@@ -1130,6 +1135,7 @@ class ThreadLedger:
                                                      self.questions_path)
                     if role == "operator" and thread_start.available(conn, self, auth):
                         overview["start_protocol"] = thread_record.PROTOCOL
+                        overview["media_protocol"] = thread_record.MEDIA_PROTOCOL
                     return overview
                 previous_open = None
                 if action == "thread.open" and isinstance(args.get("request_id"), str):

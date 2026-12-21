@@ -1,7 +1,8 @@
 'use strict';
+const { mountComposer } = require('./composer');
 const { createThreadOpening, validThreadOpening } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 
-function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh }) {
+function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, refresh }) {
   const key = JSON.stringify(['public-opening-v2', namespace]);
   const service = createThreadOpening({
     nextId: () => env.crypto.randomUUID(), online: () => enabled && !disposed && env.navigator?.onLine !== false,
@@ -22,36 +23,53 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
   let source, enabled = false, ready = false, busy = false, expanded = false, pending, refused = [];
   const drafts = doc.createElement('div');
   drafts.className = 'thread-recovery';
-  const node = doc.createElement('div'), box = doc.createElement('textarea'), note = doc.createElement('span');
+  const node = doc.createElement('div'), host = doc.createElement('div'), note = doc.createElement('span');
+  let editor, canMedia = false, box = { value: '' }, savedImages;
+  function editFirst() {
+    if (editor) return;
+    editor = mountComposer({ host, cc: media, env, streamId: 'thread:opening',
+      submitText: text => run(true, text),
+      submitMedia: canMedia ? (text, media, id, consume) => run(true, text, media, consume) : undefined,
+      onImagesChanged() { void service.edit(box.value, editor.savedImages()).catch(failed); render(); },
+    });
+    editor.setText(box.value);
+    editor.setSavedImages(savedImages);
+    box = host.querySelector('[data-next-message]');
+    box.setAttribute('aria-label', 'First message');
+    box.oninput = () => { void service.edit(box.value).catch(failed); render(); };
+  }
   const open = doc.createElement('button'), action = doc.createElement('button');
   node.hidden = true; node.className = 'threads-compose';
-  box.setAttribute('aria-label', 'First message'); box.placeholder = 'First message in a public thread';
   open.type = action.type = 'button'; open.textContent = 'New thread';
   note.className = 'threads-compose-note'; note.setAttribute('role', 'status');
   const unlink = doc.createElement('button');
   unlink.type = 'button'; unlink.textContent = 'Remove link';
-  node.append(open, unlink, box, note, action, drafts);
+  node.append(open, unlink, host, note, action, drafts);
   function render() {
     node.hidden = !ready || (!enabled && !pending && !refused.length && !note.textContent);
     unlink.hidden = !source; unlink.disabled = busy;
+    host.hidden = !expanded || !enabled;
+    if (!host.hidden) editFirst();
+    if (editor) host.querySelector('[data-next-send]').disabled = busy || !!pending || !enabled;
     box.placeholder = source ? 'First message in a linked thread' : 'First message in a public thread';
     open.hidden = !enabled || expanded || !!pending;
-    box.hidden = !expanded || !enabled;
-    action.hidden = !pending && box.hidden;
-    action.textContent = !pending ? 'Send' : pending.state === 'failed' ? 'Retry' : 'Check status';
-    action.disabled = busy || (pending ? pending.state === 'failed' && !enabled : !enabled || !box.value.trim());
+    action.hidden = !pending;
+    action.textContent = pending?.state === 'failed' ? 'Retry' : 'Check status';
+    action.disabled = busy || (pending?.state === 'failed' && !enabled);
     drafts.replaceChildren();
     for (const item of refused) {
       const body = doc.createElement('p'), resume = doc.createElement('button');
-      body.textContent = 'Draft · ' + item.input;
+      body.textContent = 'Draft · ' + (item.input || 'Image');
       body.style.whiteSpace = 'pre-wrap';
       resume.type = 'button'; resume.textContent = 'Resume';
-      resume.disabled = busy || !enabled || !!pending || !!box.value || !!source;
+      resume.disabled = busy || !enabled || !!pending || !!box.value || !!source || !!editor?.snapshot().attachmentCount;
       resume.onclick = async () => {
         busy = true; box.readOnly = true; render();
         try {
           const saved = await service.resume(item.request_id);
-          source = saved.linked_from; refused = saved.refused ?? []; box.value = saved.draft; expanded = true; note.textContent = '';
+          source = saved.linked_from; refused = saved.refused ?? []; expanded = true;
+          editFirst(); editor.setText(saved.draft); editor.setSavedImages(saved.resumedMedia?.attachments);
+          note.textContent = '';
         } catch { failed(); }
         finally { box.readOnly = false; busy = false; render(); box.focus(); }
       };
@@ -60,21 +78,28 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
   }
   open.onclick = () => { expanded = true; render(); box.focus(); };
   const failed = () => { note.textContent = 'Could not access the saved draft.'; render(); };
-  box.oninput = () => { void service.edit(box.value).catch(failed); render(); };
-  async function run(explicit = false) {
-    if (busy || disposed) return;
+  async function run(explicit = false, input = box.value, media, consume) {
+    if (busy || disposed || (media && (!canMedia || pending))) return false;
+    if (!canMedia && pending?.state === 'failed' && (pending.attachments || pending.voice)) {
+      note.textContent = 'Thread media unavailable.';
+      return false;
+    }
     env.clearTimeout(timer);
-    const input = box.value, original = pending;
+    const original = pending;
+    let committed = false;
     busy = true; note.textContent = 'Sending'; render();
     try {
       const result = original?.state === 'sending' ? await service.check(original.request_id)
-        : await service.submit(original?.input ?? input, original?.request_id, undefined, source);
+        : await service.submit(original?.input ?? input, original?.request_id, () => {
+          committed = true;
+          consume?.();
+          if (!media?.voice && box.value === input) editor.setText('');
+        }, source, media);
       pending = result.saved.pending; source = result.saved.linked_from;
       refused = result.saved.refused ?? [];
-      if (!original && box.value === input) box.value = result.saved.draft;
       note.textContent = result.threadId ? 'Sent' : pending?.state === 'failed' ? 'Failed' : pending ? 'Sending' : '';
       if (result.threadId) {
-        expanded = !!box.value;
+        expanded = !!box.value || !!editor?.snapshot().attachmentCount;
         await refresh(explicit && !expanded ? result.threadId : null);
       }
     } catch { failed(); }
@@ -82,6 +107,7 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
       busy = false; render();
       if (!disposed && pending?.state === 'sending' && enabled) timer = env.setTimeout(run, 5000);
     }
+    return committed;
   }
   async function setSource(id) {
     if (!enabled || !ready || busy || pending || disposed) return false;
@@ -93,11 +119,14 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
   }
   unlink.onclick = () => setSource();
   action.onclick = () => run(true);
-  return { node, setSource, canLink: () => ready && enabled && !busy && !pending && !box.value && !source, dispose() { disposed = true; env.clearTimeout(timer); }, enable(value) { enabled = value; render(); }, async restore() {
+  return { node, setSource, canLink: () => ready && enabled && !busy && !pending && !box.value && !source && !editor?.snapshot().attachmentCount,
+    dispose() { disposed = true; env.clearTimeout(timer); void editor?.dispose(); },
+    enable(value, supported) { enabled = value; canMedia = supported; render(); },
+    async restore() {
     try {
       const saved = await service.load();
       ready = true;
-      source = saved.linked_from; box.value = saved.draft; expanded = !!box.value || !!source;
+      source = saved.linked_from; box.value = saved.draft; savedImages = saved.resumedMedia?.attachments; expanded = !!box.value || !!source || !!savedImages;
       pending = saved.pending;
       refused = saved.refused ?? [];
       if (pending?.state === 'sending') void run();

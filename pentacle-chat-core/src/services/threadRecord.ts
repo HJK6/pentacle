@@ -5,7 +5,31 @@ type Identity = { readonly thread_id: string; readonly request_id: string };
 export type ClosedDecision = { readonly expected_revision: string } &
   ({readonly route: 'reopen' | 'new'; readonly destination_id?: never} |
    {readonly route: 'existing'; readonly destination_id: string});
-type Submission = Identity & { readonly input: string; readonly closed_decision?: ClosedDecision };
+type ThreadImage = {readonly key: string; readonly mime: string; readonly bytes?: number; readonly width?: number; readonly height?: number};
+export type ThreadMedia = {readonly attachments?: readonly ThreadImage[]; readonly voice?: {readonly duration_s: number}};
+
+export function threadMedia({attachments, voice}: ThreadMedia = {}): ThreadMedia {
+  if (voice !== undefined) {
+    const duration_s = voice?.duration_s;
+    if (attachments !== undefined || !Number.isFinite(duration_s) || duration_s < 0.001 || duration_s > 600)
+      throw new TypeError('Invalid voice message');
+    return {voice: Object.freeze({duration_s})};
+  }
+  if (attachments === undefined) return {};
+  if (!Array.isArray(attachments) || !attachments.length || attachments.length > 5) throw new TypeError('Invalid images');
+  return {attachments: Object.freeze(attachments.map(({key, mime, width, height, bytes}: ThreadImage) => {
+    if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) || !['image/jpeg', 'image/png'].includes(mime)
+      || [width, height, bytes].some(n => n !== undefined && (!Number.isSafeInteger(n) || n <= 0))
+      || (bytes !== undefined && bytes > 25 * 1024 * 1024)) throw new TypeError('Invalid image');
+    return Object.freeze({key, mime, ...(width && {width}), ...(height && {height}), ...(bytes && {bytes})});
+  }))};
+}
+
+export function acceptsThreadMedia(request: ThreadMedia, source?: {media_protocol?: string} | null) {
+  return (!request.attachments && !request.voice) || source?.media_protocol === 'thread_media_v1';
+}
+
+type Submission = Identity & ThreadMedia & { readonly input: string; readonly closed_decision?: ClosedDecision };
 type Receipt = { readonly state: 'saved' | 'answered' | 'dropped'; readonly dispatch_id: string; readonly destination_thread_id?: string };
 export type ThreadRecordResult = Receipt | { readonly state: 'unknown' };
 
@@ -38,10 +62,12 @@ export function matchesRecordTarget(show: ThreadShow | null, id: string, fresh: 
     : fresh && validDecision(decision, id) && closedRevision(show, id) === decision.expected_revision;
 }
 
-export function threadRecordAppend({thread_id, request_id, input, closed_decision}: Submission) {
-  if (!valid(thread_id) || !valid(request_id) || !valid(input)) throw new TypeError('Invalid thread submission');
+export function threadRecordAppend(request: Submission) {
+  const {thread_id, request_id, input, closed_decision} = request;
+  const media = threadMedia(request);
+  if (!valid(thread_id) || !valid(request_id) || !(valid(input) || (input === '' && media.attachments))) throw new TypeError('Invalid thread submission');
   if (closed_decision !== undefined && !validDecision(closed_decision, thread_id)) throw new TypeError('Invalid destination');
-  return {type: append, thread_id, request_id, input,
+  return {type: append, thread_id, request_id, input, ...media,
     ...(closed_decision ? {closed_decision: Object.freeze({...closed_decision})} : {})} as const;
 }
 
@@ -141,25 +167,27 @@ function sourceRef(id?: string): OpeningSource {
 }
 export type ThreadOpening = OpeningSource & {
   draft: string;
-  refused?: (OpeningSource & { request_id: string; input: string })[];
-  pending?: OpeningSource & { request_id: string; input: string; state: 'sending' | 'failed' };
+  resumedMedia?: ThreadMedia;
+  refused?: (OpeningSource & ThreadMedia & { request_id: string; input: string })[];
+  pending?: OpeningSource & ThreadMedia & { request_id: string; input: string; state: 'sending' | 'failed' };
 };
 export type OpeningChange = (previous: ThreadOpening) => ThreadOpening;
 export function validThreadOpening(value: unknown): value is ThreadOpening {
   const row = value as ThreadOpening;
   return typeof row?.draft === 'string' && validSource(row.linked_from) &&
-    (row.refused === undefined || (Array.isArray(row.refused) && row.refused.every(r => valid(r?.request_id) && valid(r.input) && validSource(r.linked_from)))) &&
+    (row.refused === undefined || (Array.isArray(row.refused) && row.refused.every(r => valid(r?.request_id) && (valid(r.input) || (r.input === '' && !!r.attachments?.length)) && validSource(r.linked_from)))) &&
     (row.pending === undefined ||
-    (valid(row.pending?.request_id) && valid(row.pending.input) && validSource(row.pending.linked_from) &&
+    (valid(row.pending?.request_id) && (valid(row.pending.input) || (row.pending.input === '' && !!row.pending.attachments?.length)) && validSource(row.pending.linked_from) &&
       (row.pending.state === 'sending' || row.pending.state === 'failed')));
 }
 
-function openingInput(request_id: string, input: string, source?: string) {
-  if (!valid(request_id) || !valid(input)) throw new TypeError('Invalid first message');
-  return {request_id, input, ...sourceRef(source)};
+function openingInput(request_id: string, input: string, source?: string, request?: ThreadMedia) {
+  const media = threadMedia(request);
+  if (!valid(request_id) || !(valid(input) || (input === '' && media.attachments))) throw new TypeError('Invalid first message');
+  return {request_id, input, ...sourceRef(source), ...media};
 }
-export function startMessage(request_id: string, input: string, source?: string) {
-  return {type: 'thread_ledger.thread.start.v2', ...openingInput(request_id, input, source)} as const;
+export function startMessage(request_id: string, input: string, source?: string, media?: ThreadMedia) {
+  return {type: 'thread_ledger.thread.start.v2', ...openingInput(request_id, input, source, media)} as const;
 }
 export function startLookup(original_request_id: string, request_id: string) {
   if (!valid(original_request_id) || !valid(request_id) || request_id === original_request_id)
@@ -175,7 +203,8 @@ export function openingRefusal(value: unknown, id: string) {
     || 'thread_id' in r || 'dispatch_id' in r || 'original_request_id' in r
     || typeof r.error_code !== 'string' || !['thread_append_v2_disabled', 'thread_disabled',
       'thread_message_too_large', 'thread_message_invalid', 'thread_title_invalid',
-      'thread_public_append_unauthorized', 'thread_ledger_unauthorized'].includes(r.error_code)) return null;
+      'thread_public_append_unauthorized', 'thread_ledger_unauthorized',
+      'thread_media_invalid', 'attachment_invalid', 'attachment_missing', 'attachment_fetch_failed'].includes(r.error_code)) return null;
   return {type: r.type, request_id: id, error_code: r.error_code};
 }
 
@@ -188,7 +217,10 @@ export function createThreadOpening(options: {
   const {update, nextId, online, transport} = options;
   const replayDue = createThreadReplayBackoff();
   const load = () => update(previous => previous);
-  const edit = (draft: string) => update(previous => ({...previous, draft}));
+  const edit = (draft: string, images?: ThreadMedia['attachments']) => update(({resumedMedia, ...previous}) => {
+    const attachments = images ?? resumedMedia?.attachments;
+    return {...previous, draft, ...(attachments?.length && {resumedMedia: threadMedia({attachments})})};
+  });
   const setSource = (id?: string) => update(({linked_from, ...previous}) => {
     if (previous.pending || (id && previous.draft && linked_from !== id)) throw new Error('First message changed');
     return {...previous, ...sourceRef(id)};
@@ -196,26 +228,26 @@ export function createThreadOpening(options: {
   const resume = (id: string) => update(previous => {
     const item = previous.refused?.find(r => r.request_id === id);
     if (!item || previous.draft || previous.pending || previous.linked_from) throw new Error('First message changed');
-    return {draft: item.input, ...sourceRef(item.linked_from), refused: previous.refused?.filter(r => r.request_id !== id)};
+    return {draft: item.input, ...((item.attachments || item.voice) && {resumedMedia: threadMedia(item)}), ...sourceRef(item.linked_from), refused: previous.refused?.filter(r => r.request_id !== id)};
   });
-  async function submit(input: string, retryId?: string, onConsumed?: (saved: ThreadOpening) => void, source?: string): Promise<{saved: ThreadOpening; threadId?: string}> {
+  async function submit(input: string, retryId?: string, onConsumed?: (saved: ThreadOpening) => void, source?: string, media?: ThreadMedia): Promise<{saved: ThreadOpening; threadId?: string}> {
     const request_id = retryId ?? nextId();
     const saved = await update(previous => {
-      const {draft, pending, linked_from, ...other} = previous;
+      const {draft, pending, linked_from, resumedMedia, ...other} = previous;
       if (retryId ? pending?.request_id !== retryId || pending.state !== 'failed' || pending.input !== input
-        : !!pending || draft !== input || linked_from !== source) throw new Error('First message changed');
+        : !!pending || (draft !== input && !media?.voice) || linked_from !== source) throw new Error('First message changed');
       const link = retryId ? pending?.linked_from : linked_from;
-      return {...other, draft: retryId ? draft : '', pending: {...openingInput(request_id, input, link),
+      return {...other, draft: retryId || media?.voice ? draft : '', pending: {...openingInput(request_id, input, link, retryId ? pending : media ?? (resumedMedia?.voice ? resumedMedia : undefined)),
         state: online() ? 'sending' : 'failed'}};
     });
     if (!retryId) onConsumed?.(saved);
     if (saved.pending?.state !== 'sending') return {saved};
-    return exchange(startMessage(request_id, input, saved.pending.linked_from), request_id);
+    return exchange(startMessage(request_id, input, saved.pending.linked_from, saved.pending), request_id);
   }
   async function check(original: string) {
     return exchange(startLookup(original, nextId()), original);
   }
-  async function exchange(frame: OpeningFrame, original: string): Promise<{saved: ThreadOpening; threadId?: string}> {
+  async function exchange(frame: OpeningFrame, original: string, replay = false): Promise<{saved: ThreadOpening; threadId?: string}> {
     const row = await transport(frame).catch(() => null) as Record<string, unknown> | null;
     if ('original_request_id' in frame && row?.type === frame.type + '.ok' &&
         row.request_id === frame.request_id && row.original_request_id === original &&
@@ -223,13 +255,14 @@ export function createThreadOpening(options: {
         online() && replayDue(original, true)) {
       const saved = await load();
       if (saved.pending?.state !== 'sending' || saved.pending.request_id !== original || !online()) return {saved};
-      return exchange(startMessage(original, saved.pending.input, saved.pending.linked_from), original);
+      return exchange(startMessage(original, saved.pending.input, saved.pending.linked_from, saved.pending), original, true);
     }
-    if ('input' in frame && openingRefusal(row, original)) {
+    // A rejected replay leaves the earlier attempt pending for receipt lookup.
+    if (!replay && 'input' in frame && openingRefusal(row, original)) {
       replayDue(original, false);
       const saved = await update(previous => {
         if (previous.pending?.request_id !== original) return previous;
-        const refused = [...(previous.refused ?? []), openingInput(original, frame.input, frame.linked_from)];
+        const refused = [...(previous.refused ?? []), openingInput(original, frame.input, frame.linked_from, frame)];
         return {draft: previous.draft, refused};
       });
       return {saved};

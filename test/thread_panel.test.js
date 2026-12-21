@@ -234,7 +234,7 @@ const threadId = wire.show.thread_id;
 const noLead = { ...wire.show, append_protocol: 'composite_v2', lead: null, lead_qualifies: false, append_target: null };
 
 async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(64), show = () => noLead,
-  reply = () => ({}), list = wire.list, select = true } = {}) {
+  reply = () => ({}), list = wire.list, select = true, media = {} } = {}) {
   const dom = new JSDOM('<div id="host"></div>'), env = dom.window, doc = env.document;
   const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
   env.setTimeout = fn => timers.push(fn);
@@ -254,7 +254,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
       if (channel === 'thread-scope:get') return Promise.resolve({ namespace });
       return rpc[channel.split(':')[1]]({ sender }, ...args);
     } }, {});
-  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc, env,
+  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc: {...cc, ...media}, env,
     boundary: createThreadShellBoundary({ readScope: cc.threadScopeGet }),
     openStore: async () => store, transcriptView: { renderTranscriptTimelineHtml: () => '' } });
   async function close() { await panel.destroy(); env.close(); }
@@ -770,7 +770,11 @@ test('a linked thread uses the same blank composer and leaves the source draft i
   page.input.value = 'Keep this draft';
   page.input.dispatchEvent(new page.doc.defaultView.Event('input'));
   await flush();
-  page.button('New linked thread').click(); await flush();
+  const link = page.doc.querySelector('.card-head button[aria-label="New linked thread"]');
+  assert.ok(link?.querySelector('svg'));
+  assert.equal(link.title, 'New linked thread');
+  assert.doesNotMatch(page.doc.querySelector('.card-head').textContent, /New (linked )?thread/i);
+  link.click(); await flush();
   const opening = page.doc.querySelector('[aria-label="First message"]');
   assert.equal(opening.value, '');
   assert.ok(page.button('Remove link'));
@@ -813,3 +817,310 @@ test('an explicit first send opens the returned conversation from the refreshed 
   assert.equal(page.doc.querySelector('.next-chat-title span')?.textContent, wire.show.title);
   assert.ok(page.doc.querySelector('.threads-detail [data-next-message]'));
 });
+
+const withMedia = () => ({ ...noLead, media_protocol: 'thread_media_v1' });
+test('a mounted V2 thread offers the same image picker and microphone as Chat', async t => {
+  const page = await recordPanel(t, { show: withMedia });
+  for (const selector of ['[data-next-attach]', '[data-next-mic]']) {
+    assert.equal(page.doc.querySelector(selector).hidden, false, selector);
+  }
+  assert.equal(page.calls(appendV2).length, 0);
+});
+
+const uploaded = { ok: true, blob_sha: 'a'.repeat(64) };
+const savedMedia = () => ({ state: 'saved', dispatch_id: 'saved-media' });
+const mediaList = { ...blankList, media_protocol: 'thread_media_v1' };
+async function pickPhoto(page) {
+  const env = page.doc.defaultView;
+  env.URL.createObjectURL = () => 'blob:local-only';
+  env.Image = class {
+    naturalWidth = 12; naturalHeight = 10;
+    set src(_) { queueMicrotask(() => this.onload()); }
+  };
+  const picker = page.doc.querySelector('[data-next-file-input]');
+  const photo = new env.File(['test'], 'picture.png', {type: 'image/png'});
+  Object.defineProperty(picker, 'files', {value: [photo], configurable: true});
+  picker.dispatchEvent(new env.Event('change'));
+  for (let i = 0; i < 30 && !page.doc.querySelector('[data-attachment-id]'); i++) await flush();
+  assert.ok(page.doc.querySelector('[data-attachment-id]'));
+}
+const savedImage = {key: uploaded.blob_sha, mime: 'image/png', width: 12, height: 10, bytes: 4};
+test('a photo-only send is scoped to the selected thread and stored without local preview data', async t => {
+  const page = await recordPanel(t, { show: withMedia, reply: savedMedia, media: {chatUploadBlob: async () => uploaded} });
+  await pickPhoto(page);
+  page.button('Send').click(); await flush();
+  const [frame] = page.calls(appendV2);
+  assert.equal(frame?.thread_id, threadId);
+  assert.equal(frame.input, '');
+  assert.deepEqual(frame.attachments, [savedImage]);
+  const [saved] = await page.box.records.list(threadId);
+  assert.equal(saved.intent.request_id, frame.request_id);
+  assert.deepEqual(saved.intent.attachments, [savedImage]);
+  assert.equal(page.doc.querySelector('[data-attachment-id]'), null);
+});
+
+test('opening offline saves the image in the original request and retries without uploading again', async t => {
+  const page = await openFirstMessage(t, {list: mediaList, media: {chatUploadBlob: async () => uploaded}});
+  Object.defineProperty(page.doc.defaultView.navigator, 'onLine', {value: false});
+  await pickPhoto(page);
+  page.button('Send').click(); await flush();
+  assert.equal(page.calls(startV2).length, 0);
+  await page.close();
+  const restored = await recordPanel(t, {store: page.store, list: mediaList, select: false, reply: savedMedia});
+  restored.button('Retry').click(); await flush();
+  const [frame] = restored.calls(startV2);
+  assert.deepEqual(frame?.attachments, [savedImage]);
+  assert.equal(frame.input, '');
+});
+
+test('media withdrawal at fresh show never sends the caption alone or loses the draft', async t => {
+  let available = true;
+  const page = await recordPanel(t, {show: () => available ? withMedia() : noLead,
+    media: {chatUploadBlob: async () => uploaded}});
+  await pickPhoto(page); available = false;
+  await page.send('Caption');
+  assert.equal(page.calls(appendV2).length, 0);
+  assert.equal(page.input.value, 'Caption');
+  assert.ok(page.doc.querySelector('[data-attachment-id]'));
+  assert.match(page.doc.body.textContent, /unavailable|could not save/i);
+});
+
+test('voice is transcribed into a single saved thread request and leaves subsequent typing alone', async t => {
+  let finish;
+  const page = await recordPanel(t, { show: withMedia, reply: savedMedia, media: {
+    chatUploadBlob: async () => uploaded,
+    chatTranscribeBlob: () => new Promise(resolve => { finish = resolve; }),
+  }});
+  const env = page.doc.defaultView;
+  env.isSecureContext = true;
+  env.navigator.mediaDevices = {getUserMedia: async () => ({getTracks: () => []})};
+  env.AudioContext = class {
+    async resume() {} async close() {}
+    createMediaStreamSource() { return {connect() {}, disconnect() {}}; }
+    createAnalyser() { return {getFloatTimeDomainData() {}, disconnect() {}}; }
+  };
+  env.MediaRecorder = class {
+    static isTypeSupported() { return true; }
+    start() {}
+    stop() { this.ondataavailable({data: new Blob(['audio'])}); this.onstop(); }
+  };
+  page.input.dispatchEvent(new env.Event('input')); await flush();
+  page.doc.querySelector('[data-next-mic]').click(); await flush();
+  page.doc.querySelector('[data-next-voice-send]').click(); await flush();
+  assert.equal(typeof finish, 'function', page.doc.body.textContent);
+  page.input.value = 'Keep this'; page.input.dispatchEvent(new env.Event('input'));
+  finish({ ok: true, text: 'Spoken words' }); await flush();
+  const calls = page.calls(appendV2);
+  assert.equal(calls.length, 1, page.doc.body.textContent);
+  assert.equal(calls[0].input, 'Spoken words');
+  assert.ok(calls[0].voice.duration_s >= 1);
+  const [saved] = await page.box.records.list(threadId);
+  assert.equal(saved.intent.request_id, calls[0].request_id);
+  assert.equal(page.input.value, 'Keep this');
+});
+
+test('a stale connection cannot upload the selected image using a replacement account', async t => {
+  let uploads = 0;
+  const page = await recordPanel(t, { show: withMedia, media: {
+    chatUploadBlob: async () => { uploads++; return uploaded; },
+  }});
+  await pickPhoto(page);
+  page.connectionState.epoch++;
+  page.button('Send').click(); await flush();
+  assert.equal(uploads, 0);
+  assert.equal(page.calls(appendV2).length, 0);
+});
+
+test('removing an image during upload cannot send the changed draft or the old photo', async t => {
+  let finish;
+  const page = await recordPanel(t, { show: withMedia, media: {
+    chatUploadBlob: () => new Promise(resolve => { finish = resolve; }),
+  }});
+  await pickPhoto(page);
+  await page.send('Caption');
+  page.doc.querySelector('[data-next-remove-attachment]').click();
+  finish(uploaded); await flush();
+  assert.equal(page.calls(appendV2).length, 0);
+  assert.equal(page.input.value, 'Caption');
+  assert.match(page.doc.body.textContent, /Draft changed/);
+});
+
+test('linked first send keeps the original source and image across a lost reply', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const list = { ...mediaList, threads: wire.list.threads };
+  const page = await recordPanel(t, {list, show: withMedia,
+    media: {chatUploadBlob: async () => uploaded},
+    reply: frame => {
+      if (frame.type === startV2) throw new Error('Lost response');
+      if (frame.type === startStatus) return {thread_id: undefined, state: 'unknown', original_request_id: frame.original_request_id};
+    }});
+  page.doc.querySelector('button[aria-label="New linked thread"]').click(); await flush();
+  await pickPhoto(page); page.button('Send').click(); await flush();
+  const [original] = page.calls(startV2);
+  assert.equal(original.linked_from, threadId);
+  assert.deepEqual(original.attachments, [savedImage]);
+  for (let i = 0; i < 3 && page.calls(startV2).length < 2; i++) {
+    now += 30000; page.button('Check status').click(); await flush();
+  }
+  assert.deepEqual(page.calls(startV2), [original, original]);
+});
+
+function pickDeferredPhoto(page, count = 1) {
+  const env = page.doc.defaultView;
+  const complete = [];
+  env.URL.createObjectURL = () => 'blob:proof-fixture';
+  env.URL.revokeObjectURL = () => {};
+  env.Image = class {
+    naturalWidth = 12;
+    naturalHeight = 10;
+    set src(_) { complete.push(() => this.onload()); }
+  };
+  const picker = page.doc.querySelector('[data-next-file-input]');
+  Object.defineProperty(picker, 'files', {value: Array.from({length: count}, (_, i) => new env.File([String(i)], `photo-${i}.png`, {type: 'image/png'})), configurable: true});
+  picker.dispatchEvent(new env.Event('change'));
+  return complete;
+}
+
+for (const mode of ['current', 'first']) {
+  test(`${mode} Send must await the selected photo decode`, async t => {
+    const data = { show: withMedia, list: mode === 'first' ? mediaList : wire.list, reply: savedMedia,
+      media: { chatUploadBlob: async () => uploaded } };
+    const page = await (mode === 'first' ? openFirstMessage(t, data) : recordPanel(t, data));
+    const input = mode === 'first' ? page.box : page.input;
+    const action = mode === 'first' ? startV2 : appendV2;
+    const env = page.doc.defaultView;
+    input.value = 'Photo caption';
+    input.dispatchEvent(new env.Event('input'));
+    await flush();
+    const complete = pickDeferredPhoto(page);
+    assert.equal(complete.length, 1);
+    page.button('Send').click();
+    input.dispatchEvent(new env.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+    await flush();
+    const whileDecoding = page.calls(action).map(frame => ({input: frame.input, attachments: frame.attachments?.length ?? 0}));
+    complete.shift()();
+    for (let i = 0; i < 25; i++) await flush();
+    assert.deepEqual(whileDecoding, [], 'Send during decode must never dispatch a caption without the selected image');
+  });
+}
+
+for (const mode of ['current', 'first']) {
+  test(`${mode} reopened and edited recovered draft keeps its other photo`, async t => {
+    let firstAttempt = true, uploads = 0;
+    const action = mode === 'first' ? startV2 : appendV2;
+    const data = { show: withMedia, list: mode === 'first' ? mediaList : wire.list,
+      media: { chatUploadBlob: async () => ({...uploaded, blob_sha: (++uploads % 2 ? 'a' : 'b').repeat(64)}) },
+      reply: frame => {
+        if (frame.type === action && firstAttempt) {
+          firstAttempt = false;
+          throw {type: action + '.error', request_id: frame.request_id, error_code: 'attachment_missing'};
+        }
+        return savedMedia();
+      } };
+    const page = await (mode === 'first' ? openFirstMessage(t, data) : recordPanel(t, data));
+    const input = mode === 'first' ? page.box : page.input;
+    input.value = 'Original caption';
+    input.dispatchEvent(new page.doc.defaultView.Event('input'));
+    const complete = pickDeferredPhoto(page, 2);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(complete.length, 1);
+      complete.shift()();
+      for (let j = 0; j < 25; j++) await flush();
+    }
+    assert.equal(page.doc.querySelectorAll('[data-next-remove-attachment]').length, 2);
+    page.button('Send').click(); await flush();
+    const original = page.calls(action)[0];
+    assert.equal(original.attachments.length, 2);
+    page.button('Resume').click(); await flush();
+    assert.equal(page.doc.querySelectorAll('[data-next-remove-attachment]').length, 2);
+    page.doc.querySelector('[data-next-remove-attachment]').click(); await flush();
+    assert.equal(page.doc.querySelectorAll('[data-next-remove-attachment]').length, 1);
+    await page.close();
+    const reopened = await recordPanel(t, {...data, store: page.store, select: mode === 'current'});
+    reopened.button('Send').click(); await flush();
+    const newAttempt = reopened.calls(action)[0];
+    assert.equal(newAttempt?.input, 'Original caption');
+    assert.equal(newAttempt?.attachments?.length, 1);
+    assert.notEqual(newAttempt?.request_id, original.request_id);
+    assert.equal(newAttempt?.attachments?.[0]?.key, original.attachments[1].key, 'Reopening must retain the remaining photo and never dispatch only the caption');
+  });
+}
+
+for (const mode of ['current', 'first']) {
+  test(`${mode} unavailable blob store gives a correlated refusal`, async t => {
+    const action = mode === 'first' ? startV2 : appendV2;
+    const data = { show: withMedia, list: mode === 'first' ? mediaList : wire.list,
+      media: { chatUploadBlob: async () => uploaded },
+      reply: frame => {
+        if (frame.type === action) throw {type: action + '.error', request_id: frame.request_id,
+          ...(mode === 'current' && {thread_id: threadId}), error_code: 'attachment_fetch_failed'};
+      } };
+    const page = await (mode === 'first' ? openFirstMessage(t, data) : recordPanel(t, data));
+    await pickPhoto(page);
+    page.button('Send').click(); await flush();
+    const frame = page.calls(action)[0];
+    assert.equal(frame.attachments.length, 1);
+    const refusal = !!page.button('Resume');
+    assert.equal(page.calls(action).length, 1);
+    assert.equal(refusal, true, 'A definitive media validation error must let the user resume the preserved draft');
+  });
+}
+
+for (const opening of [false, true]) {
+  for (const reopen of [false, true]) {
+    test(`${opening ? 'first' : 'current'} photo replay refusal preserves the original receipt ${reopen ? 'after reopen' : 'in place'}`, async t => {
+      let now = Date.now(), writes = 0, visible = false;
+      t.mock.method(Date, 'now', () => now);
+      const action = opening ? startV2 : appendV2;
+      const status = opening ? startStatus : lookupV2;
+      const data = {
+        show: withMedia, list: opening ? {...mediaList} : wire.list,
+        media: { chatUploadBlob: async () => uploaded },
+        reply(frame) {
+          if (frame.type === status) return { original_request_id: frame.original_request_id,
+            ...(visible ? { state: 'saved', dispatch_id: 'original-saved' }
+              : { state: 'unknown', ...(opening && { thread_id: undefined }) }) };
+          if (frame.type !== action) return;
+          if (++writes === 1) throw new Error('Lost response');
+          throw { type: action + '.error', request_id: frame.request_id, error_code: 'attachment_fetch_failed',
+            ...(!opening && { thread_id: threadId }) };
+        }
+      };
+      let page = await (opening ? openFirstMessage(t, data) : recordPanel(t, data));
+      const check = async () => {
+        if (!opening) return page.refresh();
+        page.button('Check status')?.click(); await flush();
+      };
+      await pickPhoto(page);
+      page.button('Send').click(); await flush();
+      const [sent] = page.calls(action);
+      assert.equal(sent.attachments.length, 1);
+      await check();
+      now += 5000;
+      await check();
+      assert.deepEqual(page.calls(action), [sent, sent]);
+      if (reopen) {
+        await page.close();
+        page = await recordPanel(t, { ...data, store: page.store, select: !opening });
+      }
+      const before = page.calls(status).length;
+      visible = true;
+      if (opening) data.list.threads = wire.list.threads;
+      await check();
+      assert.equal(page.button('Resume'), undefined);
+      assert.equal(page.button('Retry'), undefined);
+      assert.deepEqual(page.calls(status).slice(before).map(f => f.original_request_id), [sent.request_id]);
+      if (opening) {
+        assert.equal(page.button('Check status'), undefined);
+        assert.equal(page.doc.querySelector('.next-chat-title span')?.textContent, wire.show.title);
+        assert.equal(page.calls(appendV2).length, 0);
+      } else {
+        const rows = await page.box.records.list(threadId);
+        assert.deepEqual(rows.map(r => [r.intent.request_id, r.state, r.dispatchId]),
+          [[sent.request_id, 'saved', 'original-saved']]);
+      }
+      assert.equal(writes, 2);
+    });
+  }
+}

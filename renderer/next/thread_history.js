@@ -4,12 +4,13 @@ function renderThreadHistory(host, entries, transcriptView) {
   if (typeof transcriptView?.renderTranscriptTimelineHtml !== 'function') throw new Error('Thread history unavailable');
   const identity = entry => JSON.stringify(entry.identity);
   const transcriptItems = entries.map(entry => ({ id: identity(entry), timestamp: entry.happenedAt, timestampLabel: '',
+    attachments: entry.attachments, voice: entry.voice,
     label: entry.author || '', text: entry.text, kind: entry.kind === 'input' ? 'USER' : entry.kind === 'event' ? 'SYSTEM' : 'ASSIST_TEXT',
     tone: entry.kind === 'input' ? 'user' : entry.kind === 'event' ? 'system' : 'assistant', isUser: entry.kind === 'input',
     displayRule: entry.kind === 'input' ? 'bubble:user' : entry.kind === 'event' ? 'activity:thread-event' : 'bubble:assistant',
     eventCase: '', provider: '', source: '', threadAuthor: entry.author, threadSourcePointer: entry.pointer, threadRequestId: entry.requestId }));
   host.innerHTML = transcriptView.renderTranscriptTimelineHtml({ transcriptItems }, undefined,
-    { allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: false });
+    { pictureCards: true, allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: false });
   const metadata = new Map(entries.map(entry => [identity(entry), entry]));
   const requests = new Map();
   for (const entry of entries) {

@@ -2190,7 +2190,7 @@ class _RoutingStoreMixin:
             raise ValueError("assistant_scoped_actor_invalid")
         if not input_identity:
             raise ValueError("assistant_input_identity_required")
-        # Composite voice metadata is additive and does not alter input identity.
+        # Only thread-bound requests include the recording duration in identity.
         # The transcription route caps takes at ten minutes. Ordinary sends keep
         # their existing normalization contract.
         voice_meta = {}
@@ -2215,6 +2215,7 @@ class _RoutingStoreMixin:
         material = json.dumps({
             "body": body,
             "attachments": attachments,
+            **({"voice": voice_meta["voice"]} if (destination or open_thread) and voice_meta else {}),
             "reply_to_message_id": reply_to_message_id,
             "reply_to_question_id": reply_to_question_id,
         }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -2223,7 +2224,7 @@ class _RoutingStoreMixin:
             (stream_id + "\x00" + input_identity).encode("utf-8")
         ).hexdigest()[:32]
         if destination is not None or open_thread is not None:
-            if (direct_primary or desk_dispatch or scoped_credential_id or attachments or not operator_admission
+            if (direct_primary or desk_dispatch or scoped_credential_id or not operator_admission
                     or (destination is not None and open_thread is not None)):
                 raise ValueError("assistant_composite_invalid_destination")
         host, separator, session_name = stream_id.partition(":")
@@ -2311,6 +2312,8 @@ class _RoutingStoreMixin:
                 if destination is not None:
                     route_id = destination.route_id
                     admission_payload.update(destination.metadata())
+                    if (attachments or voice_meta) and admission_payload.get("admission_mode") != "thread_v2":
+                        raise ValueError("assistant_composite_invalid_destination")
                     destination.validate(conn, stream_id, input_request_id, actor_stream_id, body)
                 # Check before duplicate handling, which can add a rotated request receipt.
                 elif conn.execute("""

@@ -1,4 +1,5 @@
 'use strict';
+const { threadMedia } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 
 // Fixture-ready local outbox. The owner injects a freshly verified, non-secret
 // scope and browser-profile client ID; neither grants authority. The store must
@@ -50,10 +51,10 @@ function createThreadOutbox({ store, scope, clientId } = {}) {
     check();
     if (value == null) return { text: null, version: 0 };
     if (!value || typeof value.text !== 'string' || !Number.isSafeInteger(value.version) || value.version < 1) throw new Error('Stored thread draft is invalid');
-    return { text: value.text, version: value.version, ...(value.resumeId && {resumeId: value.resumeId}) };
+    return { text: value.text, version: value.version, ...threadMedia({ attachments: value.attachments }), ...(value.resumeId && {resumeId: value.resumeId}) };
   }
   async function readDraft(threadId) { return (await readDraftSnapshot(threadId)).text; }
-  async function saveDraft(threadId, text, resumeId) {
+  async function saveDraft(threadId, text, resumeId, images) {
     check(); const id = threadKey(threadId);
     if (typeof text !== 'string') throw new TypeError('Draft text must be a string');
     const result = await store.transact(async tx => {
@@ -61,7 +62,8 @@ function createThreadOutbox({ store, scope, clientId } = {}) {
       if (previous != null && (typeof previous.text !== 'string' || !Number.isSafeInteger(previous.version) || previous.version < 1)) throw new Error('Stored thread draft is invalid');
       const version = (previous?.version || 0) + 1;
       if (!Number.isSafeInteger(version)) throw new Error('Thread draft version exhausted');
-      await tx.put(key('draft', id), { text, version, ...(resumeId && {resumeId}) }); check(); return version;
+      await tx.put(key('draft', id), { text, version,
+        ...(images?.length && threadMedia({ attachments: images })), ...(resumeId && {resumeId}) }); check(); return version;
     });
     check(); return result;
   }

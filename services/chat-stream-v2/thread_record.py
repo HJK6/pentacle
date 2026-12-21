@@ -186,6 +186,9 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
     return identity
 
 
+MEDIA_PROTOCOL = "thread_media_v1"
+
+
 def advertise(conn, ledger, current, auth):
     try:
         operator(ledger, auth)
@@ -194,10 +197,11 @@ def advertise(conn, ledger, current, auth):
         if (current["state"] == "finished" and not current.get("merged_into")
                 and tags.setting(conn, tags.APPEND_V2) == "on" and tags.setting(conn, tags.EVOLUTION) == "on"):
             current["closed_protocol"] = PROTOCOL
+            current["media_protocol"] = MEDIA_PROTOCOL
         _appendable(conn, current)
     except ValueError:
         return
-    current.update(append_protocol=PROTOCOL, append_target=None)
+    current.update(append_protocol=PROTOCOL, append_target=None, media_protocol=MEDIA_PROTOCOL)
 
 
 @dataclass(frozen=True)
@@ -284,14 +288,53 @@ def text(value):
     return value
 
 
+async def submission(ledger, args, auth):
+    """Use Chat's uploaded image validation and transcribed voice format on every V2 entry."""
+    attachments, meta = [], None
+    if "attachments" in args or "voice" in args:
+        operator(ledger, auth)
+        invalid = ValueError("thread_media_invalid")
+        if "attachments" in args:
+            if "voice" in args or not args["attachments"]:
+                raise invalid
+            attachments = await ledger.server._validate_assistant_input_attachments(args["attachments"])
+        else:
+            voice = args["voice"]
+            if not isinstance(voice, dict) or set(voice) != {"duration_s"}:
+                raise invalid
+            seconds = voice["duration_s"]
+            if type(seconds) not in (int, float) or not 0.001 <= seconds <= 600:
+                raise invalid
+            meta = {"voice": {"duration_s": seconds}}
+    body = args.get("input")
+    if not attachments or body != "":
+        body = text(body)
+    return dict(body=body, attachments=attachments, meta=meta)
+
+
+def media(conn, saved):
+    """Called only after current audience and source checks on a full read."""
+    result = {}
+    images = json.loads(saved["attachments_json"])
+    if images:
+        result["attachments"] = images
+    else:
+        receipt = conn.execute(f"""SELECT meta_json FROM {tags.RECEIPT_TABLE}
+            WHERE to_stream_id=? AND request_id=?""", (saved["stream_id"], saved["input_request_id"])).fetchone()
+        voice = receipt and json.loads(receipt[0]).get("voice")
+        if voice:
+            result["voice"] = {"duration_s": voice["duration_s"]}
+    return result
+
+
 async def admit(ledger, args, auth):
     if "closed_decision" in args:
         import thread_closed
         return await thread_closed.admit(ledger, args, auth)
     actor = thread_direct.operator(auth)
-    identity, key = _fields(args, "input")
+    identity, key = _fields(args, "input", "attachments", "voice")
     destination = Destination(ledger, identity, key, auth)
-    record = await destination.save(actor, text(args.get("input")), auth)
+    record = await destination.save(actor, auth=auth, **await submission(ledger, args, auth))
     return {"thread_id": identity, "request_id": key, **_response(record)}
 
 
