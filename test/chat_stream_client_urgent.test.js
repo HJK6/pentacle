@@ -57,7 +57,7 @@ test('lower-level intentional urgency still reaches an agent, never a composite'
   assert.equal(h.sent[0].urgent, true); assert.equal('urgent' in h.sent[1], false);
 });
 
-test('only the switched assistant sends the Bart home capability with its original message ID', async t => {
+test('only the switched assistant sends the home capabilities with its original message ID', async t => {
   const h = harness(t);
   await h.send('assistant', {});
   for (const row of h.client._sessions) row.capabilities = { thread_home_v2: true, protected_home_v1: true };

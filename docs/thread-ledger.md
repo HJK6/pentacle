@@ -62,7 +62,7 @@ On unanswered inputs in the assistant's pass, tag corrections and
 while disabled. Already classified replies, retries and deferred filing can
 finish. Add `thread` back to read the retained history.
 
-### Bart home at the V2 switch
+### Assistant home at the V2 switch
 
 The first tab keeps the assistant composer and history. When the primary
 session advertises `thread_home_v2`, Web and Mobile add `thread_home_v2: true`

@@ -360,7 +360,8 @@ def configure(conn, ledger, value, args, actor):
 
                 if args.get("home_thread_id") != "new":
                     raise ValueError(AMBIGUOUS)
-                owner = registry.request(conn, stream, "thread.open", {"title": "Bart"}, actor, None)["thread_id"]
+                owner = registry.request(conn, stream, "thread.open", {"title": ledger.composite.config.title},
+                                         actor, None)["thread_id"]
         sources = set(plan["aliases"])
         if owner:
             sources.add(owner)
@@ -385,7 +386,7 @@ def admit(conn, ledger, stream, actor, key):
     if owner is None:
         if conn.execute("SELECT 1 FROM v2_threads WHERE stream_id=? AND request_id=?", (stream, key)).fetchone():
             raise ValueError("thread_request_conflict")
-        owner = registry.request(conn, stream, "thread.open", {"title": "Bart", "request_id": key},
+        owner = registry.request(conn, stream, "thread.open", {"title": ledger.composite.config.title, "request_id": key},
                                  actor, None)["thread_id"]
         conn.execute("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical) VALUES (?,?,1)",
                      (stream, owner))

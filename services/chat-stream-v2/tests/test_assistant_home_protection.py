@@ -41,7 +41,7 @@ async def seat(h, stream):
 
 @pytest.mark.parametrize("mobile_first", [False, True])
 @pytest.mark.parametrize("enforce", ["on", "off"])
-def test_bart_protected_home(tmp_path, monkeypatch, mobile_first, enforce):
+def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "home.db")))
 
@@ -62,7 +62,7 @@ def test_bart_protected_home(tmp_path, monkeypatch, mobile_first, enforce):
         h.composite.dispatch = deliver
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
         key = "home-input"
-        frame = dict(stream_id=COMPOSITE_CHAT, msg_id=key, message="Bart, what is next?")
+        frame = dict(stream_id=COMPOSITE_CHAT, msg_id=key, message="What is next?")
         async with clients(h, tmp_path) as devices:
             async with operator(h, devices[int(mobile_first)][1]) as writer:
                 legacy = await writer.rpc("send", request_id="stale", **frame)
@@ -165,7 +165,7 @@ def test_bart_protected_home(tmp_path, monkeypatch, mobile_first, enforce):
                                     if event.get("raw", {}).get("assistant_home")}
                 assert "publication:unrelated" in verified_updates
                 assert "publication:" + answer["request_id"] in verified_updates
-                ordinary = await peer.rpc("thread_ledger.thread.open", title="Bart", request_id="ordinary")
+                ordinary = await peer.rpc("thread_ledger.thread.open", title=h.composite.config.title, request_id="ordinary")
                 ordinary_id = ordinary["thread_id"]
                 for options in ({}, {"overview": True, "include_context": True}):
                     groups = (await peer.rpc("thread_ledger.thread.list", **options))["threads"]

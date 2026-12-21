@@ -122,7 +122,7 @@ def home_group(conn, ledger, stream, actor, key):
             return previous[0]
     if conn.execute("SELECT 1 FROM v2_threads WHERE stream_id=? AND request_id=?", (stream, key)).fetchone():
         raise ValueError(composite.CONFLICT)
-    return registry.request(conn, stream, "thread.open", {"title": "Bart", "request_id": key},
+    return registry.request(conn, stream, "thread.open", {"title": ledger.composite.config.title, "request_id": key},
                             actor, None)["thread_id"]
 
 

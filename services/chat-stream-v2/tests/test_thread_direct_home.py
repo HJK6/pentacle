@@ -1,5 +1,6 @@
 """The first tab talks to the bound desk across the writer switch."""
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import hashlib
 
 import pytest
@@ -39,6 +40,7 @@ def test_home_direct_answer_after_reopen(tmp_path, monkeypatch, mobile_first, en
 
     async def journey(h):
         h.composite.thread_ledger, _ = await prepare(h)
+        h.composite.env_config = h.composite.config = replace(h.composite.config, title="Planning Desk")
         await enable(h)
         await cutoff(h)
         await rpc(h, "setting.set", name="thread.first_reply_enforcement", value=enforce)
@@ -51,7 +53,7 @@ def test_home_direct_answer_after_reopen(tmp_path, monkeypatch, mobile_first, en
         h.composite.dispatch = deliver
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
         key = "home-input"
-        frame = dict(stream_id=COMPOSITE_CHAT, msg_id=key, message="Bart, what is next?")
+        frame = dict(stream_id=COMPOSITE_CHAT, msg_id=key, message="What is next?")
         async with clients(h, tmp_path) as devices:
             async with operator(h, devices[int(mobile_first)][1]) as writer:
                 legacy = await writer.rpc("send", request_id="stale", **frame)
@@ -69,6 +71,7 @@ def test_home_direct_answer_after_reopen(tmp_path, monkeypatch, mobile_first, en
             dispatch = route["dispatch_id"]
             group, = (await rpc(h, "thread.list"))["threads"]
             identity = group["thread_id"]
+            assert group["title"] == "Planning Desk"
             assert not group.get("lead")
 
             async def pending():
@@ -134,6 +137,6 @@ def test_home_direct_answer_after_reopen(tmp_path, monkeypatch, mobile_first, en
                 await enable(h)
                 assert (await peer.rpc("send", **follow_up)).get("receipt_id")
                 groups = (await peer.rpc("thread_ledger.thread.list"))["threads"]
-                assert [g["thread_id"] for g in groups] == [identity]
+                assert [(g["thread_id"], g["title"]) for g in groups] == [(identity, "Planning Desk")]
 
     _run(tmp_path, journey, front_desk=True)

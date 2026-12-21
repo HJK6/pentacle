@@ -1446,11 +1446,11 @@ test('under 600 px the Questions face takes the stage like Lanes and the seat sh
   assert.equal(reloaded.s.$('.questions-face').hidden, true);
 });
 
-test('Bart keeps the direct composer and draft across the Threads switch', async t => {
+test('the assistant keeps the direct composer and draft across the Threads switch', async t => {
   const s = openShell(t);
   await flush();
   const pane = '[data-pane=assistant]';
-  const input = draft(s, pane, 'Bart, what is next?');
+  const input = draft(s, pane, 'What is next?');
   s.rows[0].capabilities = { thread_home_v2: true };
   s.inventory();
   await flush();
@@ -1458,7 +1458,7 @@ test('Bart keeps the direct composer and draft across the Threads switch', async
   s.$(pane + ' [data-next-send]').click();
   await flush();
   assert.deepEqual(s.calls.filter(call => call[0] === 'send').map(call => call.slice(1, 3)),
-    [['fixture:assistant', 'Bart, what is next?']]);
+    [['fixture:assistant', 'What is next?']]);
 });
 
 test('Threads opens a chat pane, sends in its own scope and survives other menus and full screen', async t => {
