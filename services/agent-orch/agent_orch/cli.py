@@ -312,8 +312,8 @@ def _ttl_arg(value: str) -> int:
 
 
 def _thread_id_arg(value: str) -> str:
-    if not re.fullmatch(r"thr-[0-9a-f]{32}", value):
-        raise argparse.ArgumentTypeError("expected a thread ID (thr- and 32 lowercase hex digits)")
+    if value != "new" and not re.fullmatch(r"thr-[0-9a-f]{32}", value):
+        raise argparse.ArgumentTypeError("expected a thread ID (thr- and 32 lowercase hex digits) or new")
     return value
 
 
@@ -3704,6 +3704,8 @@ def _asset_publish_payload_from_args(
         "tags": normalize_tags(getattr(args, "tags", None)),
     }
     asset_id = getattr(args, "asset_id", None)
+    if thread_id == "new" and not asset_id:
+        raise ValueError("a one-off report requires --asset-id")
     if asset_id:
         payload["asset_id"] = str(asset_id)
     spec_id = getattr(args, "spec_id", None)
@@ -7471,7 +7473,7 @@ def build_parser() -> argparse.ArgumentParser:
     prompt_ask_parser.add_argument("--body", required=True)
     prompt_ask_parser.add_argument("--context")
     prompt_ask_parser.add_argument("--question-id")
-    prompt_ask_parser.add_argument("--thread-id", type=_thread_id_arg, help="Bind this question to the public thread you lead")
+    prompt_ask_parser.add_argument("--thread-id", type=_thread_id_arg, help="Public thread ID, or new for a one-off desk question")
     prompt_ask_parser.add_argument("--spec-id", type=_spec_id_arg)
     prompt_ask_parser.add_argument("--from", dest="from_stream_id")
     prompt_ask_parser.add_argument("--provider")
@@ -7671,7 +7673,7 @@ def build_parser() -> argparse.ArgumentParser:
     asset_parser.add_argument("--session")
     asset_parser.add_argument("--spec-id", type=_spec_id_arg)
     asset_parser.add_argument("--asset-id")
-    asset_parser.add_argument("--thread-id", type=_thread_id_arg, help="Bind a published report to the public thread you lead")
+    asset_parser.add_argument("--thread-id", type=_thread_id_arg, help="Public thread ID, or new with --asset-id for a one-off desk report")
     asset_parser.add_argument("--unresolved", action="store_true")
     asset_parser.add_argument("--note")
     asset_parser.add_argument("--text")

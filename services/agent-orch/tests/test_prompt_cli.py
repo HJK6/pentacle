@@ -266,10 +266,10 @@ def test_prompt_ask_prints_fallback_json_and_inline_block(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("outcome", ["ok", "refused", "offline"])
-def test_thread_question_reaches_rpc_without_an_unbound_fallback(monkeypatch, capsys, outcome):
+@pytest.mark.parametrize("thread", ["thr-" + "a" * 32, "new"])
+def test_thread_question_reaches_rpc_without_an_unbound_fallback(monkeypatch, capsys, outcome, thread):
     from agent_orch import wsclient
 
-    thread = "thr-" + "a" * 32
     producer = "hostb:codex-a"
     monkeypatch.setenv("PENTACLE_STREAM_ID", producer)
     monkeypatch.setattr(cli, "load_config", lambda: object())

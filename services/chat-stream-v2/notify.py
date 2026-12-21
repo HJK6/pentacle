@@ -1250,7 +1250,6 @@ class Notify:
             if (private or goal_question or assistant_proxy or _is_secret_envelope(envelope)
                     or self._sessions is None):
                 return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
-            await thread_assets.admit(self.thread_ledger, msg["thread_id"], auth, producer)
         if private and not await self._private_question_allowed({"producer_stream_id": producer}, auth, admitting=True):
             return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
         # Private question cards use the direct owner audience, never a
@@ -1314,7 +1313,13 @@ class Notify:
         if "thread_id" in msg:
             if generation != auth.get("session_generation"):
                 return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
-            frozen["origin_thread_id"] = msg["thread_id"]
+            report = _card_report(envelope)
+            if report and msg["thread_id"] == "new":
+                raise ValueError("report_thread_mismatch")
+            frozen["origin_thread_id"], _ = await thread_assets.admit(
+                self.thread_ledger, msg["thread_id"], auth, producer,
+                kind="report" if report else "question", key=report["asset_id"] if report else question_id,
+                title=envelope["title"])
         if goal_question:
             async with self._goal_question_input:
                 if not await self._is_bound_front_desk(auth):

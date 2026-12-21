@@ -257,10 +257,10 @@ def test_asset_cli_over_cap_surfaces_stable_code(monkeypatch, tmp_path, capsys):
     assert "asset_body_too_large" in captured.err
 
 
-def test_bound_report_preserves_author_and_thread_to_rpc(monkeypatch, tmp_path):
+@pytest.mark.parametrize("thread", ["thr-" + "a" * 32, "new"])
+def test_bound_report_preserves_author_and_thread_to_rpc(monkeypatch, tmp_path, thread):
     from agent_orch import wsclient
 
-    thread = "thr-" + "a" * 32
     calls = []
 
     async def rpc(config, payload, **kwargs):
@@ -272,7 +272,7 @@ def test_bound_report_preserves_author_and_thread_to_rpc(monkeypatch, tmp_path):
     monkeypatch.setattr(wsclient, "_one_shot_rpc", rpc)
     parser = cli.build_parser()
     publish = ["asset", "publish", "--title", "Review", "--type", "report",
-               "--content-file", str(_report_file(tmp_path)), "--thread-id", thread]
+               "--content-file", str(_report_file(tmp_path)), "--thread-id", thread, "--asset-id", "review"]
     assert cli.asset(parser.parse_args(publish)) == 0
     payload, sender = calls[0]
     assert sender == payload["producer"] == payload["stream_id"] == "hostb:codex-a"

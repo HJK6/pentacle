@@ -543,9 +543,12 @@ class Assets:
             if (principal or fields["content_type"] != "report" or fields["producer"] != stream_id
                     or msg.get("from_stream_id", stream_id) != stream_id):
                 raise ValueError("asset_unauthorized")
-            generation = await thread_assets.admit(getattr(self.notify, "thread_ledger", None),
-                                                    msg["thread_id"], auth, stream_id)
-            fields.update(origin_thread_id=msg["thread_id"], author_generation=generation)
+            if msg["thread_id"] == "new":
+                fields["body"] = validate_asset_payload("report", fields["body"])
+            origin, generation = await thread_assets.admit(
+                getattr(self.notify, "thread_ledger", None), msg["thread_id"], auth, stream_id,
+                kind="report", key=fields["asset_id"], title=fields["title"])
+            fields.update(origin_thread_id=origin, author_generation=generation)
         # Check and write in ONE call on the store's single worker thread, so no
         # other publish can interleave between the ownership check and the write.
         record, unchanged = await self._run(self._publish_checked, producer, principal, fields, msg)
@@ -635,6 +638,10 @@ class Assets:
             or any(record.get("producer") == producer.stream_id for record in same_spec)
         ):
             raise ValueError("asset_unauthorized")
+        if msg.get("thread_id") == "new" and target:
+            if all(target.get(key) == value for key, value in fields.items()):
+                return target, True
+            raise InvalidAsset("one-off report ID already used")
         return self._store.publish_asset(**fields), False
 
     async def _asset_health(self, msg: dict, request_id: str) -> dict:

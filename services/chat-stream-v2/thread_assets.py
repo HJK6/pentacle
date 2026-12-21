@@ -4,6 +4,7 @@ import json
 
 import thread_direct
 import thread_leads as leads
+import thread_public_append
 import thread_registry as registry
 import thread_tags as tags
 import thread_work
@@ -40,7 +41,35 @@ def _handler(conn, identity):
     return None
 
 
-async def admit(ledger, origin, auth, publisher):
+def _one_off(conn, ledger, actor, generation, kind, key, title, origin):
+    """A failed second-store write can resume the same desk opening by item ID."""
+    if not key:
+        raise ValueError("thread_asset_id_required")
+    stream = ledger.composite_stream
+    request = "control:" + json.dumps([kind, actor, key], separators=(",", ":"))
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        prior = conn.execute("""SELECT t.thread_id, o.actor, o.actor_generation
+            FROM v2_threads t LEFT JOIN v2_thread_public_origins o USING(thread_id)
+            WHERE t.stream_id=? AND t.request_id=?""", (stream, request)).fetchone()
+        if prior:
+            identity = prior["thread_id"]
+            if (origin not in ("new", identity) or (prior["actor"], prior["actor_generation"]) != (actor, generation)
+                    or _public(conn, ledger, identity) != identity):
+                raise ValueError(DENIED)
+            current = registry.request(conn, stream, "thread.show", {"thread_id": identity}, actor, generation)
+            if current["state"] != "open":
+                raise ValueError(DENIED)
+            return identity
+        if origin != "new":
+            raise ValueError(DENIED)
+        result = registry.request(conn, stream, "thread.open", {"title": title, "request_id": request},
+                                  actor, generation)
+        thread_public_append.record_public_open(conn, stream, result["thread_id"], actor, generation)
+        return result["thread_id"]
+
+
+async def admit(ledger, origin, auth, publisher, *, kind, key, title):
     """Run inside the producer lifecycle lock shared with lead.set/clear."""
     if not ledger or not ledger.available or auth.get("token_verified") is not True:
         raise ValueError(DENIED)
@@ -50,10 +79,14 @@ async def admit(ledger, origin, auth, publisher):
         if tags.setting(conn, tags.ASSET_WRITES) != "on":
             raise ValueError("thread_assets_disabled")
         role, actor, generation = ledger._authorize(conn, "thread.show", auth)
-        if (role != "seat" or actor != publisher or _public(conn, ledger, origin) != origin
+        if actor != publisher:
+            raise ValueError(DENIED)
+        if role == "desk":
+            return _one_off(conn, ledger, actor, generation, kind, key, title, origin), generation
+        if (role != "seat" or _public(conn, ledger, origin) != origin
                 or _handler(conn, origin) != {"stream_id": actor, "generation": generation}):
             raise ValueError(DENIED)
-        return generation
+        return origin, generation
 
     return await ledger.write(check)
 
