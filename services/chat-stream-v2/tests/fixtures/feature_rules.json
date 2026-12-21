@@ -314,6 +314,7 @@
   "store_routing:_RoutingStoreMixin.list_assistant_composite_open_lanes": "feature_write",
   "store_routing:_RoutingStoreMixin.list_assistant_composite_unresolved": "feature_write",
   "store_routing:_RoutingStoreMixin.list_outbound_notice_ids": "feature_write",
+  "store_routing:_RoutingStoreMixin.pending_assistant_home_answers": "feature_write",
   "store_routing:_RoutingStoreMixin.mark_routing_integrity_notified": "feature_write",
   "store_routing:_RoutingStoreMixin.preflight_assistant_composite_question_operation": "feature_write",
   "store_routing:_RoutingStoreMixin.recover_assistant_composite_routes": "feature_write",

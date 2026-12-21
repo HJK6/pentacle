@@ -1,14 +1,15 @@
 """The primary assistant stays on its direct route across the writer switch."""
 import asyncio
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, nullcontext, suppress
 import hashlib
 import json
+import threading
 
 import pytest
 from websockets.exceptions import ConnectionClosed
 
 import test_send_semantics
-from store import Store, STREAM_TOKEN_HASH_VERSION
+from store import FeatureReadTimeout, Store, STREAM_TOKEN_HASH_VERSION
 from smoke.test_connection_logging_socket import _connection
 from store_routing import _open_direct_dispatches_conn
 import thread_home
@@ -896,6 +897,71 @@ def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeyp
                 assert source["report_submit_id"] == submitted["submit_id"]
                 assert calls == [(SEAT_A, "opening"), (SEAT_B, source["message_id"])]
                 assert await h.queue.drain_once(force=True) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_pending_answer_lookup_preserves_route_wake_with_stalled_reader(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "wake.db")))
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        await enable(h)
+        await cutoff(h)
+        assert (await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on"))["value"] == "on"
+        h.composite.home_question_recover = h.server._recover_assistant_home_question
+        delivered = []
+
+        async def dispatch(route):
+            delivered.append((route["route_target"], route["input_identity"]))
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = dispatch
+        reader_held = threading.Event()
+        reader_release = threading.Event()
+        lookup_started = asyncio.Event()
+        lookup_release = asyncio.Event()
+        pending = h.store.pending_assistant_home_answers
+
+        async def observe_lookup(stream_id):
+            lookup_started.set()
+            await lookup_release.wait()
+            return await pending(stream_id)
+
+        def hold_reader(_conn):
+            reader_held.set()
+            if not reader_release.wait(10):
+                raise AssertionError("fixture did not release its feature reader")
+
+        monkeypatch.setattr(h.store, "pending_assistant_home_answers", observe_lookup)
+        async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as peer:
+            with monkeypatch.context() as patch:
+                patch.setattr(h.composite, "_wake_worker", lambda: None)
+                receipt = await peer.rpc("send", stream_id=COMPOSITE_CHAT, thread_home_v2=True,
+                                         msg_id="reader-wake", message="Example queued message")
+                assert receipt.get("receipt_id"), receipt
+            assert (await input_row(h, "reader-wake"))["routing_state"] == "queued"
+            blocker = asyncio.create_task(h.store.read_feature(hold_reader))
+            try:
+                assert await asyncio.to_thread(reader_held.wait, 2)
+                h.composite.wake_route_worker()
+                worker = h.composite._worker
+                await asyncio.wait_for(lookup_started.wait(), 2)
+                h.composite.wake_route_worker()
+                assert h.composite._worker_rewake is True
+                lookup_release.set()
+                outcome = await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), 7)
+            finally:
+                lookup_release.set()
+                reader_release.set()
+                with suppress(FeatureReadTimeout):
+                    await blocker
+            assert await h.store.read_feature(lambda conn: conn.execute("SELECT 1").fetchone()[0]) == 1
+            row = await input_row(h, "reader-wake")
+            assert delivered == [(SEAT_A, "reader-wake")], (outcome, row["routing_state"])
+            assert outcome == [None]
+            assert h.composite._worker is worker
 
     _run(tmp_path, journey, front_desk=True)
 
