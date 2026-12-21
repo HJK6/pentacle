@@ -2374,6 +2374,12 @@ class _RoutingStoreMixin:
                 if home_question_answer:
                     if "home_thread_id" not in admission_payload or not reply_to_question_id:
                         raise ValueError("assistant_home_question_unverified")
+                    if conn.execute("""SELECT 1 FROM v2_assistant_composite_routes WHERE stream_id=? AND reply_to_question_id=?
+                        AND (json_extract(route_json,'$.home_question_answer_pending')=1
+                             OR json_extract(route_json,'$.home_question_answer')=1) LIMIT 1""",
+                                    (stream_id, reply_to_question_id)).fetchone():
+                        raise ValueError("assistant_home_question_answer_pending")
+                    admission_payload["home_question_answer"] = True
                     admission_payload["home_question_answer_pending"] = True
                 if direct_primary:
                     if direct_binding is not None:

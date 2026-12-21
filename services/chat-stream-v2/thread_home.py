@@ -318,6 +318,41 @@ def _versioned_plan(plan):
     return plan | {"revision": sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()}
 
 
+def _specialist_reservation_state(reservation, questions, reports):
+    if reservation["committed"]:
+        return "committed"
+    if reservation["kind"] == "question":
+        if questions is None:
+            return "unresolved"
+        source = questions.execute("""SELECT origin_thread_id,producer_stream_id,producer_session_generation
+            FROM agent_questions WHERE question_id=?""", (reservation["item_id"],)).fetchone()
+    else:
+        if reports is None:
+            return "unresolved"
+        source = reports.execute("""SELECT origin_thread_id,stream_id,author_generation
+            FROM assets WHERE stream_id=? AND asset_id=?""",
+                                 (reservation["publisher"], reservation["item_id"])).fetchone()
+    if source is None:
+        return "absent"
+    expected = reservation["thread_id"], reservation["publisher"], reservation["generation"]
+    return "committed" if tuple(source) == expected else "unresolved"
+
+
+def _settle_specialist_reservations(conn, stream, inventory):
+    pending = [row for row in inventory if row[0] == "reservation" and not row[-2]]
+    if any(row[-1] == "unresolved" for row in pending):
+        return False
+    for _, item_id, source, kind, publisher, generation, _, _, state in pending:
+        match = "WHERE kind=? AND item_id=? AND publisher=? AND generation=? AND thread_id=? AND committed=0"
+        args = (kind, item_id, publisher, generation, source)
+        if state == "committed":
+            conn.execute("UPDATE v2_assistant_home_specialist_writes SET committed=1 " + match, args)
+            mark_used(conn, stream)
+        else:
+            conn.execute("DELETE FROM v2_assistant_home_specialist_writes " + match, args)
+    return True
+
+
 def _specialist_inventory(conn, ledger, sources, aliases, external):
     """Version the authoritative rows even when the filing worker has not tagged them."""
     import thread_work
@@ -338,10 +373,9 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
             WHERE subject_kind IN ('question','answer') AND subject_stream='' AND target_kind='thread'
             AND target_id IN (SELECT value FROM json_each(?)) ORDER BY subject_id,target_id""", (source_ids,)):
         tagged_questions.setdefault(row[0], set()).add(row[1])
-    items = [("reservation", row["item_id"], row["thread_id"], row["kind"], row["publisher"],
-              row["generation"], row["binding_revision"], row["committed"])
-             for row in conn.execute("""SELECT * FROM v2_assistant_home_specialist_writes
-                 WHERE thread_id IN (SELECT value FROM json_each(?)) ORDER BY kind,publisher,item_id""", (identities,))]
+    reservations = conn.execute("""SELECT * FROM v2_assistant_home_specialist_writes
+        WHERE thread_id IN (SELECT value FROM json_each(?)) ORDER BY kind,publisher,item_id""", (identities,)).fetchall()
+    items = []
     writing = external is not None
     try:
         with ExitStack() as readers:
@@ -390,6 +424,9 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
                         FROM report_submits WHERE origin IN (SELECT value FROM json_each(?)) ORDER BY submit_id""",
                                            (identities,)):
                     items.append(("report_submit", row["submit_id"], row["origin"], row["delivery"]))
+            items.extend(("reservation", row["item_id"], row["thread_id"], row["kind"], row["publisher"],
+                          row["generation"], row["binding_revision"], row["committed"],
+                          _specialist_reservation_state(row, questions, reports)) for row in reservations)
     except (OSError, sqlite3.Error) as exc:
         raise ValueError(AMBIGUOUS) from exc
     return items
@@ -520,9 +557,21 @@ def configure(conn, ledger, value, args, actor, external):
         raise ValueError("assistant_home_unavailable")
     prior = _binding(conn, stream)
     if value == "on" and prior and tags.setting(conn, tags.PROTECTED_HOME) == "paused":
-        if args.get("home_revision") != census(conn, ledger, external=external)["revision"]:
+        plan = census(conn, ledger, external=external)
+        if (args.get("home_revision") != plan["revision"]
+                or not _settle_specialist_reservations(conn, stream, plan["specialist_records"])):
             raise ValueError(AMBIGUOUS)
     if value == "off" and prior:
+        owner = prior["thread_id"]
+        if conn.execute("""SELECT 1 FROM v2_assistant_home_specialist_writes
+            WHERE thread_id=? AND committed=0 LIMIT 1""", (owner,)).fetchone():
+            try:
+                inventory = _specialist_inventory(conn, ledger, {owner}, {owner}, external)
+            except ValueError:
+                return "paused"
+            if not _settle_specialist_reservations(conn, stream, inventory):
+                return "paused"
+            prior = _binding(conn, stream)
         if prior["used"]:
             return "paused"
         conn.execute("DELETE FROM v2_assistant_home_threads WHERE stream_id=?", (stream,))

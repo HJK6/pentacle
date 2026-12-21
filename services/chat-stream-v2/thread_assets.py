@@ -32,9 +32,11 @@ async def finish_admission(ledger, record, kind):
 
     def finish(conn):
         with conn:
-            conn.execute("""UPDATE v2_assistant_home_specialist_writes SET committed=1
-                WHERE kind=? AND item_id=? AND publisher=? AND generation=? AND thread_id=?""",
-                         (kind, key, publisher, generation, record["origin_thread_id"]))
+            confirmed = conn.execute("""UPDATE v2_assistant_home_specialist_writes SET committed=1
+                WHERE kind=? AND item_id=? AND publisher=? AND generation=? AND thread_id=? AND committed=0""",
+                                     (kind, key, publisher, generation, record["origin_thread_id"])).rowcount
+            if confirmed:
+                thread_home.mark_used(conn, ledger.composite_stream)
 
     await ledger.write(finish, settle_on_cancel=True)
 
@@ -137,7 +139,6 @@ async def admit(ledger, origin, auth, publisher, *, kind, key, title, question_k
                     WHERE kind=? AND item_id=? AND publisher=?""", (source_kind, source_key, actor)).fetchone()
                 if tuple(reserved) != (origin, generation):
                     raise ValueError(DENIED)
-                thread_home.mark_used(conn, ledger.composite_stream)
             return origin, generation
         if role == "desk":
             return _one_off(conn, ledger, actor, generation, kind, key, title, origin), generation

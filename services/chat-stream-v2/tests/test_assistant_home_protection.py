@@ -528,6 +528,11 @@ def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkey
                 first = await phone.rpc("send", **response, request_id="send-answer")
                 assert first.get("receipt_id"), first
                 assert calls == [(SEAT_A, "opening")]
+                if interruption == "before_specialist":
+                    competing = await web.rpc("send", **dict(response, msg_id="different-answer", message="Another reply"),
+                                              request_id="competing-answer")
+                    assert competing.get("error_code") == "assistant_home_question_answer_pending", competing
+                    assert await input_row(h, "different-answer") is None
                 h.composite.question_answer = h.server._assistant_question_answer
                 await h.composite.recover()
                 await h.composite._run_worker()
@@ -607,8 +612,8 @@ def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tm
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("pause_first", [False, True])
-def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeypatch, pause_first):
+@pytest.mark.parametrize("mode", ["active", "paused", "concurrent", "competing_reply"])
+def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeypatch, mode):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PENTACLE_REPORT_SCHEMA_2", "1")
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "home-report.db")))
@@ -652,19 +657,92 @@ def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeyp
                     "payload": {"thread_id": origin, "envelope": question["envelope"], "actions": question["actions"]},
                 })
                 assert offered["type"] == "prompt.ask.ok", offered
-                await h.move_to_b()
+                if mode != "concurrent":
+                    await h.move_to_b()
                 target = {"stream_id": SEAT_A, "asset_id": "home-review", "expected_revision": 1}
                 accepted = await web.rpc("asset.section.accept", **target, section_id="pool", accepted=True)
                 assert accepted["type"] == "asset.section.accept.ok", accepted
-                if pause_first:
+                if mode == "competing_reply":
+                    async def interrupt_answer(*args):
+                        return {"ok": False}
+
+                    h.composite.home_question_state = h.server._assistant_home_question_state
+                    h.composite.question_answer = interrupt_answer
+                    earlier = await web.rpc("send", stream_id=COMPOSITE_CHAT, thread_home_v2=True,
+                                            msg_id="original-report-question-reply", reply_to_question_id=question_id,
+                                            message="Example original report reply")
+                    assert earlier.get("receipt_id"), earlier
+                if mode == "paused":
                     paused = await web.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="off")
                     assert paused["value"] == "paused"
                 submission = dict(target, question_id=question_id, submit_id="home-review-receipt")
-                submitted = await phone.rpc("asset.review.submit", **submission)
+                if mode == "concurrent":
+                    submitting = asyncio.Event()
+                    publish_owner = asyncio.Event()
+                    rebind_started = asyncio.Event()
+                    release = asyncio.Event()
+                    original_intake = h.composite.accept_input
+                    original_fence = thread_assets.admission_fence
+
+                    async def defer_review_delivery(*args, **kwargs):
+                        submitting.set()
+                        await release.wait()
+                        return await original_intake(*args, **kwargs)
+
+                    @asynccontextmanager
+                    async def observe_publish(ledger):
+                        async with original_fence(ledger):
+                            publish_owner.set()
+                            yield
+
+                    async def replace_desk():
+                        async with h.composite._binding_lock:
+                            rebind_started.set()
+                            await h.move_to_b()
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(h.composite, "accept_input", defer_review_delivery)
+                        patch.setattr(thread_assets, "admission_fence", observe_publish)
+                        submit_task = asyncio.create_task(phone.rpc("asset.review.submit", **submission))
+                        owned = [submit_task]
+                        try:
+                            await asyncio.wait_for(submitting.wait(), timeout=5)
+                            publish_task = asyncio.create_task(assets.asset({"type": "asset.publish", "stream_id": SEAT_A,
+                                "asset_id": "concurrent-review", "title": "Independent report", "content_type": "report",
+                                "body": json.dumps(report_document("pool")), "thread_id": origin, "_auth_context": auth}))
+                            owned.append(publish_task)
+                            await asyncio.wait_for(publish_owner.wait(), timeout=5)
+                            rebind_task = asyncio.create_task(replace_desk())
+                            owned.append(rebind_task)
+                            await asyncio.wait_for(rebind_started.wait(), timeout=5)
+                            release.set()
+                            done, pending = await asyncio.wait(owned, timeout=2)
+                            assert not pending, "Submit, report publish and desk rebind did not settle"
+                            submitted = submit_task.result()
+                            assert publish_task.result()["type"] == "asset.publish.ok"
+                        finally:
+                            release.set()
+                            for task in owned:
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(*owned, return_exceptions=True)
+                else:
+                    submitted = await phone.rpc("asset.review.submit", **submission)
                 assert submitted["type"] == "asset.review.submit.ok", submitted
                 assert submitted["outcome"] == "accept"
                 assert submitted["delivery_status"] == "pending"
-                if pause_first:
+                if mode == "competing_reply":
+                    await assets.recover_submits(bound_only=True)
+                    await h.composite._run_worker()
+                    accepted_reply = await input_row(h, "original-report-question-reply")
+                    assert json.loads(accepted_reply["route_json"])["home_question_answer_pending"] is True
+                    assert calls == [(SEAT_A, "opening")]
+                    retried = await web.rpc("asset.review.submit", **submission)
+                    assert retried["submit_id"] == submitted["submit_id"]
+                    assert retried["delivery_status"] == "pending"
+                    assert await h.queue.drain_once(force=True) == 0
+                    return
+                if mode == "paused":
                     await h.composite._run_worker()
                     assert calls == [(SEAT_A, "opening")]
                     census = await web.rpc("thread_ledger." + thread_home.CENSUS)
@@ -683,5 +761,63 @@ def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeyp
                 assert source["report_submit_id"] == submitted["submit_id"]
                 assert calls == [(SEAT_A, "opening"), (SEAT_B, source["message_id"])]
                 assert await h.queue.drain_once(force=True) == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("commits", [False, True])
+def test_interrupted_specialist_reservation_reconciles_original_effect(tmp_path, monkeypatch, commits):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "reservation.db")))
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        h.ledger.questions_path = str(tmp_path / "notifications.db")
+        await enable(h)
+        await cutoff(h)
+        await rpc(h, "setting.set", name=thread_tags.ASSET_WRITES, value="on")
+        async with services(h, tmp_path) as (notify, _), clients(h, tmp_path) as devices:
+            async with operator(h, devices[0][1]) as peer:
+                saved = await peer.rpc("send", stream_id=COMPOSITE_CHAT, msg_id="previous-home-input",
+                                       thread_home_v2=True, message="Example earlier input")
+                assert saved.get("receipt_id"), saved
+                row = await input_row(h, "previous-home-input")
+                identity = json.loads(row["route_json"])["home_thread_id"]
+                setting = {"name": thread_tags.PROTECTED_HOME}
+                assert (await peer.rpc("thread_ledger.setting.set", **setting, value="on"))["value"] == "on"
+                call = notify._db.call
+
+                async def interrupt(method, *args, **kwargs):
+                    if method == "create_agent_question":
+                        if commits:
+                            await call(method, *args, **kwargs)
+                        raise InterruptedError("fixture lost specialist outcome")
+                    return await call(method, *args, **kwargs)
+
+                auth = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+                ask = {**_ask("reserved-question", producer=SEAT_A), "thread_id": identity, "_auth_context": auth}
+                with monkeypatch.context() as patch:
+                    patch.setattr(notify._db, "call", interrupt)
+                    try:
+                        attempt = await notify.prompt(ask)
+                        assert attempt.get("type") != "prompt.ask.ok"
+                    except InterruptedError:
+                        pass
+                before = await call("get_agent_question", "reserved-question")
+                assert bool(before) == commits
+                stopped = await peer.rpc("thread_ledger.setting.set", **setting, value="off")
+                assert stopped.get("value") == ("paused" if commits else "off"), stopped
+                evidence = await h.store.submit(lambda conn: conn.execute("""
+                    SELECT committed FROM v2_assistant_home_specialist_writes
+                    WHERE kind='question' AND item_id='reserved-question'""").fetchone())
+                if commits:
+                    assert evidence is not None and evidence["committed"] == 1
+                    census = await peer.rpc("thread_ledger." + thread_home.CENSUS)
+                    resumed = await peer.rpc("thread_ledger.setting.set", **setting, value="on", home_revision=census["revision"])
+                    assert resumed.get("value") == "on", resumed
+                    replay = await notify.prompt(ask)
+                    assert replay["question"]["notification_id"] == before["notification_id"]
+                else:
+                    assert evidence is None
 
     _run(tmp_path, journey, front_desk=True)

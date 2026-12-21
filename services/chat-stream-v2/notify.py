@@ -1738,7 +1738,7 @@ class Notify:
                                              operator_principal=receipt["home_answer_actor"], home_report=proof)
             except ValueError as exc:
                 if str(exc) in {"assistant_home_report_pending", "thread_append_v2_disabled", "assistant_direct_binding_invalid",
-                                "assistant_home_question_settled"}:
+                                "assistant_home_question_settled", "assistant_home_question_answer_pending"}:
                     return "pending"
                 raise
         async with self._wait_question_input:
@@ -2045,7 +2045,8 @@ class Notify:
             return await self._apply_answer_payload(question, envelope, text, selections, provenance,
                                                     request_id, error, source, preflight)
         except ReviewError as exc:
-            await self._resume_pending(exc)
+            if not preflight:
+                await self._resume_pending(exc)
             return error(request_id, str(exc), question_id=qid), None, None, False
         except AnswerSourceReused:
             return error(request_id, "answer_source_reused", question_id=qid,

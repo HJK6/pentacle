@@ -326,6 +326,7 @@ class Assets:
             auth = msg.get("_auth_context") or {}
             handler_write = (verb in _HANDLER_WRITES and "expected_revision" in msg and not self._operator(msg)
                              and auth.get("token_verified") is True and hasattr(self._sessions, "_lifecycle_lock"))
+            pending_receipts = {}
             if handler_write or (verb == "asset.publish" and "thread_id" in msg):
                 sid = auth.get("stream_id")
                 if (self._sessions is None or auth.get("token_verified") is not True
@@ -334,9 +335,20 @@ class Assets:
                 ledger = getattr(self.notify, "thread_ledger", None)
                 fence = thread_assets.admission_fence(ledger) if verb == "asset.publish" else nullcontext()
                 async with fence, self._sessions._lifecycle_lock(*self._sessions.split(sid)), self._review_lock:
-                    return await self._dispatch_asset(msg, request_id, verb)
-            async with self._review_lock:
-                return await self._dispatch_asset(msg, request_id, verb)
+                    result = await self._dispatch_asset(msg, request_id, verb, pending_receipts=pending_receipts)
+            else:
+                async with self._review_lock:
+                    result = await self._dispatch_asset(msg, request_id, verb, pending_receipts=pending_receipts)
+            # Review delivery can acquire the composite binding lock. Release
+            # the review lock before initiating or recovering any delivery.
+            for receipt in pending_receipts.values():
+                await self._deliver_submit(receipt)
+            standalone_id = result.pop("_standalone_submit_id", None)
+            if standalone_id:
+                pending = await self._call("submit_pending", submit_id=standalone_id)
+                return {**result, "delivery": {"delivered": not pending, "status": "pending" if pending else "delivered"}}
+            current_submit = pending_receipts.get(result.get("submit_id"))
+            return {**result, **await self._submit_result(current_submit)} if current_submit else result
         except asyncio.TimeoutError:
             return self._error(request_id, "asset_store_not_ready")
         except review.ReviewError as exc:
@@ -366,7 +378,7 @@ class Assets:
         auth = msg.get("_auth_context") or {}
         return auth.get("operator_authenticated") is True and auth.get("operator_authority_source") != "stream_token"
 
-    async def _dispatch_asset(self, msg, request_id, verb):
+    async def _dispatch_asset(self, msg, request_id, verb, *, pending_receipts):
         handler = getattr(self, "_" + verb.replace(".", "_"), None)
         if handler is None and verb not in {"asset.review.get", "asset.section.accept", "asset.review.submit"}:
             return self._error(request_id, "asset_unknown_command", command=verb)
@@ -398,6 +410,8 @@ class Assets:
                     record = await self._require_record(msg, replay=True)
                     if not self.same_publication(record, prior):
                         raise review.ReviewError("submit_id_conflict")
+                if prior.get("home_answer_actor"):
+                    pending_receipts[prior["result"]["submit_id"]] = prior
                 return {**ok, **await self._submit_result(prior)}
         record = await self._require_record(msg)
         doc = await self._run(review.document, record)
@@ -407,7 +421,7 @@ class Assets:
         if not doc and not bound_comments:
             if record.get("origin_thread_id"):
                 if verb in {"asset.review.set", "asset.comments.send_to_chat"}:
-                    return await self._standalone_review(record, msg, ok)
+                    return await self._standalone_review(record, msg, ok, pending_receipts)
                 if verb.startswith("asset.comment."):
                     review.check_revision(record, msg)
                     if record["review_status"] != "pending_review":
@@ -430,7 +444,8 @@ class Assets:
                              or (verb == "asset.comment.add" and not msg.get("parent_comment_id"))):
             raise review.ReviewError("review_operator_only")
         actor = "operator" if operator else msg["_auth_context"]["stream_id"]
-        await self.recover_submits(record)
+        for receipt in await self._call("pending_submits", record=record):
+            pending_receipts[receipt["result"]["submit_id"]] = receipt
         question = None
         home_answer_actor = None
         if operator:
@@ -452,7 +467,7 @@ class Assets:
                                   home_answer_actor=home_answer_actor)
         await self._broadcast_update(record)
         if verb == "asset.review.submit":
-            await self._deliver_submit(result)
+            pending_receipts[result["result"]["submit_id"]] = result
             result = await self._submit_result(result)
         return {**ok, **result}
 
@@ -463,7 +478,7 @@ class Assets:
         status = await self._call("submit_delivery", submit_id=result["submit_id"])
         return {**result, "delivery_status": status}
 
-    async def _standalone_review(self, record, msg, ok):
+    async def _standalone_review(self, record, msg, ok, pending_receipts):
         review.check_revision(record, msg)
         if msg["type"] == "asset.comments.send_to_chat":
             status = "changes_requested"
@@ -474,10 +489,10 @@ class Assets:
         async with self.notify.standalone_review(record):
             updated, receipt = await self._call("submit_bound_review", record=record, status=status)
         await self._broadcast_update(updated)
-        await self._deliver_submit(receipt)
-        pending = await self._call("submit_pending", submit_id=receipt["result"]["submit_id"])
+        submit_id = receipt["result"]["submit_id"]
+        pending_receipts[submit_id] = receipt
         return dict(ok, asset=asset_metadata(updated), unresolved=receipt["unresolved"],
-                    delivery={"delivered": not pending, "status": "pending" if pending else "delivered"})
+                    _standalone_submit_id=submit_id)
 
     @staticmethod
     def same_publication(record, receipt):
