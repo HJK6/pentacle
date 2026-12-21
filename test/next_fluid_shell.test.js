@@ -1445,3 +1445,56 @@ test('Bart keeps the direct composer and draft across the Threads switch', async
   assert.deepEqual(s.calls.filter(call => call[0] === 'send').map(call => call.slice(1, 3)),
     [['fixture:assistant', 'Bart, what is next?']]);
 });
+
+test('Threads opens a chat pane, sends in its own scope and survives other menus and full screen', async t => {
+  const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
+  const { fakeIndexedDB } = require('./helpers/thread_indexed_db');
+  const sent = [];
+  let disconnect;
+  const s = openShell(t, 1080, null, false, window => {
+    window.indexedDB = fakeIndexedDB();
+    Object.assign(window.cc, {
+      onDisconnect(fn) { disconnect = fn; },
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadList() { return wire.list; },
+      async threadShow() { return wire.show; },
+      async threadTimeline() { return wire.timeline; },
+      async threadAppend(scope, frame) { sent.push(frame); return { ...wire.append, request_id: frame.request_id }; },
+    });
+  });
+  const until = async read => {
+    for (let i = 0; i < 80 && !read(); i++) await flush();
+    assert.ok(read(), String(read));
+  };
+  const rail = s.$('[aria-label=Threads]');
+  rail.click();
+  await until(() => s.$('.popover .threads-row'));
+  s.$('.popover .threads-row').click();
+  await until(() => s.$('.stage .threads-detail [data-next-message]'));
+  assert.ok(rail.querySelector('svg circle'));
+  assert.equal(s.$('.popover').hidden, true);
+  const pane = s.$('.stage .threads-detail').closest('.chat-card');
+  assert.ok(pane.querySelector('.card-head'));
+  assert.ok(pane.querySelector('.thread .thread-inner'));
+  assert.equal(pane.querySelector('.terminal,.status,[aria-label=Delete],[aria-label=Rename]'), null);
+  const input = draft(s, '.threads-detail', 'first\nsecond');
+  input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', shiftKey:true, bubbles:true }));
+  assert.equal(sent.length, 0);
+  s.$('[aria-label=Settings]').click();
+  s.$('.stage').click();
+  pane.querySelector('[aria-label="Full screen"]').click();
+  assert.equal(s.$('.pane').hidden, true);
+  pane.querySelector('[aria-label="Leave full screen"]').click();
+  assert.equal(s.$('.threads-detail [data-next-message]'), input);
+  input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', bubbles:true }));
+  await until(() => sent.length === 1);
+  assert.equal(sent[0].input, 'first\nsecond');
+  assert.equal(sent[0].thread_id, wire.show.thread_id);
+  assert.equal(s.calls.some(([name]) => name === 'send'), false);
+  s.choose('a');
+  assert.equal(s.shown().length, 2);
+  assert.ok(s.shown().includes(pane));
+  disconnect({ epoch: 1 });
+  assert.equal(s.$('.threads-detail'), null);
+  assert.equal(s.shown().length, 1);
+});

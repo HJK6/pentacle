@@ -17,11 +17,13 @@ function renderThreadHistory(host, entries, transcriptView) {
     if (requests.has(entry.requestId)) requests.set(entry.requestId, null);
     else requests.set(entry.requestId, entry.text);
   }
+  let previous, lastAuthor;
   for (const row of host.querySelectorAll('[data-transcript-key]')) {
     let key;
     try { key = JSON.parse(row.getAttribute('data-transcript-key'))[1]; } catch (_) { continue; }
     const entry = metadata.get(key);
-    if (entry?.author) {
+    if (entry?.author && entry.author !== 'operator' && entry.author !== lastAuthor) {
+      lastAuthor = entry.author;
       const author = host.ownerDocument.createElement('div'); author.className = 'threads-entry-label';
       author.textContent = entry.author === 'unknown' ? 'Author unavailable' : entry.author; row.before(author);
     }
@@ -30,7 +32,11 @@ function renderThreadHistory(host, entries, transcriptView) {
       note.textContent = label; row.after(note); }
     const input = entry?.kind === 'reply' && entry.requestId ? requests.get(entry.requestId) : null;
     if (input) { const pair = host.ownerDocument.createElement('div'); pair.className = 'threads-entry-label thread-reply-context';
-      pair.textContent = `Reply to: ${input}`; row.after(pair); }
+      pair.textContent = `Reply to: ${input}`;
+      // The preceding bubble already supplies this context in an ordinary exchange.
+      pair.hidden = previous?.kind === 'input' && previous.requestId === entry.requestId;
+      row.after(pair); }
+    previous = entry;
   }
 }
 module.exports = { renderThreadHistory };

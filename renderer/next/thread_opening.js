@@ -61,7 +61,7 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
   open.onclick = () => { expanded = true; render(); box.focus(); };
   const failed = () => { note.textContent = 'Could not access the saved draft.'; render(); };
   box.oninput = () => { void service.edit(box.value).catch(failed); render(); };
-  async function run() {
+  async function run(explicit = false) {
     if (busy || disposed) return;
     env.clearTimeout(timer);
     const input = box.value, original = pending;
@@ -73,7 +73,10 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
       refused = result.saved.refused ?? [];
       if (!original && box.value === input) box.value = result.saved.draft;
       note.textContent = result.threadId ? 'Sent' : pending?.state === 'failed' ? 'Failed' : pending ? 'Sending' : '';
-      if (result.threadId) { expanded = !!box.value; await refresh(); }
+      if (result.threadId) {
+        expanded = !!box.value;
+        await refresh(explicit && !expanded ? result.threadId : null);
+      }
     } catch { failed(); }
     finally {
       busy = false; render();
@@ -89,7 +92,7 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
     } catch { return false; }
   }
   unlink.onclick = () => setSource();
-  action.onclick = run;
+  action.onclick = () => run(true);
   return { node, setSource, canLink: () => ready && enabled && !busy && !pending && !box.value && !source, dispose() { disposed = true; env.clearTimeout(timer); }, enable(value) { enabled = value; render(); }, async restore() {
     try {
       const saved = await service.load();

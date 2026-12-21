@@ -12,7 +12,7 @@ const { threadOpeningView } = require('./thread_opening');
 
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
-  onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, getInventory = () => ({}) } = {}) {
+  icons, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, getInventory = () => ({}) } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace) throw new Error('Threads unavailable');
@@ -66,7 +66,10 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   const draftOutbox = createThreadOutbox({ store: detachedStore, scope: namespace, clientId: 'web-profile' });
   const draftQueue = createThreadDraftQueue({ namespace, outbox: draftOutbox });
   const opening = threadOpeningView({ doc: host.ownerDocument, env, cc, namespace,
-    store: scopedStore, checkScope, refresh: () => session.loadList() });
+    store: scopedStore, checkScope, async refresh(openId) {
+      await session.loadList();
+      if (!disposed && openId && !boundary.current().threadId) view.open(openId);
+    } });
   const request = async payload => {
     const started = boundary.current();
     try {
@@ -120,6 +123,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   function mountComposer(hostNode, thread) {
     let closed = false, composer = null;
     const threadId = thread.id, ready = selectedReady;
+    const refreshHistory = () => { void session.refreshLatest(); };
     void ready.then(async () => {
       if (closed || disposed || boundary.current().threadId !== threadId) return;
       const readCurrent = boundary.captureRead();
@@ -147,7 +151,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         recordEnabled: selectionRecord,
         closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
         pendingEnabled: selectionRecord || (selectedState.context && lastShow?.pending_protocol === 'composite_v2'),
-        onReply: () => { void session.refreshLatest(); },
+        onReply: refreshHistory, onSaved: refreshHistory,
         isCurrent: () => !selectionLocked && writeCapability?.isCurrent() === true, isCurrentRead: readCurrent, acquirePreparation,
         getShow: async () => {
           if (!readCurrent() || selectionLocked) throw new Error('Thread unavailable');
@@ -165,14 +169,18 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           return selectionRecord ? threadRecordAppend(intent) : { ...intent, expected_lead: { ...show.append_target } };
         } });
       if (closed || disposed || !readCurrent()) { actions.invalidate(); await mounted.dispose(); }
-      else composer = { async dispose() { actions.invalidate(); await mounted.dispose(); },
-        async refreshStatuses() { await mounted.refreshStatuses(); } };
+      else {
+        composer = { async dispose() { actions.invalidate(); await mounted.dispose(); },
+          async refreshStatuses() { await mounted.refreshStatuses(); } };
+        if (host.ownerDocument.activeElement === host.ownerDocument.body && !host.closest('[hidden]'))
+          hostNode.querySelector('[data-next-message]')?.focus();
+      }
     }).catch(() => { if (!closed && !disposed) hostNode.textContent = 'Thread draft unavailable.'; });
     const control = { async dispose() { closed = true; if (activeComposer === control) activeComposer = null; await composer?.dispose(); },
       async refreshStatuses() { await composer?.refreshStatuses?.(); } };
     activeComposer = control; return control;
   }
-  view = mountThreads(host, { onClose, opening: opening.node, onLink: opening.setSource, renderHistory: (node, entries) => renderThreadHistory(node, entries, transcriptView),
+  view = mountThreads(host, { icons, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory: (node, entries) => renderThreadHistory(node, entries, transcriptView),
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
     onSelect(id) {
       stopRefresh();
