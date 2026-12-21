@@ -285,6 +285,10 @@ chatsButton.setAttribute('aria-controls', popover.id);
 let assistantComposerControl = null; let assistantComposerStream = null; let limitsControl = null;
 let threadsControl = null;
 let threadHome = false;
+function openThreads() {
+  showPopover('threads');
+  threadsButton.setAttribute('aria-expanded', 'true');
+}
 function mountAssistantComposer(session) {
   const id = session?.stream_id;
   const switched = session?.capabilities?.thread_home_v2 === true;
@@ -293,10 +297,7 @@ function mountAssistantComposer(session) {
   assistantComposerStream = id;
   threadHome = switched;
   assistantComposerControl = switched
-    ? mountThreadHome(assistantComposer, () => {
-      showPopover('threads');
-      threadsButton.setAttribute('aria-expanded', 'true');
-    })
+    ? mountThreadHome(assistantComposer, openThreads)
     : mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id,
       drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions });
 }
@@ -1338,6 +1339,7 @@ const questionReport = {
 };
 questionsControl = createQuestions({ document, cc, buildId: config.buildId, laneReads, renderLaneIcon, storage, design: questionDesign, report: questionReport, recorderOptions: microphone.recorderOptions,
   notificationStore: questionNotifications,
+  threadHome: () => assistantSession()?.capabilities?.thread_home_v2 === true, openThreads,
   sendLaterMessage: message => { const assistant = assistantSession(); return assistant ? store.sendTurn(assistant.stream_id, message) : ''; },
   retryLaterMessage: id => store.retryOptimisticSend(id), laterMessageState,
  getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),
