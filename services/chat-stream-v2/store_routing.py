@@ -2497,19 +2497,26 @@ class _RoutingStoreMixin:
               AND json_extract(route_json,'$.home_report_submit') IS NULL
             ORDER BY event_id""", (stream_id,))])
 
-    async def complete_assistant_home_question(self, *, stream_id: str, input_identity: str, question_id: str) -> None:
+    async def complete_assistant_home_question(
+        self, *, stream_id: str, input_identity: str, question_id: str, settled_elsewhere: bool = False,
+    ) -> None:
         def _op(conn):
             with conn:
+                stamp = _routing_iso_now()
                 released = conn.execute("""UPDATE v2_assistant_composite_routes
-                    SET route_json=json_remove(route_json,'$.home_question_answer_pending')
-                    WHERE stream_id=? AND input_identity=? AND reply_to_question_id=?
+                    SET route_json=json_remove(route_json,'$.home_question_answer_pending'),
+                        routing_state=CASE WHEN :settled THEN 'routing_failed' ELSE routing_state END,
+                        error_code=CASE WHEN :settled THEN 'assistant_home_question_settled' ELSE error_code END,
+                        updated_at=CASE WHEN :settled THEN :stamp ELSE updated_at END
+                    WHERE stream_id=:stream AND input_identity=:input AND reply_to_question_id=:question
                       AND routing_state='queued' AND json_extract(route_json,'$.home_question_answer_pending')=1""",
-                                        (stream_id, input_identity, question_id)).rowcount
+                                        {"settled": settled_elsewhere, "stamp": stamp, "stream": stream_id,
+                                         "input": input_identity, "question": question_id}).rowcount
                 if released:
                     conn.execute("""UPDATE v2_assistant_composite_lanes
                         SET pending_question_id=NULL,version=version+1,updated_at=?
                         WHERE stream_id=? AND pending_question_id=? AND phase IN ('discussion','execution','waiting')""",
-                                 (_routing_iso_now(), stream_id, question_id))
+                                 (stamp, stream_id, question_id))
         await self.submit(_op)
 
     async def claim_assistant_composite_route(

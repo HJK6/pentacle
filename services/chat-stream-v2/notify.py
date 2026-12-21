@@ -68,6 +68,7 @@ from _shared.notifications_store import (
     NotificationStoreError,
     NotificationTerminalState,
     QUESTION_STATE_OPEN,
+    QUESTION_STATES,
     TERMINAL_STATES,
 )
 import thread_assets
@@ -668,18 +669,24 @@ class Notify:
             if body is None:
                 return False
             source = {"message_id": input_id, "body": body, "verified": True, "route": "assistant_composite_reply"}
-            if question["state"] == "open":
+            if question["state"] == QUESTION_STATE_OPEN:
                 provenance = {"actor_class": "direct_operator", "actor_stream_id": None, "actor_client": None,
                               "actor_verified": True, "by": "operator"}
                 try:
-                    failed, question, _, _ = await self._apply_answer(
+                    _, resolved, _, _ = await self._apply_answer(
                         question, {"text": body}, "assistant-question-answer:" + input_id,
                         provenance, self._prompt_error, proxy_source=source, recovering_home_answer=True)
                 except (InvalidNotification, NotificationResolutionConflict, NotificationNotFound):
+                    resolved = None
+                question = resolved or await self._db.call("get_agent_question", question_id)
+                if not _is_assistant_composite_question(question):
                     return False
-                if failed:
-                    return False
-            return (question.get("answer") or {}).get("source") == source
+            if (question.get("answer") or {}).get("source") == source:
+                return True
+            if question["state"] in QUESTION_STATES and question["state"] != QUESTION_STATE_OPEN:
+                await ledger.store.complete_assistant_home_question(stream_id=stream_id, input_identity=input_id,
+                                                                    question_id=question_id, settled_elsewhere=True)
+            return False
 
     async def _private_question_allowed(self, question, auth, *, allow_lead=True, admitting=False):
         from thread_direct import native_access, reserved_name

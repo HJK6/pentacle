@@ -1314,7 +1314,12 @@ class AssistantComposite:
             async with self._worker_lock:
                 binding_retry_route = None
                 checked_home_answers = set()
+                failed_home_answers = set()
                 while True:
+                    if self._worker_rewake:
+                        # An explicit wake retries failed reads without spinning on them.
+                        checked_home_answers.difference_update(failed_home_answers)
+                        failed_home_answers.clear()
                     # Reset before claiming so any wake during claim/classify is
                     # observed at the exit decisions below (worker-exit race).
                     self._worker_rewake = False
@@ -1324,10 +1329,14 @@ class AssistantComposite:
                             if input_id in checked_home_answers:
                                 continue
                             checked_home_answers.add(input_id)
-                            if await self.home_question_recover(stream_id, input_id, question_id):
-                                await self.store.complete_assistant_home_question(stream_id=stream_id,
-                                                                                  input_identity=input_id,
-                                                                                  question_id=question_id)
+                            try:
+                                if await self.home_question_recover(stream_id, input_id, question_id):
+                                    await self.store.complete_assistant_home_question(
+                                        stream_id=stream_id, input_identity=input_id, question_id=question_id)
+                            except Exception as exc:
+                                failed_home_answers.add(input_id)
+                                log.warning("Assistant home answer recovery failed for input %s (%s)",
+                                            input_id, type(exc).__name__)
                     route = await self.store.claim_assistant_composite_route(
                         stream_id=self.config.stream_id, owner=self._owner,
                         public_home=self.config.name == primary_assistant_name(),
