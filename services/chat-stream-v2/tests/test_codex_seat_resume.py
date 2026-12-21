@@ -269,3 +269,52 @@ def test_codex_resume_replays_only_its_own_delivered_generation(tmp_path, codex_
         finally:
             store.stop()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("explicit_cwd", [False, True])
+def test_dotted_resume_pretrusts_only_the_retained_directory(tmp_path, explicit_cwd):
+    import tomllib
+    from pathlib import Path
+    from tmux_transport import Tmux
+    from test_provider_cli_pin import artifact_executor
+
+    async def run():
+        store, runtime = await setup()
+        try:
+            await artifact_executor(runtime)
+            target = tmp_path / "resumed.checkout"
+            account, path = fixture_paths(target)
+            await runtime.run(lambda registry: registry.register(account))
+            await retained(store, account, path)
+
+            class Pane(ResumeTmux):
+                async def cwd_exists(self, cwd):
+                    return Path(cwd).is_dir()
+
+                async def pretrust_codex_cwd(self, cwd, *, code_home):
+                    assert code_home == account.home
+                    await Tmux().pretrust_codex_cwd(cwd, code_home=code_home)
+
+                async def new_session(self, name, command, **kwargs):
+                    output = subprocess.check_output(["/bin/sh", "-c", command], text=True)
+                    argv, cwd, home = json.loads(output)
+                    assert (cwd, home) == (str(target.resolve()), account.home)
+                    assert argv[-2:] == ["resume", RESUME_ID]
+                    assert not any(arg.startswith("projects.") for arg in argv)
+                    config = tomllib.loads((Path(account.home) / "config.toml").read_text())
+                    assert config["projects"] == {str(target.resolve()): {"trust_level": "trusted"}}
+                    raise VerbError("fixture_stop")
+
+            machine = launch.local_machine(HOST, cwd=str(tmp_path), codex_bin=account.executable)
+            ctl = SpawnCtl(store, runtime.sessions, tmux=Pane(), machine=machine)
+            ctl.account_runtime = runtime
+            msg = {"provider": "codex", "resume_session_id": RESUME_ID,
+                   "model": "gpt-6-luna", "effort": "low",
+                   "_auth_context": AUTH, "request_id": "resume-cwd"}
+            if explicit_cwd:
+                msg["cwd"] = account.home
+            with pytest.raises(VerbError, match="fixture_stop"):
+                await ctl.spawn(msg, HOST)
+        finally:
+            store.stop()
+    asyncio.run(run())
