@@ -2962,6 +2962,12 @@ class _RoutingStoreMixin:
                         if not filing_tags_present:
                             publication_tags = ["thread:" + target]
                             filing_tags_present = True
+                if prior is None and publication_key.startswith("loop-review:"):
+                    guard = getattr(self, "review_publication_guard", None)
+                    if guard is None or dispatch_id or not thread_tags_enabled or defer_tag_filing:
+                        raise ValueError("review_publication_refused")
+                    guard(conn, stream_id, publication_key, actor_stream_id, actor_generation,
+                          saved_payload, publication_tags)
                 stored = _record_publication_conn(
                     conn, stream_id=stream_id, publication_key=publication_key,
                     dispatch_id=dispatch_id, reply_to_message_id=reply_to_message_id,

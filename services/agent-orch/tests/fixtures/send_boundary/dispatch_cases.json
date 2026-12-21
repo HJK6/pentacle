@@ -765,6 +765,19 @@
     "not_applicable": null
   },
   {
+    "command": "schedule recurring review",
+    "argv": [
+      "schedule",
+      "recurring",
+      "review",
+      "fixture",
+      "history"
+    ],
+    "handler": "agent_orch.cli.schedule_recurring_review",
+    "network_entry": "schedule_once",
+    "not_applicable": null
+  },
+  {
     "command": "schedule recurring get",
     "argv": [
       "schedule",
