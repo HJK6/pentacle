@@ -64,7 +64,7 @@ def _decision(conn, ledger, row):
     token = thread_route_id(key).removeprefix("thread-route-") + ":"
 
     def escalate(reason, episode):
-        desk = thread_subscription._desk_recipient(conn, ledger.composite)
+        desk = thread_subscription._desk_recipient(conn, ledger.composite, filing_required=False)
         if reason in {"no_assignment", "assignment_lost"}:
             if store_work_lanes.open_accountable_lane_conn(conn, effective):
                 return None
@@ -203,7 +203,10 @@ STOPS = SECURITY_CODES | {STALE, MISSING}
 def record_stop(conn, notice, code):
     # Use only typed refusal evidence, never a provider error string. Latch
     # on the pending source in the same transaction as terminal settlement.
-    if code in SECURITY_CODES and notice["notice_id"].startswith(WORK):
+    if code == STALE:
+        import work_lane_vacancy
+        work_lane_vacancy.record_superseded(conn, notice)
+    elif code in SECURITY_CODES and notice["notice_id"].startswith(WORK):
         _, stream, key = json.loads(notice["metadata"])["thread_subject"]
         conn.execute(f"""UPDATE {TABLE} SET error_code=? WHERE route_id=? AND stream_id=?
             AND input_request_id=? AND {thread_record.OUTSTANDING}""",

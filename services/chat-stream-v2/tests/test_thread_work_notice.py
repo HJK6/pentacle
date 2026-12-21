@@ -449,6 +449,27 @@ def test_periodic_scan_reaches_an_unrelated_later_request(tmp_path, monkeypatch)
     _run(tmp_path, journey, front_desk=True)
 
 
+def test_unassigned_alert_without_filing(tmp_path, monkeypatch):
+    import test_send_semantics
+    from store import Store
+    from test_thread_overlap import restart
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "work.db")))
+
+    async def journey(h):
+        await setup(h, lead=None)
+        await rpc(h, "setting.set", name="thread.filing.enabled", value="off")
+        await return_due(h.composite)
+        h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        await return_due(h.composite)
+        alert, = await notices(h)
+        assert alert["recipient_stream_id"] == SEAT_A
+        await drain(h)
+        assert h.inputs_at(SEAT_A) == 1
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_one_desk_alert_survives_resolution_of_the_first_request_and_later_arrivals(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
@@ -504,7 +525,7 @@ def test_revocation_at_input_stops_reassignment_even_when_desk_is_temporarily_ab
         await return_due(h.composite)
         with monkeypatch.context() as boundary:
             boundary.setattr(h.ledger, "public_append_standing_checker", lambda conn, source: True, raising=False)
-            boundary.setattr(thread_subscription, "_desk_recipient", lambda conn, composite: None)
+            boundary.setattr(thread_subscription, "_desk_recipient", lambda conn, composite, *, filing_required: None)
             await drain(h)
         assert not h.tmux.inputs
         await bind(h, SENDER)
