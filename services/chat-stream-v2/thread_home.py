@@ -43,6 +43,11 @@ def initialize(conn):
     )""")
     conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_assistant_home_canonical
         ON v2_assistant_home_threads(stream_id) WHERE canonical=1""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_home_reviewed_opens (
+        thread_id TEXT PRIMARY KEY REFERENCES v2_assistant_home_threads(thread_id) ON DELETE CASCADE,
+        opening_sequence INTEGER NOT NULL REFERENCES v2_thread_events(sequence),
+        census_revision TEXT NOT NULL
+    )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_home_occurrences (
         kind TEXT NOT NULL CHECK(kind IN ('operator_message','publication')),
         stream_id TEXT NOT NULL, occurrence_id TEXT NOT NULL,
@@ -65,6 +70,34 @@ def protected(conn, thread_id):
     return isinstance(thread_id, str) and conn.execute(
         "SELECT 1 FROM v2_assistant_home_threads WHERE thread_id=?", (thread_id,)
     ).fetchone() is not None
+
+
+def reviewed_open(conn, stream, identity, opening):
+    """Verify an empty opening accepted by the existing operator in a reviewed census."""
+    if opening["actor_generation"] is not None or not str(opening["actor"]).startswith("operator:"):
+        return False
+    return conn.execute("""SELECT 1 FROM v2_assistant_home_reviewed_opens o
+        JOIN v2_assistant_home_threads h USING(thread_id)
+        WHERE h.stream_id=? AND h.thread_id=? AND o.opening_sequence=?""",
+                        (stream, identity, opening["sequence"])).fetchone() is not None
+
+
+def register_detached_source(conn, stream, identity, ordinary_assignments):
+    """Hide a detached source if its remaining work belongs entirely to the home."""
+    if _owner(conn, stream) is None or ordinary_assignments or not conn.execute("""
+        SELECT 1 FROM v2_assistant_home_occurrences WHERE stream_id=? AND source_thread_id=?""",
+        (stream, identity)).fetchone():
+        return
+    from thread_leads import retained_lead
+
+    if retained_lead(conn, identity) or conn.execute(f"""
+        SELECT 1 FROM v2_thread_tags t WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL
+        AND NOT EXISTS(SELECT 1 FROM v2_assistant_home_occurrences m WHERE m.source_thread_id=t.target_id
+            AND m.kind=t.subject_kind AND m.stream_id=t.subject_stream AND m.occurrence_id=t.subject_id)
+        UNION ALL SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? LIMIT 1""", (identity, "thread:" + identity)).fetchone():
+        return
+    conn.execute("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical) VALUES (?,?,0)",
+                 (stream, identity))
 
 
 def require_ordinary(conn, *thread_ids):
@@ -344,6 +377,7 @@ def configure(conn, ledger, value, args, actor):
         plan = census(conn, ledger)
         live = plan["eligible"]
         owner = live[0] if len(live) == 1 else None
+        reviewed_opening = False
         approval = args.get("home_revision")
         if approval is not None and approval != plan["revision"]:
             raise ValueError(AMBIGUOUS)
@@ -362,11 +396,16 @@ def configure(conn, ledger, value, args, actor):
                     raise ValueError(AMBIGUOUS)
                 owner = registry.request(conn, stream, "thread.open", {"title": ledger.composite.config.title},
                                          actor, None)["thread_id"]
+                reviewed_opening = True
         sources = set(plan["aliases"])
         if owner:
             sources.add(owner)
         conn.executemany("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical) VALUES (?,?,?)",
                          ((stream, source, int(source == owner)) for source in sorted(sources)))
+        if reviewed_opening:
+            conn.execute("""INSERT INTO v2_assistant_home_reviewed_opens(thread_id,opening_sequence,census_revision)
+                SELECT thread_id,sequence,? FROM v2_thread_events WHERE thread_id=? AND operation='opened'""",
+                         (approval, owner))
         conn.executemany("""INSERT INTO v2_assistant_home_occurrences(kind,stream_id,occurrence_id,source_thread_id)
             VALUES (?,?,?,?)""", ((kind, stream, key, source) for kind, key, source in plan["mixed"]))
         if owner is not None and owner not in plan["aliases"]:

@@ -207,7 +207,8 @@ def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path, monkeypatch):
+@pytest.mark.parametrize("check", ["publication", "undo"])
+def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path, monkeypatch, check):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "mixed-home.db")))
 
@@ -286,14 +287,37 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
                     (answer["event_id"],)).fetchone()[0])
                 assert json.loads(found)["thread_id"] == legacy
 
+                if check == "publication":
+                    fresh_answer = dict(request_id="publish:" + new_route["dispatch_id"],
+                                        composite_stream_id=COMPOSITE_CHAT, dispatch_id=new_route["dispatch_id"],
+                                        reply_to_message_id="fresh-home", publish_kind="prose",
+                                        response_state="final", message="Example fresh answer", owes="none")
+                    update = dict(request_id="reviewed-owner-proactive", composite_stream_id=COMPOSITE_CHAT,
+                                  publish_kind="prose", message="Example proactive update",
+                                  note_type="result", ref="message:fresh-home", tags=["thread:" + resolved["thread_id"]])
+                    notice = await desk("assistant.publish", **update)
+                    assert notice.get("event_id"), notice
+                    repeated = await desk("assistant.publish", **update)
+                    assert repeated["duplicate"] and repeated["event_id"] == notice["event_id"]
+                    assert not (await input_row(h, "fresh-home"))["answered_by_event_id"]
+                    delivered = await desk("assistant.publish", **fresh_answer)
+                    assert delivered.get("event_id"), delivered
+                    destinations = await h.store.submit(lambda conn: [row[0] for row in conn.execute(
+                        "SELECT json_extract(canonical_payload_json,'$.thread_id') "
+                        "FROM v2_assistant_composite_publications WHERE event_id IN (?,?)",
+                        (notice["event_id"], delivered["event_id"]))])
+                    assert destinations == [resolved["thread_id"], resolved["thread_id"]]
+
                 undone = await desk("thread_ledger.thread.merge.undo.preview", **pair)
                 result = await desk("thread_ledger.thread.merge.undo", **pair, request_id="undo-merge",
                                     reason="Preserve distinct work", expected_revision=undone["expected_revision"],
                                     expected_survivor_revision=undone["expected_survivor_revision"],
                                     work_tags=undone["work_tags"])
                 assert result.get("thread_id") == legacy, result
-                page = await peer.rpc("thread_ledger.timeline", thread=legacy, full=True)
-                assert all(item["subject_kind"] == "thread_event" for item in page["entries"])
+                threads = await peer.rpc("thread_ledger.thread.list")
+                assert ordinary in {item["thread_id"] for item in threads["threads"]}
+                assert legacy not in {item["thread_id"] for item in threads["threads"]}
+                assert (await peer.rpc("thread_ledger.timeline", thread=legacy, full=True))["error_code"] == "thread_not_found"
 
     _run(tmp_path, journey, front_desk=True)
 

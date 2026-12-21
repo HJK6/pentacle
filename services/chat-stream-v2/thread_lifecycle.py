@@ -370,6 +370,11 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     sequence = _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
     if decision.get("work_tags"):
         thread_work.apply(conn, identity, sequence, decision["work_tags"])
+    if action == thread_work.UNDO:
+        from thread_home import register_detached_source
+
+        assigned = any(item["thread_id"] == identity for item in decision.get("work_tags", ()))
+        register_detached_source(conn, stream, identity, assigned)
     return _show(conn, stream, identity, questions_path=questions_path)
 
 
