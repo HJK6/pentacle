@@ -160,6 +160,11 @@ def test_bart_protected_home(tmp_path, monkeypatch, mobile_first, enforce):
                 switched = await rpc(h, "setting.set", name=thread_tags.SHARED_HOME_HISTORY, value="on")
                 assert switched["value"] == "on"
                 assert h.composite.project_session({})["capabilities"][thread_home.SHARED_HISTORY_CAPABILITY]
+                shared = await peer.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
+                verified_updates = {event["message_id"] for event in shared["events"]
+                                    if event.get("raw", {}).get("assistant_home")}
+                assert "publication:unrelated" in verified_updates
+                assert "publication:" + answer["request_id"] in verified_updates
                 ordinary = await peer.rpc("thread_ledger.thread.open", title="Bart", request_id="ordinary")
                 ordinary_id = ordinary["thread_id"]
                 for options in ({}, {"overview": True, "include_context": True}):
@@ -179,6 +184,8 @@ def test_bart_protected_home(tmp_path, monkeypatch, mobile_first, enforce):
                 await rpc(h, "setting.set", name=thread_tags.SHARED_HOME_HISTORY, value="off")
                 caps = h.composite.project_session({})["capabilities"]
                 assert caps[thread_home.CAPABILITY] and thread_home.SHARED_HISTORY_CAPABILITY not in caps
+                previous = await peer.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
+                assert all(not event.get("raw", {}).get("assistant_home") for event in previous["events"])
                 paused = await peer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="off")
                 assert paused["value"] == "paused"
                 async with seat(h, SEAT_A) as desk:

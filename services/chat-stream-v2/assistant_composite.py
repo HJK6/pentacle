@@ -850,8 +850,27 @@ class AssistantComposite:
     async def enrich_events(self, events):
         ids = [event.get("message_id") for event in events if event.get("kind") == "USER" and event.get("message_id")]
         activity = await self.store.assistant_composite_activity(stream_id=self.config.stream_id, input_ids=ids)
-        return [{**event, "raw": {**(event.get("raw") or {}), "assistant_activity": activity[event["message_id"]]}}
-                if event.get("message_id") in activity else event for event in events]
+        home = {}
+        if getattr(self.thread_ledger, "protected_home", False) and self.thread_ledger.shared_home_history:
+            from thread_home import history_publications
+
+            publication_ids = [event["message_id"] for event in events if isinstance(event.get("message_id"), str)]
+            try:
+                home = await self.store.read_feature(
+                    lambda conn: history_publications(conn, self.config.stream_id, publication_ids))
+            except (TimeoutError, sqlite3.Error):
+                # Keep the authorized original page available if ownership cannot be read.
+                log.warning("assistant_home_history_unavailable stream=%s", self.config.stream_id)
+        result = []
+        for event in events:
+            message_id = event.get("message_id")
+            metadata = {}
+            if message_id in activity:
+                metadata["assistant_activity"] = activity[message_id]
+            if message_id in home and home[message_id] == event.get("daemon_seq"):
+                metadata["assistant_home"] = True
+            result.append({**event, "raw": {**(event.get("raw") or {}), **metadata}} if metadata else event)
+        return result
 
     async def _update_route(self, *args, **kwargs):
         result = await self.store.update_assistant_composite_route(*args, **kwargs)
@@ -2129,7 +2148,8 @@ class AssistantComposite:
         # live/history overlap by daemon_seq. Activity refresh must not prevent
         # delivery of a note that has already committed.
         if self.broadcast is not None and (proactive or not stored.get("duplicate")):
-            await self.broadcast({"type": "chat.event", "event": stored["event"]})
+            event, = await self.enrich_events([stored["event"]])
+            await self.broadcast({"type": "chat.event", "event": event})
         await self.refresh_activity()
         if not stored.get("duplicate"):
             # One push per committed user-facing reply.  The publish-key dedup means

@@ -310,7 +310,7 @@ type AssistantHistoryPublication = {
 function assistantHistoryPublication(event: PentacleEvent): AssistantHistoryPublication | undefined {
   const raw = event.raw;
   const id = event.message_id;
-  if (event.provider !== 'composite' || raw?.assistant_composite !== true
+  if (event.provider !== 'composite' || raw?.assistant_composite !== true || raw.assistant_home !== true
       || !id?.startsWith('publication:')) return undefined;
   const list = event.reply_to_message_ids ?? raw.reply_to_message_ids;
   if (list !== undefined && (!Array.isArray(list) || list.some(id => typeof id !== 'string' || !id))) return undefined;

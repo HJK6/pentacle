@@ -208,6 +208,22 @@ def record_publication(conn, stream, key, thread_id):
     mark_used(conn, stream)
 
 
+def history_publications(conn, stream, message_ids):
+    """Mark only publications whose immutable destinations prove home membership."""
+    keys = [key.removeprefix("publication:") for key in message_ids if key.startswith("publication:")]
+    if not keys:
+        return {}
+    return dict(conn.execute(f"""SELECT 'publication:' || p.publication_key,p.event_id
+        FROM {tags.PUBLICATION_TABLE} p
+        WHERE p.stream_id=? AND p.publication_key IN (SELECT value FROM json_each(?))
+          AND p.merged_into_event_id IS NULL
+          AND (EXISTS (SELECT 1 FROM v2_assistant_home_threads h WHERE h.stream_id=p.stream_id
+                       AND h.thread_id=json_extract(p.canonical_payload_json,'$.thread_id'))
+            OR EXISTS (SELECT 1 FROM v2_assistant_home_occurrences m WHERE m.stream_id=p.stream_id
+                       AND m.kind='publication' AND m.occurrence_id=p.publication_key))""",
+                             (stream, json.dumps(keys))))
+
+
 def mark_used(conn, stream):
     conn.execute("UPDATE v2_assistant_home_threads SET used=1 WHERE stream_id=? AND canonical=1", (stream,))
 

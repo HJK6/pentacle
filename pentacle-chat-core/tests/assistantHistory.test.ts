@@ -12,7 +12,7 @@ const event: PentacleEvent = {
 const publication = (seq: number, key: string, fields: Partial<PentacleEvent>): PentacleEvent => ({
   ...event, daemon_seq: seq, kind: 'ASSIST_TEXT', message_id: `publication:${key}`, ...fields,
 });
-const provenance = { assistant_composite: true, actor_stream_id: 'fixture:original-producer' };
+const provenance = { assistant_composite: true, assistant_home: true, actor_stream_id: 'fixture:original-producer' };
 const history = [
   event,
   { ...event, daemon_seq: 2, message_id: 'input-b', text: 'Second request' },
@@ -22,6 +22,8 @@ const history = [
     raw: { ...provenance, note_type: 'result', ref: 'message:input-a' } }),
   publication(5, 'batch', { text: 'Both requests are ready', publish_kind: 'prose', reply_to_message_id: 'input-b',
     raw: { ...provenance, response_state: 'final', reply_to_message_ids: ['input-a', 'input-b'] } }),
+  publication(6, 'legacy', { text: 'Unbound update', publish_kind: 'prose',
+    raw: { assistant_composite: true, response_state: 'final' } }),
 ];
 
 function seed(shared: boolean, events: PentacleEvent[] = history): PentacleStreamState {
@@ -47,6 +49,7 @@ test('shared assistant history keeps stream order and frozen reply members', () 
   assert.deepEqual(note?.replyToMessageIds, []);
   assert.equal(note?.responseState, undefined);
   assert.equal(note?.ref, 'message:input-a');
+  assert.equal(current.find(row => row.messageId === 'publication:legacy')?.assistantPublication, undefined);
   const batch = current.find(row => row.messageId === 'publication:batch')?.assistantPublication;
   assert.equal(batch?.sourceStreamId, stream);
   assert.equal(batch?.actorStreamId, 'fixture:original-producer');
