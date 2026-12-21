@@ -147,6 +147,9 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
         if targets is not None and identities != {home}:
             raise ValueError("thread_writer_upgrade_required")
         identities = {home}
+    elif dispatch and targets is None and prior is not None and "classified_set" in prior:
+        # A classified reply can omit tags. The receipt fixes its original destination.
+        identities = {prior["thread_id"]}
     if len(identities) != 1 or ledger is None or ledger.composite_stream != stream:
         raise ValueError("thread_writer_upgrade_required")
     identity, = identities

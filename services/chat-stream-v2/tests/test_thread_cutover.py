@@ -232,6 +232,14 @@ def test_cutoff_holds_already_selected_home_dispatch_and_recovery(tmp_path):
 
 
 def test_preexisting_reply_settles_only_in_its_original_group(tmp_path):
+    _check_preexisting_reply(tmp_path, classified=False)
+
+
+def test_classified_reply_replays_without_tags_after_restart(tmp_path):
+    _check_preexisting_reply(tmp_path, classified=True)
+
+
+def _check_preexisting_reply(tmp_path, *, classified):
     from test_assistant_owed import ROOT, auth, reply
     from test_thread_registry import OPERATOR, command, configure, run, tag, timeline
 
@@ -240,14 +248,30 @@ def test_preexisting_reply_settles_only_in_its_original_group(tmp_path):
         route = await h.route("existing")
         first, other = [(await command(h, "open", caller=auth(h), title=title))["thread_id"]
                         for title in ("First", "Other")]
-        await tag(h, "existing", first)
+        if classified:
+            await h.ledger.request("setting.set", {"name": "thread.first_reply_enforcement", "value": "on"}, OPERATOR)
+            result = await h.composite.classify(dict(dispatch_id=route["dispatch_id"], request_id="classify",
+                _auth_context=auth(h), inputs={route["input_identity"]: {"tags": ["thread:" + first]}}),
+                actor_stream_id=ROOT)
+            assert result["status"] == "committed"
+        else:
+            await tag(h, "existing", first)
         await h.ledger.request("setting.set", {"name": CUTOFF, "value": "on"}, OPERATOR)
-        with pytest.raises(ValueError, match="thread_writer_upgrade_required"):
-            await h.composite.publish(reply(h, route, tags=["thread:" + other]), actor_stream_id=ROOT)
-        assert not await h.answers()
-        message = reply(h, route, tags=["thread:" + first])
+        if not classified:
+            with pytest.raises(ValueError, match="thread_writer_upgrade_required"):
+                await h.composite.publish(reply(h, route, tags=["thread:" + other]), actor_stream_id=ROOT)
+            assert not await h.answers()
+        message = reply(h, route) if classified else reply(h, route, tags=["thread:" + first])
         result = await h.composite.publish(message, actor_stream_id=ROOT)
+        if classified:
+            assert h.store.stop()
+            h.store.start()
         assert (await h.composite.publish(message, actor_stream_id=ROOT))["duplicate"]
+        if classified:
+            with pytest.raises(ValueError, match="assistant_publication_idempotency_conflict"):
+                await h.composite.publish(dict(message, message="Changed answer"), actor_stream_id=ROOT)
+            with pytest.raises(ValueError, match="assistant_publish_conflict"):
+                await h.composite.publish(dict(message, tags=["thread:" + other]), actor_stream_id=ROOT)
         entry, = await timeline(h, first, kind="publication")
         assert entry["subject_id"] == result["publication_key"]
         assert len(await h.answers()) == 1

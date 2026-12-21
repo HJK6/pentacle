@@ -252,6 +252,10 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
     from sessions import VerbError
     from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, SENDER, _run
     from test_thread_record import APPEND, enable, opened as open_public, rpc
+    import test_send_semantics
+    from store import Store
+    from test_thread_overlap import restart
+    from test_outbound_notices import _DelayedUserProof
     from test_thread_work_notice import drain, notices
     from store_lifecycle_authority import front_desk_spec
     from thread_tags import FILING
@@ -259,6 +263,7 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
     from work_lanes_projection import WorkLanesInventory
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "ledger.db")))
 
     async def body(h):
         h.store.lifecycle_front_desk = front_desk_spec(h.composite)
@@ -331,4 +336,81 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
         await command(h, "lead.set", thread, stream=SENDER)
         await command(h, "lead.clear", thread)
         assert len(await scan()) == 3
+
+        await command(h, "lead.set", thread, stream=SENDER)
+        for expected in (4, 5):
+            await h.store.update_session(*SENDER.split(":", 1), offline_since_ts="2026-01-01T00:00:00Z")
+            assert len(await scan()) == expected
+            proof = h.comms.submission_proof = _DelayedUserProof()
+            await drain(h)
+            proof.landed = True
+            await drain(h)
+            assert h.inputs_at(SEAT_A) == expected - 2
+            await h.store.update_session(*SENDER.split(":", 1), offline_since_ts=None)
+            assert (await h.server._on_work_lanes_show(frame))["projection"]["executor"]["generation"] == h.gen[SENDER]
+            assert len(await scan()) == expected
+            h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        losses = (await scan())[-2:]
+        assert losses[0]["notice_id"] != losses[1]["notice_id"]
+        assert all(row["delivered_at"] for row in losses)
+
+        # The delivery fence observes recovery before the next vacancy sweep.
+        await h.store.update_session(*SENDER.split(":", 1), offline_since_ts="2026-01-01T00:00:00Z")
+        third = (await scan())[-1]
+        await h.store.update_session(*SENDER.split(":", 1), offline_since_ts=None)
+        await drain(h)
+        stale = (await notices(h))[-1]
+        assert stale["notice_id"] == third["notice_id"]
+        assert stale["terminal_reason"] == "thread_work_superseded"
+        assert h.inputs_at(SEAT_A) == 3
+        h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        await h.store.update_session(*SENDER.split(":", 1), offline_since_ts="2026-01-01T00:00:00Z")
+        current = await scan()
+        assert len(current) == 7, "The loss after a recovery observed at the input fence needs its own alert"
+        assert current[-1]["notice_id"] != third["notice_id"]
+        await drain(h)
+        await drain(h)
+        assert h.inputs_at(SEAT_A) == 4
+        assert len(await scan()) == 7
+
+        # The staffed sweep wins between the stale refusal and terminal write.
+        # The late cancellation must not advance the next incident too.
+        await h.store.update_session(*SENDER.split(":", 1), offline_since_ts=None)
+        await scan()
+        await h.store.update_session(*SENDER.split(":", 1), offline_since_ts="2026-01-01T00:00:00Z")
+        racing = (await scan())[-1]
+        await h.store.update_session(*SENDER.split(":", 1), offline_since_ts=None)
+        terminal = h.store.terminal_outbound_notice
+        observed = []
+
+        async def sweep_first(notice_id, **kwargs):
+            assert notice_id == racing["notice_id"]
+            await scan()
+            observed.append(notice_id)
+            return await terminal(notice_id, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.store, "terminal_outbound_notice", sweep_first)
+            await drain(h)
+        assert observed == [racing["notice_id"]] and h.inputs_at(SEAT_A) == 4
+        await h.store.update_session(*SENDER.split(":", 1), offline_since_ts="2026-01-01T00:00:00Z")
+        final = await scan()
+        assert len(final) == 9
+        prefix, number = racing["notice_id"].rsplit(":", 1)
+        assert final[-1]["notice_id"] == f"{prefix}:{int(number) + 1}"
+
+        # Only a typed cancellation of this still-current undelivered alert counts.
+        def controls(conn):
+            import json
+            import thread_work_notice as work
+            notice = final[-1]
+            prepared = json.dumps(dict(json.loads(notice["metadata"]), thread_work_prepared=1))
+            with conn:
+                work.record_stop(conn, notice, work.MISSING)
+                work.record_stop(conn, dict(notice, delivered_at="sent"), work.STALE)
+                work.record_stop(conn, dict(notice, metadata=prepared), work.STALE)
+                work.record_stop(conn, dict(notice, notice_id=work.HELP + "unrelated"), work.STALE)
+                work.record_stop(conn, first, work.STALE)  # Old assignment.
+        await h.store.submit(controls)
+        assert len(await scan()) == 9
     _run(tmp_path, body, front_desk=True)
