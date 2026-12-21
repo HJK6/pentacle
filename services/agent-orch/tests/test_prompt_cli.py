@@ -270,6 +270,13 @@ def test_prompt_ask_prints_fallback_json_and_inline_block(monkeypatch, capsys):
 def test_thread_question_reaches_rpc_without_an_unbound_fallback(monkeypatch, capsys, outcome, thread):
     from agent_orch import wsclient
 
+    if thread == "new":
+        with pytest.raises(SystemExit) as rejected:
+            cli.build_parser().parse_args(["prompt", "ask", "--title", "Review", "--body", "Review this", "--thread-id", thread])
+        assert rejected.value.code == 2
+        assert "expected a thread ID" in capsys.readouterr().err
+        return
+
     producer = "hostb:codex-a"
     monkeypatch.setenv("PENTACLE_STREAM_ID", producer)
     monkeypatch.setattr(cli, "load_config", lambda: object())

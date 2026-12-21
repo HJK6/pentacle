@@ -258,8 +258,15 @@ def test_asset_cli_over_cap_surfaces_stable_code(monkeypatch, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("thread", ["thr-" + "a" * 32, "new"])
-def test_bound_report_preserves_author_and_thread_to_rpc(monkeypatch, tmp_path, thread):
+def test_bound_report_preserves_author_and_thread_to_rpc(monkeypatch, tmp_path, thread, capsys):
     from agent_orch import wsclient
+
+    if thread == "new":
+        with pytest.raises(SystemExit) as rejected:
+            cli.build_parser().parse_args(["asset", "publish", "--title", "Review", "--type", "report", "--thread-id", thread])
+        assert rejected.value.code == 2
+        assert "expected a thread ID" in capsys.readouterr().err
+        return
 
     calls = []
 
