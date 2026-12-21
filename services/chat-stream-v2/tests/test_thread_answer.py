@@ -117,7 +117,8 @@ def test_scheduled_deferral_reuses_the_lead_after_two_wakes_and_restart(tmp_path
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_only_previously_delivered_request_can_settle_while_deferred(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mapped_lane", [False, True])
+def test_only_previously_delivered_request_can_settle_while_deferred(tmp_path, monkeypatch, mapped_lane):
     from test_outbound_notices import _DelayedUserProof
     from test_thread_wake import decide, events, FUTURE, show
     from test_thread_work_notice import drain, notices
@@ -126,11 +127,16 @@ def test_only_previously_delivered_request_can_settle_while_deferred(tmp_path, m
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
-        ledger, _ = await prepare(h)
-        h.composite.thread_ledger = ledger
-        identity = await opened(h)
-        await enable(h)
-        sequence = await bind(h, identity)
+        if mapped_lane:
+            from test_thread_lane_continuity import mapped
+            _, sequence = await mapped(h)
+            identity = h.thread
+        else:
+            ledger, _ = await prepare(h)
+            h.composite.thread_ledger = ledger
+            identity = await opened(h)
+            await enable(h)
+            sequence = await bind(h, identity)
         in_flight = await save(h, identity, "in-flight")
         await return_due(h.composite)
         proof = h.comms.submission_proof = _DelayedUserProof()

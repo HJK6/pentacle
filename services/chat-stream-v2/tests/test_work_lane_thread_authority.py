@@ -256,7 +256,6 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
     from store_lifecycle_authority import front_desk_spec
     from thread_tags import FILING
     from thread_reply_duty import return_due
-    from work_lane_vacancy import tick as tick_vacancies
     from work_lanes_projection import WorkLanesInventory
 
     monkeypatch.chdir(tmp_path)
@@ -315,11 +314,8 @@ def test_vacancy_wakes_desk_independently_of_requests_and_rechecks_replacement(t
         await enable(h)
         for key in ("pending-one", "pending-two"):
             await rpc(h, APPEND, thread_id=thread, request_id=key, input="Request kept on the thread")
-        # Isolate the lane pass from the sibling pending-work scan. The stored
-        # request settlement below must not invalidate the lane notice.
-        await tick_vacancies(h.ledger)
-        await tick_vacancies(h.ledger)
-        first, lost = await notices(h)
+        # Multiple pending requests and the lane must share a single incident.
+        first, lost = await scan()
         assert lost["notice_id"] != first["notice_id"] and not lost["terminal_at"]
         def settle(conn):
             with conn:

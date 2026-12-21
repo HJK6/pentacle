@@ -49,8 +49,7 @@ def current_assignment(conn, thread_id, request_id=None, *, settling=False):
     if not row:
         return None
     binding = _binding(row)
-    open_lane = getattr(store_work_lanes, "open_accountable_lane_conn", None)
-    lane = open_lane(conn, effective) if open_lane else None
+    lane = store_work_lanes.open_accountable_lane_conn(conn, effective)
     if lane and store_work_lanes.lane_executor_conn(conn, lane, retained=deferred) != binding:
         return None
     return dict(binding, assignment_sequence=max(changed, joined, row["sequence"]))
@@ -88,11 +87,9 @@ def qualifies(conn, thread_id):
 
 
 def lead_may_read(conn, actor, generation, thread_id):
-    from store_work_lanes import lane_executor_conn, open_accountable_lane_conn
-
     expected = {"stream_id": actor, "generation": generation}
-    if (lane := open_accountable_lane_conn(conn, thread_id)) is not None:
-        return lane_executor_conn(conn, lane) == expected
+    if (lane := store_work_lanes.open_accountable_lane_conn(conn, thread_id)) is not None:
+        return store_work_lanes.lane_executor_conn(conn, lane) == expected
     return current_lead(conn, thread_id) == expected and seat_active(conn, actor, generation)
 
 
@@ -138,7 +135,7 @@ def follow_seat(conn, from_sid, from_gen, to_sid, to_gen):
     thread_id = lead_thread_of(conn, from_sid)
     if thread_id is None:
         return None
-    previous = globals().get("retained_lead", current_lead)(conn, thread_id)
+    previous = retained_lead(conn, thread_id)
     if previous["generation"] != from_gen:
         return None
     from thread_direct import audience, membership

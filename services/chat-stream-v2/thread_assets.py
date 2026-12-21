@@ -34,7 +34,7 @@ def _public(conn, ledger, origin, item=None):
 
 def _handler(conn, identity):
     lead = leads.current_lead(conn, identity)
-    if (lead and leads.seat_active(conn, **lead)
+    if (lead and leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity)
             and not thread_direct.reserved_name(lead["stream_id"])
             and not thread_direct.membership(conn, lead["stream_id"])):
         return lead

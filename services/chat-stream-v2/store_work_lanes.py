@@ -604,8 +604,7 @@ def _binding_columns(lead):
 def _thread_lead(conn, thread_id, *, retained=False):
     import thread_leads
 
-    # The retained lookup is supplied by the scheduled deferral integration.
-    lookup = getattr(thread_leads, "retained_lead", thread_leads.current_lead) if retained else thread_leads.current_lead
+    lookup = thread_leads.retained_lead if retained else thread_leads.current_lead
     return lookup(conn, thread_id)
 
 

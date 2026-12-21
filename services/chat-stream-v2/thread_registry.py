@@ -205,7 +205,7 @@ def _title(value):
 
 def _set_lead(conn, current, sid, actor, generation, front_desk):
     identity = current["thread_id"]
-    if current["state"] != "open" and not getattr(lifecycle, "scheduled_deferral", lambda *_: False)(conn, identity):
+    if current["state"] != "open" and not lifecycle.scheduled_deferral(conn, identity):
         raise ValueError("thread_transition_invalid")
     seat = _seat_conn(conn, sid) if isinstance(sid, str) else None
     if (not seat or sid == current["stream_id"] or fd_backend_conn(conn, sid, front_desk)
@@ -219,7 +219,7 @@ def _set_lead(conn, current, sid, actor, generation, front_desk):
         raise ValueError("thread_lead_handoff_in_flight")
     if leads.lead_thread_of(conn, sid) not in (None, identity):
         raise ValueError("thread_lead_seat_busy")
-    previous = getattr(leads, "retained_lead", leads.current_lead)(conn, identity)
+    previous = leads.retained_lead(conn, identity)
     if previous != {"stream_id": sid, "generation": target_generation}:
         leads.write_lead_set(conn, identity, sid, target_generation, previous, actor, generation)
 
@@ -276,7 +276,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
             _set_lead(conn, current, args.get("stream"), actor, generation, front_desk)
             return _show(conn, stream, identity, questions_path=questions_path)
         if action == "thread.lead.clear":
-            previous = getattr(leads, "retained_lead", leads.current_lead)(conn, identity)
+            previous = leads.retained_lead(conn, identity)
             if previous is None:
                 return current
             leads.write_lead_clear(conn, identity, previous, actor, generation)

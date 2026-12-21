@@ -66,8 +66,7 @@ def _decision(conn, ledger, row):
     def escalate(reason, episode):
         desk = thread_subscription._desk_recipient(conn, ledger.composite)
         if reason in {"no_assignment", "assignment_lost"}:
-            lane = getattr(store_work_lanes, "open_accountable_lane_conn", None)
-            if lane and lane(conn, effective):
+            if store_work_lanes.open_accountable_lane_conn(conn, effective):
                 return None
             # The incident belongs to the binding event, not whichever request
             # happened to reach the scan first.
