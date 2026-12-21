@@ -1324,10 +1324,13 @@ class AssistantComposite:
                             if input_id in checked_home_answers:
                                 continue
                             checked_home_answers.add(input_id)
-                            if await self.home_question_recover(stream_id, input_id, question_id):
-                                await self.store.complete_assistant_home_question(stream_id=stream_id,
-                                                                                  input_identity=input_id,
-                                                                                  question_id=question_id)
+                            try:
+                                if await self.home_question_recover(stream_id, input_id, question_id):
+                                    await self.store.complete_assistant_home_question(
+                                        stream_id=stream_id, input_identity=input_id, question_id=question_id)
+                            except Exception as exc:
+                                log.warning("Assistant home answer recovery failed for input %s (%s)",
+                                            input_id, type(exc).__name__)
                     route = await self.store.claim_assistant_composite_route(
                         stream_id=self.config.stream_id, owner=self._owner,
                         public_home=self.config.name == primary_assistant_name(),
