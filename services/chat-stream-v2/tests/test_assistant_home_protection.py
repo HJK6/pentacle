@@ -678,14 +678,19 @@ def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeyp
                 submission = dict(target, question_id=question_id, submit_id="home-review-receipt")
                 if mode == "concurrent":
                     submitting = asyncio.Event()
+                    recovering = asyncio.Event()
                     publish_owner = asyncio.Event()
                     rebind_started = asyncio.Event()
                     release = asyncio.Event()
                     original_intake = h.composite.accept_input
                     original_fence = thread_assets.admission_fence
+                    delivery_lock_at_intake = []
 
                     async def defer_review_delivery(*args, **kwargs):
+                        delivery_lock_at_intake.append(assets._delivery_lock.locked())
                         submitting.set()
+                        if len(delivery_lock_at_intake) == 2:
+                            recovering.set()
                         await release.wait()
                         return await original_intake(*args, **kwargs)
 
@@ -707,6 +712,11 @@ def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeyp
                         owned = [submit_task]
                         try:
                             await asyncio.wait_for(submitting.wait(), timeout=5)
+                            assert delivery_lock_at_intake == [False]
+                            recovery_task = asyncio.create_task(assets.recover_submits(bound_only=True))
+                            owned.append(recovery_task)
+                            await asyncio.wait_for(recovering.wait(), timeout=5)
+                            assert delivery_lock_at_intake == [False, False]
                             publish_task = asyncio.create_task(assets.asset({"type": "asset.publish", "stream_id": SEAT_A,
                                 "asset_id": "concurrent-review", "title": "Independent report", "content_type": "report",
                                 "body": json.dumps(report_document("pool")), "thread_id": origin, "_auth_context": auth}))
@@ -716,9 +726,10 @@ def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeyp
                             owned.append(rebind_task)
                             await asyncio.wait_for(rebind_started.wait(), timeout=5)
                             release.set()
-                            done, pending = await asyncio.wait(owned, timeout=2)
+                            _, pending = await asyncio.wait(owned, timeout=2)
                             assert not pending, "Submit, report publish and desk rebind did not settle"
                             submitted = submit_task.result()
+                            recovery_task.result()
                             assert publish_task.result()["type"] == "asset.publish.ok"
                         finally:
                             release.set()

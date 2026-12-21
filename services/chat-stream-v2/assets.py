@@ -519,7 +519,11 @@ class Assets:
                 log.exception("report Submit delivery pending until next review write")
 
     async def _deliver_submit(self, receipt):
-        async with self._delivery_lock:
+        # The home route deduplicates its saved receipt in the composite and
+        # question stores. It must not carry the ordinary delivery lock into
+        # the composite binding while another answer is recovering feedback.
+        delivery_lock = nullcontext() if receipt.get("home_answer_actor") else self._delivery_lock
+        async with delivery_lock:
             submit_id = receipt["result"]["submit_id"]
             # An older answer and recovery can both queue the same receipt.
             if not await self._call("submit_pending", submit_id=submit_id):
