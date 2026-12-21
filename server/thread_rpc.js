@@ -70,6 +70,12 @@ function createThreadRpc({ client, authority } = {}) {
     return read(event.sender, scope, { type: 'thread_ledger.timeline', thread: threadId, full: true,
       ...(afterKey ? { after_key: afterKey.slice() } : {}) }, 'thread_ledger.timeline');
   }
+  function homeResolve(event, scope, threadId, messageId) {
+    if (!present(threadId) || (messageId != null && !present(messageId))) throw new TypeError('Thread unavailable');
+    const type = 'thread_ledger.assistant.home.resolve';
+    return read(event.sender, scope,
+      { type, thread_id: threadId, ...(messageId ? { message_id: messageId } : {}) }, type);
+  }
   function status(event, scope, threadId, originalRequestId, requestId) {
     if (![threadId, originalRequestId, requestId].every(present) || originalRequestId === requestId) throw new TypeError('Thread unavailable');
     return read(event.sender, scope, { type: 'thread_ledger.thread.append.status', thread_id: threadId,
@@ -101,7 +107,8 @@ function createThreadRpc({ client, authority } = {}) {
         if (payload?.type === 'thread_ledger.thread.append.v2' && error?.type === payload.type + '.error'
           && error.request_id === payload.request_id && (error.thread_id === undefined || error.thread_id === payload.thread_id)
           && ['thread_transition_invalid', 'thread_append_v2_disabled', 'thread_revision_conflict', 'thread_evolution_disabled',
-            'thread_public_append_unauthorized', 'thread_direct_unauthorized', 'thread_public_append_audience_unavailable']
+            'thread_public_append_unauthorized', 'thread_direct_unauthorized', 'thread_public_append_audience_unavailable',
+            'thread_not_found']
             .includes(error.error_code)) {
           return { type: error.type, thread_id: payload.thread_id, request_id: error.request_id, refused: true };
         }
@@ -116,6 +123,6 @@ function createThreadRpc({ client, authority } = {}) {
     });
   }
   function invalidate(sender) { openings.delete(sender); shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
-  return { list, show, timeline, status, statusV2, pending, append, start, startStatus, invalidate };
+  return { list, show, timeline, homeResolve, status, statusV2, pending, append, start, startStatus, invalidate };
 }
 module.exports = { createThreadRpc };

@@ -58,6 +58,7 @@ const panes = new WeakMap();
 let laneInventory = core.emptyWorkLanesInventory();
 let laneInventoryCurrent = false;
 let pendingLaneLink = new URLSearchParams(location.search).get('lane');
+let pendingThreadLink = new URLSearchParams(location.search).get('thread');
 const laneReads = createLaneReads({ show: (laneId, options) => cc.workLanesShow(laneId, options) });
 const laneConnection = { stateVersion: null, connected: false, error: null };
 const laneListeners = new Set();
@@ -284,6 +285,7 @@ chatsButton.setAttribute('aria-expanded', 'false');
 chatsButton.setAttribute('aria-controls', popover.id);
 let assistantComposerControl = null; let assistantComposerStream = null; let limitsControl = null;
 let threadsControl = null;
+let threadsProtection = false;
 function openThreads() {
   showPopover('threads');
   threadsButton.setAttribute('aria-expanded', 'true');
@@ -940,6 +942,16 @@ function focusOnScreen() {
 }
 function render() {
   const a = assistantSession();
+  const protectedHome = a?.capabilities?.protected_home_v1 === true;
+  if (threadsProtection !== protectedHome) {
+    threadsProtection = protectedHome;
+    if (state.popover === 'threads') {
+      threadsControl?.destroy();
+      threadsControl = null;
+      popover.replaceChildren();
+    }
+  }
+  if (protectedHome && pendingThreadLink) void openProtectedThreadLink(a);
   focusOnScreen();
   paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a?.stream_id);
   const assistantName = a?.assistant_display_name || a?.display_name || a?.title || 'Assistant'; brand.setAttribute('aria-label', assistantName); brand.title = assistantName;
@@ -1173,6 +1185,44 @@ function showAssistant() {
   syncLayout();
   if (!wasOnStage && !wasOverlay && !assistant.hidden && innerWidth >= layout.PHONE_WIDTH) assistantComposerControl?.focus();
 }
+async function openProtectedThreadLink(session) {
+  const threadId = pendingThreadLink;
+  pendingThreadLink = null;
+  const messageId = new URLSearchParams(location.search).get('message');
+  try {
+    const scope = await cc.threadScopeGet?.();
+    if (!scope) return;
+    const resolved = await cc.threadHomeResolve?.(scope.namespace, threadId, messageId);
+    const current = await cc.threadScopeGet?.();
+    if (current?.namespace !== scope.namespace || current.connectionGeneration !== scope.connectionGeneration
+        || assistantSession()?.stream_id !== session.stream_id
+        || resolved?.type !== 'thread_ledger.assistant.home.resolve.ok' || resolved.source_thread_id !== threadId
+        || resolved.stream_id !== session.stream_id || messageId && resolved.message_id !== messageId) return;
+    showAssistant();
+    if (!messageId) return;
+    const pane = paneFor(assistantInner);
+    const sameReader = () => assistantSession()?.stream_id === session.stream_id
+      && assistantInner.dataset.streamId === session.stream_id && !assistant.hidden;
+    let oldest;
+    while (sameReader()) {
+      const detail = store.selectSessionDetail(session.stream_id, { visibleCount: 'all', includeDraft: false });
+      const index = detail?.transcriptItems.findIndex(item => item.messageId === messageId) ?? -1;
+      if (index >= 0) {
+        pane.rows = detail.transcriptItems.length;
+        pane.expanded = true;
+        paintRows(assistantInner, session.stream_id);
+        const key = JSON.stringify([session.stream_id, detail.transcriptItems[index].id]);
+        transcriptRows(assistantInner).find(row => row.dataset.transcriptKey === key)?.scrollIntoView({ block: 'center' });
+        break;
+      }
+      const retained = historyReads.retained(session.stream_id).oldest;
+      if (!historyReads.hasOlder(session.stream_id) || retained === oldest) break;
+      oldest = retained;
+      const page = await historyReads.loadOlderPage(session.stream_id, sameReader);
+      if (!page?.ok || !page.received) break;
+    }
+  } catch { /* Treat an unavailable protected link like an unavailable thread. */ }
+}
 brand.onclick = showAssistant;
 keepButton.onclick = () => {
   state.layout = state.layout.overlay ? layout.keepAssistant(state.layout, innerWidth) : layout.toggleFullScreen(state.layout, 'assistant', innerWidth);
@@ -1334,6 +1384,16 @@ const questionReport = {
 questionsControl = createQuestions({ document, cc, buildId: config.buildId, laneReads, renderLaneIcon, storage, design: questionDesign, report: questionReport, recorderOptions: microphone.recorderOptions,
   notificationStore: questionNotifications,
   threadHome: () => assistantSession()?.capabilities?.thread_home_v2 === true, openThreads,
+  protectedHome: () => assistantSession()?.capabilities?.protected_home_v1 === true,
+  openHomeDiscussion: message => {
+    const assistant = assistantSession();
+    if (!assistant) return;
+    showAssistant();
+    mountAssistantComposer(assistant.stream_id);
+    const prior = drafts.get(assistant.stream_id)?.text;
+    assistantComposerControl?.setText([prior, message].filter(Boolean).join('\n\n'));
+    assistantComposerControl?.focus();
+  },
   sendLaterMessage: message => { const assistant = assistantSession(); return assistant ? store.sendTurn(assistant.stream_id, message) : ''; },
   retryLaterMessage: id => store.retryOptimisticSend(id), laterMessageState,
  getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),

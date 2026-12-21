@@ -2,11 +2,13 @@
 
 const {
   QUESTION_SNOOZE_PRESETS,
+  questionLaterDraft,
   questionLaterMessage,
   questionSnoozeSupported,
 } = require('../../pentacle-chat-core/src/services/questionSnooze.ts');
 
 function createQuestionLater({ document, cc, threadHome = () => false, openThreads,
+  protectedHome = () => false, openHomeDiscussion,
   sendLaterMessage, retryLaterMessage, laterMessageState, redraw, onSnoozed, isBusy = () => false, now = () => Date.now() }) {
   const states = new Map();
 
@@ -75,6 +77,14 @@ function createQuestionLater({ document, cc, threadHome = () => false, openThrea
   function mount(form, actions, item, isLater) {
     if (!item.id || !questionSnoozeSupported(item.notification?.question) || typeof cc.promptSnooze !== 'function') return;
     const state = stateFor(item.id);
+    const home = protectedHome() && item.notification?.question?.assistant_home === true;
+    const openDiscussion = () => {
+      if (state.sendId) return;
+      state.mode = null;
+      openHomeDiscussion?.(questionLaterDraft(item.id, state.draft));
+      state.draft = '';
+      redraw();
+    };
     // A secret entry card keeps the presets but not "Something else", whose typed words go to the front desk.
     const typedAllowed = item.notification?.question?.card?.subkind !== 'secret';
     if (!typedAllowed && state.mode === 'custom') state.mode = 'presets';
@@ -110,7 +120,8 @@ function createQuestionLater({ document, cc, threadHome = () => false, openThrea
         setDisabled(button(presets, label, () => { void snooze(item, new Date(Date.now() + durationMs).toISOString()); }), state.sending);
       }
       if (typedAllowed) {
-        const choice = threadHome() ? button(presets, 'Open Threads', openThreads)
+        const choice = home ? button(presets, 'Open Assistant', openDiscussion)
+          : threadHome() ? button(presets, 'Open Threads', openThreads)
           : button(presets, 'Something else', () => { state.mode = 'custom'; redraw(); });
         setDisabled(choice, state.sending);
       }
@@ -124,7 +135,8 @@ function createQuestionLater({ document, cc, threadHome = () => false, openThrea
       input.readOnly = !!state.sendId || threadHome();
       panel.appendChild(input);
       if (threadHome()) {
-        button(panel, 'Open Threads', openThreads);
+        if (home) button(panel, 'Open Assistant', openDiscussion);
+        else button(panel, 'Open Threads', openThreads);
         return;
       }
       const retry = canRetry(sendStatus);

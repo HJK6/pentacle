@@ -629,7 +629,8 @@ def _open_direct_dispatches_conn(conn: sqlite3.Connection, stream_id: str,
     Batch membership never affects openness; a closing row counts as a final.
     """
     sql = ("SELECT r.route_id,r.dispatch_id,r.input_identity,r.reply_to_question_id,"
-           "r.route_target,r.route_target_generation FROM v2_assistant_composite_routes r "
+           "r.route_target,r.route_target_generation,json_extract(r.route_json,'$.home_thread_id') AS home_thread_id "
+           "FROM v2_assistant_composite_routes r "
            "WHERE r.stream_id=? AND r.routing_state='resolved' AND r.dispatch_id IS NOT NULL "
            "AND r.delivery_state IN ('intent','committed_pending','uncertain','landed') "
            "AND json_extract(r.route_json,'$.admission_mode')='direct_primary' "
@@ -793,7 +794,8 @@ def _input_dispatches(conn, stream_id, members):
 
 def _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation):
     rows = conn.execute(f"""
-        SELECT r.route_id,r.dispatch_id,r.input_identity,r.route_json,r.route_target,r.route_target_generation
+        SELECT r.route_id,r.dispatch_id,r.input_identity,r.route_json,r.route_target,r.route_target_generation,
+               json_extract(r.route_json,'$.home_thread_id') AS home_thread_id
         FROM v2_assistant_composite_routes r
         WHERE r.stream_id=? AND {_ORDINARY_INPUT} {thread_reply_duty.exclude_held(conn)}
         AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
@@ -2172,6 +2174,7 @@ class _RoutingStoreMixin:
         destination=None,
         open_thread=None,
         public_home: bool = False,
+        home_question_answer: bool = False,
     ) -> dict[str, Any]:
         """Atomically append the visible USER event and its routing receipt.
 
@@ -2228,7 +2231,8 @@ class _RoutingStoreMixin:
                 raise ValueError("authentication_required")
             return OPERATOR_ORIGIN
 
-        def _ensure_receipt(conn: sqlite3.Connection, stamp: str, frozen_meta: dict | None = None) -> str:
+        def _ensure_receipt(conn: sqlite3.Connection, stamp: str, frozen_meta: dict | None = None,
+                            original_receipt: str | None = None) -> str:
             # The canonical USER admission is landed even while its answer is
             # pending. Keep the mobile/desktop transport attempt in the same
             # transaction as the USER row, including a rotated-request retry.
@@ -2242,7 +2246,7 @@ class _RoutingStoreMixin:
                     raise ValueError("assistant_receipt_request_conflict")
                 return str(prior["receipt_id"])
             from store import _send_wire_digest  # local import avoids a Store façade import cycle
-            receipt_id = "assistant-receipt-" + hashlib.sha256(
+            receipt_id = original_receipt or "assistant-receipt-" + hashlib.sha256(
                 (stream_id + "\x00" + input_identity + "\x00" + input_request_id).encode("utf-8"),
             ).hexdigest()[:32]
             kind = ("image_and_text" if attachments and body else
@@ -2322,7 +2326,18 @@ class _RoutingStoreMixin:
                     if frozen_meta is None:
                         # Legacy/no-context admission cannot acquire later page visits.
                         frozen_meta = {"voice": {"duration_s": voice_meta["voice"]["duration_s"]}} if voice_meta else {}
-                    record["receipt_id"] = _ensure_receipt(conn, _routing_iso_now(), frozen_meta) if direct_primary or destination is not None else None
+                    original_receipt = None
+                    if direct_primary and (home_thread := prior_payload.get("home_thread_id")):
+                        import thread_home
+
+                        if thread_home.input_owner(conn, stream_id, record["input_identity"], home_thread):
+                            original_receipt = thread_home.original_receipt(conn, stream_id, record["input_identity"])
+                            if not original_receipt:
+                                raise ValueError("assistant_home_receipt_unverified")
+                    record["receipt_id"] = (
+                        _ensure_receipt(conn, _routing_iso_now(), frozen_meta, original_receipt)
+                        if direct_primary or destination is not None else None
+                    )
                     record["duplicate"] = True
                     conn.commit()
                     return record
@@ -2335,6 +2350,10 @@ class _RoutingStoreMixin:
                         import thread_record
                         admission_payload["home_thread_id"] = thread_record.home_group(
                             conn, home_ledger, stream_id, actor_stream_id, input_identity)
+                if home_question_answer:
+                    if "home_thread_id" not in admission_payload or not reply_to_question_id:
+                        raise ValueError("assistant_home_question_unverified")
+                    admission_payload["home_question_answer_pending"] = True
                 if direct_primary:
                     if direct_binding is not None:
                         from store_assistant_binding import _route_binding_conn
@@ -2443,6 +2462,21 @@ class _RoutingStoreMixin:
 
         return await self.commit_attachment_input(attachments, _op)
 
+    async def complete_assistant_home_question(self, *, stream_id: str, input_identity: str, question_id: str) -> None:
+        def _op(conn):
+            with conn:
+                released = conn.execute("""UPDATE v2_assistant_composite_routes
+                    SET route_json=json_remove(route_json,'$.home_question_answer_pending')
+                    WHERE stream_id=? AND input_identity=? AND reply_to_question_id=?
+                      AND routing_state='queued' AND json_extract(route_json,'$.home_question_answer_pending')=1""",
+                                        (stream_id, input_identity, question_id)).rowcount
+                if released:
+                    conn.execute("""UPDATE v2_assistant_composite_lanes
+                        SET pending_question_id=NULL,version=version+1,updated_at=?
+                        WHERE stream_id=? AND pending_question_id=? AND phase IN ('discussion','execution','waiting')""",
+                                 (_routing_iso_now(), stream_id, question_id))
+        await self.submit(_op)
+
     async def claim_assistant_composite_route(
         self, *, stream_id: str, owner: str, lease_seconds: float = 60.0, public_home: bool = False,
     ) -> dict[str, Any] | None:
@@ -2458,6 +2492,7 @@ class _RoutingStoreMixin:
                     """SELECT * FROM v2_assistant_composite_routes
                        WHERE stream_id=? AND routing_state='queued'
                          AND route_id NOT GLOB 'thread-route-*'
+                         AND json_extract(route_json,'$.home_question_answer_pending') IS NOT 1
                          AND (lease_until IS NULL OR lease_until<?)
                          AND (NOT ? OR actor_stream_id GLOB 'scoped:*' OR json_extract(route_json,'$.desk_dispatch')=1
                               OR json_extract(route_json,'$.home_thread_id') IS NOT NULL)
@@ -2594,6 +2629,7 @@ class _RoutingStoreMixin:
                     return None
                 existing = dict(row)
                 stamp = _routing_iso_now()
+                prior_payload = json.loads(row["route_json"] or "{}")
                 payload = route_payload
                 batched_into = None
                 if direct_batch is not None:
@@ -2603,12 +2639,14 @@ class _RoutingStoreMixin:
                     enforcing = bool(binding and binding[4] == primary_assistant_name()
                                      and thread_tags.setting(conn, thread_tags.ENFORCE) == "on")
                     find_open = _pending_ordinary_inputs_conn if enforcing else _open_direct_dispatches_conn
-                    payload, batched_into = direct_batch([
+                    protected = thread_tags.setting(conn, thread_tags.PROTECTED_HOME) != "off"
+                    members = [
                         item for item in find_open(
                             conn, row["stream_id"], route_target, route_target_generation)
                         if item["route_id"] != route_id
-                    ], enforcing)
-                prior_payload = json.loads(row["route_json"] or "{}")
+                        and (not protected or item["home_thread_id"] == prior_payload.get("home_thread_id"))
+                    ]
+                    payload, batched_into = direct_batch(members, enforcing)
                 merged_payload = dict(payload) if payload is not None else dict(prior_payload)
                 origin = prior_payload.get("direct_binding_origin")
                 if binding_guard is not None:
@@ -2953,12 +2991,18 @@ class _RoutingStoreMixin:
                     saved_payload = {k: v for k, v in canonical_payload.items() if k not in NOTE_FIELDS}
                     saved_event = {k: v for k, v in event.items() if k not in NOTE_FIELDS}
                     saved_event["raw"] = {k: v for k, v in event["raw"].items() if k not in NOTE_FIELDS}
+                target = None
+                home_owner = None
                 if public_home:
+                    import thread_home
                     import thread_record
+
+                    members = effective_reply_ids or ([reply_to_message_id] if reply_to_message_id else [])
                     target = thread_record.publication_target(
                         conn, publication_ledger, stream_id, publication_tags, prior_payload,
-                        dispatch_id, effective_reply_ids or [reply_to_message_id])
+                        dispatch_id, members)
                     if target:
+                        home_owner = thread_home.publication_home(conn, stream_id, target, reply_to_ids=members)
                         saved_payload = dict(saved_payload, thread_id=target)
                         if not filing_tags_present:
                             publication_tags = ["thread:" + target]
@@ -2979,6 +3023,8 @@ class _RoutingStoreMixin:
                     strict_publication=strict,
                     reply_to_message_ids=effective_reply_ids,
                 )
+                if home_owner and not stored["duplicate"]:
+                    thread_home.record_publication(conn, stream_id, publication_key, target)
                 if not stored["duplicate"] and (publish_kind == "result"
                         or saved_payload.get("response_state") in ("acknowledged", "final")):
                     _end_return_notices_conn(conn, stream_id, stored["event_id"], stored["created_at"])

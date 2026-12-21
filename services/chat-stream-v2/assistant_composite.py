@@ -387,6 +387,7 @@ class AssistantComposite:
         broadcast: Broadcast | None = None,
         question_operation: QuestionOperation | None = None,
         question_answer: QuestionAnswer | None = None,
+        home_question_state: Callable[[str, str], Awaitable[str | None]] | None = None,
         publication_attachments: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
         voice_answers_validate: VoiceAnswersValidate | None = None,
         sessions: Any = None,
@@ -407,6 +408,7 @@ class AssistantComposite:
         self.broadcast = broadcast
         self.question_operation = question_operation
         self.question_answer = question_answer
+        self.home_question_state = home_question_state
         self.voice_answers_validate = voice_answers_validate
         self.publication_attachments = publication_attachments
         self._worker: asyncio.Task[None] | None = None
@@ -881,9 +883,11 @@ class AssistantComposite:
         if self.config.name == primary_assistant_name() and getattr(self.thread_ledger, "thread_home", False):
             projected["capabilities"]["thread_home_v2"] = True
         if self.config.name == primary_assistant_name() and getattr(self.thread_ledger, "protected_home", False):
-            from thread_home import CAPABILITY
+            from thread_home import CAPABILITY, SHARED_HISTORY_CAPABILITY
 
             projected["capabilities"][CAPABILITY] = True
+            if self.thread_ledger.shared_home_history:
+                projected["capabilities"][SHARED_HISTORY_CAPABILITY] = True
         # Store owns composite lifecycle generations too. A projection must
         # never invent a generation when no authoritative row supplied one.
         if not isinstance(row.get("session_generation"), str) or not row["session_generation"]:
@@ -957,15 +961,24 @@ class AssistantComposite:
         # invitation to run the classifier.  Validate a new reply before
         # admitting its USER event; a durable retry returns its old receipt
         # even if the downstream binding has since handed off.
+        question_id = _optional_id(msg.get("reply_to_question_id"))
+        home_question = False
+        if existing is None and question_id and self.home_question_state is not None:
+            state = await self.home_question_state(self.config.stream_id, question_id)
+            if state is not None and state != "open":
+                raise ValueError("assistant_home_question_settled")
+            home_question = state == "open"
         explicit_target = None if existing is not None else await self._explicit_reply_target({
             "reply_to_message_id": _optional_id(msg.get("reply_to_message_id")),
-            "reply_to_question_id": _optional_id(msg.get("reply_to_question_id")),
+            "reply_to_question_id": question_id,
+            "home_question": home_question,
         })
         record = await self.store.admit_assistant_composite_input(
             stream_id=self.config.stream_id,
             input_identity=input_identity,
             input_request_id=request_id,
             public_home=self.config.name == primary_assistant_name(),
+            home_question_answer=home_question,
             home_ledger=self.thread_ledger if msg.get("thread_home_v2") is True else None,
             body=body,
             attachments=attachments,
@@ -987,6 +1000,13 @@ class AssistantComposite:
             if (msg.get("_auth_context") or {}).get("outbound_finisher") is True else None,
         )
         receipt_id = record.get("receipt_id")
+        from thread_home import CAPABILITY
+
+        protected_client = (msg.get(CAPABILITY) is True and scoped_credential_id is None
+                            and operator_admission is not None
+                            and self.config.name == primary_assistant_name()
+                            and getattr(self.thread_ledger, "protected_home", False))
+        capabilities = {CAPABILITY: True} if protected_client else {}
         await self.refresh_activity()
         if not record.get("duplicate"):
             self._advance_summary(record["event"])
@@ -997,9 +1017,18 @@ class AssistantComposite:
                 from ingest import report_broadcast_failure
                 await report_broadcast_failure(self.broadcast, [record["event"]], "assistant_input")
                 raise
-        if not record.get("duplicate"):
+        if question_id and json.loads(record.get("route_json") or "{}").get("home_question_answer_pending"):
+            if self.question_answer is None:
+                raise ValueError("assistant_question_answer_adapter_unavailable")
+            # The question store keys this answer by the accepted USER ID even
+            # when the client lost a receipt and used a different transport ID.
+            answer = await self.question_answer(question_id, body, dict(msg, request_id=input_identity))
+            if answer.get("ok"):
+                await self.store.complete_assistant_home_question(stream_id=self.config.stream_id,
+                                                                  input_identity=input_identity, question_id=question_id)
+                self._wake_worker()
+        elif not record.get("duplicate"):
             if explicit_target is not None:
-                question_id = _optional_id(msg.get("reply_to_question_id"))
                 if question_id:
                     # The existing durable question row remains the answer
                     # lifecycle.  Its issuer is historical provenance only;
@@ -1026,6 +1055,7 @@ class AssistantComposite:
                             "routing_state": record["routing_state"],
                             "delivery_state": record.get("delivery_state"),
                             "duplicate": False,
+                            **capabilities,
                         }
                     lane = await self.store.get_assistant_composite_lane_for_question(
                         stream_id=self.config.stream_id, question_id=question_id,
@@ -1076,6 +1106,7 @@ class AssistantComposite:
             "routing_state": record["routing_state"],
             "delivery_state": record.get("delivery_state"),
             "duplicate": bool(record.get("duplicate")),
+            **capabilities,
         }
 
     async def _voice_answers_for(self, route: dict[str, Any]) -> dict[str, Any] | None:
@@ -1144,11 +1175,13 @@ class AssistantComposite:
                 lane = await self.store.get_assistant_composite_lane_for_question(
                     stream_id=self.config.stream_id, question_id=question_id,
                 )
-                if (lane is None
-                        or str(lane.get("bound_stream_id") or "") != self.config.direct_primary_stream_id
-                        or str(lane.get("bound_generation") or "") != self.config.direct_primary_generation):
+                current_lane = (lane is not None
+                                and str(lane.get("bound_stream_id") or "") == self.config.direct_primary_stream_id
+                                and str(lane.get("bound_generation") or "") == self.config.direct_primary_generation)
+                if not current_lane and not route.get("home_question"):
                     raise ValueError("assistant_direct_question_stale")
-                lane_id = str(lane["lane_id"])
+                if current_lane:
+                    lane_id = str(lane["lane_id"])
             if reply_id:
                 prior = await self.store.get_assistant_composite_route(
                     stream_id=self.config.stream_id, input_identity=reply_id,
@@ -2621,7 +2654,7 @@ def _validate_operation_payload(
         "lane.close": ({"completion_message_id", "completion_disposition"}, set()),
         # ``actions`` is the existing durable-question store's fixed companion
         # to its prompt envelope; it is not an alternate question protocol.
-        "question.open": ({"envelope"}, {"actions"}),
+        "question.open": ({"envelope"}, {"actions", "thread_id"}),
         "question.cancel": ({"question_id"}, set()),
         "route.resolve": ({"schema_version", "disposition", "lane_id", "depends_on_message_id", "reason"}, set()),
     }

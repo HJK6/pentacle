@@ -166,7 +166,6 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
                 raise ValueError("thread_writer_upgrade_required")
             if not dispatch and tags.setting(conn, tags.PROTECTED_HOME) != "on":
                 raise ValueError(thread_home.PAUSED)
-            thread_home.mark_used(conn, stream)
         if dispatch:
             # Only settle the already mapped group, even while fresh admission is paused.
             for member in members:

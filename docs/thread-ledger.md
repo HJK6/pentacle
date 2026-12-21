@@ -95,6 +95,38 @@ use the existing rollback procedure. Keep the original receipts, groups
 and handlers for accepted work. Reconcile held legacy dispatches by ID
 before resuming them.
 
+### Protected assistant home
+
+`assistant.home.protection` gives the configured primary assistant's registered
+operator audience one durable thread owner. Its direct session advertises
+`protected_home_v1` independently of `thread_home_v2`. Current clients echo
+both capabilities when offered and reuse their stable logical message ID.
+The authenticated direct route and its receipt remain the source of delivery.
+The current desk acts for new home work. An outstanding direct dispatch keeps
+its original authority, including a recorded continuation.
+
+Before enabling, run the read-only `thread_ledger.assistant.home.census`
+using the current desk or an authenticated registered operator. If a reviewed
+map is necessary, the setting write takes the census `home_revision` and,
+where the choice is ambiguous, the explicit `home_thread_id`. Choose `new`
+only when there is no safe existing live home and the map has been reviewed.
+The writer recomputes the census. Mixed sources keep their ordinary thread
+while verified assistant occurrences retain their physical reply destinations.
+Refuse activation when a source or receipt cannot be verified.
+
+The assistant session's existing event read and subscription keep transcript
+order. `thread_ledger.assistant.home.resolve` checks the current operator before
+returning a home link or an original message anchor. The associated
+`thread_ledger.assistant.home.history` reads pure historical sources with the
+existing ledger cursor.
+
+Turning protection off before an accepted effect removes the prepared
+binding. After an admitted effect, the same setting switches to `paused`.
+Fresh home admissions stop and original receipts and authorized settlements
+remain valid. `assistant.home.shared_history` independently controls the
+shared history representation. Turning it off restores the previous view
+using the same assistant-stream position.
+
 ### Thread questions and reports in V2
 
 On a compatible daemon with thread asset writes enabled, the currently

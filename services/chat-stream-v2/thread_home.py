@@ -1,22 +1,35 @@
 """Durable ownership for the primary assistant's existing operator audience."""
 
 import json
+from hashlib import sha256
 
 from _shared.advisor_rule import OPERATOR_ORIGIN
 import thread_tags as tags
 
 CAPABILITY = "protected_home_v1"
+SHARED_HISTORY_CAPABILITY = "shared_home_history_v1"
+RESOLVE = "assistant.home.resolve"
+CENSUS = "assistant.home.census"
+HISTORY = "assistant.home.history"
+READS = frozenset({RESOLVE, CENSUS, HISTORY})
 PAUSED = "assistant_home_admission_paused"
 AMBIGUOUS = "assistant_home_reconciliation_required"
 VISIBLE_THREAD = "NOT EXISTS (SELECT 1 FROM v2_assistant_home_threads h WHERE h.thread_id=t.thread_id)"
-VISIBLE_SUBJECT = """NOT EXISTS (
-    SELECT 1 FROM v2_assistant_home_threads h JOIN v2_thread_tags t ON t.target_id=h.thread_id
-    WHERE t.target_kind='thread' AND t.subject_kind=e.subject_kind
-      AND t.subject_stream=e.subject_stream AND t.subject_id=e.subject_id
-) AND NOT EXISTS (
-    SELECT 1 FROM v2_thread_events x JOIN v2_assistant_home_threads h USING(thread_id)
-    WHERE e.subject_kind='thread_event' AND CAST(x.sequence AS TEXT)=e.subject_id
-)"""
+_PROTECTED_TAG = """SELECT 1 FROM v2_assistant_home_threads h JOIN v2_thread_tags t ON t.target_id=h.thread_id
+    WHERE t.target_kind='thread' AND t.subject_kind={kind} AND t.subject_stream={stream}
+      AND t.subject_id={key}"""
+_PROTECTED_OCCURRENCE = """SELECT 1 FROM v2_assistant_home_occurrences
+    WHERE kind={kind} AND stream_id={stream} AND occurrence_id={key}"""
+_PROTECTED_EVENT = """SELECT 1 FROM v2_thread_events x JOIN v2_assistant_home_threads h USING(thread_id)
+    WHERE {kind}='thread_event' AND {stream}='' AND CAST(x.sequence AS TEXT)={key}"""
+
+
+def _visible(kind, stream, key):
+    return " AND ".join("NOT EXISTS (" + query.format(kind=kind, stream=stream, key=key) + ")"
+                        for query in (_PROTECTED_TAG, _PROTECTED_OCCURRENCE, _PROTECTED_EVENT))
+
+
+VISIBLE_SUBJECT = _visible("e.subject_kind", "e.subject_stream", "e.subject_id")
 
 
 def initialize(conn):
@@ -30,6 +43,12 @@ def initialize(conn):
     )""")
     conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_assistant_home_canonical
         ON v2_assistant_home_threads(stream_id) WHERE canonical=1""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_home_occurrences (
+        kind TEXT NOT NULL CHECK(kind IN ('operator_message','publication')),
+        stream_id TEXT NOT NULL, occurrence_id TEXT NOT NULL,
+        source_thread_id TEXT NOT NULL REFERENCES v2_threads(thread_id),
+        PRIMARY KEY(kind,stream_id,occurrence_id)
+    )""")
 
 
 def _binding(conn, stream):
@@ -53,6 +72,23 @@ def require_ordinary(conn, *thread_ids):
         raise ValueError("thread_not_found")
 
 
+def require_ordinary_subject(conn, subject):
+    if not conn.execute("SELECT " + _visible("?1", "?2", "?3"), subject).fetchone()[0]:
+        raise ValueError("thread_subject_not_found")
+
+
+def _mapped(conn, kind, stream, key):
+    row = conn.execute("""SELECT source_thread_id FROM v2_assistant_home_occurrences
+        WHERE kind=? AND stream_id=? AND occurrence_id=?""", (kind, stream, key)).fetchone()
+    return row[0] if row else None
+
+
+def input_owner(conn, stream, key, thread_id):
+    if thread_id and (protected(conn, thread_id) or _mapped(conn, "operator_message", stream, key) == thread_id):
+        return _owner(conn, stream)
+    return None
+
+
 def verified_home(conn, ledger, stream, auth):
     """Read the owner under the existing full, currently authenticated operator grant."""
     if not _is_primary(ledger, stream) or not auth.get("credential_id") or not auth.get("current_operator"):
@@ -66,6 +102,38 @@ def verified_home(conn, ledger, stream, auth):
     return _owner(conn, stream)
 
 
+def source_belongs(conn, stream, source):
+    return conn.execute("SELECT 1 FROM v2_assistant_home_threads WHERE stream_id=? AND thread_id=?",
+                        (stream, source)).fetchone() is not None
+
+
+def resolve_anchor(conn, stream, owner, source, message_id):
+    if source is not None and not isinstance(source, str):
+        raise ValueError("thread_not_found")
+    if message_id is None:
+        if source is not None and not source_belongs(conn, stream, source):
+            raise ValueError("thread_not_found")
+        return {"thread_id": owner, "stream_id": stream, "source_thread_id": source}
+    if not isinstance(message_id, str) or not message_id:
+        raise ValueError("thread_not_found")
+    if message_id.startswith("publication:"):
+        key = message_id.removeprefix("publication:")
+        row = conn.execute(f"""SELECT event_id,reply_to_message_id,canonical_payload_json FROM {tags.PUBLICATION_TABLE}
+            WHERE stream_id=? AND publication_key=?""", (stream, key)).fetchone()
+        origin = _publication_members(row)[0] if row else None
+        verified = source_belongs(conn, stream, origin) or (
+            origin and _mapped(conn, "publication", stream, key) == origin)
+    else:
+        origin = _input_source(conn, stream, message_id)
+        verified = input_owner(conn, stream, message_id, origin) == owner
+        row = conn.execute(f"SELECT event_id FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
+                           (stream, message_id)).fetchone()
+    if not verified or not row or source is not None and source != origin:
+        raise ValueError("thread_not_found")
+    return {"thread_id": owner, "stream_id": stream, "source_thread_id": origin,
+            "message_id": message_id, "daemon_seq": row["event_id"]}
+
+
 def _is_primary(ledger, stream):
     from assistant_composite import primary_assistant_name
 
@@ -74,8 +142,8 @@ def _is_primary(ledger, stream):
                 and config.direct_primary and ledger.composite_stream == stream)
 
 
-def _input_source(conn, stream, input_id):
-    row = conn.execute(f"""SELECT json_extract(r.route_json,'$.home_thread_id')
+def _input_proof(conn, stream, input_id):
+    return conn.execute(f"""SELECT json_extract(r.route_json,'$.home_thread_id') AS thread_id,s.receipt_id
         FROM {tags.ROUTE_TABLE} r JOIN {tags.RECEIPT_TABLE} s
           ON s.to_stream_id=r.stream_id AND s.request_id=r.input_request_id
         WHERE r.stream_id=? AND r.input_identity=? AND r.operator_origin=?
@@ -85,102 +153,198 @@ def _input_source(conn, stream, input_id):
           AND s.optimistic_id=r.input_identity AND s.actor_stream_id=r.actor_stream_id
           AND s.actor_trusted=1 AND s.state='landed' AND s.submission_confirmed=1
         """, (stream, input_id, OPERATOR_ORIGIN)).fetchone()
-    return row[0] if row else None
+
+
+def _input_source(conn, stream, input_id):
+    row = _input_proof(conn, stream, input_id)
+    return row["thread_id"] if row else None
+
+
+def original_receipt(conn, stream, input_id):
+    row = _input_proof(conn, stream, input_id)
+    return row["receipt_id"] if row else None
+
+
+def handler(conn, ledger, stream, thread_id):
+    """Resolve the current desk for existing home work, including during an admission pause."""
+    if not _is_primary(ledger, stream) or thread_id != _owner(conn, stream) or thread_id is None:
+        return None
+    from store_routing import _assistant_actor_conn
+
+    binding = ledger.composite.owed.binding(conn)
+    seat, generation = binding["stream_id"], binding["generation"]
+    try:
+        _assistant_actor_conn(conn, seat, generation)
+    except ValueError:
+        return None
+    return {"stream_id": seat, "generation": generation}
 
 
 def publication_home(conn, stream, thread_id, *, reply_to_ids=()):
     """Resolve a checked desk publication's frozen physical destination to its owner."""
-    source = conn.execute("SELECT canonical FROM v2_assistant_home_threads WHERE stream_id=? AND thread_id=?",
-                          (stream, thread_id)).fetchone()
-    if source is None:
+    owner = _owner(conn, stream)
+    if not owner or not thread_id:
         return None
     if reply_to_ids:
-        if any(_input_source(conn, stream, key) != thread_id for key in reply_to_ids):
+        if any(_input_source(conn, stream, key) != thread_id or input_owner(conn, stream, key, thread_id) != owner
+               for key in reply_to_ids):
             return None
-    elif not source["canonical"]:
+    elif thread_id != owner:
         return None
-    return _owner(conn, stream)
+    return owner
+
+
+def record_publication(conn, stream, key, thread_id):
+    """An authenticated late reply to a mapped request keeps its original destination."""
+    if not protected(conn, thread_id):
+        conn.execute("""INSERT INTO v2_assistant_home_occurrences(kind,stream_id,occurrence_id,source_thread_id)
+            VALUES ('publication',?,?,?)""", (stream, key, thread_id))
+    mark_used(conn, stream)
 
 
 def mark_used(conn, stream):
     conn.execute("UPDATE v2_assistant_home_threads SET used=1 WHERE stream_id=? AND canonical=1", (stream,))
 
 
-def _proven_publication(conn, stream, key, thread_id):
-    row = conn.execute(f"""SELECT reply_to_message_id,canonical_payload_json FROM {tags.PUBLICATION_TABLE}
-        WHERE stream_id=? AND publication_key=?""", (stream, key)).fetchone()
-    if row is None:
-        return False
+def _publication_members(row):
     payload = json.loads(row["canonical_payload_json"])
-    members = payload.get("reply_to_message_ids") or ([row["reply_to_message_id"]] if row["reply_to_message_id"] else [])
-    return (payload.get("thread_id") == thread_id
-            and all(_input_source(conn, stream, key) == thread_id for key in members))
+    members = payload.get("reply_to_message_ids") or (
+        [row["reply_to_message_id"]] if row["reply_to_message_id"] else [])
+    return payload.get("thread_id"), members
 
 
-def _pure(conn, stream, thread_id):
-    # Every occurrence must have its own source proof. A title and shared
-    # membership tags alone cannot justify hiding an existing conversation.
-    for row in conn.execute("""SELECT DISTINCT subject_kind,subject_stream,subject_id FROM v2_thread_tags
-        WHERE target_kind='thread' AND target_id=?""", (thread_id,)):
-        kind, origin, key = tuple(row)
-        if origin != stream:
-            return False
-        if kind == "operator_message" and _input_source(conn, stream, key) == thread_id:
-            continue
-        if kind == "publication" and _proven_publication(conn, stream, key, thread_id):
-            continue
+def _ordinary_occurrence(conn, kind, origin, key):
+    if not origin.startswith("thread:") or kind not in {"operator_message", "publication"}:
         return False
-    return conn.execute(f"SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? LIMIT 1",
-                        ("thread:" + thread_id,)).fetchone() is None
+    column, table = (
+        ("input_identity", tags.ROUTE_TABLE) if kind == "operator_message"
+        else ("publication_key", tags.PUBLICATION_TABLE)
+    )
+    return conn.execute(f"SELECT 1 FROM {table} WHERE stream_id=? AND {column}=?", (origin, key)).fetchone() is not None
 
 
-def _census(conn, ledger, stream):
-    """Return a home and pure historical sources, or refuse before mutating anything."""
+def _versioned_plan(plan):
+    return plan | {"revision": sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()}
+
+
+def census(conn, ledger):
+    """Inventory only safe ownership dispositions and bind them to source revisions."""
     import thread_composite
     import thread_leads
     import thread_registry as registry
 
-    sources = set()
-    for row in conn.execute(f"""SELECT input_identity,json_extract(route_json,'$.home_thread_id')
+    stream = ledger.composite_stream
+    owner = _owner(conn, stream)
+    if owner:
+        aliases = [row[0] for row in conn.execute("""SELECT thread_id FROM v2_assistant_home_threads
+            WHERE stream_id=? ORDER BY thread_id""", (stream,))]
+        occurrences = [tuple(row) for row in conn.execute("""SELECT kind,occurrence_id,source_thread_id
+            FROM v2_assistant_home_occurrences WHERE stream_id=? ORDER BY kind,occurrence_id""", (stream,))]
+        source_ids = sorted(set(aliases) | {source for _, _, source in occurrences})
+        revisions = {source: registry.revision(conn, source, ledger.questions_path) for source in source_ids}
+        return _versioned_plan({"eligible": [owner], "aliases": aliases,
+                                "mixed": occurrences, "source_revisions": revisions})
+    inputs, publications, dispatches, revisions = {}, {}, {}, {}
+    for row in conn.execute(f"""SELECT input_identity,dispatch_id,json_extract(route_json,'$.home_thread_id')
         FROM {tags.ROUTE_TABLE} WHERE stream_id=?
          AND json_extract(route_json,'$.home_thread_id') IS NOT NULL""", (stream,)):
-        key, thread_id = tuple(row)
+        key, dispatch, thread_id = tuple(row)
         if _input_source(conn, stream, key) != thread_id:
             raise ValueError(AMBIGUOUS)
-        sources.add(thread_id)
-    live = []
+        inputs[key] = thread_id
+        if dispatch:
+            dispatches[dispatch] = thread_id
+    sources = set(inputs.values())
+    if sources:
+        for row in conn.execute(f"""SELECT publication_key,dispatch_id,reply_to_message_id,canonical_payload_json
+            FROM {tags.PUBLICATION_TABLE} WHERE stream_id=?""", (stream,)):
+            target, members = _publication_members(row)
+            if target not in sources and row["dispatch_id"] not in dispatches and not any(key in inputs for key in members):
+                continue
+            if target not in sources or any(inputs.get(key) != target for key in members):
+                raise ValueError(AMBIGUOUS)
+            publications[row["publication_key"]] = target
+    live, pure, mixed = [], [], []
     for thread_id in sorted(sources):
         row = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, thread_id)).fetchone()
-        if (not row or registry.thread_source_ids(conn, thread_id) != [thread_id]
-                or thread_leads.retained_lead(conn, thread_id) or not _pure(conn, stream, thread_id)):
+        if not row:
             raise ValueError(AMBIGUOUS)
         try:
-            thread_composite._sources(conn, ledger, thread_id)
+            relatives = thread_composite._sources(conn, ledger, thread_id, allow_home=True)
         except ValueError as exc:
             raise ValueError(AMBIGUOUS) from exc
+        relatives_json = json.dumps(relatives)
+        ordinary = relatives != [thread_id] or bool(thread_leads.retained_lead(conn, thread_id))
+        for item in conn.execute("""SELECT DISTINCT subject_kind,subject_stream,subject_id FROM v2_thread_tags
+            WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?))""", (relatives_json,)):
+            kind, origin, key = tuple(item)
+            if origin == stream and (kind == "operator_message" and inputs.get(key) in relatives
+                                     or kind == "publication" and publications.get(key) in relatives):
+                continue
+            if not _ordinary_occurrence(conn, kind, origin, key):
+                raise ValueError(AMBIGUOUS)
+            ordinary = True
+        if conn.execute(f"SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? LIMIT 1",
+                        ("thread:" + thread_id,)).fetchone():
+            ordinary = True
+        revisions[thread_id] = registry.revision(conn, thread_id, ledger.questions_path)
+        if ordinary:
+            mixed.append(thread_id)
+            continue
+        pure.append(thread_id)
         if row["state"] == "open":
             live.append(thread_id)
-    if sources and len(live) != 1:
-        raise ValueError(AMBIGUOUS)
-    return (live[0] if live else None), sources
+    occurrences = [(kind, key, origin) for kind, items in (("operator_message", inputs), ("publication", publications))
+                   for key, origin in sorted(items.items()) if origin in mixed]
+    return _versioned_plan({"eligible": live, "aliases": pure, "mixed": occurrences, "source_revisions": revisions})
 
 
-def configure(conn, ledger, value):
+def configure(conn, ledger, value, args, actor):
     """Called in the setting writer, so census and protection commit together."""
     stream = ledger.composite_stream
     if not _is_primary(ledger, stream):
         raise ValueError("assistant_home_unavailable")
     prior = _binding(conn, stream)
+    if value == "on" and prior and tags.setting(conn, tags.PROTECTED_HOME) == "paused":
+        if args.get("home_revision") != census(conn, ledger)["revision"]:
+            raise ValueError(AMBIGUOUS)
     if value == "off" and prior:
         if prior["used"]:
             return "paused"
         conn.execute("DELETE FROM v2_assistant_home_threads WHERE stream_id=?", (stream,))
+        conn.execute("DELETE FROM v2_assistant_home_occurrences WHERE stream_id=?", (stream,))
     if value == "on" and not prior:
         if tags.setting(conn, tags.LEGACY_CUTOFF) != "on" or tags.setting(conn, tags.APPEND_V2) != "on":
             raise ValueError("assistant_home_writer_unavailable")
-        owner, sources = _census(conn, ledger, stream)
+        plan = census(conn, ledger)
+        live = plan["eligible"]
+        owner = live[0] if len(live) == 1 else None
+        approval = args.get("home_revision")
+        if approval is not None and approval != plan["revision"]:
+            raise ValueError(AMBIGUOUS)
+        reviewed = bool(plan["mixed"] or plan["aliases"] and len(live) != 1)
+        if reviewed:
+            if approval != plan["revision"]:
+                raise ValueError(AMBIGUOUS)
+            if len(live) > 1:
+                owner = args.get("home_thread_id")
+                if owner not in live:
+                    raise ValueError(AMBIGUOUS)
+            elif not live:
+                import thread_registry as registry
+
+                if args.get("home_thread_id") != "new":
+                    raise ValueError(AMBIGUOUS)
+                owner = registry.request(conn, stream, "thread.open", {"title": "Bart"}, actor, None)["thread_id"]
+        sources = set(plan["aliases"])
+        if owner:
+            sources.add(owner)
         conn.executemany("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical) VALUES (?,?,?)",
                          ((stream, source, int(source == owner)) for source in sorted(sources)))
+        conn.executemany("""INSERT INTO v2_assistant_home_occurrences(kind,stream_id,occurrence_id,source_thread_id)
+            VALUES (?,?,?,?)""", ((kind, stream, key, source) for kind, key, source in plan["mixed"]))
+        if owner is not None and owner not in plan["aliases"]:
+            mark_used(conn, stream)
     return value
 
 
@@ -194,6 +358,8 @@ def admit(conn, ledger, stream, actor, key):
         raise ValueError(PAUSED)
     owner = _owner(conn, stream)
     if owner is None:
+        if conn.execute("SELECT 1 FROM v2_threads WHERE stream_id=? AND request_id=?", (stream, key)).fetchone():
+            raise ValueError("thread_request_conflict")
         owner = registry.request(conn, stream, "thread.open", {"title": "Bart", "request_id": key},
                                  actor, None)["thread_id"]
         conn.execute("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical) VALUES (?,?,1)",

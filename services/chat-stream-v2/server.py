@@ -5663,6 +5663,8 @@ class Server:
             envelope = payload.get("envelope")
             if not isinstance(envelope, dict):
                 raise ValueError("assistant_question_envelope_required")
+            if "thread_id" in payload and self._composite_for_message(msg) is not self.assistant_composite:
+                raise ValueError("assistant_question_actor_unverified")
             # The established question store retains issuer provenance.  This
             # server-only marker permits a hidden composite lead to ask while
             # keeping response delivery on the current lane binding.
@@ -5679,6 +5681,11 @@ class Server:
             "from_stream_id": actor,
             "_auth_context": {**auth, "assistant_composite_question_proxy": True},
         })
+
+    async def _assistant_home_question_state(self, stream_id: str, question_id: str) -> str | None:
+        if self.notify is None:
+            return None
+        return await self.notify.home_question_state(stream_id, question_id)
 
     async def _assistant_question_answer(
         self, question_id: str, body: str, source_msg: dict[str, Any],

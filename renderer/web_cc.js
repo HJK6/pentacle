@@ -443,6 +443,7 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     threadShow: (namespace, threadId, protocol) => threadCall('thread-ledger:show', namespace, threadId,
       ...(protocol === 'composite_v2' ? [protocol] : [])),
     threadTimeline: (namespace, threadId, afterKey) => threadCall('thread-ledger:timeline', namespace, threadId, afterKey),
+    threadHomeResolve: (namespace, threadId, messageId) => threadCall('thread-ledger:homeResolve', namespace, threadId, messageId),
     threadStatus: (namespace, threadId, originalRequestId, requestId) =>
       threadCall('thread-ledger:status', namespace, threadId, originalRequestId, requestId),
     threadStatusV2: (namespace, threadId, originalRequestId, requestId) =>

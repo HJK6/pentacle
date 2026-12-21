@@ -60,10 +60,11 @@ test('lower-level intentional urgency still reaches an agent, never a composite'
 test('only the switched assistant sends the Bart home capability with its original message ID', async t => {
   const h = harness(t);
   await h.send('assistant', {});
-  for (const row of h.client._sessions) row.capabilities = { thread_home_v2: true };
+  for (const row of h.client._sessions) row.capabilities = { thread_home_v2: true, protected_home_v1: true };
   await h.send('agent', {});
   await h.send('assistant', {});
   assert.deepEqual(h.sent.map(p => p.thread_home_v2), [undefined, undefined, true]);
+  assert.deepEqual(h.sent.map(p => p.protected_home_v1), [undefined, undefined, true]);
   assert.equal(h.sent[2].msg_id, 'optimistic-1');
   assert.equal(h.sent[2].request_id, 'request-1');
 });

@@ -21,6 +21,7 @@ from _shared.work_goals import EPIC_ID, LANE_ID
 
 LEGACY_CUTOFF = "thread.legacy.cutoff"
 PROTECTED_HOME = "assistant.home.protection"
+SHARED_HOME_HISTORY = "assistant.home.shared_history"
 APPEND_V2 = "thread.append.v2.enabled"
 ASSET_WRITES = "thread.assets.writes"
 EVOLUTION = "thread.evolution.writes"
@@ -56,6 +57,7 @@ CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for
 DEFAULTS = {
     LEGACY_CUTOFF: "off",
     PROTECTED_HOME: "off",
+    SHARED_HOME_HISTORY: "off",
     APPEND_V2: "off",
     ASSET_WRITES: "off",
     EVOLUTION: "off",

@@ -1197,13 +1197,14 @@ const chatCoreBundle = require('esbuild').buildSync({
   bundle: true, format: 'iife', platform: 'browser', write: false,
 }).outputFiles[0].text;
 
-async function openCustomLater(t, sendBridge) {
+async function openCustomLater(t, sendBridge, protectedHome = false) {
   const attempts = [];
   const streamId = 'fixture:front-desk';
   const question = {
     question_id: 'later-question', title: 'Which option?', body: 'Review the fixture.',
     producer_stream_id: 'fixture:asker', spec_id: null, state: 'open', snoozed_until: null,
     response_mode: 'single_choice', options: [{ label: 'Approve', value: 'yes' }],
+    ...(protectedHome ? { assistant_home: true } : {}),
   };
   const snooze = t.mock.fn(async () => ({ ok: true }));
   let frames;
@@ -1221,7 +1222,8 @@ async function openCustomLater(t, sendBridge) {
     onChatStreamFrame(listener) { frames = listener; },
     getChatStreamState: async () => ({
       connected: true,
-      sessions: [{ stream_id: streamId, host: 'fixture', provider: 'composite', session_kind: 'assistant_composite' }],
+      sessions: [{ stream_id: streamId, host: 'fixture', provider: 'composite', session_kind: 'assistant_composite',
+        ...(protectedHome ? { capabilities: { thread_home_v2: true, protected_home_v1: true } } : {}) }],
       events: [],
       notifications: [{
         notification_id: 'later-notice', producer: 'agent_question.v1', title: question.title,
@@ -1237,6 +1239,7 @@ async function openCustomLater(t, sendBridge) {
   const action = label => [...s.window.document.querySelectorAll('.questions-face button')]
     .find(button => button.textContent === label);
   action('Later').click();
+  if (protectedHome) return { s, action, attempts, snooze };
   action('Something else').click();
   const input = s.$('.questions-face .next-question-later textarea');
   input.value = 'After the review';
@@ -1272,6 +1275,18 @@ async function openCustomLater(t, sendBridge) {
   }
   return { action, attempts, echo, frames, assertSent, $: s.$ };
 }
+
+test('Later opens the existing assistant composer for a verified home question', async t => {
+  const { s, action, attempts, snooze } = await openCustomLater(t, null, true);
+  const pane = '[data-pane=assistant]';
+  const input = draft(s, pane, 'Existing draft');
+  assert.ok(action('1 hour'));
+  action('Open Assistant').click();
+  assert.equal(s.$(pane + ' [data-next-message]'), input);
+  assert.equal(input.value, 'Existing draft\n\nDiscuss when to revisit question later-question.');
+  assert.equal(attempts.length, 0);
+  assert.equal(snooze.mock.callCount(), 0);
+});
 
 test('custom Later confirms a correlated assistant USER event after the send row is pruned', async t => {
   const later = await openCustomLater(t);

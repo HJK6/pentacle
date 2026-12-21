@@ -334,10 +334,12 @@ def _definitely_not_started(conn, reservation, receipts, *, composite_route=None
 
 
 def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False):
-    sources = ordinary_sources(conn, ledger, identity)
     if not allow_home:
         from thread_home import require_ordinary
 
+        require_ordinary(conn, identity)
+    sources = ordinary_sources(conn, ledger, identity)
+    if not allow_home:
         require_ordinary(conn, *sources)
     if is_standing is not None:
         for source in sources:

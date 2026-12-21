@@ -635,6 +635,20 @@ class Notify:
             return None
         return await self._db.call("get_agent_question_for_notification", notification_id)
 
+    async def home_question_state(self, stream_id, question_id):
+        ledger = self.thread_ledger
+        if not ledger or not ledger.protected_home or ledger.composite_stream != stream_id:
+            return None
+        await self._await_ready()
+        question = await self._db.call("get_agent_question", question_id)
+        if not _is_assistant_composite_question(question) or not question.get("origin_thread_id"):
+            return None
+        from thread_home import source_belongs
+
+        if await ledger.write(lambda conn: source_belongs(conn, stream_id, question["origin_thread_id"])):
+            return question["state"]
+        return None
+
     async def _private_question_allowed(self, question, auth, *, allow_lead=True, admitting=False):
         from thread_direct import native_access, reserved_name
         if (question or {}).get("origin_thread_id"):
@@ -703,7 +717,16 @@ class Notify:
             if reserved_name(producer):
                 client_record["_thread_direct_audience"] = (await self.thread_ledger.write(
                     lambda conn: audience(conn, membership(conn, producer))) if self.thread_ledger else None)
-            if producer and producer == await self._bound_assistant_stream_id():
+            origin = question.get("origin_thread_id")
+            home = False
+            if origin and self.thread_ledger and self.thread_ledger.protected_home:
+                from thread_home import source_belongs
+
+                home = await self.thread_ledger.write(
+                    lambda conn: source_belongs(conn, self.thread_ledger.composite_stream, origin))
+            if home:
+                client_record["question"]["assistant_home"] = True
+            if home or producer and producer == await self._bound_assistant_stream_id():
                 client_record["surfaced_to_stream_id"] = self._assistant_stream_id
         return client_record
 
@@ -1249,7 +1272,7 @@ class Notify:
         from thread_direct import reserved_name
         private = reserved_name(producer)
         if "thread_id" in msg:
-            if (private or goal_question or assistant_proxy or _is_secret_envelope(envelope)
+            if (private or goal_question or _is_secret_envelope(envelope)
                     or self._sessions is None):
                 return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
         if private and not await self._private_question_allowed({"producer_stream_id": producer}, auth, admitting=True):
@@ -1315,6 +1338,13 @@ class Notify:
         if "thread_id" in msg:
             if generation != auth.get("session_generation"):
                 return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
+            if assistant_proxy:
+                from thread_home import source_belongs
+
+                ledger = self.thread_ledger
+                if not ledger or not ledger.protected_home or not await ledger.write(
+                        lambda conn: source_belongs(conn, ledger.composite_stream, msg["thread_id"])):
+                    return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
             report = _card_report(envelope)
             if report and msg["thread_id"] == "new":
                 raise ValueError("report_thread_mismatch")
