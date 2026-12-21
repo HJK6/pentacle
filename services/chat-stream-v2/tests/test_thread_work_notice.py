@@ -94,6 +94,46 @@ def test_registered_work_wakes_only_current_assignment_by_reference(tmp_path, mo
     _run(tmp_path, journey, front_desk=True)
 
 
+def test_replacement_finishes_the_original_after_predecessor_loss(tmp_path, monkeypatch):
+    from sessions import VerbError
+    from test_outbound_notices import _DelayedUserProof
+    from test_thread_answer import ANSWER, READ, answer, reference, seat
+    from test_thread_leads import close
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await setup(h)
+        saved = await rpc(h, APPEND, **h.args)
+        await return_due(h.composite)
+        proof = h.comms.submission_proof = _DelayedUserProof()
+        await drain(h)
+        proof.landed = True
+        await drain(h)
+        previous, = await notices(h)
+        assert h.inputs_at(SEAT_B) == 1 and previous["delivered_at"]
+        await close(h, seat(h))
+        await bind(h, SENDER)
+        stale = answer(saved, int(previous["notice_id"].rsplit(":", 1)[1]), "Late private final text")
+        with pytest.raises(VerbError, match="thread_lead_unverified"):
+            await rpc(h, ANSWER, seat(h), request_id="late", **stale)
+        await return_due(h.composite)
+        await drain(h)
+        original, replacement = await notices(h)
+        assert original["tell_id"] == previous["tell_id"]
+        assert h.inputs_at(SENDER) == 1 and not h.inputs_at(SEAT_A)
+        sequence = int(replacement["notice_id"].rsplit(":", 1)[1])
+        successor = seat(h, SENDER)
+        source = await rpc(h, READ, successor, request_id="read-original", **reference(saved, sequence))
+        assert source["dispatch_id"] == saved["dispatch_id"] and source["input"] == BODY
+        final = await rpc(h, ANSWER, successor, request_id="finish-original", **answer(saved, sequence))
+        assert final["state"] == "answered" and not await pending(h)
+        page = await rpc(h, "timeline", thread=h.thread, full=True)
+        assert [e["text"] for e in page["entries"] if e.get("request_id") == "first"] == ["Answer", BODY]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 @pytest.mark.parametrize("resolution", ["silent", "answered", "rebound"])
 def test_delivered_work_escalates_once_if_still_unanswered(tmp_path, monkeypatch, resolution):
     from datetime import datetime
@@ -241,7 +281,8 @@ def test_missing_agent_after_enqueue_returns_one_incident_to_desk(tmp_path, monk
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("failure", ["pool_at_cap", "pool_usage_unknown", "thread_public_append_unauthorized"])
+@pytest.mark.parametrize("failure", ["pool_at_cap", "pool_usage_unknown", "from_stream_id_forbidden",
+                                      "thread_public_append_unauthorized"])
 def test_typed_refusal_escalates_once_and_only_security_stops_successors(tmp_path, monkeypatch, failure):
     from sessions import VerbError
     monkeypatch.chdir(tmp_path)
@@ -275,6 +316,54 @@ def test_typed_refusal_escalates_once_and_only_security_stops_successors(tmp_pat
             assert h.inputs_at(SENDER) == 1
             assert "Do not reroute" not in h.tmux.inputs[0][1]
         assert h.inputs_at(SEAT_A) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_only_operator_can_drop_the_exact_security_stopped_request(tmp_path, monkeypatch):
+    from sessions import VerbError
+    from test_thread_answer import ANSWER, seat, status
+    from test_thread_wake import decide
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await setup(h)
+        saved = await rpc(h, APPEND, **h.args)
+        fields = dict(thread_id=h.thread, request_id="operator-drop", original_request_id="first",
+                      dispatch_id=saved["dispatch_id"], state="dropped", reason="Operator ended the denied work")
+        with pytest.raises(VerbError, match="thread_work_not_stopped"):
+            await rpc(h, ANSWER, **fields)
+        await return_due(h.composite)
+        with monkeypatch.context() as denied:
+            denied.setattr(h.ledger, "public_append_standing_checker", lambda conn, source: True, raising=False)
+            await drain(h)
+            with pytest.raises(VerbError, match="thread_public_append_unauthorized"):
+                await rpc(h, ANSWER, **fields)
+        await return_due(h.composite)
+        await drain(h)
+        assert h.inputs_at(SEAT_A) == 1 and not h.inputs_at(SEAT_B)
+        await bind(h, SENDER)
+        await return_due(h.composite)
+        await drain(h)
+        assert not h.inputs_at(SENDER) and await pending(h) == ["first"]
+        with pytest.raises(VerbError, match="thread_direct_unauthorized"):
+            await rpc(h, ANSWER, seat(h, SENDER), **fields)
+        with pytest.raises(VerbError, match="thread_reply_invalid"):
+            await rpc(h, ANSWER, **dict(fields, dispatch_id="invalid"))
+        with pytest.raises(VerbError, match="thread_pending_reply"):
+            await decide(h, h.thread, "finish", "blocked-close", evidence="Checked")
+
+        result = await rpc(h, ANSWER, **fields)
+        assert result["state"] == "dropped" and not result["duplicate"]
+        assert (await status(h, saved))["state"] == "dropped" and not await pending(h)
+        assert (await decide(h, h.thread, "finish", "close", evidence="Operator dropped the denied request"))["state"] == "finished"
+        assert await rpc(h, ANSWER, **fields) == dict(result, duplicate=True)
+        with pytest.raises(VerbError, match="thread_request_conflict"):
+            await rpc(h, ANSWER, **dict(fields, reason="Different decision"))
+        await return_due(h.composite)
+        await drain(h)
+        assert h.inputs_at(SEAT_A) == 1 and not h.inputs_at(SENDER)
 
     _run(tmp_path, journey, front_desk=True)
 

@@ -45,6 +45,22 @@ def _latest_state(conn, thread_id):
         ORDER BY sequence DESC LIMIT 1""", (thread_id,)).fetchone()
 
 
+def _scheduled(conn, decision):
+    # Older restoration events kept the wake reference but did not record
+    # whether the original park was a V2 deferral or an ordinary park.
+    while decision and decision.get("action") == "restore_defer":
+        if "retains_staffing" in decision:
+            return decision["retains_staffing"] is True
+        wake = details(conn, decision["restored_wake_id"])
+        decision = details(conn, wake["return_id"]) if wake else None
+    return bool(decision and decision.get("action") == "thread.defer")
+
+
+def scheduled_deferral(conn, thread_id):
+    state = _latest_state(conn, thread_id)
+    return bool(state and state["operation"] == "parked" and _scheduled(conn, details(conn, state["sequence"])))
+
+
 def projection(conn, thread_id):
     state = _latest_state(conn, thread_id)
     decision = details(conn, state["sequence"]) if state else None
@@ -178,9 +194,12 @@ def _text(value, error):
 
 def _request_json(action, args):
     # Ignore transport fields (the same request enters through request() or handle()).
-    fields = {key: args[key] for key in ("thread_id", "request_id", "expected_revision", "reason", "evidence",
-                                       "due_at", "return_event", "successor_id", "survivor_id",
-                                       "expected_survivor_revision", "ruling_id", "work_tags") if key in args}
+    names = ("thread_id", "request_id", "expected_revision", "reason", "evidence",
+             "due_at", "return_event", "successor_id", "survivor_id",
+             "expected_survivor_revision", "ruling_id", "work_tags")
+    if action == "thread.answer.v2":
+        names += ("original_request_id", "dispatch_id", "state")
+    fields = {key: args[key] for key in names if key in args}
     return json.dumps({"action": action, **fields}, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
@@ -305,6 +324,8 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
             raise ValueError("thread_transition_invalid")
     if action in {"thread.defer", "thread.park"}:
         decision.update(_return(conn, stream, identity, args))
+        if action == "thread.defer":
+            decision["retains_staffing"] = True
     elif action in {"thread.finish", "thread.retire"}:
         if action == "thread.finish":
             decision["evidence"] = _text(args.get("evidence"), "thread_finish_evidence_required")
@@ -432,5 +453,6 @@ def settle_return(conn, item, actor, generation, reason):
                "reason": reason.strip()}, actor, generation)
     else:
         decision = {k: item[k] for k in ("reason", "due_at", "return_event", "observable", "observed_event_sequence")}
-        decision.update(action="restore_defer", restored_wake_id=item["wake_id"], missing_reason=True)
+        decision.update(action="restore_defer", restored_wake_id=item["wake_id"], missing_reason=True,
+                        retains_staffing=_scheduled(conn, item))
         _write(conn, identity, "parked", decision, "daemon", None)

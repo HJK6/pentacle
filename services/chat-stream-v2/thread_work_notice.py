@@ -8,6 +8,7 @@ from thread_reply_duty import UNANSWERED_AFTER_SECONDS
 
 from store_assistant_binding import _seat_conn
 from store_routing import thread_route_id
+import store_work_lanes
 import thread_composite
 import thread_direct
 import thread_leads
@@ -22,7 +23,7 @@ HELP = "thread-help:"
 ASSIGNMENT = HELP + "assignment:"
 SECURITY = "thread_work_security_refused"
 SECURITY_CODES = frozenset({SECURITY, "thread_public_append_unauthorized", "thread_direct_unauthorized",
-                            "from_stream_id_forbidden", "thread_ledger_unauthorized"})
+                            "thread_ledger_unauthorized"})
 PAGE = 16
 CURSOR = "thread_work_scan"
 FIELDS = "stream_id,input_request_id,event_id,error_code"
@@ -31,6 +32,21 @@ TABLE = tags.ROUTE_TABLE
 
 def _notice(conn, identity):
     return conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id=?", (identity,)).fetchone()
+
+
+def _work_id(key, sequence):
+    return WORK + thread_route_id(key).removeprefix("thread-route-") + f":{sequence:020d}"
+
+
+def authorized_attempt(conn, thread, key, assignment):
+    """The tell crossed its durable input fence for this request and recipient."""
+    row = _notice(conn, _work_id(key, assignment["assignment_sequence"]))
+    if not row or row["recipient_stream_id"] != assignment["stream_id"]:
+        return False
+    meta = json.loads(row["metadata"])
+    return (meta.get("thread_work_prepared") == 1
+            and meta.get("thread_subject") == ["operator_message", "thread:" + thread, key]
+            and meta.get("root_generation") == assignment["generation"])
 
 
 def _decision(conn, ledger, row):
@@ -43,13 +59,16 @@ def _decision(conn, ledger, row):
     effective = thread_registry.canonical_thread_id(conn, assigned)
     current = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?",
                            (ledger.composite_stream, effective)).fetchone()
-    if not current or current["state"] != "open":
+    if not current or current["state"] not in {"open", "parked"}:
         return
     token = thread_route_id(key).removeprefix("thread-route-") + ":"
 
     def escalate(reason, episode):
         desk = thread_subscription._desk_recipient(conn, ledger.composite)
         if reason in {"no_assignment", "assignment_lost"}:
+            lane = getattr(store_work_lanes, "open_accountable_lane_conn", None)
+            if lane and lane(conn, effective):
+                return None
             # The incident belongs to the binding event, not whichever request
             # happened to reach the scan first.
             identity = f"{ASSIGNMENT}{effective}:{episode}"
@@ -65,6 +84,8 @@ def _decision(conn, ledger, row):
 
     if row["error_code"] == SECURITY:
         return escalate(SECURITY, "security")
+    if current["state"] != "open":
+        return
     try:
         thread_registry.require_enabled(conn)
         thread_composite._sources(conn, ledger, thread)
@@ -92,7 +113,7 @@ def _decision(conn, ledger, row):
         return escalate("assignment_lost", binding["assignment_sequence"])
     if seat["provider"] not in {"claude", "codex"}:
         return escalate("provider_unavailable", sequence)
-    identity = WORK + token + f"{sequence:020d}"
+    identity = _work_id(key, sequence)
     # Zero-padded assignment sequences make the newest intent an indexed
     # seek. The outbound owner must settle a possible input before a new wake.
     previous = conn.execute("""SELECT * FROM v2_outbound_notices WHERE notice_id GLOB ?
