@@ -315,6 +315,8 @@ export type WorkLane = WorkLaneUpdateSummary & {
   updated_at: string | null;
   first_admitted_at: string | null;
   done_at: string | null;
+  accountable_thread_id?: string;
+  executor?: { stream_id: string; generation: string } | null;
   lead: WorkLaneLead | null;
   visible_chat: WorkLaneVisibleChat;
   last_update: { update_id: string; kind: string; event_id: number | null; ts: string | null } | null;
@@ -642,6 +644,19 @@ function normalizeWorkIndex(raw: unknown): WorkIndexStatus | null {
   };
 }
 
+function laneOwnership(raw: Record<string, unknown>) {
+  const owner = nonEmpty(raw.accountable_thread_id);
+  if (!owner || !/^thr-[0-9a-f]{32}$/.test(owner)) return {};
+  const executor = isRec(raw.executor) ? raw.executor : null;
+  const stream = nonEmpty(executor?.stream_id);
+  const generation = nonEmpty(executor?.generation);
+  return {
+    accountable_thread_id: owner,
+    ...(raw.executor === null ? { executor: null }
+      : stream && generation ? { executor: { stream_id: stream, generation } } : {}),
+  };
+}
+
 function normalizeLane(raw: unknown): WorkLane | null {
   if (!isRec(raw)) return null;
   const laneId = nonEmpty(raw.lane_id);
@@ -712,6 +727,7 @@ function normalizeLane(raw: unknown): WorkLane | null {
     first_admitted_at: str(raw.first_admitted_at),
     done_at: str(raw.done_at),
     lead: normalizeLead(raw.lead),
+    ...laneOwnership(raw),
     visible_chat: normalizeVisibleChat(raw.visible_chat),
     last_update: isRec(last) && nonEmpty(last.update_id)
       ? { update_id: last.update_id as string, kind: str(last.kind) ?? '', event_id: finite(last.event_id), ts: str(last.ts) }

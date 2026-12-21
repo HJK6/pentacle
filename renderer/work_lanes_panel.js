@@ -73,6 +73,7 @@ function renderLaneRow(lane, { tapTarget, etaLabel, rowStatus, current = true, n
     </div>
     ${primary}
     ${secondaryActivity}
+    ${lane.accountable_thread_id ? `<div class="lane-meta lane-ownership">Thread ${escapeHtml(lane.accountable_thread_id)} · ${current ? '' : 'Last known · '}${escapeHtml(lane.executor === null ? 'Unassigned' : lane.executor?.stream_id || 'Assignment unavailable')}</div>` : ''}
     ${lane.summary ? `<div class="lane-summary">${escapeHtml(lane.summary)}</div>` : ''}
     ${detail}
     ${step}
