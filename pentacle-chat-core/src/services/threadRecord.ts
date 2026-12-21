@@ -133,24 +133,33 @@ export function createThreadReplayBackoff() {
 }
 
 /** One public opening per blank composer. Until the receipt arrives there is no thread ID. */
-export type ThreadOpening = {
+type OpeningSource = {linked_from?: string};
+const validSource = (id: unknown) => id === undefined || (typeof id === 'string' && /^thr-[0-9a-f]{32}$/.test(id));
+function sourceRef(id?: string): OpeningSource {
+  if (!validSource(id)) throw new TypeError('Invalid source thread');
+  return id ? {linked_from: id} : {};
+}
+export type ThreadOpening = OpeningSource & {
   draft: string;
-  refused?: { request_id: string; input: string }[];
-  pending?: { request_id: string; input: string; state: 'sending' | 'failed' };
+  refused?: (OpeningSource & { request_id: string; input: string })[];
+  pending?: OpeningSource & { request_id: string; input: string; state: 'sending' | 'failed' };
 };
 export type OpeningChange = (previous: ThreadOpening) => ThreadOpening;
 export function validThreadOpening(value: unknown): value is ThreadOpening {
   const row = value as ThreadOpening;
-  return typeof row?.draft === 'string' &&
-    (row.refused === undefined || (Array.isArray(row.refused) && row.refused.every(r => valid(r?.request_id) && valid(r.input)))) &&
+  return typeof row?.draft === 'string' && validSource(row.linked_from) &&
+    (row.refused === undefined || (Array.isArray(row.refused) && row.refused.every(r => valid(r?.request_id) && valid(r.input) && validSource(r.linked_from)))) &&
     (row.pending === undefined ||
-    (valid(row.pending?.request_id) && valid(row.pending.input) &&
+    (valid(row.pending?.request_id) && valid(row.pending.input) && validSource(row.pending.linked_from) &&
       (row.pending.state === 'sending' || row.pending.state === 'failed')));
 }
 
-export function startMessage(request_id: string, input: string) {
+function openingInput(request_id: string, input: string, source?: string) {
   if (!valid(request_id) || !valid(input)) throw new TypeError('Invalid first message');
-  return {type: 'thread_ledger.thread.start.v2', request_id, input} as const;
+  return {request_id, input, ...sourceRef(source)};
+}
+export function startMessage(request_id: string, input: string, source?: string) {
+  return {type: 'thread_ledger.thread.start.v2', ...openingInput(request_id, input, source)} as const;
 }
 export function startLookup(original_request_id: string, request_id: string) {
   if (!valid(original_request_id) || !valid(request_id) || request_id === original_request_id)
@@ -180,22 +189,27 @@ export function createThreadOpening(options: {
   const replayDue = createThreadReplayBackoff();
   const load = () => update(previous => previous);
   const edit = (draft: string) => update(previous => ({...previous, draft}));
+  const setSource = (id?: string) => update(({linked_from, ...previous}) => {
+    if (previous.pending || (id && previous.draft && linked_from !== id)) throw new Error('First message changed');
+    return {...previous, ...sourceRef(id)};
+  });
   const resume = (id: string) => update(previous => {
     const item = previous.refused?.find(r => r.request_id === id);
-    if (!item || previous.draft || previous.pending) throw new Error('First message changed');
-    return {draft: item.input, refused: previous.refused?.filter(r => r.request_id !== id)};
+    if (!item || previous.draft || previous.pending || previous.linked_from) throw new Error('First message changed');
+    return {draft: item.input, ...sourceRef(item.linked_from), refused: previous.refused?.filter(r => r.request_id !== id)};
   });
-  async function submit(input: string, retryId?: string): Promise<{saved: ThreadOpening; threadId?: string}> {
-    const frame = startMessage(retryId ?? nextId(), input);
+  async function submit(input: string, retryId?: string, source?: string): Promise<{saved: ThreadOpening; threadId?: string}> {
+    const request_id = retryId ?? nextId();
     const saved = await update(previous => {
-      const {draft, pending} = previous;
+      const {draft, pending, linked_from, ...other} = previous;
       if (retryId ? pending?.request_id !== retryId || pending.state !== 'failed' || pending.input !== input
-        : !!pending || draft !== input) throw new Error('First message changed');
-      return {...previous, draft: retryId ? draft : '', pending: {request_id: frame.request_id, input,
+        : !!pending || draft !== input || linked_from !== source) throw new Error('First message changed');
+      const link = retryId ? pending?.linked_from : linked_from;
+      return {...other, draft: retryId ? draft : '', pending: {...openingInput(request_id, input, link),
         state: online() ? 'sending' : 'failed'}};
     });
     if (saved.pending?.state !== 'sending') return {saved};
-    return exchange(frame, frame.request_id);
+    return exchange(startMessage(request_id, input, saved.pending.linked_from), request_id);
   }
   async function check(original: string) {
     return exchange(startLookup(original, nextId()), original);
@@ -208,13 +222,13 @@ export function createThreadOpening(options: {
         online() && replayDue(original, true)) {
       const saved = await load();
       if (saved.pending?.state !== 'sending' || saved.pending.request_id !== original || !online()) return {saved};
-      return exchange(startMessage(original, saved.pending.input), original);
+      return exchange(startMessage(original, saved.pending.input, saved.pending.linked_from), original);
     }
     if ('input' in frame && openingRefusal(row, original)) {
       replayDue(original, false);
       const saved = await update(previous => {
         if (previous.pending?.request_id !== original) return previous;
-        const refused = [...(previous.refused ?? []), {request_id: original, input: frame.input}];
+        const refused = [...(previous.refused ?? []), openingInput(original, frame.input, frame.linked_from)];
         return {draft: previous.draft, refused};
       });
       return {saved};
@@ -228,5 +242,5 @@ export function createThreadOpening(options: {
       ? other : {...other, pending});
     return {saved, threadId: row.thread_id};
   }
-  return {load, edit, submit, check, resume};
+  return {load, edit, setSource, submit, check, resume};
 }

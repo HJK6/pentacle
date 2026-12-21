@@ -175,3 +175,58 @@ test('pending pages cannot mix conversations, repeat IDs, or loop through old cu
     assert.equal(decodeThreadPending({...page,...patch}, read), null);
   }
 });
+
+test('a linked opening keeps its source across offline retry, restart and replay', async t => {
+  let now = 1000, id = 0, online = false;
+  t.mock.method(Date, 'now', () => now);
+  const linked_from = 'thr-' + 'a'.repeat(32);
+  let saved: ThreadOpening = {draft: ''};
+  const sent: unknown[] = [];
+  const bind = () => createThreadOpening({
+    nextId: () => String(++id), online: () => online,
+    update: async change => saved = change(saved),
+    async transport(frame) {
+      if ('input' in frame) { sent.push(frame); throw new Error('Lost reply'); }
+      return {...frame, type: frame.type + '.ok', state: 'unknown'};
+    },
+  });
+  const first = bind();
+  await first.setSource(linked_from);
+  await first.edit('Question');
+  await assert.rejects(first.submit('Question'));
+  await first.submit('Question', undefined, linked_from);
+  assert.equal(saved.pending?.linked_from, linked_from);
+  assert.equal(saved.linked_from, undefined);
+  const request = saved.pending!.request_id;
+  await assert.rejects(first.setSource('thr-' + 'b'.repeat(32)));
+  online = true;
+  const second = bind();
+  await second.edit('Unrelated draft');
+  await second.submit('Question', request);
+  await second.check(request);
+  now += 5000;
+  await second.check(request);
+  const expected = {type: 'thread_ledger.thread.start.v2', request_id: request, input: 'Question', linked_from};
+  assert.deepEqual(sent, [expected, expected]);
+  assert.equal(saved.draft, 'Unrelated draft');
+  assert.equal(saved.linked_from, undefined);
+});
+
+test('a refused linked opening keeps the original link for explicit resume', async () => {
+  let saved: ThreadOpening = {draft: ''};
+  const service = createThreadOpening({
+    nextId: () => 'open', online: () => true, update: async change => saved = change(saved),
+    transport: async frame => ({type: frame.type + '.error', request_id: frame.request_id,
+      error_code: 'thread_public_append_unauthorized'}),
+  });
+  const source = 'thr-' + 'b'.repeat(32);
+  await assert.rejects(service.setSource('invalid'));
+  await service.setSource(source);
+  await service.edit('Question');
+  await service.submit('Question', undefined, source);
+  assert.equal(saved.refused?.[0].linked_from, source);
+  assert.equal((await service.resume('open')).linked_from, source);
+  await assert.rejects(service.setSource('thr-' + 'a'.repeat(32)));
+  assert.equal((await service.setSource(undefined)).draft, 'Question');
+  assert.equal(saved.linked_from, undefined);
+});

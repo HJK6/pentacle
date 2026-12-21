@@ -4,9 +4,9 @@ const { threadRecordAppend, startMessage } = require('../pentacle-chat-core/src/
 
 function snapshotAppend(payload) {
   if (payload?.type === 'thread_ledger.thread.start.v2') {
-    if (Object.keys(payload).some(key => !['type', 'request_id', 'input'].includes(key)))
+    if (Object.keys(payload).some(key => !['type', 'request_id', 'input', 'linked_from'].includes(key)))
       throw new TypeError('Invalid first message');
-    return Object.freeze(startMessage(payload.request_id, payload.input));
+    return Object.freeze(startMessage(payload.request_id, payload.input, payload.linked_from));
   }
   if (payload?.type === 'thread_ledger.thread.append.v2') {
     if (Object.hasOwn(payload, 'expected_lead') || Object.hasOwn(payload, 'retry_of')) throw new TypeError('Invalid thread append');
