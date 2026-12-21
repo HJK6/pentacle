@@ -1014,6 +1014,8 @@ html[data-theme=light] :is(.rv-review,.nq-report-counts){--rv-info:color-mix(in 
 .threads-list{width:384px;max-width:100%;padding:8px;overflow:auto;border-radius:18px;box-shadow:0 0 0 1px var(--line-strong),0 24px 70px var(--shade-pop)}
 .threads-list-head{display:flex;align-items:center;gap:8px;padding:8px 6px 6px 12px;font-size:14px}.threads-list-head strong{flex:1}
 .threads-tabs{display:flex;padding:2px;border-radius:9px;background:var(--bg)}.threads-tabs button{padding:3px 12px;border-radius:7px;color:var(--dim);font-size:12.5px}.threads-tabs button.active{background:var(--raised);color:var(--text)}
+.threads-links:not([hidden]){display:flex;flex-wrap:wrap;gap:14px;margin:0 22px 8px;color:var(--dim);font-size:13px}
+.threads-links button:hover,.threads-links button:focus-visible{color:var(--text);text-decoration:underline}
 .threads-group{padding:12px 12px 4px;color:var(--faint);font-size:12px;font-weight:600}.threads-empty{padding:12px;color:var(--dim)}
 .threads-row{display:flex;align-items:center;gap:12px;width:100%;padding:8px 12px;border-radius:11px;text-align:left}.threads-row:hover,.threads-row:focus-visible{background:var(--raised)}
 .threads-mark{display:grid;flex:none;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--accent);color:var(--ink);font-weight:700}.threads-mark.large{width:36px;height:36px}

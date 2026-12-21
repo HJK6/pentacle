@@ -176,6 +176,25 @@ test('pending pages cannot mix conversations, repeat IDs, or loop through old cu
   }
 });
 
+test('opening consumption follows durable transition and precedes transport; failed writes do not consume', async () => {
+  let saved: ThreadOpening = { draft: 'exact' };
+  const events: string[] = [];
+  const service = createThreadOpening({ nextId: () => 'opening', online: () => true,
+    update: async change => { saved = change(saved); events.push('stored'); return saved; },
+    transport: async () => { events.push('transport'); throw Error('offline'); } });
+  await service.submit('exact', undefined, state => {
+    events.push('consumed');
+    assert.equal(state.draft, '');
+    assert.equal(state.pending?.request_id, 'opening');
+  });
+  assert.deepEqual(events.slice(0, 3), ['stored', 'consumed', 'transport']);
+  let consumed = false;
+  const failed = createThreadOpening({ nextId: () => 'other', online: () => true,
+    update: async () => { throw Error('disk'); }, transport: async () => { throw Error('unexpected transport'); } });
+  await assert.rejects(failed.submit('exact', undefined, () => { consumed = true; }));
+  assert.equal(consumed, false);
+});
+
 test('a linked opening keeps its source across offline retry, restart and replay', async t => {
   let now = 1000, id = 0, online = false;
   t.mock.method(Date, 'now', () => now);
@@ -194,7 +213,7 @@ test('a linked opening keeps its source across offline retry, restart and replay
   await first.setSource(linked_from);
   await first.edit('Question');
   await assert.rejects(first.submit('Question'));
-  await first.submit('Question', undefined, linked_from);
+  await first.submit('Question', undefined, undefined, linked_from);
   assert.equal(saved.pending?.linked_from, linked_from);
   assert.equal(saved.linked_from, undefined);
   const request = saved.pending!.request_id;
@@ -223,7 +242,7 @@ test('a refused linked opening keeps the original link for explicit resume', asy
   await assert.rejects(service.setSource('invalid'));
   await service.setSource(source);
   await service.edit('Question');
-  await service.submit('Question', undefined, source);
+  await service.submit('Question', undefined, undefined, source);
   assert.equal(saved.refused?.[0].linked_from, source);
   assert.equal((await service.resume('open')).linked_from, source);
   await assert.rejects(service.setSource('thr-' + 'a'.repeat(32)));

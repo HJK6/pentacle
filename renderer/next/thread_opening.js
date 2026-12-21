@@ -19,7 +19,7 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
     },
   });
   let timer, disposed = false;
-  let enabled = false, ready = false, busy = false, expanded = false, pending, refused = [];
+  let source, enabled = false, ready = false, busy = false, expanded = false, pending, refused = [];
   const drafts = doc.createElement('div');
   drafts.className = 'thread-recovery';
   const node = doc.createElement('div'), box = doc.createElement('textarea'), note = doc.createElement('span');
@@ -28,9 +28,13 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
   box.setAttribute('aria-label', 'First message'); box.placeholder = 'First message in a public thread';
   open.type = action.type = 'button'; open.textContent = 'New thread';
   note.className = 'threads-compose-note'; note.setAttribute('role', 'status');
-  node.append(open, box, note, action, drafts);
+  const unlink = doc.createElement('button');
+  unlink.type = 'button'; unlink.textContent = 'Remove link';
+  node.append(open, unlink, box, note, action, drafts);
   function render() {
     node.hidden = !ready || (!enabled && !pending && !refused.length && !note.textContent);
+    unlink.hidden = !source; unlink.disabled = busy;
+    box.placeholder = source ? 'First message in a linked thread' : 'First message in a public thread';
     open.hidden = !enabled || expanded || !!pending;
     box.hidden = !expanded || !enabled;
     action.hidden = !pending && box.hidden;
@@ -42,12 +46,12 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
       body.textContent = 'Draft · ' + item.input;
       body.style.whiteSpace = 'pre-wrap';
       resume.type = 'button'; resume.textContent = 'Resume';
-      resume.disabled = busy || !enabled || !!pending || !!box.value;
+      resume.disabled = busy || !enabled || !!pending || !!box.value || !!source;
       resume.onclick = async () => {
         busy = true; box.readOnly = true; render();
         try {
           const saved = await service.resume(item.request_id);
-          refused = saved.refused ?? []; box.value = saved.draft; expanded = true; note.textContent = '';
+          source = saved.linked_from; refused = saved.refused ?? []; box.value = saved.draft; expanded = true; note.textContent = '';
         } catch { failed(); }
         finally { box.readOnly = false; busy = false; render(); box.focus(); }
       };
@@ -64,8 +68,8 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
     busy = true; note.textContent = 'Sending'; render();
     try {
       const result = original?.state === 'sending' ? await service.check(original.request_id)
-        : await service.submit(original?.input ?? input, original?.request_id);
-      pending = result.saved.pending;
+        : await service.submit(original?.input ?? input, original?.request_id, undefined, source);
+      pending = result.saved.pending; source = result.saved.linked_from;
       refused = result.saved.refused ?? [];
       if (!original && box.value === input) box.value = result.saved.draft;
       note.textContent = result.threadId ? 'Sent' : pending?.state === 'failed' ? 'Failed' : pending ? 'Sending' : '';
@@ -76,12 +80,21 @@ function threadOpeningView({ doc, env, cc, namespace, store, checkScope, refresh
       if (!disposed && pending?.state === 'sending' && enabled) timer = env.setTimeout(run, 5000);
     }
   }
+  async function setSource(id) {
+    if (!enabled || !ready || busy || pending || disposed) return false;
+    try {
+      const saved = await service.setSource(id);
+      source = saved.linked_from; expanded = true; render();
+      return true;
+    } catch { return false; }
+  }
+  unlink.onclick = () => setSource();
   action.onclick = run;
-  return { node, dispose() { disposed = true; env.clearTimeout(timer); }, enable(value) { enabled = value; render(); }, async restore() {
+  return { node, setSource, canLink: () => ready && enabled && !busy && !pending && !box.value && !source, dispose() { disposed = true; env.clearTimeout(timer); }, enable(value) { enabled = value; render(); }, async restore() {
     try {
       const saved = await service.load();
       ready = true;
-      box.value = saved.draft; expanded = !!box.value;
+      source = saved.linked_from; box.value = saved.draft; expanded = !!box.value || !!source;
       pending = saved.pending;
       refused = saved.refused ?? [];
       if (pending?.state === 'sending') void run();

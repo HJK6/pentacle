@@ -111,6 +111,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     view.update(state.list.map(row => row.id !== state.selected ? row : {
       ...row, ...(state.context || {}), title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       ...(state.error && !state.context ? { subtitle: '', lane: '', hue: 'neutral' } : {}),
+      linkedFrom: state.context && lastShow?.linked_from,
+      canLink: state.context && selectionRecord && opening.canLink(),
       history: state.history, historyError: !!state.error, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }));
   }
@@ -170,7 +172,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       async refreshStatuses() { await composer?.refreshStatuses?.(); } };
     activeComposer = control; return control;
   }
-  view = mountThreads(host, { onClose, opening: opening.node, renderHistory: (node, entries) => renderThreadHistory(node, entries, transcriptView),
+  view = mountThreads(host, { onClose, opening: opening.node, onLink: opening.setSource, renderHistory: (node, entries) => renderThreadHistory(node, entries, transcriptView),
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
     onSelect(id) {
       stopRefresh();
@@ -181,7 +183,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
     } });
   await session.loadList();
-  void opening.restore();
+  void opening.restore().then(() => { if (boundary.current().threadId) refresh(session.snapshot()); });
   return { destroy() {
     if (disposed) return; disposed = true; stopRefresh(); opening.dispose(); boundary.invalidate();
     const cleanup = view.destroy();

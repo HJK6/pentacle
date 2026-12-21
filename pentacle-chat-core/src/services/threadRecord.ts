@@ -198,7 +198,7 @@ export function createThreadOpening(options: {
     if (!item || previous.draft || previous.pending || previous.linked_from) throw new Error('First message changed');
     return {draft: item.input, ...sourceRef(item.linked_from), refused: previous.refused?.filter(r => r.request_id !== id)};
   });
-  async function submit(input: string, retryId?: string, source?: string): Promise<{saved: ThreadOpening; threadId?: string}> {
+  async function submit(input: string, retryId?: string, onConsumed?: (saved: ThreadOpening) => void, source?: string): Promise<{saved: ThreadOpening; threadId?: string}> {
     const request_id = retryId ?? nextId();
     const saved = await update(previous => {
       const {draft, pending, linked_from, ...other} = previous;
@@ -208,6 +208,7 @@ export function createThreadOpening(options: {
       return {...other, draft: retryId ? draft : '', pending: {...openingInput(request_id, input, link),
         state: online() ? 'sending' : 'failed'}};
     });
+    if (!retryId) onConsumed?.(saved);
     if (saved.pending?.state !== 'sending') return {saved};
     return exchange(startMessage(request_id, input, saved.pending.linked_from), request_id);
   }

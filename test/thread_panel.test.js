@@ -760,3 +760,38 @@ test('unknown first-send status and a switched account never mint a replacement 
   assert.ok(reads.every(r => r.original_request_id === first.request_id && r.request_id !== first.request_id));
   assert.notEqual(reads[0].request_id, reads[1].request_id);
 });
+
+test('a linked thread uses the same blank composer and leaves the source draft intact', async t => {
+  const list = {...wire.list, start_protocol: 'composite_v2'};
+  const page = await recordPanel(t, { list, reply: () => ({ state: 'saved', dispatch_id: 'linked' }) });
+  page.input.value = 'Keep this draft';
+  page.input.dispatchEvent(new page.doc.defaultView.Event('input'));
+  await flush();
+  page.button('New linked thread').click(); await flush();
+  const opening = page.doc.querySelector('[aria-label="First message"]');
+  assert.equal(opening.value, '');
+  assert.ok(page.button('Remove link'));
+  opening.value = 'Separate question';
+  opening.dispatchEvent(new page.doc.defaultView.Event('input'));
+  await flush();
+  page.button('Send').click(); await flush();
+  const [sent] = page.calls(startV2);
+  assert.equal(sent.linked_from, threadId);
+  assert.equal(sent.input, 'Separate question');
+  assert.equal(page.calls(appendV2).length, 0);
+  assert.equal(await page.box.readDraft(threadId), 'Keep this draft');
+  assert.equal(page.button('Remove link'), undefined);
+});
+
+test('source navigation is offered only for an accessible link in the current detail', async t => {
+  const id = 'thr-' + 'c'.repeat(32);
+  const older = {...wire.list.threads[0], thread_id: id, canonical_thread_id: id, title: 'Origin'};
+  const list = {...wire.list, threads: [...wire.list.threads, older]};
+  const page = await recordPanel(t, { list, show: frame => frame.thread_id === id ?
+    {...noLead, ...older} : {...noLead, linked_from: id} });
+  page.button('Open source').click(); await flush();
+  assert.equal(page.calls('thread_ledger.thread.show').at(-1).thread_id, id);
+  assert.equal(page.button('Open source'), undefined);
+  const hidden = await recordPanel(t, { show: () => ({...noLead, linked_from: id}) });
+  assert.equal(hidden.button('Open source'), undefined);
+});

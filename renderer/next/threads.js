@@ -2,7 +2,7 @@
 
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
-function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening } = {}) {
+function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink } = {}) {
   const doc = root.ownerDocument;
   const hostClass = root.className || '';
   const drafts = new Map();
@@ -29,6 +29,11 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
     if (thread.state === 'ask') wrap.append(el('span', 'threads-ask', '?'));
     wrap.setAttribute('aria-hidden', 'true');
     return wrap;
+  }
+  function select(id) {
+    selected = id;
+    if (!id) maximized = false;
+    onSelect(id); paint();
   }
   function paintList() {
     const head = el('div', 'threads-list-head');
@@ -59,7 +64,7 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
     for (const [group, entries] of groups) {
       if (group) root.append(el('div', 'threads-group', group));
       for (const thread of entries) {
-        const row = button('threads-row', '', () => { selected = thread.id; onSelect(thread.id); paint(); });
+        const row = button('threads-row', '', () => select(thread.id));
         const state = thread.state === 'working' ? ', working' : thread.state === 'ask' ? ', needs you' : '';
         row.setAttribute('aria-label', `Open ${thread.title}${state}`);
         row.setAttribute('data-hue', hue(thread));
@@ -122,15 +127,26 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
     if (pendingHistory && selected === pendingHistory.id) paintHistory(pendingHistory, true);
   };
   doc.addEventListener?.('selectionchange', selectionChanged);
+  let links;
+  function showLinks(thread) {
+    links.replaceChildren();
+    if (thread.linkedFrom && threads.some(row => row.id === thread.linkedFrom))
+      links.append(button('', 'Open source', () => select(thread.linkedFrom)));
+    if (thread.canLink && onLink) links.append(button('', 'New linked thread', async () => {
+      if (await onLink(thread.id) && selected === thread.id) select(null);
+    }));
+    links.hidden = !links.childElementCount;
+  }
   function paintThread(thread) {
     const head = el('header', 'threads-detail-head');
-    head.append(button('threads-back', '‹', () => { selected = null; maximized = false; onSelect(null); paint(); }));
+    head.append(button('threads-back', '‹', () => select(null)));
     const title = el('div', 'threads-title'); detailTitle = el('strong', '', thread.title);
     detailSubtitle = el('span', '', thread.subtitle || thread.lane || ''); title.append(detailTitle, detailSubtitle);
     const expand = button('threads-expand', '⛶', () => { maximized = !maximized; paint(); });
     expand.setAttribute('aria-label', maximized ? 'Restore thread' : 'Maximize thread');
     expand.setAttribute('aria-pressed', String(maximized));
     head.append(mark(thread, true), title, expand, button('threads-close', '×', () => { selected = null; maximized = false; onClose(); paint(); })); root.append(head);
+    links = el('div', 'threads-links'); root.append(links); showLinks(thread);
     olderControl = button('threads-older', 'Load earlier messages', () => onOlder(thread.id));
     olderControl.hidden = !thread.hasOlder;
     olderControl.disabled = thread.loadingOlder === true;
@@ -170,6 +186,7 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
         root.setAttribute('data-hue', hue(current));
         if (detailTitle) detailTitle.textContent = current.title || '';
         if (detailSubtitle) detailSubtitle.textContent = current.subtitle || current.lane || '';
+        showLinks(current);
         if (olderControl) { olderControl.hidden = !current.hasOlder; olderControl.disabled = current.loadingOlder === true; }
         paintHistory(current, true);
       } else paint();
