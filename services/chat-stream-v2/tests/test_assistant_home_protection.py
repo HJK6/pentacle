@@ -927,7 +927,10 @@ def test_pending_answer_lookup_preserves_route_wake_with_stalled_reader(tmp_path
         async def observe_lookup(stream_id):
             lookup_started.set()
             await lookup_release.wait()
-            return await pending(stream_id)
+            try:
+                return await pending(stream_id)
+            finally:
+                reader_release.set()
 
         def hold_reader(_conn):
             reader_held.set()
