@@ -1563,7 +1563,7 @@ class Notify:
 
     async def _resume_pending(self, exc):
         pending = exc.fields.get("pending")
-        if pending:
+        if pending and not pending.get("home_answer_actor"):
             try:
                 await self.report_assets._deliver_submit(pending)
             except Exception as failure:

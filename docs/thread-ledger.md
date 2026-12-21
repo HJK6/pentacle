@@ -112,13 +112,19 @@ where the choice is ambiguous, the explicit `home_thread_id`. Choose `new`
 only when there is no safe existing live home and the map has been reviewed.
 The writer recomputes the census. Mixed sources keep their ordinary thread
 while verified assistant occurrences retain their physical reply destinations.
-Refuse activation when a source or receipt cannot be verified.
+The revision covers original inputs, publications, file references, specialist
+records and pending reply envelopes. An unverified source or incompatible
+pending envelope stops activation. Undo preserves ordinary work and hides a
+detached source when only the verified assistant work remains.
 
 The assistant session's existing event read and subscription keep transcript
 order. `thread_ledger.assistant.home.resolve` checks the current operator before
 returning a home link or an original message anchor. The associated
-`thread_ledger.assistant.home.history` reads pure historical sources with the
-existing ledger cursor.
+`thread_ledger.assistant.home.history` uses a separate ledger cursor while the
+shared view is enabled. An original assistant-stream anchor is preferred. Web
+and Mobile open earlier history when that anchor is unavailable. For a mixed
+source the earlier reader returns only verified assistant occurrences. Closing
+the reader returns to the existing assistant session and transcript position.
 
 Turning protection off before an accepted effect removes the prepared
 binding. After an admitted effect, the same setting switches to `paused`.
@@ -126,6 +132,12 @@ Fresh home admissions stop and original receipts and authorized settlements
 remain valid. `assistant.home.shared_history` independently controls the
 shared history representation. Turning it off restores the previous view
 using the same assistant-stream position.
+
+An accepted home question reply can recover by its original USER receipt after
+an interrupted specialist write. Submit on a home report uses the existing
+report revision and submission receipt. When the associated question uses the
+composite route, that receipt owns one USER answer. Delivery can remain pending
+during a pause and resume with the same source after the home reopens.
 
 ### Thread questions and reports in V2
 

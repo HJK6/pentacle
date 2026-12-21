@@ -101,7 +101,7 @@ def register_detached_source(conn, stream, identity, ordinary_assignments):
     from thread_leads import retained_lead
 
     if retained_lead(conn, identity) or conn.execute(f"""
-        SELECT 1 FROM v2_thread_tags t WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL
+        SELECT 1 FROM v2_thread_tags t WHERE target_kind='thread' AND target_id=?
         AND NOT EXISTS(SELECT 1 FROM v2_assistant_home_occurrences m WHERE m.source_thread_id=t.target_id
             AND m.kind=t.subject_kind AND m.stream_id=t.subject_stream AND m.occurrence_id=t.subject_id)
         UNION ALL SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? LIMIT 1""", (identity, "thread:" + identity)).fetchone():
@@ -300,6 +300,11 @@ def _publication_members(row):
 
 
 def _ordinary_occurrence(conn, kind, origin, key):
+    if kind == "report":
+        from thread_source_events import report_source
+
+        report = report_source(conn, key)
+        return report is not None and report["from_stream_id"] == origin
     if not origin.startswith("thread:") or kind not in {"operator_message", "publication"}:
         return False
     column, table = (
@@ -324,7 +329,15 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
     configured = conn.execute("SELECT 1 FROM kv WHERE k=?", (tags.ASSET_WRITES,)).fetchone()
     if configured and (not ledger.questions_path or not reports_path):
         raise ValueError(AMBIGUOUS)
-    identities = json.dumps(sorted(sources))
+    source_ids = json.dumps(sorted(sources))
+    assigned_origins = {origin for kind in ("question", "report")
+                        for origin, _ in thread_work.assignments(conn, sorted(sources), kind)}
+    identities = json.dumps(sorted(sources | assigned_origins))
+    tagged_questions = {}
+    for row in conn.execute("""SELECT subject_id,target_id FROM v2_thread_tags
+            WHERE subject_kind IN ('question','answer') AND subject_stream='' AND target_kind='thread'
+            AND target_id IN (SELECT value FROM json_each(?)) ORDER BY subject_id,target_id""", (source_ids,)):
+        tagged_questions.setdefault(row[0], set()).add(row[1])
     items = [("reservation", row["item_id"], row["thread_id"], row["kind"], row["publisher"],
               row["generation"], row["binding_revision"], row["committed"])
              for row in conn.execute("""SELECT * FROM v2_assistant_home_specialist_writes
@@ -342,9 +355,18 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
                     for row in questions.execute("""SELECT question_id,origin_thread_id,producer_stream_id,
                             producer_session_generation,state,updated_at,answered_at,snoozed_until
                         FROM agent_questions WHERE origin_thread_id IN (SELECT value FROM json_each(?))
-                        ORDER BY question_id""", (identities,)):
+                        OR question_id IN (SELECT value FROM json_each(?)) ORDER BY question_id""",
+                                                 (identities, json.dumps(sorted(tagged_questions)))):
                         identity, origin = row[:2]
+                        if not origin:
+                            for target in sorted(tagged_questions[identity]):
+                                if target in aliases:
+                                    raise ValueError(AMBIGUOUS)
+                                items.append(("question", identity, target, target, 0, "ordinary", *row[2:]))
+                            continue
                         assigned, version = thread_work.owner(conn, origin, "question:" + identity)
+                        if origin not in sources and assigned not in sources and identity not in tagged_questions:
+                            continue
                         if origin in aliases and assigned != origin:
                             raise ValueError(AMBIGUOUS)
                         items.append(("question", identity, origin, assigned, version,
@@ -358,6 +380,8 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
                     publisher, asset, revision, origin = row[:4]
                     identity = thread_work.report_work_id(publisher, asset, revision)
                     assigned, version = thread_work.owner(conn, origin, identity)
+                    if origin not in sources and assigned not in sources:
+                        continue
                     if origin in aliases and assigned != origin:
                         raise ValueError(AMBIGUOUS)
                     items.append(("asset", identity, origin, assigned, version,
@@ -379,8 +403,14 @@ def _pending_envelopes(conn, stream, inputs):
         key = pending["input_identity"]
         row = conn.execute(f"SELECT route_json,delivery_state FROM {tags.ROUTE_TABLE} WHERE route_id=?",
                            (pending["route_id"],)).fetchone()
-        envelope = json.loads(row["route_json"]).get("direct_envelope") or {}
+        envelope = json.loads(row["route_json"]).get("direct_envelope")
+        if not isinstance(envelope, dict):
+            if key in inputs:
+                raise ValueError(AMBIGUOUS)
+            continue
         members = envelope.get("batch_reply_to_message_ids", [key])
+        if not isinstance(members, list) or not all(isinstance(member, str) for member in members):
+            raise ValueError(AMBIGUOUS)
         if key not in inputs and not any(member in inputs for member in members):
             continue
         if key not in inputs or key not in members or any(inputs.get(member) != inputs[key] for member in members):

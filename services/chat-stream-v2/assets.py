@@ -398,7 +398,7 @@ class Assets:
                     record = await self._require_record(msg, replay=True)
                     if not self.same_publication(record, prior):
                         raise review.ReviewError("submit_id_conflict")
-                return {**ok, **prior["result"]}
+                return {**ok, **await self._submit_result(prior)}
         record = await self._require_record(msg)
         doc = await self._run(review.document, record)
         # Both schemas use the same submitted-comment filter and handler writes.
@@ -453,8 +453,15 @@ class Assets:
         await self._broadcast_update(record)
         if verb == "asset.review.submit":
             await self._deliver_submit(result)
-            result = result["result"]
+            result = await self._submit_result(result)
         return {**ok, **result}
+
+    async def _submit_result(self, receipt):
+        result = receipt["result"]
+        if not receipt.get("home_answer_actor"):
+            return result
+        status = await self._call("submit_delivery", submit_id=result["submit_id"])
+        return {**result, "delivery_status": status}
 
     async def _standalone_review(self, record, msg, ok):
         review.check_revision(record, msg)

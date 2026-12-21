@@ -554,6 +554,11 @@ class AssetStore:
                 "SELECT 1 FROM report_submits WHERE submit_id=? AND delivery='pending'",
                 (submit_id,)).fetchone() is not None
 
+    def submit_delivery(self, submit_id):
+        with self._lock:
+            row = self._conn.execute("SELECT delivery FROM report_submits WHERE submit_id=?", (submit_id,)).fetchone()
+            return row[0] if row else None
+
     def record_submit_failure(self, submit_id):
         with self._lock, self._conn:
             self._conn.execute("""UPDATE report_submits SET failures=failures+1,

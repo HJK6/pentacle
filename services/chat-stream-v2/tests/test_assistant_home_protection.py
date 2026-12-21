@@ -303,6 +303,16 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
                 assert json.loads(found)["thread_id"] == legacy
 
                 if check == "publication":
+                    def reviewed_owner(conn):
+                        owner = conn.execute("""SELECT o.census_revision,e.actor,e.actor_generation
+                            FROM v2_assistant_home_reviewed_opens o JOIN v2_thread_events e
+                              ON e.sequence=o.opening_sequence AND e.thread_id=o.thread_id
+                            WHERE o.thread_id=?""", (resolved["thread_id"],)).fetchone()
+                        return tuple(owner), thread_home.handler(conn, h.ledger, COMPOSITE_CHAT, resolved["thread_id"])
+
+                    opening, handler = await h.store.submit(reviewed_owner)
+                    assert opening == (current["revision"], "operator:" + devices[0][0], None)
+                    assert handler == {"stream_id": SEAT_A, "generation": h.gen[SEAT_A]}
                     fresh_answer = dict(request_id="publish:" + new_route["dispatch_id"],
                                         composite_stream_id=COMPOSITE_CHAT, dispatch_id=new_route["dispatch_id"],
                                         reply_to_message_id="fresh-home", publish_kind="prose",
@@ -582,6 +592,13 @@ def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tm
             assert no_other_scope["error_code"] == "thread_not_found"
             stream = await peer.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
             assert [event["message_id"] for event in stream["events"] if event.get("message_id") == "earlier"] == ["earlier"]
+            h.server.operator_credential_registry.revoke(devices[0][0])
+            denied = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, after_key=first["next_key"])
+            assert denied.get("error_code") and "entries" not in denied and "next_key" not in denied
+            async with operator(h, devices[1][1]) as current:
+                preserved = await current.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, limit=1,
+                                              after_key=first["next_key"])
+                assert identify(preserved) == identify(second)
 
     def identify(page):
         row, = page["entries"]
@@ -590,7 +607,8 @@ def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tm
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pause_first", [False, True])
+def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeypatch, pause_first):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PENTACLE_REPORT_SCHEMA_2", "1")
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "home-report.db")))
@@ -638,14 +656,27 @@ def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeyp
                 target = {"stream_id": SEAT_A, "asset_id": "home-review", "expected_revision": 1}
                 accepted = await web.rpc("asset.section.accept", **target, section_id="pool", accepted=True)
                 assert accepted["type"] == "asset.section.accept.ok", accepted
+                if pause_first:
+                    paused = await web.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="off")
+                    assert paused["value"] == "paused"
                 submission = dict(target, question_id=question_id, submit_id="home-review-receipt")
                 submitted = await phone.rpc("asset.review.submit", **submission)
                 assert submitted["type"] == "asset.review.submit.ok", submitted
                 assert submitted["outcome"] == "accept"
+                assert submitted["delivery_status"] == "pending"
+                if pause_first:
+                    await h.composite._run_worker()
+                    assert calls == [(SEAT_A, "opening")]
+                    census = await web.rpc("thread_ledger." + thread_home.CENSUS)
+                    resumed = await web.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="on",
+                                            home_revision=census["revision"])
+                    assert resumed.get("value") == "on", resumed
+                    await assets.recover_submits(bound_only=True)
                 await h.composite._run_worker()
                 await assets.recover_submits(bound_only=True)
                 retried = await web.rpc("asset.review.submit", **submission)
                 assert retried["submit_id"] == submitted["submit_id"]
+                assert retried["delivery_status"] == "delivered"
                 answer = await notify.prompt({"type": "prompt.status", "question_id": question_id, "_auth_context": OPERATOR})
                 assert answer["question"]["state"] == "answered"
                 source = answer["question"]["answer"]["source"]
