@@ -957,6 +957,7 @@ class AssistantComposite:
             stream_id=self.config.stream_id,
             input_identity=input_identity,
             input_request_id=request_id,
+            public_home=self.config.name == primary_assistant_name(),
             body=body,
             attachments=attachments,
             meta=msg.get("meta"),
@@ -1251,6 +1252,7 @@ class AssistantComposite:
                     self._worker_rewake = False
                     route = await self.store.claim_assistant_composite_route(
                         stream_id=self.config.stream_id, owner=self._owner,
+                        public_home=self.config.name == primary_assistant_name(),
                     )
                     if route is None:
                         if self._worker_rewake:

@@ -2158,6 +2158,7 @@ class _RoutingStoreMixin:
         operator_admission: Callable[[], str | None] | None = None,
         destination=None,
         open_thread=None,
+        public_home: bool = False,
     ) -> dict[str, Any]:
         """Atomically append the visible USER event and its routing receipt.
 
@@ -2312,6 +2313,9 @@ class _RoutingStoreMixin:
                     record["duplicate"] = True
                     conn.commit()
                     return record
+                if public_home and not scoped_credential_id and not desk_dispatch:
+                    import thread_tags
+                    thread_tags.require_legacy_writer(conn)
                 if direct_primary:
                     if direct_binding is not None:
                         from store_assistant_binding import _route_binding_conn
@@ -2417,7 +2421,7 @@ class _RoutingStoreMixin:
         return await self.commit_attachment_input(attachments, _op)
 
     async def claim_assistant_composite_route(
-        self, *, stream_id: str, owner: str, lease_seconds: float = 60.0,
+        self, *, stream_id: str, owner: str, lease_seconds: float = 60.0, public_home: bool = False,
     ) -> dict[str, Any] | None:
         """Claim exactly one queued route.  Classification remains sequential."""
         now = time.time()
@@ -2425,13 +2429,16 @@ class _RoutingStoreMixin:
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                import thread_tags
+                hold = public_home and thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on"
                 row = conn.execute(
                     """SELECT * FROM v2_assistant_composite_routes
                        WHERE stream_id=? AND routing_state='queued'
                          AND route_id NOT GLOB 'thread-route-*'
                          AND (lease_until IS NULL OR lease_until<?)
+                         AND (NOT ? OR actor_stream_id GLOB 'scoped:*' OR json_extract(route_json,'$.desk_dispatch')=1)
                        ORDER BY created_at,route_id LIMIT 1""",
-                    (stream_id, now),
+                    (stream_id, now, hold),
                 ).fetchone()
                 if row is None:
                     conn.commit()

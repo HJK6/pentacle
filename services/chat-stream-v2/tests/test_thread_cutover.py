@@ -97,3 +97,28 @@ def test_legacy_native_reservation_is_read_only_after_cutoff(tmp_path, monkeypat
         assert not h.tmux.inputs
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_cutoff_keeps_existing_home_receipt_without_dispatching_again(tmp_path, monkeypatch):
+    from test_assistant_composite_addressing import COMPOSITE_CHAT
+    from test_thread_direct import OPERATOR
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        frame = {"stream_id": COMPOSITE_CHAT, "text": "Existing home work", "optimistic_id": "home-one",
+                 "request_id": "home-first", "_auth_context": OPERATOR}
+        original = await h.server._on_send(frame)
+        await cutoff(h)
+        replay = await h.server._on_send(frame)
+        assert replay["receipt_id"] == original["receipt_id"]
+        with pytest.raises(VerbError, match="thread_writer_upgrade_required"):
+            await h.server._on_send(dict(frame, optimistic_id="home-two", request_id="home-next"))
+        await h.composite._run_worker()
+        prior = await h.store.get_assistant_composite_route(stream_id=COMPOSITE_CHAT, input_identity="home-one")
+        assert prior["routing_state"] == "queued"
+        assert await h.store.get_assistant_composite_route(stream_id=COMPOSITE_CHAT, input_identity="home-two") is None
+        assert not h.tmux.inputs
+    _run(tmp_path, journey, front_desk=True)
