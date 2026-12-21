@@ -1198,6 +1198,8 @@ class Notify:
             return self._prompt_error(request_id, "question_not_found",
                                       question_id=str(msg.get("question_id") or ""))
         except ValueError as exc:
+            if str(exc) == "thread_writer_upgrade_required":
+                return self._prompt_error(request_id, str(exc))
             return self._prompt_error(request_id, "prompt_invalid", message=str(exc))
         except NotificationStoreError as exc:
             return self._prompt_error(request_id, "notification_store_error", message=str(exc))
@@ -1717,6 +1719,11 @@ class Notify:
 
         origin = frozen.get("origin_thread_id")
         if not origin:
+            from thread_direct import reserved_name
+            from work_goal_tracking import QUESTION_BINDING
+            if (not reserved_name(envelope.get("producer_stream_id")) and not _is_secret_envelope(envelope)
+                    and not envelope.get(QUESTION_BINDING)):
+                await thread_assets.require_legacy_writer(self.thread_ledger)
             await self._require_report(envelope, origin)
         async with self._wait_question_input:
             if origin:

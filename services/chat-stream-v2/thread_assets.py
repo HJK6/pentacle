@@ -13,6 +13,12 @@ from _shared.assets_store import report_work_id
 DENIED = "thread_asset_unauthorized"
 
 
+async def require_legacy_writer(ledger):
+    # Standalone specialist stores have no public conversation ledger.
+    if ledger is not None:
+        await ledger.write(tags.require_legacy_writer)
+
+
 def work_id(item):
     if item.get("asset_id") and item.get("revision") is not None:
         return report_work_id(item["stream_id"], item["asset_id"], item["revision"])

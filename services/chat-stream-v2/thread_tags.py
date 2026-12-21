@@ -19,6 +19,7 @@ from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
 from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
+LEGACY_CUTOFF = "thread.legacy.cutoff"
 APPEND_V2 = "thread.append.v2.enabled"
 ASSET_WRITES = "thread.assets.writes"
 EVOLUTION = "thread.evolution.writes"
@@ -52,6 +53,7 @@ CHECK_OFF_REASON = "fleet_check_off"
 CHECK_WITHDRAWN = (CHECK_OFF_REASON, "fleet_gap_released")
 CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
+    LEGACY_CUTOFF: "off",
     APPEND_V2: "off",
     ASSET_WRITES: "off",
     EVOLUTION: "off",
@@ -253,6 +255,11 @@ def setting(conn, name):
         except ValueError:
             pass
     return DEFAULTS[name]
+
+
+def require_legacy_writer(conn):
+    if setting(conn, LEGACY_CUTOFF) == "on":
+        raise ValueError("thread_writer_upgrade_required")
 
 
 def routing_kinds(conn, *, unavailable=False):

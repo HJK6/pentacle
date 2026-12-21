@@ -349,7 +349,7 @@ class Assets:
             code = str(exc)
             if code in {"asset_unauthorized", "asset_spec_unattached", "asset_spec_ambiguous",
                         "asset_spec_anchor_mismatch", "asset.session_closed",
-                        "report_producer_immutable"}:
+                        "report_producer_immutable", "thread_writer_upgrade_required"}:
                 return self._error(request_id, code)
             return self._error(request_id, "asset_invalid", message=code)
         except AssetStoreError as exc:
@@ -549,6 +549,8 @@ class Assets:
                 getattr(self.notify, "thread_ledger", None), msg["thread_id"], auth, stream_id,
                 kind="report", key=fields["asset_id"], title=fields["title"])
             fields.update(origin_thread_id=origin, author_generation=generation)
+        elif fields["content_type"] == "report":
+            await thread_assets.require_legacy_writer(getattr(self.notify, "thread_ledger", None))
         # Check and write in ONE call on the store's single worker thread, so no
         # other publish can interleave between the ownership check and the write.
         record, unchanged = await self._run(self._publish_checked, producer, principal, fields, msg)

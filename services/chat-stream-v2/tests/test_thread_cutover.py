@@ -1,0 +1,99 @@
+"""Old public writers stop before new admission. Previously accepted work remains readable."""
+import pytest
+
+import test_send_semantics
+from sessions import VerbError
+from store import Store
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+from test_thread_direct import prepare, install_transcript
+from test_thread_overlap import restart
+from test_thread_public_filing import turn
+from test_thread_record import APPEND, STATUS, enable, rpc, show
+
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+CUTOFF = "thread.legacy.cutoff"
+
+
+async def cutoff(h, value="on"):
+    await rpc(h, "setting.set", name=CUTOFF, value=value)
+
+
+def test_old_writers_stop_together_while_reads_survive_and_v2_can_pause(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "cutoff.db")))
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        install_transcript(h, monkeypatch)
+        args = await turn(h, SEAT_B, "before")
+        thread = args["thread_id"]
+        desk = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+        with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
+            await rpc(h, "setting.set", desk, name=CUTOFF, value="on")
+        assert (await rpc(h, "thread.append.v1", **args))["state"] == "admitted"
+        await cutoff(h)
+        ledger, filing = await restart(h, ledger)
+        assert (await show(h, thread))["append_target"] is None
+        for verb in ("thread.append", "thread.append.v1"):
+            with pytest.raises(VerbError, match="thread_writer_upgrade_required"):
+                await rpc(h, verb, **dict(args, request_id="stale-" + verb))
+        with pytest.raises(VerbError, match="thread_writer_upgrade_required"):
+            await rpc(h, "thread.append.v1", **dict(args, request_id="replacement", retry_of="before"))
+        lookup = dict(thread_id=thread, request_id="lookup", original_request_id="before")
+        assert (await rpc(h, "thread.append.status", **lookup))["state"] == "admitted"
+        await filing.tick()
+        assert not h.tmux.inputs
+        fresh = dict(thread_id=thread, request_id="after", input="Continue")
+        with pytest.raises(VerbError, match="thread_append_v2_disabled"):
+            await rpc(h, APPEND, **fresh)
+        await enable(h)
+        assert (await rpc(h, APPEND, **fresh))["state"] == "saved"
+        await enable(h, "off")
+        assert (await rpc(h, STATUS, **dict(lookup, original_request_id="after")))["state"] == "saved"
+        with pytest.raises(VerbError, match="thread_writer_upgrade_required"):
+            await rpc(h, "thread.append.v1", **dict(args, request_id="after-stop"))
+        assert not h.tmux.inputs
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_cutoff_rejects_unbound_questions_and_reports(tmp_path, monkeypatch):
+    from test_thread_assets import ask, publish, setup
+
+    async def journey(h):
+        async with setup(h, tmp_path, monkeypatch) as (thread, notify, assets):
+            await cutoff(h)
+            question, report = ask(h, thread), publish(h, thread)
+            for send, message in ((notify.prompt, question), (assets.asset, report)):
+                old = dict(message)
+                del old["thread_id"]
+                result = await send(old)
+                assert result.get("error_code") == "thread_writer_upgrade_required", result
+                assert (await send(message))["type"].endswith(".ok")
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_legacy_native_reservation_is_read_only_after_cutoff(tmp_path, monkeypatch):
+    from test_thread_direct import OPERATOR
+    import thread_public_append as native
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        install_transcript(h, monkeypatch)
+        args = await turn(h, SEAT_B, "reserved")
+
+        def reserve(conn):
+            with conn:
+                return native.reserve(conn, ledger, args, OPERATOR)
+
+        assert not (await ledger.write(reserve))["reconcile_only"]
+        claim = dict(args["expected_lead"], thread_id=args["thread_id"], request_id=args["request_id"])
+        assert await ledger.write(lambda conn: native.delivery_allowed(conn, ledger, claim))
+        await cutoff(h)
+        assert not await ledger.write(lambda conn: native.delivery_allowed(conn, ledger, claim))
+        assert (await ledger.write(reserve))["reconcile_only"]
+        await rpc(h, "thread.append", **args)
+        assert not h.tmux.inputs
+
+    _run(tmp_path, journey, front_desk=True)

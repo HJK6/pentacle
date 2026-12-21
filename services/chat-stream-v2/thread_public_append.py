@@ -366,6 +366,7 @@ def append_target(conn, ledger, current, auth):
     """Read-only composer hint. A new send must independently recheck the binding."""
     try:
         thread_direct.operator(auth)
+        tags.require_legacy_writer(conn)
         lead = _eligible_lead(conn, ledger, current)
         sources = _public_sources(conn, ledger, current["thread_id"],
                                   getattr(ledger, "public_append_standing_checker", None))
@@ -404,7 +405,8 @@ def reserve(conn, ledger, args, auth, *, is_standing=None, dispatch=None):
         # claimed this key. Resume only after rechecking the original route;
         # any existing claim, including ambiguous or failed proof, reconciles.
         history = tags.receipt_rows(conn, key, prior["lead_stream_id"]).fetchall()
-        if ((not prior["send_attempted"] and not history) or _definitely_not_started(conn, prior, history)):
+        if (tags.setting(conn, tags.LEGACY_CUTOFF) != "on"
+                and ((not prior["send_attempted"] and not history) or _definitely_not_started(conn, prior, history))):
             current = thread_registry._show(conn, ledger.composite_stream, identity)
             try:
                 thread_registry.require_enabled(conn)
@@ -414,6 +416,7 @@ def reserve(conn, ledger, args, auth, *, is_standing=None, dispatch=None):
             if lead == expected_lead:
                 return dict(prior) | {"reconcile_only": False, "state": status["state"]}
         return dict(prior) | {"reconcile_only": True, "state": status["state"], **({"reply": status["reply"]} if "reply" in status else {})}
+    tags.require_legacy_writer(conn)
     thread_registry.require_enabled(conn)
     current = thread_registry._show(conn, ledger.composite_stream, identity)
     lead = _eligible_lead(conn, ledger, current)
@@ -533,6 +536,7 @@ def delivery_allowed(conn, ledger, claim):
     if boundary.occupied(conn, claim["stream_id"], claim["generation"], skip=claim["request_id"]):
         return False
     try:
+        tags.require_legacy_writer(conn)
         thread_registry.require_enabled(conn)
         _public_sources(conn, ledger, row["thread_id"], getattr(ledger, "public_append_standing_checker", None))
         shown = thread_registry._show(conn, ledger.composite_stream, row["thread_id"])

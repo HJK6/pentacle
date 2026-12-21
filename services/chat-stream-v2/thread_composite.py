@@ -152,6 +152,7 @@ class Destination(ThreadSource):
             ):
                 raise ValueError(CONFLICT)
             return
+        tags.require_legacy_writer(conn)
         _ready(conn, self.ledger)
         registry.require_enabled(conn)
         shown = registry._show(conn, self.composite, self.identity)
@@ -366,6 +367,8 @@ def _claim(conn, ledger, key):
             # Recovery observes any possible start. Only a fresh, explicit
             # successor may retry a positively refused composite turn.
             _reconcile(conn, ledger, record, dest, existing)
+            return
+        if tags.setting(conn, tags.LEGACY_CUTOFF) == "on":
             return
         args = dict(thread_id=dest.identity, request_id=key, expected_lead=target, input=record["body"])
         actor = _auth(record["actor_stream_id"])
