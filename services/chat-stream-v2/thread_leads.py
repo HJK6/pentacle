@@ -2,8 +2,9 @@
 
 from store_assistant_binding import _seat_conn
 from store_host_transfer import authority_state
+import store_work_lanes
 import thread_tags as tags
-from thread_lifecycle import LEAD_RELEASE_EVENTS
+from thread_lifecycle import LEAD_RELEASE_EVENTS, STATE_EVENTS, scheduled_deferral
 
 
 class ThreadLeadError(ValueError):
@@ -14,13 +15,18 @@ class ThreadLeadError(ValueError):
 
 # Only a set that is still the last binding decision counts. Keep broken
 # records visible even in a reverse lookup, where the seat cannot be known.
-_CURRENT = f"""SELECT t.thread_id, l.lead_stream_id, l.lead_generation
+_RETAINED = f"""SELECT t.thread_id, l.lead_stream_id, l.lead_generation, e.sequence
     FROM v2_threads t JOIN v2_thread_events e ON e.sequence=(
-        SELECT sequence FROM v2_thread_events WHERE thread_id=t.thread_id
-        AND operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
-        ORDER BY sequence DESC LIMIT 1)
+        SELECT b.sequence FROM v2_thread_events b
+        LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+        WHERE b.thread_id=t.thread_id AND b.operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
+        AND (b.operation<>'parked' OR json_extract(d.decision_json,'$.retains_staffing') IS NOT 1)
+        ORDER BY b.sequence DESC LIMIT 1)
     LEFT JOIN v2_thread_lead_events l ON l.sequence=e.sequence
     WHERE e.operation='lead_set'"""
+_CURRENT = _RETAINED + f""" AND (SELECT operation FROM v2_thread_events WHERE thread_id=t.thread_id
+    AND operation IN ({STATE_EVENTS}) ORDER BY sequence DESC LIMIT 1)
+    IN ('opened','reopened','merge_undo_open')"""
 
 
 def _binding(row):
@@ -29,15 +35,40 @@ def _binding(row):
     return {"stream_id": row["lead_stream_id"], "generation": row["lead_generation"]}
 
 
+def current_assignment(conn, thread_id, request_id=None, *, settling=False):
+    """A fresh binding or a fresh merge invalidates earlier work references."""
+    from thread_registry import thread_membership
+    from thread_work import owner
+    assigned, changed = owner(conn, thread_id, "request:" + request_id) if request_id else (thread_id, 0)
+    effective, joined = thread_membership(conn, assigned)
+    # Only final settlement may inspect a parked candidate. The answer
+    # writer must still prove the exact in-flight authorization.
+    deferred = settling and scheduled_deferral(conn, effective)
+    query = _RETAINED if deferred else _CURRENT
+    row = conn.execute(query + " AND t.thread_id=?", (effective,)).fetchone()
+    if not row:
+        return None
+    binding = _binding(row)
+    lane = store_work_lanes.open_accountable_lane_conn(conn, effective)
+    if lane and store_work_lanes.lane_executor_conn(conn, lane, retained=deferred) != binding:
+        return None
+    return dict(binding, assignment_sequence=max(changed, joined, row["sequence"]))
+
+
 def current_lead(conn, thread_id):
     row = conn.execute(_CURRENT + " AND t.thread_id=?", (thread_id,)).fetchone()
+    return _binding(row) if row else None
+
+
+def retained_lead(conn, thread_id):
+    row = conn.execute(_RETAINED + " AND t.thread_id=?", (thread_id,)).fetchone()
     return _binding(row) if row else None
 
 
 def lead_thread_of(conn, stream_id):
     # A seat is reserved across generation changes until its lead ends.
     found = None
-    for row in conn.execute(_CURRENT):
+    for row in conn.execute(_RETAINED):
         if _binding(row)["stream_id"] == stream_id:
             found = row["thread_id"]
     return found
@@ -52,12 +83,14 @@ def seat_active(conn, stream_id, generation):
 
 def qualifies(conn, thread_id):
     lead = current_lead(conn, thread_id)
-    return lead is not None and seat_active(conn, **lead)
+    return lead is not None and lead_may_read(conn, lead["stream_id"], lead["generation"], thread_id)
 
 
 def lead_may_read(conn, actor, generation, thread_id):
-    return (current_lead(conn, thread_id) == {"stream_id": actor, "generation": generation}
-            and seat_active(conn, actor, generation))
+    expected = {"stream_id": actor, "generation": generation}
+    if (lane := store_work_lanes.open_accountable_lane_conn(conn, thread_id)) is not None:
+        return store_work_lanes.lane_executor_conn(conn, lane) == expected
+    return current_lead(conn, thread_id) == expected and seat_active(conn, actor, generation)
 
 
 def handoff_in_flight(conn, stream_id, generation):
@@ -79,12 +112,21 @@ def _write(conn, thread_id, operation, stream_id, generation, previous, actor, a
     return sequence
 
 
-def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, actor_generation):
-    return _write(conn, thread_id, "lead_set", stream_id, generation, previous, actor, actor_generation)
+def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, actor_generation, *, handoff=False):
+    from store_work_lanes import sync_accountable_staffing_conn, validate_accountable_staffing_conn
+
+    validate_accountable_staffing_conn(conn, thread_id, stream_id, generation)
+    sequence = _write(conn, thread_id, "lead_set", stream_id, generation, previous, actor, actor_generation)
+    sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation, handoff=handoff)
+    return sequence
 
 
 def write_lead_clear(conn, thread_id, previous, actor, actor_generation):
-    return _write(conn, thread_id, "lead_cleared", None, None, previous, actor, actor_generation)
+    from store_work_lanes import sync_accountable_staffing_conn
+
+    sequence = _write(conn, thread_id, "lead_cleared", None, None, previous, actor, actor_generation)
+    sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation)
+    return sequence
 
 
 def follow_seat(conn, from_sid, from_gen, to_sid, to_gen):
@@ -93,11 +135,11 @@ def follow_seat(conn, from_sid, from_gen, to_sid, to_gen):
     thread_id = lead_thread_of(conn, from_sid)
     if thread_id is None:
         return None
-    previous = current_lead(conn, thread_id)
+    previous = retained_lead(conn, thread_id)
     if previous["generation"] != from_gen:
         return None
     from thread_direct import audience, membership
     if audience(conn, thread_id) or membership(conn, to_sid):
         # Native transfers cannot grant access to a direct conversation.
         raise ThreadLeadError("thread_direct_recovery_required")
-    return write_lead_set(conn, thread_id, to_sid, to_gen, previous, "daemon", None)
+    return write_lead_set(conn, thread_id, to_sid, to_gen, previous, "daemon", None, handoff=True)

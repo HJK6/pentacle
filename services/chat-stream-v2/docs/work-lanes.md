@@ -89,6 +89,26 @@ For closing seats and handing off inherited children, see
 The front desk commissions work and handles inherited seats. A lane lead
 carries the lane's execution authority.
 
+### Accountable threads
+
+Mapped lane inventory and detail include `accountable_thread_id` and an
+`executor` object with `stream_id` and `generation`, or null during a
+vacancy. Legacy rows omit both fields. The lane keeps its thread through
+staffing changes and completion. Assign and clear the executor on the thread.
+
+The operator setting `thread.lane.ownership` defaults to `off`. In
+`prepare`, the front desk can bind an existing open lane with
+`agent-orch work-lane bind-thread <lane-id> <thread-id> --expected-version <version> --request-id <id>`.
+The thread must be eligible in the same composite and any existing staffing
+must agree. Switching to `on` checks all open lanes in the setting
+transaction. In `on`, include `accountable_thread_id` in an adoption or
+an unmapped reopen. A promotion also uses the preview's
+`expected_lane_version`. To reopen from the CLI, use
+`work-lane set-state --accountable-thread-id <thread-id>`.
+
+Switching to `off` disables new mappings. Existing mappings, staffing
+readbacks and source protections remain in force.
+
 ## Front desk spawn rule
 
 A new token-authenticated commission from the current direct-primary front desk

@@ -66,6 +66,26 @@ def test_publish_parser_supports_repeated_tag(tail):
      {"thread_id": "key", "stream": "fixture:seat"}),
     (["thread", "lead", "clear", "key"], "thread.lead.clear", {"thread_id": "key"}),
     (["timeline", "--thread", "key", "--full"], "timeline", {"thread": "key", "full": True}),
+    (["thread", "merge-preview", "a", "b"], "thread.merge.preview", {"thread_id": "a", "survivor_id": "b"}),
+    (["thread", "undo-preview", "a", "b"], "thread.merge.undo.preview", {"thread_id": "a", "survivor_id": "b"}),
+    (["thread", "merge", "a", "b", "--request-id", "join", "--reason", "Related",
+      "--expected-revision", "x", "--expected-survivor-revision", "y"], "thread.merge",
+     {"thread_id": "a", "survivor_id": "b", "request_id": "join", "reason": "Related",
+      "expected_revision": "x", "expected_survivor_revision": "y"}),
+    (["thread", "undo", "a", "b", "--request-id", "split", "--reason", "Separate",
+      "--expected-revision", "x", "--expected-survivor-revision", "y",
+      "--work-tags", '[{"work_id":"request:r","origin_thread_id":"a","thread_id":"b"}]'], "thread.merge.undo",
+     {"thread_id": "a", "survivor_id": "b", "request_id": "split", "reason": "Separate",
+      "expected_revision": "x", "expected_survivor_revision": "y",
+      "work_tags": [{"work_id": "request:r", "origin_thread_id": "a", "thread_id": "b"}]}),
+    (["thread", "read", "key", "sent-1", "--assignment-sequence", "27", "--limit", "5", "--after-key",
+      '["2026-12-13T05:00:00Z","id","operator_message","thread:key"]'], "thread.read.v2",
+     {"thread_id": "key", "original_request_id": "sent-1", "assignment_sequence": 27, "limit": 5,
+      "after_key": ["2026-12-13T05:00:00Z", "id", "operator_message", "thread:key"]}),
+    (["thread", "answer", "key", "sent-1", "--assignment-sequence", "27", "--dispatch-id", "route-1",
+      "--message", "Done.\nTwo lines.", "--stay-active-reason", "Review pending"], "thread.answer.v2",
+     {"thread_id": "key", "original_request_id": "sent-1", "assignment_sequence": 27,
+      "dispatch_id": "route-1", "state": "final", "message": "Done.\nTwo lines.", "stay_active_reason": "Review pending"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
@@ -133,6 +153,14 @@ def test_legacy_child_thread_forwards_cursor_and_returns_thread_page(monkeypatch
 def test_thread_ledger_seat_does_not_load_an_operator_credential(monkeypatch, tmp_path):
     _assert_no_operator_credential(monkeypatch, tmp_path, {
         "type": "thread_ledger.timeline", "stream": "fixture:seat",
+    })
+
+
+@pytest.mark.parametrize("verb", ["thread.read.v2", "thread.answer.v2", "thread.merge.preview",
+                                  "thread.merge", "thread.merge.undo.preview", "thread.merge.undo"])
+def test_thread_v2_seat_does_not_load_an_operator_credential(monkeypatch, tmp_path, verb):
+    _assert_no_operator_credential(monkeypatch, tmp_path, {
+        "type": "thread_ledger." + verb, "stream": "fixture:seat",
     })
 
 

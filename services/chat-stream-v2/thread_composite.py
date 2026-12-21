@@ -56,7 +56,7 @@ def _response(record):
 
 
 def _sources(conn, ledger, identity):
-    native._public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
+    return native._public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
 
 
 def _ready(conn, ledger):
@@ -66,12 +66,10 @@ def _ready(conn, ledger):
 
 
 @dataclass(frozen=True)
-class Destination:
+class ThreadSource:
     ledger: object
     identity: str
-    expected: dict
     key: str
-    retry_of: str | None = None
 
     @property
     def route_id(self):
@@ -85,19 +83,13 @@ class Destination:
     def stream(self):
         return "thread:" + self.identity
 
-    def metadata(self):
-        return {
-            "admission_mode": "thread_v1",
-            "thread_id": self.identity,
-            "parent": self.composite,
-            "expected_lead": self.expected,
-            "retry_of": self.retry_of,
-        }
+    def require_sources(self, conn):
+        _sources(conn, self.ledger, self.identity)
 
     def birth(self, conn, stream):
         if stream != self.stream or not self.composite:
             raise ValueError(UNAUTHORIZED)
-        _sources(conn, self.ledger, self.identity)
+        self.require_sources(conn)
         row = conn.execute(
             """SELECT created_at FROM v2_thread_events
             WHERE thread_id=? AND operation='opened'""",
@@ -106,6 +98,43 @@ class Destination:
         if not row or not row[0]:
             raise ValueError(UNAUTHORIZED)
         return row[0]
+
+    def file(self, conn, record):
+        # The native send fence freezes tag writes. In that interval the
+        # immutable route itself proves membership to the timeline.
+        if native.filing_held(conn, self.identity):
+            tags.ensure_entry(conn, tags.operator_entry(record))
+        else:
+            _file_input(conn, record, self.identity)
+
+    async def save(self, actor, body, auth):
+        return await self.ledger.store.admit_assistant_composite_input(
+            stream_id=self.stream,
+            input_identity=self.key,
+            input_request_id=self.key,
+            body=body,
+            actor_stream_id=actor,
+            operator_admission=lambda: thread_direct.operator(auth),
+            attachments=[],
+            reply_to_message_id=None,
+            reply_to_question_id=None,
+            destination=self,
+        )
+
+
+@dataclass(frozen=True)
+class Destination(ThreadSource):
+    expected: dict
+    retry_of: str | None = None
+
+    def metadata(self):
+        return {
+            "admission_mode": "thread_v1",
+            "thread_id": self.identity,
+            "parent": self.composite,
+            "expected_lead": self.expected,
+            "retry_of": self.retry_of,
+        }
 
     def validate(self, conn, stream, key, actor, body):
         """Runs inside the shared USER transaction, before duplicate resolution."""
@@ -123,6 +152,7 @@ class Destination:
             ):
                 raise ValueError(CONFLICT)
             return
+        tags.require_legacy_writer(conn)
         _ready(conn, self.ledger)
         registry.require_enabled(conn)
         shown = registry._show(conn, self.composite, self.identity)
@@ -152,13 +182,7 @@ class Destination:
             WHERE route_id=?""",
             (dispatch, self.expected["stream_id"], self.expected["generation"], dispatch),
         )
-        record = route(conn, self.key)
-        if native.filing_held(conn, self.identity):
-            # The in-flight physical fence forbids tag writes. Membership
-            # still comes from the admitted route until _claim can tag it.
-            tags.ensure_entry(conn, tags.operator_entry(record))
-        else:
-            _file_input(conn, record, self.identity)
+        self.file(conn, route(conn, self.key))
 
 
 def _file_input(conn, record, identity):
@@ -203,19 +227,8 @@ async def admit(ledger, args, auth):
     ):
         raise ValueError("thread_public_append_stale_lead")
     retry = thread_direct._key(args["retry_of"]) if "retry_of" in args else None
-    destination = Destination(ledger, identity, dict(expected), key, retry)
-    result = await ledger.store.admit_assistant_composite_input(
-        stream_id=destination.stream,
-        input_identity=key,
-        input_request_id=key,
-        body=body,
-        actor_stream_id=actor,
-        operator_admission=lambda: thread_direct.operator(auth),
-        attachments=[],
-        reply_to_message_id=None,
-        reply_to_question_id=None,
-        destination=destination,
-    )
+    destination = Destination(ledger, identity, key, dict(expected), retry)
+    result = await destination.save(actor, body, auth)
     return {"thread_id": identity, "request_id": key, **_response(result)}
 
 
@@ -229,7 +242,7 @@ def status(conn, ledger, args, auth):
     _sources(conn, ledger, identity)
     result = {"thread_id": identity, "request_id": read, "original_request_id": key, "state": "unknown"}
     record = route(conn, key)
-    if not record:
+    if not record or json.loads(record["route_json"] or "{}").get("admission_mode") != "thread_v1":
         return result
     _bound(record, actor, identity)
     return result | _response(record)
@@ -246,7 +259,7 @@ def block_legacy(conn, expected):
 
 def _destination(ledger, record):
     meta = json.loads(record["route_json"])
-    dest = Destination(ledger, meta["thread_id"], lead(record), record["input_request_id"], meta["retry_of"])
+    dest = Destination(ledger, meta["thread_id"], record["input_request_id"], lead(record), meta["retry_of"])
     if (
         dest.metadata() != meta
         or dest.route_id != record["dispatch_id"]
@@ -311,9 +324,10 @@ def _admission_proven(conn, record, dest):
     ):
         return False
     receipts = tags.receipt_rows(conn, dest.key, dest.stream).fetchall()
-    if len(receipts) != 1:
-        return False
-    receipt = receipts[0]
+    return len(receipts) == 1 and receipt_matches(receipts[0], record, dest)
+
+
+def receipt_matches(receipt, record, dest):
     return (
         tags.direct_receipt(receipt)
         and receipt["optimistic_id"] == dest.key
@@ -353,6 +367,8 @@ def _claim(conn, ledger, key):
             # Recovery observes any possible start. Only a fresh, explicit
             # successor may retry a positively refused composite turn.
             _reconcile(conn, ledger, record, dest, existing)
+            return
+        if tags.setting(conn, tags.LEGACY_CUTOFF) == "on":
             return
         args = dict(thread_id=dest.identity, request_id=key, expected_lead=target, input=record["body"])
         actor = _auth(record["actor_stream_id"])

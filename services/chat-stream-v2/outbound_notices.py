@@ -490,6 +490,17 @@ class OutboundNoticeQueue:
         if kind in outcome_custody.KINDS:
             return await self._deliver_outcome(row, metadata)
         tracking = kind == "work_item_tracking" or resolved_notice(row, metadata)
+        work_notice = False
+        if kind == "thread_delivery":
+            import thread_work_notice
+            work_notice = thread_work_notice.owns(row["notice_id"])
+            if work_notice and (not self.thread_ledger or not self.thread_ledger.available
+                                or not callable(getattr(self.comms, "deliver_outbound_notice", None))):
+                await self.store.fail_outbound_notice(
+                    row["notice_id"], owner=self.owner, error="thread_work_not_ready",
+                    next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                    next_action="wait for the ledger and guarded tell transport", count_attempt=False)
+                return "retry"
         watch_report = kind == "thread_delivery" and bool(metadata.get("report_id"))
         desk_copy = (kind == "spec_completion_subscription"
                      or kind == "thread_delivery" and metadata.get("managed_desk_copy") is True)
@@ -543,6 +554,11 @@ class OutboundNoticeQueue:
                 "message": str(row["body"]),
                 "urgent": kind in _URGENT_KINDS,
             }
+            if work_notice:
+                import work_lane_vacancy
+                check = (work_lane_vacancy.check_input if row["notice_id"].startswith(work_lane_vacancy.PREFIX)
+                         else thread_work_notice.check_input)
+                message["_thread_work_check"] = partial(check, self.thread_ledger, self.owner)
             if kind in {"account_cap_reminder","account_cap_blocker"}:
                 from account_pool_control import NOTICE_TOKEN
                 message.update(_pool_notice_token=NOTICE_TOKEN,_pool_notice_metadata=metadata,_pool_notice_kind=kind)
@@ -682,6 +698,9 @@ class OutboundNoticeQueue:
                 return "retry"
             if tracking:
                 return await self._retry(row, reason, "recheck the item, current front desk and original tell receipt")
+            if work_notice and code in thread_work_notice.STOPS:
+                await self._terminal(row, code, "review the current thread assignment", failure_code=code)
+                return "terminal"
             if code in _TERMINAL_CODES:
                 await self._terminal(
                     row, reason, "inspect the terminal notice reason and recipient lifecycle",
@@ -698,7 +717,8 @@ class OutboundNoticeQueue:
             return "terminal"
         from account_pool_control import POOL_ERRORS
         if isinstance(reply,dict) and reply.get("error_code") in POOL_ERRORS:
-            await self._terminal(row,reply["error_code"],"pool refusal is terminal; inspect current account status")
+            await self._terminal(row, reply["error_code"], "pool refusal is terminal; inspect current account status",
+                                 failure_code=reply["error_code"] if work_notice else None)
             return "terminal"
         if not (isinstance(reply, dict) and reply.get("delivery_status") == "delivered"):
             proof_pending = (

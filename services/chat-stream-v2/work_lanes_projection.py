@@ -328,6 +328,8 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
         "updated_at": lane.get("updated_at"), "first_admitted_at": lane.get("first_admitted_at"),
         "done_at": lane.get("done_at"),
         "lead": _lead(lane, presence, now_iso),
+        **({"accountable_thread_id": lane["accountable_thread_id"], "executor": lane.get("executor")}
+           if lane.get("accountable_thread_id") else {}),
         "visible_chat": {"stream_id": lane.get("visible_chat_stream_id"),
                          "generation": lane.get("visible_chat_generation"),
                          "kind": lane.get("_chat_kind") or "session",

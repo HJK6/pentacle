@@ -290,7 +290,7 @@ def _custody_edge(conn, prior, successor):
 def _lane_lead_owns(conn, actor, spec):
     """The verified bound lead of a live lane whose membership names `spec`."""
     from store_work_index import effective_member_ids, effective_membership_ids_conn
-    from store_work_lanes import work_lane_lead_qualifies
+    from store_work_lanes import lane_executor_conn
     lanes = [dict(r) for r in conn.execute(
         "SELECT * FROM v2_assistant_composite_lanes WHERE bound_stream_id=? AND bound_generation=? "
         "AND work_state IN ('active','paused','blocked')",
@@ -298,7 +298,7 @@ def _lane_lead_owns(conn, actor, spec):
     if not lanes:
         return False
     snapshot = effective_membership_ids_conn(conn)
-    return any(spec in effective_member_ids(conn, lane, snapshot) and work_lane_lead_qualifies(lane, actor)
+    return any(spec in effective_member_ids(conn, lane, snapshot) and lane_executor_conn(conn, lane)
                for lane in lanes)
 
 
