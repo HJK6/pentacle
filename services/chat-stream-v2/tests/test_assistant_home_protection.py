@@ -211,7 +211,8 @@ def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("check", ["publication", "undo", "pending_envelope", "settled_report", "unproved_specialist", "review_changed"])
+@pytest.mark.parametrize("check", ["publication", "undo", "pending_envelope", "settled_report", "unproved_specialist",
+                                   "review_changed", "reviewed_pre_effect_rollback"])
 def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path, monkeypatch, check):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "mixed-home.db")))
@@ -315,6 +316,21 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
                 current = await desk("thread_ledger." + thread_home.CENSUS)
                 enabled = await peer.rpc("thread_ledger.setting.set", **activation, home_revision=current["revision"])
                 assert enabled.get("value") == "on", enabled
+                if check == "reviewed_pre_effect_rollback":
+                    owner = await h.store.read_feature(lambda c: thread_home._owner(c, COMPOSITE_CHAT))
+                    intervening = await peer.rpc("thread_ledger.thread.open", title="Independent after preparation",
+                                                 request_id="between-prepare-and-rollback")
+                    rolled = await peer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="off")
+                    assert rolled.get("value") == "off", rolled
+                    assert not await h.store.read_feature(lambda c: thread_home._binding(c, COMPOSITE_CHAT))
+                    assert not await h.store.read_feature(lambda c: c.execute(
+                        "SELECT 1 FROM v2_threads WHERE thread_id=?", (owner,)).fetchone())
+                    assert await h.store.read_feature(lambda c: thread_home.original_receipt(c, COMPOSITE_CHAT, "home-input")) == saved["receipt_id"]
+                    kept = await peer.rpc("thread_ledger.thread.show", thread_id=intervening["thread_id"])
+                    assert kept["title"] == intervening["title"]
+                    original = await peer.rpc("thread_ledger.timeline", thread=ordinary, full=True)
+                    assert {"home-input", "ordinary-input"} <= {row["subject_id"] for row in original["entries"]}
+                    return
                 if check == "publication":
                     h.composite.thread_ledger, _ = await restart(h, h.ledger)
                     h.server.handlers.update(h.ledger.wire_handlers())
@@ -394,6 +410,9 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
                         "FROM v2_assistant_composite_publications WHERE event_id IN (?,?)",
                         (notice["event_id"], delivered["event_id"]))])
                     assert destinations == [resolved["thread_id"], resolved["thread_id"]]
+                    paused = await peer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="off")
+                    assert paused.get("value") == "paused", paused
+                    assert await h.store.read_feature(lambda c: thread_home._owner(c, COMPOSITE_CHAT)) == resolved["thread_id"]
 
                 undone = await desk("thread_ledger.thread.merge.undo.preview", **pair)
                 result = await desk("thread_ledger.thread.merge.undo", **pair, request_id="undo-merge",

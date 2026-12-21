@@ -130,6 +130,8 @@ test('the Web connection checks the credential on its existing heartbeat after a
     socket.emit('message', JSON.stringify({ type: 'thread_ledger.assistant.home.history.ok', entries: [] }));
     client._heartbeatTick();
     assert.deepEqual(socket.sent.filter(frame => frame.type === 'ping'), [{ type: 'ping' }]);
+    socket.emit('message', JSON.stringify({ type: 'pong' }));
+    assert.ok(emitted.some(frame => frame.type === 'pong'), 'the browser can recheck its own scope while the daemon stays live');
     socket.emit('close', 1008, Buffer.from('operator_credential_revoked'));
     assert.ok(emitted.some(frame => frame.connected === false));
   } finally { client.destroy(); }

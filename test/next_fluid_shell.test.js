@@ -1473,6 +1473,7 @@ async function openEarlierHome(t, ledgerOnly = false) {
   const calls = [];
   const resolutions = [];
   const visible = [];
+  let browserScope = { namespace: 'a'.repeat(64), connectionGeneration: 1 };
   let finishResolution;
   const resolution = new Promise(resolve => { finishResolution = resolve; });
   const shell = openShell(t, 1440, null, false, window => {
@@ -1487,7 +1488,7 @@ async function openEarlierHome(t, ledgerOnly = false) {
     window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event('close')); };
     Object.assign(window.cc, {
-      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: 1 }; },
+      async threadScopeGet() { return browserScope; },
       threadHomeResolve: (...args) => { resolutions.push(args); return resolution; },
       async threadHomeHistory(...args) {
         calls.push(args);
@@ -1507,7 +1508,8 @@ async function openEarlierHome(t, ledgerOnly = false) {
   for (let turn = 0; turn < 20 && calls.length === 0; turn++) await flush();
   await flush();
   assert.ok(shell.$('.assistant-earlier-history')?.textContent.includes(row.text));
-  return { shell, calls, anchor, row, visible, scroller, resolutions };
+  return { shell, calls, anchor, row, visible, scroller, resolutions,
+    changeScope: scope => { browserScope = scope; } };
 }
 
 test('the earlier ledger reader sends the resolved anchor instead of starting at the newest page', async t => {
@@ -1544,6 +1546,18 @@ test('rolling back the earlier ledger view clears the page without changing the 
   assert.equal(shell.$('[data-pane=assistant] [data-next-message]'), composer);
   assert.equal(composer.value, 'Keep my direct draft.');
   assert.equal(calls.length, 1);
+});
+
+test('an earlier ledger page clears when the browser scope is lost or rotated on the same connection', async t => {
+  for (const change of ['loss', 'rotation']) {
+    const { shell, calls, changeScope } = await openEarlierHome(t);
+    changeScope(change === 'loss' ? null : { namespace: 'b'.repeat(64), connectionGeneration: 1 });
+    if (change === 'loss') shell.update();
+    else shell.frame({ type: 'pong' });
+    await flush();
+    assert.equal(shell.$('.assistant-earlier-history'), null, change);
+    assert.equal(calls.length, 1);
+  }
 });
 
 test('Threads opens a chat pane, sends in its own scope and survives other menus and full screen', async t => {

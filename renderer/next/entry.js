@@ -1004,6 +1004,7 @@ function render() {
   if (earlierAssistantReader && (a?.stream_id !== earlierAssistantReader.streamId
       || a?.capabilities?.shared_home_history_v1 !== true)) earlierAssistantReader.close();
   earlierAssistantReader?.refresh();
+  void earlierAssistantReader?.checkScope();
   if (protectedHome && pendingThreadLink) void openProtectedThreadLink(a);
   focusOnScreen();
   paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a?.stream_id);
@@ -1262,7 +1263,18 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
   older.hidden = true;
   const transcript = node('div', 'thread-inner', body);
   const entries = new Map();
-  let cursor, loading = false, rendered;
+  let cursor, loading = false, checkingScope = false, rendered;
+  function matchesScope(current) {
+    return current?.namespace === scope.namespace && current.connectionGeneration === scope.connectionGeneration;
+  }
+  async function checkScope() {
+    if (!dialog.open || earlierAssistantReader !== reader || checkingScope) return;
+    checkingScope = true;
+    try {
+      if (!matchesScope(await cc.threadScopeGet?.())) reader.close();
+    } catch { reader.close(); }
+    finally { checkingScope = false; }
+  }
   function refresh() {
     if (!dialog.open || earlierAssistantReader !== reader) return;
     const visible = new Set(store.selectSessionDetail(streamId, { visibleCount: 'all', includeDraft: false })
@@ -1277,7 +1289,7 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
     renderThreadHistory(transcript, rows.reverse(), view);
     if (!rows.length && cursor === null) transcript.textContent = 'Earlier history unavailable';
   }
-  const reader = { streamId, refresh, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
+  const reader = { streamId, refresh, checkScope, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
   earlierAssistantReader = reader;
   dialog.addEventListener('close', () => {
     dialog.remove();
@@ -1295,7 +1307,7 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
       const reply = await cc.threadHomeHistory(scope.namespace, sourceId, cursor ?? null, first ? anchorKey : undefined);
       const current = await cc.threadScopeGet();
       if (!dialog.open || earlierAssistantReader !== reader) return;
-      if (current?.namespace !== scope.namespace || current.connectionGeneration !== scope.connectionGeneration) {
+      if (!matchesScope(current)) {
         reader.close(); return;
       }
       const page = readAssistantHistoryPage(reply, sourceId, streamId, first ? anchorKey : undefined);
@@ -1566,6 +1578,7 @@ cc.onChatStreamFrame(frame => {
   applyLaneFrame(frame);
   const reconnected = frame?.type === '__reconnect';
   if (reconnected || (frame?.connected === false && !laneConnection.connected)) earlierAssistantReader?.close();
+  if (frame?.type === 'pong') void earlierAssistantReader?.checkScope();
   historyReads.setConnected(laneConnection.connected);
   if (reconnected) historyReads.reconnected();
   questionNotifications.frame(frame);

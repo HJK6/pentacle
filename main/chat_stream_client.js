@@ -1719,7 +1719,10 @@ try {
       if (this._handleCommandResponse(msg)) {
         return;
       }
-      if (msg.type === 'pong' && !msg.request_id) return;
+      if (msg.type === 'pong' && !msg.request_id) {
+        if (this._checkHistoryCredential) this._forwardFrame(msg);
+        return;
+      }
       if (msg.type === 'ping') {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'pong' }));
         return;

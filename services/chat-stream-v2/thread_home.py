@@ -609,8 +609,27 @@ def configure(conn, ledger, value, args, actor, external):
             prior = _binding(conn, stream)
         if prior["used"]:
             return "paused"
+        reviewed = conn.execute("""SELECT opening_sequence FROM v2_assistant_home_reviewed_opens
+            WHERE thread_id=?""", (owner,)).fetchone()
+        if reviewed:
+            opening = reviewed["opening_sequence"]
+            events = conn.execute("SELECT sequence,operation FROM v2_thread_events WHERE thread_id=?",
+                                  (owner,)).fetchall()
+            ordinary = conn.execute("""SELECT 1 FROM v2_thread_tags
+                WHERE (target_kind='thread' AND target_id=?)
+                   OR (subject_kind='thread_event' AND subject_stream='' AND subject_id=?)
+                UNION ALL SELECT 1 FROM v2_thread_work_tags WHERE origin=? OR thread_id=? LIMIT 1""",
+                                    (owner, str(opening), owner, owner)).fetchone()
+            if [tuple(row) for row in events] != [(opening, "opened")] or ordinary:
+                return "paused"
+            conn.execute("DELETE FROM v2_assistant_home_reviewed_opens WHERE thread_id=?", (owner,))
         conn.execute("DELETE FROM v2_assistant_home_threads WHERE stream_id=?", (stream,))
         conn.execute("DELETE FROM v2_assistant_home_occurrences WHERE stream_id=?", (stream,))
+        if reviewed:
+            conn.execute("""DELETE FROM v2_thread_entries
+                WHERE subject_kind='thread_event' AND subject_stream='' AND subject_id=?""", (str(opening),))
+            conn.execute("DELETE FROM v2_thread_events WHERE thread_id=? AND sequence=?", (owner, opening))
+            conn.execute("DELETE FROM v2_threads WHERE thread_id=? AND stream_id=?", (owner, stream))
     if value == "on" and not prior:
         if tags.setting(conn, tags.LEGACY_CUTOFF) != "on" or tags.setting(conn, tags.APPEND_V2) != "on":
             raise ValueError("assistant_home_writer_unavailable")
@@ -648,8 +667,6 @@ def configure(conn, ledger, value, args, actor, external):
                          (approval, owner))
         conn.executemany("""INSERT INTO v2_assistant_home_occurrences(kind,stream_id,occurrence_id,source_thread_id)
             VALUES (?,?,?,?)""", ((kind, stream, key, source) for kind, key, source in plan["mixed"]))
-        if owner is not None and owner not in plan["aliases"]:
-            mark_used(conn, stream)
     return value
 
 

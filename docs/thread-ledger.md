@@ -128,11 +128,14 @@ verified ledger anchor. A link to a ledger-only row can supply its complete
 `ledger_anchor` to the resolver instead of a message ID. Subsequent pages use
 the returned ledger cursor. The reader filters occurrences already visible in the assistant stream, including
 ones that arrive while the page is open. The existing transport heartbeat
-closes the authorized connection if its credential is revoked. Closing the
-reader returns to the existing assistant session and transcript position.
+closes the authorized connection if its credential is revoked. Web also uses
+that heartbeat to recheck the browser's thread scope. Scope loss or rotation
+closes the reader and clears its pages. Closing the reader returns to the
+existing assistant session and transcript position.
 
-Turning protection off before an accepted effect removes the prepared
-binding. After an admitted effect, the same setting switches to `paused`.
+Turning protection off before an accepted effect removes the prepared binding
+and its reviewed empty opening if it still has only the recorded opening event.
+After an admitted effect, the same setting switches to `paused`.
 Fresh home admissions stop and original receipts and authorized settlements
 remain valid. `assistant.home.shared_history` independently controls the
 shared history representation. Turning it off restores the previous view
