@@ -470,3 +470,53 @@ def test_connection_loses_trust_before_insert(tmp_path, monkeypatch, new_thread)
                     lambda c: c.execute("SELECT count(*) FROM v2_threads").fetchone()[0]) == int(not new_thread)
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_linked_start_recovers_without_moving_work_or_exposing_source(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "linked.db")))
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        await enable(h)
+        async with clients(h, tmp_path) as ((_, sender), (_, phone)):
+            async with operator(h, sender) as writer:
+                original = await writer.rpc(START, request_id="source", input="Earlier work")
+                source = original["thread_id"]
+                pending = await writer.rpc(PENDING, thread_id=source)
+                args = dict(request_id=KEY, input="Independent question", linked_from=source)
+                saved = await writer.rpc(START, **args)
+                assert saved.get("state") == "saved", saved
+                target = saved["thread_id"]
+                assert target != source
+                assert await writer.rpc(START, **args) == saved
+                for invalid in ("", None, 3, "random"):
+                    denied = await writer.rpc(START, request_id="bad", input="Invalid", linked_from=invalid)
+                    assert denied.get("error_code") == "thread_id_invalid" and "thread_id" not in denied
+                changed = await writer.rpc(START, request_id=KEY, input=args["input"])
+                assert changed.get("error_code") == "thread_public_append_request_conflict"
+                assert (await writer.rpc(PENDING, thread_id=source))["pending"] == pending["pending"]
+            # The socket registry retains its original handlers across a store restart.
+            socket_ledger = ledger
+            ledger, _ = await restart(h, ledger)
+            async with operator(h, phone) as reader:
+                lookup = await reader.rpc(STATUS, request_id="recover", original_request_id=KEY)
+                assert lookup["thread_id"] == target and lookup["state"] == "saved"
+                show = dict(thread_id=target, include_context=True, append_protocol="composite_v2")
+                detail = await reader.rpc("thread_ledger.thread.show", **show)
+                assert detail.get("linked_from") == source, detail
+                for current in (ledger, socket_ledger):
+                    current.public_append_standing_checker = lambda conn, key: key == source
+                hidden = await reader.rpc("thread_ledger.thread.show", **show)
+                assert "linked_from" not in hidden and hidden["thread_id"] == target
+                assert (await reader.rpc(PENDING, thread_id=target))["pending"][0]["request_id"] == KEY
+                refused = await reader.rpc(START, request_id="denied", linked_from=source, input="No copy")
+                assert "error_code" in refused and "thread_id" not in refused
+                assert len((await reader.rpc("thread_ledger.thread.list"))["threads"]) == 2
+            async with operator(h, sender) as writer:
+                replay = await writer.rpc(START, **args)
+                assert "error_code" in replay and "thread_id" not in replay
+                recovered = await writer.rpc(STATUS, request_id="after-denial", original_request_id=KEY)
+                assert recovered["thread_id"] == target and "linked_from" not in recovered
+
+    _run(tmp_path, journey, front_desk=True)

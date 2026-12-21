@@ -1097,6 +1097,8 @@ class ThreadLedger:
                             item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
                             if args.get("append_protocol") == thread_record.PROTOCOL:
                                 thread_record.advertise(conn, self, item, auth)
+                                if item.get("pending_protocol") == thread_record.PROTOCOL:
+                                    thread_start.add_source_link(conn, self, item)
                             context = organization.question_context(conn, item["thread_id"], self.questions_path)
                             item["question_context"] = context["questions"]
                             item["waiting_for_operator"] = context["waiting"]

@@ -33,8 +33,8 @@ def available(conn, ledger, auth):
         return False
 
 
-def _request_id(args, field):
-    if set(args) - (record.ENVELOPE - {"thread_id"}) - {field}:
+def _request_id(args, field, *optional):
+    if set(args) - (record.ENVELOPE - {"thread_id"}) - {field, *optional}:
         raise ValueError("thread_public_append_request_invalid")
     return thread_direct._key(args.get("request_id"))
 
@@ -53,6 +53,12 @@ def proven(conn, ledger, identity, key, opening):
     if not is_start(saved, source.composite, identity):
         return False
     metadata = json.loads(saved["route_json"])
+    if "linked_from" in metadata:
+        # A reference grants no access. Revoking the source must not hide the new conversation.
+        link = metadata.pop("linked_from")
+        if (not isinstance(link, str) or not tags.THREAD_ID.fullmatch(link)
+                or link == identity or "closed_decision" in metadata):
+            return False
     if "closed_decision" in metadata:
         decision = metadata.pop("closed_decision")
         if (not isinstance(decision, dict) or decision.get("route") != "new"
@@ -71,9 +77,13 @@ def proven(conn, ledger, identity, key, opening):
 class Destination(record.Destination):
     sequence: int
     fresh: bool
+    linked_from: str | None = None
 
     def metadata(self):
-        return dict(super().metadata(), public_start=self.sequence)
+        meta = dict(super().metadata(), public_start=self.sequence)
+        if self.linked_from:
+            meta["linked_from"] = self.linked_from
+        return meta
 
     def require_sources(self, conn):
         # A fresh opening cannot prove its own first USER until link, still inside BEGIN IMMEDIATE.
@@ -96,12 +106,14 @@ class Destination(record.Destination):
         _operator(self.ledger, self.auth)
 
 
-def _open(conn, ledger, auth, actor, parent, key, body):
+def _open(conn, ledger, auth, actor, parent, key, body, linked_from=None):
     if ledger.composite_stream != parent or _operator(ledger, auth) != actor:
         raise ValueError(composite.UNAUTHORIZED)
     if ledger._authorize(conn, "thread.open", auth) != ("operator", actor, None):
         raise ValueError(composite.UNAUTHORIZED)
     registry.require_enabled(conn)
+    if linked_from:
+        composite._sources(conn, ledger, linked_from)
     prior = conn.execute("SELECT thread_id FROM v2_threads WHERE stream_id=? AND request_id=?",
                          (parent, key)).fetchone()
     if prior:
@@ -121,7 +133,7 @@ def _open(conn, ledger, auth, actor, parent, key, body):
         WHERE thread_id=? AND operation='opened'""", (identity,)).fetchone()
     if not opening:
         raise ValueError(composite.UNAUTHORIZED)
-    return Destination(ledger, identity, key, auth, opening["sequence"], prior is None)
+    return Destination(ledger, identity, key, auth, opening["sequence"], prior is None, linked_from)
 
 
 def is_start(item, parent, identity):
@@ -133,7 +145,8 @@ def is_start(item, parent, identity):
 
 async def admit(ledger, args, auth):
     actor = _operator(ledger, auth)
-    key = _request_id(args, "input")
+    key = _request_id(args, "input", "linked_from")
+    link = composite._identity({"thread_id": args["linked_from"]}) if "linked_from" in args else None
     body = record.text(args.get("input"))
     parent = ledger.composite_stream
     if not parent:
@@ -142,8 +155,27 @@ async def admit(ledger, args, auth):
         stream_id=parent, input_identity=key, input_request_id=key, actor_stream_id=actor, body=body,
         attachments=[], reply_to_message_id=None, reply_to_question_id=None,
         operator_admission=lambda: _operator(ledger, auth),
-        open_thread=lambda conn: _open(conn, ledger, auth, actor, parent, key, body))
+        open_thread=lambda conn: _open(conn, ledger, auth, actor, parent, key, body, link))
     return dict(thread_id=saved["stream_id"].removeprefix("thread:"), request_id=key, **record._response(saved))
+
+
+def add_source_link(conn, ledger, item):
+    """Only expose a link on an authorized detail read, never in an overview."""
+    identity = item["thread_id"]
+    row = conn.execute("SELECT request_id FROM v2_threads WHERE thread_id=?", (identity,)).fetchone()
+    if not row or not row[0]:
+        return
+    saved = record.lookup(conn, row[0])
+    if not is_start(saved, ledger.composite_stream, identity):
+        return
+    link = json.loads(saved["route_json"]).get("linked_from")
+    if not link:
+        return
+    try:
+        composite._sources(conn, ledger, link)
+    except ValueError:
+        return
+    item["linked_from"] = link
 
 
 def status(conn, ledger, args, auth):
