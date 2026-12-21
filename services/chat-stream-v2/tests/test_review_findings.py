@@ -8,7 +8,7 @@ import pytest
 
 from test_recurring_fd_authority import fd_harness, B
 from test_recurring_retirement import C
-from test_review_runs import enrolled, history
+from test_review_runs import enrolled, history, set_next_due
 from window_schedule import _iso
 
 
@@ -369,6 +369,7 @@ def test_pending_publication_expires_without_rerunning_or_losing_coverage(tmp_pa
             try:
                 rid, change = await public_review(h)
                 run = await observation(h, rid)
+                await set_next_due(h, rid, datetime.now(timezone.utc) + timedelta(days=1))
                 await h.surface.initialize_reviews()
                 await h.surface.reconcile_reviews(datetime.now(timezone.utc) + timedelta(hours=1))
                 info = await history(h, rid)
@@ -497,6 +498,7 @@ def test_output_ownership_and_receipt_clock(tmp_path, case):
                     await h.write_fixture("UPDATE review_runs SET started='2000-01-01T00:00:00Z'")
                 assert (await invoke(h, rid, "publish", run=run)).get("event_id")
                 if case == "timely":
+                    await set_next_due(h, rid, datetime.now(timezone.utc) + timedelta(days=1))
                     await h.write_fixture("UPDATE review_outputs SET receipt=NULL,recorded=NULL")
                     await h.write_fixture("UPDATE review_runs SET state='running',finished=NULL")
                     await h.surface.initialize_reviews()

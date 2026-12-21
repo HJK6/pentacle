@@ -45,9 +45,13 @@ async def history(h, rid):
     return await h.rpc("review", recurring_id=rid, action="history")
 
 
-async def fire(h, rid, moment):
+async def set_next_due(h, rid, moment):
     await h.write_fixture("UPDATE v2_recurring_schedules SET next_fire_at_utc=? WHERE recurring_id=?",
                           (_iso(moment), rid))
+
+
+async def fire(h, rid, moment):
+    await set_next_due(h, rid, moment)
     assert await h.surface.materialise_due_recurring(now=moment) == 1
     return (await history(h, rid))["runs"][0]
 
@@ -85,6 +89,9 @@ def test_capacity_retry_then_notice_and_desk_handoff(tmp_path, pause):
             rid = await enrolled(h)
             moment = datetime.now(timezone.utc)
             run = await fire(h, rid, moment)
+            # Keep the daily occurrence outside the retry and desk handoff window.
+            next_due = moment + timedelta(minutes=90)
+            await set_next_due(h, rid, next_due)
             async def refuse(sid):
                 from sessions import VerbError
                 h.spawn.response = {"type":"spawn.error", "error_code":"commissioner_live_seat_limit"}
@@ -126,6 +133,16 @@ def test_capacity_retry_then_notice_and_desk_handoff(tmp_path, pause):
             assert await recipients() == [B, C]
             await h.surface.reconcile_reviews(moment + timedelta(minutes=61))
             assert await recipients() == [B, C, C]
+            # Cross the next due deliberately. Repeated polls owe just one new notice.
+            for minutes in (10, 11):
+                await h.surface.reconcile_reviews(next_due + timedelta(minutes=minutes))
+            info = await h.rpc("review", C, recurring_id=rid, action="history")
+            missed, original = info["runs"]
+            assert original["run"] == run["run"]
+            assert original["reason"] == "commissioner_live_seat_limit"
+            assert missed["run"] != run["run"] and missed["due"] == _iso(next_due)
+            assert missed["state"] == "failed" and missed["reason"] == "late"
+            assert await recipients() == [B, C, C, C]
     asyncio.run(go())
 
 
