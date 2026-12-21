@@ -207,7 +207,7 @@ def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("check", ["publication", "undo"])
+@pytest.mark.parametrize("check", ["publication", "undo", "pending_envelope"])
 def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path, monkeypatch, check):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "mixed-home.db")))
@@ -235,6 +235,19 @@ def test_reviewed_mixed_source_keeps_original_anchor_and_ordinary_work(tmp_path,
                                     reason="Example overlap", expected_revision=preview["expected_revision"],
                                     expected_survivor_revision=preview["expected_survivor_revision"])
                 assert merged.get("merged_into") == ordinary, merged
+                if check == "pending_envelope":
+                    def cross_envelope(conn):
+                        with conn:
+                            conn.execute("""UPDATE v2_assistant_composite_routes
+                                SET route_json=json_set(route_json,'$.direct_envelope.batch_reply_to_message_ids',json(?))
+                                WHERE stream_id=? AND input_identity=?""",
+                                         (json.dumps(["home-input", "ordinary-input"]), COMPOSITE_CHAT, "home-input"))
+
+                    await h.store.submit(cross_envelope)
+                    refused = await desk("thread_ledger." + thread_home.CENSUS)
+                    assert refused.get("error_code") == thread_home.AMBIGUOUS, refused
+                    assert not h.ledger.protected_home
+                    return
                 plan = await desk("thread_ledger." + thread_home.CENSUS)
                 assert plan["eligible"] == []
                 assert plan["mixed"] == [["operator_message", "home-input", legacy]]
@@ -378,7 +391,7 @@ def test_home_opening_rolls_back_and_concurrent_first_sends_share_owner(tmp_path
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("interruption", ["before_specialist", "after_specialist"])
+@pytest.mark.parametrize("interruption", ["before_specialist", "after_specialist", "census"])
 def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkeypatch, interruption):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "home-questions.db")))
@@ -424,6 +437,23 @@ def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkey
                 })
                 assert composite["type"] == "prompt.ask.ok", composite
                 assert composite["notification"]["question"]["assistant_home"]
+
+                if interruption == "census":
+                    paused = await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="off")
+                    assert paused["value"] == "paused"
+                    initial = await web.rpc("thread_ledger." + thread_home.CENSUS)
+                    changed = await notify.prompt({"type": "prompt.answer", "question_id": "home-thread-question",
+                                                   "selections": ["yes"], "_auth_context": OPERATOR})
+                    assert changed["type"] == "prompt.answer.ok", changed
+                    stale = await web.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="on",
+                                          home_revision=initial["revision"])
+                    assert stale.get("error_code") == thread_home.AMBIGUOUS, stale
+                    current = await web.rpc("thread_ledger." + thread_home.CENSUS)
+                    assert current["revision"] != initial["revision"]
+                    resumed = await web.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="on",
+                                            home_revision=current["revision"])
+                    assert resumed.get("value") == "on", resumed
+                    return
 
                 await close_lead(h, auth | {"generation": h.gen[SEAT_A]})
                 status = await notify.prompt({"type": "prompt.status", "question_id": "home-thread-question",

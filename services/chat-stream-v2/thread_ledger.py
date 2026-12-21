@@ -1210,7 +1210,7 @@ class ThreadLedger:
                     thread_record.operator(self, auth)
                 value = args.get("value")
                 if name == tags.PROTECTED_HOME:
-                    value = thread_home.configure(conn, self, tags.setting_value(name, value), args, actor)
+                    value = thread_home.configure(conn, self, tags.setting_value(name, value), args, actor, external)
                 if name == tags.SHARED_HOME_HISTORY and value == "on" and tags.setting(conn, tags.PROTECTED_HOME) == "off":
                     raise ValueError("assistant_home_unavailable")
                 value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))

@@ -1,7 +1,9 @@
 """Durable ownership for the primary assistant's existing operator audience."""
 
 import json
+from contextlib import ExitStack
 from hashlib import sha256
+import sqlite3
 
 from _shared.advisor_rule import OPERATOR_ORIGIN
 import thread_tags as tags
@@ -297,7 +299,80 @@ def _versioned_plan(plan):
     return plan | {"revision": sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()}
 
 
-def census(conn, ledger):
+def _specialist_inventory(conn, ledger, sources, aliases, external):
+    """Version the authoritative rows even when the filing worker has not tagged them."""
+    import thread_work
+
+    if not sources:
+        return []
+    notify = getattr(ledger.server, "notify", None)
+    reports_path = getattr(getattr(notify, "report_assets", None), "_db_path", None)
+    configured = conn.execute("SELECT 1 FROM kv WHERE k=?", (tags.ASSET_WRITES,)).fetchone()
+    if configured and (not ledger.questions_path or not reports_path):
+        raise ValueError(AMBIGUOUS)
+    identities = json.dumps(sorted(sources))
+    items = []
+    writing = external is not None
+    try:
+        with ExitStack() as readers:
+            stack = external if writing else readers
+            questions = thread_work._external(stack, ledger.questions_path, writing)
+            if questions:
+                columns = {row["name"] for row in questions.execute("PRAGMA table_info(agent_questions)")}
+                if not columns or configured and "origin_thread_id" not in columns:
+                    raise ValueError(AMBIGUOUS)
+                if "origin_thread_id" in columns:
+                    for row in questions.execute("""SELECT question_id,origin_thread_id,producer_stream_id,
+                            producer_session_generation,state,updated_at,answered_at,snoozed_until
+                        FROM agent_questions WHERE origin_thread_id IN (SELECT value FROM json_each(?))
+                        ORDER BY question_id""", (identities,)):
+                        identity, origin = row[:2]
+                        assigned, version = thread_work.owner(conn, origin, "question:" + identity)
+                        if origin in aliases and assigned != origin:
+                            raise ValueError(AMBIGUOUS)
+                        items.append(("question", identity, origin, assigned, version,
+                                      "home" if origin in aliases else "ordinary", *row[2:]))
+            reports = thread_work._external(stack, reports_path, writing)
+            if reports:
+                for row in reports.execute("""SELECT stream_id,asset_id,revision,origin_thread_id,
+                            author_generation,review_status,updated_at
+                        FROM assets WHERE origin_thread_id IN (SELECT value FROM json_each(?))
+                        ORDER BY stream_id,asset_id,revision""", (identities,)):
+                    publisher, asset, revision, origin = row[:4]
+                    identity = thread_work.report_work_id(publisher, asset, revision)
+                    assigned, version = thread_work.owner(conn, origin, identity)
+                    if origin in aliases and assigned != origin:
+                        raise ValueError(AMBIGUOUS)
+                    items.append(("asset", identity, origin, assigned, version,
+                                  "home" if origin in aliases else "ordinary", *row[4:]))
+                for row in reports.execute("""SELECT submit_id,delivery,json_extract(receipt,'$.origin_thread_id') AS origin
+                        FROM report_submits WHERE origin IN (SELECT value FROM json_each(?)) ORDER BY submit_id""",
+                                           (identities,)):
+                    items.append(("report_submit", row["submit_id"], row["origin"], row["delivery"]))
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError(AMBIGUOUS) from exc
+    return items
+
+
+def _pending_envelopes(conn, stream, inputs):
+    from store_routing import _open_direct_dispatches_conn
+
+    envelopes = []
+    for pending in _open_direct_dispatches_conn(conn, stream):
+        key = pending["input_identity"]
+        row = conn.execute(f"SELECT route_json,delivery_state FROM {tags.ROUTE_TABLE} WHERE route_id=?",
+                           (pending["route_id"],)).fetchone()
+        envelope = json.loads(row["route_json"]).get("direct_envelope") or {}
+        members = envelope.get("batch_reply_to_message_ids", [key])
+        if key not in inputs and not any(member in inputs for member in members):
+            continue
+        if key not in inputs or key not in members or any(inputs.get(member) != inputs[key] for member in members):
+            raise ValueError(AMBIGUOUS)
+        envelopes.append((pending["dispatch_id"], inputs[key], members, row["delivery_state"]))
+    return envelopes
+
+
+def census(conn, ledger, *, external=None):
     """Inventory only safe ownership dispositions and bind them to source revisions."""
     import thread_composite
     import thread_leads
@@ -305,29 +380,27 @@ def census(conn, ledger):
 
     stream = ledger.composite_stream
     owner = _owner(conn, stream)
-    if owner:
-        aliases = [row[0] for row in conn.execute("""SELECT thread_id FROM v2_assistant_home_threads
-            WHERE stream_id=? ORDER BY thread_id""", (stream,))]
-        occurrences = [tuple(row) for row in conn.execute("""SELECT kind,occurrence_id,source_thread_id
-            FROM v2_assistant_home_occurrences WHERE stream_id=? ORDER BY kind,occurrence_id""", (stream,))]
-        source_ids = sorted(set(aliases) | {source for _, _, source in occurrences})
-        revisions = {source: registry.revision(conn, source, ledger.questions_path) for source in source_ids}
-        return _versioned_plan({"eligible": [owner], "aliases": aliases,
-                                "mixed": occurrences, "source_revisions": revisions})
+    aliases = [row[0] for row in conn.execute("""SELECT thread_id FROM v2_assistant_home_threads
+        WHERE stream_id=? ORDER BY thread_id""", (stream,))]
+    occurrences = [tuple(row) for row in conn.execute("""SELECT kind,occurrence_id,source_thread_id
+        FROM v2_assistant_home_occurrences WHERE stream_id=? ORDER BY kind,occurrence_id""", (stream,))]
     inputs, publications, ordinary_publications, dispatches, revisions = {}, {}, {}, {}, {}
-    for row in conn.execute(f"""SELECT input_identity,dispatch_id,json_extract(route_json,'$.home_thread_id')
+    files = []
+    for row in conn.execute(f"""SELECT input_identity,dispatch_id,json_extract(route_json,'$.home_thread_id'),attachments_json
         FROM {tags.ROUTE_TABLE} WHERE stream_id=?
-         AND json_extract(route_json,'$.home_thread_id') IS NOT NULL""", (stream,)):
-        key, dispatch, thread_id = tuple(row)
+         AND json_extract(route_json,'$.home_thread_id') IS NOT NULL ORDER BY input_identity""", (stream,)):
+        key, dispatch, thread_id, attachments = tuple(row)
         if _input_source(conn, stream, key) != thread_id:
             raise ValueError(AMBIGUOUS)
         inputs[key] = thread_id
+        if attachments and attachments != "[]":
+            files.append(("operator_message", key, thread_id, sha256(attachments.encode()).hexdigest()))
         if dispatch:
             dispatches[dispatch] = thread_id
-    sources = set(inputs.values())
+    sources = set(inputs.values()) | set(aliases) | {source for _, _, source in occurrences}
     if sources:
         for row in conn.execute(f"""SELECT publication_key,dispatch_id,reply_to_message_id,canonical_payload_json
-            FROM {tags.PUBLICATION_TABLE} WHERE stream_id=?""", (stream,)):
+            FROM {tags.PUBLICATION_TABLE} WHERE stream_id=? ORDER BY publication_key""", (stream,)):
             target, members = _publication_members(row)
             if target not in sources and row["dispatch_id"] not in dispatches and not any(key in inputs for key in members):
                 if target:
@@ -336,6 +409,24 @@ def census(conn, ledger):
             if target not in sources or any(inputs.get(key) != target for key in members):
                 raise ValueError(AMBIGUOUS)
             publications[row["publication_key"]] = target
+            attachments = json.loads(row["canonical_payload_json"]).get("attachments")
+            if attachments:
+                files.append(("publication", row["publication_key"], target,
+                              sha256(json.dumps(attachments, sort_keys=True).encode()).hexdigest()))
+    groups = {source: registry.thread_source_ids(conn, source) for source in sorted(sources)}
+    specialist = _specialist_inventory(conn, ledger, {item for group in groups.values() for item in group},
+                                       set(aliases), external)
+    pending = _pending_envelopes(conn, stream, inputs)
+    facts = {"specialist_records": specialist, "pending_envelopes": pending, "file_references": files}
+    if owner:
+        revisions = {source: registry.revision(conn, source, ledger.questions_path) for source in groups}
+        for kind, key, origin in occurrences:
+            if (inputs if kind == "operator_message" else publications).get(key) != origin:
+                raise ValueError(AMBIGUOUS)
+        return _versioned_plan({"eligible": [owner], "aliases": aliases, "mixed": occurrences,
+                                "source_revisions": revisions, **facts})
+    ordinary_questions = {item[1] for item in specialist if item[0] == "question"}
+    ordinary_sources = {item[2] for item in specialist} | {item[3] for item in specialist if item[0] in {"question", "asset"}}
     live, pure, mixed = [], [], []
     for thread_id in sorted(sources):
         row = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, thread_id)).fetchone()
@@ -346,7 +437,8 @@ def census(conn, ledger):
         except ValueError as exc:
             raise ValueError(AMBIGUOUS) from exc
         relatives_json = json.dumps(relatives)
-        ordinary = relatives != [thread_id] or bool(thread_leads.retained_lead(conn, thread_id))
+        ordinary = (relatives != [thread_id] or bool(thread_leads.retained_lead(conn, thread_id))
+                    or bool(set(relatives) & ordinary_sources))
         for item in conn.execute("""SELECT DISTINCT subject_kind,subject_stream,subject_id FROM v2_thread_tags
             WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?))""", (relatives_json,)):
             kind, origin, key = tuple(item)
@@ -354,7 +446,8 @@ def census(conn, ledger):
                                      or kind == "publication" and publications.get(key) in relatives):
                 continue
             verified_ordinary_post = origin == stream and kind == "publication" and ordinary_publications.get(key) in relatives
-            if not verified_ordinary_post and not _ordinary_occurrence(conn, kind, origin, key):
+            verified_question = kind in {"question", "answer"} and origin == "" and key in ordinary_questions
+            if not verified_ordinary_post and not verified_question and not _ordinary_occurrence(conn, kind, origin, key):
                 raise ValueError(AMBIGUOUS)
             ordinary = True
         if conn.execute(f"SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? LIMIT 1",
@@ -369,17 +462,18 @@ def census(conn, ledger):
             live.append(thread_id)
     occurrences = [(kind, key, origin) for kind, items in (("operator_message", inputs), ("publication", publications))
                    for key, origin in sorted(items.items()) if origin in mixed]
-    return _versioned_plan({"eligible": live, "aliases": pure, "mixed": occurrences, "source_revisions": revisions})
+    return _versioned_plan({"eligible": live, "aliases": pure, "mixed": occurrences,
+                            "source_revisions": revisions, **facts})
 
 
-def configure(conn, ledger, value, args, actor):
+def configure(conn, ledger, value, args, actor, external):
     """Called in the setting writer, so census and protection commit together."""
     stream = ledger.composite_stream
     if not _is_primary(ledger, stream):
         raise ValueError("assistant_home_unavailable")
     prior = _binding(conn, stream)
     if value == "on" and prior and tags.setting(conn, tags.PROTECTED_HOME) == "paused":
-        if args.get("home_revision") != census(conn, ledger)["revision"]:
+        if args.get("home_revision") != census(conn, ledger, external=external)["revision"]:
             raise ValueError(AMBIGUOUS)
     if value == "off" and prior:
         if prior["used"]:
@@ -389,7 +483,7 @@ def configure(conn, ledger, value, args, actor):
     if value == "on" and not prior:
         if tags.setting(conn, tags.LEGACY_CUTOFF) != "on" or tags.setting(conn, tags.APPEND_V2) != "on":
             raise ValueError("assistant_home_writer_unavailable")
-        plan = census(conn, ledger)
+        plan = census(conn, ledger, external=external)
         live = plan["eligible"]
         owner = live[0] if len(live) == 1 else None
         reviewed_opening = False
