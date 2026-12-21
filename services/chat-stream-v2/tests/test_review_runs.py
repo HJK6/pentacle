@@ -703,3 +703,76 @@ def test_invalid_run_and_notice_do_not_undo_other_failures(tmp_path):
             issues = {i["subject"]: i for i in (await history(h, second))["issues"]}
             assert not issues["one"]["notified"] and issues["two"]["notified"]
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("fault", ["metadata", "conflict"])
+def test_review_notice_continuation_across_restart(tmp_path, fault):
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            first = await enrolled(h)
+            await h.open(OTHER)
+            second = await enrolled(h)
+            now = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
+            for rid in (first, second):
+                await set_next_due(h, rid, now + timedelta(days=1))
+
+            async def add(rid, subject, due):
+                await h.write_fixture("""INSERT INTO review_issues(subject,rule,reason,due)
+                    VALUES(?,?,'late',?)""", (subject, rid, _iso(due)))
+
+            for i in range(16):
+                await add(first, f"old-{i:02}", now)
+            await h.surface.reconcile_reviews(now)
+            initial = (await history(h, first))["issues"]
+            assert len(initial) == 16 and all(row["notified"] for row in initial)
+            if fault == "metadata":
+                await h.write_fixture("UPDATE v2_outbound_notices SET metadata='{}' WHERE kind='review_due'")
+            else:
+                await h.write_fixture("UPDATE review_issues SET reason='changed',notified=NULL WHERE rule=?", (first,))
+            later = now + timedelta(seconds=1)
+            await add(first, "same-rule", later)
+            await add(second, "other-rule", later)
+            for i in range(4):
+                await h.surface.initialize_reviews()
+                await h.surface.reconcile_reviews(later + timedelta(seconds=i))
+            peers = await h.store.read_feature(lambda c: [tuple(row) for row in c.execute(
+                """SELECT episode_id, recipient_stream_id FROM v2_outbound_notices
+                   WHERE kind='review_due' AND episode_id IN ('same-rule','other-rule') ORDER BY episode_id""")])
+            assert peers == [("other-rule", B), ("same-rule", B)]
+            faults = [x for x in (await history(h, first))["issues"] if x["reason"] == "invalid_review_record"]
+            assert len(faults) == 1 and faults[0]["notified"]
+            assert await h.store.read_feature(lambda c: c.execute(
+                "SELECT count(*) FROM v2_outbound_notices WHERE kind='review_due'").fetchone()[0]) == 19
+    asyncio.run(go())
+
+
+def test_review_diagnostic_after_recovery_preserves_prior_disposition(tmp_path):
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            rid = await enrolled(h)
+            original = (await h.row(rid))["recurrence_json"]
+            due = datetime(2026, 12, 21, 11, 30, tzinfo=timezone.utc)
+            now = due + timedelta(minutes=15)
+            await set_next_due(h, rid, due)
+
+            async def reconcile(value, at):
+                await h.write_fixture("UPDATE v2_recurring_schedules SET recurrence_json=? WHERE recurring_id=?",
+                                      (value, rid))
+                await h.surface.reconcile_reviews(at)
+                await h.surface.reconcile_reviews(at + timedelta(seconds=1))
+                return [r for r in (await history(h, rid))["issues"] if r["reason"] == "invalid_review_record"]
+
+            broken = '{"tz":"UTC"}'
+            first, = await reconcile(broken, now)
+            assert first["notified"]
+            await reconcile(original, now + timedelta(seconds=2))
+            reply = await h.rpc("review", recurring_id=rid, action="address", data=dict(
+                subject=first["subject"], revision=first["revision"], decision="recovered", evidence="restored"))
+            assert reply["due"] is None
+            second, = await reconcile(broken, now + timedelta(days=1))
+            assert second["subject"] != first["subject"] and second["notified"]
+            assert first["notified"] != second["notified"]
+            prior, = (await h.rpc("review", recurring_id=rid, action="history",
+                                  data=dict(subject=first["subject"])))["issues"]
+            assert prior["due"] is None and "restored" in prior["disposition"]
+    asyncio.run(go())

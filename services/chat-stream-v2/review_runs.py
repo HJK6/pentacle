@@ -57,12 +57,15 @@ def initialize(c):
         snapshot TEXT, PRIMARY KEY(rule,revision));
     CREATE TABLE IF NOT EXISTS review_issues(
         subject TEXT PRIMARY KEY, rule TEXT NOT NULL, reason TEXT NOT NULL, due TEXT,
-        revision INTEGER NOT NULL DEFAULT 1, notified TEXT, disposition TEXT);
+        revision INTEGER NOT NULL DEFAULT 1, notified TEXT, disposition TEXT,
+        notice_turn INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS review_due ON review_issues(due) WHERE due IS NOT NULL;
     CREATE TABLE IF NOT EXISTS review_requests(
         actor TEXT, request TEXT, digest TEXT NOT NULL, result TEXT NOT NULL,
         PRIMARY KEY(actor,request));
     """)
+    if not any(row[1] == "notice_turn" for row in c.execute("PRAGMA table_info(review_issues)")):
+        c.execute("ALTER TABLE review_issues ADD COLUMN notice_turn INTEGER NOT NULL DEFAULT 0")
     import review_findings
     review_findings.initialize(c)
     c.commit()
@@ -177,7 +180,11 @@ def isolated(c, rid, subject, now):
         if isinstance(exc, sqlite3.OperationalError) and str(exc) != "malformed JSON":
             raise
         c.execute("ROLLBACK TO review_item")
-        issue(c, rid, subject, "invalid_review_record", now)
+        # Keep one open diagnostic per fault. A recovered episode and its
+        # disposition stay immutable when the same fault recurs.
+        if not one(c, """SELECT 1 FROM review_issues WHERE rule=? AND due IS NOT NULL
+                AND (subject=? OR instr(subject,?)=1)""", rid, subject, subject + ":"):
+            issue(c, rid, subject + ":" + str(uuid.uuid4()), "invalid_review_record", now)
     finally:
         c.execute("RELEASE review_item")
 
@@ -187,7 +194,8 @@ def overdue(c, now, changes):
     for row in c.execute("""SELECT r.*,p.launch_s FROM v2_recurring_schedules r
             JOIN review_rules p ON p.rule=r.recurring_id
             WHERE p.enabled=1 AND r.state='active' AND r.next_fire_at_utc<=?
-            ORDER BY EXISTS(SELECT 1 FROM review_issues WHERE subject='invalid-due-'||r.recurring_id),
+            ORDER BY EXISTS(SELECT 1 FROM review_issues WHERE due IS NOT NULL
+                AND instr(subject,'invalid-due-'||r.recurring_id||':')=1),
                      r.next_fire_at_utc LIMIT 16""", (now,)).fetchall():
         rid = row["recurring_id"]
         with isolated(c, rid, "invalid-due-" + rid, now):
@@ -203,7 +211,8 @@ def overdue(c, now, changes):
 
 def expand_gaps(c, now, changes):
     for gap in c.execute("""SELECT rowid,* FROM review_gaps g
-            ORDER BY EXISTS(SELECT 1 FROM review_issues WHERE subject='invalid-gap-'||g.rule||'-'||g.revision),
+            ORDER BY EXISTS(SELECT 1 FROM review_issues WHERE due IS NOT NULL
+                AND instr(subject,'invalid-gap-'||g.rule||'-'||g.revision||':')=1),
                      rowid LIMIT 4""").fetchall():
         with isolated(c, gap["rule"], f"invalid-gap-{gap['rule']}-{gap['revision']}", now):
             config = json.loads(gap["snapshot"])
@@ -592,14 +601,26 @@ def notify(c, now):
     if not primary:
         return
     target, generation = primary["stream_id"], primary["session_generation"]
-    for item in c.execute("""SELECT i.* FROM review_issues i JOIN review_rules p ON p.rule=i.rule
+    batch = c.execute("""SELECT i.* FROM review_issues i JOIN review_rules p ON p.rule=i.rule
         LEFT JOIN v2_outbound_notices n ON n.notice_id=i.notified
-        WHERE i.due<=? AND (CASE WHEN json_valid(n.metadata)
-            THEN json_extract(n.metadata,'$.recipient_generation') END IS NOT ?
+        WHERE i.due<=? AND (n.recipient_stream_id IS NOT ? OR n.episode_id IS NOT i.subject
+            OR CASE WHEN json_valid(n.metadata) THEN
+            json_extract(n.metadata,'$.recipient_generation') IS NOT ?
+            OR json_extract(n.metadata,'$.subject') IS NOT i.subject
+            OR json_type(n.metadata,'$.revision') IS NOT 'integer'
+            OR json_extract(n.metadata,'$.revision') IS NOT i.revision
+            ELSE 1 END
             OR (n.terminal_reason='review_stale' AND n.delivered_at IS NULL
                 AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries WHERE tell_id=n.tell_id))) AND p.binding=?
-        ORDER BY EXISTS(SELECT 1 FROM review_issues WHERE subject='invalid-notice-'||i.rule),
-                 i.due,i.subject LIMIT 16""", (now, generation, authority.configured(c)["name"])).fetchall():
+        ORDER BY i.notice_turn,i.due,i.subject LIMIT 16""",
+        (now, target, generation, authority.configured(c)["name"])).fetchall()
+    if not batch:
+        return
+    # Record the attempt outside the item savepoint, but in the transaction.
+    # Even a full batch of rejected notices yields to its peers after restart.
+    turn = c.execute("SELECT max(notice_turn)+1 FROM review_issues").fetchone()[0]
+    for item in batch:
+        c.execute("UPDATE review_issues SET notice_turn=? WHERE subject=?", (turn, item["subject"]))
         with isolated(c, item["rule"], "invalid-notice-" + item["rule"], now):
             key = [item["subject"], item["revision"], target, generation]
             nid = "review:" + hashlib.sha256(encode(key).encode()).hexdigest()
@@ -615,9 +636,14 @@ def notify(c, now):
                          next_attempt_at=0,attempts=0 WHERE notice_id=? AND kind='review_due'
                          AND delivered_at IS NULL AND terminal_reason='review_stale'
                          AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?)""", (nid,nid))
-            _insert_outbound_notice_conn(c, notice_id=nid, kind="review_due", dedupe_key=nid,
+            queued = _insert_outbound_notice_conn(c, notice_id=nid, kind="review_due", dedupe_key=nid,
                 recipient_stream_id=target, tell_id=nid, body=ensure_notice_marker(nid, body),
                 episode_id=item["subject"], metadata=meta)
+            # The queue compares the stored digest. Independently check the
+            # actual metadata before treating an existing notice as intact.
+            if (queued["episode_id"] != item["subject"]
+                    or queued["metadata"] != json.dumps(meta, sort_keys=True, separators=(",", ":"))):
+                raise ValueError("review notice metadata mismatch")
             c.execute("UPDATE review_issues SET notified=? WHERE subject=?", (nid, item["subject"]))
 
 
@@ -635,8 +661,10 @@ def attach(outbound, store):
             current = desk(c)
             if not current:
                 return NoticeDecision.defer("desk_unknown")
-            if (current["stream_id"] != row["recipient_stream_id"]
-                    or current["session_generation"] != meta["recipient_generation"]
+            if (not isinstance(meta, dict) or meta.get("subject") != row["episode_id"]
+                    or type(meta.get("revision")) is not int
+                    or current["stream_id"] != row["recipient_stream_id"]
+                    or current["session_generation"] != meta.get("recipient_generation")
                     or not one(c, """SELECT 1 FROM review_issues i JOIN review_rules p ON i.rule=p.rule
                         WHERE i.subject=? AND i.revision=? AND i.due IS NOT NULL AND p.binding=?""",
                                meta["subject"], meta["revision"], authority.configured(c)["name"])):
