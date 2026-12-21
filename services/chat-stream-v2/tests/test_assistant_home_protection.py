@@ -1016,6 +1016,8 @@ def test_interrupted_specialist_reservation_reconciles_original_effect(tmp_path,
                     WHERE kind='question' AND item_id='reserved-question'""").fetchone())
                 if commits:
                     assert evidence is not None and evidence["committed"] == 1
+                    # The earlier direct dispatch is part of the census revision.
+                    await asyncio.wait_for(h.composite._worker, 5)
                     census = await peer.rpc("thread_ledger." + thread_home.CENSUS)
                     resumed = await peer.rpc("thread_ledger.setting.set", **setting, value="on", home_revision=census["revision"])
                     assert resumed.get("value") == "on", resumed
