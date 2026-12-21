@@ -2490,7 +2490,7 @@ class _RoutingStoreMixin:
         return await self.commit_attachment_input(attachments, _op)
 
     async def pending_assistant_home_answers(self, stream_id: str) -> list[tuple[str, str]]:
-        return await self.submit(lambda conn: [tuple(row) for row in conn.execute("""
+        return await self.read_feature(lambda conn: [tuple(row) for row in conn.execute("""
             SELECT input_identity,reply_to_question_id FROM v2_assistant_composite_routes
             WHERE stream_id=? AND routing_state='queued'
               AND json_extract(route_json,'$.home_question_answer_pending')=1

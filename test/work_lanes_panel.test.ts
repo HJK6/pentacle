@@ -216,7 +216,7 @@ test('Done has a lifecycle word but never enters the open board', () => {
 
 test('lane detail and sidebar separate the owning thread from the current executor', () => {
   const owner = 'thr-' + 'b'.repeat(32);
-  for (const executor of [null, { stream_id: 'hosta:replacement', generation: 'g2' }]) {
+  for (const executor of [null, { stream_id: 'sample:replacement', generation: 'g2' }]) {
     const source = fixture.inventory_frame.lanes[0];
     const single = applyWorkLanesFrame(emptyWorkLanesInventory(), {
       ...fixture.inventory_frame, lanes: [{ ...source, accountable_thread_id: owner, executor }],

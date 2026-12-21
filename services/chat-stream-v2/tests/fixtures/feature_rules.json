@@ -298,6 +298,7 @@
   "store_routing:_RoutingStoreMixin.claim_outbound_notice": "feature_write",
   "store_routing:_RoutingStoreMixin.complete_answer_notice_from_proof": "feature_write",
   "store_routing:_RoutingStoreMixin.complete_assistant_composite_lane": "feature_write",
+  "store_routing:_RoutingStoreMixin.complete_assistant_home_question": "feature_write",
   "store_routing:_RoutingStoreMixin.complete_outbound_notice": "feature_write",
   "store_routing:_RoutingStoreMixin.enqueue_outbound_notice": "feature_write",
   "store_routing:_RoutingStoreMixin.ensure_assistant_composite_projection": "feature_write",

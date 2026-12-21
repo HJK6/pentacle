@@ -3526,10 +3526,8 @@ class Server:
     async def _on_ping(self, msg: dict[str, Any]) -> dict[str, Any]:
         websocket = msg.get("_client_websocket")
         if websocket in self._client_home_history:
-            from thread_record import operator
-
             try:
-                await asyncio.to_thread(operator, self.thread_ledger, msg["_auth_context"])
+                await self.thread_ledger.verify_home_history_operator(msg["_auth_context"])
             except ValueError:
                 self._unregister_client(websocket)
                 await self._close_ws(websocket, 1008, "operator_credential_revoked")

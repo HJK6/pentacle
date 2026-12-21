@@ -738,6 +738,9 @@ class ThreadLedger:
     async def write(self, fn, *, settle_on_cancel=False):
         return await self.store.submit(fn, settle_on_cancel=settle_on_cancel)
 
+    async def verify_home_history_operator(self, auth):
+        await asyncio.to_thread(thread_record.operator, self, auth)
+
     async def close_blocked(self, target):
         return await self.write(lambda conn: thread_public_append.close_blocked(conn, target))
 

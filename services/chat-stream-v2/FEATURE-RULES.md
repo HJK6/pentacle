@@ -35,7 +35,9 @@ its page projection can initialize the pair and needs retained receipts.
 Private question admission, card audience lookup and answer delivery use
 `ThreadLedger.write` to check the current binding in writer order because
 their callers can hold the asking seat's lifecycle lock. Ordinary question
-reads stay on the feature reader.
+reads stay on the feature reader. Protected-home answer recovery finds pending inputs
+on the feature reader. `complete_assistant_home_question` keeps removal of the pending
+route marker and the matching lane update in one writer transaction.
 
 Public thread dispatch uses an advisory feature-reader eligibility check before Comms takes
 the lifecycle and pane locks. Fence acquisition rechecks eligibility in the writer
