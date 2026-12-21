@@ -1033,6 +1033,7 @@ async def run(args: argparse.Namespace) -> int:
     async def _assistant_bound_stream() -> str | None:
         return str((await assistant_composite.binding()).get("stream_id") or "") or None
 
+    window_schedule.review_composite = assistant_composite
     window_schedule.assistant_binding = _assistant_bound_stream
     server.window_schedule = window_schedule
     server.handlers.update(window_schedule.wire_handlers())
@@ -1427,6 +1428,9 @@ async def run(args: argparse.Namespace) -> int:
     startup_phase_started = time.monotonic()
     store.start()
     await server.thread_ledger.initialize()
+    # Bind evidence and notice guards while schedule verbs are still gated.
+    if store.schedule_schema_health == "ok":
+        await window_schedule.initialize_reviews(outbound)
     if server.retro_guidance is not None:
         # Before the outbound queue drains and until it completes, the verbs and the guidance guard fail closed.
         try:

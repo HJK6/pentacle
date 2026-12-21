@@ -133,3 +133,30 @@ def test_front_desk_override_sends_reason_with_set_and_pause_only(calls, capsys)
         with pytest.raises(SystemExit):
             run([verb, RULE["recurring_id"], "--reason", "not offered"])
     capsys.readouterr()
+
+
+def test_review_history_enrollment_and_state(calls, capsys):
+    rid = RULE["recurring_id"]
+    assert run(["review", rid, "history", "--data", '{"before":11}']) == 0
+    assert calls[-1]["data"] == {"before": 11}
+    assert "request_id" not in calls[-1]
+    assert run(["review", rid, "enroll", "--data", '{"checks":["diff"]}']) == 0
+    assert calls[-1]["type"] == "schedule.recurring.review" and calls[-1]["request_id"]
+    assert run(["review", rid, "address", "--data", '[]']) != 0
+    capsys.readouterr()
+    cli._print_recurring_table([{**RULE, "loop_run": {"state": "failed", "reason": "worker_lost"}}])
+    assert "failed:worker_lost" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action", ["findings", "accept", "verify", "dismiss", "reopen", "link", "grant", "publish"])
+def test_finding_controls_share_the_authenticated_review_rpc(calls, action):
+    inputs = {"finding":"item", "revision":3}
+    args = ["review", RULE["recurring_id"], action, "--data", json.dumps(inputs)]
+    if action != "findings":
+        args.extend(["--request-id", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"])
+    assert run(args) == 0
+    request, = calls
+    assert request["data"] == inputs and request["action"] == action
+    assert request["type"] == "schedule.recurring.review"
+    assert request["from_stream_id"] == "hosta:leader"
+    assert ("request_id" in request) == (action != "findings")

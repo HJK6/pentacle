@@ -451,3 +451,42 @@ Pushes and pull requests run six serial unit partitions, assigned by a stable
 hash of the test file path. The aggregate requires every partition and the
 smoke job to pass. Local merge gates use four file-grouped pytest workers.
 The serial and parallel test sets are compared once for this change.
+
+## Recurring reviews
+
+Run the following daemon tests with `v2-pytest` on a disposable database and
+the CLI tests with `cli-pytest`. The scheduler tests use synthetic accounts
+and a simulated worker pane. The report ledger, schedule dispatch, primary
+desk binding and notice queue are real. No provider account is required.
+
+| Selection | Behavior and control |
+|---|---|
+| `tests/test_review_runs.py` | An overdue check survives a missed poll, a paused dispatch cannot launch, and a delivered report advances coverage only for the original worker. |
+| `tests/test_review_findings.py` | Exercise the CLI over a loopback socket, immutable decisions, private routing and replay. Without the switched writer, publication must fail closed. With it, race eight changes at the commit boundary and verify receipt recovery. The read-only housekeeping fixture supplies client protection metadata and exercises the real ledger across 30 scans. |
+| CLI `tests/test_schedule_recurring_cli.py` | Check authenticated request identity and the state shown after dispatch failure. |
+| Node `test/scheduled_section.test.js` | Check all four last-run labels against the legacy transport projection. |
+
+These fixtures do not certify an installed writer, real client read states or
+unattended provider execution. Those require separate deployment observations.
+
+
+### Recurring review recovery checks
+
+Use the same local Python and Node runners and isolated stores described
+above. Exercise both the base writer and a disposable switched writer with
+the transactional destination check. The base refuses automated output
+and retains manual ownership. The switched fixture must reach the actual
+insert transaction. Each failure below has a matching passing control.
+
+| Boundary and subject | Fault detected | Passing control |
+|---|---|---|
+| Scheduler, simulated worker pane, ledger and loopback CLI | Progress treated as terminal, stale generation, lost launch reply, late result or closed work counted as open | The accepted range survives restart, both pilot reports appear in authorized history and only a current desk receives notice. |
+| Admission and recovery | Duplicate manual IDs across rules, prompt owner changed, hidden unconfirmed launch, paused retry or missed due | Scoped immutable refusal and success replies across enrollment and retirement, paused pilot edit, one capacity retry, retained missed checks and no paused launch. |
+| Decision and report intake | Concurrent stale decisions, wrong deadline after downtime, reused proof or duplicate work after interruption | One revision wins, original recurrence controls the deadline and only distinct later evidence after trimming whitespace verifies the reserved item. |
+| Publication, notice and rollback | Manual output becomes automatic, lost timely receipt expires, late output completes, stale desk receives a reminder or a destination changes during commit | Fence first grant until ledger intake, use writer acceptance time, settle expiry before the next due decision, reconstruct from the original event and filing, fence delivery, restore authority explicitly and recover exactly one post. Drain notices before rollback. |
+| Read-only housekeeping sample | A protected item appears or a repeat creates a second finding | Client inputs supply unread and protected sets. The ledger remains unchanged and a separate consumer records two observations of one finding. |
+
+These checks use disposable evidence and desk tokens. They cannot certify
+the truth of a worker's source review, a production audience or actual
+operator read state. The pilot launch uses a simulated pane. The capacity
+fixture substitutes a refused spawn response at the real scheduler boundary.

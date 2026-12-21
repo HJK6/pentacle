@@ -43,6 +43,11 @@ flowchart LR
 
 ## Request flows
 
+### Recurring reviews
+
+[Recurring reviews](recurring-reviews.md) add evidence and private follow-up to
+the daemon scheduler. The CLI and Scheduled view read the same last run.
+
 ### Structured chat
 
 1. The renderer calls `window.cc`, implemented by `renderer/web_cc.js`.
