@@ -566,7 +566,7 @@ class AssetStore:
                                  WHERE submit_id=? AND delivery='pending'""", (submit_id,))
             return not self.submit_pending(submit_id)
 
-    def guard_answer(self, report):
+    def guard_answer(self, report, *, accepted_home_question=None):
         # Called after notification validation on its worker. Never enter the
         # notification store while holding the asset store lock.
         with self._lock:
@@ -575,7 +575,9 @@ class AssetStore:
                 raise review.ReviewError("report_stale")
             if review.document(current):
                 pending = next((r for r in self.pending_submits(current)
-                                if not r["result"]["left"] and r["result"]["revision"] == current["revision"]), None)
+                                if not r["result"]["left"] and r["result"]["revision"] == current["revision"]
+                                and not (accepted_home_question is not None and r.get("home_answer_actor")
+                                         and r["question_id"] == accepted_home_question)), None)
                 if pending or any(self.review_snapshot(current, True)["unsent"].values()):
                     raise review.ReviewError("report_unsent_pending", pending=pending)
 

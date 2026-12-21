@@ -52,13 +52,16 @@ function mountReport(api, form, item, card, current) {
     if (!info.asset || info.error) return true;
     if (!info.v2) return info.unresolved === null;
     const review = info.review;
+    const delivery = info.receipt?.delivery_status;
     return !!info.writing || !review || review.revision !== report.revision ||
-      (review.left > 0 && !review.unsent.accepts && !review.unsent.entries);
+      delivery === 'superseded' || (delivery !== 'pending' && review.left > 0 && !review.unsent.accepts && !review.unsent.entries);
   }
   async function submit() {
     if (undecided() || !reports.info(report).v2 || api.isBlocked(item)) return;
     const result = await reports.submit(report, item.notification.question.question_id);
-    if (result && result.outcome !== 'partial') api.reportSent(item, result.outcome, report.title);
+    if (result && result.outcome !== 'partial' && (!result.delivery_status || result.delivery_status === 'delivered')) {
+      api.reportSent(item, result.outcome, report.title);
+    }
   }
 
   // ---- the reason box: draft.reject = { text, phase, error, levels, durationMs, seq } while open
@@ -246,7 +249,10 @@ function mountReport(api, form, item, card, current) {
       );
       const sent = info.receipt;
       receipt.hidden = !sent;
-      if (sent) receipt.textContent = `Sent to ${reports.authorName(report.stream_id)} · ${sent.accepted} accepted · ${comments(sent.comments)} · ${sent.left} left`;
+      if (sent?.delivery_status === 'pending') receipt.textContent = 'Delivery pending';
+      else if (sent?.delivery_status === 'superseded') receipt.textContent = 'Submission superseded';
+      else if (sent?.delivery_status && sent.delivery_status !== 'delivered') receipt.textContent = 'Delivery failed';
+      else if (sent) receipt.textContent = `Sent to ${reports.authorName(report.stream_id)} · ${sent.accepted} accepted · ${comments(sent.comments)} · ${sent.left} left`;
       writeError.textContent = info.v2 && info.asset?.revision !== report.revision
         ? 'This publication is read-only. Open its new card to review it.' : info.writeError || '';
       writeError.hidden = !writeError.textContent;

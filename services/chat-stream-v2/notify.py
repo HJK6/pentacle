@@ -674,7 +674,7 @@ class Notify:
                 try:
                     failed, question, _, _ = await self._apply_answer(
                         question, {"text": body}, "assistant-question-answer:" + input_id,
-                        provenance, self._prompt_error, proxy_source=source)
+                        provenance, self._prompt_error, proxy_source=source, recovering_home_answer=True)
                 except (InvalidNotification, NotificationResolutionConflict, NotificationNotFound):
                     return False
                 if failed:
@@ -1550,7 +1550,7 @@ class Notify:
             await self._queue_superseded_notice(question, asset_id, revision)
         return cleared
 
-    def _report_guard(self, question):
+    def _report_guard(self, question, *, recovering_home_answer=False):
         report = _card_report((question or {}).get("envelope"))
         guard = getattr(self.report_assets, "answer_guard", None)
         if not report or guard is None:
@@ -1558,7 +1558,13 @@ class Notify:
 
         def check(answer):
             if answer.get("selections") or answer.get("custom_text") != QUESTION_SKIP_TEXT:
-                guard(report)
+                # Only a recovered direct USER with proof in the canonical home
+                # can proceed past a later saved Submit for this same question.
+                # Its committed answer causes that receipt to become superseded.
+                if recovering_home_answer:
+                    guard(report, accepted_home_question=question["question_id"])
+                else:
+                    guard(report)
         return check
 
     async def _resume_pending(self, exc):
@@ -2005,7 +2011,7 @@ class Notify:
 
     async def _apply_answer(
         self, question: dict, msg: dict, request_id: str, provenance: dict, error: Callable[..., dict],
-        *, proxy_source: dict | None = None, preflight=False,
+        *, proxy_source: dict | None = None, preflight=False, recovering_home_answer=False,
     ) -> tuple[dict | None, dict | None, dict | None, bool]:
         """The one answer implementation beneath prompt.answer and voice_answer.answer.
 
@@ -2043,7 +2049,7 @@ class Notify:
         selections = list(msg["selections"]) if isinstance(msg.get("selections"), list) else None
         try:
             return await self._apply_answer_payload(question, envelope, text, selections, provenance,
-                                                    request_id, error, source, preflight)
+                                                    request_id, error, source, preflight, recovering_home_answer)
         except ReviewError as exc:
             if not preflight:
                 await self._resume_pending(exc)
@@ -2052,7 +2058,8 @@ class Notify:
             return error(request_id, "answer_source_reused", question_id=qid,
                          message="that chat message already answered another question"), None, None, False
 
-    async def _apply_answer_payload(self, question, envelope, text, selections, provenance, request_id, error, source, preflight):
+    async def _apply_answer_payload(self, question, envelope, text, selections, provenance, request_id, error, source,
+                                    preflight, recovering_home_answer):
         qid = str(question.get("question_id") or "")
         if str(envelope.get("response_mode") or "") != "free_text":
             # A choice accepts selected values, nonblank text alone, or both.
@@ -2061,7 +2068,7 @@ class Notify:
             question, client, already = await self._answer_choice(
                 question, value=None, selections=selections,
                 custom_text=choice_text, note=None, actor_provenance=provenance, request_id=request_id,
-                answer_source=source, preflight=preflight)
+                answer_source=source, preflight=preflight, recovering_home_answer=recovering_home_answer)
         else:
             if selections:
                 return error(request_id, "prompt_invalid", question_id=qid,
@@ -2471,7 +2478,7 @@ class Notify:
         return await self._db.call("get_agent_question", qid), client, replayed
 
     async def _answer_choice(self, question, *, value, selections, custom_text, note, actor_provenance, request_id="",
-                             answer_source=None, preflight=False, submit_id=None):
+                             answer_source=None, preflight=False, submit_id=None, recovering_home_answer=False):
         if value is not None and selections is not None:
             raise InvalidNotification("value cannot be combined with selections")
         if value is not None:
@@ -2508,7 +2515,7 @@ class Notify:
         action_kind = str(action.get("kind") or "") if action is not None else "resolved"
         choice = (bool(action["choice"]) if action is not None and action_kind == "yes_no"
                   and isinstance(action.get("choice"), bool) else None)
-        guard = self._report_guard(question)
+        guard = self._report_guard(question, recovering_home_answer=recovering_home_answer)
         if submit_id is not None:
             guard = None
             if owner is not None:

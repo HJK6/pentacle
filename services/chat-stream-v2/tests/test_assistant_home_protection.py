@@ -743,14 +743,24 @@ def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeyp
                 assert submitted["outcome"] == "accept"
                 assert submitted["delivery_status"] == "pending"
                 if mode == "competing_reply":
+                    h.composite.question_answer = h.server._assistant_question_answer
+                    h.composite.home_question_recover = h.server._recover_assistant_home_question
                     await assets.recover_submits(bound_only=True)
                     await h.composite._run_worker()
-                    accepted_reply = await input_row(h, "original-report-question-reply")
-                    assert json.loads(accepted_reply["route_json"])["home_question_answer_pending"] is True
-                    assert calls == [(SEAT_A, "opening")]
+                    await assets.recover_submits(bound_only=True)
+                    answer = await notify.prompt({"type": "prompt.status", "question_id": question_id,
+                                                  "_auth_context": OPERATOR})
+                    assert answer["question"]["state"] == "answered"
+                    assert answer["question"]["answer"]["source"]["message_id"] == "original-report-question-reply"
+                    replay = await phone.rpc("send", stream_id=COMPOSITE_CHAT, thread_home_v2=True,
+                                             msg_id="original-report-question-reply", reply_to_question_id=question_id,
+                                             message="Example original report reply")
+                    assert replay.get("receipt_id") == earlier["receipt_id"], replay
                     retried = await web.rpc("asset.review.submit", **submission)
                     assert retried["submit_id"] == submitted["submit_id"]
-                    assert retried["delivery_status"] == "pending"
+                    assert retried["delivery_status"] == "superseded"
+                    await h.composite._run_worker()
+                    assert calls == [(SEAT_A, "opening"), (SEAT_B, "original-report-question-reply")]
                     assert await h.queue.drain_once(force=True) == 0
                     return
                 if mode == "paused":

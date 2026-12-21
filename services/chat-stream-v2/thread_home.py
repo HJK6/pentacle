@@ -230,7 +230,8 @@ def pending_answer(conn, ledger, stream, input_id, question):
         return None
     row = conn.execute(f"""SELECT body FROM {tags.ROUTE_TABLE}
         WHERE stream_id=? AND input_identity=? AND reply_to_question_id=?
-        AND routing_state='queued' AND json_extract(route_json,'$.home_question_answer_pending')=1""",
+        AND routing_state='queued' AND json_extract(route_json,'$.home_question_answer_pending')=1
+        AND json_extract(route_json,'$.home_report_submit') IS NULL""",
                        (stream, input_id, question["question_id"])).fetchone()
     return row["body"] if row else None
 
