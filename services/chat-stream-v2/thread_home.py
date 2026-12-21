@@ -113,6 +113,12 @@ def resolve_anchor(conn, stream, owner, source, message_id):
     if message_id is None:
         if source is not None and not source_belongs(conn, stream, source):
             raise ValueError("thread_not_found")
+        if source is not None and source != owner:
+            earlier = conn.execute(f"""SELECT input_identity FROM {tags.ROUTE_TABLE} WHERE stream_id=?
+                AND json_extract(route_json,'$.home_thread_id')=? ORDER BY event_id DESC LIMIT 1""",
+                                   (stream, source)).fetchone()
+            if earlier:
+                return resolve_anchor(conn, stream, owner, source, earlier["input_identity"])
         return {"thread_id": owner, "stream_id": stream, "source_thread_id": source}
     if not isinstance(message_id, str) or not message_id:
         raise ValueError("thread_not_found")
@@ -244,7 +250,7 @@ def census(conn, ledger):
         revisions = {source: registry.revision(conn, source, ledger.questions_path) for source in source_ids}
         return _versioned_plan({"eligible": [owner], "aliases": aliases,
                                 "mixed": occurrences, "source_revisions": revisions})
-    inputs, publications, dispatches, revisions = {}, {}, {}, {}
+    inputs, publications, ordinary_publications, dispatches, revisions = {}, {}, {}, {}, {}
     for row in conn.execute(f"""SELECT input_identity,dispatch_id,json_extract(route_json,'$.home_thread_id')
         FROM {tags.ROUTE_TABLE} WHERE stream_id=?
          AND json_extract(route_json,'$.home_thread_id') IS NOT NULL""", (stream,)):
@@ -260,6 +266,8 @@ def census(conn, ledger):
             FROM {tags.PUBLICATION_TABLE} WHERE stream_id=?""", (stream,)):
             target, members = _publication_members(row)
             if target not in sources and row["dispatch_id"] not in dispatches and not any(key in inputs for key in members):
+                if target:
+                    ordinary_publications[row["publication_key"]] = target
                 continue
             if target not in sources or any(inputs.get(key) != target for key in members):
                 raise ValueError(AMBIGUOUS)
@@ -281,7 +289,8 @@ def census(conn, ledger):
             if origin == stream and (kind == "operator_message" and inputs.get(key) in relatives
                                      or kind == "publication" and publications.get(key) in relatives):
                 continue
-            if not _ordinary_occurrence(conn, kind, origin, key):
+            verified_ordinary_post = origin == stream and kind == "publication" and ordinary_publications.get(key) in relatives
+            if not verified_ordinary_post and not _ordinary_occurrence(conn, kind, origin, key):
                 raise ValueError(AMBIGUOUS)
             ordinary = True
         if conn.execute(f"SELECT 1 FROM {tags.ROUTE_TABLE} WHERE stream_id=? LIMIT 1",

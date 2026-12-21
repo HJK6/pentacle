@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { initialPentacleStreamState, selectSessionDetail, type PentacleEvent, type PentacleStreamState } from '../src/index.ts';
+import { applyFetchedStreamEvents, applyPentacleEvent, initialPentacleStreamState, selectSessionDetail,
+  type PentacleEvent, type PentacleStreamState } from '../src/index.ts';
 
 const stream = 'fixture:assistant';
 const stamp = '2026-12-01T12:00:00.000Z';
@@ -23,20 +24,22 @@ const history = [
     raw: { ...provenance, response_state: 'final', reply_to_message_ids: ['input-a', 'input-b'] } }),
 ];
 
-function rows(shared: boolean) {
-  const value: PentacleStreamState = {
+function seed(shared: boolean, events: PentacleEvent[] = history): PentacleStreamState {
+  return {
     ...initialPentacleStreamState,
     sessions: [{ stream_id: stream, host: 'fixture', provider: 'composite', session_name: 'assistant',
       session_kind: 'assistant_composite', capabilities: { shared_home_history_v1: shared },
       last_event_at: stamp, last_text: '', last_kind: '', draft: '', pending: false, working: false, online: true }],
-    events: history,
+    events,
   };
+}
+function rows(value: PentacleStreamState) {
   return selectSessionDetail(value, stream, { visibleCount: 'all', emitRenderTelemetry: false })!.transcriptItems;
 }
 
 test('shared assistant history keeps stream order and frozen reply members', () => {
-  const current = rows(true);
-  const previous = rows(false);
+  const current = rows(seed(true));
+  const previous = rows(seed(false));
   assert.deepEqual(current.map(row => [row.id, row.text]), previous.map(row => [row.id, row.text]));
   assert.ok(previous.every(row => row.assistantPublication === undefined));
   assert.equal(current.find(row => row.messageId === 'publication:ack')?.assistantPublication?.responseState, 'acknowledged');
@@ -49,4 +52,13 @@ test('shared assistant history keeps stream order and frozen reply members', () 
   assert.equal(batch?.actorStreamId, 'fixture:original-producer');
   assert.equal(batch?.responseState, 'final');
   assert.deepEqual(batch?.replyToMessageIds, ['input-a', 'input-b']);
+});
+
+test('history and live overlap keep one row per original publication at equal timestamps', () => {
+  const live = history.slice(-2).reduce((state, item) => applyPentacleEvent(state, item), seed(true, []));
+  const merged = applyFetchedStreamEvents(live, history, { requestedStreamId: stream });
+  const current = rows(merged);
+  assert.deepEqual(current.map(row => row.messageId), rows(seed(true)).map(row => row.messageId));
+  const final = current.find(row => row.messageId === 'publication:batch');
+  assert.deepEqual(final?.assistantPublication?.replyToMessageIds, ['input-a', 'input-b']);
 });

@@ -1246,7 +1246,7 @@ function showAssistant() {
 async function openProtectedThreadLink(session) {
   const threadId = pendingThreadLink;
   pendingThreadLink = null;
-  const messageId = new URLSearchParams(location.search).get('message');
+  let messageId = new URLSearchParams(location.search).get('message');
   try {
     const scope = await cc.threadScopeGet?.();
     if (!scope) return;
@@ -1256,6 +1256,7 @@ async function openProtectedThreadLink(session) {
         || assistantSession()?.stream_id !== session.stream_id
         || resolved?.type !== 'thread_ledger.assistant.home.resolve.ok' || resolved.source_thread_id !== threadId
         || resolved.stream_id !== session.stream_id || messageId && resolved.message_id !== messageId) return;
+    if (!messageId && typeof resolved.message_id === 'string') messageId = resolved.message_id;
     showAssistant();
     if (!messageId) return;
     const pane = paneFor(assistantInner);

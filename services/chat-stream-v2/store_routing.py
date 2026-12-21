@@ -2329,8 +2329,10 @@ class _RoutingStoreMixin:
                     original_receipt = None
                     if direct_primary and (home_thread := prior_payload.get("home_thread_id")):
                         import thread_home
+                        import thread_tags
 
-                        if thread_home.input_owner(conn, stream_id, record["input_identity"], home_thread):
+                        if (thread_tags.setting(conn, thread_tags.PROTECTED_HOME) != "off"
+                                and thread_home.input_owner(conn, stream_id, record["input_identity"], home_thread)):
                             original_receipt = thread_home.original_receipt(conn, stream_id, record["input_identity"])
                             if not original_receipt:
                                 raise ValueError("assistant_home_receipt_unverified")

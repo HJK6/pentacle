@@ -95,10 +95,17 @@ def test_bart_protected_home(tmp_path, monkeypatch, mobile_first, enforce):
             async with seat(h, SEAT_A) as desk:
                 wrong = await desk("assistant.publish", **dict(answer, reply_to_message_id="first"))
                 assert wrong.get("error_code") == "assistant_publish_reply_unverified", wrong
-                note = await desk("assistant.publish", request_id="unrelated", composite_stream_id=COMPOSITE_CHAT,
-                                  publish_kind="prose", message="Separate update", tags=["thread:" + identity],
-                                  note_type="result", ref="message:" + key)
+                post = dict(request_id="unrelated", composite_stream_id=COMPOSITE_CHAT,
+                            publish_kind="prose", message="Separate update", tags=["thread:" + identity],
+                            note_type="result", ref="message:" + key)
+                note = await desk("assistant.publish", **post)
                 assert note.get("event_id"), note
+                retry_note = await desk("assistant.publish", **post)
+                assert retry_note["duplicate"] and retry_note["event_id"] == note["event_id"]
+                destination = await h.store.submit(lambda conn: conn.execute(
+                    """SELECT json_extract(canonical_payload_json,'$.thread_id')
+                    FROM v2_assistant_composite_publications WHERE event_id=?""", (note["event_id"],)).fetchone()[0])
+                assert destination == identity
                 assert await pending() == [key]
                 if enforce == "on":
                     lookup = await desk("assistant.pending-replies", dispatch_id=dispatch)
@@ -118,6 +125,9 @@ def test_bart_protected_home(tmp_path, monkeypatch, mobile_first, enforce):
                 await enable(h, "off")
                 if mobile_first:
                     await cutoff(h, "off")
+                unavailable_post = await desk("assistant.publish", **dict(post, request_id="proactive-during-rollback"))
+                assert unavailable_post["error_code"] == (
+                    "thread_writer_upgrade_required" if mobile_first else "thread_append_v2_disabled")
                 misplaced = await desk("assistant.publish", **answer, tags=["idea"])
                 assert misplaced.get("error_code") == "thread_writer_upgrade_required", misplaced
                 final = await desk("assistant.publish", **answer)
@@ -133,6 +143,8 @@ def test_bart_protected_home(tmp_path, monkeypatch, mobile_first, enforce):
                 assert original["raw"]["assistant_activity"]["response_state"] == "answered"
                 reply, = [e for e in events if e.get("reply_to_message_id") == key and e["publish_kind"] == "prose"]
                 assert reply["text"] == answer["message"]
+                update, = [e for e in events if e.get("message_id") == "publication:unrelated"]
+                assert update["text"] == post["message"]
                 assert not await pending()
                 assert (await peer.rpc("send", **frame, request_id="first"))["receipt_id"] == saved["receipt_id"]
                 assert calls == [(SEAT_A, key)]
@@ -169,6 +181,11 @@ def test_bart_protected_home(tmp_path, monkeypatch, mobile_first, enforce):
                 assert caps[thread_home.CAPABILITY] and thread_home.SHARED_HISTORY_CAPABILITY not in caps
                 paused = await peer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="off")
                 assert paused["value"] == "paused"
+                async with seat(h, SEAT_A) as desk:
+                    frozen = await desk("assistant.publish", **dict(post, request_id="proactive-during-pause"))
+                    assert frozen["error_code"] == thread_home.PAUSED
+                    retained = await desk("assistant.publish", **post)
+                    assert retained["event_id"] == note["event_id"] and retained["duplicate"]
                 refused = await peer.rpc("send", **dict(frame, msg_id="paused-input", request_id="paused-input"))
                 assert refused["error_code"] == thread_home.PAUSED
                 assert (await peer.rpc("send", **frame, request_id="replay-while-paused"))["receipt_id"] == saved["receipt_id"]
@@ -411,5 +428,58 @@ def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkey
                 assert calls == [(SEAT_A, "opening"), (SEAT_B, "answer-card")]
                 assert await h.queue.drain_once(force=True) == 0
                 assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "earlier-home.db")))
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        await enable(h)
+        await cutoff(h)
+        h.composite.dispatch = _landed
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as peer:
+            common = {"stream_id": COMPOSITE_CHAT, "thread_home_v2": True}
+            original = await peer.rpc("send", **common, msg_id="earlier", message="Earlier exchange")
+            await h.composite._run_worker()
+            route = await input_row(h, "earlier")
+            alias = json.loads(route["route_json"])["home_thread_id"]
+            async with seat(h, SEAT_A) as desk:
+                final = await desk("assistant.publish", request_id="publish:" + route["dispatch_id"],
+                                   composite_stream_id=COMPOSITE_CHAT, dispatch_id=route["dispatch_id"],
+                                   reply_to_message_id="earlier", publish_kind="prose",
+                                   response_state="final", message="Earlier reply", owes="none")
+                assert final.get("event_id"), final
+            current = await peer.rpc("thread_ledger.thread.show", thread_id=alias)
+            finished = await peer.rpc("thread_ledger.thread.finish", thread_id=alias,
+                                      expected_revision=current["revision"], reason="Example exchange complete",
+                                      evidence="publication:publish:" + route["dispatch_id"])
+            assert finished.get("state") == "finished", finished
+            assert (await peer.rpc("send", **common, msg_id="latest", message="Current exchange"))["receipt_id"]
+            latest = await input_row(h, "latest")
+            owner = json.loads(latest["route_json"])["home_thread_id"]
+            assert owner != alias
+            enabled = await peer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="on")
+            assert enabled["value"] == "on"
+            anchored = await peer.rpc("thread_ledger." + thread_home.RESOLVE, thread_id=alias)
+            assert (anchored["thread_id"], anchored["message_id"], anchored["daemon_seq"]) == (
+                owner, "earlier", original["assistant_composite"]["event_id"])
+            first = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, limit=1)
+            second = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, limit=1, after_key=first["next_key"])
+            assert first["entries"] and second["entries"] and first["next_key"] != second["next_key"]
+            assert identify(first) != identify(second)
+            assert (await peer.rpc("thread_ledger.timeline", thread=alias))["error_code"] == "thread_not_found"
+            no_other_scope = await peer.rpc("thread_ledger." + thread_home.RESOLVE, thread_id=alias, message_id="latest")
+            assert no_other_scope["error_code"] == "thread_not_found"
+            stream = await peer.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
+            assert [event["message_id"] for event in stream["events"] if event.get("message_id") == "earlier"] == ["earlier"]
+
+    def identify(page):
+        row, = page["entries"]
+        return row["subject_kind"], row["subject_stream"], row["subject_id"]
 
     _run(tmp_path, journey, front_desk=True)

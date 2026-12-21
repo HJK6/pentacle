@@ -131,6 +131,10 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
     if prior is not None and ("thread_id" not in prior or "published_by" in prior):
         # Legacy receipts and lead-owned keys use the existing publication digest check.
         return None
+    values = targets if isinstance(targets, list) else ()
+    identities = {value[7:] for value in values if isinstance(value, str) and value.startswith("thread:")}
+    protected_destination = (tags.setting(conn, tags.PROTECTED_HOME) != "off"
+                             and any(thread_home.protected(conn, identity) for identity in identities))
     home = None
     if dispatch:
         route = conn.execute("""
@@ -139,12 +143,14 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
             AND actor_stream_id NOT GLOB 'scoped:*' AND NOT coalesce(json_extract(route_json,'$.desk_dispatch'),0)
             """, (stream, dispatch)).fetchone()
         if not route:
+            if protected_destination:
+                raise ValueError("thread_writer_upgrade_required")
             return None
         home = route[0]
     if not home and prior is None and tags.setting(conn, tags.LEGACY_CUTOFF) != "on":
+        if protected_destination:
+            raise ValueError("thread_writer_upgrade_required")
         return None
-    values = targets if isinstance(targets, list) else ()
-    identities = {value[7:] for value in values if isinstance(value, str) and value.startswith("thread:")}
     if home:
         # An accepted home request keeps its destination even after rollback.
         if targets is not None and identities != {home}:
