@@ -31,10 +31,10 @@ test('opens only the selected thread and keeps unsent drafts with that thread', 
   find(root, n => n.attributes['aria-label'] === 'Open First thread').fire('click');
   assert.ok(text(root, 'First input')); assert.ok(text(root, 'First reply')); assert.equal(text(root, 'Second reply'), undefined);
   let draft = find(root, n => n.tagName === 'textarea'); draft.value = 'private draft'; draft.fire('input');
-  text(root, '‹').fire('click');
+  find(root, n => n.attributes['aria-label'] === 'Switch thread').fire('click');
   find(root, n => n.attributes['aria-label'] === 'Open Second thread').fire('click');
   assert.equal(find(root, n => n.tagName === 'textarea').value, ''); assert.equal(text(root, 'First reply'), undefined);
-  text(root, '‹').fire('click');
+  find(root, n => n.attributes['aria-label'] === 'Switch thread').fire('click');
   find(root, n => n.attributes['aria-label'] === 'Open First thread').fire('click');
   draft = find(root, n => n.tagName === 'textarea'); assert.equal(draft.value, 'private draft');
   assert.ok(text(root, 'Sending is unavailable.'));

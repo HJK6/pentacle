@@ -6,6 +6,7 @@ import json
 from retention import history_query
 import thread_composite as composite
 import thread_direct
+import thread_home
 import thread_lifecycle as lifecycle
 import thread_registry as registry
 import thread_tags as tags
@@ -107,6 +108,8 @@ def home_group(conn, ledger, stream, actor, key):
         raise ValueError("thread_writer_upgrade_required")
     if tags.setting(conn, tags.APPEND_V2) != "on":
         raise ValueError("thread_append_v2_disabled")
+    if tags.setting(conn, tags.PROTECTED_HOME) != "off":
+        return thread_home.admit(conn, ledger, stream, actor, key)
     # Only the daemon's prior admission identifies the group. A title grants no authority.
     previous = conn.execute("""SELECT json_extract(route_json,'$.home_thread_id')
         FROM v2_assistant_composite_routes WHERE stream_id=?
@@ -128,6 +131,10 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
     if prior is not None and ("thread_id" not in prior or "published_by" in prior):
         # Legacy receipts and lead-owned keys use the existing publication digest check.
         return None
+    values = targets if isinstance(targets, list) else ()
+    identities = {value[7:] for value in values if isinstance(value, str) and value.startswith("thread:")}
+    protected_destination = (tags.setting(conn, tags.PROTECTED_HOME) != "off"
+                             and any(thread_home.protected(conn, identity) for identity in identities))
     home = None
     if dispatch:
         route = conn.execute("""
@@ -136,12 +143,14 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
             AND actor_stream_id NOT GLOB 'scoped:*' AND NOT coalesce(json_extract(route_json,'$.desk_dispatch'),0)
             """, (stream, dispatch)).fetchone()
         if not route:
+            if protected_destination:
+                raise ValueError("thread_writer_upgrade_required")
             return None
         home = route[0]
     if not home and prior is None and tags.setting(conn, tags.LEGACY_CUTOFF) != "on":
+        if protected_destination:
+            raise ValueError("thread_writer_upgrade_required")
         return None
-    values = targets if isinstance(targets, list) else ()
-    identities = {value[7:] for value in values if isinstance(value, str) and value.startswith("thread:")}
     if home:
         # An accepted home request keeps its destination even after rollback.
         if targets is not None and identities != {home}:
@@ -155,8 +164,14 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
     current = conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
     if not current:
         raise ValueError("thread_writer_upgrade_required")
-    composite._sources(conn, ledger, identity)
+    protected = thread_home.protected(conn, identity)
+    composite._sources(conn, ledger, identity, allow_home=protected)
     if prior is None:
+        if protected:
+            if not thread_home.publication_home(conn, stream, identity, reply_to_ids=members if dispatch else ()):
+                raise ValueError("thread_writer_upgrade_required")
+            if not dispatch and tags.setting(conn, tags.PROTECTED_HOME) != "on":
+                raise ValueError(thread_home.PAUSED)
         if dispatch:
             # Only settle the already mapped group, even while fresh admission is paused.
             for member in members:

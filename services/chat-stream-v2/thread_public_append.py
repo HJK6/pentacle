@@ -213,7 +213,7 @@ def record_public_open(conn, stream, identity, actor, generation):
                  (identity, stream, actor, generation, row[0]["sequence"]))
 
 
-def ordinary_sources(conn, ledger, identity):
+def ordinary_sources(conn, ledger, identity, *, allow_home=False):
     """Require an immutable positive origin for every linked thread source."""
     if ledger.composite is None or not ledger.composite_stream:
         raise ValueError("thread_public_append_audience_unavailable")
@@ -233,8 +233,10 @@ def ordinary_sources(conn, ledger, identity):
                 or thread_direct.audience(conn, source) is not None):
             raise ValueError("thread_public_append_unauthorized")
         if origin is None:
+            from thread_home import reviewed_open
             from thread_start import proven
-            if not proven(conn, ledger, source, row["request_id"], openings[0]):
+            reviewed_home = allow_home and reviewed_open(conn, ledger.composite_stream, source, openings[0])
+            if not reviewed_home and not proven(conn, ledger, source, row["request_id"], openings[0]):
                 raise ValueError("thread_public_append_unauthorized")
         elif (not origin["actor"] or not origin["actor_generation"]
               or (origin["stream_id"], origin["actor"], origin["actor_generation"], origin["opening_sequence"])
@@ -333,8 +335,14 @@ def _definitely_not_started(conn, reservation, receipts, *, composite_route=None
         return False
 
 
-def _public_sources(conn, ledger, identity, is_standing):
-    sources = ordinary_sources(conn, ledger, identity)
+def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False):
+    if not allow_home:
+        from thread_home import require_ordinary
+
+        require_ordinary(conn, identity)
+    sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home)
+    if not allow_home:
+        require_ordinary(conn, *sources)
     if is_standing is not None:
         for source in sources:
             try:

@@ -2,11 +2,14 @@
 
 const {
   QUESTION_SNOOZE_PRESETS,
+  questionLaterDraft,
   questionLaterMessage,
   questionSnoozeSupported,
 } = require('../../pentacle-chat-core/src/services/questionSnooze.ts');
 
-function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage, laterMessageState, redraw, onSnoozed, isBusy = () => false, now = () => Date.now() }) {
+function createQuestionLater({ document, cc, threadHome = () => false, openThreads,
+  protectedHome = () => false, openHomeDiscussion,
+  sendLaterMessage, retryLaterMessage, laterMessageState, redraw, onSnoozed, isBusy = () => false, now = () => Date.now() }) {
   const states = new Map();
 
   function stateFor(id) {
@@ -53,7 +56,7 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
   }
 
   function send(item, state) {
-    if (state.sending || !state.draft.trim()) return;
+    if (threadHome() || state.sending || !state.draft.trim()) return;
     if (state.sendId && !canRetry(laterMessageState?.(state.sendId))) return;
     state.error = '';
     try {
@@ -74,6 +77,14 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
   function mount(form, actions, item, isLater) {
     if (!item.id || !questionSnoozeSupported(item.notification?.question) || typeof cc.promptSnooze !== 'function') return;
     const state = stateFor(item.id);
+    const home = protectedHome() && item.notification?.question?.assistant_home === true;
+    const openDiscussion = () => {
+      if (state.sendId) return;
+      state.mode = null;
+      openHomeDiscussion?.(questionLaterDraft(item.id, state.draft));
+      state.draft = '';
+      redraw();
+    };
     // A secret entry card keeps the presets but not "Something else", whose typed words go to the front desk.
     const typedAllowed = item.notification?.question?.card?.subkind !== 'secret';
     if (!typedAllowed && state.mode === 'custom') state.mode = 'presets';
@@ -108,7 +119,12 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
       for (const { label, durationMs } of QUESTION_SNOOZE_PRESETS) {
         setDisabled(button(presets, label, () => { void snooze(item, new Date(Date.now() + durationMs).toISOString()); }), state.sending);
       }
-      if (typedAllowed) setDisabled(button(presets, 'Something else', () => { state.mode = 'custom'; redraw(); }), state.sending);
+      if (typedAllowed) {
+        const choice = home ? button(presets, 'Open Assistant', openDiscussion)
+          : threadHome() ? button(presets, 'Open Threads', openThreads)
+          : button(presets, 'Something else', () => { state.mode = 'custom'; redraw(); });
+        setDisabled(choice, state.sending);
+      }
     } else if (state.mode === 'custom' && sendStatus?.status !== 'sent') {
       const input = document.createElement('textarea');
       input.className = 'next-question-own';
@@ -116,8 +132,13 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
       input.setAttribute('aria-label', input.placeholder);
       input.rows = 2;
       input.value = state.draft;
-      input.readOnly = !!state.sendId;
+      input.readOnly = !!state.sendId || threadHome();
       panel.appendChild(input);
+      if (threadHome()) {
+        if (home) button(panel, 'Open Assistant', openDiscussion);
+        else button(panel, 'Open Threads', openThreads);
+        return;
+      }
       const retry = canRetry(sendStatus);
       const waiting = !!state.sendId && !retry;
       const label = retry || (!state.sendId && error) ? 'Retry' : waiting ? 'Sending…' : 'Send to front desk';

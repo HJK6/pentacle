@@ -440,11 +440,20 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
       return { namespace: result.namespace, connectionGeneration: String(after.epoch) };
     },
     threadList: namespace => threadCall('thread-ledger:list', namespace),
-    threadShow: (namespace, threadId) => threadCall('thread-ledger:show', namespace, threadId),
+    threadShow: (namespace, threadId, protocol) => threadCall('thread-ledger:show', namespace, threadId,
+      ...(protocol === 'composite_v2' ? [protocol] : [])),
     threadTimeline: (namespace, threadId, afterKey) => threadCall('thread-ledger:timeline', namespace, threadId, afterKey),
+    threadHomeResolve: (namespace, threadId, messageId) => threadCall('thread-ledger:homeResolve', namespace, threadId, messageId),
+    threadHomeHistory: (namespace, threadId, afterKey) => threadCall('thread-ledger:homeHistory', namespace, threadId, afterKey),
     threadStatus: (namespace, threadId, originalRequestId, requestId) =>
       threadCall('thread-ledger:status', namespace, threadId, originalRequestId, requestId),
+    threadStatusV2: (namespace, threadId, originalRequestId, requestId) =>
+      threadCall('thread-ledger:statusV2', namespace, threadId, originalRequestId, requestId),
+    threadPending: (namespace, threadId, requestId, afterKey) =>
+      threadCall('thread-ledger:pending', namespace, threadId, requestId, ...(afterKey === undefined ? [] : [afterKey])),
     threadAppend: (namespace, payload) => threadCall('thread-ledger:append', namespace, payload),
+    threadStart: (namespace, payload) => threadCall('thread-ledger:start', namespace, payload),
+    threadStartStatus: (namespace, original, id) => threadCall('thread-ledger:startStatus', namespace, original, id),
     // A secret entry card's values go only here, to the daemon's secret store; the reply names no value.
     secretPut: (args) => call('chat-stream:secret-put', { question_id: args?.question_id, values: args?.values }),
     notificationResolve: (notificationId, actionKind, options) => call('chat-stream:notification-resolve', {

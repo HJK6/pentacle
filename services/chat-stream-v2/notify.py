@@ -635,6 +635,52 @@ class Notify:
             return None
         return await self._db.call("get_agent_question_for_notification", notification_id)
 
+    async def home_question_state(self, stream_id, question_id):
+        ledger = self.thread_ledger
+        if not ledger or not ledger.protected_home or ledger.composite_stream != stream_id:
+            return None
+        await self._await_ready()
+        question = await self._db.call("get_agent_question", question_id)
+        if not _is_assistant_composite_question(question) or not question.get("origin_thread_id"):
+            return None
+        from thread_home import source_belongs
+
+        if await ledger.write(lambda conn: source_belongs(conn, stream_id, question["origin_thread_id"])):
+            return question["state"]
+        return None
+
+    async def recover_home_question(self, stream_id, input_id, question_id):
+        """Reconcile a previously accepted operator action from its durable source."""
+        from thread_home import pending_answer
+
+        ledger = self.thread_ledger
+        if not ledger or not ledger.protected_home or ledger.composite_stream != stream_id:
+            return False
+        await self._await_ready()
+        initial = await self._db.call("get_agent_question", question_id)
+        if not _is_assistant_composite_question(initial):
+            return False
+        async with self._secret_name_held(initial), self._host_transfer_lock:
+            question = await self._db.call("get_agent_question", question_id)
+            if not _is_assistant_composite_question(question):
+                return False
+            body = await ledger.write(lambda conn: pending_answer(conn, ledger, stream_id, input_id, question))
+            if body is None:
+                return False
+            source = {"message_id": input_id, "body": body, "verified": True, "route": "assistant_composite_reply"}
+            if question["state"] == "open":
+                provenance = {"actor_class": "direct_operator", "actor_stream_id": None, "actor_client": None,
+                              "actor_verified": True, "by": "operator"}
+                try:
+                    failed, question, _, _ = await self._apply_answer(
+                        question, {"text": body}, "assistant-question-answer:" + input_id,
+                        provenance, self._prompt_error, proxy_source=source, recovering_home_answer=True)
+                except (InvalidNotification, NotificationResolutionConflict, NotificationNotFound):
+                    return False
+                if failed:
+                    return False
+            return (question.get("answer") or {}).get("source") == source
+
     async def _private_question_allowed(self, question, auth, *, allow_lead=True, admitting=False):
         from thread_direct import native_access, reserved_name
         if (question or {}).get("origin_thread_id"):
@@ -703,7 +749,16 @@ class Notify:
             if reserved_name(producer):
                 client_record["_thread_direct_audience"] = (await self.thread_ledger.write(
                     lambda conn: audience(conn, membership(conn, producer))) if self.thread_ledger else None)
-            if producer and producer == await self._bound_assistant_stream_id():
+            origin = question.get("origin_thread_id")
+            home = False
+            if origin and self.thread_ledger and self.thread_ledger.protected_home:
+                from thread_home import source_belongs
+
+                home = await self.thread_ledger.write(
+                    lambda conn: source_belongs(conn, self.thread_ledger.composite_stream, origin))
+            if home:
+                client_record["question"]["assistant_home"] = True
+            if home or producer and producer == await self._bound_assistant_stream_id():
                 client_record["surfaced_to_stream_id"] = self._assistant_stream_id
         return client_record
 
@@ -1157,7 +1212,9 @@ class Notify:
                 # Ask admission cannot slip behind a handoff's transfer/close.
                 producer = str((msg.get("envelope") or {}).get("producer_stream_id") or "") if isinstance(msg.get("envelope"), dict) else ""
                 lock = getattr(self._sessions, "_lifecycle_lock", None)
-                async with lock(*self._sessions.split(producer)) if callable(lock) and ":" in producer else nullcontext():
+                lifecycle = lock(*self._sessions.split(producer)) if callable(lock) and ":" in producer else nullcontext()
+                fence = thread_assets.admission_fence(self.thread_ledger) if "thread_id" in msg else nullcontext()
+                async with fence, lifecycle:
                     return await self._prompt_ask(msg, request_id)
             if verb == "prompt.status":
                 qid = str(msg.get("question_id") or "")
@@ -1249,7 +1306,7 @@ class Notify:
         from thread_direct import reserved_name
         private = reserved_name(producer)
         if "thread_id" in msg:
-            if (private or goal_question or assistant_proxy or _is_secret_envelope(envelope)
+            if (private or goal_question or _is_secret_envelope(envelope)
                     or self._sessions is None):
                 return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
         if private and not await self._private_question_allowed({"producer_stream_id": producer}, auth, admitting=True):
@@ -1315,13 +1372,20 @@ class Notify:
         if "thread_id" in msg:
             if generation != auth.get("session_generation"):
                 return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
+            if assistant_proxy:
+                from thread_home import source_belongs
+
+                ledger = self.thread_ledger
+                if not ledger or not ledger.protected_home or not await ledger.write(
+                        lambda conn: source_belongs(conn, ledger.composite_stream, msg["thread_id"])):
+                    return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
             report = _card_report(envelope)
             if report and msg["thread_id"] == "new":
                 raise ValueError("report_thread_mismatch")
             frozen["origin_thread_id"], _ = await thread_assets.admit(
                 self.thread_ledger, msg["thread_id"], auth, producer,
                 kind="report" if report else "question", key=report["asset_id"] if report else question_id,
-                title=envelope["title"])
+                title=envelope["title"], question_key=question_id)
         if goal_question:
             async with self._goal_question_input:
                 if not await self._is_bound_front_desk(auth):
@@ -1486,7 +1550,7 @@ class Notify:
             await self._queue_superseded_notice(question, asset_id, revision)
         return cleared
 
-    def _report_guard(self, question):
+    def _report_guard(self, question, *, recovering_home_answer=False):
         report = _card_report((question or {}).get("envelope"))
         guard = getattr(self.report_assets, "answer_guard", None)
         if not report or guard is None:
@@ -1494,23 +1558,48 @@ class Notify:
 
         def check(answer):
             if answer.get("selections") or answer.get("custom_text") != QUESTION_SKIP_TEXT:
-                guard(report)
+                # Only a recovered direct USER with proof in the canonical home
+                # can proceed past a later saved Submit for this same question.
+                # Its committed answer causes that receipt to become superseded.
+                if recovering_home_answer:
+                    guard(report, accepted_home_question=question["question_id"])
+                else:
+                    guard(report)
         return check
 
     async def _resume_pending(self, exc):
         pending = exc.fields.get("pending")
-        if pending:
+        if pending and not pending.get("home_answer_actor"):
             try:
                 await self.report_assets._deliver_submit(pending)
             except Exception as failure:
                 # The older answer is still refused with report_unsent_pending.
                 log.warning("report Submit still pending after answer guard: %s", type(failure).__name__)
 
-    async def check_report_submit(self, msg, question):
+    async def home_report_submit_actor(self, question, auth):
+        if not _is_assistant_composite_question(question) or not question.get("origin_thread_id"):
+            return None
+        ledger = self.thread_ledger
+        if not ledger or not ledger.protected_home or not auth.get("credential_id"):
+            return None
+        from thread_home import source_belongs
+        from thread_record import operator
+
+        stream = ledger.composite_stream
+        if not await ledger.write(lambda conn: source_belongs(conn, stream, question["origin_thread_id"])):
+            return None
+        try:
+            return operator(ledger, auth)
+        except ValueError:
+            return None
+
+    async def check_report_submit(self, msg, question, *, home_answer_actor=None):
         # Reuse the actual answer route all the way through validation, including
         # its generation and source checks. No wire value can request a dry run.
         probe = dict(type="prompt.answer", question_id=question["question_id"],
                      selections=["accept"], _auth_context=msg["_auth_context"])
+        if home_answer_actor:
+            probe["_auth_context"] = {**probe["_auth_context"], "assistant_composite_question_answer_proxy": True}
         if "source_message_id" in msg:
             probe["source_message_id"] = msg["source_message_id"]
         bound = question.get("origin_thread_id")
@@ -1603,6 +1692,8 @@ class Notify:
         question = await self._db.call("get_agent_question", receipt["question_id"])
         if not question or question["notification_id"] != receipt["notification_id"]:
             return "superseded"
+        if receipt.get("home_answer_actor"):
+            return await self._deliver_home_report_submit(receipt, question)
         if question["state"] == "open" and not await self._report_stale(question):
             count = receipt["unresolved"]
             text = ("1 comment" if count == 1 else f"{count} comments") if count else None
@@ -1620,6 +1711,65 @@ class Notify:
         if receipt.get("origin_thread_id") and stored["resolution"].get("delivery_status") != "delivered":
             return "pending"
         return "delivered"
+
+    async def _deliver_home_report_submit(self, receipt, question):
+        ledger = self.thread_ledger
+        if not ledger or not ledger.protected_home or not _is_assistant_composite_question(question):
+            return "pending"
+        result = receipt["result"]
+        report = await self.report_assets.report_row(receipt["stream_id"], receipt["asset_id"])
+        card = _card_report(question["envelope"])
+        origin = receipt["origin_thread_id"]
+        if (not self.report_assets.same_publication(report, receipt) or not card
+                or question.get("origin_thread_id") != origin
+                or any(question.get(key) != receipt[key] for key in ("producer_stream_id", "producer_session_generation"))
+                or any(card.get(key) != report[key] for key in ("stream_id", "asset_id", "revision"))):
+            return "superseded"
+        from thread_home import _owner, source_belongs
+
+        composite, stream = ledger.composite, ledger.composite_stream
+        home = await ledger.write(lambda conn: _owner(conn, stream) if source_belongs(conn, stream, origin) else None)
+        if not home:
+            return "pending"
+        proof = {"thread_id": home, "submit_id": result["submit_id"], "asset_stream_id": receipt["stream_id"],
+                 "asset_id": receipt["asset_id"], "revision": result["revision"], "question_id": question["question_id"]}
+        input_id = "report-submit-" + hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
+        body = "Accepted the report." if result["outcome"] == "accept" else "Submitted report feedback."
+        source = {"message_id": input_id, "body": body, "verified": True, "route": "assistant_composite_reply",
+                  "report_submit_id": proof["submit_id"], "report_revision": proof["revision"]}
+        if question["state"] == "open":
+            try:
+                await composite.accept_input({"msg_id": input_id, "message": body,
+                                              "reply_to_question_id": question["question_id"], "thread_home_v2": True},
+                                             operator_principal=receipt["home_answer_actor"], home_report=proof)
+            except ValueError as exc:
+                if str(exc) in {"assistant_home_report_pending", "thread_append_v2_disabled", "assistant_direct_binding_invalid",
+                                "assistant_home_question_settled", "assistant_home_question_answer_pending"}:
+                    return "pending"
+                raise
+        async with self._wait_question_input:
+            current = await self._db.call("get_agent_question", question["question_id"])
+            if not current:
+                return "superseded"
+            if current["state"] == "open":
+                count = receipt["unresolved"]
+                text = ("1 comment" if count == 1 else f"{count} comments") if count else None
+                try:
+                    current, _, _ = await self._answer_choice(
+                        current, value=None, selections=[result["outcome"]], custom_text=text, note=None,
+                        actor_provenance=_actor_provenance({"_auth_context": {"operator_authenticated": True}}),
+                        answer_source=source, submit_id=proof["submit_id"])
+                except (NotificationResolutionConflict, NotificationTerminalState):
+                    return "pending"
+            if (current.get("answer") or {}).get("source") != source:
+                return "superseded"
+        await composite.store.complete_assistant_home_question(stream_id=stream, input_identity=input_id,
+                                                                question_id=question["question_id"])
+        route = await composite.store.get_assistant_composite_route(stream_id=stream, input_identity=input_id)
+        if route and route.get("delivery_state") == "landed":
+            return "delivered"
+        composite.wake_route_worker()
+        return "pending"
 
     async def _queue_superseded_notice(self, question: dict, asset_id: str, revision: int) -> None:
         producer = _nullable_text(question.get("producer_stream_id"))
@@ -1711,6 +1861,7 @@ class Notify:
             ) != self._prompt_notice_material(retried, actions):
                 return self._prompt_error(request_id, "prompt_question_replay_conflict",
                                           question_id=question_id)
+            await thread_assets.finish_admission(self.thread_ledger, existing, "question")
             client_notification = await self._serialize(existing_notification)
             return {
                 "type": "prompt.ask.ok", "request_id": request_id, "ok": True,
@@ -1732,6 +1883,7 @@ class Notify:
                 "create_agent_question", envelope=envelope, actions=actions,
                 severity=frozen["severity"], origin_thread_id=frozen.get("origin_thread_id"),
             )
+        await thread_assets.finish_admission(self.thread_ledger, question, "question")
         notification = await self._db.call("get_notification", str(question.get("notification_id") or ""))
         client_notification = await self._serialize(notification)
         if notification is not None and question.get("state") == "open":
@@ -1859,7 +2011,7 @@ class Notify:
 
     async def _apply_answer(
         self, question: dict, msg: dict, request_id: str, provenance: dict, error: Callable[..., dict],
-        *, proxy_source: dict | None = None, preflight=False,
+        *, proxy_source: dict | None = None, preflight=False, recovering_home_answer=False,
     ) -> tuple[dict | None, dict | None, dict | None, bool]:
         """The one answer implementation beneath prompt.answer and voice_answer.answer.
 
@@ -1897,15 +2049,17 @@ class Notify:
         selections = list(msg["selections"]) if isinstance(msg.get("selections"), list) else None
         try:
             return await self._apply_answer_payload(question, envelope, text, selections, provenance,
-                                                    request_id, error, source, preflight)
+                                                    request_id, error, source, preflight, recovering_home_answer)
         except ReviewError as exc:
-            await self._resume_pending(exc)
+            if not preflight:
+                await self._resume_pending(exc)
             return error(request_id, str(exc), question_id=qid), None, None, False
         except AnswerSourceReused:
             return error(request_id, "answer_source_reused", question_id=qid,
                          message="that chat message already answered another question"), None, None, False
 
-    async def _apply_answer_payload(self, question, envelope, text, selections, provenance, request_id, error, source, preflight):
+    async def _apply_answer_payload(self, question, envelope, text, selections, provenance, request_id, error, source,
+                                    preflight, recovering_home_answer):
         qid = str(question.get("question_id") or "")
         if str(envelope.get("response_mode") or "") != "free_text":
             # A choice accepts selected values, nonblank text alone, or both.
@@ -1914,7 +2068,7 @@ class Notify:
             question, client, already = await self._answer_choice(
                 question, value=None, selections=selections,
                 custom_text=choice_text, note=None, actor_provenance=provenance, request_id=request_id,
-                answer_source=source, preflight=preflight)
+                answer_source=source, preflight=preflight, recovering_home_answer=recovering_home_answer)
         else:
             if selections:
                 return error(request_id, "prompt_invalid", question_id=qid,
@@ -2324,7 +2478,7 @@ class Notify:
         return await self._db.call("get_agent_question", qid), client, replayed
 
     async def _answer_choice(self, question, *, value, selections, custom_text, note, actor_provenance, request_id="",
-                             answer_source=None, preflight=False, submit_id=None):
+                             answer_source=None, preflight=False, submit_id=None, recovering_home_answer=False):
         if value is not None and selections is not None:
             raise InvalidNotification("value cannot be combined with selections")
         if value is not None:
@@ -2361,10 +2515,11 @@ class Notify:
         action_kind = str(action.get("kind") or "") if action is not None else "resolved"
         choice = (bool(action["choice"]) if action is not None and action_kind == "yes_no"
                   and isinstance(action.get("choice"), bool) else None)
-        guard = self._report_guard(question)
+        guard = self._report_guard(question, recovering_home_answer=recovering_home_answer)
         if submit_id is not None:
             guard = None
-            owner["report_submit_id"] = submit_id
+            if owner is not None:
+                owner["report_submit_id"] = submit_id
         try:
             record = await self._db.call(
                 "resolve_notification", nid, action_kind=action_kind, by=actor_provenance["by"],

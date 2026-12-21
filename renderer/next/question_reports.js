@@ -170,7 +170,10 @@ function createQuestionReports({ cc, doc, seat, buildId, authorName, onChange })
         entry.writeError = Object.hasOwn(refusals, code) ? refusals[code] : 'The review could not be saved. Try again.';
         result = null;
       }
-      if (result && method !== 'assetReviewSubmit') entry.submit = null;
+      if (result && method !== 'assetReviewSubmit') {
+        entry.submit = null;
+        if (entry.receipt?.delivery_status === 'pending') entry.receipt = null;
+      }
       if (!entry.closed && (!result?.outcome || result.outcome === 'partial')) await load(entry);
       return result;
     }).finally(() => {
@@ -262,8 +265,9 @@ function createQuestionReports({ cc, doc, seat, buildId, authorName, onChange })
       }
       const result = await write(entry, 'assetReviewSubmit', entry.submit);
       if (result) {
-        entry.submit = null;
-        if (result.outcome === 'partial') entry.receipt = result;
+        if (result.delivery_status !== 'pending') entry.submit = null;
+        entry.receipt = result.outcome === 'partial' || (result.delivery_status && result.delivery_status !== 'delivered')
+          ? result : null;
         onChange();
       }
       return result;

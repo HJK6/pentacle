@@ -1197,13 +1197,14 @@ const chatCoreBundle = require('esbuild').buildSync({
   bundle: true, format: 'iife', platform: 'browser', write: false,
 }).outputFiles[0].text;
 
-async function openCustomLater(t, sendBridge) {
+async function openCustomLater(t, sendBridge, protectedHome = false) {
   const attempts = [];
   const streamId = 'fixture:front-desk';
   const question = {
     question_id: 'later-question', title: 'Which option?', body: 'Review the fixture.',
     producer_stream_id: 'fixture:asker', spec_id: null, state: 'open', snoozed_until: null,
     response_mode: 'single_choice', options: [{ label: 'Approve', value: 'yes' }],
+    ...(protectedHome ? { assistant_home: true } : {}),
   };
   const snooze = t.mock.fn(async () => ({ ok: true }));
   let frames;
@@ -1221,7 +1222,8 @@ async function openCustomLater(t, sendBridge) {
     onChatStreamFrame(listener) { frames = listener; },
     getChatStreamState: async () => ({
       connected: true,
-      sessions: [{ stream_id: streamId, host: 'fixture', provider: 'composite', session_kind: 'assistant_composite' }],
+      sessions: [{ stream_id: streamId, host: 'fixture', provider: 'composite', session_kind: 'assistant_composite',
+        ...(protectedHome ? { capabilities: { thread_home_v2: true, protected_home_v1: true } } : {}) }],
       events: [],
       notifications: [{
         notification_id: 'later-notice', producer: 'agent_question.v1', title: question.title,
@@ -1237,6 +1239,7 @@ async function openCustomLater(t, sendBridge) {
   const action = label => [...s.window.document.querySelectorAll('.questions-face button')]
     .find(button => button.textContent === label);
   action('Later').click();
+  if (protectedHome) return { s, action, attempts, snooze };
   action('Something else').click();
   const input = s.$('.questions-face .next-question-later textarea');
   input.value = 'After the review';
@@ -1272,6 +1275,18 @@ async function openCustomLater(t, sendBridge) {
   }
   return { action, attempts, echo, frames, assertSent, $: s.$ };
 }
+
+test('Later opens the existing assistant composer for a verified home question', async t => {
+  const { s, action, attempts, snooze } = await openCustomLater(t, null, true);
+  const pane = '[data-pane=assistant]';
+  const input = draft(s, pane, 'Existing draft');
+  assert.ok(action('1 hour'));
+  action('Open Assistant').click();
+  assert.equal(s.$(pane + ' [data-next-message]'), input);
+  assert.equal(input.value, 'Existing draft\n\nDiscuss when to revisit question later-question.');
+  assert.equal(attempts.length, 0);
+  assert.equal(snooze.mock.callCount(), 0);
+});
 
 test('custom Later confirms a correlated assistant USER event after the send row is pruned', async t => {
   const later = await openCustomLater(t);
@@ -1429,4 +1444,72 @@ test('under 600 px the Questions face takes the stage like Lanes and the seat sh
   const reloaded = await openSeatShell(t);
   assert.equal(reloaded.s.$('.lanes-face').hidden, false);
   assert.equal(reloaded.s.$('.questions-face').hidden, true);
+});
+
+test('the assistant keeps the direct composer and draft across the Threads switch', async t => {
+  const s = openShell(t);
+  await flush();
+  const pane = '[data-pane=assistant]';
+  const input = draft(s, pane, 'What is next?');
+  s.rows[0].capabilities = { thread_home_v2: true };
+  s.inventory();
+  await flush();
+  assert.equal(s.$(pane + ' [data-next-message]'), input);
+  s.$(pane + ' [data-next-send]').click();
+  await flush();
+  assert.deepEqual(s.calls.filter(call => call[0] === 'send').map(call => call.slice(1, 3)),
+    [['fixture:assistant', 'What is next?']]);
+});
+
+test('Threads opens a chat pane, sends in its own scope and survives other menus and full screen', async t => {
+  const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
+  const { fakeIndexedDB } = require('./helpers/thread_indexed_db');
+  const sent = [];
+  let disconnect;
+  const s = openShell(t, 1080, null, false, window => {
+    window.indexedDB = fakeIndexedDB();
+    Object.assign(window.cc, {
+      onDisconnect(fn) { disconnect = fn; },
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadList() { return wire.list; },
+      async threadShow() { return wire.show; },
+      async threadTimeline() { return wire.timeline; },
+      async threadAppend(scope, frame) { sent.push(frame); return { ...wire.append, request_id: frame.request_id }; },
+    });
+  });
+  const until = async read => {
+    for (let i = 0; i < 80 && !read(); i++) await flush();
+    assert.ok(read(), String(read));
+  };
+  const rail = s.$('[aria-label=Threads]');
+  rail.click();
+  await until(() => s.$('.popover .threads-row'));
+  s.$('.popover .threads-row').click();
+  await until(() => s.$('.stage .threads-detail [data-next-message]'));
+  assert.ok(rail.querySelector('svg circle'));
+  assert.equal(s.$('.popover').hidden, true);
+  const pane = s.$('.stage .threads-detail').closest('.chat-card');
+  assert.ok(pane.querySelector('.card-head'));
+  assert.ok(pane.querySelector('.thread .thread-inner'));
+  assert.equal(pane.querySelector('.terminal,.status,[aria-label=Delete],[aria-label=Rename]'), null);
+  const input = draft(s, '.threads-detail', 'first\nsecond');
+  input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', shiftKey:true, bubbles:true }));
+  assert.equal(sent.length, 0);
+  s.$('[aria-label=Settings]').click();
+  s.$('.stage').click();
+  pane.querySelector('[aria-label="Full screen"]').click();
+  assert.equal(s.$('.pane').hidden, true);
+  pane.querySelector('[aria-label="Leave full screen"]').click();
+  assert.equal(s.$('.threads-detail [data-next-message]'), input);
+  input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', bubbles:true }));
+  await until(() => sent.length === 1);
+  assert.equal(sent[0].input, 'first\nsecond');
+  assert.equal(sent[0].thread_id, wire.show.thread_id);
+  assert.equal(s.calls.some(([name]) => name === 'send'), false);
+  s.choose('a');
+  assert.equal(s.shown().length, 2);
+  assert.ok(s.shown().includes(pane));
+  disconnect({ epoch: 1 });
+  assert.equal(s.$('.threads-detail'), null);
+  assert.equal(s.shown().length, 1);
 });

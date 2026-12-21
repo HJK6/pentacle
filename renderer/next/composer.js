@@ -121,10 +121,15 @@ function mountComposer({
   recorder,
   recorderOptions,
   draftOnly = false,
+  submitText,
   placeholder,
 } = {}) {
   if (!host?.ownerDocument) throw new TypeError('Composer host element is required.');
-  if (!chatStore || typeof chatStore.sendTurn !== 'function') throw new TypeError('Shared chat store is required.');
+  // Scoped conversations own submission and receipts. Keep session media and
+  // the generic send bridge out of that path.
+  const scoped = typeof submitText === 'function';
+  const textOnly = draftOnly || scoped;
+  if (!textOnly && (!chatStore || typeof chatStore.sendTurn !== 'function')) throw new TypeError('Shared chat store is required.');
   const document = host.ownerDocument;
   const draftMap = drafts instanceof Map ? drafts : new Map();
   const resolveStreamId = typeof streamId === 'function' ? streamId : () => streamId;
@@ -167,8 +172,9 @@ function mountComposer({
   const micButton = makeButton(document, 'next-composer-mic', 'Record voice message', 'nextMic');
   micButton.innerHTML = '<svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-4 0h8"/></svg>';
   const sendButton = makeButton(document, 'next-composer-send', 'Send message', 'nextSend');
-  sendButton.innerHTML = '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>';
+  sendButton.innerHTML = '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><title>Send</title><path d="M12 19V5M6 11l6-6 6 6"/></svg>';
   sendButton.hidden = true;
+  sendButton.disabled = scoped;
   controls.append(fileInput, attachmentTray, attachButton, input, micButton, sendButton);
 
   const voicePanel = document.createElement('div');
@@ -225,15 +231,15 @@ function mountComposer({
   function updateControls() {
     const hasText = !!input.value.trim();
     const hasAttachments = draft.attachments.length > 0;
-    attachButton.hidden = draftOnly;
-    attachButton.disabled = draftOnly;
-    fileInput.disabled = draftOnly;
+    attachButton.hidden = textOnly;
+    attachButton.disabled = textOnly;
+    fileInput.disabled = textOnly;
     sendButton.hidden = draftOnly || !(hasText || hasAttachments);
-    micButton.hidden = draftOnly || hasText || hasAttachments;
-    micButton.disabled = draftOnly || voicePhase === 'starting' || voicePhase === 'stopping'
+    micButton.hidden = textOnly || hasText || hasAttachments;
+    micButton.disabled = textOnly || voicePhase === 'starting' || voicePhase === 'stopping'
       || voicePhase === 'sending' || voicePhase === 'cancelling'
       || !env.isSecureContext || typeof env.navigator?.mediaDevices?.getUserMedia !== 'function';
-    sendButton.disabled = draftOnly || sendPending;
+    if (!scoped) sendButton.disabled = draftOnly || sendPending;
   }
 
   function setDraftText(value) {
@@ -282,7 +288,7 @@ function mountComposer({
   }
 
   async function addFiles(files) {
-    if (draftOnly) return;
+    if (textOnly) return;
     const selected = Array.from(files || []);
     if (!selected.length) return;
     const generation = ++attachmentGeneration;
@@ -354,7 +360,11 @@ function mountComposer({
   }
 
   async function sendText() {
-    if (draftOnly) return;
+    if (disposed || draftOnly) return;
+    if (scoped) {
+      if (!sendButton.disabled && input.value.trim()) await submitText(input.value);
+      return;
+    }
     const stream = currentStreamId();
     const literal = input.value;
     const attachments = draft.attachments.slice();
@@ -558,7 +568,7 @@ function mountComposer({
   }
 
   async function startVoice() {
-    if (draftOnly) return;
+    if (textOnly) return;
     if (disposed || ['starting', 'recording', 'stopping', 'sending', 'cancelling'].includes(voicePhase)) return;
     if (!env.isSecureContext || typeof env.navigator?.mediaDevices?.getUserMedia !== 'function') {
       setError('Microphone recording is unavailable in this browser.');
@@ -729,7 +739,7 @@ function mountComposer({
   });
   on(form, 'submit', event => { event.preventDefault(); void sendText(); });
   on(sendButton, 'click', () => { void sendText(); });
-  on(attachButton, 'click', () => { if (!draftOnly) fileInput.click(); });
+  on(attachButton, 'click', () => { if (!textOnly) fileInput.click(); });
   on(fileInput, 'change', () => {
     const selected = fileInput.files;
     const generation = ++fileGeneration;

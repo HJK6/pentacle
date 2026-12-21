@@ -7,6 +7,7 @@ import uuid
 from store_assistant_binding import _seat_conn
 from store_work_lanes import fd_backend_conn
 import thread_leads as leads
+import thread_home
 import thread_lifecycle as lifecycle
 import thread_tags as tags
 
@@ -33,6 +34,7 @@ def initialize(conn):
         CHECK((lead_stream_id IS NULL) = (lead_generation IS NULL)),
         CHECK((previous_stream_id IS NULL) = (previous_generation IS NULL)))""")
     lifecycle.initialize(conn)
+    thread_home.initialize(conn)
 
 
 def require_evolution(conn):
@@ -233,7 +235,8 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
         state = args.get("state")
         if state is not None and state not in ("open", "parked", "finished"):
             raise ValueError("thread_state_invalid")
-        rows = [_projection(conn, row, questions_path) for row in conn.execute(CURRENT + " ORDER BY t.rowid DESC", (stream,))
+        rows = [_projection(conn, row, questions_path) for row in conn.execute(
+                    CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.rowid DESC", (stream,))
                 if state is None or row["state"] == state]
         from thread_direct import audience
         rows = [shared_view(row) if audience(conn, row["thread_id"]) not in (None, actor) else row for row in rows]
@@ -257,6 +260,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
         operation = "opened"
     else:
         identity = args.get("thread_id")
+        thread_home.require_ordinary(conn, identity, args.get("survivor_id"))
         current = _show(conn, stream, identity, allow_unregistered=action == "thread.show",
                         questions_path=questions_path)
         from thread_direct import audience

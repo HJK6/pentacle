@@ -146,6 +146,12 @@ export function decodeThreadTimeline(value: unknown): ThreadTimelinePage | null 
   return value as unknown as ThreadTimelinePage;
 }
 
+export function decodeAssistantHomeHistory(value: unknown, source: string, stream: string): ThreadTimelinePage | null {
+  if (!record(value) || value.type !== 'thread_ledger.assistant.home.history.ok'
+    || value.source_thread_id !== source || value.stream_id !== stream) return null;
+  return decodeThreadTimeline({ ...value, type: 'thread_ledger.timeline.ok' });
+}
+
 /** Preview text is explicitly distinguished from a full source body. */
 export function threadEntryBody(entry: ThreadTimelineEntry): { text: string; full: boolean; sourceMissing: boolean } {
   const full = entry.full_text === true && typeof entry.text === 'string';

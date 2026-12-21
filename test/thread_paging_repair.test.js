@@ -59,7 +59,7 @@ test('mounted history retains an up-thread position on append and prepends, and 
 
 test('mounted selection resolves its lane using the current inventory', async t => {
   const f = setup(t); await f.session.loadList(); f.root.querySelector('[aria-label="Open A"]').click(); await flush();
-  assert.equal(f.root.querySelector('.threads-title span').textContent, 'Known lane');
+  assert.equal(f.root.querySelector('.next-chat-model').textContent, 'Known lane');
 });
 
 test('a refresh waits for an in-flight initial page and bridges from it', async () => {

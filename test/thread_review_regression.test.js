@@ -109,7 +109,7 @@ test('review: late superseded A show must not tear down a valid B selection', as
   x.dom.window.document.querySelector('[aria-label="Open B"]').click(); await flush(); await flush();
   releaseA(wire.show); await flush(); await flush();
   assert.equal(x.options.boundary.current().scope, namespace, 'stale A is not an authorization loss');
-  assert.equal(x.dom.window.document.querySelector('.threads-title strong').textContent, 'B');
+  assert.equal(x.dom.window.document.querySelector('.next-chat-title span').textContent, 'B');
 });
 
 test('review: an active thread receives a passive external arrival without a click', async t => {

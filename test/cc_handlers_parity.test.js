@@ -24,7 +24,7 @@ function fullTable() {
   const authority = createThreadScopeAuthority();
   collector.handle('thread-scope:get', authority.get);
   const rpc = createThreadRpc({ client: stubClient, authority });
-  for (const method of ['list', 'show', 'timeline', 'status', 'append']) {
+  for (const method of ['list', 'show', 'timeline', 'homeResolve', 'homeHistory', 'status', 'statusV2', 'pending', 'append', 'start', 'startStatus']) {
     collector.handle(`thread-ledger:${method}`, rpc[method]);
   }
   return collector.table;
@@ -43,8 +43,14 @@ const threadCalls = new Map([
   ['threadList', ['thread-ledger:list', [scope]]],
   ['threadShow', ['thread-ledger:show', [scope, wire.show.thread_id]]],
   ['threadTimeline', ['thread-ledger:timeline', [scope, wire.show.thread_id, null]]],
+  ['threadHomeResolve', ['thread-ledger:homeResolve', [scope, wire.show.thread_id, 'fixture-input']]],
+  ['threadHomeHistory', ['thread-ledger:homeHistory', [scope, wire.show.thread_id, null]]],
   ['threadStatus', ['thread-ledger:status', [scope, wire.show.thread_id, wire.append_request.request_id, 'status-read']]],
+  ['threadStatusV2', ['thread-ledger:statusV2', [scope, wire.show.thread_id, wire.append_request.request_id, 'status-read']]],
+  ['threadPending', ['thread-ledger:pending', [scope, wire.show.thread_id, 'pending-read']]],
   ['threadAppend', ['thread-ledger:append', [scope, wire.append_request]]],
+  ['threadStart', ['thread-ledger:start', [scope, { type: 'thread_ledger.thread.start.v2', request_id: 'first', input: 'Hello' }]]],
+  ['threadStartStatus', ['thread-ledger:startStatus', [scope, 'first', 'check']]],
 ]);
 
 function browserSurface() {
