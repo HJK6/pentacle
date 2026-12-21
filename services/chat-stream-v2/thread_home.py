@@ -50,6 +50,14 @@ def initialize(conn):
         opening_sequence INTEGER NOT NULL REFERENCES v2_thread_events(sequence),
         census_revision TEXT NOT NULL
     )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_home_specialist_writes (
+        kind TEXT NOT NULL CHECK(kind IN ('question','report')),
+        item_id TEXT NOT NULL, publisher TEXT NOT NULL, generation TEXT NOT NULL,
+        thread_id TEXT NOT NULL REFERENCES v2_assistant_home_threads(thread_id),
+        binding_revision INTEGER NOT NULL,
+        committed INTEGER NOT NULL DEFAULT 0 CHECK(committed IN (0,1)),
+        PRIMARY KEY(kind,publisher,item_id)
+    )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_home_occurrences (
         kind TEXT NOT NULL CHECK(kind IN ('operator_message','publication')),
         stream_id TEXT NOT NULL, occurrence_id TEXT NOT NULL,
@@ -317,7 +325,10 @@ def _specialist_inventory(conn, ledger, sources, aliases, external):
     if configured and (not ledger.questions_path or not reports_path):
         raise ValueError(AMBIGUOUS)
     identities = json.dumps(sorted(sources))
-    items = []
+    items = [("reservation", row["item_id"], row["thread_id"], row["kind"], row["publisher"],
+              row["generation"], row["binding_revision"], row["committed"])
+             for row in conn.execute("""SELECT * FROM v2_assistant_home_specialist_writes
+                 WHERE thread_id IN (SELECT value FROM json_each(?)) ORDER BY kind,publisher,item_id""", (identities,))]
     writing = external is not None
     try:
         with ExitStack() as readers:

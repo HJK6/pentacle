@@ -1361,6 +1361,9 @@ class ThreadLedger:
                         except TimeoutError as exc:
                             raise ValueError("thread_review_busy") from exc
                         result = await self.write(mutate, settle_on_cancel=True)
+                elif action == "setting.set" and args.get("name") in {tags.PROTECTED_HOME, tags.ASSET_WRITES}:
+                    async with self.store.front_desk_fence():
+                        result = await self.write(mutate, settle_on_cancel=True)
                 elif not closing:
                     async with lock:
                         result = await self.write(mutate)

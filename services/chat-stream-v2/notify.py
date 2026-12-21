@@ -1212,7 +1212,9 @@ class Notify:
                 # Ask admission cannot slip behind a handoff's transfer/close.
                 producer = str((msg.get("envelope") or {}).get("producer_stream_id") or "") if isinstance(msg.get("envelope"), dict) else ""
                 lock = getattr(self._sessions, "_lifecycle_lock", None)
-                async with lock(*self._sessions.split(producer)) if callable(lock) and ":" in producer else nullcontext():
+                lifecycle = lock(*self._sessions.split(producer)) if callable(lock) and ":" in producer else nullcontext()
+                fence = thread_assets.admission_fence(self.thread_ledger) if "thread_id" in msg else nullcontext()
+                async with fence, lifecycle:
                     return await self._prompt_ask(msg, request_id)
             if verb == "prompt.status":
                 qid = str(msg.get("question_id") or "")
@@ -1383,7 +1385,7 @@ class Notify:
             frozen["origin_thread_id"], _ = await thread_assets.admit(
                 self.thread_ledger, msg["thread_id"], auth, producer,
                 kind="report" if report else "question", key=report["asset_id"] if report else question_id,
-                title=envelope["title"])
+                title=envelope["title"], question_key=question_id)
         if goal_question:
             async with self._goal_question_input:
                 if not await self._is_bound_front_desk(auth):
@@ -1773,6 +1775,7 @@ class Notify:
             ) != self._prompt_notice_material(retried, actions):
                 return self._prompt_error(request_id, "prompt_question_replay_conflict",
                                           question_id=question_id)
+            await thread_assets.finish_admission(self.thread_ledger, existing, "question")
             client_notification = await self._serialize(existing_notification)
             return {
                 "type": "prompt.ask.ok", "request_id": request_id, "ok": True,
@@ -1794,6 +1797,7 @@ class Notify:
                 "create_agent_question", envelope=envelope, actions=actions,
                 severity=frozen["severity"], origin_thread_id=frozen.get("origin_thread_id"),
             )
+        await thread_assets.finish_admission(self.thread_ledger, question, "question")
         notification = await self._db.call("get_notification", str(question.get("notification_id") or ""))
         client_notification = await self._serialize(notification)
         if notification is not None and question.get("state") == "open":

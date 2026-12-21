@@ -1,5 +1,6 @@
 """Public thread ownership for explicitly bound operator questions and reports."""
 
+from contextlib import nullcontext
 import json
 
 import thread_direct
@@ -12,6 +13,30 @@ import thread_work
 from _shared.assets_store import report_work_id
 
 DENIED = "thread_asset_unauthorized"
+
+
+def admission_fence(ledger):
+    # All assistant binding writers share this gate. Acquire it before the
+    # producer lifecycle lock so an authorized specialist commit wins in order.
+    return ledger.store.front_desk_fence() if ledger is not None and ledger.available else nullcontext()
+
+
+async def finish_admission(ledger, record, kind):
+    if not ledger or not record.get("origin_thread_id"):
+        return
+    if kind == "question":
+        key, publisher, generation = (record["question_id"], record["producer_stream_id"],
+                                      record["producer_session_generation"])
+    else:
+        key, publisher, generation = record["asset_id"], record["stream_id"], record["author_generation"]
+
+    def finish(conn):
+        with conn:
+            conn.execute("""UPDATE v2_assistant_home_specialist_writes SET committed=1
+                WHERE kind=? AND item_id=? AND publisher=? AND generation=? AND thread_id=?""",
+                         (kind, key, publisher, generation, record["origin_thread_id"]))
+
+    await ledger.write(finish, settle_on_cancel=True)
 
 
 async def require_legacy_writer(ledger):
@@ -82,7 +107,7 @@ def _one_off(conn, ledger, actor, generation, kind, key, title, origin):
         return result["thread_id"]
 
 
-async def admit(ledger, origin, auth, publisher, *, kind, key, title):
+async def admit(ledger, origin, auth, publisher, *, kind, key, title, question_key=None):
     """Run inside the producer lifecycle lock shared with lead.set/clear."""
     if not ledger or not ledger.available or auth.get("token_verified") is not True:
         raise ValueError(DENIED)
@@ -98,8 +123,20 @@ async def admit(ledger, origin, auth, publisher, *, kind, key, title):
             if (role != "desk" or _handler(conn, ledger, origin) != {"stream_id": actor, "generation": generation}
                     or tags.setting(conn, tags.PROTECTED_HOME) != "on"):
                 raise ValueError(DENIED)
-            # Reserve the rollback boundary before handing the write to the other store.
+            source_kind, source_key = ("question", question_key) if question_key else (kind, key)
+            if not source_key:
+                raise ValueError("thread_asset_id_required")
+            binding = ledger.composite.owed.binding(conn)
+            # Keep the original item and authority across the independent store commit.
             with conn:
+                conn.execute("""INSERT INTO v2_assistant_home_specialist_writes
+                    (kind,item_id,publisher,generation,thread_id,binding_revision) VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(kind,publisher,item_id) DO NOTHING""",
+                             (source_kind, source_key, actor, generation, origin, binding["revision"]))
+                reserved = conn.execute("""SELECT thread_id,generation FROM v2_assistant_home_specialist_writes
+                    WHERE kind=? AND item_id=? AND publisher=?""", (source_kind, source_key, actor)).fetchone()
+                if tuple(reserved) != (origin, generation):
+                    raise ValueError(DENIED)
                 thread_home.mark_used(conn, ledger.composite_stream)
             return origin, generation
         if role == "desk":

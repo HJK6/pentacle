@@ -11,6 +11,7 @@ from store import Store, STREAM_TOKEN_HASH_VERSION
 from smoke.test_connection_logging_socket import _connection
 from store_routing import _open_direct_dispatches_conn
 import thread_home
+import thread_assets
 import thread_tags
 from test_advisor_rule_forward import input_row, operator
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, _run
@@ -391,7 +392,7 @@ def test_home_opening_rolls_back_and_concurrent_first_sends_share_owner(tmp_path
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("interruption", ["before_specialist", "after_specialist", "census"])
+@pytest.mark.parametrize("interruption", ["before_specialist", "after_specialist", "census", "binding"])
 def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkeypatch, interruption):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "home-questions.db")))
@@ -422,6 +423,38 @@ def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkey
                 identity = json.loads((await input_row(h, "opening"))["route_json"])["home_thread_id"]
                 await h.composite._run_worker()
                 auth = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+                if interruption == "binding":
+                    admit = thread_assets.admit
+                    admitted = asyncio.Event()
+                    release = asyncio.Event()
+
+                    async def at_specialist_commit(*args, **kwargs):
+                        result = await admit(*args, **kwargs)
+                        admitted.set()
+                        await release.wait()
+                        return result
+
+                    monkeypatch.setattr(thread_assets, "admit", at_specialist_commit)
+                    ask = {**_ask("binding-fence-question", producer=SEAT_A),
+                           "thread_id": identity, "_auth_context": auth}
+                    publishing = asyncio.create_task(notify.prompt(ask))
+                    try:
+                        await asyncio.wait_for(admitted.wait(), 2)
+                        assert h.store._front_desk_fence_owner is publishing
+                        rebinding = asyncio.create_task(h.move_to_b())
+                        release.set()
+                        created, _ = await asyncio.gather(publishing, rebinding)
+                        assert created["type"] == "prompt.ask.ok", created
+                        question = await notify.prompt({"type": "prompt.status", "question_id": "binding-fence-question",
+                                                        "_auth_context": OPERATOR})
+                        assert question["question"]["author"]["stream_id"] == SEAT_A
+                        assert question["question"]["handler"]["stream_id"] == SEAT_B
+                        assert (await notify.prompt({**ask, "envelope": {**ask["envelope"],
+                                                                       "question_id": "unverified-replay"}}))["error_code"]
+                    finally:
+                        release.set()
+                        await publishing
+                    return
                 standalone = await notify.prompt({**_ask("home-thread-question", producer=SEAT_A),
                                                   "thread_id": identity, "_auth_context": auth})
                 assert standalone["type"] == "prompt.ask.ok", standalone

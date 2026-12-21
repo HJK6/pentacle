@@ -37,6 +37,7 @@ import sqlite3
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -330,7 +331,9 @@ class Assets:
                 if (self._sessions is None or auth.get("token_verified") is not True
                         or not self._stream_session_key(sid or "")):
                     raise ValueError("asset_unauthorized")
-                async with self._sessions._lifecycle_lock(*self._sessions.split(sid)), self._review_lock:
+                ledger = getattr(self.notify, "thread_ledger", None)
+                fence = thread_assets.admission_fence(ledger) if verb == "asset.publish" else nullcontext()
+                async with fence, self._sessions._lifecycle_lock(*self._sessions.split(sid)), self._review_lock:
                     return await self._dispatch_asset(msg, request_id, verb)
             async with self._review_lock:
                 return await self._dispatch_asset(msg, request_id, verb)
@@ -554,6 +557,7 @@ class Assets:
         # Check and write in ONE call on the store's single worker thread, so no
         # other publish can interleave between the ownership check and the write.
         record, unchanged = await self._run(self._publish_checked, producer, principal, fields, msg)
+        await thread_assets.finish_admission(getattr(self.notify, "thread_ledger", None), record, "report")
         if unchanged:
             return {"type": "asset.publish.ok", "request_id": request_id,
                     "asset": record, "unchanged": True}
