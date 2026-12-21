@@ -19,7 +19,8 @@ from test_thread_cutover import cutoff
 from test_thread_direct import close_lead, install_transcript, prepare
 from test_thread_assets import services
 from test_question_contract_d3 import _ask
-from test_report_cards_real_assets import _body
+from test_report_cards_real_assets import _body, _card
+from smoke.test_report_contract import report as report_document
 from test_thread_registry import OPERATOR
 from test_thread_overlap import restart
 from test_thread_record import enable, opened, rpc
@@ -585,5 +586,71 @@ def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tm
     def identify(page):
         row, = page["entries"]
         return row["subject_kind"], row["subject_stream"], row["subject_id"]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_home_report_submit_keeps_one_original_question_action(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PENTACLE_REPORT_SCHEMA_2", "1")
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "home-report.db")))
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        install_transcript(h, monkeypatch)
+        h.ledger.questions_path = str(tmp_path / "notifications.db")
+        await enable(h)
+        await cutoff(h)
+        await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
+        await rpc(h, "setting.set", name=thread_tags.ASSET_WRITES, value="on")
+        calls = []
+
+        async def deliver(route):
+            calls.append((route["route_target"], route["input_identity"]))
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = deliver
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        async with services(h, tmp_path) as (notify, assets), clients(h, tmp_path) as devices:
+            h.server.handlers.update(assets.wire_handlers())
+            async with operator(h, devices[0][1]) as web, operator(h, devices[1][1]) as phone:
+                saved = await web.rpc("send", stream_id=COMPOSITE_CHAT, thread_home_v2=True,
+                                      msg_id="opening", message="Example request")
+                assert saved.get("receipt_id"), saved
+                origin = json.loads((await input_row(h, "opening"))["route_json"])["home_thread_id"]
+                await h.composite._run_worker()
+                auth = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+                published = await assets.asset({"type": "asset.publish", "stream_id": SEAT_A,
+                                                "asset_id": "home-review", "title": "Example review",
+                                                "content_type": "report", "body": json.dumps(report_document("pool")),
+                                                "thread_id": origin, "_auth_context": auth})
+                assert published["type"] == "asset.publish.ok", published
+                card = _card(SEAT_A, 1, asset_id="home-review")
+                question_id = "home-review-card"
+                question = _ask(question_id, producer=SEAT_A, options=card["options"])
+                question["envelope"]["card"] = card["card"]
+                offered = await h.server._assistant_question_operation("question.open", {
+                    "composite_stream_id": COMPOSITE_CHAT, "request_id": "open-review-card", "_auth_context": auth,
+                    "payload": {"thread_id": origin, "envelope": question["envelope"], "actions": question["actions"]},
+                })
+                assert offered["type"] == "prompt.ask.ok", offered
+                await h.move_to_b()
+                target = {"stream_id": SEAT_A, "asset_id": "home-review", "expected_revision": 1}
+                accepted = await web.rpc("asset.section.accept", **target, section_id="pool", accepted=True)
+                assert accepted["type"] == "asset.section.accept.ok", accepted
+                submission = dict(target, question_id=question_id, submit_id="home-review-receipt")
+                submitted = await phone.rpc("asset.review.submit", **submission)
+                assert submitted["type"] == "asset.review.submit.ok", submitted
+                assert submitted["outcome"] == "accept"
+                await h.composite._run_worker()
+                await assets.recover_submits(bound_only=True)
+                retried = await web.rpc("asset.review.submit", **submission)
+                assert retried["submit_id"] == submitted["submit_id"]
+                answer = await notify.prompt({"type": "prompt.status", "question_id": question_id, "_auth_context": OPERATOR})
+                assert answer["question"]["state"] == "answered"
+                source = answer["question"]["answer"]["source"]
+                assert source["report_submit_id"] == submitted["submit_id"]
+                assert calls == [(SEAT_A, "opening"), (SEAT_B, source["message_id"])]
+                assert await h.queue.drain_once(force=True) == 0
 
     _run(tmp_path, journey, front_desk=True)

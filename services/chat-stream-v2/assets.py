@@ -432,6 +432,7 @@ class Assets:
         actor = "operator" if operator else msg["_auth_context"]["stream_id"]
         await self.recover_submits(record)
         question = None
+        home_answer_actor = None
         if operator:
             review.check_revision(record, msg)
             if self.notify:
@@ -443,10 +444,12 @@ class Assets:
         if verb == "asset.review.submit":
             if not isinstance(msg.get("submit_id"), str) or not msg["submit_id"].strip():
                 raise review.ReviewError("asset_invalid", message="submit_id is required")
-            failure = await self.notify.check_report_submit(msg, question)
+            home_answer_actor = await self.notify.home_report_submit_actor(question, msg["_auth_context"])
+            failure = await self.notify.check_report_submit(msg, question, home_answer_actor=home_answer_actor)
             if failure:
                 return self._error(request_id, failure["error_code"], message=failure.get("message", ""))
-        result = await self._call("review_write", record=record, actor=actor, msg=msg, question=question)
+        result = await self._call("review_write", record=record, actor=actor, msg=msg, question=question,
+                                  home_answer_actor=home_answer_actor)
         await self._broadcast_update(record)
         if verb == "asset.review.submit":
             await self._deliver_submit(result)

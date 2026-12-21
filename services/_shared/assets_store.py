@@ -466,7 +466,7 @@ class AssetStore:
             return [r for r in rows if (operator or r["sent_revision"] is not None)
                     and (not unresolved or (r["parent_comment_id"] or r["comment_id"]) not in resolved)]
 
-    def review_write(self, record, actor, msg, question):
+    def review_write(self, record, actor, msg, question, *, home_answer_actor=None):
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             current = self._get_locked(*review.row_key(record))
@@ -480,7 +480,7 @@ class AssetStore:
                 return review.Review(self._conn, current, json.loads(current["body"])).comment(msg, actor, _iso_now())
             state = review.Review(self._conn, current, doc)
             if msg["type"] == "asset.review.submit":
-                return state.submit(msg, question)
+                return state.submit(msg, question, home_answer_actor=home_answer_actor)
             if msg["type"] == "asset.section.accept":
                 result = state.accept(msg.get("section_id"), msg.get("accepted"))
             else:

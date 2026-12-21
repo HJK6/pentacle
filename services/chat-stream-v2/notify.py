@@ -1570,11 +1570,30 @@ class Notify:
                 # The older answer is still refused with report_unsent_pending.
                 log.warning("report Submit still pending after answer guard: %s", type(failure).__name__)
 
-    async def check_report_submit(self, msg, question):
+    async def home_report_submit_actor(self, question, auth):
+        if not _is_assistant_composite_question(question) or not question.get("origin_thread_id"):
+            return None
+        ledger = self.thread_ledger
+        if not ledger or not ledger.protected_home or not auth.get("credential_id"):
+            return None
+        from thread_home import source_belongs
+        from thread_record import operator
+
+        stream = ledger.composite_stream
+        if not await ledger.write(lambda conn: source_belongs(conn, stream, question["origin_thread_id"])):
+            return None
+        try:
+            return operator(ledger, auth)
+        except ValueError:
+            return None
+
+    async def check_report_submit(self, msg, question, *, home_answer_actor=None):
         # Reuse the actual answer route all the way through validation, including
         # its generation and source checks. No wire value can request a dry run.
         probe = dict(type="prompt.answer", question_id=question["question_id"],
                      selections=["accept"], _auth_context=msg["_auth_context"])
+        if home_answer_actor:
+            probe["_auth_context"] = {**probe["_auth_context"], "assistant_composite_question_answer_proxy": True}
         if "source_message_id" in msg:
             probe["source_message_id"] = msg["source_message_id"]
         bound = question.get("origin_thread_id")
@@ -1667,6 +1686,8 @@ class Notify:
         question = await self._db.call("get_agent_question", receipt["question_id"])
         if not question or question["notification_id"] != receipt["notification_id"]:
             return "superseded"
+        if receipt.get("home_answer_actor"):
+            return await self._deliver_home_report_submit(receipt, question)
         if question["state"] == "open" and not await self._report_stale(question):
             count = receipt["unresolved"]
             text = ("1 comment" if count == 1 else f"{count} comments") if count else None
@@ -1684,6 +1705,65 @@ class Notify:
         if receipt.get("origin_thread_id") and stored["resolution"].get("delivery_status") != "delivered":
             return "pending"
         return "delivered"
+
+    async def _deliver_home_report_submit(self, receipt, question):
+        ledger = self.thread_ledger
+        if not ledger or not ledger.protected_home or not _is_assistant_composite_question(question):
+            return "pending"
+        result = receipt["result"]
+        report = await self.report_assets.report_row(receipt["stream_id"], receipt["asset_id"])
+        card = _card_report(question["envelope"])
+        origin = receipt["origin_thread_id"]
+        if (not self.report_assets.same_publication(report, receipt) or not card
+                or question.get("origin_thread_id") != origin
+                or any(question.get(key) != receipt[key] for key in ("producer_stream_id", "producer_session_generation"))
+                or any(card.get(key) != report[key] for key in ("stream_id", "asset_id", "revision"))):
+            return "superseded"
+        from thread_home import _owner, source_belongs
+
+        composite, stream = ledger.composite, ledger.composite_stream
+        home = await ledger.write(lambda conn: _owner(conn, stream) if source_belongs(conn, stream, origin) else None)
+        if not home:
+            return "pending"
+        proof = {"thread_id": home, "submit_id": result["submit_id"], "asset_stream_id": receipt["stream_id"],
+                 "asset_id": receipt["asset_id"], "revision": result["revision"], "question_id": question["question_id"]}
+        input_id = "report-submit-" + hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
+        body = "Accepted the report." if result["outcome"] == "accept" else "Submitted report feedback."
+        source = {"message_id": input_id, "body": body, "verified": True, "route": "assistant_composite_reply",
+                  "report_submit_id": proof["submit_id"], "report_revision": proof["revision"]}
+        if question["state"] == "open":
+            try:
+                await composite.accept_input({"msg_id": input_id, "message": body,
+                                              "reply_to_question_id": question["question_id"], "thread_home_v2": True},
+                                             operator_principal=receipt["home_answer_actor"], home_report=proof)
+            except ValueError as exc:
+                if str(exc) in {"assistant_home_report_pending", "thread_append_v2_disabled", "assistant_direct_binding_invalid",
+                                "assistant_home_question_settled"}:
+                    return "pending"
+                raise
+        async with self._wait_question_input:
+            current = await self._db.call("get_agent_question", question["question_id"])
+            if not current:
+                return "superseded"
+            if current["state"] == "open":
+                count = receipt["unresolved"]
+                text = ("1 comment" if count == 1 else f"{count} comments") if count else None
+                try:
+                    current, _, _ = await self._answer_choice(
+                        current, value=None, selections=[result["outcome"]], custom_text=text, note=None,
+                        actor_provenance=_actor_provenance({"_auth_context": {"operator_authenticated": True}}),
+                        answer_source=source, submit_id=proof["submit_id"])
+                except (NotificationResolutionConflict, NotificationTerminalState):
+                    return "pending"
+            if (current.get("answer") or {}).get("source") != source:
+                return "superseded"
+        await composite.store.complete_assistant_home_question(stream_id=stream, input_identity=input_id,
+                                                                question_id=question["question_id"])
+        route = await composite.store.get_assistant_composite_route(stream_id=stream, input_identity=input_id)
+        if route and route.get("delivery_state") == "landed":
+            return "delivered"
+        composite.wake_route_worker()
+        return "pending"
 
     async def _queue_superseded_notice(self, question: dict, asset_id: str, revision: int) -> None:
         producer = _nullable_text(question.get("producer_stream_id"))
@@ -2430,7 +2510,8 @@ class Notify:
         guard = self._report_guard(question)
         if submit_id is not None:
             guard = None
-            owner["report_submit_id"] = submit_id
+            if owner is not None:
+                owner["report_submit_id"] = submit_id
         try:
             record = await self._db.call(
                 "resolve_notification", nid, action_kind=action_kind, by=actor_provenance["by"],

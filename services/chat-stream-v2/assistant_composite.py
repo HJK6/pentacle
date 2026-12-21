@@ -919,17 +919,19 @@ class AssistantComposite:
         self, msg: dict[str, Any], *, operator_principal: str | None = None,
         scoped_credential_id: str | None = None, desk_dispatch: bool | None = None,
         operator_admission: Callable[[], str | None] | None = None,
+        home_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Accept literal operator input once and wake the routing consumer."""
         async with self._binding_lock:
             return await self._accept_input_locked(msg, operator_principal=operator_principal,
                 scoped_credential_id=scoped_credential_id, desk_dispatch=desk_dispatch,
-                operator_admission=operator_admission)
+                operator_admission=operator_admission, home_report=home_report)
 
     async def _accept_input_locked(
         self, msg: dict[str, Any], *, operator_principal: str | None = None,
         scoped_credential_id: str | None = None, desk_dispatch: bool | None = None,
         operator_admission: Callable[[], str | None] | None = None,
+        home_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not self.enabled:
             raise ValueError("assistant_composite_disabled")
@@ -983,12 +985,12 @@ class AssistantComposite:
         # admitting its USER event; a durable retry returns its old receipt
         # even if the downstream binding has since handed off.
         question_id = _optional_id(msg.get("reply_to_question_id"))
-        home_question = False
+        home_question = home_report is not None
         if existing is None and question_id and self.home_question_state is not None:
             state = await self.home_question_state(self.config.stream_id, question_id)
             if state is not None and state != "open":
                 raise ValueError("assistant_home_question_settled")
-            home_question = state == "open"
+            home_question = home_question or state == "open"
         explicit_target = None if existing is not None else await self._explicit_reply_target({
             "reply_to_message_id": _optional_id(msg.get("reply_to_message_id")),
             "reply_to_question_id": question_id,
@@ -1000,6 +1002,7 @@ class AssistantComposite:
             input_request_id=request_id,
             public_home=self.config.name == primary_assistant_name(),
             home_question_answer=home_question,
+            home_report=home_report,
             home_ledger=self.thread_ledger if msg.get("thread_home_v2") is True else None,
             body=body,
             attachments=attachments,
@@ -1038,7 +1041,8 @@ class AssistantComposite:
                 from ingest import report_broadcast_failure
                 await report_broadcast_failure(self.broadcast, [record["event"]], "assistant_input")
                 raise
-        if question_id and json.loads(record.get("route_json") or "{}").get("home_question_answer_pending"):
+        # A submitted review owns its question resolution and releases its own route.
+        if home_report is None and question_id and json.loads(record.get("route_json") or "{}").get("home_question_answer_pending"):
             if self.question_answer is None:
                 raise ValueError("assistant_question_answer_adapter_unavailable")
             # The question store keys this answer by the accepted USER ID even
@@ -1048,7 +1052,7 @@ class AssistantComposite:
                 await self.store.complete_assistant_home_question(stream_id=self.config.stream_id,
                                                                   input_identity=input_identity, question_id=question_id)
             self._wake_worker()
-        elif not record.get("duplicate"):
+        elif home_report is None and not record.get("duplicate"):
             if explicit_target is not None:
                 if question_id:
                     # The existing durable question row remains the answer

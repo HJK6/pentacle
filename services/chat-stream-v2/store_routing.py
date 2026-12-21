@@ -2175,6 +2175,7 @@ class _RoutingStoreMixin:
         open_thread=None,
         public_home: bool = False,
         home_question_answer: bool = False,
+        home_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Atomically append the visible USER event and its routing receipt.
 
@@ -2202,6 +2203,12 @@ class _RoutingStoreMixin:
         admission_payload = {"admission_mode": "direct_primary"} if direct_primary else {}
         if desk_dispatch:
             admission_payload["desk_dispatch"] = True
+        if home_report is not None:
+            if (operator_admission is not None or not public_home or scoped_credential_id is not None or desk_dispatch
+                    or not direct_primary or not isinstance(actor_stream_id, str) or not actor_stream_id.startswith("operator:")
+                    or reply_to_question_id != home_report["question_id"] or not home_ledger):
+                raise ValueError("assistant_home_report_unverified")
+            admission_payload["home_report_submit"] = home_report
         if voice_meta.get("voice", {}).get("context_v1") is not None:
             admission_payload["input_meta"] = voice_meta
         canonical_attachments = json.dumps(attachments, sort_keys=True, separators=(",", ":"))
@@ -2224,6 +2231,9 @@ class _RoutingStoreMixin:
             raise ValueError("assistant_composite_invalid_stream_id")
 
         def operator_origin():
+            if home_report is not None:
+                # This server-only caller is replaying an already committed report decision.
+                return OPERATOR_ORIGIN
             if operator_admission is None or desk_dispatch:
                 return None
             principal = operator_admission()
@@ -2322,6 +2332,8 @@ class _RoutingStoreMixin:
                         raise ValueError("assistant_input_idempotency_conflict")
                     operator_origin()
                     prior_payload = json.loads(record["route_json"] or "{}")
+                    if prior_payload.get("home_report_submit") != home_report:
+                        raise ValueError("assistant_input_idempotency_conflict")
                     frozen_meta = prior_payload.get("input_meta")
                     if frozen_meta is None:
                         # Legacy/no-context admission cannot acquire later page visits.
@@ -2345,6 +2357,13 @@ class _RoutingStoreMixin:
                     return record
                 if public_home and not scoped_credential_id and not desk_dispatch:
                     import thread_tags
+                    if home_report is not None:
+                        import thread_home
+
+                        if (thread_tags.setting(conn, thread_tags.PROTECTED_HOME) != "on"
+                                or thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) != "on"
+                                or thread_home._owner(conn, stream_id) != home_report["thread_id"]):
+                            raise ValueError("assistant_home_report_pending")
                     if (thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on"
                             or thread_tags.setting(conn, thread_tags.PROTECTED_HOME) != "off"):
                         if not direct_primary or home_ledger is None or not operator_origin():
@@ -2469,6 +2488,7 @@ class _RoutingStoreMixin:
             SELECT input_identity,reply_to_question_id FROM v2_assistant_composite_routes
             WHERE stream_id=? AND routing_state='queued'
               AND json_extract(route_json,'$.home_question_answer_pending')=1
+              AND json_extract(route_json,'$.home_report_submit') IS NULL
             ORDER BY event_id""", (stream_id,))])
 
     async def complete_assistant_home_question(self, *, stream_id: str, input_identity: str, question_id: str) -> None:
