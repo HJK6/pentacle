@@ -97,20 +97,51 @@ def _appendable(conn, current):
         raise ValueError("thread_transition_invalid")
 
 
+def home_group(conn, ledger, stream, actor, key):
+    """File primary input with its existing conversation. The desk binding owns delivery."""
+    if not ledger or ledger.composite_stream != stream or not actor.startswith("operator:"):
+        raise ValueError("thread_writer_upgrade_required")
+    if tags.setting(conn, tags.APPEND_V2) != "on":
+        raise ValueError("thread_append_v2_disabled")
+    # Only the daemon's prior admission identifies the group. A title grants no authority.
+    previous = conn.execute("""SELECT json_extract(route_json,'$.home_thread_id')
+        FROM v2_assistant_composite_routes WHERE stream_id=?
+        AND json_extract(route_json,'$.home_thread_id') IS NOT NULL ORDER BY rowid DESC LIMIT 1""",
+        (stream,)).fetchone()
+    if previous:
+        current = registry.request(conn, stream, "thread.show", {"thread_id": previous[0]}, actor, None)
+        if current["state"] == "open" and not current.get("lead") and not current.get("merged_into"):
+            composite._sources(conn, ledger, previous[0])
+            return previous[0]
+    if conn.execute("SELECT 1 FROM v2_threads WHERE stream_id=? AND request_id=?", (stream, key)).fetchone():
+        raise ValueError(composite.CONFLICT)
+    return registry.request(conn, stream, "thread.open", {"title": "Bart", "request_id": key},
+                            actor, None)["thread_id"]
+
+
 def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
     """Bind the existing desk publication key to one verified public destination."""
-    if prior is not None:
-        if "thread_id" not in prior:
-            return None  # Existing receipts keep their original digest.
-    elif tags.setting(conn, tags.LEGACY_CUTOFF) != "on":
-        return None
-    if dispatch and not conn.execute("""
-            SELECT 1 FROM v2_assistant_composite_routes WHERE stream_id=? AND dispatch_id=?
+    if prior is not None and "thread_id" not in prior:
+        return None  # Existing receipts keep their original digest.
+    home = None
+    if dispatch:
+        route = conn.execute("""
+            SELECT json_extract(route_json,'$.home_thread_id')
+            FROM v2_assistant_composite_routes WHERE stream_id=? AND dispatch_id=?
             AND actor_stream_id NOT GLOB 'scoped:*' AND NOT coalesce(json_extract(route_json,'$.desk_dispatch'),0)
-            """, (stream, dispatch)).fetchone():
+            """, (stream, dispatch)).fetchone()
+        if not route:
+            return None
+        home = route[0]
+    if not home and prior is None and tags.setting(conn, tags.LEGACY_CUTOFF) != "on":
         return None
     values = targets if isinstance(targets, list) else ()
     identities = {value[7:] for value in values if isinstance(value, str) and value.startswith("thread:")}
+    if home:
+        # An accepted home request keeps its destination even after rollback.
+        if targets is not None and identities != {home}:
+            raise ValueError("thread_writer_upgrade_required")
+        identities = {home}
     if len(identities) != 1 or ledger is None or ledger.composite_stream != stream:
         raise ValueError("thread_writer_upgrade_required")
     identity, = identities

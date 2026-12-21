@@ -1430,3 +1430,18 @@ test('under 600 px the Questions face takes the stage like Lanes and the seat sh
   assert.equal(reloaded.s.$('.lanes-face').hidden, false);
   assert.equal(reloaded.s.$('.questions-face').hidden, true);
 });
+
+test('Bart keeps the direct composer and draft across the Threads switch', async t => {
+  const s = openShell(t);
+  await flush();
+  const pane = '[data-pane=assistant]';
+  const input = draft(s, pane, 'Bart, what is next?');
+  s.rows[0].capabilities = { thread_home_v2: true };
+  s.inventory();
+  await flush();
+  assert.equal(s.$(pane + ' [data-next-message]'), input);
+  s.$(pane + ' [data-next-send]').click();
+  await flush();
+  assert.deepEqual(s.calls.filter(call => call[0] === 'send').map(call => call.slice(1, 3)),
+    [['fixture:assistant', 'Bart, what is next?']]);
+});

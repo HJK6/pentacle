@@ -766,6 +766,7 @@ try {
     const payload = composite
       ? { type: 'send', stream_id: targetId, message: text, msg_id: optimisticId }
       : { type: 'send', host, session_name: sessionName, text };
+    if (composite && session.capabilities?.thread_home_v2 === true) payload.thread_home_v2 = true;
     if (!composite && typeof optimisticId === 'string' && optimisticId) payload.optimistic_id = optimisticId;
     // Intentional lower-level agent callers may request one guarded Escape.
     // Operator IPC drops urgency; the composite branch never carries it.

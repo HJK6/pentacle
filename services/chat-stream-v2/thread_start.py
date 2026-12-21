@@ -51,7 +51,15 @@ def proven(conn, ledger, identity, key, opening):
     source = composite.ThreadSource(ledger, identity, key)
     saved = record.lookup(conn, key)
     if not is_start(saved, source.composite, identity):
-        return False
+        # Bart uses the original direct route. Transport retries may rotate request_id.
+        return bool(conn.execute("""SELECT 1 FROM v2_assistant_composite_routes r
+            JOIN v2_send_receipts s ON s.to_stream_id=r.stream_id AND s.request_id=r.input_request_id
+            WHERE r.stream_id=? AND r.input_identity=? AND r.actor_stream_id=? AND r.operator_origin=?
+              AND json_extract(r.route_json,'$.home_thread_id')=?
+              AND json_extract(r.route_json,'$.admission_mode')='direct_primary'
+              AND s.optimistic_id=r.input_identity AND s.actor_stream_id=r.actor_stream_id
+              AND s.state='landed' AND s.submission_confirmed=1""",
+            (source.composite, key, opening["actor"], OPERATOR_ORIGIN, identity)).fetchone())
     metadata = json.loads(saved["route_json"])
     if "linked_from" in metadata:
         # A reference grants no access. Revoking the source must not hide the new conversation.

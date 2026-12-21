@@ -842,17 +842,27 @@ def _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_gene
     return dict(row) if row else None
 
 
+def _home_thread_tags(conn, stream, members):
+    return {row[0]: "thread:" + row[1] for row in conn.execute("""
+        SELECT input_identity, json_extract(route_json,'$.home_thread_id')
+        FROM v2_assistant_composite_routes WHERE stream_id=?
+        AND input_identity IN (SELECT value FROM json_each(?))
+        AND json_extract(route_json,'$.home_thread_id') IS NOT NULL""",
+        (stream, json.dumps(list(members))))}
+
+
 def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False,
-                                    correction_stream: str | None = None) -> dict[str, dict]:
+                                    stream=None, correction=False) -> dict[str, dict]:
     """Normalize each input's exact tags and optional none reason, reusing the
     tag parser, exclusivity rule and single-line reason validator. Raises on any
     invalid member so a classify request validates atomically."""
     import thread_tags
     kinds = thread_tags.routing_kinds(conn, unavailable=unavailable)
-    retain_threads_only = correction_stream is not None and "thread" not in kinds
+    retain_threads_only = correction and "thread" not in kinds
     if retain_threads_only:
         kinds.append("thread")
     classification: dict[str, dict] = {}
+    required = {} if replay else _home_thread_tags(conn, stream, inputs)
     for input_id, spec in sorted(inputs.items()):
         if (not isinstance(spec, dict) or set(spec) - {"tags", "none_reason"}
                 or not isinstance(spec.get("tags"), list) or not spec["tags"]):
@@ -864,10 +874,12 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             thread_tags.assert_tag_set(targets)
         except ValueError as exc:
             raise ValueError("assistant_classify_tags_invalid") from exc
+        if input_id in required and {thread_tags.tag_text(t) for t in targets if t[0] == "thread"} != {required[input_id]}:
+            raise ValueError("assistant_classify_tags_invalid")
         if retain_threads_only:
             # Both correction routes still hold the writer lock on the pre-correction rows.
             threads = {target for target in targets if target[0] == "thread"}
-            subject = ("operator_message", correction_stream, input_id)
+            subject = ("operator_message", stream, input_id)
             if threads and not threads.issubset(thread_tags.live_tags(conn, subject)):
                 raise ValueError("assistant_classify_tags_invalid")
         reason = None
@@ -942,7 +954,7 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
     competing = _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_generation)
     if competing is not None:
         return {"status": "superseded", "pass": _pass_view(conn, stream_id, competing)}
-    classification = _validate_classification_inputs(conn, inputs, unavailable=unavailable)
+    classification = _validate_classification_inputs(conn, inputs, unavailable=unavailable, stream=stream_id)
     pending_ids = {row["input_identity"]
                    for row in _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation)}
     return _record_classification_pass_conn(
@@ -967,7 +979,7 @@ def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, di
         raise ValueError("assistant_classify_revision_conflict: refresh with "
                          + pending_replies_command(stream_id, dispatch_id))
     members = set(json.loads(pass_row["member_ids_json"]))
-    validated = _validate_classification_inputs(conn, corrections, correction_stream=stream_id)
+    validated = _validate_classification_inputs(conn, corrections, stream=stream_id, correction=True)
     for member in corrections:
         if member not in members:
             raise ValueError("assistant_classify_correction_member_unknown")
@@ -1008,7 +1020,7 @@ def sync_pending_correction_conn(conn, subject, proposed, none_reason):
     decision = {"tags": [thread_tags.tag_text(target) for target in proposed]}
     if none_reason is not None:
         decision["none_reason"] = none_reason
-    validated = _validate_classification_inputs(conn, {identity: decision}, correction_stream=stream_id)
+    validated = _validate_classification_inputs(conn, {identity: decision}, stream=stream_id, correction=True)
     _revise_pass_conn(conn, row, validated, _routing_iso_now())
 
 
@@ -2156,6 +2168,7 @@ class _RoutingStoreMixin:
         voice_answers: dict[str, Any] | None = None,
         expected_origin_generation: str | None = None,
         operator_admission: Callable[[], str | None] | None = None,
+        home_ledger=None,
         destination=None,
         open_thread=None,
         public_home: bool = False,
@@ -2315,7 +2328,12 @@ class _RoutingStoreMixin:
                     return record
                 if public_home and not scoped_credential_id and not desk_dispatch:
                     import thread_tags
-                    thread_tags.require_legacy_writer(conn)
+                    if thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on":
+                        if not direct_primary or home_ledger is None or not operator_origin():
+                            raise ValueError("thread_writer_upgrade_required")
+                        import thread_record
+                        admission_payload["home_thread_id"] = thread_record.home_group(
+                            conn, home_ledger, stream_id, actor_stream_id, input_identity)
                 if direct_primary:
                     if direct_binding is not None:
                         from store_assistant_binding import _route_binding_conn
@@ -2409,6 +2427,10 @@ class _RoutingStoreMixin:
                 row = dict(history_query(conn,
                     "SELECT * FROM v2_assistant_composite_routes WHERE route_id=?", (route_id,),
                 ).fetchone())
+                if "home_thread_id" in admission_payload:
+                    thread_tags.add_tags(conn, thread_tags.operator_entry(row),
+                                         [("thread", admission_payload["home_thread_id"])],
+                                         origin="admission", actor=actor_stream_id)
                 row["event"] = event | {"daemon_seq": event_id}
                 row["receipt_id"] = receipt_id
                 row["duplicate"] = False
@@ -2436,7 +2458,8 @@ class _RoutingStoreMixin:
                        WHERE stream_id=? AND routing_state='queued'
                          AND route_id NOT GLOB 'thread-route-*'
                          AND (lease_until IS NULL OR lease_until<?)
-                         AND (NOT ? OR actor_stream_id GLOB 'scoped:*' OR json_extract(route_json,'$.desk_dispatch')=1)
+                         AND (NOT ? OR actor_stream_id GLOB 'scoped:*' OR json_extract(route_json,'$.desk_dispatch')=1
+                              OR json_extract(route_json,'$.home_thread_id') IS NOT NULL)
                        ORDER BY created_at,route_id LIMIT 1""",
                     (stream_id, now, hold),
                 ).fetchone()
@@ -2626,7 +2649,7 @@ class _RoutingStoreMixin:
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                 # Admission and custody own these fields, even across stale retries.
-                for key in ("input_meta", "turn_reply"):
+                for key in ("input_meta", "turn_reply", "home_thread_id"):
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                     else:
@@ -2701,6 +2724,9 @@ class _RoutingStoreMixin:
                     "recovery_command": pending_replies_command(stream_id, dispatch_id),
                     "finals_open_passes": finals_open,
                     **_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing)}
+            required = _home_thread_tags(conn, stream_id, pending_ids)
+            if required:
+                base["required_thread_tags"] = required
             if unfinished is None:
                 if pending_ids:
                     key = "classify:" + pending[0]["dispatch_id"]
@@ -2918,6 +2944,7 @@ class _RoutingStoreMixin:
                 elif prior_payload and "classified_set" in prior_payload:
                     saved_payload["classified_set"] = prior_payload["classified_set"]
                 publication_tags = derived_tags or tags
+                filing_tags_present = tags_present or bool(derived_tags)
                 derived_none = derived_tags == ["none"]
                 strip_fields = (prior_payload is not None and not ({"note_type", "ref"} & prior_payload.keys())) if prior else not strict
                 if proactive_binding_name is not None and strip_fields:
@@ -2932,6 +2959,9 @@ class _RoutingStoreMixin:
                         dispatch_id, effective_reply_ids or [reply_to_message_id])
                     if target:
                         saved_payload = dict(saved_payload, thread_id=target)
+                        if not filing_tags_present:
+                            publication_tags = ["thread:" + target]
+                            filing_tags_present = True
                 stored = _record_publication_conn(
                     conn, stream_id=stream_id, publication_key=publication_key,
                     dispatch_id=dispatch_id, reply_to_message_id=reply_to_message_id,
@@ -2968,13 +2998,13 @@ class _RoutingStoreMixin:
                             conn, stored, publication_tags, actor=actor_stream_id, generation=actor_generation,
                             is_ack=_direct_acknowledgment(
                                 direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
-                            tags_present=tags_present or bool(derived_tags), none_reason=none_reason,
+                            tags_present=filing_tags_present, none_reason=none_reason,
                             none_reason_present=none_reason_present, derived_none=derived_none,
                         ))
                 elif defer_tag_filing and not stored["duplicate"]:
                     _defer_publication_tags_conn(
                         conn, stored, publication_tags, actor_stream_id=actor_stream_id,
-                        actor_generation=actor_generation, tags_present=tags_present or bool(derived_tags),
+                        actor_generation=actor_generation, tags_present=filing_tags_present,
                         derived_none=derived_none, none_reason=none_reason, none_reason_present=none_reason_present,
                         now=_routing_iso_now())
                 if thread_tags_enabled or defer_tag_filing:

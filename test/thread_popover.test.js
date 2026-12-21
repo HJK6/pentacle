@@ -81,19 +81,3 @@ test('closing during initial list does not permit a namespace switch on reopen',
   await flush();
   assert.equal(host.textContent, 'Threads unavailable.');
 });
-
-test('home keeps history and routes new conversations to the existing Threads view', t => {
-  const { mountThreadHome } = require('../renderer/next/thread_popover');
-  const dom = new JSDOM('<main>History</main><footer></footer>');
-  t.after(() => dom.window.close());
-  const doc = dom.window.document, host = doc.querySelector('footer');
-  let opened = 0;
-  const control = mountThreadHome(host, () => { opened++; });
-  control.focus();
-  assert.equal(doc.activeElement.textContent, 'Open Threads');
-  host.querySelector('button').click();
-  assert.equal(opened, 1);
-  control.dispose();
-  assert.equal(host.childElementCount, 0);
-  assert.equal(doc.querySelector('main').textContent, 'History');
-});

@@ -41,7 +41,7 @@ const { createMicrophonePreference } = require('./microphone');
 const { mountSettingsFields } = require('./settings_fields');
 const { trackScroll } = require('./scroll_activity');
 const { createShellBridge } = require('./shell_bridge');
-const { createThreadPopover, mountThreadHome } = require('./thread_popover');
+const { createThreadPopover } = require('./thread_popover');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, createChatHistory } = require('./chat_history');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
@@ -284,22 +284,16 @@ chatsButton.setAttribute('aria-expanded', 'false');
 chatsButton.setAttribute('aria-controls', popover.id);
 let assistantComposerControl = null; let assistantComposerStream = null; let limitsControl = null;
 let threadsControl = null;
-let threadHome = false;
 function openThreads() {
   showPopover('threads');
   threadsButton.setAttribute('aria-expanded', 'true');
 }
-function mountAssistantComposer(session) {
-  const id = session?.stream_id;
-  const switched = session?.capabilities?.thread_home_v2 === true;
-  if (!id || (id === assistantComposerStream && switched === threadHome)) return;
+function mountAssistantComposer(id) {
+  if (!id || id === assistantComposerStream) return;
   assistantComposerControl?.dispose();
   assistantComposerStream = id;
-  threadHome = switched;
-  assistantComposerControl = switched
-    ? mountThreadHome(assistantComposer, openThreads)
-    : mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id,
-      drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions });
+  assistantComposerControl = mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id,
+    drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions });
 }
 function closePopover() {
   if (state.popover === 'threads') {
@@ -947,7 +941,7 @@ function focusOnScreen() {
 function render() {
   const a = assistantSession();
   focusOnScreen();
-  paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a);
+  paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a?.stream_id);
   const assistantName = a?.assistant_display_name || a?.display_name || a?.title || 'Assistant'; brand.setAttribute('aria-label', assistantName); brand.title = assistantName;
   assistantTitle.textContent = assistantName;
   const assistantAction = state.layout.overlay ? `Put ${assistantName} on the page` : state.layout.solo === 'assistant' ? 'Leave full screen' : 'Full screen';
@@ -964,7 +958,7 @@ function syncLayout(admitted = null) {
   const visible = layout.fits(state.layout, innerWidth);
   if ((visible.assistant || innerWidth < layout.PHONE_WIDTH) && state.layout.overlay) state.layout = layout.dismissAssistant(state.layout);
   const overlay = state.layout.overlay;
-  if (!assistant.hidden && !visible.assistant && !overlay) void assistantComposerControl?.cancelRecording?.();
+  if (!assistant.hidden && !visible.assistant && !overlay) void assistantComposerControl?.cancelRecording();
   assistant.hidden = !visible.assistant && !overlay;
   assistant.classList.toggle('assistant-overlay', overlay);
   keepButton.hidden = !overlay && (innerWidth < layout.PHONE_WIDTH || !visible.assistant || (!state.layout.solo && !visible.cards.some(key => key !== 'lanes')));

@@ -283,6 +283,8 @@ def direct_dispatch_envelope(
             "if publication fails, report that failure rather than claiming delivery. "
             "Several inputs in one batch: answer all of them in this dispatch's single publication, "
             "listing every input id in --reply-to-message-ids; never publish the same body twice.\n")
+    if classify_first and json.loads(route.get("route_json") or "{}").get("home_thread_id"):
+        instructions += "Include each input's required_thread_tags value from pending-replies in its tags.\n"
     original_json = json.dumps(original_input, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     wire_body = (
         "[canonical assistant direct dispatch — daemon authored]\n"
@@ -960,6 +962,7 @@ class AssistantComposite:
             input_identity=input_identity,
             input_request_id=request_id,
             public_home=self.config.name == primary_assistant_name(),
+            home_ledger=self.thread_ledger if msg.get("thread_home_v2") is True else None,
             body=body,
             attachments=attachments,
             meta=msg.get("meta"),
@@ -1817,9 +1820,10 @@ class AssistantComposite:
 
         # A claim may predate the cutoff. Keep its original intent for reconciliation,
         # including on recovery. Never convert a held attempt into a new failure/retry.
+        admission = json.loads(route.get("route_json") or "{}")
         if (self.config.name == primary_assistant_name()
                 and not str(route.get("actor_stream_id") or "").startswith("scoped:")
-                and not json.loads(route.get("route_json") or "{}").get("desk_dispatch")):
+                and not admission.get("desk_dispatch") and not admission.get("home_thread_id")):
             import thread_tags
             if await self.store.submit(lambda conn: thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on"):
                 return
