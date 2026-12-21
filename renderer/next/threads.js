@@ -1,15 +1,17 @@
 'use strict';
 
+const createFrame = typeof module !== 'undefined' ? require('./chat_frame').mountChatFrame : window.mountChatFrame;
+
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
-function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink } = {}) {
+function mountThreads(root, { icons, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink } = {}) {
   const doc = root.ownerDocument;
   const hostClass = root.className || '';
   const drafts = new Map();
   const composerDrafts = new Map();
   let threads = [], selected = null, order = 'lane', maximized = false;
   let composer = null, historyHost = null, historyContent = null, olderControl = null, pendingHistory = null;
-  let paintedHistory = [];
+  let paintedHistory = [], detachScroll;
   let detailTitle = null, detailSubtitle = null;
   const hues = new Set(['violet', 'orange', 'ice', 'magenta', 'blue', 'bronze', 'purple', 'rose']);
   const hue = thread => hues.has(thread.hue) ? thread.hue : 'neutral';
@@ -22,9 +24,9 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
   const button = (cls, text, action) => {
     const n = el('button', cls, text); n.type = 'button'; n.addEventListener('click', action); return n;
   };
-  function mark(thread, large = false) {
+  function mark(thread) {
     const wrap = el('span', 'threads-mark-wrap');
-    wrap.append(el('span', `threads-mark${large ? ' large' : ''}`, thread.mark || '∿'));
+    wrap.append(el('span', 'threads-mark', thread.mark || Array.from(thread.title || '')[0] || '∿'));
     if (thread.state === 'working') wrap.append(el('span', 'threads-working'));
     if (thread.state === 'ask') wrap.append(el('span', 'threads-ask', '?'));
     wrap.setAttribute('aria-hidden', 'true');
@@ -33,7 +35,7 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
   function select(id) {
     selected = id;
     if (!id) maximized = false;
-    onSelect(id); paint();
+    onSelect(id); paint(); onNavigate?.(id);
   }
   function paintList() {
     const head = el('div', 'threads-list-head');
@@ -76,7 +78,7 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
   function paintHistory(thread, preservePlace = false) {
     if (!historyHost) return;
     const selection = doc.defaultView?.getSelection?.();
-    if (selection && !selection.isCollapsed && historyHost.contains(selection.anchorNode)) {
+    if (selection && !selection.isCollapsed && (historyHost.contains(selection.anchorNode) || historyHost.contains(selection.focusNode))) {
       pendingHistory = thread;
       return;
     }
@@ -138,27 +140,32 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
     links.hidden = !links.childElementCount;
   }
   function paintThread(thread) {
-    const head = el('header', 'threads-detail-head');
-    head.append(button('threads-back', '‹', () => select(null)));
-    const title = el('div', 'threads-title'); detailTitle = el('strong', '', thread.title);
-    detailSubtitle = el('span', '', thread.subtitle || thread.lane || ''); title.append(detailTitle, detailSubtitle);
-    const expand = button('threads-expand', '⛶', () => { maximized = !maximized; paint(); });
-    expand.setAttribute('aria-label', maximized ? 'Restore thread' : 'Maximize thread');
-    expand.setAttribute('aria-pressed', String(maximized));
-    head.append(mark(thread, true), title, expand, button('threads-close', '×', () => { selected = null; maximized = false; onClose(); paint(); })); root.append(head);
-    links = el('div', 'threads-links'); root.append(links); showLinks(thread);
-    olderControl = button('threads-older', 'Load earlier messages', () => onOlder(thread.id));
+    links = el('div', 'threads-links'); showLinks(thread);
+    const frame = createFrame(root, { icons, subject: 'thread', leading: mark(thread), tools: [links], onClose,
+      onSwitch: event => { event.stopPropagation?.(); if (onSwitch) onSwitch(); else select(null); },
+      onFullScreen: onFullScreen || (() => { maximized = !maximized; paint(); }) });
+    frame.title.className += ' threads-back';
+    detailTitle = frame.titleName;
+    detailTitle.textContent = thread.title;
+    detailSubtitle = frame.subtitle;
+    detailSubtitle.textContent = thread.subtitle || thread.lane || '';
+    detailSubtitle.hidden = !detailSubtitle.textContent;
+    if (!icons) {
+      frame.fullButton.textContent = '⛶';
+      frame.closeButton.textContent = '×';
+      frame.fullButton.setAttribute('aria-label', maximized ? 'Restore thread' : 'Maximize thread');
+    }
+    olderControl = button('next-history-earlier threads-older', 'Show earlier messages', () => onOlder(thread.id));
     olderControl.hidden = !thread.hasOlder;
     olderControl.disabled = thread.loadingOlder === true;
-    root.append(olderControl);
-    historyHost = el('div', 'threads-history'); historyHost.setAttribute('aria-label', 'Thread history');
-    historyContent = el('div', 'thread-inner'); historyHost.append(historyContent);
-    root.append(historyHost); paintHistory(thread);
-    // Drafts stay attached to their selected thread. No append path is exposed
-    // until the service supplies an accepted audience and writable projection.
-    const compose = el('div', 'threads-compose');
+    historyHost = frame.body; historyHost.className += ' threads-history';
+    historyHost.setAttribute('aria-label', 'Thread history');
+    historyContent = frame.inner;
+    historyHost.prepend?.(olderControl);
+    detachScroll = attachTranscriptScroll?.(historyContent);
+    paintHistory(thread);
+    const compose = frame.composerMount; compose.className += ' threads-compose';
     if (typeof mountDraftComposer === 'function') {
-      root.append(compose);
       composer = mountDraftComposer(compose, thread, composerDrafts);
       const note = composerNote === undefined ? 'Sending is unavailable.' : composerNote;
       if (note) compose.append(el('span', 'threads-compose-note', note));
@@ -167,10 +174,11 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
     const input = el('textarea', '', ''); input.placeholder = `Message ${thread.title}`;
     input.setAttribute('aria-label', `Draft for ${thread.title}`); input.value = drafts.get(thread.id) || '';
     input.addEventListener('input', () => drafts.set(thread.id, input.value));
-    compose.append(input, el('span', 'threads-compose-note', 'Sending is unavailable.')); root.append(compose);
+    compose.append(input, el('span', 'threads-compose-note', 'Sending is unavailable.'));
   }
   function paint() {
     void composer?.dispose?.(); composer = null; historyHost = null; historyContent = null; olderControl = null; pendingHistory = null; paintedHistory = [];
+    detachScroll?.(); detachScroll = null;
     detailTitle = null; detailSubtitle = null;
     root.replaceChildren();
     const thread = threads.find(item => item.id === selected);
@@ -179,19 +187,26 @@ function mountThreads(root, { onClose = () => {}, onSelect = () => {}, onOlder =
     if (thread) paintThread(thread); else { selected = null; maximized = false; paintList(); }
   }
   return {
+    open(id) {
+      if (threads.some(row => row.id === id)) select(id);
+    },
     update(value) {
       threads = Array.isArray(value) ? value.slice() : [];
       const current = threads.find(item => item.id === selected);
       if (current && historyHost) {
         root.setAttribute('data-hue', hue(current));
         if (detailTitle) detailTitle.textContent = current.title || '';
-        if (detailSubtitle) detailSubtitle.textContent = current.subtitle || current.lane || '';
+        if (detailSubtitle) {
+          detailSubtitle.textContent = current.subtitle || current.lane || '';
+          detailSubtitle.hidden = !detailSubtitle.textContent;
+        }
         showLinks(current);
         if (olderControl) { olderControl.hidden = !current.hasOlder; olderControl.disabled = current.loadingOlder === true; }
         paintHistory(current, true);
       } else paint();
     },
     destroy() {
+      detachScroll?.();
       const cleanup = composer?.dispose?.(); doc.removeEventListener?.('selectionchange', selectionChanged);
       drafts.clear(); composerDrafts.clear(); threads = []; selected = null; root.replaceChildren();
       return cleanup;

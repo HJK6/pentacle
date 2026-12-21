@@ -12,7 +12,12 @@ function createThreadPopover(cc) {
     const doc = popover.ownerDocument;
     const root = doc.createElement('div');
     let disposed = false, control;
-    const current = () => !disposed && root.parentNode === popover;
+    let host = popover;
+    const current = () => !disposed && root.parentNode === host;
+    const handle = { destroy, moveTo(destination) {
+      host = destination;
+      host.replaceChildren(root);
+    } };
     const boundary = createThreadShellBoundary({ async readScope() {
       const scope = await cc.threadScopeGet?.();
       if (!current() || !scope || (namespace && namespace !== scope.namespace)) return null;
@@ -51,19 +56,21 @@ function createThreadPopover(cc) {
     function unavailable() {
       if (!current()) return;
       destroy();
-      popover.replaceChildren(message('Threads unavailable.'));
+      if (host === popover) popover.replaceChildren(message('Threads unavailable.'));
+      else onClose?.();
     }
     root.append(message('Loading threads…'));
     root.addEventListener('click', copyMessage);
     popover.replaceChildren(root);
     void mountThreadPanel(root, { ...options, cc, boundary, onScopeLost: unavailable,
       onClose: () => { if (current()) onClose?.(); },
+      onNavigate: id => { if (current()) options.onNavigate?.(handle, id); },
     }).then(panel => {
       if (!current()) { panel.destroy(); return; }
       control = panel;
       onReady?.();
     }).catch(unavailable);
-    return { destroy };
+    return handle;
   };
 }
 

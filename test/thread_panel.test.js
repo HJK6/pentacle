@@ -215,7 +215,7 @@ test('minimal unregistered show keeps its original private draft without history
     openStore: async () => store, transcriptView: { renderTranscriptTimelineHtml: () => '' } });
   t.after(() => { panel.destroy(); dom.window.close(); });
   dom.window.document.querySelector('[aria-label="Open Existing"]').click(); await flush(); await flush(); await flush();
-  assert.equal(dom.window.document.querySelector('.threads-title strong').textContent, 'Thread unavailable');
+  assert.equal(dom.window.document.querySelector('.next-chat-title span').textContent, 'Thread unavailable');
   assert.equal(dom.window.document.querySelector('[data-next-message]').value, 'private draft');
   const send = [...dom.window.document.querySelectorAll('button')].find(button => button.textContent === 'Send');
   assert.equal(send.disabled, true); send.click(); await flush();
@@ -316,6 +316,7 @@ test('Active without a lead sends an exact V2 record from the mounted web compos
   assert.deepEqual(frame, { type: appendV2, thread_id: threadId, request_id: frame.request_id, input: '  first\nsecond  ' });
   assert.equal((await page.box.records.list(threadId))[0].intent.input, frame.input);
   assert.equal(page.input.value, '');
+  assert.equal(page.calls('thread_ledger.timeline').length, 2, 're-read the saved message before the periodic refresh');
   assert.match(page.doc.body.textContent, /Sent/);
   assert.match(page.doc.body.textContent, /Working/);
   assert.equal(page.button('Retry'), undefined);
@@ -532,7 +533,9 @@ test('a definitive closed refusal leaves an account-local draft without automati
   assert.match(closed.doc.body.textContent, /keep this text/);
   assert.equal(closed.calls(lookupV2).length, 0);
   assert.equal(closed.calls(appendV2).length, 0);
-  assert.equal(closed.button('Send').disabled, true);
+  const send = closed.doc.querySelector('[data-next-send]');
+  assert.equal(send.disabled, true);
+  assert.equal(send.hidden, true);
 });
 
 test('legacy capability keeps the V1 fixture and a mid-send downgrade leaves the draft in place', async t => {
@@ -794,4 +797,19 @@ test('source navigation is offered only for an accessible link in the current de
   assert.equal(page.button('Open source'), undefined);
   const hidden = await recordPanel(t, { show: () => ({...noLead, linked_from: id}) });
   assert.equal(hidden.button('Open source'), undefined);
+});
+
+test('an explicit first send opens the returned conversation from the refreshed list', async t => {
+  const page = await recordPanel(t, { select: false, list: { ...wire.list, start_protocol: 'composite_v2' },
+    reply: () => ({ state: 'saved', dispatch_id: 'new-thread' }) });
+  page.button('New thread').click();
+  const input = page.doc.querySelector('[aria-label="First message"]');
+  input.value = 'Please start here';
+  input.dispatchEvent(new page.doc.defaultView.Event('input'));
+  await flush();
+  page.button('Send').click(); await flush();
+  assert.equal(page.calls(startV2).length, 1);
+  assert.equal(page.calls(appendV2).length, 0);
+  assert.equal(page.doc.querySelector('.next-chat-title span')?.textContent, wire.show.title);
+  assert.ok(page.doc.querySelector('.threads-detail [data-next-message]'));
 });
