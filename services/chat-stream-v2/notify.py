@@ -1206,9 +1206,15 @@ class Notify:
                     envelope, actions = self._validate_prompt_envelope_and_actions(raw, msg.get("actions"))
                     row = await self._lane_rulings.question_row(str(auth["stream_id"]), str(auth["session_generation"]), str(envelope.get("question_id") or ""))
                     if row:
-                        if "thread_id" in msg:
+                        intent = json.loads(row["intent_json"])
+                        origin = intent.get("origin_thread_id")
+                        if origin:
+                            if (msg.get("thread_id", origin) != origin
+                                    or await thread_assets.desk_home(self.thread_ledger, auth) != origin):
+                                return self._prompt_error(request_id, "assistant_ruling_intent_changed")
+                        elif "thread_id" in msg:
                             return self._prompt_error(request_id, "assistant_ruling_intent_changed")
-                        original = json.loads(row["intent_json"])["envelope"]
+                        original = intent["envelope"]
                         if not envelope.get("spec_id"):
                             envelope = {**envelope, "spec_id": original.get("spec_id")}
                         frozen = {"envelope": envelope, "actions": actions, "severity": str(msg.get("severity") or "info")}
@@ -1220,6 +1226,10 @@ class Notify:
                 producer = str((msg.get("envelope") or {}).get("producer_stream_id") or "") if isinstance(msg.get("envelope"), dict) else ""
                 lock = getattr(self._sessions, "_lifecycle_lock", None)
                 lifecycle = lock(*self._sessions.split(producer)) if callable(lock) and ":" in producer else nullcontext()
+                from work_goal_tracking import QUESTION_PREFIX
+                if (isinstance(raw, dict) and not reserved_name(producer) and not _is_secret_envelope(raw)
+                        and not _nullable_text(raw.get("dedup_key")).startswith(QUESTION_PREFIX)):
+                    msg = await thread_assets.with_desk_home(self.thread_ledger, msg, auth)
                 fence = thread_assets.admission_fence(self.thread_ledger) if "thread_id" in msg else nullcontext()
                 async with fence, lifecycle:
                     return await self._prompt_ask(msg, request_id)
@@ -1389,10 +1399,10 @@ class Notify:
             report = _card_report(envelope)
             if report and msg["thread_id"] == "new":
                 raise ValueError("report_thread_mismatch")
-            frozen["origin_thread_id"], _ = await thread_assets.admit(
+            frozen["origin_thread_id"], _, _ = await thread_assets.admit(
                 self.thread_ledger, msg["thread_id"], auth, producer,
                 kind="report" if report else "question", key=report["asset_id"] if report else question_id,
-                title=envelope["title"], question_key=question_id)
+                question_key=question_id)
         if goal_question:
             async with self._goal_question_input:
                 if not await self._is_bound_front_desk(auth):

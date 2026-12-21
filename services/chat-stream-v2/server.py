@@ -5675,7 +5675,9 @@ class Server:
             envelope = payload.get("envelope")
             if not isinstance(envelope, dict):
                 raise ValueError("assistant_question_envelope_required")
-            if "thread_id" in payload and self._composite_for_message(msg) is not self.assistant_composite:
+            ledger = getattr(self.notify, "thread_ledger", None)
+            if (("thread_id" in payload or getattr(ledger, "thread_home", False))
+                    and self._composite_for_message(msg) is not self.assistant_composite):
                 raise ValueError("assistant_question_actor_unverified")
             # The established question store retains issuer provenance.  This
             # server-only marker permits a hidden composite lead to ask while

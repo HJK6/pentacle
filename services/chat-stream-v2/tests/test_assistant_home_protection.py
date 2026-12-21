@@ -1027,3 +1027,143 @@ def test_interrupted_specialist_reservation_reconciles_original_effect(tmp_path,
                     assert evidence is None
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("kind", ["question", "report", "composite"])
+def test_desk_item_uses_existing_home_only(tmp_path, monkeypatch, kind):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "item-home.db")))
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        install_transcript(h, monkeypatch)
+        h.ledger.questions_path = str(tmp_path / "notifications.db")
+        await enable(h)
+        await cutoff(h)
+        await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
+        await rpc(h, "setting.set", name=thread_tags.ASSET_WRITES, value="on")
+        h.composite.dispatch = _landed
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        auth = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+        async with services(h, tmp_path) as (notify, assets), clients(h, tmp_path) as devices:
+            async def submit(key, **destination):
+                if kind == "report":
+                    return await assets.asset(dict(type="asset.publish", stream_id=SEAT_A, asset_id=key,
+                        title="Review", content_type="report", body=_body(), _auth_context=auth, **destination))
+                card = _ask(key, producer=SEAT_A)
+                if kind == "question":
+                    return await notify.prompt(dict(card, _auth_context=auth, **destination))
+                return await h.server._assistant_question_operation("question.open", {
+                    "composite_stream_id": COMPOSITE_CHAT, "request_id": key, "_auth_context": auth,
+                    "payload": dict(envelope=card["envelope"], actions=card["actions"], **destination),
+                })
+
+            before = await h.ledger.request("thread.list", {}, OPERATOR)
+            assert (await submit("missing"))["type"].endswith(".error")
+            assert (await h.ledger.request("thread.list", {}, OPERATOR))["threads"] == before["threads"]
+            async with operator(h, devices[0][1]) as web:
+                saved = await web.rpc("send", stream_id=COMPOSITE_CHAT, thread_home_v2=True,
+                                       msg_id="home-first", message="Example request")
+                assert saved.get("receipt_id")
+            home = json.loads((await input_row(h, "home-first"))["route_json"])["home_thread_id"]
+            other = await opened(h, "Other work")
+            def threads(conn):
+                return {row[0] for row in conn.execute("SELECT thread_id FROM v2_threads")}
+            assert await h.ledger.write(threads) == {home, other}
+            for wrong in (other, "new"):
+                denied = await submit("wrong", thread_id=wrong)
+                assert denied["type"].endswith(".error"), denied
+            assert await notify._db.call("get_agent_question", "wrong") is None
+            assert not await assets.report_row(SEAT_A, "wrong")
+            saved = await submit("item")
+            assert saved["type"].endswith(".ok"), saved
+            record = "asset" if kind == "report" else "question"
+            assert saved[record]["origin_thread_id"] == home
+            retry = await submit("item", thread_id=home)
+            assert retry[record]["origin_thread_id"] == home
+            if kind == "report":
+                assert saved[record]["revision"] == retry[record]["revision"] == 1
+            else:
+                assert saved[record]["notification_id"] == retry[record]["notification_id"]
+            assert await h.ledger.write(threads) == {home, other}
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("case", ["ruled", "inflight", "goal", "report", "stale"])
+def test_desk_home_canonical_replay(tmp_path, monkeypatch, case):
+    from test_thread_assets import enable as enable_assets, protected_home
+    from work_goal_tracking import QUESTION_PREFIX
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "home-replay.db")))
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        h.ledger.questions_path = str(tmp_path / "notifications.db")
+        await enable_assets(h, "on")
+        async with services(h, tmp_path) as (notify, assets):
+            home = await protected_home(h, tmp_path, monkeypatch)
+            auth = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+            notify._assistant_binding = h.composite.binding
+            ask = dict(_ask("home-card", producer=SEAT_A), _auth_context=auth)
+            if case == "report":
+                report = dict(type="asset.publish", stream_id=SEAT_A, title="Findings",
+                              body=_body(), _auth_context=auth)
+                missing = await assets.asset(dict(report, content_type="report"))
+                assert missing["type"] == "asset.error" and missing["message"] == "thread_asset_id_required"
+                for spelling in ("content_type", "type_hint"):
+                    saved = await assets.asset(dict(report, asset_id="stable", **{spelling: "report"}))
+                    assert saved["type"] == "asset.publish.ok", saved
+                    assert saved["asset"]["origin_thread_id"] == home
+                    assert saved["asset"]["revision"] == 1
+                return
+            if case == "goal":
+                key = f"{QUESTION_PREFIX}g_{'a' * 24}:{'b' * 32}"
+                ids = set()
+                for value in (key, f" {key} "):
+                    saved = await notify.prompt(dict(ask, envelope=dict(ask["envelope"], dedup_key=value)))
+                    assert saved["type"] == "prompt.ask.ok", saved
+                    assert not saved["question"].get("origin_thread_id")
+                    ids.add(saved["question"]["notification_id"])
+                assert len(ids) == 1
+                return
+
+            notify._lane_rulings = h.server.lane_rulings
+            destinations = ({}, {"thread_id": home})
+            held = []
+            if case == "inflight":
+                publish = notify._prompt_publish
+
+                async def during_publish(*args, **kwargs):
+                    for dest in destinations:
+                        # The outer prompt already holds the host-transfer lock.
+                        held.append(await asyncio.wait_for(notify._prompt_locked(dict(ask, **dest)), timeout=3))
+                    return await publish(*args, **kwargs)
+
+                monkeypatch.setattr(notify, "_prompt_publish", during_publish)
+            saved = await notify.prompt(ask)
+            assert saved["type"] == "prompt.ask.ok", saved
+            assert saved["question"]["origin_thread_id"] == home
+            async def ruling():
+                return await notify._lane_rulings.question_row(SEAT_A, h.gen[SEAT_A], "home-card")
+
+            row = await ruling()
+            assert row["state"] == "done"
+            if case == "inflight":
+                assert len(held) == 2
+                assert all(reply["type"] == "prompt.ask.held" and reply.get("publishing") for reply in held), held
+            assert (await notify.prompt(dict(ask, thread_id="new")))["type"] == "prompt.error"
+            changed = dict(ask, envelope=dict(ask["envelope"], title="Changed"), thread_id=home)
+            assert (await notify.prompt(changed))["type"] == "prompt.error"
+            if case == "stale":
+                await h.move_to_b()
+            for dest in destinations:
+                retry = await notify.prompt(dict(ask, **dest))
+                if case == "stale":
+                    assert retry["type"] == "prompt.error", retry
+                else:
+                    assert retry["type"] == "prompt.ask.ok", retry
+                    assert retry["question"]["notification_id"] == saved["question"]["notification_id"]
+            assert (await ruling())["intent_digest"] == row["intent_digest"]
+
+    _run(tmp_path, journey, front_desk=True)

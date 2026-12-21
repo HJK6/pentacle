@@ -423,12 +423,30 @@ def test_recovery_wins_enqueue_during_reassignment(tmp_path, monkeypatch):
     _run(tmp_path, body, front_desk=True)
 
 
+async def protected_home(h, tmp_path, monkeypatch):
+    from test_assistant_home_protection import _landed, clients, operator, input_row, COMPOSITE_CHAT
+    from test_thread_cutover import cutoff
+    from test_thread_record import enable as enable_append, rpc
+    h.composite.thread_ledger = h.ledger
+    await enable_append(h)
+    await cutoff(h)
+    await rpc(h, "setting.set", name=tags.PROTECTED_HOME, value="on")
+    h.composite.dispatch = _landed
+    monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+    async with clients(h, tmp_path) as devices, operator(h, devices[0][1]) as web:
+        saved = await web.rpc("send", stream_id=COMPOSITE_CHAT, msg_id="opening",
+                               message="Example request", thread_home_v2=True)
+        assert saved.get("receipt_id")
+    return json.loads((await input_row(h, "opening"))["route_json"])["home_thread_id"]
+
+
 def test_desk_one_offs_survive_retries_and_restart_without_a_handler(tmp_path, monkeypatch):
     async def body(h):
         async with setup(h, tmp_path, monkeypatch) as (_, notify, assets):
+            home = await protected_home(h, tmp_path, monkeypatch)
             desk = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
-            question = dict(_ask("q-public", producer=SEAT_A), thread_id="new", _auth_context=desk)
-            report = dict(publish(h, "new"), stream_id=SEAT_A, _auth_context=desk)
+            question = dict(_ask("q-public", producer=SEAT_A), thread_id=home, _auth_context=desk)
+            report = dict(publish(h, home), stream_id=SEAT_A, _auth_context=desk)
             assert (await notify.prompt(ask(h, "new", "spoof")))["type"] == "prompt.error"
             assert (await assets.asset(publish(h, "new")))["type"] == "asset.error"
             assert (await assets.asset(dict(report, asset_id=None)))["type"] == "asset.error"
@@ -440,9 +458,9 @@ def test_desk_one_offs_survive_retries_and_restart_without_a_handler(tmp_path, m
             published = await assets.asset(report)
             assert published["type"] == "asset.publish.ok", published
             original = published["asset"]
-            assert original["origin_thread_id"] != saved["origin_thread_id"]
+            assert original["origin_thread_id"] == saved["origin_thread_id"] == home
             assert (await assets.asset(report))["asset"]["revision"] == 1
-            assert len((await h.ledger.request("thread.list", {}, OPERATOR))["threads"]) == 3
+            await close_lead(h, {"stream_id": SEAT_A, "generation": h.gen[SEAT_A]})
         async with services(h, tmp_path) as (notify, assets):
             pending = await status(notify)
             stored = (await assets.asset(dict(report, type="asset.get", _auth_context=OPERATOR)))["asset"]
@@ -452,7 +470,7 @@ def test_desk_one_offs_survive_retries_and_restart_without_a_handler(tmp_path, m
             assert pending["current_thread_id"] == saved["origin_thread_id"]
             await answer(notify)
             assert await h.queue.drain_once(force=True) == 0
-            await command(h, "lead.set", pending["current_thread_id"], stream=SEAT_B)
+            await h.move_to_b()
             await notify.recover_once()
             assert await h.queue.drain_once(force=True) == 1
             assert h.inputs_at(SEAT_B) == 1 and not h.inputs_at(SEAT_A)
@@ -465,8 +483,9 @@ def test_one_off_report_review_uses_the_report_thread_and_rejects_mismatches(tmp
 
     async def body(h):
         async with setup(h, tmp_path, monkeypatch) as (other, notify, assets):
+            home = await protected_home(h, tmp_path, monkeypatch)
             desk = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
-            report = dict(publish(h, "new"), stream_id=SEAT_A, _auth_context=desk)
+            report = dict(publish(h, home), stream_id=SEAT_A, _auth_context=desk)
             identity = (await assets.asset(report))["asset"]["origin_thread_id"]
             question = card_ask(_card(SEAT_A, 1, asset_id="findings"), "review",
                                 producer=SEAT_A, generation=h.gen[SEAT_A])
@@ -475,17 +494,18 @@ def test_one_off_report_review_uses_the_report_thread_and_rejects_mismatches(tmp
             asked = await notify.prompt(dict(question, thread_id=identity))
             assert asked["type"] == "prompt.ask.ok", asked
             assert asked["question"]["origin_thread_id"] == identity
-            assert (await assets.asset(dict(report, body=_body("changed"))))["type"] == "asset.error"
-            assert (await assets.report_row(SEAT_A, "findings"))["revision"] == 1
-            assert len((await h.ledger.request("thread.list", {}, OPERATOR))["threads"]) == 2
+            assert (await assets.asset(dict(report, body=_body("changed"))))["type"] == "asset.publish.ok"
+            assert (await assets.report_row(SEAT_A, "findings"))["revision"] == 2
+            assert len((await h.ledger.request("thread.list", {}, OPERATOR))["threads"]) == 1
     _run(tmp_path, body, front_desk=True)
 
 
 def test_interrupted_desk_question_reuses_its_opening(tmp_path, monkeypatch):
     async def body(h):
         async with setup(h, tmp_path, monkeypatch) as (_, notify, assets):
+            home = await protected_home(h, tmp_path, monkeypatch)
             desk = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
-            question = dict(_ask("q-public", producer=SEAT_A), thread_id="new", _auth_context=desk)
+            question = dict(_ask("q-public", producer=SEAT_A), thread_id=home, _auth_context=desk)
 
             async def interrupt(*args, **kwargs):
                 raise ValueError("interrupted")
@@ -495,13 +515,13 @@ def test_interrupted_desk_question_reuses_its_opening(tmp_path, monkeypatch):
                 failed = await notify.prompt(question)
                 assert failed["message"] == "interrupted"
             rows = (await h.ledger.request("thread.list", {}, OPERATOR))["threads"]
-            assert len(rows) == 2
+            assert len(rows) == 1
             assert await notify._db.call("get_agent_question", "q-public") is None
         async with services(h, tmp_path) as (notify, _):
             await enable(h, "off")
             assert (await notify.prompt(question))["type"] == "prompt.error"
             await enable(h, "on")
             saved = (await notify.prompt(question))["question"]
-            assert saved["origin_thread_id"] == rows[0]["thread_id"]
-            assert len((await h.ledger.request("thread.list", {}, OPERATOR))["threads"]) == 2
+            assert saved["origin_thread_id"] == home
+            assert len((await h.ledger.request("thread.list", {}, OPERATOR))["threads"]) == 1
     _run(tmp_path, body, front_desk=True)

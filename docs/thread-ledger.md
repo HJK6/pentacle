@@ -154,17 +154,25 @@ assigned lead can pass the public thread ID to either command.
 
 ```sh
 agent-orch prompt ask --thread-id "$thread_id" --question-id "$question_id" --title "Scope" --body "Include examples?" --option "Yes=yes" --option "No=no"
-agent-orch asset publish --thread-id "$thread_id" --type report --title "Findings" --content-file report.json
+agent-orch asset publish --thread-id "$thread_id" --asset-id "$asset_id" --type report --title "Findings" --content-file report.json
 ```
 
 Both send a top-level `thread_id`. The daemon verifies the assignment
 and keeps the author even if a different lead later handles the answer
 or feedback. If the question acknowledgment is lost, use
 `agent-orch prompt status "$question_id"`. Never recreate it in chat.
-The setting `thread.assets.writes` defaults to off. For a one-off
-question or report the desk can use `--thread-id new` with a stable
-`--question-id` or `--asset-id`. Retry with the original item ID to recover
-the same group.
+The setting `thread.assets.writes` defaults to off. After cutoff, the current desk
+uses the protected home for its questions, reports and controls. Omit
+`--thread-id` to use that existing home or give its exact ID. A missing
+home or different destination refuses the write. Other authors must name
+their authorized source. Give every desk report a stable asset ID, including
+when the destination is implicit.
+
+```sh
+agent-orch asset publish --asset-id "$asset_id" --type report --title "Findings" --content-file report.json
+```
+
+Retry with the original question or asset ID.
 
 ### Start and settle a V2 request
 

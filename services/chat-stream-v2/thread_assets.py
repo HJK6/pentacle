@@ -6,7 +6,6 @@ import json
 import thread_direct
 import thread_home
 import thread_leads as leads
-import thread_public_append
 import thread_registry as registry
 import thread_tags as tags
 import thread_work
@@ -81,35 +80,32 @@ def _handler(conn, ledger, identity):
     return None
 
 
-def _one_off(conn, ledger, actor, generation, kind, key, title, origin):
-    """A failed second-store write can resume the same desk opening by item ID."""
-    if not key:
-        raise ValueError("thread_asset_id_required")
-    stream = ledger.composite_stream
-    request = "control:" + json.dumps([kind, actor, key], separators=(",", ":"))
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        prior = conn.execute("""SELECT t.thread_id, o.actor, o.actor_generation
-            FROM v2_threads t LEFT JOIN v2_thread_public_origins o USING(thread_id)
-            WHERE t.stream_id=? AND t.request_id=?""", (stream, request)).fetchone()
-        if prior:
-            identity = prior["thread_id"]
-            if (origin not in ("new", identity) or (prior["actor"], prior["actor_generation"]) != (actor, generation)
-                    or _public(conn, ledger, identity) != identity):
-                raise ValueError(DENIED)
-            current = registry.request(conn, stream, "thread.show", {"thread_id": identity}, actor, generation)
-            if current["state"] != "open":
-                raise ValueError(DENIED)
-            return identity
-        if origin != "new":
-            raise ValueError(DENIED)
-        result = registry.request(conn, stream, "thread.open", {"title": title, "request_id": request},
-                                  actor, generation)
-        thread_public_append.record_public_open(conn, stream, result["thread_id"], actor, generation)
-        return result["thread_id"]
+async def desk_home(ledger, auth):
+    """Only the current verified desk can address its protected home."""
+    if (not getattr(ledger, "thread_home", False) or not ledger.protected_home
+            or auth.get("token_verified") is not True):
+        return None
+
+    def resolve(conn):
+        stream = ledger.composite_stream
+        home = thread_home._owner(conn, stream)
+        if home and thread_home.handler(conn, ledger, stream, home) == {
+                "stream_id": auth.get("stream_id"), "generation": auth.get("session_generation")}:
+            return home
+        return None
+
+    return await ledger.write(resolve)
 
 
-async def admit(ledger, origin, auth, publisher, *, kind, key, title, question_key=None):
+async def with_desk_home(ledger, msg, auth):
+    """Admission rechecks under the binding fence."""
+    if "thread_id" in msg:
+        return msg
+    home = await desk_home(ledger, auth)
+    return {**msg, "thread_id": home} if home else msg
+
+
+async def admit(ledger, origin, auth, publisher, *, kind, key, question_key=None):
     """Run inside the producer lifecycle lock shared with lead.set/clear."""
     if not ledger or not ledger.available or auth.get("token_verified") is not True:
         raise ValueError(DENIED)
@@ -139,13 +135,11 @@ async def admit(ledger, origin, auth, publisher, *, kind, key, title, question_k
                     WHERE kind=? AND item_id=? AND publisher=?""", (source_kind, source_key, actor)).fetchone()
                 if tuple(reserved) != (origin, generation):
                     raise ValueError(DENIED)
-            return origin, generation
-        if role == "desk":
-            return _one_off(conn, ledger, actor, generation, kind, key, title, origin), generation
+            return origin, generation, True
         if (role != "seat" or _public(conn, ledger, origin) != origin
                 or _handler(conn, ledger, origin) != {"stream_id": actor, "generation": generation}):
             raise ValueError(DENIED)
-        return origin, generation
+        return origin, generation, False
 
     return await ledger.write(check)
 

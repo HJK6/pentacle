@@ -326,6 +326,8 @@ class Assets:
             auth = msg.get("_auth_context") or {}
             handler_write = (verb in _HANDLER_WRITES and "expected_revision" in msg and not self._operator(msg)
                              and auth.get("token_verified") is True and hasattr(self._sessions, "_lifecycle_lock"))
+            if verb == "asset.publish" and _publish_type(msg) == "report":
+                msg = await thread_assets.with_desk_home(getattr(self.notify, "thread_ledger", None), msg, auth)
             bound_publish = verb == "asset.publish" and "thread_id" in msg
             sid = auth.get("stream_id")
             if handler_write or bound_publish:
@@ -573,29 +575,28 @@ class Assets:
             host=host, session_name=name, stream_id=stream_id,
             asset_id=_asset_id(msg) or None,
             title=str(msg.get("title") or ""),
-            content_type=str(msg.get("content_type") or msg.get("type_hint") or ""),
+            content_type=_publish_type(msg),
             body=str(msg.get("body") if msg.get("body") is not None else ""),
             tags=normalize_tags(msg.get("tags")),
             producer=_nullable_text(msg.get("producer")) or stream_id,
             spec_id=_nullable_text(msg.get("spec_id")),
         )
+        home_report = False
         if "origin_thread_id" in msg or "author_generation" in msg:
             raise InvalidAsset("use thread_id to bind a report")
         if "thread_id" in msg:
             if (principal or fields["content_type"] != "report" or fields["producer"] != stream_id
                     or msg.get("from_stream_id", stream_id) != stream_id):
                 raise ValueError("asset_unauthorized")
-            if msg["thread_id"] == "new":
-                fields["body"] = validate_asset_payload("report", fields["body"])
-            origin, generation = await thread_assets.admit(
+            origin, generation, home_report = await thread_assets.admit(
                 getattr(self.notify, "thread_ledger", None), msg["thread_id"], auth, stream_id,
-                kind="report", key=fields["asset_id"], title=fields["title"])
+                kind="report", key=fields["asset_id"])
             fields.update(origin_thread_id=origin, author_generation=generation)
         elif fields["content_type"] == "report":
             await thread_assets.require_legacy_writer(getattr(self.notify, "thread_ledger", None))
         # Check and write in ONE call on the store's single worker thread, so no
         # other publish can interleave between the ownership check and the write.
-        record, unchanged = await self._run(self._publish_checked, producer, principal, fields, msg)
+        record, unchanged = await self._run(self._publish_checked, producer, principal, fields, msg, home_report)
         await thread_assets.finish_admission(getattr(self.notify, "thread_ledger", None), record, "report")
         if unchanged:
             return {"type": "asset.publish.ok", "request_id": request_id,
@@ -613,7 +614,7 @@ class Assets:
                 log.error("report_published hook failed after publish: %s", type(exc).__name__)
         return {"type": "asset.publish.ok", "request_id": request_id, "asset": record}
 
-    def _publish_checked(self, producer: Any, principal: bool, fields: dict, msg: dict) -> tuple[dict, bool]:
+    def _publish_checked(self, producer: Any, principal: bool, fields: dict, msg: dict, home_report: bool) -> tuple[dict, bool]:
         """Runs on the store worker thread. A report producer's asset id is
         immutable: an identical stored form is a no-op, anything else is refused,
         and no other caller may claim its producer id or write one of its ids
@@ -683,10 +684,11 @@ class Assets:
             or any(record.get("producer") == producer.stream_id for record in same_spec)
         ):
             raise ValueError("asset_unauthorized")
-        if msg.get("thread_id") == "new" and target:
-            if all(target.get(key) == value for key, value in fields.items()):
+        if home_report and target:
+            # Replaying an unchanged report must not invalidate a pending review.
+            canonical = dict(fields, title=fields["title"].strip(), body=validate_asset_payload("report", fields["body"]))
+            if all(target.get(key) == value for key, value in canonical.items()):
                 return target, True
-            raise InvalidAsset("one-off report ID already used")
         return self._store.publish_asset(**fields), False
 
     async def _asset_health(self, msg: dict, request_id: str) -> dict:
@@ -1175,6 +1177,10 @@ def _list_window(msg: dict, limit: int | None) -> dict | None:
     if limit is None or not 1 <= limit <= LIST_WINDOW_MAX:
         raise InvalidAsset(f"limit 1-{LIST_WINDOW_MAX} is required with asset_id_prefix/producer/sort")
     return {"limit": limit, "asset_id_prefix": id_prefix, "producer": producer}
+
+
+def _publish_type(msg: dict) -> str:
+    return str(msg.get("content_type") or msg.get("type_hint") or "")
 
 
 def _asset_id(msg: dict) -> str:
