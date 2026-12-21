@@ -388,6 +388,7 @@ class AssistantComposite:
         question_operation: QuestionOperation | None = None,
         question_answer: QuestionAnswer | None = None,
         home_question_state: Callable[[str, str], Awaitable[str | None]] | None = None,
+        home_question_recover: Callable[[str, str, str], Awaitable[bool]] | None = None,
         publication_attachments: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
         voice_answers_validate: VoiceAnswersValidate | None = None,
         sessions: Any = None,
@@ -409,6 +410,7 @@ class AssistantComposite:
         self.question_operation = question_operation
         self.question_answer = question_answer
         self.home_question_state = home_question_state
+        self.home_question_recover = home_question_recover
         self.voice_answers_validate = voice_answers_validate
         self.publication_attachments = publication_attachments
         self._worker: asyncio.Task[None] | None = None
@@ -1042,10 +1044,10 @@ class AssistantComposite:
             # The question store keys this answer by the accepted USER ID even
             # when the client lost a receipt and used a different transport ID.
             answer = await self.question_answer(question_id, body, dict(msg, request_id=input_identity))
-            if answer.get("ok"):
+            if answer.get("ok") and answer.get("source_confirmed"):
                 await self.store.complete_assistant_home_question(stream_id=self.config.stream_id,
                                                                   input_identity=input_identity, question_id=question_id)
-                self._wake_worker()
+            self._wake_worker()
         elif not record.get("duplicate"):
             if explicit_target is not None:
                 if question_id:
@@ -1307,10 +1309,21 @@ class AssistantComposite:
         try:
             async with self._worker_lock:
                 binding_retry_route = None
+                checked_home_answers = set()
                 while True:
                     # Reset before claiming so any wake during claim/classify is
                     # observed at the exit decisions below (worker-exit race).
                     self._worker_rewake = False
+                    if self.home_question_recover is not None and self.config.name == primary_assistant_name():
+                        stream_id = self.config.stream_id
+                        for input_id, question_id in await self.store.pending_assistant_home_answers(stream_id):
+                            if input_id in checked_home_answers:
+                                continue
+                            checked_home_answers.add(input_id)
+                            if await self.home_question_recover(stream_id, input_id, question_id):
+                                await self.store.complete_assistant_home_question(stream_id=stream_id,
+                                                                                  input_identity=input_id,
+                                                                                  question_id=question_id)
                     route = await self.store.claim_assistant_composite_route(
                         stream_id=self.config.stream_id, owner=self._owner,
                         public_home=self.config.name == primary_assistant_name(),

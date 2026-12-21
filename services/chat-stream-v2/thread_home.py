@@ -204,6 +204,21 @@ def original_receipt(conn, stream, input_id):
     return row["receipt_id"] if row else None
 
 
+def pending_answer(conn, ledger, stream, input_id, question):
+    """Recover only the original accepted operator message reserved for this card."""
+    if not _is_primary(ledger, stream) or tags.setting(conn, tags.PROTECTED_HOME) == "off":
+        return None
+    origin = question.get("origin_thread_id")
+    home = _owner(conn, stream)
+    if not home or not source_belongs(conn, stream, origin) or _input_source(conn, stream, input_id) != home:
+        return None
+    row = conn.execute(f"""SELECT body FROM {tags.ROUTE_TABLE}
+        WHERE stream_id=? AND input_identity=? AND reply_to_question_id=?
+        AND routing_state='queued' AND json_extract(route_json,'$.home_question_answer_pending')=1""",
+                       (stream, input_id, question["question_id"])).fetchone()
+    return row["body"] if row else None
+
+
 def handler(conn, ledger, stream, thread_id):
     """Resolve the current desk for existing home work, including during an admission pause."""
     if not _is_primary(ledger, stream) or thread_id != _owner(conn, stream) or thread_id is None:

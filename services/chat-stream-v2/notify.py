@@ -649,6 +649,38 @@ class Notify:
             return question["state"]
         return None
 
+    async def recover_home_question(self, stream_id, input_id, question_id):
+        """Reconcile a previously accepted operator action from its durable source."""
+        from thread_home import pending_answer
+
+        ledger = self.thread_ledger
+        if not ledger or not ledger.protected_home or ledger.composite_stream != stream_id:
+            return False
+        await self._await_ready()
+        initial = await self._db.call("get_agent_question", question_id)
+        if not _is_assistant_composite_question(initial):
+            return False
+        async with self._secret_name_held(initial), self._host_transfer_lock:
+            question = await self._db.call("get_agent_question", question_id)
+            if not _is_assistant_composite_question(question):
+                return False
+            body = await ledger.write(lambda conn: pending_answer(conn, ledger, stream_id, input_id, question))
+            if body is None:
+                return False
+            source = {"message_id": input_id, "body": body, "verified": True, "route": "assistant_composite_reply"}
+            if question["state"] == "open":
+                provenance = {"actor_class": "direct_operator", "actor_stream_id": None, "actor_client": None,
+                              "actor_verified": True, "by": "operator"}
+                try:
+                    failed, question, _, _ = await self._apply_answer(
+                        question, {"text": body}, "assistant-question-answer:" + input_id,
+                        provenance, self._prompt_error, proxy_source=source)
+                except (InvalidNotification, NotificationResolutionConflict, NotificationNotFound):
+                    return False
+                if failed:
+                    return False
+            return (question.get("answer") or {}).get("source") == source
+
     async def _private_question_allowed(self, question, auth, *, allow_lead=True, admitting=False):
         from thread_direct import native_access, reserved_name
         if (question or {}).get("origin_thread_id"):

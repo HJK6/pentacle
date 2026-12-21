@@ -964,6 +964,7 @@ async def run(args: argparse.Namespace) -> int:
             question_operation=server._assistant_question_operation,
             question_answer=server._assistant_question_answer,
             home_question_state=server._assistant_home_question_state,
+            home_question_recover=server._recover_assistant_home_question,
             publication_attachments=server._assistant_publication_attachments,
             voice_answers_validate=_validate_voice_answers,
             sessions=sessions,

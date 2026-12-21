@@ -5687,6 +5687,9 @@ class Server:
             return None
         return await self.notify.home_question_state(stream_id, question_id)
 
+    async def _recover_assistant_home_question(self, stream_id: str, input_id: str, question_id: str) -> bool:
+        return self.notify is not None and await self.notify.recover_home_question(stream_id, input_id, question_id)
+
     async def _assistant_question_answer(
         self, question_id: str, body: str, source_msg: dict[str, Any],
     ) -> dict[str, Any]:
@@ -5702,6 +5705,7 @@ class Server:
         if auth.get("operator_authenticated") is not True:
             return {"ok": False, "error_code": "assistant_question_answer_unauthorized"}
         request_id = str(source_msg.get("request_id") or source_msg.get("optimistic_id") or question_id)
+        answer_source = {"message_id": request_id, "body": body, "verified": True, "route": "assistant_composite_reply"}
         reply = await self.notify.prompt({
             "type": "prompt.answer",
             "request_id": "assistant-question-answer:" + request_id,
@@ -5709,10 +5713,11 @@ class Server:
             "text": body,
             "_auth_context": {**auth, "assistant_composite_question_answer_proxy": True},
             # The operator's own authenticated reply is the answer's source.
-            "_answer_source": {"message_id": request_id, "body": body, "verified": True,
-                               "route": "assistant_composite_reply"},
+            "_answer_source": answer_source,
         })
-        return {"ok": bool(str(reply.get("type") or "").endswith(".ok")), "reply": reply}
+        stored_answer = ((reply.get("question") or {}).get("answer") or {})
+        return {"ok": bool(str(reply.get("type") or "").endswith(".ok")), "reply": reply,
+                "source_confirmed": stored_answer.get("source") == answer_source}
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_work_lanes import (WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,

@@ -378,7 +378,8 @@ def test_home_opening_rolls_back_and_concurrent_first_sends_share_owner(tmp_path
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interruption", ["before_specialist", "after_specialist"])
+def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkeypatch, interruption):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "home-questions.db")))
 
@@ -398,6 +399,7 @@ def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkey
 
         h.composite.dispatch = deliver
         h.composite.home_question_state = h.server._assistant_home_question_state
+        h.composite.home_question_recover = h.server._recover_assistant_home_question
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
         async with services(h, tmp_path) as (notify, assets), clients(h, tmp_path) as devices:
             async with operator(h, devices[0][1]) as web, operator(h, devices[1][1]) as phone:
@@ -442,17 +444,20 @@ def test_home_question_delivery_survives_desk_vacancy_and_retry(tmp_path, monkey
                 assert await h.queue.drain_once(force=True) == 1
 
                 async def lose_confirmation(*args):
-                    answer = await h.server._assistant_question_answer(*args)
-                    assert answer["ok"], answer
+                    if interruption == "after_specialist":
+                        answer = await h.server._assistant_question_answer(*args)
+                        assert answer["ok"], answer
                     return {"ok": False}
 
                 response = dict(frame, msg_id="answer-card", message="Example response", reply_to_question_id="home-composite-question")
                 h.composite.question_answer = lose_confirmation
                 first = await phone.rpc("send", **response, request_id="send-answer")
                 assert first.get("receipt_id"), first
-                await h.composite._run_worker()
                 assert calls == [(SEAT_A, "opening")]
                 h.composite.question_answer = h.server._assistant_question_answer
+                await h.composite.recover()
+                await h.composite._run_worker()
+                assert calls == [(SEAT_A, "opening"), (SEAT_B, "answer-card")]
                 replay = await phone.rpc("send", **response, request_id="retry-answer")
                 assert replay["receipt_id"] == first["receipt_id"]
                 await h.composite._run_worker()
