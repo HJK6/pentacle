@@ -122,7 +122,7 @@ async function run(argv, hooks = {}) {
     return { verified: true, project_id: r.manifest.project_id, revision_id: r.manifest.revision_id, files: r.manifest.files.length };
   }
   if (command === 'publish') {
-    const root = need('library'), recorder = require('../lib/design_record.cjs'), thumbnailer = require('../lib/design_thumbnail.cjs');
+    const root = need('library'), recorder = require('../lib/design_record.cjs'), thumbnailer = require('../lib/design_thumbnail.cjs'), parity = require('../lib/design_parity.cjs');
     const timings = {}; let lap = Date.now();
     const phase = name => { const now = Date.now(); timings[name] = now - lap; lap = now; };
     const imported = library.importDrop({ drop: need('drop'), staging: need('staging'), dependencies: o.dependencies ? library.readJson(need('dependencies')) : {}, library: root });
@@ -134,12 +134,15 @@ async function run(argv, hooks = {}) {
     library.atomicJson(path.join(imported.dir, 'manifest.json'), imported.manifest);
     phase('import');
     // Idempotence requires verification, never just trusting input_id on disk.
-    const reader = library.createLibraryReader(root), catalog = reader.catalog(), retained = [];
+    const reader = library.createLibraryReader(root), catalog = reader.catalog(), retained = [], selected = reader.selected(project);
     for (const r of catalog.projects.find(p => p.id === project)?.revisions || []) {
       const existing = reader.revision(project, r.revision_id);
       if (existing.manifest.input_id === imported.input_id) {
         if (!existing.manifest.complete) return { revision_id: r.revision_id, current: false, incomplete: true, reused: true };
-        if (reader.selected(project).manifest?.revision_id !== r.revision_id) library.rollback({ library: root, project, revision: r.revision_id });
+        if (selected.manifest?.revision_id !== r.revision_id) {
+          await parity.checkRevision(existing.dir, selected, hooks.checkParity);
+          library.rollback({ library: root, project, revision: r.revision_id });
+        }
         return { revision_id: r.revision_id, current: true, reused: true };
       }
       if (existing.manifest.complete) retained.push(existing);
@@ -150,6 +153,8 @@ async function run(argv, hooks = {}) {
     phase('prepare');
     const recorded = await recorder.recordRevision(imported.dir, { out: o.out ? need('out') : imported.dir, retained, capture: hooks.capture, profile: imported.manifest.profile.capture });
     phase('record');
+    const parityCounts = await parity.checkRevision(imported.dir, selected, hooks.checkParity);
+    phase('parity');
     const thumbnailCounts = await thumbnails(imported.dir, retained, hooks);
     phase('thumbnail');
     library.finalize(imported.dir, { selected: reader.selected(project), library: root });
@@ -157,7 +162,7 @@ async function run(argv, hooks = {}) {
     const result = library.publishRevision({ dir: imported.dir, library: root });
     phase('install');
     const generated = recorded.views.map(view => view.generated).filter(Boolean);
-    const outcome = { ...result, counts: { captured: generated.filter(g => !g.reused_from).length, reused: generated.filter(g => g.reused_from).length }, thumbnails: thumbnailCounts };
+    const outcome = { ...result, counts: { captured: generated.filter(g => !g.reused_from).length, reused: generated.filter(g => g.reused_from).length }, thumbnails: thumbnailCounts, parity: parityCounts };
     if (result.current && !result.reused && !result.incomplete) {
       // Pruning follows only a selection this process has just read back verified.
       try {

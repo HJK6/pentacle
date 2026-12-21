@@ -75,6 +75,7 @@ function browser(profile = PROFILE) {
   const captured = [], thumbnails = [];
   return { captured, thumbnails, profile, hooks: {
     captureProfile: async () => structuredClone(profile),
+    checkParity: async () => {},
     capture: async ({ file }) => { captured.push(path.basename(file, '.png')); fs.writeFileSync(file, Buffer.concat([PNG, Buffer.from('capture ' + captured.length)])); },
     thumbnail: async ({ png, width, height, settings, file }) => { thumbnails.push(path.basename(file, '.webp')); fs.writeFileSync(file, Buffer.concat([WEBP, Buffer.from(L.sha256(L.canonical({ png: L.sha256(png), width, height, settings })))])); },
   } };

@@ -823,3 +823,50 @@ echo '{"type":"prompt.list.ok","ok":true,"questions":[]}'
   assert.deepEqual(lines[1].remove.map(item => item.revision_id), [ids.A]);
   assert.deepEqual(x.revisions().sort(), [ids.B, ids.C, ids.D].sort());
 });
+
+test('publish refuses a screen whose browser content edges disagree without changing selection', async t => {
+  const x = lab(t);
+  fixture.pages(x.drop, { views: { a: fixture.page('Original') } });
+  const first = await x.publish();
+  await x.write('a.html', fixture.page('Changed'));
+  x.fake.hooks.checkParity = async () => { throw new Error('content edges differ: a'); };
+  await assert.rejects(x.publish(), /content edges differ: a/);
+  assert.equal(x.reader().selected('example').manifest.revision_id, first.revision_id);
+});
+
+test('parity compares screen IDs, capture keys and viewports to the selected revision', async t => {
+  const x = lab(t), checked = [];
+  fixture.pages(x.drop, { views: { a: fixture.page('A'), b: fixture.page('B') } });
+  x.fake.hooks.checkParity = async screens => { checked.push(screens.map(s => s.id)); };
+  const first = await x.publish();
+  assert.deepEqual(first.parity, { checked: 2, reused: 0 });
+  assert.equal((await x.publish()).revision_id, first.revision_id);
+  x.edit(d => { d.views[0].title = 'Renamed'; });
+  const second = await x.publish();
+  assert.deepEqual(second.parity, { checked: 0, reused: 2 });
+  assert.deepEqual(second.counts, { captured: 0, reused: 2 });
+  await x.write('a.html', fixture.page('Changed'));
+  assert.deepEqual((await x.publish()).parity, { checked: 1, reused: 1 });
+  x.edit(d => { d.views[0].id = 'renamed'; });
+  assert.deepEqual((await x.publish()).parity, { checked: 1, reused: 1 });
+  x.edit(d => { d.views[1].viewport.width = 810; });
+  assert.deepEqual((await x.publish()).parity, { checked: 1, reused: 1 });
+  assert.deepEqual(checked, [['a', 'b'], ['a'], ['renamed'], ['b']]);
+});
+
+test('reselecting an older retained revision checks changed screens before selection', async t => {
+  const x = lab(t), oldDrop = path.join(x.root, 'old-drop'), checked = [];
+  fixture.pages(x.drop, { views: { a: fixture.page('A'), b: fixture.page('B') } });
+  fs.cpSync(x.drop, oldDrop, { recursive: true });
+  x.fake.hooks.checkParity = async screens => { checked.push(screens.map(s => s.id)); };
+  const old = await x.publish();
+  await x.write('a.html', fixture.page('Changed'));
+  const current = await x.publish();
+  x.fake.hooks.checkParity = async screens => { checked.push(screens.map(s => s.id)); throw new Error('a: content edges differ'); };
+  await assert.rejects(x.publishDrop(oldDrop), /content edges differ/);
+  assert.equal(x.reader().selected('example').manifest.revision_id, current.revision_id);
+  x.fake.hooks.checkParity = async screens => { checked.push(screens.map(s => s.id)); };
+  assert.equal((await x.publishDrop(oldDrop)).revision_id, old.revision_id);
+  assert.equal(x.reader().selected('example').manifest.revision_id, old.revision_id);
+  assert.deepEqual(checked, [['a', 'b'], ['a'], ['a'], ['a']]);
+});

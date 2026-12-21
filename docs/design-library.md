@@ -147,7 +147,9 @@ Install the repository development dependencies and Playwright's recording
 helper (`npx playwright install ffmpeg`). Chromium/Chrome and system `ffmpeg` /
 `ffprobe` must be installed. `PENTACLE_CHROME`, `PENTACLE_FFMPEG`,
 `PENTACLE_FFPROBE` and `PENTACLE_PYTHON` can name the provisioned executables.
-The browser uses its sandbox; there are no certificate or harness bypass flags.
+When changed screens need parity checks, the publisher also needs macOS with
+Swift (`/usr/bin/swift`) and system WebKit/WKWebView. The browser uses its
+sandbox; there are no certificate or harness bypass flags.
 
 Use an owned staging directory **outside** the synchronized library:
 
@@ -159,8 +161,12 @@ node scripts/design-library.cjs publish \
 ```
 
 `publish` imports immutable source, prepares documents, captures views, records
-flows, verifies content hashes, installs an immutable revision and atomically
-selects it last. Failed flows preserve current. Incomplete drops remain indexed
+flows, checks horizontal content edges in Chrome and WKWebView, verifies
+content hashes, installs an immutable revision and atomically selects it last.
+The parity check measures new or changed prepared screens before selection; it
+reuses a screen in the currently selected verified revision only when its ID,
+capture key and viewport match. Reselecting an older revision checks its changed
+screens first. A mismatch or failed check preserves current. Failed flows preserve current. Incomplete drops remain indexed
 drafts and never select current. An identical input with verified retained
 output is reused. Tool/dependency/output changes produce a new revision.
 
