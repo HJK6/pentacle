@@ -690,6 +690,7 @@ class ThreadLedger:
         self.direct_lock = asyncio.Lock()
         self._public_fence_recovery_task = None
         self.available = False
+        self.thread_home = False
         self.init_error = None
         self.subscriber_timing = False
 
@@ -820,6 +821,7 @@ class ThreadLedger:
                 suffix = tags.tag_argument(conn)
                 certified = thread_public_append.receiver_ready(conn)
             self.store.no_reply_final_suffix = suffix
+            self.thread_home = tags.setting(conn, tags.LEGACY_CUTOFF) == "on"
             self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
             return certified
         try:
@@ -1282,6 +1284,8 @@ class ThreadLedger:
                     result = operation(conn, external)
                 if action == "setting.set" and result["name"] in {tags.REQUIRED, tags.KINDS}:
                     self.store.no_reply_final_suffix = tags.tag_argument(conn)
+                if action == "setting.set" and result["name"] == tags.LEGACY_CUTOFF:
+                    self.thread_home = result["value"] == "on"
                 if action == "setting.set" and result["name"] == tags.FILING:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result

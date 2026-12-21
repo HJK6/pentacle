@@ -436,6 +436,8 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
 
 /* The fluid stage is desktop-only. Phone layout keeps the existing shell. */
 .assistant-head,.sidebar-setting{display:none}
+.thread-home{display:block;margin:8px auto 16px;min-height:44px;padding:0 20px;border-radius:22px;background:var(--raised);color:var(--accent);font:600 15px var(--display)}
+.thread-home:hover,.thread-home:focus-visible{box-shadow:0 0 0 1px var(--accent)}
 @media(min-width:600px){
   .next-app{position:relative}
   .next-app>.rail{order:-1;z-index:6}

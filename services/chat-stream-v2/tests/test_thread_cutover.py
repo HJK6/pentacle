@@ -257,3 +257,27 @@ def test_lane_update_reuses_its_publication_and_thread(tmp_path, monkeypatch):
         assert [e["subject_id"] for e in entries] == [key]
         assert entries[0]["pointer"]["lane_event_id"] == "update"
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_primary_home_navigation_tracks_the_cutoff_across_restart(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "home.db")))
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+
+        def switched():
+            return h.composite.project_session({})["capabilities"].get("thread_home_v2") is True
+
+        assert not switched()
+        await enable(h)
+        assert not switched()
+        await cutoff(h)
+        assert switched()
+        h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        assert switched()
+        await enable(h, "off")
+        assert switched()
+        await cutoff(h, "off")
+        assert not switched()
+    _run(tmp_path, journey, front_desk=True)

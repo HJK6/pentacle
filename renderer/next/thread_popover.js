@@ -66,4 +66,16 @@ function createThreadPopover(cc) {
     return { destroy };
   };
 }
-module.exports = { createThreadPopover };
+// Keep home history in place. A destination is chosen in the existing scoped
+// Threads view, which also owns opening drafts and original-ID recovery.
+function mountThreadHome(host, openThreads) {
+  const button = host.ownerDocument.createElement('button');
+  button.type = 'button';
+  button.className = 'thread-home';
+  button.textContent = 'Open Threads';
+  button.onclick = openThreads;
+  host.appendChild(button);
+  return { focus: () => button.focus(), dispose: () => button.remove() };
+}
+
+module.exports = { createThreadPopover, mountThreadHome };
