@@ -1028,6 +1028,8 @@ html[data-theme=light] :is(.rv-review,.nq-report-counts){--rv-info:color-mix(in 
 .threads-detail{display:flex;flex:1;flex-direction:column;overflow:hidden}
 .threads-detail .card-title{margin-left:10px}
 .threads-older{display:block;margin:0 auto 8px;line-height:18px}
+.assistant-earlier-history{width:min(720px,calc(100% - 24px));max-height:calc(100% - 24px);padding:12px;border:1px solid var(--line-strong);border-radius:18px}
+.assistant-earlier-history .threads-detail{max-height:calc(100dvh - 72px)}
 .threads-history:has(.threads-older:not([hidden])) .thread-inner{min-height:calc(100% - 36px)}
 .threads-entry{max-width:720px;margin:0 auto;padding:0 0 20px 22px;border-left:2px solid var(--accent-line);white-space:pre-wrap;overflow-wrap:anywhere}.threads-entry.input .threads-entry-text{width:fit-content;max-width:90%;margin-left:auto;padding:9px 14px;border-radius:18px;background:var(--raised)}.threads-entry.event,.threads-entry-label{color:var(--faint);font-size:12.5px}.threads-entry-label{margin-bottom:5px}
 .threads-list .threads-compose{margin:4px 0}

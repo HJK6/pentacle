@@ -241,7 +241,7 @@ def timeline_key(row):
 
 
 def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None,
-                  actor=None, work=False, home=False):
+                  actor=None, work=False, home_stream=None):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
@@ -249,7 +249,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         thread_registry.require_enabled(conn)
         if not tags.THREAD_ID.fullmatch(identity):
             raise ValueError("thread_id_invalid")
-        if not home:
+        if not home_stream:
             thread_home.require_ordinary(conn, identity)
     if type(limit) is not int or not 0 < limit < 2**63:
         raise ValueError("thread_limit_invalid")
@@ -259,10 +259,15 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     if kind == "stream":
         where.append("e.subject_stream=?")
         params.append(identity)
+    elif kind == "thread" and home_stream and not thread_home.source_belongs(conn, home_stream, identity):
+        source = """(SELECT kind AS subject_kind,stream_id AS subject_stream,occurrence_id AS subject_id
+            FROM v2_assistant_home_occurrences WHERE stream_id=? AND source_thread_id=?) AS members
+            CROSS JOIN v2_thread_entries e USING(subject_kind,subject_stream,subject_id)"""
+        params.extend((home_stream, identity))
     elif kind == "thread":
         # A native send can freeze tag writes. Include original routes as
         # membership alongside tags and immutable lifecycle events.
-        sources = json.dumps(thread_registry.thread_source_ids(conn, identity))
+        sources = json.dumps([identity] if home_stream else thread_registry.thread_source_ids(conn, identity))
         # CROSS JOIN keeps the small membership set outside the lookup even
         # when ORDER BY/LIMIT would favor a scan of the global time index.
         source = """(
@@ -299,7 +304,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     if thread_direct._initialized(conn):
         where.append(organization.VISIBLE_SOURCE)
         params.append(actor)
-    if not home:
+    if not home_stream:
         where.append(thread_home.VISIBLE_SUBJECT)
     if work:
         where.append("""NOT EXISTS (SELECT 1 FROM v2_assistant_composite_routes r
@@ -1033,14 +1038,19 @@ class ThreadLedger:
                 if not owner:
                     raise ValueError("thread_not_found")
                 if action == thread_home.RESOLVE:
-                    return thread_home.resolve_anchor(conn, stream, owner, identity, args.get("message_id"))
-                if identity == owner or not thread_home.source_belongs(conn, stream, identity):
+                    resolved = thread_home.resolve_anchor(conn, stream, owner, identity, args.get("message_id"))
+                    resolved["earlier_history"] = (tags.setting(conn, tags.SHARED_HOME_HISTORY) == "on"
+                                                   and thread_home.earlier_source(conn, stream, owner, identity))
+                    return resolved
+                if (tags.setting(conn, tags.SHARED_HOME_HISTORY) != "on"
+                        or not thread_home.earlier_source(conn, stream, owner, identity)):
                     raise ValueError("thread_not_found")
                 actor = thread_record.operator(self, auth)
-                rows = timeline_rows(conn, ("thread", identity), actor=actor, home=True,
+                rows = timeline_rows(conn, ("thread", identity), actor=actor, home_stream=stream,
                                      limit=args.get("limit", 50), after_key=args.get("after_key"))
                 enrich_timeline(conn, self, rows, identity, "operator", auth, True)
-                return {"entries": rows, "next_key": timeline_key(rows[-1]) if rows else None}
+                return {"stream_id": stream, "source_thread_id": identity,
+                        "entries": rows, "next_key": timeline_key(rows[-1]) if rows else None}
             if action == thread_start.STATUS:
                 return thread_start.status(conn, self, args, auth)
             if action == thread_answer.READ:

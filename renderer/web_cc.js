@@ -444,6 +444,7 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
       ...(protocol === 'composite_v2' ? [protocol] : [])),
     threadTimeline: (namespace, threadId, afterKey) => threadCall('thread-ledger:timeline', namespace, threadId, afterKey),
     threadHomeResolve: (namespace, threadId, messageId) => threadCall('thread-ledger:homeResolve', namespace, threadId, messageId),
+    threadHomeHistory: (namespace, threadId, afterKey) => threadCall('thread-ledger:homeHistory', namespace, threadId, afterKey),
     threadStatus: (namespace, threadId, originalRequestId, requestId) =>
       threadCall('thread-ledger:status', namespace, threadId, originalRequestId, requestId),
     threadStatusV2: (namespace, threadId, originalRequestId, requestId) =>

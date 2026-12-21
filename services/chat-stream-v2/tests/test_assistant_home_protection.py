@@ -531,13 +531,18 @@ def test_old_home_link_keeps_its_assistant_anchor_and_distinct_history_cursor(tm
             assert owner != alias
             enabled = await peer.rpc("thread_ledger.setting.set", name=thread_tags.PROTECTED_HOME, value="on")
             assert enabled["value"] == "on"
+            unavailable = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias)
+            assert unavailable["error_code"] == "thread_not_found"
+            await rpc(h, "setting.set", name=thread_tags.SHARED_HOME_HISTORY, value="on")
             anchored = await peer.rpc("thread_ledger." + thread_home.RESOLVE, thread_id=alias)
             assert (anchored["thread_id"], anchored["message_id"], anchored["daemon_seq"]) == (
                 owner, "earlier", original["assistant_composite"]["event_id"])
+            assert anchored["earlier_history"] is True
             first = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, limit=1)
             second = await peer.rpc("thread_ledger." + thread_home.HISTORY, thread_id=alias, limit=1, after_key=first["next_key"])
             assert first["entries"] and second["entries"] and first["next_key"] != second["next_key"]
             assert identify(first) != identify(second)
+            assert (first["source_thread_id"], first["stream_id"]) == (alias, COMPOSITE_CHAT)
             assert (await peer.rpc("thread_ledger.timeline", thread=alias))["error_code"] == "thread_not_found"
             no_other_scope = await peer.rpc("thread_ledger." + thread_home.RESOLVE, thread_id=alias, message_id="latest")
             assert no_other_scope["error_code"] == "thread_not_found"

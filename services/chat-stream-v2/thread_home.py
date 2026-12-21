@@ -142,6 +142,12 @@ def source_belongs(conn, stream, source):
                         (stream, source)).fetchone() is not None
 
 
+def earlier_source(conn, stream, owner, source):
+    return bool(source and source != owner and (
+        source_belongs(conn, stream, source) or conn.execute("""SELECT 1 FROM v2_assistant_home_occurrences
+            WHERE stream_id=? AND source_thread_id=? LIMIT 1""", (stream, source)).fetchone()))
+
+
 def resolve_anchor(conn, stream, owner, source, message_id):
     if source is not None and not isinstance(source, str):
         raise ValueError("thread_not_found")

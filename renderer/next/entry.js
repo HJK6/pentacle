@@ -43,6 +43,8 @@ const { mountSettingsFields } = require('./settings_fields');
 const { trackScroll } = require('./scroll_activity');
 const { createShellBridge } = require('./shell_bridge');
 const { createThreadPopover } = require('./thread_popover');
+const { readAssistantHistoryPage } = require('./threads_read_model');
+const { renderThreadHistory } = require('./thread_history');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, createChatHistory } = require('./chat_history');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
@@ -164,6 +166,7 @@ const assistantThread = node('div', 'thread', assistant);
 const assistantInner = node('div', 'thread-inner', assistantThread);
 const assistantVoice = node('div', 'voice-host', assistantThread);
 const assistantComposer = node('div', 'composer-host', assistant);
+let earlierAssistantReader = null;
 const showAssistantWorking = mountWorkingRow(assistantComposer);
 const chatHistory = new Map();
 const usePane = key => { state.layout = layout.markUsed(state.layout, key); };
@@ -998,6 +1001,8 @@ function render() {
       popover.replaceChildren();
     }
   }
+  if (earlierAssistantReader && (a?.stream_id !== earlierAssistantReader.streamId
+      || a?.capabilities?.shared_home_history_v1 !== true)) earlierAssistantReader.close();
   if (protectedHome && pendingThreadLink) void openProtectedThreadLink(a);
   focusOnScreen();
   paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a?.stream_id);
@@ -1243,6 +1248,67 @@ function showAssistant() {
   syncLayout();
   if (!wasOnStage && !wasOverlay && !assistant.hidden && innerWidth >= layout.PHONE_WIDTH) assistantComposerControl?.focus();
 }
+function openEarlierAssistantHistory(streamId, sourceId, scope, place) {
+  earlierAssistantReader?.close();
+  const dialog = node('dialog', 'threads-view assistant-earlier-history', document.body);
+  dialog.setAttribute('aria-label', 'Earlier history');
+  const frame = node('section', 'threads-detail', dialog);
+  const closeButton = node('button', 'threads-older', frame);
+  closeButton.textContent = 'Back to conversation';
+  const body = node('div', 'thread threads-history', frame);
+  const older = node('button', 'threads-older', body);
+  older.textContent = 'Load earlier messages';
+  older.hidden = true;
+  const transcript = node('div', 'thread-inner', body);
+  const entries = new Map();
+  let cursor, loading = false;
+  const reader = { streamId, close: () => dialog.close() };
+  earlierAssistantReader = reader;
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    if (earlierAssistantReader !== reader) return;
+    earlierAssistantReader = null;
+    if (place && assistantSession()?.stream_id === streamId) assistantThread.scrollTop = restoreTranscriptPlace(assistantInner, place);
+  }, { once: true });
+  closeButton.onclick = reader.close;
+  async function load() {
+    if (!dialog.open || loading || cursor === null) return;
+    loading = true;
+    older.disabled = true;
+    try {
+      const reply = await cc.threadHomeHistory(scope.namespace, sourceId, cursor ?? null);
+      const current = await cc.threadScopeGet();
+      if (!dialog.open || earlierAssistantReader !== reader) return;
+      if (current?.namespace !== scope.namespace || current.connectionGeneration !== scope.connectionGeneration) {
+        reader.close(); return;
+      }
+      const page = readAssistantHistoryPage(reply, sourceId, streamId);
+      if (cursor && JSON.stringify(page.nextKey) === JSON.stringify(cursor)) throw new Error('History cursor did not advance');
+      const visible = new Set(store.selectSessionDetail(streamId, { visibleCount: 'all', includeDraft: false })
+        ?.transcriptItems.map(item => item.messageId));
+      for (const entry of page.entries) {
+        const message = entry.subjectKind === 'publication' ? `publication:${entry.subjectId}` : entry.subjectId;
+        if (entry.subjectStream !== streamId || !visible.has(message)) entries.set(JSON.stringify(entry.identity), entry);
+      }
+      cursor = page.nextKey;
+      renderThreadHistory(transcript, [...entries.values()].reverse(), view);
+      older.hidden = cursor === null;
+      if (!entries.size && older.hidden) transcript.textContent = 'Earlier history unavailable';
+    } catch {
+      if (!dialog.open || earlierAssistantReader !== reader) return;
+      entries.clear();
+      older.hidden = true;
+      cursor = null;
+      transcript.textContent = 'Earlier history unavailable';
+    } finally {
+      loading = false;
+      older.disabled = false;
+    }
+  }
+  older.onclick = () => void load();
+  dialog.showModal();
+  void load();
+}
 async function openProtectedThreadLink(session) {
   const threadId = pendingThreadLink;
   pendingThreadLink = null;
@@ -1258,12 +1324,12 @@ async function openProtectedThreadLink(session) {
         || resolved.stream_id !== session.stream_id || messageId && resolved.message_id !== messageId) return;
     if (!messageId && typeof resolved.message_id === 'string') messageId = resolved.message_id;
     showAssistant();
-    if (!messageId) return;
+    const place = transcriptPlace(assistantInner);
     const pane = paneFor(assistantInner);
     const sameReader = () => assistantSession()?.stream_id === session.stream_id
       && assistantInner.dataset.streamId === session.stream_id && !assistant.hidden;
     let oldest;
-    while (sameReader()) {
+    while (messageId && sameReader()) {
       const detail = store.selectSessionDetail(session.stream_id, { visibleCount: 'all', includeDraft: false });
       const index = detail?.transcriptItems.findIndex(item => item.messageId === messageId) ?? -1;
       if (index >= 0) {
@@ -1272,7 +1338,7 @@ async function openProtectedThreadLink(session) {
         paintRows(assistantInner, session.stream_id);
         const key = JSON.stringify([session.stream_id, detail.transcriptItems[index].id]);
         transcriptRows(assistantInner).find(row => row.dataset.transcriptKey === key)?.scrollIntoView({ block: 'center' });
-        break;
+        return;
       }
       const retained = historyReads.retained(session.stream_id).oldest;
       if (!historyReads.hasOlder(session.stream_id) || retained === oldest) break;
@@ -1280,6 +1346,8 @@ async function openProtectedThreadLink(session) {
       const page = await historyReads.loadOlderPage(session.stream_id, sameReader);
       if (!page?.ok || !page.received) break;
     }
+    if (sameReader() && resolved.earlier_history === true
+      && assistantSession()?.capabilities?.shared_home_history_v1 === true) openEarlierAssistantHistory(session.stream_id, threadId, scope, place);
   } catch { /* Treat an unavailable protected link like an unavailable thread. */ }
 }
 brand.onclick = showAssistant;
@@ -1495,6 +1563,7 @@ async function loadSnapshot() {
   } finally { recoveryPending = false; if (recoveryEpoch !== null && readySignals !== signal && cc.webConnectionState?.()?.open) void loadSnapshot().catch(() => {}); }
 }
 cc.onDisconnect?.(({ epoch }) => {
+  earlierAssistantReader?.close();
   if (state.popover === 'threads') closePopover();
   closeThread();
   recoveryEpoch = null;

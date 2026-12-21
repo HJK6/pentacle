@@ -76,6 +76,13 @@ function createThreadRpc({ client, authority } = {}) {
     return read(event.sender, scope,
       { type, thread_id: threadId, ...(messageId ? { message_id: messageId } : {}) }, type);
   }
+  function homeHistory(event, scope, threadId, afterKey) {
+    if (!present(threadId) || (afterKey != null && (!Array.isArray(afterKey) || afterKey.length !== 4
+      || afterKey.some(value => typeof value !== 'string')))) throw new TypeError('Thread unavailable');
+    const type = 'thread_ledger.assistant.home.history';
+    return read(event.sender, scope, { type, thread_id: threadId,
+      ...(afterKey ? { after_key: afterKey.slice() } : {}) }, type);
+  }
   function status(event, scope, threadId, originalRequestId, requestId) {
     if (![threadId, originalRequestId, requestId].every(present) || originalRequestId === requestId) throw new TypeError('Thread unavailable');
     return read(event.sender, scope, { type: 'thread_ledger.thread.append.status', thread_id: threadId,
@@ -123,6 +130,6 @@ function createThreadRpc({ client, authority } = {}) {
     });
   }
   function invalidate(sender) { openings.delete(sender); shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
-  return { list, show, timeline, homeResolve, status, statusV2, pending, append, start, startStatus, invalidate };
+  return { list, show, timeline, homeResolve, homeHistory, status, statusV2, pending, append, start, startStatus, invalidate };
 }
 module.exports = { createThreadRpc };
