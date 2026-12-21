@@ -885,9 +885,11 @@ def _recurring_call(
 def _print_recurring_table(rows: list[dict[str, object]]) -> None:
     print("recurring_id                          name                  recurrence                                state   next_fire_local            next_fire_utc               last_result          missed")
     for row in rows:
-        last = str(row.get("last_result") or "-")
-        if row.get("last_result_reason"):
-            last += f":{row['last_result_reason']}"
+        review = row.get("loop_run") or {}
+        last = str(review.get("state") or row.get("last_result") or "-")
+        reason = review.get("reason") if review else row.get("last_result_reason")
+        if reason:
+            last += f":{reason}"
         print(
             f"{str(row.get('recurring_id') or ''):<37} "
             f"{str(row.get('name') or '')[:21]:<21} "
@@ -988,6 +990,20 @@ def schedule_recurring_list(args: argparse.Namespace) -> int:
         _print_recurring_table([row for row in rows if isinstance(row, dict)])
 
     return _recurring_call(args, {"type": "schedule.recurring.list"}, "list", mutation=False, render=render)
+
+
+def schedule_recurring_review(args: argparse.Namespace) -> int:
+    try:
+        data = json.loads(args.data)
+        if not isinstance(data, dict):
+            raise ValueError("expected an object")
+    except ValueError as exc:
+        print(f"Invalid review data: {exc}", file=sys.stderr)
+        return 2
+    return _recurring_call(args, {
+        "type": "schedule.recurring.review", "recurring_id": args.recurring_id,
+        "action": args.action, "data": data,
+    }, "review", mutation=args.action not in ("history", "findings"))
 
 
 def schedule_recurring_get(args: argparse.Namespace) -> int:
@@ -6771,6 +6787,15 @@ def build_parser() -> argparse.ArgumentParser:
     recurring_list.add_argument("--from", dest="from_stream_id")
     recurring_list.add_argument("--timeout", type=float, default=30.0)
     recurring_list.set_defaults(func=schedule_recurring_list)
+    review = recurring_sub.add_parser("review", help="Manage an opt-in recurring review")
+    review.add_argument("recurring_id")
+    review.add_argument("action", choices=("enroll", "history", "address", "retire", "findings",
+                                             "accept", "verify", "dismiss", "reopen", "link", "grant", "publish"))
+    review.add_argument("--data", default="{}", help="JSON object with action arguments")
+    review.add_argument("--request-id")
+    review.add_argument("--from", dest="from_stream_id")
+    review.add_argument("--timeout", type=float, default=30.0)
+    review.set_defaults(func=schedule_recurring_review)
     recurring_get = recurring_sub.add_parser("get")
     recurring_get.add_argument("recurring_id")
     recurring_get.add_argument("--json", action="store_true")

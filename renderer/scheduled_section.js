@@ -40,6 +40,10 @@ function formatRelative(iso, nowMs = Date.now()) {
 }
 
 function lastRunText(rule) {
+  if (rule.loop_run) {
+    const { state, reason } = rule.loop_run;
+    return reason ? state + ': ' + reason : state;
+  }
   if (rule.last_result === 'missed') return `missed: ${rule.last_result_reason || 'unknown'}`;
   if (rule.last_result === 'fired') return 'fired';
   return 'never run';

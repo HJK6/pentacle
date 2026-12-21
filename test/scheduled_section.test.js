@@ -241,3 +241,15 @@ test('stream client sends pause, resume and update with only the editable fields
   reply(sent);
   await update;
 });
+
+test('enrolled review displays evidence instead of the dispatch label', () => {
+  for (const state of ['scheduled', 'running', 'completed', 'failed']) {
+    const row = projectRecurringRow(rule({last_result: 'fired', loop_run: {
+      state, reason: state === 'failed' ? '<missing>' : null,
+    }}));
+    const html = scheduledSectionHtml({recurring: [row], schedules: [], nowMs: NOW});
+    assert.ok(html.includes('Last: ' + state));
+    assert.ok(!html.includes('Last: fired'));
+    if (state === 'failed') assert.ok(html.includes('&lt;missing&gt;'));
+  }
+});
