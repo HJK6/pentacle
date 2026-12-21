@@ -557,10 +557,10 @@ def _codex_command(
     parts = _command_parts(machine.codex_bin)
     executable = _resolve_local_executable(parts[0] if parts else "codex")
     args = parts[1:]
-    # Pre-trust the exact launch directory so honoring a spawn --cwd into a fresh
-    # worktree does not stall on Codex's interactive folder-trust prompt. Mirrors
-    # the `[projects."<path>"] trust_level = "trusted"` entry Codex persists.
-    args.extend(["-c", f'projects."{effective_cwd}".trust_level="trusted"'])
+    # Codex splits -c keys on dots even inside quotes. SpawnCtl already
+    # persists trust for the exact directory before creating the pane.
+    if "." not in effective_cwd:
+        args.extend(["-c", f'projects."{effective_cwd}".trust_level="trusted"'])
     for required in CODEX_REQUIRED_FLAGS:
         if required not in args:
             args.append(required)
