@@ -11,7 +11,7 @@ import time
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES
 import outcome_custody
 import store_lifecycle_authority
-from store_work_lanes import OPEN_WORK_STATES, _session_conn, other_open_lane_conn, work_lane_lead_qualifies
+from store_work_lanes import OPEN_WORK_STATES, _session_conn, qualified_lead_lane_conn
 import thread_direct_tell_archive as tell_archive
 import thread_peer_ingress as peer
 import thread_tags as tags
@@ -229,9 +229,7 @@ def _cohort(conn, stream, generation, at, *, desk=False, lead=False, current_lea
     seat = _session_conn(conn, stream)
     if not generation and seat is not None:
         generation = seat.get("session_generation")
-    if (lane := other_open_lane_conn(conn, "", stream, generation)) and work_lane_lead_qualifies(
-        {"bound_stream_id": stream, "bound_generation": generation}, seat,
-    ):
+    if qualified_lead_lane_conn(conn, stream, generation):
         return "bound_lead"
     return None
 

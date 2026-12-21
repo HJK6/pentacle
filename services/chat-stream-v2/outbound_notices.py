@@ -555,8 +555,10 @@ class OutboundNoticeQueue:
                 "urgent": kind in _URGENT_KINDS,
             }
             if work_notice:
-                message["_thread_work_check"] = partial(thread_work_notice.check_input,
-                                                        self.thread_ledger, self.owner)
+                import work_lane_vacancy
+                check = (work_lane_vacancy.check_input if row["notice_id"].startswith(work_lane_vacancy.PREFIX)
+                         else thread_work_notice.check_input)
+                message["_thread_work_check"] = partial(check, self.thread_ledger, self.owner)
             if kind in {"account_cap_reminder","account_cap_blocker"}:
                 from account_pool_control import NOTICE_TOKEN
                 message.update(_pool_notice_token=NOTICE_TOKEN,_pool_notice_metadata=metadata,_pool_notice_kind=kind)

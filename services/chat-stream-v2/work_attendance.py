@@ -300,8 +300,10 @@ def managed_seat_conn(conn, stream, generation, desk_stream):
     row = _session(conn, stream)
     if not row or row["status"] != "open" or row["session_generation"] != generation:
         return False
-    if conn.execute("SELECT 1 FROM v2_assistant_composite_lanes WHERE work_state IN ('active','paused','blocked') "
-                    "AND bound_stream_id=? AND bound_generation=? LIMIT 1", (stream, generation)).fetchone():
+    from store_work_lanes import lane_executor_conn
+    lane = conn.execute("SELECT * FROM v2_assistant_composite_lanes WHERE work_state IN ('active','paused','blocked') "
+                        "AND bound_stream_id=? AND bound_generation=? LIMIT 1", (stream, generation)).fetchone()
+    if lane and (not lane["accountable_thread_id"] or lane_executor_conn(conn, lane)):
         return True
     if item_seat(row, stream, attendance_desk_conn(conn)) and attendance_ids(row):
         return True

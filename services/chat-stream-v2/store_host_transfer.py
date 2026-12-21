@@ -520,8 +520,9 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
     move_disposition_custody_conn(conn, sid, gen, target, tgen)
     follow_seat(conn, sid, gen, target, tgen)
     for key,gkey in (('bound_stream_id','bound_generation'),('visible_chat_stream_id','visible_chat_generation')):
+        mapped = " AND accountable_thread_id IS NULL" if key == "bound_stream_id" else ""
         conn.execute(f'''UPDATE v2_assistant_composite_lanes SET {key}=?,{gkey}=?,version=version+1,updated_at=?
-            WHERE {key}=? AND {gkey}=?''',(target,tgen,stamp(),sid,gen))
+            WHERE {key}=? AND {gkey}=?{mapped}''',(target,tgen,stamp(),sid,gen))
     # Lane members are spec identifiers, not stream ids: preserve members_json.
     moved_schedules = {}
     for schedule in conn.execute('''SELECT * FROM v2_schedules WHERE state IN ('pending','retry_pending')

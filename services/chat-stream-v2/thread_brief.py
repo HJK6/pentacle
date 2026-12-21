@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from assistant_brief import CAP_BYTES, clip, epoch
 from store_work_index import effective_membership_conn, effective_membership_ids_conn
-from store_work_lanes import _session_conn, lane_row_conn, work_lane_lead_qualifies
+from store_work_lanes import lane_executor_conn, lane_row_conn
 from _shared.work_goals import goal_progress
 from _shared.work_observations import unresolved_member
 from thread_ledger import _goal_lanes, entry_line, progress, progress_text, timeline_rows
@@ -71,10 +71,8 @@ def _member_counts(members):
 
 
 def _legacy_lead(conn, lane):
-    if lane and lane.get("bound_stream_id"):
-        seat = _session_conn(conn, lane["bound_stream_id"])
-        if work_lane_lead_qualifies(lane, seat):
-            return lane["bound_stream_id"]
+    if lane and (lead := lane_executor_conn(conn, lane)):
+        return lead["stream_id"]
     return None
 
 

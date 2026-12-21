@@ -270,4 +270,6 @@ async def return_due(composite):
     for message in messages:
         await ledger.write(lambda conn: _return_one(conn, ledger.store, stream, message))
     from thread_work_notice import tick
+    from work_lane_vacancy import tick as tick_lane_vacancies
+    await tick_lane_vacancies(ledger)
     await tick(ledger)
