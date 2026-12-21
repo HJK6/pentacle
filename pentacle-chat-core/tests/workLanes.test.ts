@@ -325,3 +325,17 @@ test('projects normalize and grouping preserves every lane even when references 
   delete raw.projects;
   assert.deepEqual(normalizeWorkLanesInventory(raw)!.projects, []);
 });
+
+test('an accountable thread survives vacancy without inheriting a legacy lead', () => {
+  const owner = 'thr-' + 'a'.repeat(32);
+  const project = (fields: object) => normalizeWorkLanesInventory({
+    ...fixture.inventory_frame, lanes: [{ ...fixture.inventory_frame.lanes[0], ...fields }],
+  })!.lanes[0];
+  const executor = { stream_id: 'sample:new', generation: 'g2' };
+  assert.equal('executor' in project({}), false);
+  assert.equal('executor' in project({ executor }), false);
+  assert.equal(project({ accountable_thread_id: owner, executor: null }).accountable_thread_id, owner);
+  assert.equal(project({ accountable_thread_id: owner, executor: null }).executor, null);
+  assert.deepEqual(project({ accountable_thread_id: owner, executor }).executor, executor);
+  assert.equal(project({ accountable_thread_id: owner, executor: { stream_id: 'sample:old' } }).executor, undefined);
+});

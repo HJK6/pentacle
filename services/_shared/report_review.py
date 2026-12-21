@@ -374,7 +374,7 @@ class Review:
             row = self.conn.execute("SELECT * FROM asset_comments WHERE comment_id=?", (cid,)).fetchone()
         return dict(comment=dict(row, block_id=row["block_id"] or None, resolved=bool(row["resolved"])))
 
-    def submit(self, msg, question):
+    def submit(self, msg, question, *, home_answer_actor=None):
         before = self.snapshot(True)["unsent"]
         self.accepts = dict.fromkeys(self.accepts, True)
         self.conn.execute(f"""UPDATE asset_comments SET resolved=0, resolved_by=NULL, resolved_at=NULL,
@@ -397,6 +397,8 @@ class Review:
         if self.record.get("origin_thread_id"):
             receipt.update(origin_thread_id=self.record["origin_thread_id"],
                            author_generation=self.record["author_generation"])
+        if home_answer_actor:
+            receipt["home_answer_actor"] = home_answer_actor
         self.conn.execute("""INSERT INTO report_submits
                           (submit_id,stream_id,asset_id,revision,question_id,receipt,delivery)
                           VALUES (?,?,?,?,?,?,'pending')""",

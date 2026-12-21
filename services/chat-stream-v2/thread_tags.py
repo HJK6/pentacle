@@ -20,6 +20,8 @@ from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
 LEGACY_CUTOFF = "thread.legacy.cutoff"
+PROTECTED_HOME = "assistant.home.protection"
+SHARED_HOME_HISTORY = "assistant.home.shared_history"
 APPEND_V2 = "thread.append.v2.enabled"
 ASSET_WRITES = "thread.assets.writes"
 EVOLUTION = "thread.evolution.writes"
@@ -54,6 +56,8 @@ CHECK_WITHDRAWN = (CHECK_OFF_REASON, "fleet_gap_released")
 CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
     LEGACY_CUTOFF: "off",
+    PROTECTED_HOME: "off",
+    SHARED_HOME_HISTORY: "off",
     APPEND_V2: "off",
     ASSET_WRITES: "off",
     EVOLUTION: "off",
@@ -231,7 +235,8 @@ def setting_value(name, value):
         elif re.fullmatch(r"[1-9][0-9]{0,5}", value) and CHECK_INTERVAL_RANGE[0] <= int(value) <= CHECK_INTERVAL_RANGE[1]:
             return value
         raise ValueError("thread_setting_invalid")
-    if name == LEAD_MODE and value == "observe" or name == LANE_OWNERSHIP and value == "prepare":
+    if (name == LEAD_MODE and value == "observe" or name == LANE_OWNERSHIP and value == "prepare"
+            or name == PROTECTED_HOME and value == "paused"):
         return value
     if name != KINDS:
         if value in {"on", "off"} or name == HEARTBEAT_MODE and value == "passive":

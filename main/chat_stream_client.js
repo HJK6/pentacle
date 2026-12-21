@@ -766,6 +766,8 @@ try {
     const payload = composite
       ? { type: 'send', stream_id: targetId, message: text, msg_id: optimisticId }
       : { type: 'send', host, session_name: sessionName, text };
+    if (composite && session.capabilities?.thread_home_v2 === true) payload.thread_home_v2 = true;
+    if (composite && session.capabilities?.protected_home_v1 === true) payload.protected_home_v1 = true;
     if (!composite && typeof optimisticId === 'string' && optimisticId) payload.optimistic_id = optimisticId;
     // Intentional lower-level agent callers may request one guarded Escape.
     // Operator IPC drops urgency; the composite branch never carries it.
@@ -1509,6 +1511,7 @@ try {
     this._clearRestartRecovery();
     this._isAlive = true;
     this._clearWelcomeTimer();
+    this._checkHistoryCredential = false;
     if (this._heartbeatTimer) clearInterval(this._heartbeatTimer);
     this._heartbeatTimer = setInterval(() => this._heartbeatTick(), this._heartbeatMs);
     const runtimeDir = runtimeDirectory();
@@ -1709,10 +1712,15 @@ try {
         }
       }
       if (this._handshakeState !== 'ready') return;
+      if (msg.type === 'thread_ledger.assistant.home.history.ok') this._checkHistoryCredential = true;
       if (this._handleFetchBlobChunk(msg)) {
         return;
       }
       if (this._handleCommandResponse(msg)) {
+        return;
+      }
+      if (msg.type === 'pong' && !msg.request_id) {
+        if (this._checkHistoryCredential) this._forwardFrame(msg);
         return;
       }
       if (msg.type === 'ping') {
@@ -1825,6 +1833,7 @@ try {
     }
     this._isAlive = false;
     ws.ping();
+    if (this._checkHistoryCredential) ws.send(JSON.stringify({ type: 'ping' }));
   }
 
   _scheduleReconnect() {

@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
-const { readThreadList, readThreadContext, readTimelinePage } = require('../renderer/next/threads_read_model');
+const { readThreadList, readThreadContext, readTimelinePage, readAssistantHistoryPage } = require('../renderer/next/threads_read_model');
 
 test('list preserves projected destination, state, activity and missing lane context', () => {
   const rows = readThreadList(wire.list);
@@ -53,4 +53,17 @@ test('timeline keeps full body, author, pointer, attribution and opaque continua
   assert.equal(page.entries[3].preview, true);
   assert.deepEqual(page.nextKey, wire.timeline.next_key);
   assert.throws(() => readTimelinePage({ ...wire.timeline, next_key: ['bad'] }), /cursor/);
+});
+
+test('earlier assistant history keeps its source and continuation scoped', () => {
+  const source = wire.show.thread_id;
+  const stream = 'fixture:assistant';
+  const reply = { ...wire.timeline, type: 'thread_ledger.assistant.home.history.ok',
+    source_thread_id: source, stream_id: stream };
+  const page = readAssistantHistoryPage(reply, source, stream);
+  assert.deepEqual(page.nextKey, wire.timeline.next_key);
+  assert.ok(page.entries.some(row => row.sourceMissing));
+  assert.throws(() => readAssistantHistoryPage(reply, 'other-source', stream), /Invalid/);
+  assert.throws(() => readAssistantHistoryPage(reply, source, 'other-stream'), /Invalid/);
+  assert.throws(() => readTimelinePage(reply), /Invalid/);
 });

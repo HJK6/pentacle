@@ -24,3 +24,7 @@ export function futureQuestionSnooze(question: SnoozeField | null | undefined, n
 export function questionLaterMessage(questionId: string, title: string, text: string): string {
   return `Later for question ${questionId} "${title}": ${text.trim()}`;
 }
+
+export function questionLaterDraft(questionId: string, detail: string): string {
+  return [`Discuss when to revisit question ${questionId}.`, detail.trim()].filter(Boolean).join(' ');
+}

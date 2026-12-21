@@ -387,6 +387,8 @@ class AssistantComposite:
         broadcast: Broadcast | None = None,
         question_operation: QuestionOperation | None = None,
         question_answer: QuestionAnswer | None = None,
+        home_question_state: Callable[[str, str], Awaitable[str | None]] | None = None,
+        home_question_recover: Callable[[str, str, str], Awaitable[bool]] | None = None,
         publication_attachments: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
         voice_answers_validate: VoiceAnswersValidate | None = None,
         sessions: Any = None,
@@ -407,6 +409,8 @@ class AssistantComposite:
         self.broadcast = broadcast
         self.question_operation = question_operation
         self.question_answer = question_answer
+        self.home_question_state = home_question_state
+        self.home_question_recover = home_question_recover
         self.voice_answers_validate = voice_answers_validate
         self.publication_attachments = publication_attachments
         self._worker: asyncio.Task[None] | None = None
@@ -848,8 +852,27 @@ class AssistantComposite:
     async def enrich_events(self, events):
         ids = [event.get("message_id") for event in events if event.get("kind") == "USER" and event.get("message_id")]
         activity = await self.store.assistant_composite_activity(stream_id=self.config.stream_id, input_ids=ids)
-        return [{**event, "raw": {**(event.get("raw") or {}), "assistant_activity": activity[event["message_id"]]}}
-                if event.get("message_id") in activity else event for event in events]
+        home = {}
+        if getattr(self.thread_ledger, "protected_home", False) and self.thread_ledger.shared_home_history:
+            from thread_home import history_publications
+
+            publication_ids = [event["message_id"] for event in events if isinstance(event.get("message_id"), str)]
+            try:
+                home = await self.store.read_feature(
+                    lambda conn: history_publications(conn, self.config.stream_id, publication_ids))
+            except (TimeoutError, sqlite3.Error):
+                # Keep the authorized original page available if ownership cannot be read.
+                log.warning("assistant_home_history_unavailable stream=%s", self.config.stream_id)
+        result = []
+        for event in events:
+            message_id = event.get("message_id")
+            metadata = {}
+            if message_id in activity:
+                metadata["assistant_activity"] = activity[message_id]
+            if message_id in home and home[message_id] == event.get("daemon_seq"):
+                metadata["assistant_home"] = True
+            result.append({**event, "raw": {**(event.get("raw") or {}), **metadata}} if metadata else event)
+        return result
 
     async def _update_route(self, *args, **kwargs):
         result = await self.store.update_assistant_composite_route(*args, **kwargs)
@@ -880,6 +903,12 @@ class AssistantComposite:
         })
         if self.config.name == primary_assistant_name() and getattr(self.thread_ledger, "thread_home", False):
             projected["capabilities"]["thread_home_v2"] = True
+        if self.config.name == primary_assistant_name() and getattr(self.thread_ledger, "protected_home", False):
+            from thread_home import CAPABILITY, SHARED_HISTORY_CAPABILITY
+
+            projected["capabilities"][CAPABILITY] = True
+            if self.thread_ledger.shared_home_history:
+                projected["capabilities"][SHARED_HISTORY_CAPABILITY] = True
         # Store owns composite lifecycle generations too. A projection must
         # never invent a generation when no authoritative row supplied one.
         if not isinstance(row.get("session_generation"), str) or not row["session_generation"]:
@@ -890,17 +919,19 @@ class AssistantComposite:
         self, msg: dict[str, Any], *, operator_principal: str | None = None,
         scoped_credential_id: str | None = None, desk_dispatch: bool | None = None,
         operator_admission: Callable[[], str | None] | None = None,
+        home_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Accept literal operator input once and wake the routing consumer."""
         async with self._binding_lock:
             return await self._accept_input_locked(msg, operator_principal=operator_principal,
                 scoped_credential_id=scoped_credential_id, desk_dispatch=desk_dispatch,
-                operator_admission=operator_admission)
+                operator_admission=operator_admission, home_report=home_report)
 
     async def _accept_input_locked(
         self, msg: dict[str, Any], *, operator_principal: str | None = None,
         scoped_credential_id: str | None = None, desk_dispatch: bool | None = None,
         operator_admission: Callable[[], str | None] | None = None,
+        home_report: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not self.enabled:
             raise ValueError("assistant_composite_disabled")
@@ -953,15 +984,25 @@ class AssistantComposite:
         # invitation to run the classifier.  Validate a new reply before
         # admitting its USER event; a durable retry returns its old receipt
         # even if the downstream binding has since handed off.
+        question_id = _optional_id(msg.get("reply_to_question_id"))
+        home_question = home_report is not None
+        if existing is None and question_id and self.home_question_state is not None:
+            state = await self.home_question_state(self.config.stream_id, question_id)
+            if state is not None and state != "open":
+                raise ValueError("assistant_home_question_settled")
+            home_question = home_question or state == "open"
         explicit_target = None if existing is not None else await self._explicit_reply_target({
             "reply_to_message_id": _optional_id(msg.get("reply_to_message_id")),
-            "reply_to_question_id": _optional_id(msg.get("reply_to_question_id")),
+            "reply_to_question_id": question_id,
+            "home_question": home_question,
         })
         record = await self.store.admit_assistant_composite_input(
             stream_id=self.config.stream_id,
             input_identity=input_identity,
             input_request_id=request_id,
             public_home=self.config.name == primary_assistant_name(),
+            home_question_answer=home_question,
+            home_report=home_report,
             home_ledger=self.thread_ledger if msg.get("thread_home_v2") is True else None,
             body=body,
             attachments=attachments,
@@ -983,6 +1024,13 @@ class AssistantComposite:
             if (msg.get("_auth_context") or {}).get("outbound_finisher") is True else None,
         )
         receipt_id = record.get("receipt_id")
+        from thread_home import CAPABILITY
+
+        protected_client = (msg.get(CAPABILITY) is True and scoped_credential_id is None
+                            and operator_admission is not None
+                            and self.config.name == primary_assistant_name()
+                            and getattr(self.thread_ledger, "protected_home", False))
+        capabilities = {CAPABILITY: True} if protected_client else {}
         await self.refresh_activity()
         if not record.get("duplicate"):
             self._advance_summary(record["event"])
@@ -993,9 +1041,19 @@ class AssistantComposite:
                 from ingest import report_broadcast_failure
                 await report_broadcast_failure(self.broadcast, [record["event"]], "assistant_input")
                 raise
-        if not record.get("duplicate"):
+        # A submitted review owns its question resolution and releases its own route.
+        if home_report is None and question_id and json.loads(record.get("route_json") or "{}").get("home_question_answer_pending"):
+            if self.question_answer is None:
+                raise ValueError("assistant_question_answer_adapter_unavailable")
+            # The question store keys this answer by the accepted USER ID even
+            # when the client lost a receipt and used a different transport ID.
+            answer = await self.question_answer(question_id, body, dict(msg, request_id=input_identity))
+            if answer.get("ok") and answer.get("source_confirmed"):
+                await self.store.complete_assistant_home_question(stream_id=self.config.stream_id,
+                                                                  input_identity=input_identity, question_id=question_id)
+            self._wake_worker()
+        elif home_report is None and not record.get("duplicate"):
             if explicit_target is not None:
-                question_id = _optional_id(msg.get("reply_to_question_id"))
                 if question_id:
                     # The existing durable question row remains the answer
                     # lifecycle.  Its issuer is historical provenance only;
@@ -1022,6 +1080,7 @@ class AssistantComposite:
                             "routing_state": record["routing_state"],
                             "delivery_state": record.get("delivery_state"),
                             "duplicate": False,
+                            **capabilities,
                         }
                     lane = await self.store.get_assistant_composite_lane_for_question(
                         stream_id=self.config.stream_id, question_id=question_id,
@@ -1072,6 +1131,7 @@ class AssistantComposite:
             "routing_state": record["routing_state"],
             "delivery_state": record.get("delivery_state"),
             "duplicate": bool(record.get("duplicate")),
+            **capabilities,
         }
 
     async def _voice_answers_for(self, route: dict[str, Any]) -> dict[str, Any] | None:
@@ -1140,11 +1200,13 @@ class AssistantComposite:
                 lane = await self.store.get_assistant_composite_lane_for_question(
                     stream_id=self.config.stream_id, question_id=question_id,
                 )
-                if (lane is None
-                        or str(lane.get("bound_stream_id") or "") != self.config.direct_primary_stream_id
-                        or str(lane.get("bound_generation") or "") != self.config.direct_primary_generation):
+                current_lane = (lane is not None
+                                and str(lane.get("bound_stream_id") or "") == self.config.direct_primary_stream_id
+                                and str(lane.get("bound_generation") or "") == self.config.direct_primary_generation)
+                if not current_lane and not route.get("home_question"):
                     raise ValueError("assistant_direct_question_stale")
-                lane_id = str(lane["lane_id"])
+                if current_lane:
+                    lane_id = str(lane["lane_id"])
             if reply_id:
                 prior = await self.store.get_assistant_composite_route(
                     stream_id=self.config.stream_id, input_identity=reply_id,
@@ -1251,10 +1313,30 @@ class AssistantComposite:
         try:
             async with self._worker_lock:
                 binding_retry_route = None
+                checked_home_answers = set()
+                failed_home_answers = set()
                 while True:
+                    if self._worker_rewake:
+                        # An explicit wake retries failed reads without spinning on them.
+                        checked_home_answers.difference_update(failed_home_answers)
+                        failed_home_answers.clear()
                     # Reset before claiming so any wake during claim/classify is
                     # observed at the exit decisions below (worker-exit race).
                     self._worker_rewake = False
+                    if self.home_question_recover is not None and self.config.name == primary_assistant_name():
+                        stream_id = self.config.stream_id
+                        for input_id, question_id in await self.store.pending_assistant_home_answers(stream_id):
+                            if input_id in checked_home_answers:
+                                continue
+                            checked_home_answers.add(input_id)
+                            try:
+                                if await self.home_question_recover(stream_id, input_id, question_id):
+                                    await self.store.complete_assistant_home_question(
+                                        stream_id=stream_id, input_identity=input_id, question_id=question_id)
+                            except Exception as exc:
+                                failed_home_answers.add(input_id)
+                                log.warning("Assistant home answer recovery failed for input %s (%s)",
+                                            input_id, type(exc).__name__)
                     route = await self.store.claim_assistant_composite_route(
                         stream_id=self.config.stream_id, owner=self._owner,
                         public_home=self.config.name == primary_assistant_name(),
@@ -2098,7 +2180,8 @@ class AssistantComposite:
         # live/history overlap by daemon_seq. Activity refresh must not prevent
         # delivery of a note that has already committed.
         if self.broadcast is not None and (proactive or not stored.get("duplicate")):
-            await self.broadcast({"type": "chat.event", "event": stored["event"]})
+            event, = await self.enrich_events([stored["event"]])
+            await self.broadcast({"type": "chat.event", "event": event})
         await self.refresh_activity()
         if not stored.get("duplicate"):
             # One push per committed user-facing reply.  The publish-key dedup means
@@ -2623,7 +2706,7 @@ def _validate_operation_payload(
         "lane.close": ({"completion_message_id", "completion_disposition"}, set()),
         # ``actions`` is the existing durable-question store's fixed companion
         # to its prompt envelope; it is not an alternate question protocol.
-        "question.open": ({"envelope"}, {"actions"}),
+        "question.open": ({"envelope"}, {"actions", "thread_id"}),
         "question.cancel": ({"question_id"}, set()),
         "route.resolve": ({"schema_version", "disposition", "lane_id", "depends_on_message_id", "reason"}, set()),
     }
