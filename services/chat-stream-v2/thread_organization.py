@@ -5,6 +5,7 @@ import json
 from _shared.lane_hues import resolve_hue
 from store_routing import _member_finalized_conn
 import thread_lifecycle as lifecycle
+import thread_home
 import thread_registry as registry
 import thread_tags as tags
 
@@ -35,7 +36,7 @@ def overview(conn, stream, state, actor, path):
         for r in conn.execute("SELECT thread_id FROM v2_thread_direct_starts WHERE operator IS NOT ?", (actor,))
     }
     items, activity, placements, linked = [], {}, {}, {}
-    for row in conn.execute(registry.CURRENT + " ORDER BY t.rowid DESC", (stream,)):
+    for row in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.rowid DESC", (stream,)):
         if state is not None and state != row["state"]:
             continue
         key = row["thread_id"]

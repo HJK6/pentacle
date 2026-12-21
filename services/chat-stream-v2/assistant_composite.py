@@ -880,6 +880,10 @@ class AssistantComposite:
         })
         if self.config.name == primary_assistant_name() and getattr(self.thread_ledger, "thread_home", False):
             projected["capabilities"]["thread_home_v2"] = True
+        if self.config.name == primary_assistant_name() and getattr(self.thread_ledger, "protected_home", False):
+            from thread_home import CAPABILITY
+
+            projected["capabilities"][CAPABILITY] = True
         # Store owns composite lifecycle generations too. A projection must
         # never invent a generation when no authoritative row supplied one.
         if not isinstance(row.get("session_generation"), str) or not row["session_generation"]:

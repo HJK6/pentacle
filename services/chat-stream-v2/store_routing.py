@@ -2328,7 +2328,8 @@ class _RoutingStoreMixin:
                     return record
                 if public_home and not scoped_credential_id and not desk_dispatch:
                     import thread_tags
-                    if thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on":
+                    if (thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on"
+                            or thread_tags.setting(conn, thread_tags.PROTECTED_HOME) != "off"):
                         if not direct_primary or home_ledger is None or not operator_origin():
                             raise ValueError("thread_writer_upgrade_required")
                         import thread_record

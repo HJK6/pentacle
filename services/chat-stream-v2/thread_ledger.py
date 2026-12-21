@@ -32,6 +32,7 @@ import thread_reply_duty
 import thread_lead_reply
 import thread_registry
 import thread_direct
+import thread_home
 import thread_public_append
 import thread_direct_answers
 import thread_assets
@@ -248,6 +249,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         thread_registry.require_enabled(conn)
         if not tags.THREAD_ID.fullmatch(identity):
             raise ValueError("thread_id_invalid")
+        thread_home.require_ordinary(conn, identity)
     if type(limit) is not int or not 0 < limit < 2**63:
         raise ValueError("thread_limit_invalid")
     params = []
@@ -296,6 +298,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
     if thread_direct._initialized(conn):
         where.append(organization.VISIBLE_SOURCE)
         params.append(actor)
+    where.append(thread_home.VISIBLE_SUBJECT)
     if work:
         where.append("""NOT EXISTS (SELECT 1 FROM v2_assistant_composite_routes r
             WHERE e.subject_kind='operator_message' AND r.stream_id=e.subject_stream
@@ -691,6 +694,7 @@ class ThreadLedger:
         self._public_fence_recovery_task = None
         self.available = False
         self.thread_home = False
+        self.protected_home = False
         self.init_error = None
         self.subscriber_timing = False
 
@@ -822,6 +826,7 @@ class ThreadLedger:
                 certified = thread_public_append.receiver_ready(conn)
             self.store.no_reply_final_suffix = suffix
             self.thread_home = tags.setting(conn, tags.LEGACY_CUTOFF) == "on"
+            self.protected_home = tags.setting(conn, tags.PROTECTED_HOME) != "off"
             self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
             return certified
         try:
@@ -934,6 +939,8 @@ class ThreadLedger:
 
         def load(conn):
             self._authorize(conn, "brief", auth)
+            if target[0] == "thread":
+                thread_home.require_ordinary(conn, target[1])
             return read_sections(conn, self.composite, target, now)
 
         return await self.store.read_feature(load)
@@ -1008,6 +1015,8 @@ class ThreadLedger:
                 lock = sessions._lifecycle_lock(*sessions.split(lead["stream_id"]))
 
         def operation(conn, external=None):
+            if action.startswith("thread."):
+                thread_home.require_ordinary(conn, identity, args.get("survivor_id"))
             if action == thread_start.STATUS:
                 return thread_start.status(conn, self, args, auth)
             if action == thread_answer.READ:
@@ -1122,6 +1131,8 @@ class ThreadLedger:
                             t[0] == "thread" and tags.tag_text(t) == args.get("tag") for t in live):
                         kinds.append("thread")
                 target = tags.parse_tag(args.get("tag"), kinds)
+                if target[0] == "thread":
+                    thread_home.require_ordinary(conn, target[1])
                 if action == "tag.add" and target == tags.GENERAL_QUESTION and any(
                         not tags.is_exclusive(live) for live in tags.live_tags(conn, entry.subject)):
                     # general_question may not join a work set; reclassify by removing the work tags first.
@@ -1164,11 +1175,16 @@ class ThreadLedger:
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
-                if name in (tags.EVOLUTION, tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP, tags.LEGACY_CUTOFF) and role != "operator":
+                operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
+                                     tags.LEGACY_CUTOFF, tags.PROTECTED_HOME)
+                if name in (*operator_settings, tags.EVOLUTION) and role != "operator":
                     raise ValueError(UNAUTHORIZED)
-                if name in (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP, tags.LEGACY_CUTOFF):
+                if name in operator_settings:
                     thread_record.operator(self, auth)
-                value = tags.set_setting(conn, name, args.get("value"), host=getattr(self.server, "local_host", None))
+                value = args.get("value")
+                if name == tags.PROTECTED_HOME:
+                    value = thread_home.configure(conn, self, tags.setting_value(name, value))
+                value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
                     text += (" — classify pending inputs before first reply" if value == "on" else
@@ -1286,6 +1302,8 @@ class ThreadLedger:
                     self.store.no_reply_final_suffix = tags.tag_argument(conn)
                 if action == "setting.set" and result["name"] == tags.LEGACY_CUTOFF:
                     self.thread_home = result["value"] == "on"
+                if action == "setting.set" and result["name"] == tags.PROTECTED_HOME:
+                    self.protected_home = result["value"] != "off"
                 if action == "setting.set" and result["name"] == tags.FILING:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result
