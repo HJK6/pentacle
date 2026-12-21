@@ -1067,7 +1067,8 @@ html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=neutral]{--threa
 @media (min-width:600px) {
   .pane, .thread-card > .threads-detail {container-type:inline-size}
   :is(.pane,.thread-card) .thread {padding-inline:0}
-  :is(.pane,.thread-card) .thread-inner {width:calc(100cqi - 48px)}
+  :is(.pane,.thread-card) .thread-inner,
+  .pane > .thread > .voice-host {width:calc(100cqi - 48px)}
   .thread-card :is(.next-working,.next-composer) {width:calc(100% - 48px)}
   .thread-card .next-composer {margin-bottom:12px}
 }
