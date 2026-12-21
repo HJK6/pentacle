@@ -944,7 +944,7 @@ async def run(args: argparse.Namespace) -> int:
             "optimistic_id": dispatch_id,
             "from_stream_id": route_stream_id,
             "_assistant_expected_generation": str(route.get("route_target_generation") or "")
-            if route_payload.get("admission_mode") == "direct_primary" else None,
+            if route_payload.get("admission_mode") == "direct_primary" or route.get("_accountable_lane_dispatch") else None,
         })
 
     async def _validate_voice_answers(binding, *, stream_id):

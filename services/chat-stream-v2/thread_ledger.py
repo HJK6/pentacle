@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import Counter
-from contextlib import ExitStack, nullcontext
+from contextlib import AsyncExitStack, ExitStack, nullcontext
 import json
 import logging
 import sqlite3
@@ -34,24 +34,34 @@ import thread_registry
 import thread_direct
 import thread_public_append
 import thread_direct_answers
+import thread_assets
 import thread_organization as organization
 import thread_request
 import thread_delivery_resolver as resolver
 import thread_composite
+import thread_record
+import thread_start
+import thread_answer
 import thread_subscription
 import thread_source_events as source_events
 import thread_source_audit
 import thread_tags as tags
+import thread_work
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
-           | thread_registry.ACTIONS | thread_direct.ACTIONS | {"thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status"})
+           | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS
+           | {thread_work.PREVIEW, thread_record.APPEND, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.ANSWER,
+               "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
-          | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {"thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
+          | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES
+          | {thread_record.APPEND, thread_start.START, thread_answer.ANSWER,
+              "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "thread.append.status", "subscription.get",
-                             "subscription.list", "rebuild", "rows.list", *thread_registry.READS))
+                             "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS,
+                             thread_start.STATUS, thread_answer.READ))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 #: kv key holding the episode of an announced initialize failure until a later boot recovers it.
@@ -84,6 +94,22 @@ def _actor_role(conn, composite, server, auth):
                 and (advisor.get("stream_id"), advisor.get("generation")) == (stream, generation)):
             return "advisor", stream, generation
     return "seat", stream, generation
+
+
+async def _closing_reports(stack, assets, sources, assignments):
+    # Publish takes lifecycle then review. Never queue here: submit takes
+    # review then host transfer, while ask takes host transfer then lifecycle.
+    busy = False
+    try:
+        async with asyncio.timeout(0):
+            await stack.enter_async_context(assets._review_lock)
+    except TimeoutError:
+        busy = True
+    # The lifecycle lock prevents first publication even when an unrelated
+    # review owns the lock. A bound report needs a stable review snapshot.
+    cards = await assets._call("thread_close_cards", sources=sources, busy=busy, assignments=assignments)
+    if cards is None or (cards and not await assets.notify._db.call("thread_cards_consumed", cards)):
+        return "thread_review_busy" if busy else "thread_report_pending"
 
 
 def _require_lead(conn, actor, generation, identity):
@@ -213,7 +239,8 @@ def timeline_key(row):
     return [row[name] for name in TIMELINE_KEY]
 
 
-def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None, actor=None):
+def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None,
+                  actor=None, work=False):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
@@ -225,18 +252,33 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         raise ValueError("thread_limit_invalid")
     params = []
     where = []
+    source = "v2_thread_entries e"
     if kind == "stream":
         where.append("e.subject_stream=?")
         params.append(identity)
+    elif kind == "thread":
+        # A native send can freeze tag writes. Include original routes as
+        # membership alongside tags and immutable lifecycle events.
+        sources = json.dumps(thread_registry.thread_source_ids(conn, identity))
+        # CROSS JOIN keeps the small membership set outside the lookup even
+        # when ORDER BY/LIMIT would favor a scan of the global time index.
+        source = """(
+            SELECT subject_kind,subject_stream,subject_id FROM v2_thread_tags
+                WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?))
+                AND retired_at IS NULL AND subject_kind!='thread_event'
+            UNION
+            SELECT 'thread_event','',CAST(sequence AS TEXT) FROM v2_thread_events
+                WHERE thread_id IN (SELECT value FROM json_each(?))
+            UNION
+            SELECT 'operator_message',stream_id,input_identity FROM v2_assistant_composite_routes
+                WHERE stream_id IN (SELECT 'thread:'||value FROM json_each(?))
+                AND route_id GLOB 'thread-route-*'
+                AND (routing_state='queued' OR json_extract(route_json,'$.admission_mode')='thread_v2')
+            ) AS members CROSS JOIN v2_thread_entries e USING(subject_kind,subject_stream,subject_id)"""
+        params.extend((sources, sources, sources))
     else:
         filter_sql = "(t.target_kind=? AND t.target_id=?)"
-        if kind == "thread":
-            # Read original references in place. Undo simply changes the set of sources.
-            sources = json.dumps(thread_registry.thread_source_ids(conn, identity))
-            filter_sql = "(t.target_kind=? AND t.target_id IN (SELECT value FROM json_each(?)))"
-            params.extend((kind, sources))
-        else:
-            params.extend((kind, identity))
+        params.extend((kind, identity))
         if kind == "lane":
             if goal_lanes is None:
                 goal_lanes = _goal_lanes(tags._state_conn(conn))
@@ -248,26 +290,17 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         tagged = """EXISTS (SELECT 1 FROM v2_thread_tags t
             WHERE t.subject_kind=e.subject_kind AND t.subject_stream=e.subject_stream AND t.subject_id=e.subject_id
             AND t.retired_at IS NULL AND (""" + filter_sql + "))"
-        if kind == "thread":
-            # Event membership comes solely from the immutable source row.
-            tagged = f"""((e.subject_kind!='thread_event' AND {tagged}) OR
-                (e.subject_kind='thread_event' AND e.subject_id IN (
-                    SELECT CAST(sequence AS TEXT) FROM v2_thread_events
-                    WHERE thread_id IN (SELECT value FROM json_each(?)))))"""
-            params.append(sources)
-            # A second USER can commit while a prior send freezes tag writes.
-            # Use its original route as membership until ordinary filing.
-            tagged = f"""({tagged} OR (e.subject_kind='operator_message' AND e.subject_stream=?
-                AND EXISTS (SELECT 1 FROM v2_assistant_composite_routes r
-                    WHERE r.stream_id=e.subject_stream AND r.input_identity=e.subject_id
-                    AND r.route_id GLOB 'thread-route-*' AND r.routing_state='queued')))"""
-            params.append("thread:" + identity)
         where.append(tagged)
     # A source reference can itself identify a private producer. Filter
     # before the page limit so neither entries nor continuation keys expose it.
     if thread_direct._initialized(conn):
         where.append(organization.VISIBLE_SOURCE)
         params.append(actor)
+    if work:
+        where.append("""NOT EXISTS (SELECT 1 FROM v2_assistant_composite_routes r
+            WHERE e.subject_kind='operator_message' AND r.stream_id=e.subject_stream
+            AND r.input_identity=e.subject_id AND r.error_code=?)""")
+        params.append(thread_answer.STOP)
     if before is not None:
         where.append("e.happened_at<?")
         params.append(_date(before))
@@ -280,7 +313,7 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
         where.append("e.entry_kind IN (" + ",".join("?" for _ in kinds) + ")")
         params.extend(kinds)
     rows = [_entry_out(row) for row in conn.execute(
-        "SELECT e.* FROM v2_thread_entries e WHERE " + " AND ".join(where) +
+        f"SELECT e.* FROM {source} WHERE " + (" AND ".join(where) or "1") +
         " ORDER BY e.happened_at DESC,e.subject_id,e.subject_kind,e.subject_stream LIMIT ?", (*params, limit))]
     # Older materialized lead changes include current and prior generations.
     for row in rows:
@@ -310,6 +343,42 @@ def _read_full_text(conn, row, identity, public_operator):
         text = None
     row["full_text"] = isinstance(text, str)
     row["text"] = text if row["full_text"] else row["opening_words"]
+
+
+def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_operator=None, *, byte_budget=None):
+    checked = set()
+    for index, row in enumerate(rows):
+        if row["subject_stream"].startswith("thread:"):
+            if row["subject_kind"] == "operator_message":
+                row["request_id"] = row["subject_id"]
+            elif row["subject_kind"] == "publication":
+                ref = conn.execute("""SELECT reply_to_message_id FROM v2_assistant_composite_publications
+                    WHERE stream_id=? AND publication_key=?""", (row["subject_stream"], row["subject_id"])).fetchone()
+                if ref:
+                    row["request_id"] = ref[0]
+            stream = row["subject_stream"]
+            if stream not in checked and row.get("request_id") and thread_record.authorize_subject(
+                    conn, ledger, ("operator_message", stream, row["request_id"]), role, auth):
+                checked.add(stream)
+        if full:
+            _read_full_text(conn, row, identity, public_operator)
+        if byte_budget is not None:
+            # Always return one whole entry so a large message cannot stall the cursor.
+            byte_budget -= len(json.dumps(row, ensure_ascii=False).encode())
+            if index and byte_budget < 0:
+                del rows[index:]
+                break
+        if row["subject_kind"] != "delivery":
+            continue
+        for source in row["pointer"].get("sources", ()):
+            if source[0] != "request":
+                continue
+            saved = thread_request.stored_decisions(conn, tuple(source))
+            timing = next((item for item in (saved or {}).get("deliveries", ())
+                           if item["delivery_id"] == row["subject_id"] and item.get("timing_reason")), None)
+            if timing:
+                row["timing_fallback"] = {"requested": timing["requested_timing"],
+                                          "reason": timing["timing_reason"], "row": timing["rule"]}
 
 
 def entry_line(row):
@@ -621,6 +690,7 @@ class ThreadLedger:
         self.direct_lock = asyncio.Lock()
         self._public_fence_recovery_task = None
         self.available = False
+        self.thread_home = False
         self.init_error = None
         self.subscriber_timing = False
 
@@ -734,6 +804,7 @@ class ThreadLedger:
                 tags.initialize(conn)
                 thread_registry.initialize(conn)
                 thread_direct.initialize(conn)
+                thread_record.initialize(conn)
                 thread_public_append.initialize(conn)
                 organization.initialize(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
@@ -750,6 +821,7 @@ class ThreadLedger:
                 suffix = tags.tag_argument(conn)
                 certified = thread_public_append.receiver_ready(conn)
             self.store.no_reply_final_suffix = suffix
+            self.thread_home = tags.setting(conn, tags.LEGACY_CUTOFF) == "on"
             self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
             return certified
         try:
@@ -836,7 +908,18 @@ class ThreadLedger:
         return self.available
 
     def wire_handlers(self):
-        return {"thread_ledger." + action: self.handle for action in ACTIONS}
+        handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
+        for action in ("thread.list", thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS):
+            handlers["thread_ledger." + action] = self._handle_operator_record
+        return handlers
+
+    async def _handle_operator_record(self, msg, *, admit_operator=None):
+        # Pin the server's connection-bound proof across queueing and transaction entry.
+        auth = dict(msg.get("_auth_context") or {})
+        auth["current_operator"] = admit_operator() if admit_operator else None
+        return await self.handle(dict(msg, _auth_context=auth))
+
+    _handle_operator_record.takes_operator_admission = True
 
     async def handle(self, msg):
         action = msg["type"].removeprefix("thread_ledger.")
@@ -875,6 +958,10 @@ class ThreadLedger:
             raise ValueError("thread_ledger_unavailable")
         if action in thread_direct.ACTIONS:
             return await thread_direct.request(self, action, args, auth)
+        if action == thread_start.START:
+            return await thread_start.admit(self, args, auth)
+        if action == thread_record.APPEND:
+            return await thread_record.admit(self, args, auth)
         if action == "thread.append.v1":
             return await thread_composite.admit(self, args, auth)
         if action == "thread.append":
@@ -891,19 +978,44 @@ class ThreadLedger:
         # prompt.ask holds this same producer lock from admission through its separate store commit.
         releasing = action in {"thread.park", "thread.defer", "thread.finish", "thread.retire",
                                "thread.merge", "thread.lead.clear", "thread.lead.set"}
-        lead = None
+        closing = action in ("thread.finish", "thread.retire")
+        splitting = action == thread_work.UNDO
+        notify = getattr(self.server, "notify", None)
+        assets = getattr(notify, "report_assets", None) if closing or splitting else None
+        report_error = None
+        lead = scope = None
         lock = nullcontext()
         identity = args.get("thread_id")
-        if releasing and isinstance(identity, str):
+        if (releasing or splitting) and isinstance(identity, str):
+            def current_binding(conn):
+                if splitting:
+                    target = thread_registry.canonical_thread_id(conn, identity)
+                    return thread_leads.current_lead(conn, target), target
+                current = thread_leads.current_lead(conn, identity)
+                if not closing:
+                    return current, None
+                # Include a clear followed by a return to the same seat (or no seat).
+                version = conn.execute("SELECT max(sequence) FROM v2_thread_events WHERE thread_id=?",
+                                       (identity,)).fetchone()[0]
+                sources = thread_registry.thread_source_ids(conn, identity)
+                return current, (version, sources, thread_work.assignments(conn, sources, "report"))
             def binding(conn):
                 self._authorize(conn, action, auth)
-                return thread_leads.current_lead(conn, identity)
-            lead = await self.store.read_feature(binding)
+                return current_binding(conn)
+            lead, scope = await self.store.read_feature(binding)
             sessions = getattr(self.server, "sessions", None)
             if lead and sessions is not None:
                 lock = sessions._lifecycle_lock(*sessions.split(lead["stream_id"]))
 
-        def operation(conn):
+        def operation(conn, external=None):
+            if action == thread_start.STATUS:
+                return thread_start.status(conn, self, args, auth)
+            if action == thread_answer.READ:
+                return thread_answer.read(conn, self, args, auth)
+            if action == thread_answer.ANSWER:
+                return thread_answer.answer(conn, self, args, auth)
+            if action in thread_record.READS:
+                return thread_record.read(conn, self, action, args, auth)
             if action == "thread.append.status":
                 return thread_composite.status(conn, self, args, auth)
             if action == "thread.reply":
@@ -911,6 +1023,16 @@ class ThreadLedger:
             if action == "thread.post":
                 return thread_lead_publish.post(conn, self.composite_stream, args, auth)
             role, actor, generation = self._authorize(conn, action, auth)
+            if action == thread_work.PREVIEW:
+                if role not in {"desk", "operator"}:
+                    raise ValueError(UNAUTHORIZED)
+                thread_registry.require_enabled(conn)
+                with ExitStack() as readers:
+                    items, _ = thread_work.plan(conn, self, args, readers)
+                    target = args["survivor_id"]
+                    return dict(thread_id=identity, survivor_id=target, work_tags=items,
+                                expected_revision=thread_registry.revision(conn, identity, self.questions_path),
+                                expected_survivor_revision=thread_registry.revision(conn, target, self.questions_path))
             if action == "thread.proposal":
                 if role != "desk":
                     raise ValueError(UNAUTHORIZED)
@@ -923,25 +1045,49 @@ class ThreadLedger:
             if action in thread_registry.ACTIONS:
                 if role == "seat":
                     _require_lead(conn, actor, generation, args.get("thread_id"))
-                if releasing and isinstance(identity, str) and thread_leads.current_lead(conn, identity) != lead:
+                if (releasing or splitting) and isinstance(identity, str) and current_binding(conn) != (lead, scope):
                     raise ValueError("thread_revision_conflict")
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
-                    return organization.overview(conn, self.composite_stream, args.get("state"), actor, self.questions_path)
+                    overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,
+                                                     self.questions_path)
+                    if role == "operator" and thread_start.available(conn, self, auth):
+                        overview["start_protocol"] = thread_record.PROTOCOL
+                    return overview
                 previous_open = None
                 if action == "thread.open" and isinstance(args.get("request_id"), str):
                     previous_open = conn.execute("SELECT thread_id FROM v2_threads WHERE stream_id=? AND request_id=?",
                                                  (self.composite_stream, args["request_id"])).fetchone()
+                    if previous_open and thread_start.is_start(
+                            thread_record.lookup(conn, args["request_id"]), self.composite_stream, previous_open[0]):
+                        if role == "operator":
+                            thread_record.operator(self, auth)
+                        raise ValueError(thread_composite.CONFLICT)
+                desk_merge = (role == "desk" and action in ("thread.merge", thread_work.UNDO)
+                              and "ruling_id" not in args and (tags.setting(conn, tags.APPEND_V2) == "on"
+                              or tags.setting(conn, tags.ASSET_WRITES) == "on"))
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  front_desk=desk,
-                                                 questions_path=self.questions_path)
+                                                 desk_merge=desk_merge,
+                                                 validate_split=(lambda c, a: thread_work.validate(c, self, a, external))
+                                                 if splitting else None,
+                                                 questions_path=self.questions_path, report_error=report_error)
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
+                    thread_record.guard_merge(conn, self, identity, args["survivor_id"])
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,
                                                             result["thread_id"], actor, generation)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
-                    if thread_direct_answers.pending(conn, self.questions_path, lead):
+                    pending = thread_direct_answers.pending(conn, self.questions_path, lead)
+                    if closing:
+                        # Bound questions were checked by pre-close origin. A reused
+                        # producer can still have open questions on another thread.
+                        pending = [q for q in pending if "origin_thread_id" not in q.keys()
+                                   or not q["origin_thread_id"]]
+                    elif action in ("thread.lead.set", "thread.lead.clear", "thread.merge"):
+                        pending = [q for q in pending if not thread_assets.follows_thread(conn, q, identity, lead)]
+                    if pending:
                         raise ValueError("thread_question_pending")
                 if action in ("thread.show", "thread.list") and args.get("include_context") is True:
                     for item in result.get("threads", [result]):
@@ -951,6 +1097,10 @@ class ThreadLedger:
                         if role == "operator" and action == "thread.show":
                             item["append_protocol"] = "composite_v1"
                             item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
+                            if args.get("append_protocol") == thread_record.PROTOCOL:
+                                thread_record.advertise(conn, self, item, auth)
+                                if item.get("pending_protocol") == thread_record.PROTOCOL:
+                                    thread_start.add_source_link(conn, self, item)
                             context = organization.question_context(conn, item["thread_id"], self.questions_path)
                             item["question_context"] = context["questions"]
                             item["waiting_for_operator"] = context["waiting"]
@@ -963,6 +1113,8 @@ class ThreadLedger:
             if action in {"tag.add", "tag.remove"}:
                 entry = _find_subject(conn, args, role, actor, correcting=True,
                                       questions_path=self.questions_path)
+                if thread_record.authorize_subject(conn, self, entry.subject, role, auth):
+                    raise ValueError(thread_composite.CONFLICT)
                 kinds = tags.routing_kinds(conn)
                 if action == "tag.remove":
                     live = tags.live_tags(conn, entry.subject)
@@ -1012,8 +1164,10 @@ class ThreadLedger:
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
-                if name == tags.EVOLUTION and role != "operator":
+                if name in (tags.EVOLUTION, tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP, tags.LEGACY_CUTOFF) and role != "operator":
                     raise ValueError(UNAUTHORIZED)
+                if name in (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP, tags.LEGACY_CUTOFF):
+                    thread_record.operator(self, auth)
                 value = tags.set_setting(conn, name, args.get("value"), host=getattr(self.server, "local_host", None))
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
@@ -1026,6 +1180,7 @@ class ThreadLedger:
             if action == "tags":
                 subject = _find_subject(conn, args, role, actor,
                                         questions_path=self.questions_path, memory_root=self.memory_root)
+                thread_record.authorize_subject(conn, self, subject, role, auth)
                 rows = tags.episodes(conn, subject)
                 result.update(subject=list(subject), episodes=rows)
                 lines = [_tag_line(row) for row in rows]
@@ -1048,7 +1203,8 @@ class ThreadLedger:
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
                                      after_key=args.get("after_key"),
-                                     kinds=(entry_kind,) if entry_kind else None, actor=actor)
+                                     kinds=(entry_kind,) if entry_kind else None, actor=actor,
+                                     work=role == "seat" and target[0] == "thread")
                 public_operator = None
                 if full and role == "operator" and any(
                         row["subject_kind"] in {"direct_message", "direct_reply"} for row in rows):
@@ -1056,28 +1212,7 @@ class ThreadLedger:
                         public_operator = thread_public_append.timeline_operator(conn, self, target[1], auth)
                     except SOURCE_READ_ERRORS:
                         pass  # Unverified public origin or audience keeps the compact projection.
-                for row in rows:
-                    if row["subject_stream"].startswith("thread:"):
-                        if row["subject_kind"] == "operator_message":
-                            row["request_id"] = row["subject_id"]
-                        elif row["subject_kind"] == "publication":
-                            ref = conn.execute("""SELECT reply_to_message_id FROM v2_assistant_composite_publications
-                                WHERE stream_id=? AND publication_key=?""",(row["subject_stream"],row["subject_id"])).fetchone()
-                            if ref:
-                                row["request_id"] = ref[0]
-                    if full:
-                        _read_full_text(conn, row, target[1], public_operator)
-                    if row["subject_kind"] != "delivery":
-                        continue
-                    for source in row["pointer"].get("sources", ()):
-                        if source[0] != "request":
-                            continue
-                        saved = thread_request.stored_decisions(conn, tuple(source))
-                        timing = next((item for item in (saved or {}).get("deliveries", ())
-                                       if item["delivery_id"] == row["subject_id"] and item.get("timing_reason")), None)
-                        if timing:
-                            row["timing_fallback"] = {"requested": timing["requested_timing"],
-                                                      "reason": timing["timing_reason"], "row": timing["rule"]}
+                enrich_timeline(conn, self, rows, target[1], role, auth, full, public_operator)
                 result["entries"] = rows
                 result["next_key"] = timeline_key(rows[-1]) if rows else None
                 lines = [entry_line(row) for row in rows]
@@ -1144,17 +1279,36 @@ class ThreadLedger:
 
         if action in WRITES:
             def mutate(conn):
-                with conn:
+                with ExitStack() as external, conn:
                     conn.execute("BEGIN IMMEDIATE")
-                    result = operation(conn)
+                    result = operation(conn, external)
                 if action == "setting.set" and result["name"] in {tags.REQUIRED, tags.KINDS}:
                     self.store.no_reply_final_suffix = tags.tag_argument(conn)
+                if action == "setting.set" and result["name"] == tags.LEGACY_CUTOFF:
+                    self.thread_home = result["value"] == "on"
                 if action == "setting.set" and result["name"] == tags.FILING:
                     self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result
             try:
-                async with lock:
-                    result = await self.write(mutate)
+                if splitting:
+                    async with lock, AsyncExitStack() as stack:
+                        try:
+                            async with asyncio.timeout(0):
+                                if assets:
+                                    await stack.enter_async_context(assets._review_lock)
+                                if notify:
+                                    await stack.enter_async_context(notify._host_transfer_lock)
+                        except TimeoutError as exc:
+                            raise ValueError("thread_review_busy") from exc
+                        result = await self.write(mutate, settle_on_cancel=True)
+                elif not closing:
+                    async with lock:
+                        result = await self.write(mutate)
+                else:
+                    async with lock, AsyncExitStack() as stack:
+                        if assets and scope:
+                            report_error = await _closing_reports(stack, assets, scope[1], scope[2])
+                        result = await self.write(mutate, settle_on_cancel=True)
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
             if action in {"thread.post", "thread.reply"}:
@@ -1162,8 +1316,13 @@ class ThreadLedger:
                 return thread_lead_publish.receipt(result)
             return result
         try:
-            history = action in {"tags", "audit", "thread.append.status"} or (action == "timeline" and args.get("full") is True)
+            history = (action in {"tags", "audit", "thread.append.status", thread_record.STATUS,
+                                  thread_start.STATUS, thread_answer.READ}
+                       or (action == "timeline" and args.get("full") is True))
             result = await self.store.read_feature(operation, slow=history)
+            if action == thread_answer.READ:
+                # Recheck after the history snapshot in case the assignment changed during paging.
+                await self.store.read_feature(lambda c: thread_answer.confirm(c, self, args, auth, result["entries"]))
             if action == "audit" and not args.get("outbox"):
                 unread = await asyncio.to_thread(unread_spec_changes, self.memory_root, result.pop("memory_cursor"))
                 result["commits_not_yet_read"] = unread

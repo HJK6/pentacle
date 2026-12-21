@@ -141,9 +141,13 @@ def _file_publication(conn, row, stream):
     entry = tags.publication_entry(conn, row)
     if entry is None:
         return None
-    target = json.loads(row["canonical_payload_json"])["lane_update"]["lane_id"]
+    payload = json.loads(row["canonical_payload_json"])
+    target = payload["lane_update"]["lane_id"]
     if not tags.live_tags(conn, entry.subject):
-        tags.add_tags(conn, entry, [("lane", target)], origin="event")
+        targets = [("lane", target)]
+        if payload.get("thread_id"):
+            targets.append(("thread", payload["thread_id"]))
+        tags.add_tags(conn, entry, targets, origin="event")
     return entry, target
 
 

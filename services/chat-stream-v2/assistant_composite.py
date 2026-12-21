@@ -283,6 +283,8 @@ def direct_dispatch_envelope(
             "if publication fails, report that failure rather than claiming delivery. "
             "Several inputs in one batch: answer all of them in this dispatch's single publication, "
             "listing every input id in --reply-to-message-ids; never publish the same body twice.\n")
+    if classify_first and json.loads(route.get("route_json") or "{}").get("home_thread_id"):
+        instructions += "Include each input's required_thread_tags value from pending-replies in its tags.\n"
     original_json = json.dumps(original_input, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     wire_body = (
         "[canonical assistant direct dispatch — daemon authored]\n"
@@ -876,6 +878,8 @@ class AssistantComposite:
                 "reply_metadata_v1": True,
             },
         })
+        if self.config.name == primary_assistant_name() and getattr(self.thread_ledger, "thread_home", False):
+            projected["capabilities"]["thread_home_v2"] = True
         # Store owns composite lifecycle generations too. A projection must
         # never invent a generation when no authoritative row supplied one.
         if not isinstance(row.get("session_generation"), str) or not row["session_generation"]:
@@ -957,6 +961,8 @@ class AssistantComposite:
             stream_id=self.config.stream_id,
             input_identity=input_identity,
             input_request_id=request_id,
+            public_home=self.config.name == primary_assistant_name(),
+            home_ledger=self.thread_ledger if msg.get("thread_home_v2") is True else None,
             body=body,
             attachments=attachments,
             meta=msg.get("meta"),
@@ -1251,6 +1257,7 @@ class AssistantComposite:
                     self._worker_rewake = False
                     route = await self.store.claim_assistant_composite_route(
                         stream_id=self.config.stream_id, owner=self._owner,
+                        public_home=self.config.name == primary_assistant_name(),
                     )
                     if route is None:
                         if self._worker_rewake:
@@ -1685,6 +1692,8 @@ class AssistantComposite:
             lane = await self.store.get_assistant_composite_lane(
                 stream_id=self.config.stream_id, lane_id=str(decision["lane_id"]),
             )
+            if lane and lane.get("accountable_thread_id") and not lane.get("bound_stream_id"):
+                raise ValueError("work_lane_executor_vacant")
             # An admitted discussion has no bound lead yet: authority owns the
             # admission/bind decision, while an active lane stays with its lead.
             target = str((lane or {}).get("bound_stream_id") or self.config.astra_stream_id)
@@ -1809,9 +1818,31 @@ class AssistantComposite:
                 log.info("assistant dispatch receipt stale custody route=%s dispatch=%s target=%s receipt=%s",
                          route.get("route_id"), route.get("dispatch_id"), route.get("route_target"), state)
 
+        # A claim may predate the cutoff. Keep its original intent for reconciliation,
+        # including on recovery. Never convert a held attempt into a new failure/retry.
+        admission = json.loads(route.get("route_json") or "{}")
+        if (self.config.name == primary_assistant_name()
+                and not str(route.get("actor_stream_id") or "").startswith("scoped:")
+                and not admission.get("desk_dispatch") and not admission.get("home_thread_id")):
+            import thread_tags
+            try:
+                cutoff = await self.store.read_feature(
+                    lambda conn: thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on")
+            except Exception:
+                log.warning("Cannot verify the conversation cutoff. Retaining the original dispatch intent.")
+                return
+            if cutoff:
+                return
         if self.dispatch is None:
             await receipt("uncertain", "assistant_dispatch_unconfigured")
             return
+        if route["routing_state"] == "resolved":
+            proof = await self.store.accountable_lane_dispatch_current(route)
+            if proof is False:
+                await receipt("failed", "assistant_dispatch_assignment_unverified")
+                return
+            if proof:
+                route = {**route, "_accountable_lane_dispatch": True}
         try:
             result = await self.dispatch(dict(route))
         except Exception as exc:  # physical boundary is ambiguous
@@ -2055,6 +2086,8 @@ class AssistantComposite:
             owed_flags={k: msg[k] for k in ("owes", "owes_due", "owes_spec", "owes_shipped", "owes_kind", "owes_lane", "closes")
                         if k in msg},
             owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
+            public_home=self.config.name == primary_assistant_name(),
+            publication_ledger=self.thread_ledger if primary else None,
             thread_tags_enabled=primary, tags=msg.get("tags"), tags_present="tags" in msg,
             none_reason=msg.get("none_reason"), none_reason_present="none_reason" in msg,
         )
@@ -2390,7 +2423,7 @@ class AssistantComposite:
             raise ValueError("work_lane_operation_invalid")
         result = await self.store.apply_work_lane_operation(
             stream_id=self.config.stream_id, request_id=request_id, operation=operation,
-            lane_id=lane_id, expected_lane_version=expected if operation != "adopt" else None,
+            lane_id=lane_id, expected_lane_version=expected if operation != "adopt" or "accountable_thread_id" in payload else None,
             payload=payload, actor_stream_id=str(actor_stream_id or ""), actor_generation=actor_generation,
             binding_name=self.config.name, env_binding=self._env_binding(),
             resolved_append=resolved_append,

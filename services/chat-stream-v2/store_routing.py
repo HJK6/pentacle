@@ -383,6 +383,12 @@ ADVERSE_TRANSPORT_CODES = frozenset({
 
 
 def adverse_terminal(kind: str, reason: str, transport_code: str | None, *, notice_id: str = "") -> bool:
+    if kind == "thread_delivery":
+        from thread_work_notice import owns
+        if owns(notice_id):
+            # Pending work owns its single incident at the desk. No second
+            # outcome addressed to a possibly replaced assignee.
+            return False
     # A stale copy or return cannot wake a replacement generation through
     # an outcome addressed by stream alone. Other delivery failures still report.
     if transport_code == "unknown_session":
@@ -836,17 +842,27 @@ def _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_gene
     return dict(row) if row else None
 
 
+def _home_thread_tags(conn, stream, members):
+    return {row[0]: "thread:" + row[1] for row in conn.execute("""
+        SELECT input_identity, json_extract(route_json,'$.home_thread_id')
+        FROM v2_assistant_composite_routes WHERE stream_id=?
+        AND input_identity IN (SELECT value FROM json_each(?))
+        AND json_extract(route_json,'$.home_thread_id') IS NOT NULL""",
+        (stream, json.dumps(list(members))))}
+
+
 def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False,
-                                    correction_stream: str | None = None) -> dict[str, dict]:
+                                    stream=None, correction=False) -> dict[str, dict]:
     """Normalize each input's exact tags and optional none reason, reusing the
     tag parser, exclusivity rule and single-line reason validator. Raises on any
     invalid member so a classify request validates atomically."""
     import thread_tags
     kinds = thread_tags.routing_kinds(conn, unavailable=unavailable)
-    retain_threads_only = correction_stream is not None and "thread" not in kinds
+    retain_threads_only = correction and "thread" not in kinds
     if retain_threads_only:
         kinds.append("thread")
     classification: dict[str, dict] = {}
+    required = {} if replay else _home_thread_tags(conn, stream, inputs)
     for input_id, spec in sorted(inputs.items()):
         if (not isinstance(spec, dict) or set(spec) - {"tags", "none_reason"}
                 or not isinstance(spec.get("tags"), list) or not spec["tags"]):
@@ -858,10 +874,12 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             thread_tags.assert_tag_set(targets)
         except ValueError as exc:
             raise ValueError("assistant_classify_tags_invalid") from exc
+        if input_id in required and {thread_tags.tag_text(t) for t in targets if t[0] == "thread"} != {required[input_id]}:
+            raise ValueError("assistant_classify_tags_invalid")
         if retain_threads_only:
             # Both correction routes still hold the writer lock on the pre-correction rows.
             threads = {target for target in targets if target[0] == "thread"}
-            subject = ("operator_message", correction_stream, input_id)
+            subject = ("operator_message", stream, input_id)
             if threads and not threads.issubset(thread_tags.live_tags(conn, subject)):
                 raise ValueError("assistant_classify_tags_invalid")
         reason = None
@@ -936,7 +954,7 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
     competing = _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_generation)
     if competing is not None:
         return {"status": "superseded", "pass": _pass_view(conn, stream_id, competing)}
-    classification = _validate_classification_inputs(conn, inputs, unavailable=unavailable)
+    classification = _validate_classification_inputs(conn, inputs, unavailable=unavailable, stream=stream_id)
     pending_ids = {row["input_identity"]
                    for row in _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation)}
     return _record_classification_pass_conn(
@@ -961,7 +979,7 @@ def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, di
         raise ValueError("assistant_classify_revision_conflict: refresh with "
                          + pending_replies_command(stream_id, dispatch_id))
     members = set(json.loads(pass_row["member_ids_json"]))
-    validated = _validate_classification_inputs(conn, corrections, correction_stream=stream_id)
+    validated = _validate_classification_inputs(conn, corrections, stream=stream_id, correction=True)
     for member in corrections:
         if member not in members:
             raise ValueError("assistant_classify_correction_member_unknown")
@@ -1002,7 +1020,7 @@ def sync_pending_correction_conn(conn, subject, proposed, none_reason):
     decision = {"tags": [thread_tags.tag_text(target) for target in proposed]}
     if none_reason is not None:
         decision["none_reason"] = none_reason
-    validated = _validate_classification_inputs(conn, {identity: decision}, correction_stream=stream_id)
+    validated = _validate_classification_inputs(conn, {identity: decision}, stream=stream_id, correction=True)
     _revise_pass_conn(conn, row, validated, _routing_iso_now())
 
 
@@ -1560,6 +1578,52 @@ def _assistant_lane_receipt_conn(conn, stream_id, lane_id):
     return dict(row) if row is not None else None
 
 
+def _assistant_lane_route_row(conn, row):
+    if row is None:
+        return None
+    lane = dict(row)
+    if lane.get("accountable_thread_id"):
+        from store_work_lanes import lane_executor_conn
+        lead = lane_executor_conn(conn, lane)
+        lane.update(bound_stream_id=lead["stream_id"] if lead else None,
+                    bound_generation=lead["generation"] if lead else None,
+                    bound_backend_kind="lead" if lead else None)
+    return lane
+
+
+def _require_accountable_dispatch_conn(conn, stream_id, route, actor, generation):
+    from store_work_lanes import lane_executor_conn
+
+    try:
+        payload = json.loads(route["route_json"] or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    lanes = conn.execute("""SELECT * FROM v2_assistant_composite_lanes
+        WHERE stream_id=? AND accountable_thread_id IS NOT NULL
+        AND (lane_id=? OR lane_id IN (SELECT lane_id FROM v2_assistant_composite_operations
+            WHERE stream_id=? AND dispatch_id=? AND operation='lane.admit'))""",
+        (stream_id, payload.get("lane_id"), stream_id, route["dispatch_id"])).fetchall()
+    if payload.get("lane_id"):
+        lanes = [lane for lane in lanes if lane["lane_id"] == payload["lane_id"]]
+    if not lanes:
+        return False
+    if len(lanes) != 1 or lane_executor_conn(conn, lanes[0]) != {"stream_id": actor, "generation": generation}:
+        raise ValueError("assistant_operation_bound_lead_required")
+    # Stream and generation are sufficient unless an earlier assignment to
+    # this exact seat ended. In that case the original route must postdate
+    # the new assignment, even when the seat never restarted.
+    routed_at = (payload.get("timings") or {}).get("routed_at") or route["created_at"]
+    sets = conn.execute("""SELECT e.created_at FROM v2_thread_events e
+        JOIN v2_thread_lead_events l USING(sequence)
+        WHERE e.thread_id=? AND e.operation='lead_set' AND l.lead_stream_id=? AND l.lead_generation=?
+        ORDER BY e.sequence DESC LIMIT 2""", (lanes[0]["accountable_thread_id"], actor, generation)).fetchall()
+    if len(sets) == 2 and conn.execute("SELECT julianday(?) > julianday(?)", (routed_at, sets[0][0])).fetchone()[0] != 1:
+        raise ValueError("assistant_dispatch_assignment_unverified")
+    return True
+
+
 def _assistant_dispatch_conn(conn, stream_id, dispatch_id, actor, generation, *, authority=None):
     current = _assistant_actor_conn(conn, actor, generation)
     row = conn.execute(
@@ -1576,6 +1640,7 @@ def _assistant_dispatch_conn(conn, stream_id, dispatch_id, actor, generation, *,
         if route["routing_state"] != "resolved" or not str(route["actor_stream_id"] or "").startswith("operator:"):
             raise ValueError("assistant_authority_input_unverified")
         return route
+    _require_accountable_dispatch_conn(conn, stream_id, route, actor, generation)
     from store_host_transfer import successor
     if successor(conn, route['route_target'], route['route_target_generation']) == (actor, generation):
         return route
@@ -2103,7 +2168,10 @@ class _RoutingStoreMixin:
         voice_answers: dict[str, Any] | None = None,
         expected_origin_generation: str | None = None,
         operator_admission: Callable[[], str | None] | None = None,
+        home_ledger=None,
         destination=None,
+        open_thread=None,
+        public_home: bool = False,
     ) -> dict[str, Any]:
         """Atomically append the visible USER event and its routing receipt.
 
@@ -2144,11 +2212,10 @@ class _RoutingStoreMixin:
         route_id = "assistant-route-" + hashlib.sha256(
             (stream_id + "\x00" + input_identity).encode("utf-8")
         ).hexdigest()[:32]
-        if destination is not None:
-            if direct_primary or desk_dispatch or scoped_credential_id or attachments or not operator_admission:
+        if destination is not None or open_thread is not None:
+            if (direct_primary or desk_dispatch or scoped_credential_id or attachments or not operator_admission
+                    or (destination is not None and open_thread is not None)):
                 raise ValueError("assistant_composite_invalid_destination")
-            route_id = destination.route_id
-            admission_payload.update(destination.metadata())
         host, separator, session_name = stream_id.partition(":")
         if not separator or not host or not session_name:
             raise ValueError("assistant_composite_invalid_stream_id")
@@ -2219,11 +2286,26 @@ class _RoutingStoreMixin:
             )
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            nonlocal stream_id, destination, route_id
             conn.execute("BEGIN IMMEDIATE")
             try:
                 _claim_scoped_request(conn)
+                if open_thread is not None:
+                    # Resolve the destination under the same writer as the USER and receipt.
+                    destination = open_thread(conn)
+                    stream_id = destination.stream
                 if destination is not None:
+                    route_id = destination.route_id
+                    admission_payload.update(destination.metadata())
                     destination.validate(conn, stream_id, input_request_id, actor_stream_id, body)
+                # Check before duplicate handling, which can add a rotated request receipt.
+                elif conn.execute("""
+                        SELECT 1 FROM v2_assistant_composite_routes WHERE route_id IN (?,?)
+                        AND json_extract(route_json,'$.admission_mode')='thread_v2'
+                        AND json_extract(route_json,'$.parent')=?""",
+                        (thread_route_id(input_request_id), thread_route_id(input_identity), stream_id)).fetchone():
+                    operator_origin()
+                    raise ValueError("assistant_send_unauthorized")
                 prior = history_query(conn,
                     "SELECT * FROM v2_assistant_composite_routes WHERE stream_id=? AND input_identity=?",
                     (stream_id, input_identity),
@@ -2244,6 +2326,14 @@ class _RoutingStoreMixin:
                     record["duplicate"] = True
                     conn.commit()
                     return record
+                if public_home and not scoped_credential_id and not desk_dispatch:
+                    import thread_tags
+                    if thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on":
+                        if not direct_primary or home_ledger is None or not operator_origin():
+                            raise ValueError("thread_writer_upgrade_required")
+                        import thread_record
+                        admission_payload["home_thread_id"] = thread_record.home_group(
+                            conn, home_ledger, stream_id, actor_stream_id, input_identity)
                 if direct_primary:
                     if direct_binding is not None:
                         from store_assistant_binding import _route_binding_conn
@@ -2337,6 +2427,10 @@ class _RoutingStoreMixin:
                 row = dict(history_query(conn,
                     "SELECT * FROM v2_assistant_composite_routes WHERE route_id=?", (route_id,),
                 ).fetchone())
+                if "home_thread_id" in admission_payload:
+                    thread_tags.add_tags(conn, thread_tags.operator_entry(row),
+                                         [("thread", admission_payload["home_thread_id"])],
+                                         origin="admission", actor=actor_stream_id)
                 row["event"] = event | {"daemon_seq": event_id}
                 row["receipt_id"] = receipt_id
                 row["duplicate"] = False
@@ -2349,7 +2443,7 @@ class _RoutingStoreMixin:
         return await self.commit_attachment_input(attachments, _op)
 
     async def claim_assistant_composite_route(
-        self, *, stream_id: str, owner: str, lease_seconds: float = 60.0,
+        self, *, stream_id: str, owner: str, lease_seconds: float = 60.0, public_home: bool = False,
     ) -> dict[str, Any] | None:
         """Claim exactly one queued route.  Classification remains sequential."""
         now = time.time()
@@ -2357,13 +2451,17 @@ class _RoutingStoreMixin:
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                import thread_tags
+                hold = public_home and thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on"
                 row = conn.execute(
                     """SELECT * FROM v2_assistant_composite_routes
                        WHERE stream_id=? AND routing_state='queued'
                          AND route_id NOT GLOB 'thread-route-*'
                          AND (lease_until IS NULL OR lease_until<?)
+                         AND (NOT ? OR actor_stream_id GLOB 'scoped:*' OR json_extract(route_json,'$.desk_dispatch')=1
+                              OR json_extract(route_json,'$.home_thread_id') IS NOT NULL)
                        ORDER BY created_at,route_id LIMIT 1""",
-                    (stream_id, now),
+                    (stream_id, now, hold),
                 ).fetchone()
                 if row is None:
                     conn.commit()
@@ -2551,7 +2649,7 @@ class _RoutingStoreMixin:
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                 # Admission and custody own these fields, even across stale retries.
-                for key in ("input_meta", "turn_reply"):
+                for key in ("input_meta", "turn_reply", "home_thread_id"):
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                     else:
@@ -2582,6 +2680,9 @@ class _RoutingStoreMixin:
                 updated = dict(conn.execute(
                     "SELECT * FROM v2_assistant_composite_routes WHERE route_id=?", (route_id,),
                 ).fetchone())
+                if route_target and routing_state == "resolved":
+                    _require_accountable_dispatch_conn(conn, updated["stream_id"], updated, route_target,
+                                                       route_target_generation)
                 if existing.get("dispatch_id") and dispatch_id and existing["dispatch_id"] != dispatch_id:
                     raise ValueError("assistant_dispatch_id_conflict")
                 conn.commit()
@@ -2623,6 +2724,9 @@ class _RoutingStoreMixin:
                     "recovery_command": pending_replies_command(stream_id, dispatch_id),
                     "finals_open_passes": finals_open,
                     **_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing)}
+            required = _home_thread_tags(conn, stream_id, pending_ids)
+            if required:
+                base["required_thread_tags"] = required
             if unfinished is None:
                 if pending_ids:
                     key = "classify:" + pending[0]["dispatch_id"]
@@ -2652,6 +2756,22 @@ class _RoutingStoreMixin:
     ) -> dict[str, Any]:
         return await self.submit(lambda conn: _assistant_dispatch_conn(
             conn, stream_id, dispatch_id, actor, generation, authority=authority_stream_id))
+
+    async def accountable_lane_dispatch_current(self, route):
+        def check(conn):
+            current = conn.execute("SELECT * FROM v2_assistant_composite_routes WHERE route_id=?",
+                                   (route["route_id"],)).fetchone()
+            if not current:
+                return None
+            try:
+                if _require_accountable_dispatch_conn(conn, current["stream_id"], current, route["route_target"],
+                                                      route["route_target_generation"]):
+                    fields = ("dispatch_id", "route_target", "route_target_generation")
+                    return all(current[key] == route[key] for key in fields)
+            except ValueError:
+                return False
+            return None
+        return await self.read_feature(check)
 
     async def get_assistant_composite_route(
         self, *, stream_id: str, input_identity: str,
@@ -2772,6 +2892,8 @@ class _RoutingStoreMixin:
         desk_binding=None,
         owed_flags: dict | None = None,
         owed_authorize=None,
+        public_home: bool = False,
+        publication_ledger=None,
         thread_tags_enabled: bool = False,
         tags=None,
         tags_present: bool = False,
@@ -2822,6 +2944,7 @@ class _RoutingStoreMixin:
                 elif prior_payload and "classified_set" in prior_payload:
                     saved_payload["classified_set"] = prior_payload["classified_set"]
                 publication_tags = derived_tags or tags
+                filing_tags_present = tags_present or bool(derived_tags)
                 derived_none = derived_tags == ["none"]
                 strip_fields = (prior_payload is not None and not ({"note_type", "ref"} & prior_payload.keys())) if prior else not strict
                 if proactive_binding_name is not None and strip_fields:
@@ -2829,6 +2952,16 @@ class _RoutingStoreMixin:
                     saved_payload = {k: v for k, v in canonical_payload.items() if k not in NOTE_FIELDS}
                     saved_event = {k: v for k, v in event.items() if k not in NOTE_FIELDS}
                     saved_event["raw"] = {k: v for k, v in event["raw"].items() if k not in NOTE_FIELDS}
+                if public_home:
+                    import thread_record
+                    target = thread_record.publication_target(
+                        conn, publication_ledger, stream_id, publication_tags, prior_payload,
+                        dispatch_id, effective_reply_ids or [reply_to_message_id])
+                    if target:
+                        saved_payload = dict(saved_payload, thread_id=target)
+                        if not filing_tags_present:
+                            publication_tags = ["thread:" + target]
+                            filing_tags_present = True
                 stored = _record_publication_conn(
                     conn, stream_id=stream_id, publication_key=publication_key,
                     dispatch_id=dispatch_id, reply_to_message_id=reply_to_message_id,
@@ -2865,13 +2998,13 @@ class _RoutingStoreMixin:
                             conn, stored, publication_tags, actor=actor_stream_id, generation=actor_generation,
                             is_ack=_direct_acknowledgment(
                                 direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
-                            tags_present=tags_present or bool(derived_tags), none_reason=none_reason,
+                            tags_present=filing_tags_present, none_reason=none_reason,
                             none_reason_present=none_reason_present, derived_none=derived_none,
                         ))
                 elif defer_tag_filing and not stored["duplicate"]:
                     _defer_publication_tags_conn(
                         conn, stored, publication_tags, actor_stream_id=actor_stream_id,
-                        actor_generation=actor_generation, tags_present=tags_present or bool(derived_tags),
+                        actor_generation=actor_generation, tags_present=filing_tags_present,
                         derived_none=derived_none, none_reason=none_reason, none_reason_present=none_reason_present,
                         now=_routing_iso_now())
                 if thread_tags_enabled or defer_tag_filing:
@@ -3240,6 +3373,9 @@ class _RoutingStoreMixin:
                     else:
                         if not target or not resolved_dispatch_id:
                             raise ValueError("assistant_route_resolve_invalid")
+                        _require_accountable_dispatch_conn(
+                            conn, stream_id, {"route_json": persisted_route_json, "dispatch_id": resolved_dispatch_id,
+                                              "created_at": _routing_iso_now()}, target, route_target_generation)
                         updated = conn.execute(
                             """UPDATE v2_assistant_composite_routes
                                SET routing_state='resolved',delivery_state='intent',dispatch_id=?,
@@ -3362,6 +3498,10 @@ class _RoutingStoreMixin:
                     conn.commit()
                     return None
                 current = _assistant_actor_conn(conn, actor_stream_id, actor_generation)
+                if row["accountable_thread_id"]:
+                    from store_work_lanes import lane_executor_conn
+                    if lane_executor_conn(conn, row) != {"stream_id": actor_stream_id, "generation": actor_generation}:
+                        raise ValueError("assistant_terminal_report_bound_lead_required")
                 if ((row["bound_stream_id"], row["bound_generation"]) != (actor_stream_id, actor_generation)
                         and current["handoff_from_stream_id"] != row["bound_stream_id"]):
                     raise ValueError("assistant_terminal_report_bound_lead_required")
@@ -3438,7 +3578,7 @@ class _RoutingStoreMixin:
                 "SELECT * FROM v2_assistant_composite_lanes WHERE stream_id=? AND lane_id=?",
                 (stream_id, lane_id),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return _assistant_lane_route_row(conn, row)
         return await self.submit(_op)
 
     async def get_assistant_composite_operation(self, operation_id: str) -> dict[str, Any] | None:
@@ -3497,7 +3637,7 @@ class _RoutingStoreMixin:
                      AND phase IN ('discussion','execution','waiting')""",
                 (stream_id, question_id),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return _assistant_lane_route_row(conn, row)
 
         return await self.submit(_op)
 
@@ -4117,6 +4257,9 @@ class _RoutingStoreMixin:
                 if reason.startswith("unproved_after_deadline") and row["tell_id"]:
                     from store import settle_linked_tell_conn
                     settle_linked_tell_conn(conn, row["tell_id"])
+                if row["kind"] == "thread_delivery":
+                    from thread_work_notice import record_stop
+                    record_stop(conn, row, terminal_transport_code)
                 if adverse_terminal(row["kind"], reason, terminal_transport_code, notice_id=row["notice_id"]):
                     enqueue_delivery_outcome_conn(conn, row, reason[:400])
                 return True

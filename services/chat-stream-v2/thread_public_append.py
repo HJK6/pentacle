@@ -225,16 +225,20 @@ def ordinary_sources(conn, ledger, identity):
     if not sources or sources[0] != canonical or identity not in sources:
         raise ValueError("thread_public_append_audience_unavailable")
     for source in sources:
-        row = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (source,)).fetchone()
+        row = conn.execute("SELECT stream_id,request_id FROM v2_threads WHERE thread_id=?", (source,)).fetchone()
         openings = conn.execute("""SELECT sequence,actor,actor_generation FROM v2_thread_events
             WHERE thread_id=? AND operation='opened' ORDER BY sequence""", (source,)).fetchall()
         origin = conn.execute("SELECT * FROM v2_thread_public_origins WHERE thread_id=?", (source,)).fetchone()
         if (row is None or row["stream_id"] != ledger.composite_stream or len(openings) != 1
-                or origin is None or (origin["stream_id"], origin["actor"], origin["actor_generation"],
-                                      origin["opening_sequence"]) != (
-                    row["stream_id"], openings[0]["actor"], openings[0]["actor_generation"], openings[0]["sequence"])
-                or not origin["actor"] or not origin["actor_generation"]
                 or thread_direct.audience(conn, source) is not None):
+            raise ValueError("thread_public_append_unauthorized")
+        if origin is None:
+            from thread_start import proven
+            if not proven(conn, ledger, source, row["request_id"], openings[0]):
+                raise ValueError("thread_public_append_unauthorized")
+        elif (not origin["actor"] or not origin["actor_generation"]
+              or (origin["stream_id"], origin["actor"], origin["actor_generation"], origin["opening_sequence"])
+              != (row["stream_id"], openings[0]["actor"], openings[0]["actor_generation"], openings[0]["sequence"])):
             raise ValueError("thread_public_append_unauthorized")
         for tag in conn.execute("""SELECT DISTINCT subject_stream FROM v2_thread_tags
                 WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL""", (source,)):
@@ -362,6 +366,7 @@ def append_target(conn, ledger, current, auth):
     """Read-only composer hint. A new send must independently recheck the binding."""
     try:
         thread_direct.operator(auth)
+        tags.require_legacy_writer(conn)
         lead = _eligible_lead(conn, ledger, current)
         sources = _public_sources(conn, ledger, current["thread_id"],
                                   getattr(ledger, "public_append_standing_checker", None))
@@ -400,7 +405,8 @@ def reserve(conn, ledger, args, auth, *, is_standing=None, dispatch=None):
         # claimed this key. Resume only after rechecking the original route;
         # any existing claim, including ambiguous or failed proof, reconciles.
         history = tags.receipt_rows(conn, key, prior["lead_stream_id"]).fetchall()
-        if ((not prior["send_attempted"] and not history) or _definitely_not_started(conn, prior, history)):
+        if (tags.setting(conn, tags.LEGACY_CUTOFF) != "on"
+                and ((not prior["send_attempted"] and not history) or _definitely_not_started(conn, prior, history))):
             current = thread_registry._show(conn, ledger.composite_stream, identity)
             try:
                 thread_registry.require_enabled(conn)
@@ -410,6 +416,7 @@ def reserve(conn, ledger, args, auth, *, is_standing=None, dispatch=None):
             if lead == expected_lead:
                 return dict(prior) | {"reconcile_only": False, "state": status["state"]}
         return dict(prior) | {"reconcile_only": True, "state": status["state"], **({"reply": status["reply"]} if "reply" in status else {})}
+    tags.require_legacy_writer(conn)
     thread_registry.require_enabled(conn)
     current = thread_registry._show(conn, ledger.composite_stream, identity)
     lead = _eligible_lead(conn, ledger, current)
@@ -529,6 +536,7 @@ def delivery_allowed(conn, ledger, claim):
     if boundary.occupied(conn, claim["stream_id"], claim["generation"], skip=claim["request_id"]):
         return False
     try:
+        tags.require_legacy_writer(conn)
         thread_registry.require_enabled(conn)
         _public_sources(conn, ledger, row["thread_id"], getattr(ledger, "public_append_standing_checker", None))
         shown = thread_registry._show(conn, ledger.composite_stream, row["thread_id"])
@@ -766,10 +774,11 @@ def filing_held(conn, thread_id):
 
 def guard_unfiled_merge(conn, thread_id):
     """Cover the interval before the ordinary direct-tag merge guard can see the turn."""
-    # Composite history has no direct tags. Its outstanding route protects
-    # the original destination both before native reservation and after filing.
+    # Legacy routes depend on the original physical destination. V2 work
+    # follows the effective assignment and has no physical reservation.
     if conn.execute(f"""SELECT 1 FROM {tags.ROUTE_TABLE}
             WHERE stream_id=? AND route_id GLOB 'thread-route-*' AND answered_by_event_id IS NULL
+              AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END IS NOT 'thread_v2'
               AND (error_code IS NULL OR error_code NOT IN ('not_delivered','failed_after_delivery'))
             LIMIT 1""", ("thread:" + thread_id,)).fetchone():
         raise ValueError("thread_pending_reply")

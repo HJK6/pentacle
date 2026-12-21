@@ -4724,6 +4724,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             self._notice_unanswered_turn_conn(conn, binding[0], source_stream_id,
                                                source_generation, source_event, source_event_id)
             return
+        # Automatic prose has no explicit thread destination or publication key.
+        if binding[4] == primary_assistant_name():
+            cutoff = conn.execute("SELECT v FROM kv WHERE k='thread.legacy.cutoff'").fetchone()
+            if cutoff and cutoff[0] == "on":
+                return
         if not self._assistant_mirror_state_conn(conn, binding[0])["enabled"]:
             return
         if source_event.get("kind") != "ASSIST_TEXT" or source_event.get("attachments"):
@@ -7060,7 +7065,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             phase="not_started")
 
     async def put_tell_delivery(self, tell_id: str, envelope: dict[str, Any], *, tracking_target=None,
-                                goal_questions=None, outcome_token: str | None = None) -> int:
+                                goal_questions=None, outcome_token: str | None = None, thread_work_check=None) -> int:
         """Remember a tell delivery envelope so a retry replays it instead of
         injecting again, and return its ledger row id — the row's `rowid`, which
         `tell.ok` surfaces as v1's `ledger_row_id` (QA #10). The id is stamped
@@ -7143,7 +7148,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         def prepare_guarded(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if outcome_token is not None:
+                if thread_work_check is not None:
+                    thread_work_check(conn, tell_id, envelope["delivery"])
+                elif outcome_token is not None:
                     self._prepare_outcome(conn, tell_id, envelope["delivery"], outcome_token)
                 elif subscription:
                     delivery = envelope["delivery"]
@@ -7155,7 +7162,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                 question_specs=self._tracking_question_specs, goal_questions=goal_questions)
                 return _op(conn)
 
-        guarded = tracking_target is not None or subscription or outcome_token is not None
+        guarded = (tracking_target is not None or subscription or outcome_token is not None
+                   or thread_work_check is not None)
         return await self.submit(prepare_guarded if guarded else _op)
 
     async def promote_tell_delivery(
@@ -9537,12 +9545,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             has_public_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_thread_public_appends'").fetchone()
             public = (conn.execute("SELECT * FROM v2_thread_public_appends WHERE request_id=?", (request,)).fetchone()
                       if has_public_table else None)
-            # A queued composite owns its request key before the native
-            # reservation exists. A generic send cannot claim that gap.
+            # A queued V1 route owns the native target before reservation.
+            # A thread-owned V2 request must never become a native input.
             if thread_public_claim is None and conn.execute(
                     """SELECT 1 FROM v2_assistant_composite_routes
-                       WHERE dispatch_id=? AND route_target=? AND input_request_id=?""",
-                    (thread_route_id(request), target, request)).fetchone():
+                       WHERE dispatch_id=? AND input_request_id=? AND
+                         (route_target=? OR json_extract(route_json,'$.admission_mode')='thread_v2')""",
+                    (thread_route_id(request), request, target)).fetchone():
                 raise ValueError("thread_public_append_request_conflict")
             if public is not None and target != public["lead_stream_id"] and thread_public_claim is None:
                 public = None  # Unrelated targets retain their normal key scope.

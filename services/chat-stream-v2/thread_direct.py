@@ -43,6 +43,7 @@ def initialize(conn):
         previous_stream_id TEXT, previous_generation TEXT, launch_lost INTEGER NOT NULL DEFAULT 0)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_thread_direct_attempts_stream ON v2_thread_direct_attempts(stream_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_thread_direct_attempts_turn ON v2_thread_direct_attempts(turn_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_thread_direct_request ON v2_thread_direct_turns(request_id)")
     answers.initialize(conn)
 
 
@@ -286,6 +287,10 @@ def _new_attempt(conn, turn_id, *, launch=None, binding=None, previous=None, sta
 
 
 def _reserve_turn(conn, thread_id, key, body):
+    from thread_record import lookup
+
+    if lookup(conn, key):
+        raise ValueError("thread_direct_request_conflict")
     index = conn.execute("INSERT INTO v2_thread_direct_turns(thread_id,request_id,input_digest) VALUES (?,?,?)",
                          (thread_id, key, _digest(body))).lastrowid
     return conn.execute("SELECT * FROM v2_thread_direct_turns WHERE turn_id=?", (index,)).fetchone()

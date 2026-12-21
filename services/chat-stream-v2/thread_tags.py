@@ -19,7 +19,11 @@ from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
 from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
+LEGACY_CUTOFF = "thread.legacy.cutoff"
+APPEND_V2 = "thread.append.v2.enabled"
+ASSET_WRITES = "thread.assets.writes"
 EVOLUTION = "thread.evolution.writes"
+LANE_OWNERSHIP = "thread.lane.ownership"
 PLANNER = "thread.new_idea.planner"
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
@@ -49,7 +53,11 @@ CHECK_OFF_REASON = "fleet_check_off"
 CHECK_WITHDRAWN = (CHECK_OFF_REASON, "fleet_gap_released")
 CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
+    LEGACY_CUTOFF: "off",
+    APPEND_V2: "off",
+    ASSET_WRITES: "off",
     EVOLUTION: "off",
+    LANE_OWNERSHIP: "off",
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off",
     REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
@@ -223,7 +231,7 @@ def setting_value(name, value):
         elif re.fullmatch(r"[1-9][0-9]{0,5}", value) and CHECK_INTERVAL_RANGE[0] <= int(value) <= CHECK_INTERVAL_RANGE[1]:
             return value
         raise ValueError("thread_setting_invalid")
-    if name == LEAD_MODE and value == "observe":
+    if name == LEAD_MODE and value == "observe" or name == LANE_OWNERSHIP and value == "prepare":
         return value
     if name != KINDS:
         if value in {"on", "off"} or name == HEARTBEAT_MODE and value == "passive":
@@ -249,6 +257,11 @@ def setting(conn, name):
     return DEFAULTS[name]
 
 
+def require_legacy_writer(conn):
+    if setting(conn, LEGACY_CUTOFF) == "on":
+        raise ValueError("thread_writer_upgrade_required")
+
+
 def routing_kinds(conn, *, unavailable=False):
     """The validated kind setting lives in core kv, independently of ledger tables."""
     if unavailable and not conn.execute("SELECT 1 FROM kv WHERE k=?", (KINDS,)).fetchone():
@@ -266,6 +279,9 @@ def tag_argument(conn):
 
 def set_setting(conn, name, value, *, host=None):
     value = setting_value(name, value)
+    if name == LANE_OWNERSHIP and value == "on":
+        from store_work_lanes import require_accountable_lane_census
+        require_accountable_lane_census(conn)
     if name == PLANNER:
         # Check availability only on write. Retiring a model must not change the saved choice.
         provider, model, effort = value.split("/")[:3]
@@ -537,11 +553,11 @@ def record_heartbeat_failure(conn, failure, written_at):
 
 
 def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, none_reason=None,
-              before_change=None):
+              before_change=None, preserve_source=False):
     """Apply one action inside the caller's write transaction."""
     if action not in {"add", "remove"} or (action == "remove" and target == NONE):
         raise ValueError("thread_tag_invalid")
-    if action == "add" and target[0] == "thread":
+    if action == "add" and target[0] == "thread" and not preserve_source:
         from thread_registry import canonical_thread_id
         target = ("thread", canonical_thread_id(conn, target[1]))
     live = {(row["target_kind"], row["target_id"]): row for row in conn.execute(

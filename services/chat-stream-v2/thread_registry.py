@@ -77,16 +77,21 @@ CURRENT = f"""SELECT t.thread_id, t.stream_id,
     FROM v2_threads t WHERE t.stream_id=?"""
 
 
-def canonical_thread_id(conn, thread_id):
-    row = conn.execute("""SELECT e.operation,d.survivor_id FROM v2_thread_events e
+def thread_membership(conn, thread_id):
+    """Return the effective thread and the event that joined this source to it."""
+    row = conn.execute("""SELECT e.operation,d.survivor_id,e.sequence FROM v2_thread_events e
         LEFT JOIN v2_thread_lifecycle_events d USING(sequence) WHERE e.thread_id=?
         AND e.operation IN ('merged','merge_undo_open','merge_undo_finished')
         ORDER BY e.sequence DESC LIMIT 1""", (thread_id,)).fetchone()
     if row and row["operation"] == "merged":
         if not row["survivor_id"]:
             raise ValueError("thread_merge_record_incomplete")
-        return row["survivor_id"]
-    return thread_id
+        return row["survivor_id"], row["sequence"]
+    return thread_id, 0
+
+
+def canonical_thread_id(conn, thread_id):
+    return thread_membership(conn, thread_id)[0]
 
 
 def thread_source_ids(conn, thread_id):
@@ -156,7 +161,7 @@ def _show(conn, stream, identity, *, allow_unregistered=False, questions_path=No
                     "text": f"{identity} unregistered\n" + describe(decision)}
         raise ValueError("thread_not_found")
     lead = leads.current_lead(conn, identity)
-    qualifies = lead is not None and leads.seat_active(conn, **lead)
+    qualifies = lead is not None and leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity)
     projection = _projection(conn, row, questions_path)
     text = _line(projection) + "\nLead "
     if lead:
@@ -199,7 +204,8 @@ def _title(value):
 
 
 def _set_lead(conn, current, sid, actor, generation, front_desk):
-    if current["state"] != "open":
+    identity = current["thread_id"]
+    if current["state"] != "open" and not lifecycle.scheduled_deferral(conn, identity):
         raise ValueError("thread_transition_invalid")
     seat = _seat_conn(conn, sid) if isinstance(sid, str) else None
     if (not seat or sid == current["stream_id"] or fd_backend_conn(conn, sid, front_desk)
@@ -211,14 +217,15 @@ def _set_lead(conn, current, sid, actor, generation, front_desk):
     target_generation = seat["session_generation"]
     if leads.handoff_in_flight(conn, sid, target_generation):
         raise ValueError("thread_lead_handoff_in_flight")
-    identity = current["thread_id"]
     if leads.lead_thread_of(conn, sid) not in (None, identity):
         raise ValueError("thread_lead_seat_busy")
-    if current["lead"] != {"stream_id": sid, "generation": target_generation}:
-        leads.write_lead_set(conn, identity, sid, target_generation, current["lead"], actor, generation)
+    previous = leads.retained_lead(conn, identity)
+    if previous != {"stream_id": sid, "generation": target_generation}:
+        leads.write_lead_set(conn, identity, sid, target_generation, previous, actor, generation)
 
 
-def request(conn, stream, action, args, actor, generation, *, front_desk=None, questions_path=None):
+def request(conn, stream, action, args, actor, generation, *, front_desk=None, questions_path=None, report_error=None,
+            desk_merge=False, validate_split=None):
     require_enabled(conn)
     if not stream:
         raise ValueError("thread_composite_unavailable")
@@ -261,16 +268,18 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
         if (action in lifecycle.ACTIONS or action == lifecycle.PREVIEW
                 or action in lifecycle.LEGACY and lifecycle.governed(conn, identity, action, args)):
             return lifecycle.request(conn, stream, action, args, actor, generation, current,
-                                     questions_path=questions_path)
+                                     questions_path=questions_path, report_error=report_error,
+                                     desk_merge=desk_merge, validate_split=validate_split if owner is None else None)
         if current["merged_into"] is not None:
             raise ValueError("thread_merged")
         if action == "thread.lead.set":
             _set_lead(conn, current, args.get("stream"), actor, generation, front_desk)
             return _show(conn, stream, identity, questions_path=questions_path)
         if action == "thread.lead.clear":
-            if current["lead"] is None:
+            previous = leads.retained_lead(conn, identity)
+            if previous is None:
                 return current
-            leads.write_lead_clear(conn, identity, current["lead"], actor, generation)
+            leads.write_lead_clear(conn, identity, previous, actor, generation)
             return _show(conn, stream, identity, questions_path=questions_path)
         if action == "thread.rename":
             title = _title(args.get("title"))
@@ -284,8 +293,16 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
             if current["state"] not in allowed:
                 raise ValueError("thread_transition_invalid")
 
+            if action == "thread.finish":
+                from store_work_lanes import require_accountable_source_retained
+                require_accountable_source_retained(conn, identity)
+                lifecycle.check_close(conn, identity, questions_path, report_error)
+
     event = conn.execute("""INSERT INTO v2_thread_events
         (thread_id,operation,title,actor,actor_generation,created_at) VALUES (?,?,?,?,?,?)""",
         (identity, operation, title, actor, generation, tags.timestamp()))
     tags.ensure_entry(conn, resolve(conn, event.lastrowid))
+    if operation == "parked":
+        from store_work_lanes import sync_accountable_staffing_conn
+        sync_accountable_staffing_conn(conn, identity, event.lastrowid, actor, generation)
     return _show(conn, stream, identity, questions_path=questions_path)

@@ -167,6 +167,7 @@ AGENT_QUESTION_COLUMNS = (
     "producer_stream_id",
     "producer_provider",
     "producer_session_generation",
+    "origin_thread_id",
     "spec_id",
     "dedup_key",
     "notification_id",
@@ -180,6 +181,17 @@ AGENT_QUESTION_COLUMNS = (
 # this marker inside the same write transaction as the expiries, so a retry
 # after commit is a no-op and post-clear questions are never swept.
 QUESTION_CLEAR_MARKER_A = "daemon_updates_A_question_clear_v1"
+
+
+def thread_card_consumed(db, card):
+    """Consumed is terminal for this exact thread, publisher, asset and revision."""
+    return db.execute("""SELECT 1 FROM agent_questions
+        WHERE state='consumed' AND origin_thread_id=?
+          AND json_extract(envelope,'$.card.kind')='review'
+          AND json_extract(envelope,'$.card.subkind')='report'
+          AND json_extract(envelope,'$.card.report.stream_id')=?
+          AND json_extract(envelope,'$.card.report.asset_id')=?
+          AND json_extract(envelope,'$.card.report.revision')=? LIMIT 1""", card).fetchone() is not None
 
 
 class NotificationStoreError(Exception):
@@ -527,6 +539,8 @@ def _resurface_due(last_resurfaced_at: str | None, ts: str) -> bool:
 
 def _question_row_to_dict(row: sqlite3.Row) -> dict:
     record = dict(row)
+    if record.get("origin_thread_id") is None:
+        record.pop("origin_thread_id", None)
     if record["state"] != QUESTION_STATE_OPEN:
         record["snoozed_until"] = None
     raw_envelope = record.get("envelope")
@@ -956,6 +970,15 @@ class NotificationStore(ErrorNotificationMixin):
                     "ALTER TABLE agent_questions "
                     "ADD COLUMN producer_session_generation TEXT"
                 )
+            if "origin_thread_id" not in question_columns:
+                self._conn.execute("ALTER TABLE agent_questions ADD COLUMN origin_thread_id TEXT")
+            self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_pending_thread_questions
+                ON agent_questions(origin_thread_id)
+                WHERE state IN ('open','answered') AND origin_thread_id IS NOT NULL""")
+            self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_consumed_report_card
+                ON agent_questions(origin_thread_id, json_extract(envelope,'$.card.report.stream_id'),
+                    json_extract(envelope,'$.card.report.asset_id'), json_extract(envelope,'$.card.report.revision'))
+                WHERE state='consumed' AND origin_thread_id IS NOT NULL""")
             if "snoozed_until" not in question_columns:
                 self._conn.execute("ALTER TABLE agent_questions ADD COLUMN snoozed_until TEXT")
             # One-shot markers (D3 bounce-A clear): a marker row means the
@@ -1248,6 +1271,7 @@ class NotificationStore(ErrorNotificationMixin):
         self,
         *,
         envelope: dict[str, Any],
+        origin_thread_id: str | None = None,
         actions: Iterable[dict] | None = None,
         severity: str = "info",
         now: str | None = None,
@@ -1288,7 +1312,14 @@ class NotificationStore(ErrorNotificationMixin):
         answer_to_stream_id = producer_stream_id
         ts = now or _iso_now()
 
+        if origin_thread_id is not None and (not origin_thread_id or not producer_stream_id
+                                             or not producer_session_generation):
+            raise InvalidNotification("invalid thread question author")
         existing = self.get_agent_question(question_id)
+        if existing and (existing.get("origin_thread_id") or origin_thread_id):
+            # Bound questions replay at the service boundary, never refresh in place.
+            raise InvalidNotification("prompt_question_immutable_conflict")
+
         def approval_projection(candidate: dict[str, Any], candidate_actions: object) -> str | None:
             raw_context = candidate.get("context")
             try:
@@ -1368,9 +1399,9 @@ class NotificationStore(ErrorNotificationMixin):
                 INSERT INTO agent_questions (
                     question_id, schema_version, created_at, updated_at,
                     answered_at, producer_stream_id, producer_provider,
-                    producer_session_generation, spec_id,
+                    producer_session_generation, origin_thread_id, spec_id,
                     dedup_key, notification_id, state, envelope, answer
-                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(question_id) DO UPDATE SET
                     schema_version = excluded.schema_version,
                     updated_at = excluded.updated_at,
@@ -1393,6 +1424,7 @@ class NotificationStore(ErrorNotificationMixin):
                     producer_stream_id,
                     producer_provider,
                     producer_session_generation,
+                    origin_thread_id,
                     spec_id,
                     dedup_key,
                     notification_id,
@@ -1405,6 +1437,12 @@ class NotificationStore(ErrorNotificationMixin):
             if question is not None and is_handoff_approval:
                 question["dedup_key"] = None
             return question
+
+    def thread_cards_consumed(self, cards):
+        """Each proof names one bound publication. Consumed is terminal."""
+        with self._lock:
+            self._require_open()
+            return all(thread_card_consumed(self._conn, card) for card in cards)
 
     def wait_question_history(self, spec_id=None):
         """Minimal history including prompts answered between two tracking passes."""
@@ -1421,6 +1459,20 @@ class NotificationStore(ErrorNotificationMixin):
         with self._lock:
             self._require_open()
             return self._get_agent_question_locked(question_id)
+
+    def bound_report_review_exists(self, origin, publisher, asset_id, revision, *, include_open=False):
+        """Check a single publication without loading other questions or their answers."""
+        with self._lock:
+            self._require_open()
+            return self._conn.execute("""
+                SELECT 1 FROM agent_questions WHERE origin_thread_id=?
+                  AND (state IN ('answered','consumed') OR (? AND state='open'))
+                  AND json_extract(envelope,'$.card.kind')='review'
+                  AND json_extract(envelope,'$.card.subkind')='report'
+                  AND json_extract(envelope,'$.card.report.stream_id')=?
+                  AND json_extract(envelope,'$.card.report.asset_id')=?
+                  AND json_extract(envelope,'$.card.report.revision')=? LIMIT 1""",
+                (origin, include_open, publisher, asset_id, revision)).fetchone() is not None
 
     def get_agent_question_for_notification(self, notification_id: str) -> dict | None:
         with self._lock:
@@ -1838,7 +1890,7 @@ class NotificationStore(ErrorNotificationMixin):
                     "SELECT q.question_id,q.notification_id,q.producer_session_generation,q.envelope,"
                     " n.answer_to_stream_id FROM agent_questions q JOIN notifications n"
                     " ON n.notification_id=q.notification_id"
-                    " WHERE q.producer_stream_id=? AND q.state=? AND n.state=?",
+                    " WHERE q.producer_stream_id=? AND q.state=? AND n.state=? AND q.origin_thread_id IS NULL",
                     (source, QUESTION_STATE_OPEN, STATE_OPEN),
                 ).fetchall()
                 for row in rows:
@@ -1878,7 +1930,7 @@ class NotificationStore(ErrorNotificationMixin):
     def _host_transfer_rows_locked(self, part: dict):
         """Use the same exact owners and exclusions for precommit and projection."""
         rows = self._conn.execute(
-            'SELECT q.question_id,q.notification_id,q.envelope,n.answer_to_stream_id,n.resolution '
+            'SELECT q.question_id,q.notification_id,q.envelope,q.origin_thread_id,n.answer_to_stream_id,n.resolution '
             'FROM agent_questions q JOIN notifications n USING(notification_id) '
             'WHERE q.producer_stream_id=? AND q.producer_session_generation=?',
             (part['source'], part['source_generation'])).fetchall()
@@ -1890,7 +1942,7 @@ class NotificationStore(ErrorNotificationMixin):
                     context = json.loads(context)
                 except ValueError:
                     context = None
-            if (envelope.get('_assistant_composite_question_proxy') is True
+            if (row['origin_thread_id'] is not None or envelope.get('_assistant_composite_question_proxy') is True
                     or isinstance(context, dict) and context.get('schema') == 'HandoffModelChangeApprovalV1'):
                 yield row, None, None
                 continue
@@ -1992,7 +2044,7 @@ class NotificationStore(ErrorNotificationMixin):
             rows = self._conn.execute(
                 "SELECT notification_id, producer_session_generation, envelope "
                 "FROM agent_questions "
-                "WHERE producer_stream_id = ? AND state = ? "
+                "WHERE producer_stream_id = ? AND state = ? AND origin_thread_id IS NULL "
                 "AND notification_id IS NOT NULL",
                 (producer_stream_id, QUESTION_STATE_OPEN),
             ).fetchall()

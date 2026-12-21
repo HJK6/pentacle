@@ -267,6 +267,110 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread read",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "read",
+      "thr-0123456789abcdef0123456789abcdef",
+      "fixture",
+      "--assignment-sequence",
+      "1"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread answer",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "answer",
+      "thr-0123456789abcdef0123456789abcdef",
+      "fixture",
+      "--assignment-sequence",
+      "1",
+      "--dispatch-id",
+      "fixture",
+      "--message",
+      "Fixture reply"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread merge-preview",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "merge-preview",
+      "thr-0123456789abcdef0123456789abcdef",
+      "thr-fedcba9876543210fedcba9876543210"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread merge",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "merge",
+      "thr-0123456789abcdef0123456789abcdef",
+      "thr-fedcba9876543210fedcba9876543210",
+      "--request-id",
+      "fixture",
+      "--reason",
+      "Fixture decision",
+      "--expected-revision",
+      "1",
+      "--expected-survivor-revision",
+      "1"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread undo-preview",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "undo-preview",
+      "thr-0123456789abcdef0123456789abcdef",
+      "thr-fedcba9876543210fedcba9876543210"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread undo",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "undo",
+      "thr-0123456789abcdef0123456789abcdef",
+      "thr-fedcba9876543210fedcba9876543210",
+      "--request-id",
+      "fixture",
+      "--reason",
+      "Fixture decision",
+      "--expected-revision",
+      "1",
+      "--expected-survivor-revision",
+      "1",
+      "--work-tags",
+      "[]"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread list",
     "argv": [
       "thread-ledger",
@@ -2315,6 +2419,24 @@
       "Start fixture work"
     ],
     "handler": "agent_orch.work_lane_cli.cmd_set_state",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-lane bind-thread",
+    "argv": [
+      "work-lane",
+      "bind-thread",
+      "fixture",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_bind_thread",
     "network_entry": "assistant_once",
     "not_applicable": null
   },

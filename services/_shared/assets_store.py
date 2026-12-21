@@ -22,6 +22,46 @@ from .asset_schema import (
 )
 
 
+def report_work_id(stream, asset, revision):
+    return "report:" + json.dumps([stream, asset, revision], separators=(",", ":"))
+
+
+def thread_report_work(db, sources, assignments=None, *, busy=False):
+    """Open reviews and receipts for the exact bound publication, including earlier revisions."""
+    assignments = assignments or {}
+
+    def owned(key):
+        origin, *publication = key
+        return assignments.get((origin, report_work_id(*publication)), origin) in sources
+
+    for origin in set(sources) | {key[0] for key in assignments}:
+        for pending in db.execute("""SELECT stream_id,asset_id,revision FROM report_submits
+                WHERE delivery='pending' AND json_extract(receipt,'$.origin_thread_id')=?""", (origin,)):
+            key = (origin, *pending)
+            if owned(key):
+                yield key, False
+        for row in db.execute("SELECT * FROM assets WHERE origin_thread_id=?", (origin,)):
+            key = (origin, row["stream_id"], row["asset_id"], row["revision"])
+            if not owned(key):
+                continue
+            if busy:
+                yield key, False
+                continue
+            doc = review.document(row)
+            if doc is None:
+                if row["review_status"] == "pending_review":
+                    yield key, True
+                continue
+            if db.execute("""SELECT 1 FROM report_submits WHERE delivery='pending'
+                    AND stream_id=? AND asset_id=? AND revision=?
+                    AND json_extract(receipt,'$.origin_thread_id') IS NULL LIMIT 1""", key[1:]).fetchone():
+                yield key, False
+                continue
+            state = review.Review(db, row, doc).snapshot(True)
+            if state["left"] or state["comments"] or any(state["unsent"].values()):
+                yield key, False
+
+
 DEFAULT_DB_PATH = Path.home() / ".local/share/pentacle-stream/assets.db"
 DB_PATH_ENV = "PENTACLE_STREAM_ASSETS_DB"
 REVIEW_STATUSES = frozenset({"pending_review", "changes_requested", "approved"})
@@ -37,6 +77,8 @@ ASSET_COLUMNS = (
     "body",
     "tags",
     "producer",
+    "origin_thread_id",
+    "author_generation",
     "review_status",
     "read_at",
     "spec_id",
@@ -97,6 +139,8 @@ def _iso_now() -> str:
 
 def _row_to_dict(row: sqlite3.Row) -> dict:
     record = {column: row[column] for column in ASSET_COLUMNS}
+    if record["origin_thread_id"] is None:
+        del record["origin_thread_id"], record["author_generation"]
     tags_raw = record.get("tags")
     if tags_raw:
         decoded = json.loads(tags_raw)
@@ -195,6 +239,8 @@ class AssetStore:
                 ("read_at", "ALTER TABLE assets ADD COLUMN read_at TEXT"),
                 ("spec_id", "ALTER TABLE assets ADD COLUMN spec_id TEXT"),
                 ("revision", "ALTER TABLE assets ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"),
+                ("origin_thread_id", "ALTER TABLE assets ADD COLUMN origin_thread_id TEXT"),
+                ("author_generation", "ALTER TABLE assets ADD COLUMN author_generation TEXT"),
             ):
                 if column not in columns:
                     self._conn.execute(ddl)
@@ -244,6 +290,10 @@ class AssetStore:
                 for row in self._conn.execute("PRAGMA table_info(asset_comments)").fetchall()
             }
             review.install(self._conn, comment_columns)
+            self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_assets_thread
+                ON assets(origin_thread_id) WHERE origin_thread_id IS NOT NULL""")
+            self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_pending_report_thread
+                ON report_submits(json_extract(receipt,'$.origin_thread_id')) WHERE delivery='pending'""")
             if "resolution_note" not in comment_columns:
                 self._conn.execute("ALTER TABLE asset_comments ADD COLUMN resolution_note TEXT")
             self._conn.execute(
@@ -282,6 +332,8 @@ class AssetStore:
         body: str,
         tags: list[str] | None = None,
         producer: str | None = None,
+        origin_thread_id: str | None = None,
+        author_generation: str | None = None,
         spec_id: str | None = None,
         asset_id: str | None = None,
         now: str | None = None,
@@ -334,6 +386,15 @@ class AssetStore:
                 # spec miss must still take the original insert path.
                 if not spec_id or new:
                     existing = predecessor
+            # Check the actual upsert target, including spec aliases. A new
+            # publication cannot adopt an old row or change its original author.
+            if origin_thread_id is not None or author_generation is not None:
+                if (not origin_thread_id or not author_generation or content_type != "report"
+                        or producer != stream_id or stream_id != f"{host}:{session_name}"):
+                    raise InvalidAsset("invalid thread report author")
+            if predecessor is not None and (predecessor["origin_thread_id"] != origin_thread_id
+                                            or predecessor["author_generation"] != author_generation):
+                raise InvalidAsset("immutable thread report binding")
             old = review.document(predecessor)
             if old:
                 review.check_changes(old, new)
@@ -342,8 +403,9 @@ class AssetStore:
                 """
                 INSERT INTO assets (
                     host, session_name, stream_id, asset_id, title, content_type,
-                    body, tags, producer, review_status, read_at, spec_id, revision, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    body, tags, producer, review_status, read_at, spec_id, revision, created_at, updated_at,
+                    origin_thread_id, author_generation
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 ON CONFLICT(host, session_name, asset_id) DO UPDATE SET
                     revision = assets.revision + 1,
                     title = excluded.title,
@@ -369,6 +431,8 @@ class AssetStore:
                     spec_id,
                     created_at,
                     ts,
+                    origin_thread_id,
+                    author_generation,
                 ),
             )
             record = self._get_locked(host, session_name, aid)
@@ -380,6 +444,16 @@ class AssetStore:
             if new:
                 review.Review(self._conn, record, new).save()
             return record
+
+    def thread_close_cards(self, sources, *, busy, assignments=None):
+        """Return required consumed cards, or None when review or delivery still blocks close."""
+        cards = []
+        with self._lock:
+            for key, needs_card in thread_report_work(self._conn, sources, assignments, busy=busy):
+                if not needs_card:
+                    return None
+                cards.append(key)
+        return cards
 
     def review_snapshot(self, record, operator):
         with self._lock:
@@ -400,7 +474,11 @@ class AssetStore:
                 raise review.ReviewError("report_stale")
             if actor == "operator":
                 review.check_revision(current, msg)
-            state = review.Review(self._conn, current, review.document(current))
+            doc = review.document(current)
+            if not doc and current.get("origin_thread_id") and actor != "operator":
+                # A submitted V1 comment has the same author, parent and resolution rules.
+                return review.Review(self._conn, current, json.loads(current["body"])).comment(msg, actor, _iso_now())
+            state = review.Review(self._conn, current, doc)
             if msg["type"] == "asset.review.submit":
                 return state.submit(msg, question)
             if msg["type"] == "asset.section.accept":
@@ -410,15 +488,51 @@ class AssetStore:
             state.save()
             return result
 
+    def submit_bound_review(self, record, status):
+        """Commit one standalone schema-1 decision and its existing outbox receipt together."""
+        if status not in {"approved", "changes_requested"}:
+            raise InvalidAsset("review requires approved or changes_requested")
+        key = review.row_key(record)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._get_locked(*key)
+            if (not current or not current.get("origin_thread_id") or review.document(current)
+                    or any(current[k] != record[k] for k in ("origin_thread_id", "author_generation", "revision"))):
+                raise review.ReviewError("report_stale")
+            if current["review_status"] != "pending_review":
+                raise review.ReviewError("report_already_reviewed")
+            self._conn.execute(f"UPDATE assets SET review_status=?, updated_at=? WHERE {review.SCOPE}",
+                               (status, _iso_now(), *key))
+            count = 0
+            if status == "changes_requested":
+                count = self._conn.execute(f"""UPDATE asset_comments SET sent_revision=?
+                    WHERE {review.SCOPE} AND resolved=0""", (record["revision"], *key)).rowcount
+            result = dict(submit_id=str(uuid.uuid4()), revision=record["revision"], outcome=status, left=0)
+            receipt = dict(result=result, stream_id=record["stream_id"], asset_id=record["asset_id"],
+                           origin_thread_id=record["origin_thread_id"], author_generation=record["author_generation"],
+                           standalone=True, unresolved=count)
+            self._conn.execute("""INSERT INTO report_submits
+                (submit_id,stream_id,asset_id,revision,receipt,delivery) VALUES (?,?,?,?,?,'pending')""",
+                (result["submit_id"], record["stream_id"], key[2], record["revision"], json.dumps(receipt)))
+            return self._get_locked(*key), receipt
+
     def submit_replay(self, msg):
         with self._lock:
             row = self._conn.execute("SELECT * FROM report_submits WHERE submit_id=?", (msg["submit_id"],)).fetchone()
             if row is None:
                 return None
-            if (type(msg.get("expected_revision")) is not int or msg["expected_revision"] != row["revision"]
+            if (row["question_id"] is None or type(msg.get("expected_revision")) is not int
+                    or msg["expected_revision"] != row["revision"]
                     or any(msg.get(k) != row[k] for k in ("stream_id", "asset_id", "question_id"))):
                 raise review.ReviewError("submit_id_conflict")
-            return json.loads(row["receipt"])["result"]
+            return json.loads(row["receipt"])
+
+    def pending_submit(self, submit_id):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT receipt FROM report_submits WHERE submit_id=? AND delivery='pending'",
+                (submit_id,)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def pending_submits(self, record=None):
         sql = "SELECT receipt FROM report_submits WHERE delivery='pending'"

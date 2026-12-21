@@ -5,6 +5,7 @@ import hashlib
 import json
 
 import thread_tags as tags
+import thread_work
 
 ACTIONS = frozenset({"thread.defer", "thread.retire", "thread.merge", "thread.merge.undo"})
 PREVIEW = "thread.merge.preview"
@@ -23,6 +24,7 @@ TRANSITIONS["thread.retire"] = TRANSITIONS["thread.finish"]
 
 
 def initialize(conn):
+    thread_work.initialize(conn)
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_lifecycle_events (
         sequence INTEGER PRIMARY KEY REFERENCES v2_thread_events(sequence),
         request_id TEXT UNIQUE, request_json TEXT, decision_json TEXT NOT NULL,
@@ -41,6 +43,22 @@ def _latest_state(conn, thread_id):
     return conn.execute(f"""SELECT sequence,operation FROM v2_thread_events WHERE thread_id=?
         AND operation IN ({STATE_EVENTS})
         ORDER BY sequence DESC LIMIT 1""", (thread_id,)).fetchone()
+
+
+def _scheduled(conn, decision):
+    # Older restoration events kept the wake reference but did not record
+    # whether the original park was a V2 deferral or an ordinary park.
+    while decision and decision.get("action") == "restore_defer":
+        if "retains_staffing" in decision:
+            return decision["retains_staffing"] is True
+        wake = details(conn, decision["restored_wake_id"])
+        decision = details(conn, wake["return_id"]) if wake else None
+    return bool(decision and decision.get("action") == "thread.defer" and decision.get("retains_staffing") is True)
+
+
+def scheduled_deferral(conn, thread_id):
+    state = _latest_state(conn, thread_id)
+    return bool(state and state["operation"] == "parked" and _scheduled(conn, details(conn, state["sequence"])))
 
 
 def projection(conn, thread_id):
@@ -83,7 +101,7 @@ def proposal(conn, stream, action, args):
     frozen = _request_json(action, dict(args, request_id=qid))
     values = json.loads(frozen)
     body = [f"{thread['title']} ({identity})"]
-    for key in ("reason", "evidence", "due_at", "return_event", "survivor_id", "successor_id"):
+    for key in ("reason", "evidence", "due_at", "return_event", "survivor_id", "successor_id", "work_tags"):
         if key in values:
             body.append(key.replace("_", " ").capitalize() + " – " + str(values[key]))
     return {"question_id": qid, "dedup_key": "thread-decision-" + hashlib.sha256(frozen.encode()).hexdigest(),
@@ -129,18 +147,37 @@ def check_pending(conn, stream, thread_id):
         raise ValueError("thread_commitment_pending")
 
 
+def check_close(conn, thread_id, questions_path, report_error):
+    """Additional work that follows the thread through reassignment and deferral."""
+    from thread_record import pending_rows
+    from thread_registry import thread_source_ids
+
+    sources = thread_source_ids(conn, thread_id)
+    if pending_rows(conn, sources, 0, 1):
+        raise ValueError("thread_pending_reply")
+    if questions_path:
+        with tags.open_questions(questions_path) as db:
+            # Legacy stores have no explicit binding. An answer is still owed
+            # to the handler until Notify has proof of delivery (consumed).
+            if next(thread_work.question_work(conn, db, sources), None):
+                raise ValueError("thread_question_pending")
+    if report_error:
+        raise ValueError(report_error)
+
+
 def governed(conn, thread_id, action, args):
     return tags.setting(conn, tags.EVOLUTION) == "on" or action in ACTIONS or managed(conn, thread_id) or any(
         key in args for key in ("expected_revision", "reason", "evidence", "due_at", "return_event"))
 
 
-def transition_guard(conn, stream, thread_id, action, args, actor, generation, questions_path):
+def transition_guard(conn, stream, thread_id, action, args, actor, generation, questions_path, *, desk_merge=False):
     """Shared commit-time guard. Legacy unmanaged actions retain their old contract."""
     from thread_registry import revision
 
     if not governed(conn, thread_id, action, args):
         return False
-    require_authority(conn, stream, action, args, actor, generation, questions_path)
+    if not desk_merge:
+        require_authority(conn, stream, action, args, actor, generation, questions_path)
     if args.get("expected_revision") != revision(conn, thread_id, questions_path):
         raise ValueError("thread_revision_conflict")
     if action in {"thread.park", "thread.defer", "thread.finish", "thread.retire", "thread.merge",
@@ -157,9 +194,12 @@ def _text(value, error):
 
 def _request_json(action, args):
     # Ignore transport fields (the same request enters through request() or handle()).
-    fields = {key: args[key] for key in ("thread_id", "request_id", "expected_revision", "reason", "evidence",
-                                       "due_at", "return_event", "successor_id", "survivor_id",
-                                       "expected_survivor_revision", "ruling_id") if key in args}
+    names = ("thread_id", "request_id", "expected_revision", "reason", "evidence",
+             "due_at", "return_event", "successor_id", "survivor_id",
+             "expected_survivor_revision", "ruling_id", "work_tags")
+    if action == "thread.answer.v2":
+        names += ("original_request_id", "dispatch_id", "state")
+    fields = {key: args[key] for key in names if key in args}
     return json.dumps({"action": action, **fields}, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
@@ -180,6 +220,10 @@ def replay(conn, thread_id, action, args, actor, generation):
 
 def _write(conn, thread_id, operation, decision, actor, generation, *, action=None, args=None, survivor=None):
     from thread_registry import resolve
+    from store_work_lanes import require_accountable_source_retained, sync_accountable_staffing_conn
+
+    if operation in {"finished", "merged", "merge_undo_finished"}:
+        require_accountable_source_retained(conn, thread_id)
 
     sequence = conn.execute("""INSERT INTO v2_thread_events
         (thread_id,operation,actor,actor_generation,created_at) VALUES (?,?,?,?,?)""",
@@ -189,6 +233,8 @@ def _write(conn, thread_id, operation, decision, actor, generation, *, action=No
         (sequence, args and args["request_id"], args and _request_json(action, args),
          json.dumps(decision, sort_keys=True, allow_nan=False), survivor))
     tags.ensure_entry(conn, resolve(conn, sequence))
+    if operation == "parked":
+        sync_accountable_staffing_conn(conn, thread_id, sequence, actor, generation)
     return sequence
 
 
@@ -218,9 +264,11 @@ def _return(conn, stream, thread_id, args):
 
 def _merge_plan(conn, stream, identity, survivor, questions_path):
     from thread_registry import canonical_thread_id, thread_source_ids, revision, CURRENT
+    from store_work_lanes import require_accountable_source_retained
 
     if not isinstance(survivor, str) or survivor == identity:
         raise ValueError("thread_merge_invalid")
+    require_accountable_source_retained(conn, identity)
     source = conn.execute(CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
     target = conn.execute(CURRENT + " AND t.thread_id=?", (stream, survivor)).fetchone()
     if (source is None or target is None or canonical_thread_id(conn, identity) != identity
@@ -249,7 +297,8 @@ def _merge_plan(conn, stream, identity, survivor, questions_path):
             "links": links, "released_lead": leads.current_lead(conn, identity)}
 
 
-def request(conn, stream, action, args, actor, generation, current, *, questions_path=None):
+def request(conn, stream, action, args, actor, generation, current, *, questions_path=None, report_error=None,
+            desk_merge=False, validate_split=None):
     from thread_registry import _show, canonical_thread_id, revision
 
     identity = current["thread_id"]
@@ -261,7 +310,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
         return _show(conn, stream, identity, questions_path=questions_path)
     from thread_registry import require_evolution
     require_evolution(conn)
-    transition_guard(conn, stream, identity, action, args, actor, generation, questions_path)
+    transition_guard(conn, stream, identity, action, args, actor, generation, questions_path, desk_merge=desk_merge)
     _text(args.get("request_id"), "thread_request_id_invalid")
     if canonical_thread_id(conn, identity) != identity and action != "thread.merge.undo":
         raise ValueError("thread_merged")
@@ -276,10 +325,17 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     state = current["state"]
     if action in TRANSITIONS:
         _, operation, allowed = TRANSITIONS[action]
-        if state not in allowed:
+        if action == "thread.reopen" and state == "open" and current_wake(conn, identity):
+            # A permanent return supersedes the wake without a second activation.
+            operation = "wake_confirmed"
+        elif state not in allowed:
             raise ValueError("thread_transition_invalid")
     if action in {"thread.defer", "thread.park"}:
         decision.update(_return(conn, stream, identity, args))
+        if action == "thread.defer":
+            from thread_direct import audience
+            decision["retains_staffing"] = (tags.setting(conn, tags.APPEND_V2) == "on"
+                                             and audience(conn, identity) is None)
     elif action in {"thread.finish", "thread.retire"}:
         if action == "thread.finish":
             decision["evidence"] = _text(args.get("evidence"), "thread_finish_evidence_required")
@@ -289,6 +345,7 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
                     "SELECT 1 FROM v2_threads WHERE stream_id=? AND thread_id=?", (stream, successor)).fetchone():
                 raise ValueError("thread_successor_invalid")
             decision["successor_id"] = successor
+        check_close(conn, identity, questions_path, report_error)
     elif action == "thread.merge":
         plan = _merge_plan(conn, stream, identity, args.get("survivor_id"), questions_path)
         survivor = plan["survivor_id"]
@@ -305,22 +362,57 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
             raise ValueError("thread_revision_conflict")
         merge = details(conn, _latest_state(conn, identity)["sequence"])
         decision.update(survivor_id=survivor, expected_survivor_revision=args["expected_survivor_revision"])
+        if validate_split:
+            decision["work_tags"] = validate_split(conn, dict(args, survivor_id=survivor))
+        elif "work_tags" in args:
+            raise ValueError(thread_work.INVALID)
         operation = "merge_undo_" + merge["source_state"]
     elif action not in TRANSITIONS:
         raise ValueError("thread_action_invalid")
-    _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
+    sequence = _write(conn, identity, operation, decision, actor, generation, action=action, args=args, survivor=survivor)
+    if decision.get("work_tags"):
+        thread_work.apply(conn, identity, sequence, decision["work_tags"])
     return _show(conn, stream, identity, questions_path=questions_path)
 
 
+def _returns(conn, column, key):
+    # A wake keeps the original schedule until an explicit decision, a due
+    # return or settlement. Non-state events (including lead changes) do not.
+    rows = conn.execute(f"""SELECT t.thread_id,e.sequence,e.operation,d.decision_json
+        FROM v2_threads t JOIN v2_thread_events e ON e.sequence=(
+            SELECT sequence FROM v2_thread_events WHERE thread_id=t.thread_id
+            AND operation IN ({STATE_EVENTS},'wake_confirmed') ORDER BY sequence DESC LIMIT 1)
+        JOIN v2_thread_lifecycle_events d USING(sequence)
+        WHERE t.{column}=? AND e.operation IN ('parked','reopened') ORDER BY e.sequence""", (key,))
+    for row in rows:
+        decision = json.loads(row["decision_json"])
+        if row["operation"] == "parked":
+            yield {"thread_id": row["thread_id"], "return_id": row["sequence"], **decision}
+        elif decision.get("action") == "message_wake":
+            original = decision["return_id"]
+            yield {"thread_id": row["thread_id"], "return_id": original, **details(conn, original),
+                   "wake_id": row["sequence"], "first_event_id": decision["first_event_id"]}
+
+
 def pending_returns(conn, stream):
-    rows = conn.execute(f"""SELECT e.thread_id,e.sequence,d.decision_json FROM v2_thread_events e
-        JOIN v2_thread_lifecycle_events d USING(sequence) JOIN v2_threads t USING(thread_id)
-        WHERE t.stream_id=? AND e.operation='parked' AND e.sequence=(
-            SELECT max(sequence) FROM v2_thread_events WHERE thread_id=e.thread_id
-            AND operation IN ({STATE_EVENTS}))
-        ORDER BY e.sequence""", (stream,))
-    return [{"thread_id": row["thread_id"], "return_id": row["sequence"], **json.loads(row["decision_json"])}
-            for row in rows]
+    return list(_returns(conn, "stream_id", stream))
+
+
+def current_wake(conn, thread_id):
+    item = next(_returns(conn, "thread_id", thread_id), None)
+    if item and "wake_id" in item:
+        return item
+
+
+def _ready(conn, item, stamp):
+    trigger = item.get("observed_event_sequence")
+    if trigger is None and item.get("observable"):
+        row = conn.execute("""SELECT sequence FROM v2_thread_events WHERE thread_id=?
+            AND operation IN ('finished','merged','merge_undo_finished') AND sequence>?
+            ORDER BY sequence LIMIT 1""", (item["return_event"]["thread_id"], item["return_id"])).fetchone()
+        trigger = row[0] if row else None
+    if trigger is not None or item["due_at"] is not None and item["due_at"] <= stamp:
+        return item | {"trigger_sequence": trigger}
 
 
 def due_returns(conn, stream, now=None):
@@ -328,17 +420,14 @@ def due_returns(conn, stream, now=None):
     if isinstance(now, (float, int)):
         now = datetime.fromtimestamp(now, timezone.utc)
     stamp = _date(now) if isinstance(now, str) else tags.timestamp(now)
-    ready = []
-    for item in pending_returns(conn, stream):
-        trigger = item.get("observed_event_sequence")
-        if trigger is None and item.get("observable"):
-            row = conn.execute("""SELECT sequence FROM v2_thread_events WHERE thread_id=?
-                AND operation IN ('finished','merged','merge_undo_finished') AND sequence>?
-                ORDER BY sequence LIMIT 1""", (item["return_event"]["thread_id"], item["return_id"])).fetchone()
-            trigger = row[0] if row else None
-        if trigger is not None or item["due_at"] is not None and item["due_at"] <= stamp:
-            ready.append(item | {"trigger_sequence": trigger})
-    return ready
+    return [ready for item in pending_returns(conn, stream) if (ready := _ready(conn, item, stamp))]
+
+
+def _consume(conn, item):
+    operation = "wake_confirmed" if "wake_id" in item else "reopened"
+    _write(conn, item["thread_id"], operation, {"action": "due_return", "return_id": item["return_id"],
+           "reason": item["reason"], "due_at": item["due_at"], "trigger_sequence": item["trigger_sequence"]},
+           "daemon", None)
 
 
 def due(conn, stream, now=None):
@@ -347,7 +436,33 @@ def due(conn, stream, now=None):
         raise RuntimeError("thread returns require the writer transaction")
     ready = due_returns(conn, stream, now)
     for item in ready:
-        _write(conn, item["thread_id"], "reopened", {"action": "due_return", "return_id": item["return_id"],
-               "reason": item["reason"], "due_at": item["due_at"], "trigger_sequence": item["trigger_sequence"]},
-               "daemon", None)
+        _consume(conn, item)
     return ready
+
+
+def wake_on_message(conn, thread_id, event_id, actor):
+    """Only called for a new operator route, inside its admission transaction."""
+    item = next(_returns(conn, "thread_id", thread_id), None)
+    if not item or "wake_id" in item:
+        return
+    if ready := _ready(conn, item, tags.timestamp()):
+        _consume(conn, ready)
+    else:
+        _write(conn, thread_id, "reopened", {"action": "message_wake", "return_id": item["return_id"],
+               "first_event_id": event_id}, actor, None)
+
+
+def settle_return(conn, item, actor, generation, reason):
+    from thread_leads import lead_may_read
+
+    identity = item["thread_id"]
+    if ready := _ready(conn, item, tags.timestamp()):
+        _consume(conn, ready)
+    elif isinstance(reason, str) and reason.strip() and lead_may_read(conn, actor, generation, identity):
+        _write(conn, identity, "wake_confirmed", {"action": "stay_active", "wake_id": item["wake_id"],
+               "reason": reason.strip()}, actor, generation)
+    else:
+        decision = {k: item[k] for k in ("reason", "due_at", "return_event", "observable", "observed_event_sequence")}
+        decision.update(action="restore_defer", restored_wake_id=item["wake_id"], missing_reason=True,
+                        retains_staffing=_scheduled(conn, item))
+        _write(conn, identity, "parked", decision, "daemon", None)
