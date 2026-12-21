@@ -1162,9 +1162,9 @@ class ThreadLedger:
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
-                if name in (tags.EVOLUTION, tags.APPEND_V2, tags.ASSET_WRITES) and role != "operator":
+                if name in (tags.EVOLUTION, tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP) and role != "operator":
                     raise ValueError(UNAUTHORIZED)
-                if name in (tags.APPEND_V2, tags.ASSET_WRITES):
+                if name in (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP):
                     thread_record.operator(self, auth)
                 value = tags.set_setting(conn, name, args.get("value"), host=getattr(self.server, "local_host", None))
                 text = f"{name} {value}"

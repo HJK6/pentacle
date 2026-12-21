@@ -32,6 +32,31 @@ def _run(argv):
     return args.func(args)
 
 
+def test_accountable_thread_operations_and_readback(monkeypatch, tmp_path, capsys):
+    thread = "thr-" + "1" * 32
+    sent = _wire(monkeypatch, {"type": "assistant.operation.ok"})
+    fence = ["--expected-version", "3", "--request-id", "explicit"]
+    assert _run(["work-lane", "bind-thread", "wl-1", thread, *fence]) == 0
+    assert sent[-1]["operation"] == "work_lane.bind_thread"
+    assert sent[-1]["expected_lane_version"] == 3
+    assert sent[-1]["payload"] == {"accountable_thread_id": thread}
+    assert _run(["work-lane", "set-state", "wl-1", *fence, "--to", "paused", "--parked",
+                 "--reason", "Reopen", "--accountable-thread-id", thread]) == 0
+    assert sent[-1]["payload"]["accountable_thread_id"] == thread
+    apply = tmp_path / "promote.json"
+    apply.write_text(json.dumps([{"adoption_key": "request:fixture", "lane_id": "wl-1",
+                                 "accountable_thread_id": thread, "expected_lane_version": 3}]))
+    assert _run(["work-lane", "adopt", "--apply", str(apply)]) == 0
+    assert sent[-1]["expected_lane_version"] == 3
+    assert sent[-1]["payload"]["accountable_thread_id"] == thread
+    assert "expected_lane_version" not in sent[-1]["payload"]
+    capsys.readouterr()
+    lane = {"lane_id": "wl-1", "version": 3, "accountable_thread_id": thread, "executor": None}
+    _wire(monkeypatch, {"type": "work_lanes.show.ok", "lane": lane, "projection": lane})
+    assert _run(["work-lane", "show", "wl-1"]) == 0
+    assert f"accountable thread {thread}  executor Vacant" in capsys.readouterr().out
+
+
 def test_work_defer_routes_set_and_clear(monkeypatch):
     sent = _wire(monkeypatch, {"type": "work.defer.ok"})
     assert _run(["work", "defer", "spec_demo__bridge", "--until", "2026-12-09T12:00:00Z",

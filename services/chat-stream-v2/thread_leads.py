@@ -84,12 +84,16 @@ def seat_active(conn, stream_id, generation):
 
 def qualifies(conn, thread_id):
     lead = current_lead(conn, thread_id)
-    return lead is not None and seat_active(conn, **lead)
+    return lead is not None and lead_may_read(conn, lead["stream_id"], lead["generation"], thread_id)
 
 
 def lead_may_read(conn, actor, generation, thread_id):
-    return (current_lead(conn, thread_id) == {"stream_id": actor, "generation": generation}
-            and seat_active(conn, actor, generation))
+    from store_work_lanes import lane_executor_conn, open_accountable_lane_conn
+
+    expected = {"stream_id": actor, "generation": generation}
+    if (lane := open_accountable_lane_conn(conn, thread_id)) is not None:
+        return lane_executor_conn(conn, lane) == expected
+    return current_lead(conn, thread_id) == expected and seat_active(conn, actor, generation)
 
 
 def handoff_in_flight(conn, stream_id, generation):
@@ -111,12 +115,21 @@ def _write(conn, thread_id, operation, stream_id, generation, previous, actor, a
     return sequence
 
 
-def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, actor_generation):
-    return _write(conn, thread_id, "lead_set", stream_id, generation, previous, actor, actor_generation)
+def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, actor_generation, *, handoff=False):
+    from store_work_lanes import sync_accountable_staffing_conn, validate_accountable_staffing_conn
+
+    validate_accountable_staffing_conn(conn, thread_id, stream_id, generation)
+    sequence = _write(conn, thread_id, "lead_set", stream_id, generation, previous, actor, actor_generation)
+    sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation, handoff=handoff)
+    return sequence
 
 
 def write_lead_clear(conn, thread_id, previous, actor, actor_generation):
-    return _write(conn, thread_id, "lead_cleared", None, None, previous, actor, actor_generation)
+    from store_work_lanes import sync_accountable_staffing_conn
+
+    sequence = _write(conn, thread_id, "lead_cleared", None, None, previous, actor, actor_generation)
+    sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation)
+    return sequence
 
 
 def follow_seat(conn, from_sid, from_gen, to_sid, to_gen):
@@ -125,11 +138,11 @@ def follow_seat(conn, from_sid, from_gen, to_sid, to_gen):
     thread_id = lead_thread_of(conn, from_sid)
     if thread_id is None:
         return None
-    previous = current_lead(conn, thread_id)
+    previous = globals().get("retained_lead", current_lead)(conn, thread_id)
     if previous["generation"] != from_gen:
         return None
     from thread_direct import audience, membership
     if audience(conn, thread_id) or membership(conn, to_sid):
         # Native transfers cannot grant access to a direct conversation.
         raise ThreadLeadError("thread_direct_recovery_required")
-    return write_lead_set(conn, thread_id, to_sid, to_gen, previous, "daemon", None)
+    return write_lead_set(conn, thread_id, to_sid, to_gen, previous, "daemon", None, handoff=True)

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from account_notices import PRIMARY_KINDS
 from assistant_lane_rulings import _ACTION_KINDS
 from store_lifecycle_authority import front_desk_principal, front_desk_spec
-from store_work_lanes import _session_conn, qualified_lead_lane_conn, work_lane_lead_qualifies
+from store_work_lanes import lane_executor_conn, qualified_lead_lane_conn
 from thread_placement import ASSIGNMENT
 from thread_source_events import AUTHORITY_RESTORE_NOTICES, RULING_PREFIXES
 
@@ -85,13 +85,10 @@ def desk_binding(conn, composite):
 
 def lane_owner(conn, lane_id, desk):
     """Return the effective owner and whether the lane has a qualifying lead."""
-    lane = conn.execute("""SELECT bound_stream_id,bound_generation FROM v2_assistant_composite_lanes
+    lane = conn.execute("""SELECT * FROM v2_assistant_composite_lanes
         WHERE lane_id=? AND work_state IS NOT NULL""", (lane_id,)).fetchone() if lane_id else None
-    if lane is not None:
-        lane = dict(lane)
-        stream = lane["bound_stream_id"]
-        if stream and work_lane_lead_qualifies(lane, _session_conn(conn, stream)):
-            return (stream, lane["bound_generation"]), True
+    if lane is not None and (lead := lane_executor_conn(conn, lane)):
+        return (lead["stream_id"], lead["generation"]), True
     return desk, False
 
 

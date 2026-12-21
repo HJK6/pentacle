@@ -56,6 +56,7 @@ WORK_LANE_COLUMNS = (
     ("members_json", "TEXT"),
     ("no_spec_reason", "TEXT"),
     ("lead_reported_done", "INTEGER CHECK(lead_reported_done IN (0,1))"),
+    ("accountable_thread_id", "TEXT"),
 )
 WORK_LANE_EVENTS_DDL = """
 CREATE TABLE IF NOT EXISTS v2_work_lane_events (
@@ -90,13 +91,16 @@ WORK_LANE_INDEX_DDL = (
     "ON v2_work_lane_events(lane_id, operation, created_at, event_id)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_assistant_composite_lanes_adoption_key "
     "ON v2_assistant_composite_lanes(adoption_key) WHERE adoption_key IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_work_lane_accountable_thread "
+    "ON v2_assistant_composite_lanes(accountable_thread_id) WHERE accountable_thread_id IS NOT NULL "
+    "AND work_state IN ('active','paused','blocked')",
 )
 
 WORK_STATES = ("active", "paused", "blocked", "done")
 OPEN_WORK_STATES = ("active", "paused", "blocked")
 OWNER_KINDS = ("operator", "fd")
 ACTIVITY_OPERATIONS = ("adopt", "set_state", "set_lead", "set_chat", "set_text", "update", "set_members")
-PRODUCT_OPERATIONS = (*ACTIVITY_OPERATIONS, "slice")
+PRODUCT_OPERATIONS = (*ACTIVITY_OPERATIONS, "slice", "bind_thread")
 UPDATE_KINDS = ("major_decision", "lane_started", "lane_completed", "lane_blocked", "lane_unblocked", "milestone")
 TITLE_MAX = 120
 SUMMARY_MAX = 512
@@ -215,6 +219,7 @@ def require_drained(conn, lane, reader, age_reader):
 def close_routing_lane_conn(conn, lane, store):
     if lane.get("work_state") is None or lane["work_state"] == "done":
         return
+    require_lane_thread_drained(conn, lane)
     try:
         facts, = work_lane_rows_conn(conn, include_done=True, lane_id=lane["lane_id"],
                                     external_config=getattr(store, "external_work_config", None), activity_inputs=True)
@@ -555,6 +560,186 @@ def work_lane_lead_qualifies(lane: dict[str, Any], row: dict[str, Any] | None) -
     return lead_static_eligible(row)
 
 
+def open_accountable_lane_conn(conn, thread_id):
+    return conn.execute(
+        "SELECT * FROM v2_assistant_composite_lanes WHERE accountable_thread_id=? "
+        "AND accountable_thread_id IS NOT NULL AND work_state IN ('active','paused','blocked')",
+        (thread_id,)).fetchone()
+
+
+def _accountable_thread(conn, lane, thread_id):
+    from thread_direct import audience, membership, reserved_name
+    from thread_registry import CURRENT, canonical_thread_id, thread_source_ids
+    from thread_tags import THREAD_ID
+
+    if not isinstance(thread_id, str) or not THREAD_ID.fullmatch(thread_id):
+        raise ValueError("work_lane_accountable_thread_invalid")
+    source = conn.execute(CURRENT + " AND t.thread_id=?", (lane["stream_id"], thread_id)).fetchone()
+    if not source or source["state"] not in ("open", "parked") or canonical_thread_id(conn, thread_id) != thread_id:
+        raise ValueError("work_lane_accountable_thread_invalid")
+    for identity in thread_source_ids(conn, thread_id):
+        member = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (identity,)).fetchone()
+        streams = conn.execute("SELECT DISTINCT subject_stream FROM v2_thread_tags "
+                               "WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL", (identity,))
+        if (member is None or member["stream_id"] != lane["stream_id"] or audience(conn, identity) is not None
+                or any(reserved_name(row[0]) or membership(conn, row[0]) is not None for row in streams if row[0])):
+            raise ValueError("work_lane_accountable_thread_invalid")
+    if (other := open_accountable_lane_conn(conn, thread_id)) and other["lane_id"] != lane["lane_id"]:
+        raise ValueError("work_lane_accountable_thread_conflict")
+
+
+def _bound_pair(lane):
+    return lane.get("bound_stream_id"), lane.get("bound_generation")
+
+
+def _lead_pair(lead):
+    return (lead["stream_id"], lead["generation"]) if lead else (None, None)
+
+
+def _binding_columns(lead):
+    stream, generation = _lead_pair(lead)
+    return {"bound_stream_id": stream, "bound_generation": generation, "bound_backend_kind": "lead" if lead else None}
+
+
+def _thread_lead(conn, thread_id, *, retained=False):
+    import thread_leads
+
+    # The retained lookup is supplied by the scheduled deferral integration.
+    lookup = getattr(thread_leads, "retained_lead", thread_leads.current_lead) if retained else thread_leads.current_lead
+    return lookup(conn, thread_id)
+
+
+def lane_executor_conn(conn, lane, *, retained=False):
+    """A projection is never proof on its own. Check the source and staffing again."""
+    from thread_direct import membership, reserved_name
+    from thread_leads import lead_thread_of, seat_active
+
+    lane = dict(lane)
+    thread_id = lane.get("accountable_thread_id")
+    stream, generation = _bound_pair(lane)
+    if not stream or not generation or (thread_id and lane.get("work_state") not in OPEN_WORK_STATES):
+        return None
+    try:
+        if thread_id:
+            _accountable_thread(conn, lane, thread_id)
+            lead = _thread_lead(conn, thread_id, retained=retained)
+            if (_lead_pair(lead) != (stream, generation) or lane.get("bound_backend_kind") != "lead"
+                    or not seat_active(conn, stream, generation) or lead_thread_of(conn, stream) != thread_id
+                    or membership(conn, stream) is not None or reserved_name(stream)
+                    or other_open_lane_conn(conn, lane["lane_id"], stream, generation)):
+                return None
+        if work_lane_lead_qualifies(lane, _session_conn(conn, stream)):
+            return {"stream_id": stream, "generation": generation}
+    except ValueError:
+        return None
+    return None
+
+
+def _ownership_changes(conn, lane, payload, *, operation):
+    """Validate before any state, membership, goal, or publication mutation."""
+    import thread_tags as tags
+
+    mode = tags.setting(conn, tags.LANE_OWNERSHIP)
+    old_owner = lane.get("accountable_thread_id")
+    explicit = "accountable_thread_id" in payload
+    if not old_owner and not explicit:
+        if mode == "on":
+            raise ValueError("work_lane_accountable_thread_required")
+        return {}
+    if explicit and ((operation == "bind_thread" and mode == "off")
+                     or (operation != "bind_thread" and not old_owner and mode != "on")):
+        raise ValueError("work_lane_accountable_thread_writes_disabled")
+    owner = payload["accountable_thread_id"] if explicit else old_owner
+    if old_owner and owner != old_owner:
+        raise ValueError("work_lane_accountable_thread_conflict")
+    if old_owner and operation == "bind_thread":
+        raise ValueError("work_lane_accountable_thread_already_bound")
+    if not old_owner and "thread" not in tags.routing_kinds(conn):
+        raise ValueError("work_lane_accountable_thread_invalid")
+    _accountable_thread(conn, lane, owner)
+    lead = _thread_lead(conn, owner, retained=True)
+    previous = _bound_pair(lane)
+    if not old_owner:
+        if (previous[0] or operation == "bind_thread") and previous != _lead_pair(lead):
+            raise ValueError("work_lane_accountable_lead_conflict")
+        if previous[0] and lane.get("bound_backend_kind") != "lead":
+            raise ValueError("work_lane_accountable_lead_conflict")
+    if lead:
+        from thread_direct import membership, reserved_name
+        from thread_leads import lead_thread_of, seat_active
+        if (lead_thread_of(conn, lead["stream_id"]) != owner or membership(conn, lead["stream_id"]) is not None
+                or reserved_name(lead["stream_id"])):
+            raise ValueError("work_lane_accountable_lead_conflict")
+        seat = _session_conn(conn, lead["stream_id"])
+        if seat_active(conn, **lead) and seat_live(seat):
+            require_work_lane_binding_conn(conn, lane["lane_id"], lead["stream_id"], lead["generation"],
+                                           check_assignment=False)
+    return {"accountable_thread_id": owner, **_binding_columns(lead)}
+
+
+def require_accountable_lane_census(conn):
+    for row in conn.execute("SELECT * FROM v2_assistant_composite_lanes WHERE work_state IN ('active','paused','blocked')"):
+        lane = dict(row)
+        owner = lane["accountable_thread_id"]
+        if not owner:
+            raise ValueError(f"work_lane_accountable_thread_required: {lane['lane_id']}")
+        _accountable_thread(conn, lane, owner)
+        lead = _thread_lead(conn, owner, retained=True)
+        if (_bound_pair(lane) != _lead_pair(lead)
+                or lead and lane["bound_backend_kind"] != "lead"):
+            raise ValueError(f"work_lane_accountable_lead_conflict: {lane['lane_id']}")
+
+
+def require_accountable_source_retained(conn, thread_id):
+    if open_accountable_lane_conn(conn, thread_id):
+        raise ValueError("thread_accountable_lane_open")
+
+
+def require_lane_thread_drained(conn, lane):
+    if thread_id := lane.get("accountable_thread_id"):
+        from thread_lifecycle import check_close, check_pending
+        check_pending(conn, lane["stream_id"], thread_id)
+        check_close(conn, thread_id, None, None)
+
+
+def validate_accountable_staffing_conn(conn, thread_id, stream, generation):
+    if (lane := open_accountable_lane_conn(conn, thread_id)) is not None:
+        from thread_direct import membership, reserved_name
+
+        _accountable_thread(conn, lane, thread_id)
+        require_work_lane_binding_conn(conn, lane["lane_id"], stream, generation, check_assignment=False)
+        candidate = {"bound_stream_id": stream, "bound_generation": generation}
+        if (reserved_name(stream) or membership(conn, stream) is not None
+                or not work_lane_lead_qualifies(candidate, _session_conn(conn, stream))):
+            raise ValueError("work_lane_lead_ineligible")
+
+
+def sync_accountable_staffing_conn(conn, thread_id, sequence, actor, generation, *, handoff=False):
+    """Copy the assignment after the authoritative event in the same transaction."""
+    row = open_accountable_lane_conn(conn, thread_id)
+    if row is None:
+        return None
+    lane = dict(row)
+    lead = _thread_lead(conn, thread_id, retained=True)
+    if _bound_pair(lane) == _lead_pair(lead):
+        return None
+    changes = _binding_columns(lead)
+    if handoff and lead and lane["visible_chat_stream_id"] == lane["bound_stream_id"]:
+        changes.update(visible_chat_stream_id=lead["stream_id"], visible_chat_generation=lead["generation"])
+    stamp = _now()
+    conn.execute("UPDATE v2_assistant_composite_lanes SET "
+                 + ", ".join(f"{key}=?" for key in changes)
+                 + ", version=version+1, updated_at=? WHERE lane_id=?",
+                 (*changes.values(), stamp, lane["lane_id"]))
+    key = f"thread-staffing:{lane['lane_id']}:{sequence}"
+    prior = dict(zip(("stream_id", "generation"), _bound_pair(lane))) if lane["bound_stream_id"] else None
+    _insert_event(conn, event_id=key, lane=lane, operation="lead_handoff" if handoff else "set_lead",
+                  source_id=key, actor=actor, generation=generation, prior=lane["work_state"],
+                  nxt=lane["work_state"], expected=lane["version"], stamp=stamp,
+                  payload={"lead": lead, "prior_lead": prior, "thread_assignment_event": sequence})
+    return {"lane_id": lane["lane_id"], "event_id": key}
+
+
 class WorkLaneLeadAlreadyBound(ValueError):
     code = "work_lane_lead_already_bound"
 
@@ -578,12 +763,12 @@ def other_open_lane_conn(conn, lane_id, stream, generation):
 
 def qualified_lead_lane_conn(conn, stream, generation):
     lane = other_open_lane_conn(conn, "", stream, generation)
-    if lane and work_lane_lead_qualifies(
-            {"bound_stream_id": stream, "bound_generation": generation}, _session_conn(conn, stream)):
+    if lane and lane_executor_conn(conn, conn.execute(
+            "SELECT * FROM v2_assistant_composite_lanes WHERE lane_id=?", (lane,)).fetchone()):
         return lane
     return None
 
-def require_work_lane_binding_conn(conn, lane_id, stream, generation, *, open_lane=True):
+def require_work_lane_binding_conn(conn, lane_id, stream, generation, *, open_lane=True, check_assignment=True):
     seat = _session_conn(conn, stream)
     if seat is None or seat.get("session_generation") != generation:
         raise ValueError("work_lane_lead_unknown")
@@ -591,6 +776,11 @@ def require_work_lane_binding_conn(conn, lane_id, stream, generation, *, open_la
         raise ValueError("work_lane_lead_ineligible")
     if open_lane and (other := other_open_lane_conn(conn, lane_id, stream, generation)):
         raise WorkLaneLeadAlreadyBound(other)
+    if check_assignment:
+        row = conn.execute("SELECT accountable_thread_id FROM v2_assistant_composite_lanes WHERE lane_id=?",
+                           (lane_id,)).fetchone()
+        if row and row[0] and _lead_pair(_thread_lead(conn, row[0], retained=True)) != (stream, generation):
+            raise ValueError("work_lane_accountable_lead_conflict")
 
 
 def reopen_lead_changes(conn, lane):
@@ -680,6 +870,10 @@ def lane_row_conn(conn, lane_id: str, snapshot: dict | None = None) -> dict[str,
         return None
     lane = dict(row)
     lane.pop("hue_open_order", None)
+    if lane.get("accountable_thread_id"):
+        lane["executor"] = lane_executor_conn(conn, lane, retained=True)
+    else:
+        lane.pop("accountable_thread_id", None)
     lane["work_state_reason"] = lane_state(lane)[1]
     # An optional same-transaction identity snapshot lets a caller resolve
     # membership once; every other caller keeps the default fresh resolution.
@@ -690,6 +884,8 @@ def lane_row_conn(conn, lane_id: str, snapshot: dict | None = None) -> dict[str,
 def _event_out(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
     out["payload"] = json.loads(out.pop("payload_json") or "{}")
+    if out["operation"] == "set_owner" and "accountable_thread_id" in out["payload"]:
+        out["operation"] = "bind_thread"
     return out
 
 
@@ -801,7 +997,12 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
         lane["_state_at"] = state_at[0][:19] + "Z" if state_at else None
         lead = _session_conn(conn, lane["bound_stream_id"]) if lane.get("bound_stream_id") else None
         lane["_lead_row"] = lead
-        lane["_qualifies"] = work_lane_lead_qualifies(lane, lead)
+        if lane.get("accountable_thread_id"):
+            lane["executor"] = lane_executor_conn(conn, lane, retained=True)
+            lane["_qualifies"] = bool(lane["executor"] and lane["executor"] == _thread_lead(
+                conn, lane["accountable_thread_id"]))
+        else:
+            lane["_qualifies"] = work_lane_lead_qualifies(lane, lead)
         lane["_lead_reported_done"] = lead_reported_done_conn(
             conn, lane, route_dispatch_ids=route_dispatch_map.get((lane["stream_id"], lane["lane_id"]), set()))
         lane["_chat_kind"], lane["_chat_available"] = _chat_available(conn, lane)
@@ -863,8 +1064,8 @@ class _WorkLanesStoreMixin:
                 return await self.submit(apply)
         if operation not in PRODUCT_OPERATIONS or not request_id or not isinstance(payload, dict):
             raise ValueError("work_lane_operation_invalid")
-        if operation != "adopt" and (not lane_id or isinstance(expected_lane_version, bool)
-                                     or not isinstance(expected_lane_version, int)):
+        if (operation != "adopt" and not lane_id) or ((operation != "adopt" or expected_lane_version is not None)
+                and type(expected_lane_version) is not int):
             raise ValueError("work_lane_operation_invalid")
         identity = {"stream_id": stream_id, "operation": operation, "lane_id": lane_id,
                     "expected_lane_version": expected_lane_version, "payload": payload,
@@ -1045,20 +1246,23 @@ class _WorkLanesStoreMixin:
                 from thread_tags import routing_kinds
                 # Check before question transfer and again under the binding write lock.
                 # Only the exact predecessor moves. Even a stale successor binding reserves its seat.
+                thread_id = None
                 if "thread" in routing_kinds(conn):
                     thread_id = thread_leads.lead_thread_of(conn, predecessor)
-                    lead = thread_leads.current_lead(conn, thread_id) if thread_id else None
+                    lead = _thread_lead(conn, thread_id, retained=True) if thread_id else None
                     if lead and lead["generation"] == prev["session_generation"]:
                         other = thread_leads.lead_thread_of(conn, successor)
                         if other is not None and other != thread_id:
                             raise thread_leads.ThreadLeadError("thread_lead_successor_conflict")
+                        validate_accountable_staffing_conn(conn, thread_id, successor, succ["session_generation"])
                 if check_only:
                     conn.commit()
                     return []
                 moved = []
                 for lane in [dict(r) for r in conn.execute(
                         "SELECT * FROM v2_assistant_composite_lanes WHERE work_state IN ('active','paused','blocked') "
-                        "AND bound_stream_id=? AND bound_generation=?", (predecessor, prev["session_generation"]))]:
+                        "AND accountable_thread_id IS NULL AND bound_stream_id=? AND bound_generation=?",
+                        (predecessor, prev["session_generation"]))]:
                     require_work_lane_binding_conn(conn, lane["lane_id"], successor, succ["session_generation"])
                     if (not work_lane_lead_qualifies({**lane, "bound_stream_id": successor,
                                                      "bound_generation": succ["session_generation"]}, succ)
@@ -1085,8 +1289,10 @@ class _WorkLanesStoreMixin:
                                   actor=DAEMON_ACTOR, generation=None, prior=lane["work_state"],
                                   nxt=lane["work_state"], expected=lane["version"], payload=payload, stamp=stamp)
                     moved.append({"lane_id": lane["lane_id"], "event_id": source})
-                thread_leads.follow_seat(conn, predecessor, prev["session_generation"],
-                                         successor, succ["session_generation"])
+                sequence = thread_leads.follow_seat(conn, predecessor, prev["session_generation"],
+                                                    successor, succ["session_generation"])
+                if sequence and (mapped := open_accountable_lane_conn(conn, thread_id)) is not None:
+                    moved.append({"lane_id": mapped["lane_id"], "event_id": f"thread-staffing:{mapped['lane_id']}:{sequence}"})
                 conn.commit()
                 return moved
             except BaseException:
@@ -1191,6 +1397,10 @@ def _publish_update_conn(conn, *, lane: dict[str, Any], kind: str, source_type: 
 
 
 def _require_qualifying_lead(lane: dict[str, Any], conn) -> None:
+    if lane.get("accountable_thread_id"):
+        if not lane_executor_conn(conn, lane):
+            raise ValueError("work_lane_visible_lead_required")
+        return
     lead = _session_conn(conn, lane["bound_stream_id"]) if lane.get("bound_stream_id") else None
     if not work_lane_lead_qualifies(lane, lead):
         raise ValueError("work_lane_visible_lead_required")
@@ -1443,7 +1653,7 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
     if operation == "adopt":
         lane, prior_state, update = _adopt_conn(conn, stream_id=stream_id, request_id=request_id,
                                                 payload=payload, actor=actor, generation=generation,
-                                                env_binding=env_binding, stamp=stamp)
+                                                env_binding=env_binding, stamp=stamp, expected=expected)
         source_id = request_id
         event_payload = payload
     else:
@@ -1475,10 +1685,20 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                 raise ValueError("work_lane_closed")
             event_payload = work_lane_slices.apply(conn, lane_id, payload, TITLE_MAX)
         elif operation == "set_state":
-            allowed = {"to", "blocker", "outcome", "resolution", "reason", "next_action", "parked"}
+            allowed = {"to", "blocker", "outcome", "resolution", "reason", "next_action", "parked",
+                       "accountable_thread_id"}
             if set(payload) - allowed or payload.get("to") not in WORK_STATES:
                 raise ValueError("work_lane_payload_invalid")
             to = payload["to"]
+            if "accountable_thread_id" in payload and (prior_state != "done" or to not in OPEN_WORK_STATES):
+                raise ValueError("work_lane_payload_invalid")
+            if to in OPEN_WORK_STATES:
+                if prior_state == "done" or not lane.get("accountable_thread_id"):
+                    changes.update(_ownership_changes(conn, lane, payload, operation="set_state"))
+                else:
+                    _accountable_thread(conn, lane, lane["accountable_thread_id"])
+            if prior_state == "done" and changes.get("accountable_thread_id"):
+                member_conflicts_conn(conn, lane["stream_id"], lane["members"], lane_id, refuse=True)
             parking = _parking_reason(payload)
             if prior_state == "done" and to in OPEN_WORK_STATES and parking is None:
                 reopen_status = _lane_work_status_conn(conn, lane["lane_id"])
@@ -1505,10 +1725,11 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             changes["work_state"] = to
             changes["work_state_reason"] = "reopened" if prior_state == "done" else "fd"
             if prior_state == "done" and to in OPEN_WORK_STATES:
-                binding_changes, other = reopen_lead_changes(conn, lane)
-                changes.update(binding_changes)
-                if other:
-                    event_payload = dict(event_payload, lead_cleared_for_lane=other)
+                if not changes.get("accountable_thread_id"):
+                    binding_changes, other = reopen_lead_changes(conn, lane)
+                    changes.update(binding_changes)
+                    if other:
+                        event_payload = dict(event_payload, lead_cleared_for_lane=other)
             if to == "active":
                 _require_lead_or_work_seat({**lane, **changes}, conn)
                 if lane.get("bound_stream_id") == actor:
@@ -1525,6 +1746,7 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             else:
                 changes["blocker"] = None
             if to == "done":
+                require_lane_thread_drained(conn, lane)
                 outcome = _text(payload.get("outcome"), UPDATE_TEXT_MAX, "work_lane_outcome_required",
                                 required=True)
                 require_drained(conn, lane, activity_reader, capture_age_reader)
@@ -1542,6 +1764,9 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             if set(payload) - {"lead", "visible_chat"} or "lead" not in payload:
                 raise ValueError("work_lane_payload_invalid")
             lead = payload["lead"]
+            if lane.get("accountable_thread_id") and lead is None and _thread_lead(
+                    conn, lane["accountable_thread_id"], retained=True):
+                raise ValueError("work_lane_accountable_lead_conflict")
             if lead is None:
                 changes.update(bound_stream_id=None, bound_generation=None, bound_backend_kind=None)
             else:
@@ -1618,6 +1843,10 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                 raise ValueError("work_lane_update_duplicate")
             update = (payload["kind"], "decision" if payload["kind"] == "major_decision" else "milestone",
                       summary, grouped)
+        elif operation == "bind_thread":
+            if set(payload) != {"accountable_thread_id"} or prior_state not in OPEN_WORK_STATES:
+                raise ValueError("work_lane_payload_invalid")
+            changes.update(_ownership_changes(conn, lane, payload, operation=operation))
         changes["version"] = int(lane["version"]) + 1
         if operation != "slice":
             changes["updated_at"] = stamp
@@ -1661,7 +1890,8 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                      (update_id, lane["lane_id"]))
         lane["last_update_id"] = update_id
         update_ref = {"update_id": update_id, "event_id": publication_event_id}
-    _insert_event(conn, event_id=request_id, lane=lane, operation=operation, source_id=source_id,
+    _insert_event(conn, event_id=request_id, lane=lane, operation="set_owner" if operation == "bind_thread" else operation,
+                  source_id=source_id,
                   actor=actor, generation=generation, prior=prior_state, nxt=lane.get("work_state"),
                   expected=expected, payload=event_payload, stamp=stamp, digest=digest,
                   update_kind=update_kind, update_id=update_id, publication_event_id=publication_event_id)
@@ -1671,9 +1901,10 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             "publication": published}
 
 
-def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_binding, stamp):
+def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_binding, stamp, expected):
     allowed = {"adoption_key", "title", "summary", "owner_kind", "work_state", "blocker", "lead",
-               "visible_chat", "lane_id", "emit_started", "evidence", "members", "no_spec_reason", "goals"}
+               "visible_chat", "lane_id", "emit_started", "evidence", "members", "no_spec_reason", "goals",
+               "accountable_thread_id"}
     if set(payload) - allowed:
         raise ValueError("work_lane_payload_invalid")
     key = _text(payload.get("adoption_key"), 300, "work_lane_adoption_key_invalid", required=True)
@@ -1730,6 +1961,14 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
         if existing is None or existing["stream_id"] != stream_id or existing.get("work_state") is not None:
             raise ValueError("work_lane_adopt_target_invalid")
         promoted = {**existing, **columns}
+        ownership = _ownership_changes(conn, promoted, payload, operation="adopt")
+        if ownership:
+            if expected != existing["version"]:
+                raise ValueError("assistant_lane_version_conflict")
+            if _bound_pair(existing)[0] and _bound_pair(existing) != _bound_pair(promoted):
+                raise ValueError("work_lane_accountable_lead_conflict")
+        columns.update(ownership)
+        promoted.update(ownership)
         if promoted.get("bound_stream_id"):
             if promoted.get("bound_backend_kind") != "lead":
                 raise ValueError("work_lane_lead_ineligible")
@@ -1745,10 +1984,12 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
                      (*columns.values(), existing["lane_id"]))
         lane_id = existing["lane_id"]
     else:
+        columns.update(_ownership_changes(conn, {**columns, "lane_id": target_lane_id, "stream_id": stream_id},
+                                          payload, operation="adopt"))
         if bound[0]:
             require_work_lane_binding_conn(conn, target_lane_id, bound[0], bound[1])
         if state == "active":
-            _require_qualifying_lead(columns, conn)
+            _require_qualifying_lead({**columns, "lane_id": target_lane_id, "stream_id": stream_id}, conn)
         member_conflicts_conn(conn, stream_id, members, refuse=True)
         lane_id = target_lane_id
         columns.update(lane_id=lane_id, stream_id=stream_id, phase="discussion", summary=summary,
@@ -1841,6 +2082,7 @@ def _adopt_preview_conn(conn, composite_stream_id: str, env_binding) -> list[dic
             "adoption_key": (f"request:{request_message_id}:{lane['lane_id']}" if request_message_id
                              else f"request:{lane['lane_id']}"),
             "lane_id": lane["lane_id"],
+            "expected_lane_version": lane["version"],
             "title": _readable_title(lane.get("summary"), lane["lane_id"]), "summary": lane.get("summary") or "",
             "lead": ({"stream_id": lane["bound_stream_id"], "generation": lane["bound_generation"]}
                      if lane.get("bound_stream_id") and lead_static_eligible(lead_row) else None),
@@ -1904,11 +2146,11 @@ def repair_duplicate_lane_leads(conn):
     kept = {}
     rows = conn.execute("SELECT * FROM v2_assistant_composite_lanes WHERE work_state IN ('active','paused','blocked') "
                         "AND bound_stream_id IS NOT NULL AND bound_generation IS NOT NULL "
-                        "ORDER BY julianday(updated_at) DESC,updated_at DESC,lane_id").fetchall()
+                        "ORDER BY accountable_thread_id IS NOT NULL DESC,julianday(updated_at) DESC,updated_at DESC,lane_id").fetchall()
     for lane in rows:
         pair = (lane["bound_stream_id"], lane["bound_generation"])
         keep = kept.setdefault(pair, lane["lane_id"])
-        if keep == lane["lane_id"]:
+        if keep == lane["lane_id"] or lane["accountable_thread_id"]:
             continue
         conn.execute("UPDATE v2_assistant_composite_lanes SET bound_stream_id=NULL,bound_generation=NULL,"
                      "bound_backend_kind=NULL,version=version+1,updated_at=? WHERE lane_id=?", (stamp, lane["lane_id"]))
@@ -1950,8 +2192,15 @@ def _lifecycle_change(lane: dict[str, Any], activity: _LaneActivitySnapshot) -> 
     state = lane["work_state"]
     if state in OPEN_WORK_STATES:
         if status == "finished":
+            try:
+                require_lane_thread_drained(activity.conn, lane)
+            except ValueError:
+                return None
             _, working, packets, unknown = activity.work(lane, drain=True)
             return None if working or packets or unknown else "complete"
+        import thread_tags as tags
+        if tags.setting(activity.conn, tags.LANE_OWNERSHIP) == "on" and not lane.get("accountable_thread_id"):
+            return None
         if state in {"active", "paused"} and not lane.get("parked_at"):
             present, working, _, unavailable = activity.work(lane, automatic=True)
             if not unavailable:

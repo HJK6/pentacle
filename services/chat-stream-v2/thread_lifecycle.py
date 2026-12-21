@@ -220,6 +220,10 @@ def replay(conn, thread_id, action, args, actor, generation):
 
 def _write(conn, thread_id, operation, decision, actor, generation, *, action=None, args=None, survivor=None):
     from thread_registry import resolve
+    from store_work_lanes import require_accountable_source_retained, sync_accountable_staffing_conn
+
+    if operation in {"finished", "merged", "merge_undo_finished"}:
+        require_accountable_source_retained(conn, thread_id)
 
     sequence = conn.execute("""INSERT INTO v2_thread_events
         (thread_id,operation,actor,actor_generation,created_at) VALUES (?,?,?,?,?)""",
@@ -229,6 +233,8 @@ def _write(conn, thread_id, operation, decision, actor, generation, *, action=No
         (sequence, args and args["request_id"], args and _request_json(action, args),
          json.dumps(decision, sort_keys=True, allow_nan=False), survivor))
     tags.ensure_entry(conn, resolve(conn, sequence))
+    if operation == "parked":
+        sync_accountable_staffing_conn(conn, thread_id, sequence, actor, generation)
     return sequence
 
 
@@ -258,9 +264,11 @@ def _return(conn, stream, thread_id, args):
 
 def _merge_plan(conn, stream, identity, survivor, questions_path):
     from thread_registry import canonical_thread_id, thread_source_ids, revision, CURRENT
+    from store_work_lanes import require_accountable_source_retained
 
     if not isinstance(survivor, str) or survivor == identity:
         raise ValueError("thread_merge_invalid")
+    require_accountable_source_retained(conn, identity)
     source = conn.execute(CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
     target = conn.execute(CURRENT + " AND t.thread_id=?", (stream, survivor)).fetchone()
     if (source is None or target is None or canonical_thread_id(conn, identity) != identity

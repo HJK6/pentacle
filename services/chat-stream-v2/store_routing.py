@@ -1566,6 +1566,52 @@ def _assistant_lane_receipt_conn(conn, stream_id, lane_id):
     return dict(row) if row is not None else None
 
 
+def _assistant_lane_route_row(conn, row):
+    if row is None:
+        return None
+    lane = dict(row)
+    if lane.get("accountable_thread_id"):
+        from store_work_lanes import lane_executor_conn
+        lead = lane_executor_conn(conn, lane)
+        lane.update(bound_stream_id=lead["stream_id"] if lead else None,
+                    bound_generation=lead["generation"] if lead else None,
+                    bound_backend_kind="lead" if lead else None)
+    return lane
+
+
+def _require_accountable_dispatch_conn(conn, stream_id, route, actor, generation):
+    from store_work_lanes import lane_executor_conn
+
+    try:
+        payload = json.loads(route["route_json"] or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    lanes = conn.execute("""SELECT * FROM v2_assistant_composite_lanes
+        WHERE stream_id=? AND accountable_thread_id IS NOT NULL
+        AND (lane_id=? OR lane_id IN (SELECT lane_id FROM v2_assistant_composite_operations
+            WHERE stream_id=? AND dispatch_id=? AND operation='lane.admit'))""",
+        (stream_id, payload.get("lane_id"), stream_id, route["dispatch_id"])).fetchall()
+    if payload.get("lane_id"):
+        lanes = [lane for lane in lanes if lane["lane_id"] == payload["lane_id"]]
+    if not lanes:
+        return False
+    if len(lanes) != 1 or lane_executor_conn(conn, lanes[0]) != {"stream_id": actor, "generation": generation}:
+        raise ValueError("assistant_operation_bound_lead_required")
+    # Stream and generation are sufficient unless an earlier assignment to
+    # this exact seat ended. In that case the original route must postdate
+    # the new assignment, even when the seat never restarted.
+    routed_at = (payload.get("timings") or {}).get("routed_at") or route["created_at"]
+    sets = conn.execute("""SELECT e.created_at FROM v2_thread_events e
+        JOIN v2_thread_lead_events l USING(sequence)
+        WHERE e.thread_id=? AND e.operation='lead_set' AND l.lead_stream_id=? AND l.lead_generation=?
+        ORDER BY e.sequence DESC LIMIT 2""", (lanes[0]["accountable_thread_id"], actor, generation)).fetchall()
+    if len(sets) == 2 and conn.execute("SELECT julianday(?) > julianday(?)", (routed_at, sets[0][0])).fetchone()[0] != 1:
+        raise ValueError("assistant_dispatch_assignment_unverified")
+    return True
+
+
 def _assistant_dispatch_conn(conn, stream_id, dispatch_id, actor, generation, *, authority=None):
     current = _assistant_actor_conn(conn, actor, generation)
     row = conn.execute(
@@ -1582,6 +1628,7 @@ def _assistant_dispatch_conn(conn, stream_id, dispatch_id, actor, generation, *,
         if route["routing_state"] != "resolved" or not str(route["actor_stream_id"] or "").startswith("operator:"):
             raise ValueError("assistant_authority_input_unverified")
         return route
+    _require_accountable_dispatch_conn(conn, stream_id, route, actor, generation)
     from store_host_transfer import successor
     if successor(conn, route['route_target'], route['route_target_generation']) == (actor, generation):
         return route
@@ -2603,6 +2650,9 @@ class _RoutingStoreMixin:
                 updated = dict(conn.execute(
                     "SELECT * FROM v2_assistant_composite_routes WHERE route_id=?", (route_id,),
                 ).fetchone())
+                if route_target and routing_state == "resolved":
+                    _require_accountable_dispatch_conn(conn, updated["stream_id"], updated, route_target,
+                                                       route_target_generation)
                 if existing.get("dispatch_id") and dispatch_id and existing["dispatch_id"] != dispatch_id:
                     raise ValueError("assistant_dispatch_id_conflict")
                 conn.commit()
@@ -2673,6 +2723,22 @@ class _RoutingStoreMixin:
     ) -> dict[str, Any]:
         return await self.submit(lambda conn: _assistant_dispatch_conn(
             conn, stream_id, dispatch_id, actor, generation, authority=authority_stream_id))
+
+    async def accountable_lane_dispatch_current(self, route):
+        def check(conn):
+            current = conn.execute("SELECT * FROM v2_assistant_composite_routes WHERE route_id=?",
+                                   (route["route_id"],)).fetchone()
+            if not current:
+                return None
+            try:
+                if _require_accountable_dispatch_conn(conn, current["stream_id"], current, route["route_target"],
+                                                      route["route_target_generation"]):
+                    fields = ("dispatch_id", "route_target", "route_target_generation")
+                    return all(current[key] == route[key] for key in fields)
+            except ValueError:
+                return False
+            return None
+        return await self.read_feature(check)
 
     async def get_assistant_composite_route(
         self, *, stream_id: str, input_identity: str,
@@ -3261,6 +3327,9 @@ class _RoutingStoreMixin:
                     else:
                         if not target or not resolved_dispatch_id:
                             raise ValueError("assistant_route_resolve_invalid")
+                        _require_accountable_dispatch_conn(
+                            conn, stream_id, {"route_json": persisted_route_json, "dispatch_id": resolved_dispatch_id,
+                                              "created_at": _routing_iso_now()}, target, route_target_generation)
                         updated = conn.execute(
                             """UPDATE v2_assistant_composite_routes
                                SET routing_state='resolved',delivery_state='intent',dispatch_id=?,
@@ -3383,6 +3452,10 @@ class _RoutingStoreMixin:
                     conn.commit()
                     return None
                 current = _assistant_actor_conn(conn, actor_stream_id, actor_generation)
+                if row["accountable_thread_id"]:
+                    from store_work_lanes import lane_executor_conn
+                    if lane_executor_conn(conn, row) != {"stream_id": actor_stream_id, "generation": actor_generation}:
+                        raise ValueError("assistant_terminal_report_bound_lead_required")
                 if ((row["bound_stream_id"], row["bound_generation"]) != (actor_stream_id, actor_generation)
                         and current["handoff_from_stream_id"] != row["bound_stream_id"]):
                     raise ValueError("assistant_terminal_report_bound_lead_required")
@@ -3459,7 +3532,7 @@ class _RoutingStoreMixin:
                 "SELECT * FROM v2_assistant_composite_lanes WHERE stream_id=? AND lane_id=?",
                 (stream_id, lane_id),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return _assistant_lane_route_row(conn, row)
         return await self.submit(_op)
 
     async def get_assistant_composite_operation(self, operation_id: str) -> dict[str, Any] | None:
@@ -3518,7 +3591,7 @@ class _RoutingStoreMixin:
                      AND phase IN ('discussion','execution','waiting')""",
                 (stream_id, question_id),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return _assistant_lane_route_row(conn, row)
 
         return await self.submit(_op)
 

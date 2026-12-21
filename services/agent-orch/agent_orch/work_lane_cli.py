@@ -107,9 +107,13 @@ def _lane_line(lane: dict[str, Any]) -> str:
     if not parked and (lane.get("waiting") or {}).get("activity") == "waiting":
         word = f"{word} · Waiting until {lane['waiting']['next_check']}"
     lead = (lane.get("lead") or {}).get("stream_id") or "-"
+    staffing = f"lead {lead}"
+    if thread_id := lane.get("accountable_thread_id"):
+        executor = (lane.get("executor") or {}).get("stream_id") or "Vacant"
+        staffing = f"accountable thread {thread_id}  executor {executor}"
     chat = lane.get("visible_chat") or {}
     return (f"{lane.get('lane_id')}  v{lane.get('version')}  [{word}]  {lane.get('owner_kind')}  "
-            f"{lane.get('title')}{"  project " + lane['project_id'] if lane.get('project_id') else ""}\n    lead {lead}  chat {chat.get('stream_id')} ({chat.get('available')})")
+            f"{lane.get('title')}{"  project " + lane['project_id'] if lane.get('project_id') else ""}\n    {staffing}  chat {chat.get('stream_id')} ({chat.get('available')})")
 
 
 def _print_members(members):
@@ -466,10 +470,14 @@ def cmd_set_state(args: argparse.Namespace) -> int:
             print("agent-orch work-lane set-state: --parked requires --to paused", file=sys.stderr)
             return 2
         payload["parked"] = True
-    for key in ("blocker", "outcome", "resolution", "reason", "next_action"):
+    for key in ("blocker", "outcome", "resolution", "reason", "next_action", "accountable_thread_id"):
         if getattr(args, key, None):
             payload[key] = getattr(args, key)
     return _operation(args, "set_state", payload)
+
+
+def cmd_bind_thread(args: argparse.Namespace) -> int:
+    return _operation(args, "bind_thread", {"accountable_thread_id": args.accountable_thread_id})
 
 
 def _pointer(stream_id: str | None, generation: str | None) -> dict[str, Any]:
@@ -578,7 +586,8 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         return 2
     # `new_lane_id` is display-only in a preview candidate and is dropped here.
     allowed = {"adoption_key", "title", "summary", "owner_kind", "work_state", "blocker", "lead",
-               "visible_chat", "lane_id", "emit_started", "members", "no_spec_reason", "goals"}
+               "visible_chat", "lane_id", "emit_started", "members", "no_spec_reason", "goals",
+               "accountable_thread_id"}
     failures = 0
     for entry in entries:
         if not isinstance(entry, dict):
@@ -588,6 +597,8 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         message = {"type": "assistant.operation", "request_id": "adopt:" + str(entry.get("adoption_key") or ""),
                    "composite_stream_id": args.composite_stream_id, "dispatch_id": "none",
                    "operation": "work_lane.adopt", "payload": payload}
+        if "accountable_thread_id" in payload and "lane_id" in payload and "expected_lane_version" in entry:
+            message["expected_lane_version"] = entry["expected_lane_version"]
         try:
             response = _call(args, message)
         except ServiceCredentialUnavailable:
@@ -767,7 +778,12 @@ def add_parser(subparsers: Any) -> None:
     p.add_argument("--next-action", help="required resume condition when pausing or blocking a lane")
     p.add_argument("--confirmation-question-id", help=argparse.SUPPRESS)
     p.add_argument("--parked", action="store_true", help="park a drained lane or reopen Closed into Parked with a reason, without starting work")
+    p.add_argument("--accountable-thread-id", help="explicit owner when reopening an unmapped lane")
     p.set_defaults(func=cmd_set_state)
+
+    p = mutator("bind-thread", "FD: bind an existing open lane to its accountable thread")
+    p.add_argument("accountable_thread_id")
+    p.set_defaults(func=cmd_bind_thread)
 
     p = mutator("set-lead", "FD: link the lead (hidden lead/nexus allowed; never resumes)")
     p.add_argument("--lead-stream-id")

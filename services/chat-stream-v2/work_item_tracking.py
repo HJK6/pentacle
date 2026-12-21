@@ -356,18 +356,19 @@ def _item_lane(conn, spec, snapshot):
     if snapshot is None:
         snapshot = effective_membership_ids_conn(conn)
     matching = [dict(row) for row in conn.execute(
-        "SELECT lane_id,work_state,parked_at,bound_stream_id,bound_generation FROM v2_assistant_composite_lanes")
+        "SELECT lane_id,stream_id,work_state,parked_at,bound_stream_id,bound_generation,bound_backend_kind,"
+        "accountable_thread_id FROM v2_assistant_composite_lanes")
         if spec in snapshot["membership"].get(row["lane_id"], ())]
     matching = [lane for lane in matching if _open_lane(lane)]
     return matching[0] if len(matching) == 1 else None
 
 
 def item_lead_conn(conn, spec, snapshot=None):
-    from store_work_lanes import _session_conn, work_lane_lead_qualifies
+    from store_work_lanes import lane_executor_conn
 
     lane = _item_lane(conn, spec, snapshot)
-    if lane and work_lane_lead_qualifies(lane, _session_conn(conn, lane["bound_stream_id"])):
-        return lane["bound_stream_id"], lane["bound_generation"]
+    if lane and (lead := lane_executor_conn(conn, lane)):
+        return lead["stream_id"], lead["generation"]
     return None
 
 

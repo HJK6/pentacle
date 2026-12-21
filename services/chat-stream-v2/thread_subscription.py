@@ -172,8 +172,8 @@ def _lane(conn, composite, lane_id):
     return dict(row) if row is not None else None
 
 
-def _desk_recipient(conn, composite):
-    if composite is None or tags.setting(conn, tags.FILING) != "on":
+def _desk_recipient(conn, composite, *, filing_required=True):
+    if composite is None or (filing_required and tags.setting(conn, tags.FILING) != "on"):
         return None
     try:
         desk = front_desk_principal(conn, front_desk_spec(composite))

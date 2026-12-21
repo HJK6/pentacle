@@ -1685,6 +1685,8 @@ class AssistantComposite:
             lane = await self.store.get_assistant_composite_lane(
                 stream_id=self.config.stream_id, lane_id=str(decision["lane_id"]),
             )
+            if lane and lane.get("accountable_thread_id") and not lane.get("bound_stream_id"):
+                raise ValueError("work_lane_executor_vacant")
             # An admitted discussion has no bound lead yet: authority owns the
             # admission/bind decision, while an active lane stays with its lead.
             target = str((lane or {}).get("bound_stream_id") or self.config.astra_stream_id)
@@ -1812,6 +1814,13 @@ class AssistantComposite:
         if self.dispatch is None:
             await receipt("uncertain", "assistant_dispatch_unconfigured")
             return
+        if route["routing_state"] == "resolved":
+            proof = await self.store.accountable_lane_dispatch_current(route)
+            if proof is False:
+                await receipt("failed", "assistant_dispatch_assignment_unverified")
+                return
+            if proof:
+                route = {**route, "_accountable_lane_dispatch": True}
         try:
             result = await self.dispatch(dict(route))
         except Exception as exc:  # physical boundary is ambiguous
@@ -2390,7 +2399,7 @@ class AssistantComposite:
             raise ValueError("work_lane_operation_invalid")
         result = await self.store.apply_work_lane_operation(
             stream_id=self.config.stream_id, request_id=request_id, operation=operation,
-            lane_id=lane_id, expected_lane_version=expected if operation != "adopt" else None,
+            lane_id=lane_id, expected_lane_version=expected if operation != "adopt" or "accountable_thread_id" in payload else None,
             payload=payload, actor_stream_id=str(actor_stream_id or ""), actor_generation=actor_generation,
             binding_name=self.config.name, env_binding=self._env_binding(),
             resolved_append=resolved_append,
