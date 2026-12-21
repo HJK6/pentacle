@@ -5316,6 +5316,7 @@ _SEND_IMAGE_BOUND_PUBLISHER_CODES = frozenset({
     "assistant_publish_reason_required", "assistant_publish_ref_not_found",
     "assistant_publish_ref_kind_not_allowed", "assistant_publish_duplicate_text",
     "assistant_publish_repeat", "publish_replay_conflict",
+    "thread_writer_upgrade_required", "thread_append_v2_disabled",
     "assistant_publish_tags_required", "assistant_publish_tags_invalid",
 })
 
@@ -5356,7 +5357,11 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
         print(f"agent-orch {command}: this seat is the bound front desk but no assistant composite "
               "could be resolved; nothing was sent", file=sys.stderr)
         return 1
+    threaded = any(tag.startswith("thread:") for tag in (getattr(args, "tags", None) or ()))
     if not target:
+        if threaded:
+            print(f"agent-orch {command}: no composite for the requested thread", file=sys.stderr)
+            return 1
         return None
     publish_args = argparse.Namespace(
         path=str(path), upload_id=None, from_receipt=None,
@@ -5385,7 +5390,7 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
         print(json.dumps(receipt, indent=2))
         return 0
     code = result.get("error_code")
-    if not bound and code not in _SEND_IMAGE_BOUND_PUBLISHER_CODES:
+    if not bound and not threaded and code not in _SEND_IMAGE_BOUND_PUBLISHER_CODES:
         # Not the bound publisher (or the composite is not reachable from this
         # seat): keep the pre-existing own-conversation behaviour, but say so.
         print(

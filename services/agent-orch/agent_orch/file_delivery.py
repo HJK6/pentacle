@@ -293,6 +293,7 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             code = 'publish_replay_conflict'
         safe = code if code in ('publish_not_authorized', 'upload_unknown', 'blob_unknown',
             'attachment_invalid', 'publish_correlation_invalid', 'publish_replay_conflict',
+            'thread_writer_upgrade_required', 'thread_append_v2_disabled',
             'assistant_publish_note_type_required', 'assistant_publish_ref_required',
             'assistant_publish_ref_not_found', 'assistant_publish_ref_kind_not_allowed',
             'assistant_publish_duplicate_text', 'assistant_publish_desk_dispatch',

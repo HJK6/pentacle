@@ -335,3 +335,15 @@ def test_design_preview_uses_app_root_when_cli_is_installed(tmp_path, monkeypatc
     assert path == tmp_path / "phone.png"
     assert digest == "a" * 64
     assert link == {"dashboard": "design"}
+
+
+def test_thread_destination_never_falls_back_to_seat_chat(tmp_path, monkeypatch, capsys):
+    p = tmp_path / "x.png"
+    p.write_bytes(PNG)
+    for code in ("thread_writer_upgrade_required", "thread_append_v2_disabled", "publish_not_authorized"):
+        calls = _publish_wire(monkeypatch, {"type": "assistant.publish.error", "error_code": code}, bound=False)
+        args = _fd_args(p, to="x:assistant")
+        args.tags = ["thread:thr-" + "1" * 32]
+        assert cli.send_image(args) != 0
+        assert "legacy" not in _kinds(calls)
+        assert code in capsys.readouterr().err
