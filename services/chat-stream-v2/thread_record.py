@@ -88,12 +88,16 @@ def authorize_subject(conn, ledger, subject, role, auth):
     return True
 
 
-def _appendable(conn, current):
+def _appendable(conn, current, *, proactive=False):
     if tags.setting(conn, tags.APPEND_V2) != "on":
         raise ValueError("thread_append_v2_disabled")
-    if current and current["state"] == "parked" and lifecycle.projection(conn, current["thread_id"])["return"]:
+    # Only an incoming operator request can start a temporary wake.
+    if (not proactive and current and current["state"] == "parked"
+            and lifecycle.projection(conn, current["thread_id"])["return"]):
         return
     if not current or current["state"] != "open":
+        raise ValueError("thread_transition_invalid")
+    if proactive and registry.canonical_thread_id(conn, current["thread_id"]) != current["thread_id"]:
         raise ValueError("thread_transition_invalid")
 
 
@@ -121,8 +125,9 @@ def home_group(conn, ledger, stream, actor, key):
 
 def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
     """Bind the existing desk publication key to one verified public destination."""
-    if prior is not None and "thread_id" not in prior:
-        return None  # Existing receipts keep their original digest.
+    if prior is not None and ("thread_id" not in prior or "published_by" in prior):
+        # Legacy receipts and lead-owned keys use the existing publication digest check.
+        return None
     home = None
     if dispatch:
         route = conn.execute("""
@@ -159,7 +164,7 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
                 if {key for kind, key in bound if kind == "thread"} != {identity}:
                     raise ValueError("thread_writer_upgrade_required")
         else:
-            _appendable(conn, current)
+            _appendable(conn, current, proactive=True)
     return identity
 
 

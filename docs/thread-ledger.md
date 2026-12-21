@@ -83,6 +83,12 @@ ID. An acknowledgment, a staffing alert and a proactive note with a
 reference leave the request open. Reopening either home shows the same
 message and answer.
 
+After the switch, a fresh proactive desk post needs one open, canonical
+public thread. The daemon checks the audience and destination inside
+the publication transaction. If the thread closes, defers or merges
+after lookup, refresh the destination before deciding how to proceed.
+A post cannot wake a deferred thread or silently follow a merge.
+
 For a reversible trial, check direct input and the matching answer from
 both homes. Allow a brief reconnect. On failure stop fresh writes and
 use the existing rollback procedure. Keep the original receipts, groups

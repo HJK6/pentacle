@@ -159,6 +159,57 @@ def test_proactive_updates_use_one_public_thread_and_keep_original_receipts(tmp_
     run(tmp_path, body)
 
 
+@pytest.mark.parametrize("change", ["finish", "defer", "merge", "audience"])
+def test_fresh_proactive_post_rechecks_destination_at_commit(tmp_path, monkeypatch, change):
+    from test_assistant_owed import ROOT, auth, note
+    from test_thread_lifecycle import decision
+    from test_thread_registry import OPERATOR, command, configure, enable_evolution, run
+    from test_thread_wake import FUTURE
+
+    async def body(h):
+        await configure(h)
+        await enable_evolution(h)
+        await h.route("reference")
+        for setting in (CUTOFF, "thread.append.v2.enabled"):
+            await h.ledger.request("setting.set", {"name": setting, "value": "on"}, OPERATOR)
+        source, target = [(await command(h, "open", caller=auth(h), title=title))["thread_id"]
+                          for title in ("Review", "Survivor")]
+
+        async def publish(key):
+            message = note(h, key, ref="message:reference", tags=["thread:" + source])
+            return await h.composite.publish(message, actor_stream_id=ROOT)
+
+        prior = await publish("earlier")
+        assert (await command(h, "show", source))["state"] == "open"
+        commit = h.store.commit_attachment_publication
+
+        async def change_before_commit(*args):
+            if change == "audience":
+                h.ledger.public_append_standing_checker = lambda conn, identity: identity == source
+            elif change == "merge":
+                survivor = await command(h, "show", target)
+                await decision(h, change, source, "change", survivor_id=target,
+                               expected_survivor_revision=survivor["revision"])
+            else:
+                fields = {"due_at": FUTURE} if change == "defer" else {"evidence": "Complete"}
+                await decision(h, change, source, "change", **fields)
+            return await commit(*args)
+
+        error = "thread_public_append_unauthorized" if change == "audience" else "thread_transition_invalid"
+        with monkeypatch.context() as patch:
+            patch.setattr(h.store, "commit_attachment_publication", change_before_commit)
+            with pytest.raises(ValueError, match=error):
+                await publish("late")
+        if change != "audience":
+            assert (await publish("earlier"))["event_id"] == prior["event_id"]
+        assert len(await h.answers()) == 1
+        assert [p["publication_key"] for p in await h.publications("")] == ["earlier"]
+        assert not await h.store.submit(lambda conn: conn.execute(
+            "SELECT 1 FROM v2_thread_tags WHERE subject_kind='publication' AND subject_id='late'").fetchone())
+
+    run(tmp_path, body)
+
+
 def test_cutoff_holds_already_selected_home_dispatch_and_recovery(tmp_path):
     from test_thread_registry import OPERATOR, run
 
