@@ -571,3 +571,29 @@ def test_verification_canonicalizes_historical_references(tmp_path, ref):
             assert (await invoke(h,rid,"verify",**args,evidence=ref))["error_code"] == "invalid_transition"
             assert (await invoke(h,rid,"verify",**args,evidence="independent observation"))["state"] == "resolved"
     asyncio.run(go())
+
+
+def test_dismissal_needs_a_fresh_approval_on_each_reopen(tmp_path):
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            rid = await enrolled(h)
+            await observation(h, rid)
+            item, = (await invoke(h, rid))["findings"]
+            key = item["finding"]
+            for rev in (1, 3):
+                dismissed = await invoke(h, rid, "dismiss", finding=key, revision=rev,
+                                         evidence="desk decision", reason="already addressed")
+                assert dismissed["state"] == "dismissed"
+                data = dict(finding=key, revision=rev+1, evidence="new reason", approval="consent-A")
+                if rev == 3:
+                    # A historical padded reference is the same approval.
+                    await h.write_fixture("""UPDATE review_decisions SET detail=json_set(detail,'$.approval',?)
+                        WHERE finding=? AND revision=3""", (" consent-A ", key))
+                    denied = await invoke(h, rid, "reopen", **dict(data, approval="consent-A "))
+                    assert denied.get("error_code") == "invalid_transition"
+                    data["approval"] = "consent-B"
+                request = str(uuid.uuid4())
+                opened = await invoke(h, rid, "reopen", request=request, **data)
+                assert opened["state"] == "open"
+                assert await invoke(h, rid, "reopen", request=request, **data) == opened
+    asyncio.run(go())

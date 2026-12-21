@@ -1,9 +1,11 @@
 """Evidence for opt-in recurring reviews. The scheduler remains the only launcher."""
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
+import sqlite3
 import uuid
 
 import recurrence
@@ -102,31 +104,41 @@ def issue(c, rid, subject, reason, due):
         VALUES(?,?,?,?)""", (subject, rid, reason, due))
 
 
-def coverage(c, config, due, tz):
+def coverage(config, due, tz):
     checks = json.loads(config["checks"])
     if config["monday"] and (config["rotation_due"] or
             instant(due).astimezone(recurrence.zone(tz)).weekday() == 0):
         checks.append(config["monday"])
-        c.execute("UPDATE review_rules SET rotation_due=1 WHERE rule=?", (config["rule"],))
-    return encode(checks)
+    return checks
 
 
 def record(c, config, revision, due, now, schedule=None, manual_key=None, reason=None,
            group=None, tz="UTC", parent_generation=None):
     rid = config["rule"]
     run = str(uuid.uuid5(uuid.UUID(rid), manual_key or due))
-    inserted = c.execute("""INSERT OR IGNORE INTO review_runs
+    # Admission and gap expansion both own the writer transaction. Only an
+    # identical occurrence may replay, even if policy has since advanced.
+    prior = one(c, "SELECT * FROM review_runs WHERE run=?", run)
+    if prior:
+        if (prior["rule"] != rid or prior["due"] != due or prior["manual"] != int(bool(manual_key))
+                or prior["first_schedule"] != schedule or (reason and prior["reason"] != reason)):
+            raise VerbError("invalid_transition", "review occurrence conflicts with existing admission")
+        return run
+    checks = coverage(config, due, tz)
+    c.execute("""INSERT INTO review_runs
         (run,rule,revision,due,manual,state,reason,first_schedule,schedule,position,checks,
          launch_by,finish_s,finished,parent_generation) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (run, rid, revision, due, int(bool(manual_key)), "failed" if reason else "scheduled",
-         reason, schedule, schedule, config["position"], coverage(c, config, due, tz),
+         reason, schedule, schedule, config["position"], encode(checks),
          stamp(instant(due) + timedelta(seconds=config["launch_s"])),
          config["finish_s"], now if reason else None, parent_generation))
-    if inserted.rowcount and not reason:
+    if config["monday"] and config["monday"] in checks:
+        c.execute("UPDATE review_rules SET rotation_due=1 WHERE rule=?", (rid,))
+    if not reason:
         c.execute("""UPDATE review_runs SET recurrence=(SELECT recurrence_json FROM v2_recurring_schedules
             WHERE recurring_id=?), automated=(SELECT automated FROM review_scopes WHERE rule=?)
             WHERE run=?""", (rid, rid, run))
-    if reason and inserted.rowcount:
+    if reason:
         issue(c, rid, group or run, reason, now)
     return run
 
@@ -154,38 +166,60 @@ def preserve(c, rule, now, reason, values=None):
         c.execute("UPDATE review_scopes SET granted=0 WHERE rule=?", (rid,))
 
 
+@contextmanager
+def isolated(c, rid, subject, now):
+    """Retain a bad item for inspection without discarding unrelated work."""
+    c.execute("SAVEPOINT review_item")
+    try:
+        yield
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, VerbError,
+            sqlite3.IntegrityError, sqlite3.OperationalError) as exc:
+        if isinstance(exc, sqlite3.OperationalError) and str(exc) != "malformed JSON":
+            raise
+        c.execute("ROLLBACK TO review_item")
+        issue(c, rid, subject, "invalid_review_record", now)
+    finally:
+        c.execute("RELEASE review_item")
+
+
 def overdue(c, now, changes):
     # Also runs if the normal materializer failed before creating any occurrence.
     for row in c.execute("""SELECT r.*,p.launch_s FROM v2_recurring_schedules r
             JOIN review_rules p ON p.rule=r.recurring_id
             WHERE p.enabled=1 AND r.state='active' AND r.next_fire_at_utc<=?
-            ORDER BY r.next_fire_at_utc LIMIT 16""", (now,)).fetchall():
-        if instant(row["next_fire_at_utc"]) + timedelta(seconds=row["launch_s"]) > instant(now):
-            continue
-        values = {}
-        preserve(c, dict(row), now, "late", values)
-        c.execute("""UPDATE v2_recurring_schedules SET next_fire_at_utc=?,generation=generation+1,
-            last_missed_reason='late',last_missed_at=?,missed_count=missed_count+1,updated_at=?
-            WHERE recurring_id=?""", (values["next_fire_at_utc"], now, now, row["recurring_id"]))
-        changes.add(row["recurring_id"])
+            ORDER BY EXISTS(SELECT 1 FROM review_issues WHERE subject='invalid-due-'||r.recurring_id),
+                     r.next_fire_at_utc LIMIT 16""", (now,)).fetchall():
+        rid = row["recurring_id"]
+        with isolated(c, rid, "invalid-due-" + rid, now):
+            if instant(row["next_fire_at_utc"]) + timedelta(seconds=row["launch_s"]) > instant(now):
+                continue
+            values = {}
+            preserve(c, dict(row), now, "late", values)
+            c.execute("""UPDATE v2_recurring_schedules SET next_fire_at_utc=?,generation=generation+1,
+                last_missed_reason='late',last_missed_at=?,missed_count=missed_count+1,updated_at=?
+                WHERE recurring_id=?""", (values["next_fire_at_utc"], now, now, row["recurring_id"]))
+            changes.add(row["recurring_id"])
 
 
 def expand_gaps(c, now, changes):
-    for gap in c.execute("SELECT rowid,* FROM review_gaps ORDER BY rowid LIMIT 4").fetchall():
-        config = json.loads(gap["snapshot"])
-        changes.add(gap["rule"])
-        rule = json.loads(gap["recurrence"])
-        group = f"gap-{gap['rule']}-{gap['revision']}"
-        due = gap["due"]
-        for _ in range(16):
+    for gap in c.execute("""SELECT rowid,* FROM review_gaps g
+            ORDER BY EXISTS(SELECT 1 FROM review_issues WHERE subject='invalid-gap-'||g.rule||'-'||g.revision),
+                     rowid LIMIT 4""").fetchall():
+        with isolated(c, gap["rule"], f"invalid-gap-{gap['rule']}-{gap['revision']}", now):
+            config = json.loads(gap["snapshot"])
+            rule = json.loads(gap["recurrence"])
+            group = f"gap-{gap['rule']}-{gap['revision']}"
+            due = gap["due"]
+            for _ in range(16):
+                if due > gap["through"]:
+                    break
+                record(c, config, gap["revision"], due, now, reason=gap["reason"], group=group, tz=rule["tz"])
+                due = stamp(recurrence.next_occurrence(rule, instant(due)))
             if due > gap["through"]:
-                break
-            record(c, config, gap["revision"], due, now, reason=gap["reason"], group=group, tz=rule["tz"])
-            due = stamp(recurrence.next_occurrence(rule, instant(due)))
-        if due > gap["through"]:
-            c.execute("DELETE FROM review_gaps WHERE rowid=?", (gap["rowid"],))
-        else:
-            c.execute("UPDATE review_gaps SET due=? WHERE rowid=?", (due, gap["rowid"]))
+                c.execute("DELETE FROM review_gaps WHERE rowid=?", (gap["rowid"],))
+            else:
+                c.execute("UPDATE review_gaps SET due=? WHERE rowid=?", (due, gap["rowid"]))
+            changes.add(gap["rule"])
 
 
 def manual_request(kind, rid, request):
@@ -560,28 +594,31 @@ def notify(c, now):
     target, generation = primary["stream_id"], primary["session_generation"]
     for item in c.execute("""SELECT i.* FROM review_issues i JOIN review_rules p ON p.rule=i.rule
         LEFT JOIN v2_outbound_notices n ON n.notice_id=i.notified
-        WHERE i.due<=? AND (json_extract(n.metadata,'$.recipient_generation') IS NOT ?
+        WHERE i.due<=? AND (CASE WHEN json_valid(n.metadata)
+            THEN json_extract(n.metadata,'$.recipient_generation') END IS NOT ?
             OR (n.terminal_reason='review_stale' AND n.delivered_at IS NULL
                 AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries WHERE tell_id=n.tell_id))) AND p.binding=?
-        ORDER BY i.due,i.subject LIMIT 16""", (now, generation, authority.configured(c)["name"])).fetchall():
-        key = [item["subject"], item["revision"], target, generation]
-        nid = "review:" + hashlib.sha256(encode(key).encode()).hexdigest()
-        meta = dict(subject=item["subject"], revision=item["revision"], recipient_generation=generation)
-        action = "findings" if item["reason"] in (
-            "publication_pending", "manual_findings", "private_findings", "work_link_pending", "decision_due", "verification_due") else "history"
-        body = (f"Review {item['subject']} needs desk attention ({item['reason']}). "
-                f"Coverage or follow-up unverified since {item['due']}. Inspect evidence before retrying. "
-                f"Record recovery, disposition or the next check. "
-                f"agent-orch schedule recurring review {item['rule']} {action}")
-        # Re-arm only an undelivered stale notice if this exact desk returns.
-        c.execute("""UPDATE v2_outbound_notices SET terminal_at=NULL,terminal_reason=NULL,
-                     next_attempt_at=0,attempts=0 WHERE notice_id=? AND kind='review_due'
-                     AND delivered_at IS NULL AND terminal_reason='review_stale'
-                     AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?)""", (nid,nid))
-        _insert_outbound_notice_conn(c, notice_id=nid, kind="review_due", dedupe_key=nid,
-            recipient_stream_id=target, tell_id=nid, body=ensure_notice_marker(nid, body),
-            episode_id=item["subject"], metadata=meta)
-        c.execute("UPDATE review_issues SET notified=? WHERE subject=?", (nid, item["subject"]))
+        ORDER BY EXISTS(SELECT 1 FROM review_issues WHERE subject='invalid-notice-'||i.rule),
+                 i.due,i.subject LIMIT 16""", (now, generation, authority.configured(c)["name"])).fetchall():
+        with isolated(c, item["rule"], "invalid-notice-" + item["rule"], now):
+            key = [item["subject"], item["revision"], target, generation]
+            nid = "review:" + hashlib.sha256(encode(key).encode()).hexdigest()
+            meta = dict(subject=item["subject"], revision=item["revision"], recipient_generation=generation)
+            action = "findings" if item["reason"] in (
+                "publication_pending", "manual_findings", "private_findings", "work_link_pending", "decision_due", "verification_due") else "history"
+            body = (f"Review {item['subject']} needs desk attention ({item['reason']}). "
+                    f"Coverage or follow-up unverified since {item['due']}. Inspect evidence before retrying. "
+                    f"Record recovery, disposition or the next check. "
+                    f"agent-orch schedule recurring review {item['rule']} {action}")
+            # Re-arm only an undelivered stale notice if this exact desk returns.
+            c.execute("""UPDATE v2_outbound_notices SET terminal_at=NULL,terminal_reason=NULL,
+                         next_attempt_at=0,attempts=0 WHERE notice_id=? AND kind='review_due'
+                         AND delivered_at IS NULL AND terminal_reason='review_stale'
+                         AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?)""", (nid,nid))
+            _insert_outbound_notice_conn(c, notice_id=nid, kind="review_due", dedupe_key=nid,
+                recipient_stream_id=target, tell_id=nid, body=ensure_notice_marker(nid, body),
+                episode_id=item["subject"], metadata=meta)
+            c.execute("UPDATE review_issues SET notified=? WHERE subject=?", (nid, item["subject"]))
 
 
 def attach(outbound, store):
@@ -625,13 +662,14 @@ def reconcile(c, now):
         for raw in c.execute("""SELECT * FROM review_runs WHERE state IN ('scheduled','running')
                 ORDER BY checked,rowid LIMIT 32""").fetchall():
             run = dict(raw)
-            reconcile_run(c, run, now)
-            updated = c.execute("""UPDATE review_runs SET checked=? WHERE run=?
-                RETURNING state,retry_at""", (now, run["run"])).fetchone()
-            if updated["state"] != run["state"]:
-                changes.add(run["rule"])
-            if updated["retry_at"] and updated["retry_at"] <= now:
-                retries.append((run["rule"], run["run"]))
+            c.execute("UPDATE review_runs SET checked=? WHERE run=?", (now, run["run"]))
+            with isolated(c, run["rule"], "invalid-run-" + run["run"], now):
+                reconcile_run(c, run, now)
+                updated = one(c, "SELECT state,retry_at FROM review_runs WHERE run=?", run["run"])
+                if updated["state"] != run["state"]:
+                    changes.add(run["rule"])
+                if updated["retry_at"] and updated["retry_at"] <= now:
+                    retries.append((run["rule"], run["run"]))
         notify(c, now)
         c.commit()
         return changes, retries

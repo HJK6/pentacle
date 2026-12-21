@@ -28,7 +28,9 @@ def test_due_before_mutation_and_restart(tmp_path, mutation):
     async def go():
         async with fd_harness(tmp_path) as h:
             rid = await enrolled(h)
-            due = _iso(datetime.now(timezone.utc) - timedelta(minutes=10))
+            # Use the previous real daily occurrence, even just after the fixture's UTC cutoff.
+            next_due = datetime.fromisoformat((await h.row(rid))["next_fire_at_utc"])
+            due = _iso(next_due - timedelta(days=1))
             await h.write_fixture("UPDATE v2_recurring_schedules SET next_fire_at_utc=?", (due,))
             from test_recurring_schedule import operator_message
             await getattr(h.surface, "recurring_" + mutation)(
@@ -627,4 +629,77 @@ def test_manual_receipts_survive_enrollment_in_both_directions(tmp_path):
                 await h.surface.recurring_run(dict(new, changed=True))
             assert await h.store.read_feature(lambda c: c.execute(
                 "SELECT count(*) FROM v2_schedules").fetchone()[0]) == 2
+    asyncio.run(go())
+
+
+def test_duplicate_gap_cannot_rearm_a_completed_rotation(tmp_path):
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            rid = await enrolled(h, monday="rotation")
+            due = datetime(2026, 12, 21, 11, 30, tzinfo=timezone.utc)
+            now = due + timedelta(minutes=10)
+            await set_next_due(h, rid, due)
+            await h.surface.reconcile_reviews(now)
+            before = await history(h, rid)
+            assert before["config"]["rotation_due"] == 1
+            # Simulate a completed rotation followed by restore of an old schedule pointer.
+            await h.write_fixture("UPDATE review_rules SET rotation_due=0 WHERE rule=?", (rid,))
+            await set_next_due(h, rid, due)
+            await h.surface.reconcile_reviews(now)
+            after = await history(h, rid)
+            assert before["runs"] == after["runs"] and before["issues"] == after["issues"]
+            assert after["config"]["rotation_due"] == 0
+    asyncio.run(go())
+
+
+def test_invalid_recurrence_does_not_block_another_review(tmp_path):
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            broken = await enrolled(h)
+            await h.open(OTHER)
+            healthy = await enrolled(h)
+            due = datetime(2026, 12, 21, 11, 30, tzinfo=timezone.utc)
+            now = due + timedelta(minutes=15)
+            for rid in (broken, healthy):
+                await set_next_due(h, rid, due)
+            await h.write_fixture("UPDATE v2_recurring_schedules SET recurrence_json=? WHERE recurring_id=?",
+                                  ('{"tz":"UTC"}', broken))
+            for n in (0, 1):
+                await h.surface.reconcile_reviews(now + timedelta(seconds=n))
+            bad = await history(h, broken)
+            assert not bad["runs"] and (await h.row(broken))["next_fire_at_utc"] == _iso(due)
+            problem, = bad["issues"]
+            assert problem["reason"] == "invalid_review_record" and problem["notified"]
+            missed, = (await history(h, healthy))["runs"]
+            assert missed["due"] == _iso(due) and missed["reason"] == "late"
+    asyncio.run(go())
+
+
+def test_invalid_run_and_notice_do_not_undo_other_failures(tmp_path):
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            first = await enrolled(h)
+            await h.open(OTHER)
+            second = await enrolled(h)
+            now = datetime.now(timezone.utc)
+            pending = await fire(h, first, now)
+            await set_next_due(h, first, now + timedelta(days=1))
+            await set_next_due(h, second, now + timedelta(days=1))
+            # Malformed time must not strand another rule's notice in the same tick.
+            await h.write_fixture("UPDATE review_runs SET state='running',report='bad',started='bad' WHERE run=?",
+                                  (pending["run"],))
+            await h.write_fixture("INSERT INTO review_outputs(run,rule) VALUES(?,?)", (pending["run"], first))
+            await h.write_fixture("INSERT INTO review_issues(subject,rule,reason,due) VALUES('one',?,'late',?)",
+                                  (second, _iso(now)))
+            await h.surface.reconcile_reviews(now)
+            issue, = (await history(h, first))["issues"]
+            assert issue["reason"] == "invalid_review_record" and issue["notified"]
+            other, = (await history(h, second))["issues"]
+            assert other["notified"]
+            await h.write_fixture("UPDATE review_issues SET reason='changed',notified=NULL WHERE subject='one'")
+            await h.write_fixture("INSERT INTO review_issues(subject,rule,reason,due) VALUES('two',?,'late',?)",
+                                  (second, _iso(now)))
+            await h.surface.reconcile_reviews(now)
+            issues = {i["subject"]: i for i in (await history(h, second))["issues"]}
+            assert not issues["one"]["notified"] and issues["two"]["notified"]
     asyncio.run(go())

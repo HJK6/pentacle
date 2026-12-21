@@ -186,7 +186,11 @@ def decide(c, rid, action, data, actor, now):
                 WHERE finding=? AND observed>?""", key, previous["at"]):
             raise VerbError("invalid_transition", "supply a new observation for the regression")
         if state == "dismissed":
-            required(data.get("approval"))
+            approval = required(data.get("approval"))
+            for detail, in c.execute("SELECT detail FROM review_decisions WHERE finding=?", (key,)):
+                prior = json.loads(detail).get("approval")
+                if isinstance(prior, str) and prior.strip() == approval:
+                    raise VerbError("invalid_transition", "supply a new approval for reconsideration")
         row.update(state="open", owner="desk", due=check_due(c, rid, now))
     elif action == "link" and state == "accepted":
         slug = required(data.get("work"))
