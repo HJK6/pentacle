@@ -198,7 +198,11 @@ def test_final_review_follows_assignment_and_resolves_once(tmp_path, monkeypatch
     _run(tmp_path, body, front_desk=True)
 
 
-@pytest.mark.parametrize("submit_id,restrict", [("part", False), ("final", False), ("final", True)])
+@pytest.mark.parametrize("submit_id,restrict", [
+    pytest.param("part", False, id="part"),
+    pytest.param("final", False, id="final"),
+    pytest.param("final", True, id="final-restricted"),
+])
 def test_ambiguous_feedback_is_never_retried_or_redirected(tmp_path, monkeypatch, submit_id, restrict):
     async def body(h):
         async with setup(h, tmp_path, monkeypatch) as (identity, notify, assets):
