@@ -2732,6 +2732,7 @@ class SpawnCtl:
             resolution["model_routing"] = msg["_model_routing"]
         if resume_source:
             resolution["_account_resume_source"] = resume_source
+            resolution["_resume_cwd"] = resume_cwd
             msg["_routing_qa_predecessor"] = dict(stream_id=resume_source[0], generation=resume_source[1])
         if launch_msg.get("_pool_spawn_override"):
             resolution["pool_override"]={**launch_msg["_pool_spawn_override"],
@@ -3728,6 +3729,7 @@ class SpawnCtl:
         # Keep the retained generation private while preserving it for a retry.
         resolution = dict(resolution)
         resume_source = resolution.pop("_account_resume_source", None)
+        resume_cwd = resolution.pop("_resume_cwd", None)
         provider = str((resolution.get("resolved_launch_tuple") or {}).get("provider") or "")
         promptless_codex = provider == "codex" and not brief
         if provider == "codex":
@@ -3757,7 +3759,7 @@ class SpawnCtl:
             machine = self._launch_machine(host, provider)
             if machine is not None:
                 selected_home = (open_flds.get("account_binding") or {}).get("home")
-                await tmux.pretrust_codex_cwd(str(msg.get("cwd") or machine.codex_cwd),
+                await tmux.pretrust_codex_cwd(str(resume_cwd or msg.get("cwd") or machine.codex_cwd),
                     **({"code_home": selected_home} if selected_home else {}))
         creation_attempt = ""
         if host != self.sessions.local_host:

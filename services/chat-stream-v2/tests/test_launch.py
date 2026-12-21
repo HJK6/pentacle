@@ -200,8 +200,9 @@ def test_codex_command_honors_launch_cwd_and_trusts_it(tmp_path: Path) -> None:
     assert f"cd {shlex.quote(machine.codex_cwd)} &&" not in cmd
 
 
-def test_codex_command_falls_back_to_machine_codex_cwd(tmp_path: Path) -> None:
-    machine = _codex_machine(tmp_path)
+def test_codex_command_falls_back_to_machine_codex_cwd() -> None:
+    # Keep this dot-free control independent of the test runner's temp path.
+    machine = _codex_machine(Path("/tmp"))
     cmd = launch._codex_command(
         machine, "sess", "/tmp/tok", launch_model=None, launch_effort=None,
     )
@@ -229,3 +230,15 @@ def test_build_launch_threads_spawn_cwd_to_codex(tmp_path: Path) -> None:
     )
     assert f"cd {shlex.quote(worktree)} &&" in plan.command
     assert f'projects."{worktree}".trust_level="trusted"' in plan.command
+
+
+def test_codex_dotted_cwd_uses_persisted_trust_only(tmp_path: Path) -> None:
+    machine = _codex_machine(tmp_path / "review.abc123")
+    worktree = str(tmp_path / "checkout.v2" / "with spaces")
+    for cwd, prompt in ((None, None), (worktree, None), (worktree, "/tmp/prompt")):
+        plan = launch.build_launch(
+            machine, provider="codex", tmux_session="s",
+            launch_model=None, launch_effort=None, cwd=cwd, initial_prompt_file=prompt,
+        )
+        assert plan.command.startswith(f"cd {shlex.quote(cwd or machine.codex_cwd)} && ")
+        assert not any(arg.startswith("projects.") for arg in shlex.split(plan.command))
