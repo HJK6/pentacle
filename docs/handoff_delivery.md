@@ -4,8 +4,14 @@ A successful handoff takes no extra setup. The open question retains its ID,
 deadline and card. A reconnect opens the successor's chat. An answer or guarded
 action still requires the current generation and the original authorization.
 Changing an implicit parent can change the action and invalidate that match.
-A plain lead replacement leaves the question with its producer. Closing the
+A plain lead replacement leaves an ordinary seat question with its producer. Closing the
 producer without a successor keeps the existing expiration rules.
+
+Thread questions retain the original author. The thread binding determines
+the current handler. Use the authorized question status to see that handler
+after a lead change. The receipt lists only questions held directly by a seat,
+so an interrupted transfer cannot identify a former lead as the current owner
+based on authorship alone.
 
 ## Read the result
 
@@ -66,6 +72,7 @@ historical decisions and delivery evidence stay intact on every path.
 | Responsibility | Self or parent handoff | Scheduled handoff | Committed host transfer |
 | --- | --- | --- | --- |
 | Questions | Transfer ordinary open card and reply address | Transfer the same open pair after admission | Transfer ordinary questions by journal projection |
+| Thread questions | Exempt from seat inventory because the handler follows the thread lead | Exempt under the same thread binding | Exempt from projection because the thread retains the author and resolves the handler |
 | Consent and proxy questions | Exempt because authority is generation-bound | Exempt because dispatch conveys no consent | Exempt from ordinary question projection |
 | Answers | Exempt completed answers as producer history | Exempt completed answers as producer history | Transfer the delivery address while preserving the accepted answer |
 | Guarded actions | Transfer undecided bindings for the identical action | Transfer undecided bindings under the same action check | Exempt from question projection because the guard has independent authority |

@@ -25,7 +25,8 @@ from tests.smoke.test_lifecycle_continuity_socket import (
 )
 
 
-def test_question_and_timed_wake_follow_two_successive_handoffs(tmp_path):
+@pytest.mark.parametrize("interrupted", [False, True], ids=["direct", "resume-second"])
+def test_question_and_timed_wake_follow_two_successive_handoffs(tmp_path, monkeypatch, interrupted):
     async def run():
         async with daemon(tmp_path) as (store, _sessions, ctl, notify, rpc):
             ask = _ask("q-trip", producer=SOURCE)
@@ -57,14 +58,27 @@ def test_question_and_timed_wake_follow_two_successive_handoffs(tmp_path):
             )
             for name in ["second", "third"]:
                 target = HOST + ":" + name
-                reply = await rpc(
-                    spawn_payload(
-                        name,
-                        handoff=True,
-                        handoff_from_stream_id=HOST + ":" + prev,
-                        **auth,
-                    )
-                )
+                predecessor = HOST + ":" + prev
+                payload = spawn_payload(name, handoff=True, handoff_from_stream_id=predecessor, **auth)
+                if interrupted and name == "third":
+                    async def fail_transfer(*args):
+                        raise TimeoutError("interrupted between question and guard writes")
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(guard, "transfer_bindings", fail_transfer)
+                        stopped = (await rpc(payload))["handoff"]
+                    assert (stopped["stage"], stopped["recovery"]) == ("prompts", "retryable")
+                    owners = stopped["owners"]
+                    assert owners[target]["questions"] == ["q-trip"]
+                    assert owners[target]["permissions"] == owners[target]["reminders"] == []
+                    assert owners[predecessor]["questions"] == []
+                    assert [p["question_id"] for p in owners[predecessor]["permissions"]] == ["q-trip"]
+                    assert owners[predecessor]["reminders"] == [wake["id"]]
+                    reply = await rpc(payload)
+                    assert reply["handoff"]["successor_generation"] == stopped["successor_generation"]
+                    assert reply["handoff"]["retries"] == 1
+                else:
+                    reply = await rpc(payload)
                 assert reply["type"] == "spawn.ok", (
                     reply.get("error_code"),
                     reply.get("error"),

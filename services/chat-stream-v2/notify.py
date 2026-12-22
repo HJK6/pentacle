@@ -3101,24 +3101,26 @@ class Notify:
             return {field: row.get(field) for field in
                     ("state", "producer_stream_id", "producer_session_generation")}
 
-    async def handoff_references(self, stream_id: str, generation: str) -> dict:
-        """Read both stores separately so an interrupted guard transfer is visible."""
+    async def _open_seat_questions(self, stream_id: str, generation: str) -> list[dict]:
+        """Thread questions retain their author. Their handler follows the thread binding."""
         await self._await_ready()
         questions = await self._db.call("list_agent_questions", producer_stream_id=stream_id,
                                         open_only=True, limit=None)
+        return [q for q in questions if q.get("origin_thread_id") is None
+                and q.get("producer_stream_id") == stream_id
+                and q.get("producer_session_generation") == generation]
+
+    async def handoff_references(self, stream_id: str, generation: str) -> dict:
+        """Read both stores separately so an interrupted guard transfer is visible."""
+        questions = await self._open_seat_questions(stream_id, generation)
         guards = (await self.question_guard.pending_references(stream_id, generation)
                   if self.question_guard is not None else [])
-        return {"questions": [q["question_id"] for q in questions
-                              if q.get("producer_session_generation") == generation],
-                "permissions": guards}
+        return {"questions": [q["question_id"] for q in questions], "permissions": guards}
 
     async def questions_owned_by(self, stream_id: str, generation: str) -> frozenset[str]:
-        """Notification ids of open questions whose asking pair is now exactly (stream_id, generation)."""
-        await self._await_ready()
-        questions = await self._db.call("list_agent_questions", producer_stream_id=stream_id, open_only=True, limit=None)
-        return frozenset(str(q["notification_id"]) for q in questions
-                         if q.get("producer_stream_id") == stream_id
-                         and q.get("producer_session_generation") == generation)
+        """Notification IDs held directly by this seat generation."""
+        questions = await self._open_seat_questions(stream_id, generation)
+        return frozenset(str(q["notification_id"]) for q in questions)
 
     async def _expire_if_stale(self, question: dict | None) -> dict | None:
         """If an open question's asker is gone/replaced, expire the pair and

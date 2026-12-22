@@ -758,6 +758,7 @@ def test_delivery_contract_classifies_each_responsibility_on_every_path():
 
     required = {
         "Questions",
+        "Thread questions",
         "Consent and proxy questions",
         "Answers",
         "Guarded actions",

@@ -96,6 +96,30 @@ def test_replacement_preserves_question_and_report(tmp_path, monkeypatch):
     _run(tmp_path, body, front_desk=True)
 
 
+def test_handoff_inventory_does_not_mistake_thread_author_for_owner(tmp_path, monkeypatch):
+    async def body(h):
+        async with setup(h, tmp_path, monkeypatch) as (identity, notify, _):
+            asked = await notify.prompt(ask(h, identity))
+            assert asked["type"] == "prompt.ask.ok", asked
+            source, target = (await h.store.fetch_session(*SENDER.split(":", 1)),
+                              await h.store.fetch_session(*SEAT_B.split(":", 1)))
+            assert await notify.transfer_questions_for_handoff(source, target) == 0
+            await h.store.work_lane_handoff(SENDER, SEAT_B)
+            question = await status(notify)
+            assert question["author"]["stream_id"] == SENDER
+            assert question["handler"] == {"stream_id": SEAT_B, "generation": h.gen[SEAT_B]}
+            # A stop at watch custody must not report the author as still responsible.
+            refs = await notify.handoff_references(SENDER, h.gen[SENDER])
+            assert "q-public" not in refs["questions"]
+            assert question["notification_id"] not in await notify.questions_owned_by(SENDER, h.gen[SENDER])
+            await answer(notify)
+            assert await h.queue.drain_once(force=True) == 1
+            await notify.recover_once()
+            assert await h.queue.drain_once(force=True) == 0
+            assert h.inputs_at(SEAT_B) == 1 and not h.inputs_at(SENDER)
+    _run(tmp_path, body, front_desk=True)
+
+
 def test_departure_does_not_expire_thread_question(tmp_path, monkeypatch):
     async def body(h):
         async with setup(h, tmp_path, monkeypatch) as (identity, notify, _):
