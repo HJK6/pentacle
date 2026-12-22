@@ -161,8 +161,8 @@ test('review: two unresolved sends and a phone input gain their correlated final
   for (let i = 0; i < 8; i++) await flush();
   const rows = [...x.dom.window.document.querySelectorAll('[data-transcript-key]')];
   assert.ok(rows.some(row => row.textContent === 'Phone input'));
-  assert.equal(rows.find(row => row.textContent === 'answer 1').nextElementSibling.textContent, 'Reply to: first input');
-  assert.equal(rows.find(row => row.textContent === 'answer 2').nextElementSibling.textContent, 'Reply to: second input');
+  assert.equal(rows.find(row => row.textContent === 'answer 1').dataset.threadRequestId, x.sent[0].request_id);
+  assert.equal(rows.find(row => row.textContent === 'answer 2').dataset.threadRequestId, x.sent[1].request_id);
   assert.ok(statusReads >= 2); assert.equal(x.sent.length, 2);
 });
 

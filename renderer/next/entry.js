@@ -118,7 +118,7 @@ const hiddenClosed = new Set();
 const role = configuredAssistantRole(config.features);
 const isProtected = session => isProtectedAssistant([session], role);
 let chatList = null;
-let switchSeat = null;
+let switchSeat = null, threadSwitch = null;
 let inventorySeen = false;
 const railKey = 'pentacle.next.rail';
 const state = { layout: layout.createLayoutState(innerWidth, readSetting(railKey)), popover: null, hosts: {}, connected: false };
@@ -180,7 +180,8 @@ const cards = Object.fromEntries(['chat', 'chat2'].map((key, slot) => [key, moun
   onRename: renameChat, onDelete: deleteChat, canEdit: s => !isProtected(s) && visibleChats().some(row => row.stream_id === s.stream_id),
   isPending: id => pendingNames.has(id) || pendingDeletes.has(id),
   knownHosts: () => [...visibleChats().filter(s => !isProtected(s)).map(s => s.host || (String(s.stream_id || '').includes(':') ? s.stream_id.split(':')[0] : '')), ...Object.keys(state.hosts || {})],
-  onSwitch: openChatSwitch, nameFor: chatName, recorderOptions: microphone.recorderOptions, onMode: () => paintWorking(),
+  onSwitch: seat => seat === threadSeat() ? openThreadSwitch(threadContext.id, cards[seat].title) : openChatSwitch(seat),
+  nameFor: chatName, recorderOptions: microphone.recorderOptions, onMode: () => paintWorking(),
 })]));
 // The bridge keeps one listener per event, so both cards' terminals are fed from here.
 cc.onPtyData((slot, data) => Object.values(cards)[slot]?.writeTerminal(data));
@@ -290,14 +291,21 @@ chatsButton.setAttribute('aria-expanded', 'false');
 chatsButton.setAttribute('aria-controls', popover.id);
 let assistantComposerControl = null; let assistantComposerStream = null; let limitsControl = null;
 let threadsProtection = false;
-// Use a chat seat for layout only. The Web bridge accepts one selected thread
-// per connection, and its scoped composer must never receive a session ID.
+// One selection owns the scoped history. Its verified live stream and picker
+// use the ordinary Chat card in that same seat, including its store and drafts.
 const THREAD_PANE = Symbol('thread');
 const threadCard = node('section', 'card chat-card thread-card', stage);
 threadCard.hidden = true;
-let threadsControl = null, activeThread = null;
+let threadsControl = null, activeThread = null, threadContext = null;
 const threadSeat = () => Object.keys(cards).find(key => state.layout[key] === THREAD_PANE);
-const seatElement = key => state.layout[key] === THREAD_PANE ? threadCard : cards[key].element;
+function threadStream() {
+  if (threadContext?.picker) return NEW_CHAT;
+  const chat = threadContext?.chat;
+  if (!chat) return null;
+  const session = visibleChats().find(row => row.stream_id === chat.stream_id);
+  return session && !session.closed_at && session.session_generation === chat.generation ? chat.stream_id : null;
+}
+const seatElement = key => state.layout[key] === THREAD_PANE && !cards[key].id ? threadCard : cards[key].element;
 for (const event of ['focusin', 'pointerdown']) threadCard.addEventListener(event, () => usePane(threadSeat()));
 threadCard.addEventListener('click', event => {
   const button = event.target.closest(pictures.selector);
@@ -307,8 +315,16 @@ function closeThread() {
   const key = threadSeat();
   if (key) closeCard(key);
 }
-function navigateThread(control, id) {
-  if (id && control === threadsControl) {
+function bindThread(control, id, chat) {
+  if (control !== activeThread || id !== threadContext?.id) return;
+  threadContext.chat = chat;
+  const seat = threadSeat();
+  if (seat && cards[seat].id !== threadStream()) syncLayout();
+}
+function navigateThread(control, id, picker) {
+  if (control !== threadsControl && control !== activeThread) return;
+  threadContext = { id, picker, chat: null };
+  if ((id || picker) && control === threadsControl) {
     activeThread?.destroy();
     activeThread = control;
     threadsControl = null;
@@ -341,7 +357,8 @@ function mountAssistantComposer(id) {
 }
 function closePopover() {
   if (state.popover === 'threads') {
-    threadCard.querySelector('.next-chat-title')?.setAttribute('aria-expanded', 'false');
+    threadSwitch?.title.setAttribute('aria-expanded', 'false');
+    threadSwitch = null;
     threadsControl?.destroy();
     threadsControl = null;
     popover.classList.remove('threads-popover');
@@ -401,7 +418,7 @@ async function deleteChat(id) {
       if (sessions().some(row => row.stream_id === id)) hiddenClosed.add(id);
       seen.forget(id);
       const seat = Object.keys(cards).find(key => cards[key].id === id);
-      if (seat) closeCard(seat);
+      if (seat && seat !== threadSeat()) closeCard(seat);
     }
   } catch {
     // A refusal or failed transport leaves the row and its card alone.
@@ -492,7 +509,18 @@ function openChatSwitch(seat) {
   closePopover();
   switchSeat = seat;
   state.popover = 'switch';
-  cards[seat].title.setAttribute('aria-expanded', 'true');
+  showConversationSwitch(cards[seat].title);
+}
+function openThreadSwitch(id, title) {
+  const toggle = threadSwitch?.title === title;
+  closePopover();
+  if (toggle) return;
+  threadSwitch = { id, title };
+  state.popover = 'threads';
+  showConversationSwitch(title);
+}
+function showConversationSwitch(title) {
+  title.setAttribute('aria-expanded', 'true');
   popover.hidden = false;
   popover.classList.remove('bottom', 'limits-popover');
   popover.classList.add('chat-switch');
@@ -503,7 +531,8 @@ function chooseChat(id) {
   const seat = switchSeat;
   closePopover();
   if (!seat) { openChat(id || NEW_CHAT); return; }
-  state.layout = layout.switchChat(state.layout, seat, id || NEW_CHAT);
+  const next = id && id === threadStream() ? THREAD_PANE : id || NEW_CHAT;
+  state.layout = layout.switchChat(state.layout, seat, next);
   syncLayout();
   cards[seat].focus();
   render();
@@ -890,11 +919,10 @@ attachTranscript(assistantInner, 'assistant');
 assistantInner.addEventListener('keydown', event => { const update = event.target.closest('.slot-chat-lane-update[data-lane-id]'); if (update && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openLaneTarget(update.dataset.laneId); } });
 function renderPopover() {
   if (state.popover === 'threads') {
-    threadCard.querySelector('.next-chat-title')?.setAttribute('aria-expanded', 'true');
-    popover.classList.remove('next-chat-list-popover');
+    popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
       transcriptView: view, env: window, onClose: closeThread, onReady: anchorPopover,
-      onNavigate: navigateThread, onSwitch: openThreads, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
+      onNavigate: navigateThread, onBinding: bindThread, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
     });
     return;
@@ -1013,6 +1041,8 @@ function render() {
   earlierAssistantReader?.refresh();
   void earlierAssistantReader?.checkScope();
   if (protectedHome && pendingThreadLink) void openProtectedThreadLink(a);
+  const seat = threadSeat();
+  if (!layingOut && seat && cards[seat].id !== threadStream()) syncLayout();
   focusOnScreen();
   paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a?.stream_id);
   const assistantName = a?.assistant_display_name || a?.display_name || a?.title || 'Assistant'; brand.setAttribute('aria-label', assistantName); brand.title = assistantName;
@@ -1028,6 +1058,11 @@ function render() {
 }
 function syncLayout(admitted = null) {
   const seat = threadSeat();
+  const stream = seat && threadStream();
+  if (stream && stream !== NEW_CHAT) {
+    const other = seat === 'chat' ? 'chat2' : 'chat';
+    if (state.layout[other] === stream) state.layout = layout.shut(state.layout, other, innerWidth);
+  }
   if (!seat && currentPicture?.thread && state.layout.dash === currentPicture.id)
     state.layout = pictures.leavePicture(state.layout, innerWidth);
   document.documentElement.dataset.rail = state.layout.rail;
@@ -1042,20 +1077,21 @@ function syncLayout(admitted = null) {
   const assistantAction = overlay ? `Put ${assistantName} on the page` : state.layout.solo === 'assistant' ? 'Leave full screen' : 'Full screen';
   keepButton.setAttribute('aria-label', assistantAction); keepButton.title = assistantAction;
   keepButton.innerHTML = overlay ? icons.page : state.layout.solo === 'assistant' ? icons.unfull : icons.full;
-  for (const [key, card] of Object.entries(cards)) if (card.id !== state.layout[key]) card.saveHistory();
+  for (const [key, card] of Object.entries(cards)) if (card.id !== (key === seat ? stream : state.layout[key])) card.saveHistory();
   layingOut = true;
   for (const [key, card] of Object.entries(cards)) {
-    if (state.layout[key] === THREAD_PANE) delete card.element.dataset.pane;
+    if (key === seat && !stream) delete card.element.dataset.pane;
     else card.element.dataset.pane = key;
-    const id = state.layout[key] === THREAD_PANE ? null : state.layout[key];
-    card.setStream(id, id && admitted?.stream_id === id ? admitted : null);
+    const id = key === seat ? stream : state.layout[key];
+    card.setStream(id, id && admitted?.stream_id === id ? admitted : null, key === seat && stream ? threadContext : null);
     card.setVisible(!!id && visible.cards.includes(key), state.layout.solo === key, overlay);
   }
-  if (!seat) delete threadCard.dataset.pane;
-  if (!seat && activeThread) { activeThread.destroy(); activeThread = null; }
-  threadCard.hidden = !seat || !visible.cards.includes(seat);
-  threadsButton.classList.toggle('on', !threadCard.hidden);
-  if (seat) {
+  if (!seat || stream) delete threadCard.dataset.pane;
+  if (!seat && activeThread) { activeThread.destroy(); activeThread = null; threadContext = null; }
+  const threadVisible = !!seat && visible.cards.includes(seat);
+  threadCard.hidden = !threadVisible || !!stream;
+  threadsButton.classList.toggle('on', threadVisible);
+  if (seat && !stream) {
     threadCard.dataset.pane = seat;
     setChatFullScreen(threadCard.querySelector('.fullscreen'), icons, state.layout.solo === seat);
   }
@@ -1106,7 +1142,7 @@ function syncLayout(admitted = null) {
   for (const card of Object.values(cards)) card.settle();
   brand.classList.toggle('on', visible.assistant || overlay);
   brand.setAttribute('aria-pressed', String(visible.assistant || overlay));
-  chatsButton.classList.toggle('on', Object.values(cards).some(card => !card.element.hidden));
+  chatsButton.classList.toggle('on', Object.entries(cards).some(([key, card]) => key !== seat && !card.element.hidden));
   dashboardsButton.classList.toggle('on', dashboardVisible);
   dashboardsButton.setAttribute('aria-pressed', String(dashboardVisible));
   paintSeatFace();
@@ -1122,7 +1158,7 @@ function syncLayout(admitted = null) {
     history.replaceState(history.state, '', '/');
   }
   if (state.popover === 'dashboards') renderPopover();
-  if (switchSeat && cards[switchSeat].element.hidden) closePopover();
+  if ((switchSeat && cards[switchSeat].element.hidden) || (threadSwitch && threadSwitch.title.closest('.chat-card')?.hidden !== false)) closePopover();
   paintChatStatus();
   anchorPopover();
   syncDesignLinkMarks();
@@ -1208,9 +1244,10 @@ function dismissOverlay() {
 }
 function anchorPopover() {
   if (!state.popover) return;
-  if (switchSeat) {
-    const rect = cards[switchSeat].title.getBoundingClientRect();
-    const low = cards[switchSeat].title.closest('.card-title').getBoundingClientRect().bottom;
+  const title = threadSwitch?.title || (switchSeat && cards[switchSeat].title);
+  if (title) {
+    const rect = title.getBoundingClientRect();
+    const low = title.closest('.card-title').getBoundingClientRect().bottom;
     popover.style.setProperty('--switch-x', Math.max(8, Math.min(rect.left - 8, innerWidth - 324)) + 'px');
     popover.style.setProperty('--switch-y', Math.min(low + 6, innerHeight - 70) + 'px');
     return;
@@ -1225,6 +1262,7 @@ function anchorPopover() {
   popover.style.setProperty('--rail-bottom', `${top}px`);
 }
 function openChat(id) {
+  if (id && id !== NEW_CHAT && id === threadStream()) id = THREAD_PANE;
   state.layout = layout.show(pictures.leavePicture(state.layout, innerWidth), 'chat', id, innerWidth);
   syncLayout();
   cards[state.layout.last]?.focus();
@@ -1478,9 +1516,9 @@ const updates = createUpdateCheck({ ownId: config.buildId, getBuild: () => cc.ge
 const checkForUpdate = () => { void updates.check(); };
 setInterval(checkForUpdate, 10 * 60 * 1000);
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && state.popover && chatList) {
-    if (chatList.escape()) return;
-    const anchor = switchSeat ? cards[switchSeat].title : chatsButton;
+  if (event.key === 'Escape' && state.popover && (chatList || threadSwitch)) {
+    if (chatList?.escape()) return;
+    const anchor = threadSwitch?.title || (switchSeat ? cards[switchSeat].title : chatsButton);
     closePopover(); anchor.focus(); return;
   }
   if (event.key === 'Escape' && state.layout.overlay) { event.preventDefault(); dismissOverlay(); return; }

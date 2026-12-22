@@ -76,6 +76,15 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       return prior.intent;
     });
   }
+  function discard(thread, id) {
+    return transaction(async tx => {
+      const row = await read(tx, thread, id);
+      if (row?.state !== 'not_submitted') throw new Error('Thread discard unavailable');
+      const ids = await index(tx, thread);
+      await tx.put(indexKey(thread), ids.filter(value => value !== id));
+      await tx.put(rowKey(id), null);
+    });
+  }
   function accept(request, response, { replay = false } = {}) {
     return transaction(async tx => {
       const id = request.original_request_id ?? request.request_id;
@@ -109,6 +118,6 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       }
     });
   }
-  return { persist, list, start, accept, confirmPending };
+  return { persist, list, start, discard, accept, confirmPending };
 }
 module.exports = { createThreadRecordOutbox };

@@ -1,0 +1,56 @@
+'use strict';
+
+const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
+const present = value => typeof value === 'string' && !!value.trim();
+const same = (a, b) => present(a?.stream_id) && present(a.generation)
+  && a.stream_id === b?.stream_id && a.generation === b?.generation;
+
+// The Chat form holds the key during a submit. Keep the same choice across
+// lost connections, when the form and its socket have both been destroyed.
+function createThreadChat({ namespace, store, cc }) {
+  const bindingKey = id => JSON.stringify(['thread-chat', namespace, id]);
+  async function start(choice) {
+    const fields = { host: choice.hostId, provider: choice.provider, model: choice.model, effort: choice.effort,
+      catalog_version: choice.catalogVersion, resolution_source: choice.resolutionSource,
+      ...(choice.account ? { account: choice.account } : {}) };
+    const key = JSON.stringify(['thread-spawn', namespace, fields]);
+    const requestId = await store.transact(async tx => {
+      const pending = await tx.get(key);
+      if (pending) return pending;
+      await tx.put(key, choice.idempotencyKey);
+      return choice.idempotencyKey;
+    });
+    const type = 'thread_ledger.thread.spawn';
+    const reply = await cc.threadSpawn(namespace, { type, request_id: requestId, ...fields });
+    if (reply?.type !== type + '.ok' || reply.request_id !== requestId || !present(reply.thread_id)
+      || !present(reply.chat?.stream_id) || !present(reply.chat.generation)) throw new Error('Thread start unconfirmed');
+    await store.transact(async tx => {
+      const prior = await tx.get(bindingKey(reply.thread_id));
+      if (prior && !same(prior, reply.chat)) throw new Error('Thread binding changed');
+      await tx.put(bindingKey(reply.thread_id), reply.chat);
+    });
+    return { id: reply.thread_id, async complete() {
+      await store.transact(async tx => { if (await tx.get(key) === requestId) await tx.put(key, null); });
+    } };
+  }
+
+  // A receipt can constrain a fresh show, never grant access by itself.
+  // Missing or inconsistent native bindings may only show saved history.
+  async function resolve(id, reply) {
+    const show = decodeThreadShow(reply, id);
+    return store.transact(async tx => {
+      const prior = await tx.get(bindingKey(id));
+      if (!show) return { native: !!prior || !!reply?.chat, chat: null };
+      if (!Object.hasOwn(show, 'chat')) return { native: !!prior && show.state === 'open', chat: null };
+      const valid = show.state === 'open' && show.canonical_thread_id === id && show.merged_into === null
+        && show.lead_qualifies === true && same(show.chat, show.lead)
+        && (!prior || same(show.chat, prior));
+      // A thread created on another device has no local start receipt. Keep
+      // its verified binding so loss of show.chat cannot enable scoped sends.
+      if (valid && !prior) await tx.put(bindingKey(id), show.chat);
+      return { native: true, chat: valid ? show.chat : null };
+    });
+  }
+  return { start, resolve };
+}
+module.exports = { createThreadChat };

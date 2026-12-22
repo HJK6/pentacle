@@ -150,7 +150,7 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
             pending.delete(id);
             const error = append ? new Error('Thread delivery unresolved') : new Error('Thread read timed out');
             reject(Object.assign(error, { code: append ? 'thread_unresolved' : 'thread_read_timeout' }));
-          }, append ? appendTimeoutMs : THREAD_RPC_TIMEOUT_MS);
+          }, method === 'thread-ledger:spawn' ? 35000 : append ? appendTimeoutMs : THREAD_RPC_TIMEOUT_MS);
         }
         pending.set(id, entry);
         const frame = { id, method, args };
@@ -452,6 +452,7 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     threadPending: (namespace, threadId, requestId, afterKey) =>
       threadCall('thread-ledger:pending', namespace, threadId, requestId, ...(afterKey === undefined ? [] : [afterKey])),
     threadAppend: (namespace, payload) => threadCall('thread-ledger:append', namespace, payload),
+    threadSpawn: (namespace, payload) => threadCall('thread-ledger:spawn', namespace, payload),
     threadStart: (namespace, payload) => threadCall('thread-ledger:start', namespace, payload),
     threadStartStatus: (namespace, original, id) => threadCall('thread-ledger:startStatus', namespace, original, id),
     // A secret entry card's values go only here, to the daemon's secret store; the reply names no value.

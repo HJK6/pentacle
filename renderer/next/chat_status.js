@@ -134,10 +134,12 @@ function mountWorkingRow(container) {
   row.innerHTML = '<i class="next-ring" aria-hidden="true"></i><span>Working</span><span class="next-working-time"></span>';
   container.before(row);
   row.hidden = true;
-  return (active, elapsed) => {
+  const show = (active, elapsed) => {
     row.hidden = !active || container.hidden;
     if (row.lastElementChild.textContent !== elapsed) row.lastElementChild.textContent = elapsed;
   };
+  show.dispose = () => row.remove();
+  return show;
 }
 
 // The shared renderer provides escaped correlation data. Keep a detached

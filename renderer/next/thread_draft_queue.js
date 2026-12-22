@@ -15,10 +15,14 @@ function createThreadDraftQueue({ namespace, outbox } = {}) {
     if (!value) { value = { tail: Promise.resolve(), sequence: 0, edit: null, failed: false }; threads.set(threadId, value); }
     return value;
   }
-  function save(threadId, text, resumeId, images) {
+  function save(threadId, text, resumeId, images, superseded) {
     if (typeof text !== 'string') throw new TypeError('Draft text required');
     const value = item(threadId), sequence = ++value.sequence; value.edit = { text, ...(resumeId && {resumeId}), ...(images?.length && {attachments: images}) };
-    const work = value.tail.catch(() => {}).then(() => outbox.saveDraft(threadId, text, resumeId, images));
+    // Skip obsolete edits still waiting behind a write. The editor pins the
+    // revision captured by Send even if another draft has already begun.
+    const work = value.tail.catch(() => {}).then(() => {
+      if (!superseded?.()) return outbox.saveDraft(threadId, text, resumeId, images);
+    });
     value.tail = work; own.add(work);
     work.then(() => { if (value.sequence === sequence) { value.failed = false; value.edit = null; } },
       () => { if (value.sequence === sequence) value.failed = true; }).finally(() => own.delete(work));

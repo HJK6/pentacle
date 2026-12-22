@@ -484,7 +484,7 @@ function mountNewChatForm(root, options = {}) {
     const header = document.createElement('div');
     header.className = 'shead';
     const title = document.createElement('h1');
-    title.textContent = 'New chat';
+    title.textContent = options.thread ? 'New thread' : 'New chat';
     header.appendChild(title);
     column.appendChild(header);
 
@@ -522,7 +522,7 @@ function mountNewChatForm(root, options = {}) {
     startButton.dataset.act = 'start';
     startButton.dataset.testid = 'start-chat';
     startButton.disabled = disabled || !view.canStart;
-    startButton.textContent = disabled ? 'Starting' : 'Start chat';
+    startButton.textContent = disabled ? 'Starting' : options.thread ? 'Start thread' : 'Start chat';
     column.appendChild(startButton);
 
     if (view.error) {

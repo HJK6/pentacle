@@ -223,6 +223,20 @@ uncertain submissions and `thread.pending.v2` when the separate
 `pending_protocol` is advertised. Neither lookup sends a message.
 Keep drafts if the relevant write capability is missing.
 
+In the web app, the title opens the thread list and **New thread**.
+The sidebar still groups threads by lane. When the overview advertises
+`chat_spawn`, New thread opens the Chat picker. The first message goes
+through Chat after the start receipt, contextual `show.chat` and live
+session agree on the stream and generation. A lead alone cannot open
+Chat. Saved history remains available if the bound session goes away.
+
+For existing threads without a native binding, the scoped transcript
+uses Chat's message display, upload indicator and Working row. Sending and
+Sent belong to a single bubble. Working tracks outstanding replies.
+Retry and discard apply only to an unsent request. The web outbox claims
+each draft revision in the same transaction that saves its request, so
+another tab cannot submit the same draft under a second ID.
+
 #### V1 follow-up
 
 For the selected thread, request `thread.show` with `include_context: true`.

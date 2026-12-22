@@ -132,3 +132,26 @@ test('show completed across a daemon reconnect cannot grant a V2 append', async 
   resolve({ ...wire.show, append_protocol: 'composite_v2', append_target: null });
   await assert.rejects(reading, /unavailable/);
 });
+
+test('only advertised scoped thread starts accept an empty picker request and preserve its identity', async () => {
+  const sender = {}, scope = 'a'.repeat(64), frames = [];
+  const client = { _ws: {}, _socketGeneration: 1, sendCommand(frame, prefix, options) {
+    options.beforeSend();
+    frames.push({frame, options});
+    return Promise.resolve({ type:prefix + '.ok', chat_spawn:true, request_id:frame.request_id });
+  } };
+  const rpc = createThreadRpc({ client, authority: { isCurrent: () => true } });
+  const frame = { type:'thread_ledger.thread.spawn', request_id:'spawn:fixture', host:'local', provider:'codex',
+    model:'example', effort:'high', catalog_version:'v1', resolution_source:'explicit_override' };
+  await assert.rejects(rpc.spawn({sender}, scope, frame), /unavailable/);
+  await rpc.list({sender}, scope);
+  for (const extra of [{input:'hello'}, {thread_id:'another'}, {host:''}, {request_id:null}])
+    await assert.rejects(rpc.spawn({sender}, scope, {...frame,...extra}), /Invalid/);
+  await rpc.spawn({sender}, scope, frame);
+  assert.deepEqual(frames.at(-1).frame, frame);
+  assert.equal(frames.at(-1).options.requestId, frame.request_id);
+  assert.ok(frames.at(-1).options.timeoutMs > 25000);
+  client._socketGeneration++;
+  await assert.rejects(rpc.spawn({sender}, scope, frame), /unavailable/);
+  assert.equal(frames.length, 2);
+});

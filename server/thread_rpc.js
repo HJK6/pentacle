@@ -7,7 +7,7 @@ const { runScopedThreadOperation } = require('./thread_scope');
 const { dispatchAuthorizedAppend } = require('./thread_append_guard');
 const present = value => typeof value === 'string' && value.length > 0;
 
-// Web-only scoped routes. No generic RPC, session creation, or retry is added.
+// Web-only scoped routes. The picker can only start an empty, daemon-bound Chat.
 function createThreadRpc({ client, authority } = {}) {
   if (!client || !authority?.isCurrent) throw new TypeError('Thread RPC dependencies required');
   const shows = new WeakMap(), showEpoch = new WeakMap();
@@ -22,9 +22,32 @@ function createThreadRpc({ client, authority } = {}) {
     const candidate = { scope, socket: client._ws, generation: client._socketGeneration, enabled: false };
     openings.set(event.sender, candidate);
     const result = await read(event.sender, scope, { type: 'thread_ledger.thread.list', include_context: true, overview: true }, 'thread_ledger.thread.list');
+    candidate.chatSpawn = result?.type === 'thread_ledger.thread.list.ok' && result.chat_spawn === true;
     candidate.media_protocol = result?.media_protocol;
     candidate.enabled = result?.type === 'thread_ledger.thread.list.ok' && result.start_protocol === 'composite_v2';
     return result;
+  }
+  async function spawn({ sender }, scope, payload) {
+    const type = 'thread_ledger.thread.spawn';
+    const fields = ['request_id', 'host', 'provider', 'model', 'effort', 'catalog_version', 'resolution_source'];
+    if (payload?.type !== type || Array.isArray(payload)
+      || Object.keys(payload).some(key => !fields.includes(key) && key !== 'account' && key !== 'type')
+      || fields.some(key => !Object.hasOwn(payload, key) || !present(payload[key]) || !payload[key].trim())
+      || ('account' in payload && (!present(payload.account) || !payload.account.trim()))) {
+      throw new TypeError('Invalid thread selection');
+    }
+    const accepted = openings.get(sender), frame = { ...payload };
+    const verify = () => {
+      if (!accepted?.chatSpawn || accepted.scope !== scope || openings.get(sender) !== accepted
+          || !current(sender, scope) || accepted.socket !== client._ws || accepted.generation !== client._socketGeneration)
+        throw new Error('Thread start unavailable');
+    };
+    return scoped(sender, scope, async () => {
+      verify();
+      // The daemon may wait up to 25 seconds for its provider to become ready.
+      return client.sendCommand(frame, type, { rawResponse: true, requestId: frame.request_id,
+        timeoutMs: 30000, beforeSend: verify });
+    });
   }
   function startStatus(event, scope, original, id) {
     const request = startLookup(original, id);
@@ -136,6 +159,6 @@ function createThreadRpc({ client, authority } = {}) {
     });
   }
   function invalidate(sender) { openings.delete(sender); shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
-  return { list, show, timeline, homeResolve, homeHistory, status, statusV2, pending, append, start, startStatus, invalidate };
+  return { list, show, timeline, homeResolve, homeHistory, status, statusV2, pending, append, spawn, start, startStatus, invalidate };
 }
 module.exports = { createThreadRpc };

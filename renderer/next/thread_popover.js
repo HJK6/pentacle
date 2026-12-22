@@ -64,7 +64,8 @@ function createThreadPopover(cc) {
     popover.replaceChildren(root);
     void mountThreadPanel(root, { ...options, cc, boundary, onScopeLost: unavailable,
       onClose: () => { if (current()) onClose?.(); },
-      onNavigate: id => { if (current()) options.onNavigate?.(handle, id); },
+      onNavigate: (id, picker) => { if (current()) options.onNavigate?.(handle, id, picker); },
+      onBinding: (id, chat) => { if (current()) options.onBinding?.(handle, id, chat); },
     }).then(panel => {
       if (!current()) { panel.destroy(); return; }
       control = panel;

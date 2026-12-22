@@ -4,12 +4,12 @@ const createFrame = typeof module !== 'undefined' ? require('./chat_frame').moun
 
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
-function mountThreads(root, { icons, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink } = {}) {
+function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink } = {}) {
   const doc = root.ownerDocument;
   const hostClass = root.className || '';
   const drafts = new Map();
   const composerDrafts = new Map();
-  let threads = [], selected = null, order = 'lane', maximized = false;
+  let threads = [], selected = null, order = switchFrom ? 'recent' : 'lane', maximized = false;
   let composer = null, historyHost = null, historyContent = null, olderControl = null, pendingHistory = null;
   let paintedHistory = [], detachScroll;
   let detailTitle = null, detailSubtitle = null;
@@ -26,7 +26,10 @@ function mountThreads(root, { icons, onFullScreen, onNavigate, onSwitch, attachT
   };
   function mark(thread) {
     const wrap = el('span', 'threads-mark-wrap');
-    wrap.append(el('span', 'threads-mark', thread.mark || Array.from(thread.title || '')[0] || '∿'));
+    const image = el('span', 'threads-mark');
+    if (icons?.threads) image.innerHTML = icons.threads;
+    else image.textContent = thread.mark || '∿';
+    wrap.append(image);
     if (thread.state === 'working') wrap.append(el('span', 'threads-working'));
     if (thread.state === 'ask') wrap.append(el('span', 'threads-ask', '?'));
     wrap.setAttribute('aria-hidden', 'true');
@@ -34,10 +37,26 @@ function mountThreads(root, { icons, onFullScreen, onNavigate, onSwitch, attachT
   }
   function select(id) {
     selected = id;
+    if (id) switchFrom = null;
     if (!id) maximized = false;
     onSelect(id); paint(); onNavigate?.(id);
   }
   function paintList() {
+    const items = threads.slice();
+    if (order === 'recent') items.sort((a, b) => {
+      const waiting = Number(b.waiting === true) - Number(a.waiting === true);
+      if (waiting) return waiting;
+      const aTime = Number.isFinite(a.updatedAt) ? a.updatedAt : Number.NEGATIVE_INFINITY;
+      const bTime = Number.isFinite(b.updatedAt) ? b.updatedAt : Number.NEGATIVE_INFINITY;
+      if (aTime !== bTime) return bTime > aTime ? 1 : -1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+    if (switchFrom) {
+      const list = require('./chat_list').mountChatList(root, { choose: select, creation: opening, emptyText: 'No threads yet.' });
+      list.update(items.map(item => ({ id: item.id, name: item.title, selected: item.id === switchFrom,
+        working: item.state === 'working', protectedRow: true })));
+      return;
+    }
     const head = el('div', 'threads-list-head');
     head.append(el('strong', '', 'Threads'));
     const tabs = el('div', 'threads-tabs');
@@ -48,15 +67,6 @@ function mountThreads(root, { icons, onFullScreen, onNavigate, onSwitch, attachT
     head.append(tabs); root.append(head);
     if (opening) root.append(opening);
     if (!threads.length) { root.append(el('p', 'threads-empty', 'No threads to show.')); return; }
-    const items = threads.slice();
-    if (order === 'recent') items.sort((a, b) => {
-      const waiting = Number(b.waiting === true) - Number(a.waiting === true);
-      if (waiting) return waiting;
-      const aTime = Number.isFinite(a.updatedAt) ? a.updatedAt : Number.NEGATIVE_INFINITY;
-      const bTime = Number.isFinite(b.updatedAt) ? b.updatedAt : Number.NEGATIVE_INFINITY;
-      if (aTime !== bTime) return bTime > aTime ? 1 : -1;
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
     const groups = new Map();
     for (const thread of items) {
       const group = order === 'recent' ? '' : (thread.lane || 'No lane');
@@ -148,7 +158,7 @@ function mountThreads(root, { icons, onFullScreen, onNavigate, onSwitch, attachT
   function paintThread(thread) {
     links = el('div', 'threads-links'); showLinks(thread);
     const frame = createFrame(root, { icons, subject: 'thread', leading: mark(thread), tools: [links], onClose,
-      onSwitch: event => { event.stopPropagation?.(); if (onSwitch) onSwitch(); else select(null); },
+      onSwitch: event => { event.stopPropagation?.(); if (onSwitch) onSwitch(thread.id, frame.title); else select(null); },
       onFullScreen: onFullScreen || (() => { maximized = !maximized; paint(); }) });
     frame.title.className += ' threads-back';
     detailTitle = frame.titleName;
@@ -188,7 +198,7 @@ function mountThreads(root, { icons, onFullScreen, onNavigate, onSwitch, attachT
     detailTitle = null; detailSubtitle = null;
     root.replaceChildren();
     const thread = threads.find(item => item.id === selected);
-    root.className = `${hostClass} threads-view ${thread ? 'threads-detail' : 'threads-list'}${thread && maximized ? ' threads-maximized' : ''}`.trim();
+    root.className = `${hostClass} threads-view ${thread ? 'threads-detail' : switchFrom ? 'threads-switch' : 'threads-list'}${thread && maximized ? ' threads-maximized' : ''}`.trim();
     root.setAttribute('data-hue', thread ? hue(thread) : 'neutral');
     if (thread) paintThread(thread); else { selected = null; maximized = false; paintList(); }
   }
