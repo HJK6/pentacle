@@ -58,6 +58,16 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
         working: item.state === 'working', protectedRow: true })));
       return;
     }
+    // Only list rows follow the opening composer. Keep it mounted during
+    // refresh so typing, selection and focus survive changes in activity.
+    if (opening?.parentNode === root) {
+      while (opening.nextSibling) opening.nextSibling.remove();
+    } else {
+      paintListHeader();
+    }
+    paintRows(items);
+  }
+  function paintListHeader() {
     const head = el('div', 'threads-list-head');
     head.append(el('strong', '', 'Threads'));
     const tabs = el('div', 'threads-tabs');
@@ -67,6 +77,8 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     }
     head.append(tabs); root.append(head);
     if (opening) root.append(opening);
+  }
+  function paintRows(items) {
     if (!threads.length) { root.append(el('p', 'threads-empty', 'No threads to show.')); return; }
     const groups = new Map();
     for (const thread of items) {
@@ -220,7 +232,8 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
         showLinks(current);
         if (olderControl) { olderControl.hidden = !current.hasOlder; olderControl.disabled = current.loadingOlder === true; }
         paintHistory(current, true);
-      } else paint();
+      } else if (!selected && !switchFrom && opening?.parentNode === root) paintList();
+      else paint();
     },
     destroy() {
       detachScroll?.();

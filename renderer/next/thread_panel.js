@@ -54,9 +54,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     const current = () => !disposed && epoch === refreshEpoch && !boundary.current().threadId
       && boundary.current().scope === namespace;
     if (!current()) return;
-    // Repainting the list would detach a focused first-message composer.
-    const visible = () => current() && !foregroundReads && !host.ownerDocument.hidden
-      && !opening.node.contains(host.ownerDocument.activeElement);
+    const visible = () => current() && !foregroundReads && !host.ownerDocument.hidden;
     const read = visible() ? session.loadList({ isCurrent: visible, onAccepted: enableOpening }) : Promise.resolve();
     void read.finally(() => {
       if (current()) refreshTimer = env.setTimeout(() => refreshRecent(epoch), 5000);

@@ -1254,7 +1254,7 @@ test('Recent rechecks visible activity on entry and while open, retiring a late 
       assert.equal(view, 'open_attention');
       reads++;
       if (reads === 4) return new Promise(resolve => { release = resolve; });
-      return { ...wire.list, view, threads: [
+      return { ...wire.list, view, start_protocol: 'composite_v2', threads: [
         { ...row, thread_id: waiting, canonical_thread_id: waiting, title: 'Waiting',
           waiting: true, last_visible_at: '2026-12-22T09:00:00Z' },
         { ...row, last_visible_at: '2026-12-22T11:28:00Z' },
@@ -1263,8 +1263,10 @@ test('Recent rechecks visible activity on entry and while open, retiring a late 
       ] };
     },
   };
+  const store = storeFixture();
+  await store.transact(tx => tx.put(JSON.stringify(['public-opening-v2', scope.namespace]), { draft: 'First draft' }));
   const panel = await mountThreadPanel(document.querySelector('#host'), { cc, boundary, env,
-    openStore: async () => storeFixture(), transcriptView: { renderTranscriptTimelineHtml: () => '' } });
+    openStore: async () => store, transcriptView: { renderTranscriptTimelineHtml: () => '' } });
   t.after(async () => { await panel.destroy(); dom.window.close(); });
   const titles = () => Array.from(document.querySelectorAll('.threads-row strong'), node => node.textContent);
   const tick = async () => {
@@ -1279,8 +1281,14 @@ test('Recent rechecks visible activity on entry and while open, retiring a late 
   await tick();
   assert.equal(reads, 2);
   delete document.hidden;
+  const first = document.querySelector('[aria-label="First message"]');
+  first.focus();
+  first.setSelectionRange(2, 5);
   await tick();
   assert.deepEqual(titles(), ['Waiting', 'Existing', 'Native']);
+  assert.equal(document.activeElement, first);
+  assert.equal(first.value, 'First draft');
+  assert.deepEqual([first.selectionStart, first.selectionEnd], [2, 5]);
   document.querySelector('.threads-tabs button:first-child').click();
   assert.equal(timers.size, 0);
   document.querySelector('.threads-tabs button:last-child').click();
