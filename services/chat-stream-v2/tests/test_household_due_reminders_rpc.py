@@ -18,6 +18,7 @@ from sessions import Sessions
 from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 import household_due_reminders as tool
+import thread_tags as tags
 
 
 class DeskSink(Comms):
@@ -49,8 +50,7 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
         command = args[0]
         if refuse_reminder and command[2:4] == ["assistant", "publish"]:
             start = command.index("--tag")
-            assert command[start+2] == "--none-reason"
-            return original_run(command[:start] + command[start+4:], **kwargs)
+            return original_run(command[:start] + command[start+2:], **kwargs)
         return original_run(*args, **kwargs)
     monkeypatch.setattr(tool.subprocess, "run", recorded_run)
     async def journey():
@@ -97,8 +97,17 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             server.assistant_composite = composite
             await server.thread_ledger.initialize()
             composite.thread_ledger = server.thread_ledger
-            await server.thread_ledger.request("setting.set", {"name": "thread.tags.required", "value": "on"},
-                {"operator_authenticated": True, "operator_principal": "operator:fixture"})
+            operator = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
+            for name, value in [(tags.REQUIRED, "on"), (tags.KINDS, "goal,lane,thread"), (tags.APPEND_V2, "on"),
+                                (tags.LEGACY_CUTOFF, "on"), (tags.PROTECTED_HOME, "on")]:
+                await server.thread_ledger.request("setting.set", {"name": name, "value": value}, operator)
+            desk = {"token_verified": True, "stream_id": first, "session_generation": seats[first]["session_generation"]}
+            home = (await server.thread_ledger.request("thread.open", {"title": "Home"}, desk))["thread_id"]
+            def protect(db):
+                with db:
+                    db.execute("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical) VALUES (?,?,1)",
+                               (chat, home))
+            await store.submit(protect)
             port = await server.bind()
             # The real CLI authenticates only through these fixture seat token files.
             # Production credential bytes and HOME are never read or changed here.
@@ -107,13 +116,13 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             config = {"agent_orch": [sys.executable, str(cli)], "ws_url": f"ws://127.0.0.1:{port}",
                       "host_id": host, "seat_cwd": str(tmp_path), "composite_stream_id": chat,
                       "sessions_db": str(tmp_path / "sessions.db"), "binding_name": "assistant",
-                      "operator_request_ref": "message:fixture-request"}
+                      "operator_request_ref": "message:fixture-request", "home_thread_id": home}
             wrapper = tool.Publisher(config)
             wrapper.base_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "agent-orch") + ":" + str(Path(__file__).resolve().parents[2])
             key = "household-due:2026-11-12"; text = "Due today · Thu, Nov 12\n• Synthetic filter"
             first_reply = await asyncio.to_thread(wrapper.publish, key, text)
             assert first_reply["type"] == "assistant.publish.ok" and not first_reply["duplicate"]
-            assert first_reply["tags"] == ["none"]
+            assert first_reply["tags"] == ["thread:" + home]
             replay = await asyncio.to_thread(wrapper.publish, key, text)
             assert replay["duplicate"] and replay["event_id"] == first_reply["event_id"]
             # Commit a real BLOCKER but simulate losing its local receipt before handoff.
@@ -135,6 +144,10 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             assert len(events) == 1 and events[0]["text"] == text
             assert events[0]['note_type'] == 'reminder' and events[0]['ref'] == 'message:fixture-request'
             assert len(pushed) == 1
+            payload = await store.submit(lambda db: db.execute(
+                "SELECT canonical_payload_json FROM v2_assistant_composite_publications WHERE event_id=?",
+                (first_reply["event_id"],)).fetchone()[0])
+            assert json.loads(payload)["thread_id"] == home
             receipt = await asyncio.to_thread(wrapper.tell, "household-due:blocker:fixture", "BLOCKER Synthetic Cosmo failure")
             assert receipt["type"] == "tell.ok" and len(sink.calls) == 1
             assert receipt["reconciled"] is True
@@ -156,10 +169,10 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
                 )
             finally:
                 refuse_reminder = False
-            assert outcome == {"status": "failed", "error": "assistant_publish_tags_required"}
+            assert outcome == {"status": "failed", "error": "thread_writer_upgrade_required"}
             delivery = json.loads((Path(config["state_root"]) / "delivery.json").read_text())
             assert delivery["days"]["2026-11-13"]["status"] == "pending"
-            alert = delivery["alerts"]["household-due:blocker:2026-11-13:assistant_publish_tags_required"]
+            alert = delivery["alerts"]["household-due:blocker:2026-11-13:thread_writer_upgrade_required"]
             assert alert["receipt"]["delivery_status"] == "delivered"
             assert len(sink.calls) == 2
             # Missing current-seat credentials refuse outbound publication and tell.

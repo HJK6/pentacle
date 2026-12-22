@@ -273,13 +273,29 @@ class Publisher:
         private_file(path)
         return {**self.base_env, "AGENT_ORCH_STREAM_ID": stream, "AGENT_ORCH_STREAM_TOKEN_FILE": str(path)}
 
+    def _home_thread(self):
+        """Reject a stale or cross-composite destination before sending household content."""
+        home = self.config.get("home_thread_id")
+        if not isinstance(home, str) or not re.fullmatch(r"thr-[0-9a-f]{32}", home):
+            raise Failure("invalid_home_thread_id")
+        try:
+            uri = Path(self.config["sessions_db"]).expanduser().resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as db:
+                db.execute("PRAGMA query_only=ON")
+                rows = db.execute("SELECT thread_id FROM v2_assistant_home_threads "
+                                  "WHERE stream_id=? AND canonical=1", (self.config["composite_stream_id"],)).fetchall()
+        except (OSError, sqlite3.Error, KeyError, ValueError):
+            raise Failure("home_thread_unavailable") from None
+        if rows != [(home,)]:
+            raise Failure("invalid_home_thread_id")
+        return home
+
     def publish(self, request_id, message):
         ref = operator_request_ref(self.config)
         binding = self.binding()  # resolve again on every attempt, never cache a seat across handoffs
         reply = self.rpc(["assistant", "publish", "--proactive", "--composite-stream-id",
                           self.config["composite_stream_id"], "--publish-kind", "prose", "--response-state", "final",
-                          "--note-type", "reminder", "--ref", ref, "--tag", "none",
-                          "--none-reason", "Scheduled household reminder outside a work lane",
+                          "--note-type", "reminder", "--ref", ref, "--tag", "thread:" + self._home_thread(),
                           "--request-id", request_id, "--message", message], self.seat_env(binding))
         if reply.get("type") != "assistant.publish.ok":
             raise Failure("publish_unconfirmed")

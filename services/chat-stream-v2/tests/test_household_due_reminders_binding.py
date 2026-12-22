@@ -18,6 +18,9 @@ def setup(config, tmp_path):
     with sqlite3.connect(config["sessions_db"]) as db:
         db.execute("CREATE TABLE v2_assistant_direct_binding (name TEXT PRIMARY KEY,stream_id TEXT,generation TEXT,revision INTEGER)")
         db.execute("INSERT INTO v2_assistant_direct_binding VALUES(?,?,?,?)", ("assistant", "fixture-host:desk-a", "gen-a", 1))
+        db.execute("CREATE TABLE v2_assistant_home_threads (stream_id TEXT, thread_id TEXT, canonical INTEGER)")
+        db.execute("INSERT INTO v2_assistant_home_threads VALUES (?,?,1)",
+                   (config["composite_stream_id"], config["home_thread_id"]))
     for stream in ("fixture-host:desk-a", "fixture-host:desk-b"):
         path = tmp_path / ".pentacle-stream-tokens" / (tool.digest(stream)[:24]+".token")
         path.parent.mkdir(exist_ok=True); path.write_text("synthetic-token"); path.chmod(0o600)
@@ -146,3 +149,44 @@ def test_unusable_hint_fails_closed_and_never_runs_cli(setup, monkeypatch, case,
         wrapper.binding()
     if case == "missing_db":
         assert not Path(config["sessions_db"]).exists()
+
+
+@pytest.mark.parametrize("home", [None, "", "none", "thread:thr-" + "a"*32, "thr-" + "g"*32,
+                                  "thr-" + "b"*32])
+def test_missing_invalid_or_wrong_home_never_publishes(setup, monkeypatch, home):
+    setup.pop("home_thread_id")
+    with sqlite3.connect(setup["sessions_db"]) as db:
+        db.execute("INSERT INTO v2_assistant_home_threads VALUES ('other:assistant',?,1)", ("thr-" + "b"*32,))
+    if home is not None:
+        setup["home_thread_id"] = home
+    wrapper = tool.Publisher(setup)
+    def rpc(args, env=None):
+        assert args == ["assistant", "binding"]
+        return reply(setup)
+    monkeypatch.setattr(wrapper, "rpc", rpc)
+    with pytest.raises(tool.Failure, match="invalid_home_thread_id"):
+        wrapper.publish("household-due:"+DAY, "Body")
+
+
+def test_home_mapping_is_checked_on_each_attempt_without_affecting_blockers(setup, monkeypatch):
+    wrapper = tool.Publisher(setup)
+    sent = []
+    def rpc(args, env=None):
+        if args == ["assistant", "binding"]:
+            return reply(setup)
+        sent.append(args[:2])
+        if args[0] == "tell":
+            return {"type": "tell.ok", "action_committed": True, "ledger_row_id": 1}
+        return {"type": "assistant.publish.ok", "event_id": 1}
+    monkeypatch.setattr(wrapper, "rpc", rpc)
+    wrapper.publish("household-due:"+DAY, "Body")
+    with sqlite3.connect(setup["sessions_db"]) as db:
+        db.execute("UPDATE v2_assistant_home_threads SET canonical=0")
+    with pytest.raises(tool.Failure, match="invalid_home_thread_id"):
+        wrapper.publish("household-due:"+DAY, "Body")
+    with sqlite3.connect(setup["sessions_db"]) as db:
+        db.execute("DROP TABLE v2_assistant_home_threads")
+    with pytest.raises(tool.Failure, match="home_thread_unavailable"):
+        wrapper.publish("household-due:"+DAY, "Body")
+    wrapper.tell("household-due:blocker:fixture", "BLOCKER Test failure")
+    assert sent == [["assistant", "publish"], ["tell", "assistant"]]
