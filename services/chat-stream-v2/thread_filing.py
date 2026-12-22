@@ -203,7 +203,7 @@ def file_interrupted(conn, chat, old):
         subject = ("direct_message", sid, key)
         if (not floor and tags.instant(row["created_at"]) <= tags.instant(chat["created_at"])
                 or tags.live_tags(conn, subject) or thread_composite.route(conn, key)
-                or tags.resolve(conn, *subject) is not None
+                or tags.resolve(conn, "direct_message", key, sid) is not None
                 or conn.execute("""SELECT 1 FROM v2_thread_filing_state
                     WHERE source='reply' AND subject_stream=? AND subject_id=?""", (sid, key)).fetchone()):
             continue

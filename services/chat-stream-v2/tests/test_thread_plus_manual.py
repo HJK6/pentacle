@@ -193,7 +193,19 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             if case in {"landed", "claimed", "late"}:
                 unmatched = [r for r in page["entries"] if r["subject_id"] == "unanswered"]
                 assert len(unmatched) == 1 and unmatched[0]["subject_stream"] == sid, unmatched
-                if case != "landed":
+                # A confirmed send can be waiting for its first filing at the desk change.
+                # Its canonical pointer must remain the landing, never the earlier claim.
+                rows = await h.store.read_feature(lambda c: [
+                    dict(r) for r in tags.receipt_rows(c, "unanswered", sid)], slow=True)
+                landed = next((r for r in rows if tags.direct_receipt(r) and r["submission_confirmed"]), None)
+                assert (landed is not None) == (case == "landed")
+                expected = landed or rows[0]
+                assert unmatched[0]["pointer"] == {"request_id": "unanswered",
+                                                   "receipt_rowid": expected["receipt_rowid"]}
+                if landed:
+                    assert unmatched[0]["detail"] != "unanswered"
+                else:
+                    assert rows[0]["state"] == "accepted" and rows[0]["receipt_id"] == claim["receipt_id"]
                     assert unmatched[0]["detail"] == "unanswered"
                     receipt = await h.store.get_send_receipt(sid, "unanswered")
                     assert receipt["receipt_id"] == claim["receipt_id"] and not receipt["submission_confirmed"]
