@@ -285,7 +285,7 @@ def _operator_reference(conn, ledger, reference):
     return True
 
 
-def desk_cleanup(conn, ledger, action, args, role):
+def desk_cleanup(conn, ledger, action, args, role, actor, generation):
     """Authorize just the current desk, in the same transaction as the state event."""
     import thread_composite
     import thread_record
@@ -301,11 +301,15 @@ def desk_cleanup(conn, ledger, action, args, role):
     stream, identity = ledger.composite_stream, args.get("thread_id")
     reference = args["ruling_message_id"]
     if (set(args) - allowed or not isinstance(reference, str) or not reference.strip()
-            or not _operator_reference(conn, ledger, reference)
             or not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity)
             or not filing(conn, identity)["home_lane"]):
         raise ValueError("thread_cleanup_unauthorized")
     sources = thread_composite._sources(conn, ledger, identity)
+    # The first transition can close the ruling's own thread. Only a stored
+    # match for this actor, generation and exact request can reuse its proof.
+    if not lifecycle.replay(conn, identity, action, args, actor, generation):
+        if not _operator_reference(conn, ledger, reference):
+            raise ValueError("thread_cleanup_unauthorized")
     # Publication-only promises have no input IDs. Preserve both forms in
     # place and return identifiers only, never private labels or content.
     return [row[0] for row in conn.execute("""

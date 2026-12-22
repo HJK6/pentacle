@@ -218,3 +218,36 @@ def test_held_lead_duty_prevents_parking(tmp_path):
             await command(h, "park", tid, caller=auth(h), due_at="2099-01-01T00:00:00Z", **await request(h, tid))
         assert (await command(h, "show", tid))["revision"] == before["revision"]
     run(tmp_path, body)
+
+
+@pytest.mark.parametrize("action", ["finish", "park"])
+def test_exact_retry_when_desk_action_closed_its_own_ruling_source(tmp_path, action):
+    from test_thread_filing import insert_receipt
+
+    async def body(h):
+        tid = await setup(h)
+        desk = auth(h)
+        reference = "same-thread-ruling"
+
+        def seed(conn):
+            with conn:
+                insert_receipt(conn, 101, request=reference)
+
+        await h.store.submit(seed)
+        await h.ledger.request("tag.add", {"subject": "direct_message:" + reference,
+                                          "tag": "thread:" + tid}, OPERATOR)
+        args = dict(await request(h, tid), ruling_message_id=reference)
+        if action == "park":
+            args["due_at"] = "2099-01-01T00:00:00Z"
+        before = await timeline(h, tid)
+        first = await command(h, action, tid, caller=desk, **args)
+        assert first["state"] == ("parked" if action == "park" else "finished")
+        retry = await command(h, action, tid, caller=desk, **args)
+        assert retry["revision"] == first["revision"]
+        with pytest.raises(ValueError, match="thread_request_conflict"):
+            await command(h, action, tid, caller=desk, **dict(args, reason="Changed"))
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await command(h, action, tid, caller=desk, **dict(args, request_id="another"))
+        assert len(await timeline(h, tid)) == len(before) + 1
+
+    run(tmp_path, body)

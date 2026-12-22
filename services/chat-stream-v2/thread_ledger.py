@@ -1156,7 +1156,7 @@ class ThreadLedger:
                               or tags.setting(conn, tags.ASSET_WRITES) == "on"))
                 cleanup = None
                 if "ruling_message_id" in args:
-                    cleanup = organization.desk_cleanup(conn, self, action, args, role)
+                    cleanup = organization.desk_cleanup(conn, self, action, args, role, actor, generation)
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  desk_cleanup=cleanup is not None,
                                                  front_desk=desk,
