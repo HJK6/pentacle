@@ -21,6 +21,7 @@ const readDenied = value => ['thread_unavailable', 'thread_ledger_unauthorized',
 
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
+  leadChange = () => ({ name: 'A new agent' }),
   icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onRevoke, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, getInventory = () => ({}) } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
@@ -124,7 +125,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   const draftOutbox = createThreadOutbox({ store: detachedStore, scope: namespace, clientId: 'web-profile' });
   const draftQueue = createThreadDraftQueue({ namespace, outbox: draftOutbox });
   const chat = createThreadChat({ namespace, store: scopedStore, cc });
-  let native = false;
+  let native = false, change = null;
+  const currentChange = () => change && leadChange(boundary.current().threadId, change);
   async function startChat(choice) {
     try {
       const receipt = await chat.start(choice);
@@ -164,6 +166,19 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         const current = boundary.current();
         if (!disposed && current.threadId === payload.thread_id && current.selectionGeneration === selection.selectionGeneration) {
           const eligible = boundary.applyShow(result), { lead, record } = boundary.current();
+          // Only a fresh, authorized ledger route can retire the native face.
+          // Once shown, pin that lead even for V2, whose append target is null.
+          const switchRoute = !change && eligible && binding.change && (native || !selectionObserved)
+            && leadChange(payload.thread_id, binding.change);
+          if (switchRoute) {
+            change = binding.change;
+            native = false; selectionLocked = false; selectionObserved = false;
+            onBinding?.(payload.thread_id, null);
+          }
+          if (change && (!currentChange() || change.lead.stream_id !== binding.change?.lead.stream_id
+            || change.lead.generation !== binding.change?.lead.generation
+            || change.prior.stream_id !== binding.change?.prior.stream_id
+            || change.prior.generation !== binding.change?.prior.generation)) selectionLocked = true;
           if (!selectionObserved) {
             selectionObserved = true;
             selectionRecord = record;
@@ -172,7 +187,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           if (!eligible || record !== selectionRecord || (!record && (!lead || !selectionLead
             || selectionLead.stream_id !== lead.stream_id || selectionLead.generation !== lead.generation))) selectionLocked = true;
           lastShow = result;
-          native ||= binding.native;
+          if (switchRoute) activeComposer?.reveal();
+          if (!change) native ||= binding.native || !!binding.change;
           if (native) {
             selectionLocked = true;
             onBinding?.(payload.thread_id, binding.chat, result.promise_receipts);
@@ -223,15 +239,21 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     let closed = false, composer = null;
     const threadId = thread.id, ready = selectedReady;
     const refreshHistory = () => { void session.refreshLatest(); };
-    void ready.then(async () => {
+    let started = false;
+    const activate = async () => {
+      if (started) return;
       if (closed || disposed || boundary.current().threadId !== threadId) return;
       if (native) { hostNode.hidden = true; return; }
+      started = true;
+      hostNode.hidden = false;
       const readCurrent = boundary.captureRead();
       let writeCapability = null;
       try { if (!selectionLocked) writeCapability = boundary.capture(); } catch (_) {}
       const outbox = createThreadOutbox({ store: scopedStore, scope: namespace, clientId: 'web-profile' });
-      const actions = createThreadActions({ outbox, isCurrent: intent => !selectionLocked && writeCapability?.isCurrent(intent) === true,
-        captureWrite: () => { const captured = writeCapability; return intent => !selectionLocked && captured?.isCurrent(intent) === true; },
+      const canWrite = (capability, intent) => !selectionLocked && capability?.isCurrent(intent) === true
+        && (!change || !!currentChange());
+      const actions = createThreadActions({ outbox, isCurrent: intent => canWrite(writeCapability, intent),
+        captureWrite: () => { const captured = writeCapability; return intent => canWrite(captured, intent); },
         isCurrentRead: readCurrent, allowDetachedReceipts: true, nextId: () => env.crypto.randomUUID(),
         online: () => env.navigator?.onLine !== false,
         transport(prefix, payload) {
@@ -248,6 +270,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       const selectedState = session.snapshot();
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
       const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env,
+        leadChange: change ? currentChange : null,
         recordEnabled: selectionRecord, cc: media, mediaEnabled: selectionRecord && lastShow?.media_protocol === 'thread_media_v1',
         closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
         pendingEnabled: selectionRecord || (selectedState.context && lastShow?.pending_protocol === 'composite_v2'),
@@ -262,7 +285,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           refresh(session.snapshot());
         },
         onReply: refreshHistory, onSaved: refreshHistory,
-        isCurrent: () => !selectionLocked && writeCapability?.isCurrent() === true, isCurrentRead: readCurrent, acquirePreparation,
+        isCurrent: () => canWrite(writeCapability), isCurrentRead: readCurrent, acquirePreparation,
         getShow: async () => {
           if (!readCurrent() || selectionLocked) throw new Error('Thread unavailable');
           await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true });
@@ -285,8 +308,12 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         if (host.ownerDocument.activeElement === host.ownerDocument.body && !host.closest('[hidden]'))
           hostNode.querySelector('[data-next-message]')?.focus();
       }
-    }).catch(() => { if (!closed && !disposed) hostNode.textContent = 'Thread draft unavailable.'; });
-    const control = { async dispose() { closed = true; if (activeComposer === control) activeComposer = null; await composer?.dispose(); },
+    };
+    const reveal = () => void ready.then(activate).catch(() => {
+      if (!closed && !disposed) hostNode.textContent = 'Thread draft unavailable.';
+    });
+    reveal();
+    const control = { reveal, async dispose() { closed = true; if (activeComposer === control) activeComposer = null; await composer?.dispose(); },
       async refreshStatuses() { await composer?.refreshStatuses?.(); } };
     activeComposer = control; return control;
   }
@@ -302,7 +329,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       if (order === 'recent') refreshRecent(refreshEpoch);
     },
     onSelect(id) {
-      stopRefresh(); markers.clear(); sends = new Map(); native = false;
+      stopRefresh(); markers.clear(); sends = new Map(); native = false; change = null;
       selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
       boundary.select(id); lastShow = null;
       if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }

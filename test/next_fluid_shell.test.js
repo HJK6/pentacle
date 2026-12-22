@@ -2028,3 +2028,109 @@ test('a returned Chat shows each successor receipt only in its thread with the c
   await eventually(() => s.$('.thread-card:not([hidden]) .threads-history'));
   assert.equal(s.$('.chat-card:not([hidden]) [data-check-in]'), null);
 });
+
+async function manualChange(t) {
+  const s = boundShell(t), lead = { stream_id: 'fixture:b', generation: 'generation-b' };
+  s.rows[2].display_name = 'Blair';
+  let poll;
+  const timer = s.window.setTimeout.bind(s.window);
+  s.window.setTimeout = (fn, delay, ...args) => delay === 5000 ? (poll = fn, 123456) : timer(fn, delay, ...args);
+  await flush();
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  await eventually(() => s.$('.chat-card:not([hidden]) .next-chat-machine[aria-label=Thread]'));
+  draft(s, '.chat-card:not([hidden])', 'Unsent for Alex');
+  const box = () => s.shown()[0]?.querySelector('[data-next-message]');
+  const restore = () => [...s.shown()[0].querySelectorAll('button')].find(b => b.textContent === 'Restore draft');
+  const tick = async (show, stopped = false) => {
+    s.window.cc.threadShow = typeof show === 'function' ? show : async () => show;
+    const fire = await eventually(() => poll); poll = null;
+    await fire(); if (!stopped) await eventually(() => poll);
+    for (let i = 0; i < 8; i++) await flush();
+  };
+  const ready = { ...threadWire.show, lead, append_protocol: 'composite_v2', pending_protocol: 'composite_v2', append_target: null };
+  return { ...s, tick, box, restore, ready };
+}
+
+test('manual lead change inside an open Chat keeps history and offers the unsent draft only by explicit choice', async t => {
+  const s = await manualChange(t);
+  s.rows.splice(1, 1); s.inventory();
+  await s.tick({ ...threadWire.show, lead: binding, lead_qualifies: false, append_target: null });
+  assert.equal(s.box(), null);
+  await s.tick(s.ready);
+  const input = await eventually(s.box);
+  assert.equal(input.value, '');
+  assert.match(s.shown()[0].textContent, /Blair is now leading/);
+  assert.ok(s.shown()[0].querySelector('.threads-history .thread-inner')?.textContent);
+  s.restore().click();
+  await eventually(() => input.value === 'Unsent for Alex');
+  assert.equal(s.appends.length, 0);
+  input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await eventually(() => s.appends.length);
+  assert.deepEqual(s.appends.map(p => [p.type, p.input]), [['thread_ledger.thread.append.v2', 'Unsent for Alex']]);
+  assert.equal(s.calls.some(([name]) => name === 'send'), false);
+});
+
+test('manual lead change never overwrites a newer draft or restores after the destination changes', async t => {
+  const s = await manualChange(t);
+  await s.tick(s.ready);
+  await eventually(s.box);
+  const restore = s.restore();
+  draft(s, '.thread-card', 'Newer'); restore.click(); await flush();
+  assert.equal(s.box().value, 'Newer');
+  draft(s, '.thread-card', '');
+  s.window.cc.threadShow = async () => ({ ...s.ready, lead: { ...s.ready.lead, generation: 'changed' } });
+  restore.click();
+  for (let i = 0; i < 10; i++) await flush();
+  assert.equal(s.box().value, '');
+  assert.equal(s.appends.length, 0);
+});
+
+test('manual lead change waits out an unavailable read and rejects a conflicting live generation', async t => {
+  const s = await manualChange(t);
+  s.rows.splice(1, 1); s.inventory();
+  await s.tick(() => { throw Object.assign(new Error('timeout'), { code: 'thread_read_timeout' }); });
+  assert.equal(s.box(), null);
+  s.rows[1].session_generation = 'different'; s.inventory();
+  await s.tick(s.ready);
+  assert.equal(s.box(), null);
+  s.rows.splice(1, 1); s.inventory();
+  await s.tick(s.ready);
+  await eventually(s.box);
+  assert.match(s.shown()[0].textContent, /A new agent is now leading/);
+  assert.doesNotMatch(s.shown()[0].textContent, /fixture:b|generation-b/);
+  assert.equal(s.appends.length, 0);
+});
+
+test('manual lead change discards a ready reply after disconnect', async t => {
+  const s = await manualChange(t);
+  let resolve;
+  const late = new Promise(done => { resolve = done; });
+  await s.tick({ ...threadWire.show, lead: binding, lead_qualifies: false, append_target: null });
+  let requested = false;
+  const stopped = s.tick(() => { requested = true; return late; }, true);
+  await eventually(() => requested);
+  s.disconnect(); resolve(s.ready); await stopped;
+  assert.equal(s.$('.thread-card [data-next-message]'), null);
+  assert.equal(s.appends.length, 0);
+  assert.equal(s.calls.some(([name]) => name === 'send'), false);
+});
+
+test('manual lead change on reopen keeps the scoped draft and cancels a late restore when typing starts', async t => {
+  const s = await manualChange(t);
+  s.disconnect();
+  s.window.cc.threadShow = async () => s.ready;
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  const restore = await eventually(s.restore);
+  assert.equal(s.box().value, '');
+  let finish;
+  s.window.cc.threadShow = () => new Promise(resolve => { finish = resolve; });
+  restore.click();
+  await eventually(() => finish);
+  draft(s, '.thread-card', 'Keep my new words');
+  finish(s.ready);
+  for (let i = 0; i < 10; i++) await flush();
+  assert.equal(s.box().value, 'Keep my new words');
+  assert.equal(s.appends.length, 0);
+});

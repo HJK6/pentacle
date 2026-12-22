@@ -35,13 +35,24 @@ function createThreadChat({ namespace, store, cc }) {
   }
 
   // A receipt can constrain a fresh show, never grant access by itself.
-  // Missing or inconsistent native bindings may only show saved history.
+  // Keep the native receipt even when a different lead accepts ledger replies.
   async function resolve(id, reply) {
     const show = decodeThreadShow(reply, id);
     return store.transact(async tx => {
       const prior = await tx.get(bindingKey(id));
       if (!show) return { native: !!prior || !!reply?.chat, chat: null };
-      if (!Object.hasOwn(show, 'chat')) return { native: !!prior && show.state === 'open', chat: null };
+      if (!Object.hasOwn(show, 'chat')) {
+        const native = !!prior && show.state === 'open';
+        const lead = show.lead;
+        const route = (show.append_protocol === 'composite_v1' && same(lead, show.append_target))
+          || (show.append_protocol === 'composite_v2' && show.append_target === null);
+        if (native && route && show.canonical_thread_id === id && show.merged_into === null
+          && show.lead_qualifies === true && present(lead?.stream_id) && present(lead.generation)
+          && present(prior.stream_id) && present(prior.generation)
+          && prior.stream_id !== lead.stream_id && prior.generation !== lead.generation)
+          return { native: false, chat: null, change: { prior, lead } };
+        return { native, chat: null };
+      }
       const valid = show.state === 'open' && show.canonical_thread_id === id && show.merged_into === null
         && show.lead_qualifies === true && same(show.chat, show.lead)
         && (!prior || same(show.chat, prior));
