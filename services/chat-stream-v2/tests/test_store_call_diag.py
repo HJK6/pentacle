@@ -205,7 +205,8 @@ def test_hourly_line_group_totals(caplog):
 
 FEATURE_GROUPS = (
     "model_routing", "thread_ledger", "desk_heartbeat", "retro_guidance",
-    "mirror_lookup", "lane_lifecycle", "watch_wake", "window_schedule", "owed_items", "external_work",
+    "mirror_lookup", "lane_lifecycle", "watch_wake", "window_schedule", "owed_items",
+    "thread_promise_notices", "external_work",
     "front_desk_digest", "outbound_finisher", "voice_reconcile", "capacity_retry", "work_index_sweep",
     "nudge_history_tail", "nudge_states", "usage_provenance", "usage_accounting", "session_lineage", "composite_activity",
     "desk_child_transfer", "overdue_reminders", "work_projects", "commissioner_capacity", "question_guard",
@@ -245,6 +246,7 @@ def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wa
     writer.record("WorkIndexStoreMixin.reconcile_work_observations.locals.writer_barrier",
                   False, None, 0, 0, 0.125, "work_lanes_projection.WorkLanesProjection.tick")
     writer.record("DeskHeartbeat.ping.locals.accept", False, None, 0, 0, 0.125)
+    writer.record("thread_promise_notices.feature_write", False, None, 0, 0, 0.125)
     writer.record("DeskHeartbea.ping.locals.accept", False, None, 0, 0, 0.125, "desk_heartbeat.DeskHeartbea.ping")
     writer.record("Store.fetch_session.locals._op", False, None, 0, 0, 0.25, "queued_send_now.QueuedSendNow._tick")
     writer.record("Store.fetch_session.locals._op", False, None, 0, 0, 0.5, "server.ChatServer.hello")
@@ -256,6 +258,7 @@ def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wa
     assert line["feature_groups"]["work_index_sweep"] == {"calls": 1, "execution_ms": 125.0}
     assert line["feature_total"]["calls"] == 0
     assert line["feature_groups"]["desk_heartbeat"] == {"calls": 1, "execution_ms": 125.0}
+    assert line["feature_groups"]["thread_promise_notices"] == {"calls": 1, "execution_ms": 125.0}
     assert line["feature_ungrouped"] == {"calls": 2, "execution_ms": 375.0}
 
     feature = store_call_diag.StoreCallDiag(summary_label="store_read_top", flush_send=False, worker="feature")
