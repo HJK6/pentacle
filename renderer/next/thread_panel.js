@@ -1,5 +1,6 @@
 'use strict';
 const { threadRecordAppend, closedRevision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { createImageAttachments } = require('./image_attachments');
 const { mountThreads } = require('./threads');
 const { createFixtureReadAdapter } = require('./thread_read_session');
@@ -7,10 +8,15 @@ const { openThreadIndexedStore } = require('./thread_indexed_store');
 const { createThreadOutbox } = require('./thread_outbox');
 const { createThreadActions } = require('./thread_actions');
 const { mountThreadComposer } = require('./thread_composer');
-const { renderThreadHistory, withThreadSends } = require('./thread_history');
+const { renderThreadHistory, threadChatEntries, withThreadSends } = require('./thread_history');
 const { createThreadDraftQueue } = require('./thread_draft_queue');
 const { createThreadChat } = require('./thread_chat');
 const { threadOpeningView } = require('./thread_opening');
+
+// The web bridge deliberately collapses rejected scoped RPCs to
+// thread_unavailable. This includes denials whose daemon detail is private.
+const readDenied = value => ['thread_unavailable', 'thread_ledger_unauthorized', 'thread_not_found', 'thread_disabled']
+  .includes(value?.code ?? value?.error_code);
 
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
@@ -23,6 +29,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     store.close(); throw new Error('Threads unavailable');
   }
   let disposed = false, view, session, lastShow = null, selectedReady = Promise.resolve(), activeComposer = null;
+  let sends = new Map();
   let refreshTimer = null, refreshEpoch = 0;
   let selectionLead = null, selectionRecord = false, selectionObserved = false, selectionLocked = false, preparationTail = Promise.resolve();
   function acquirePreparation() {
@@ -74,11 +81,24 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       } catch (_) {} finally { scheduleRefresh(threadId, epoch); }
     }, 5000);
   }
+  function revokeHistory(threadId) {
+    stopRefresh(); selectionLocked = true; lastShow = null; sends = new Map();
+    boundary.select(null);
+    if (native) onBinding?.(threadId, null);
+    session.denySelection(threadId);
+  }
+  function loseScope() {
+    if (disposed || !boundary.current().scope) return;
+    stopRefresh(); selectionLocked = true; lastShow = null; sends = new Map();
+    boundary.invalidate();
+    session?.clear();
+    onScopeLost();
+  }
   async function checkScope(detached = false) {
     const value = await cc.threadScopeGet();
     if ((!detached && disposed) || !value || value.namespace !== namespace || value.connectionGeneration !== initial.connectionGeneration
       || (!detached && (boundary.current().scope !== namespace || boundary.current().connectionGeneration !== initial.connectionGeneration))) {
-      if (!disposed) { boundary.invalidate(); onScopeLost(); }
+      loseScope();
       throw new Error('Thread scope unavailable');
     }
   }
@@ -128,6 +148,16 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       }
       if (payload.type === 'thread_ledger.thread.show') {
         const selection = boundary.current(); const result = await cc.threadShow(namespace, payload.thread_id, 'composite_v2');
+        if (readDenied(result)) throw result;
+        const decoded = decodeThreadShow(result, payload.thread_id);
+        const now = boundary.current();
+        if (!disposed && selectionObserved && now.threadId === payload.thread_id
+          && now.selectionGeneration === selection.selectionGeneration
+          && ((result?.type === 'thread_ledger.thread.show.ok' && result.thread_id === payload.thread_id && result.state === 'unregistered')
+            || decoded?.merged_into || (decoded && decoded.canonical_thread_id !== payload.thread_id))) {
+          revokeHistory(payload.thread_id);
+          return result;
+        }
         const binding = await chat.resolve(payload.thread_id, result);
         const current = boundary.current();
         if (!disposed && current.threadId === payload.thread_id && current.selectionGeneration === selection.selectionGeneration) {
@@ -148,22 +178,26 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         }
         return result;
       }
-      if (payload.type === 'thread_ledger.timeline') return await cc.threadTimeline(namespace, payload.thread, payload.after_key || null);
+      if (payload.type === 'thread_ledger.timeline') {
+        const result = await cc.threadTimeline(namespace, payload.thread, payload.after_key || null);
+        if (readDenied(result)) throw result;
+        return result;
+      }
       throw new Error('Unsupported thread read');
     } catch (error) {
       const now = boundary.current();
       const superseded = started.threadId !== now.threadId || started.selectionGeneration !== now.selectionGeneration;
       if (!disposed && !superseded) {
-        if (native && payload.type === 'thread_ledger.thread.show') onBinding?.(payload.thread_id, null);
+        if (readDenied(error) && now.threadId && (payload.thread_id ?? payload.thread) === now.threadId)
+          revokeHistory(now.threadId);
         let currentScope = null;
         try { currentScope = await cc.threadScopeGet(); } catch (_) {}
-        if (!disposed && (!currentScope || currentScope.namespace !== namespace
-          || currentScope.connectionGeneration !== initial.connectionGeneration)) { boundary.invalidate(); onScopeLost(); }
+        if (!currentScope || currentScope.namespace !== namespace
+          || currentScope.connectionGeneration !== initial.connectionGeneration) loseScope();
       }
       throw error;
     }
   };
-  let sends = new Map();
   function refresh(state) {
     if (disposed || !view) return;
     if (!state.selected && boundary.current().threadId) { boundary.select(null); lastShow = null; }
@@ -178,7 +212,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       ...(state.error && !state.context ? { subtitle: '', lane: '', hue: 'neutral' } : {}),
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
-      history: withThreadSends(state.history, sends), historyError: !!state.error, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
+      history: withThreadSends(threadChatEntries(state.history), sends), historyError: !!state.error,
+      historyRevoked: state.denied, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }));
   }
   session = createFixtureReadAdapter({ request, onChange: refresh, getInventory });
@@ -254,7 +289,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     activeComposer = control; return control;
   }
   view = mountThreads(host, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
-      renderThreadHistory(node, entries, transcriptView);
+      renderThreadHistory(node, entries, transcriptView, { chat: true });
       images.hydrate(node);
     },
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },

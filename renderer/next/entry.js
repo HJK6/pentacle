@@ -820,16 +820,27 @@ async function showEarlier(element) {
   }
   paintTranscript(element, id);
 }
-function attachTranscriptScroll(transcript, resetWindow) {
+function attachTranscriptScroll(transcript, resetWindow, { counted = false } = {}) {
   const scroller = transcript.parentElement;
   const pane = paneFor(transcript);
   const bottom = pane.bottom = button('Scroll to bottom', '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v15m-6-6 6 6 6-6"/></svg>', 'next-scroll-bottom');
   bottom.hidden = true;
   scroller.parentElement.insertBefore(bottom, scroller.nextSibling);
+  const count = counted ? node('span', 'next-scroll-bottom-count', bottom) : null;
+  let unread = 0;
+  if (count) { count.hidden = true; count.setAttribute('aria-hidden', 'true'); }
+  function syncBottom() {
+    updateBottom(transcript);
+    if (!count) return;
+    if (scroller.clientHeight && atLatest(scroller)) unread = 0;
+    count.hidden = unread === 0;
+    count.textContent = unread || '';
+    bottom.setAttribute('aria-label', unread ? 'Scroll to bottom, ' + unread + ' unread' : 'Scroll to bottom');
+  }
   bottom.addEventListener('click', () => {
     pane.fillDone = true; pane.expanded = false; pane.holding = false; pane.rows = FIRST_ROWS; pane.pinned = true;
     resetWindow?.();
-    moveTo(scroller, pane, scroller.scrollHeight); updateBottom(transcript);
+    moveTo(scroller, pane, scroller.scrollHeight); unread = 0; syncBottom();
   });
   for (const type of ['wheel', 'touchstart']) scroller.addEventListener(type, () => { pane.fillDone = true; }, { passive: true });
   scroller.addEventListener('keydown', event => {
@@ -853,12 +864,12 @@ function attachTranscriptScroll(transcript, resetWindow) {
         paintTranscript(transcript, transcript.dataset.streamId, place);
       }
     }
-    updateBottom(transcript);
+    syncBottom();
   }, { passive: true });
   // Late pictures, a new width or a returning card change the height; a reader at the latest message stays there.
   // A row the reader just opened is theirs to read, so that growth does not move them.
   const observer = window.ResizeObserver && new ResizeObserver(() => {
-    updateBottom(transcript);
+    syncBottom();
     if (!pane.fillDone && !pane.fillPending) scheduleFill(transcript, transcript.dataset.streamId);
     if (!pane.pinned || pane.anchor || !scroller.clientHeight) return;
     if (Date.now() - pane.touched < 500) pane.pinned = atLatest(scroller);
@@ -869,7 +880,16 @@ function attachTranscriptScroll(transcript, resetWindow) {
   transcript.addEventListener('click', event => {
     if (event.target.closest('summary')) pane.touched = Date.now();
   });
-  return () => observer?.disconnect();
+  return {
+    atLatest: () => scroller.clientHeight ? atLatest(scroller) : pane.pinned,
+    sync(pinned, added, reset) {
+      pane.pinned = pinned;
+      pane.lastTop = scroller.scrollTop;
+      unread = reset ? 0 : unread + added;
+      syncBottom();
+    },
+    dispose() { observer?.disconnect(); bottom.remove(); },
+  };
 }
 function openPicture(transcript, thumbnail, source) {
   const picture = pictures.pictureFrom(transcript, thumbnail);

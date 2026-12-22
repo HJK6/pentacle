@@ -244,11 +244,22 @@ session agree on the stream and generation. A lead alone cannot open
 Chat. Saved history remains available if the bound session goes away.
 
 For existing threads without a native binding, the scoped transcript
-uses Chat's message display, upload indicator and Working row. Sending and
-Sent belong to a single bubble. Working tracks outstanding replies.
-Retry and discard apply only to an unsent request. The web outbox claims
+uses Chat's message display, upload indicator and Working row. Opening
+metadata stays in the ledger, and the conversation shows lead changes in
+plain language. Retained pages keep their ledger cursors, including pages
+made up of opening metadata. A reader above the latest messages keeps
+their place and sees the count of new messages on **Scroll to bottom**.
+Sending and Sent share one bubble when a single saved input matches the
+local request. Working tracks outstanding replies. Retry and discard apply
+only to an unsent request. The web outbox claims
 each draft revision in the same transaction that saves its request, so
 another tab cannot submit the same draft under a second ID.
+
+A background read timeout keeps a verified transcript in place. Scope
+changes and authenticated read refusals clear the transcript and composer.
+The web bridge reports scoped server failures as **Thread unavailable**,
+so this response also clears the view when the bridge cannot distinguish a
+server timeout from an authorization refusal.
 
 #### V1 follow-up
 

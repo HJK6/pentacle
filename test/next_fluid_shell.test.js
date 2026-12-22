@@ -1767,3 +1767,147 @@ test('a plain finished thread link reads the original outside browse, without op
   assert.ok(s.$('.stage .threads-detail'));
   assert.equal(s.$('.stage .threads-detail .next-chat-title').textContent, wire.show.title);
 });
+
+function useRealChatView(window) {
+  const { outputFiles: [view] } = require('esbuild').buildSync({
+    entryPoints: [require.resolve('../renderer/src/shared_transcript_view.ts')],
+    bundle: true, format: 'iife', globalName: 'fixtureChatView', platform: 'browser', write: false,
+  });
+  window.eval(view.text);
+  Object.assign(window.PentacleChatView, window.fixtureChatView);
+}
+
+for (const entry of ['ordinary Chat', 'finished thread link']) {
+  test(entry + ' shares copy and message presentation without opening a lead stream', async t => {
+    const wire = threadWire, copies = [], calls = [], linked = entry !== 'ordinary Chat';
+    const [answerWire, questionWire] = wire.timeline.entries;
+    const answer = 'Read [this receipt](https://fixture.invalid/receipt).';
+    const question = 'Is the receipt ready?';
+    const entries = [
+      { ...answerWire, opening_words: answer, text: answer, full_text: true },
+      { ...questionWire, opening_words: question, text: question, full_text: true },
+      { subject_kind: 'thread_event', entry_kind: 'thread_event', subject_stream: '', subject_id: '64',
+        happened_at: '2026-12-20T02:00:01Z', author: 'fixture:desk', detail: 'lead_set',
+        opening_words: 'fixture:a @ generation-a', source_missing: false, pointer: { sequence: 64 } },
+      { subject_kind: 'thread_event', entry_kind: 'thread_event', subject_stream: '', subject_id: '63',
+        happened_at: '2026-12-20T02:00:00Z', author: 'fixture:desk', detail: 'opened',
+        opening_words: wire.show.title, source_missing: false, pointer: { sequence: 63 } },
+    ];
+    const s = openShell(t, 1440, null, false, window => {
+      useRealChatView(window);
+      Object.defineProperty(window.navigator, 'clipboard', { value: { async writeText(text) { copies.push(text); } } });
+      window.PentacleChatStore.selectSessionDetail = id => ({ streamId: id, transcriptItems: [
+        { id: 'question', kind: 'USER', isUser: true, tone: 'user', displayRule: 'bubble:user', text: question },
+        { id: 'answer', kind: 'ASSIST_TEXT', tone: 'assistant', displayRule: 'bubble:assistant', text: answer },
+      ] });
+      if (linked) {
+        window.history.replaceState(null, '', '/next/?thread=' + wire.show.thread_id);
+        window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true };
+      }
+      window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+      Object.assign(window.cc, {
+        async threadHomeResolve() { throw new Error('thread_not_found'); },
+        async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+        async threadList() { return { ...wire.list, threads: [] }; },
+        async threadShow(scope, threadId) {
+          calls.push(['show', scope, threadId]);
+          return { ...wire.show, state: 'finished', closed_protocol: 'composite_v2', revision: 'fixture-revision' };
+        },
+        async threadTimeline(scope, threadId) {
+          calls.push(['timeline', scope, threadId]);
+          const last = entries.at(-1);
+          return { ...wire.timeline, entries, next_key: [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] };
+        },
+        async threadSpawn() { calls.push(['spawn']); },
+        async threadAppend() { calls.push(['append']); },
+      });
+    });
+    await flush();
+    if (!linked) s.choose('a');
+    const history = await eventually(() => {
+      const host = s.shown()[0]?.querySelector('.thread-inner');
+      return host?.querySelectorAll('.slot-chat-copy-btn').length === 2 && host;
+    });
+    assert.match(history.textContent, /Is the receipt ready\?/);
+    assert.doesNotMatch(history.textContent, /Existing|generation-a/);
+    assert.equal(history.querySelector('a').getAttribute('href'), 'https://fixture.invalid/receipt');
+    history.querySelector('.slot-chat-copy-btn').click(); await flush();
+    assert.deepEqual(copies, [question]);
+    await eventually(() => s.shown()[0].querySelector('[data-next-message]'));
+    if (linked) {
+      assert.ok(s.shown()[0].querySelector('[aria-label="Send destination"]'));
+      assert.equal(s.focused.some(ids => ids.includes('fixture:a')), false);
+      assert.deepEqual(calls, ['show', 'timeline'].map(type => [type, 'a'.repeat(64), wire.show.thread_id]));
+    } else {
+      assert.ok(s.focused.at(-1).includes('fixture:a'));
+      assert.deepEqual(calls, []);
+    }
+  });
+}
+
+test('lead-only thread counts new messages while reading and uses Chat’s scroll-to-bottom control', async t => {
+  const latest = n => ({ ...threadWire.timeline.entries[0], subject_id: 'answer-' + n,
+    happened_at: new Date(Date.UTC(2026, 11, 21, 0, 0, n)).toISOString(), full_text: true, text: 'New answer ' + n });
+  const initial = Array.from({ length: 20 }, (_, n) => latest(n)).reverse();
+  const metadata = { subject_kind: 'thread_event', entry_kind: 'thread_event', subject_stream: '', subject_id: 'older-opening',
+    happened_at: '2026-12-20T02:00:00Z', author: 'fixture:desk', detail: 'opened', opening_words: threadWire.show.title,
+    source_missing: false, pointer: { sequence: 1 } };
+  const notice = { ...metadata, subject_id: 'notice', detail: 'notice', opening_words: 'Scheduled notice',
+    happened_at: '2026-12-21T00:00:23.000Z' };
+  let entries = initial, nextPoll;
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    const set = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms) => {
+      if (ms === 5000) { nextPoll = fn; return 0; }
+      return set(fn, ms);
+    };
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadList() { return threadWire.list; },
+      async threadShow() { return threadWire.show; },
+      async threadTimeline(_scope, _id, after) {
+        const rows = !after ? entries : after[1] === metadata.subject_id ? [] : [metadata];
+        const last = rows.at(-1);
+        return { ...threadWire.timeline, entries: rows,
+          next_key: last ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+      },
+    });
+  });
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  const pane = await eventually(() => s.shown()[0]?.querySelector('.threads-history .slot-chat-copy-btn') && s.shown()[0]);
+  const history = pane.querySelector('.threads-history');
+  const jump = pane.querySelector('.next-scroll-bottom');
+  const rowCount = () => history.querySelectorAll('[data-transcript-key]').length;
+  Object.defineProperties(history, {
+    clientHeight: { value: 100 },
+    scrollHeight: { get: () => rowCount() * 30 },
+  });
+  const scrollTo = top => { history.scrollTop = top; history.dispatchEvent(new s.window.Event('scroll')); };
+  scrollTo(500);
+  assert.equal(jump.hidden, true);
+  scrollTo(90);
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom');
+  pane.querySelector('.threads-older').click(); await flush();
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom');
+  const afterOlder = history.scrollTop;
+  entries = [notice, latest(22), latest(21), ...initial];
+  await nextPoll();
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom, 2 unread');
+  assert.equal(afterOlder, 90);
+  assert.equal(history.scrollTop, 90);
+  assert.match(jump.textContent, /2/);
+  assert.match(history.textContent, /Scheduled notice/);
+  await nextPoll();
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom, 2 unread');
+  jump.click();
+  assert.equal(jump.hidden, true);
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom');
+  entries = [latest(24), ...entries];
+  await nextPoll();
+  assert.equal(history.scrollTop, history.scrollHeight - history.clientHeight);
+  assert.equal(jump.hidden, true);
+});

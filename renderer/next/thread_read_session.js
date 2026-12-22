@@ -4,10 +4,10 @@
 const { readThreadList, readThreadContext, readTimelinePage } = require('./threads_read_model');
 function createFixtureReadAdapter({ request, onChange = () => {}, getInventory = () => ({}) }) {
   if (typeof request !== 'function') throw new TypeError('fixture request required');
-  let listEpoch = 0, selectionEpoch = 0;
+  let listEpoch = 0, selectionEpoch = 0, refreshEpoch = 0;
   let list = [], selected = null, context = null, entries = [], nextKey = null;
   let initialPage = null;
-  let loading = false, error = '', started = false;
+  let loading = false, error = '', started = false, denied = false;
   const id = item => JSON.stringify(item.identity);
   const compare = (a, b) => {
     if (a.happenedAt !== b.happenedAt) return a.happenedAt > b.happenedAt ? -1 : 1;
@@ -16,30 +16,37 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     }
     return 0;
   };
-  function merge(rows) {
+  function merge(rows, arrived = false) {
     const byId = new Map(entries.map(row => [id(row), row]));
-    for (const row of rows) byId.set(id(row), row);
+    const oldest = entries.at(-1);
+    for (const row of rows) {
+      const key = id(row), previous = byId.get(key);
+      const newArrival = !previous && arrived && (!oldest || compare(row, oldest) < 0);
+      byId.set(key, previous?.arrived || newArrival ? { ...row, arrived: true } : row);
+    }
     entries = [...byId.values()].sort(compare);
   }
   function state() {
-    return { list: list.map(row => ({ ...row })), selected, context: context && { ...context },
+    return { list: list.map(row => ({ ...row })), selected, context: !denied && context ? { ...context } : null,
       history: entries.slice().reverse().map(row => ({ ...row, identity: row.identity.slice() })),
-      nextKey: nextKey && nextKey.slice(), loading, error, started };
+      nextKey: nextKey && nextKey.slice(), loading, error: denied ? 'Thread unavailable' : error, started, denied };
   }
   const notify = () => onChange(state());
   function clear() {
     listEpoch++; selectionEpoch++; list = []; selected = null; context = null;
-    entries = []; nextKey = null; loading = false; error = ''; started = false; notify();
+    entries = []; nextKey = null; initialPage = null; loading = false; error = ''; started = false; denied = false; notify();
   }
   function deselect() {
     selectionEpoch++; selected = null; context = null; entries = []; nextKey = null;
-    loading = false; error = ''; started = false; notify();
+    initialPage = null; loading = false; error = ''; started = false; denied = false; notify();
   }
-  function invalidateSelection() {
+  function invalidateSelection(retainSelection = false) {
     // Invalidate in-flight show and timeline requests without choosing a
     // replacement. A later selection must start with a fresh show.
-    selectionEpoch++; selected = null; context = null; entries = [];
-    nextKey = null; loading = false; started = false; error = 'Thread unavailable';
+    selectionEpoch++;
+    if (!retainSelection) selected = null;
+    context = null; entries = []; initialPage = null; nextKey = null;
+    loading = false; started = false; denied = retainSelection; error = 'Thread unavailable';
   }
   async function show(threadId) {
     const reply = await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true });
@@ -83,7 +90,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     }
   }
   async function loadPage(epoch) {
-    if (!selected || !context || loading || (started && nextKey === null)) return;
+    if (!selected || !context || denied || loading || (started && nextKey === null)) return;
     const threadId = selected, cursor = started ? nextKey.slice() : null;
     loading = true; error = ''; notify();
     try {
@@ -102,7 +109,8 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   async function select(threadId) {
     if (typeof threadId !== 'string' || !threadId) throw new TypeError('threadId required');
     const epoch = ++selectionEpoch;
-    selected = threadId; context = null; entries = []; nextKey = null; started = false; loading = false; error = ''; notify();
+    selected = threadId; context = null; entries = []; initialPage = null; nextKey = null;
+    started = false; loading = false; denied = false; error = ''; notify();
     try {
       const detail = await show(threadId);
       if (epoch !== selectionEpoch || selected !== threadId) return;
@@ -122,19 +130,20 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     } }
   }
   async function refreshLatest() {
-    if (!selected || !context) return;
-    const threadId = selected, epoch = selectionEpoch;
+    if (!selected || !context || denied) return;
+    const threadId = selected, epoch = selectionEpoch, ticket = ++refreshEpoch;
+    const current = () => epoch === selectionEpoch && selected === threadId && ticket === refreshEpoch;
     try {
       // An initial read and a refresh must establish one continuous window.
       if (initialPage) await initialPage;
-      if (epoch !== selectionEpoch || selected !== threadId) return;
+      if (!current()) return;
       // Publish only a complete bridge between the latest and loaded windows.
       const known = new Set(entries.map(id)), fresh = [], cursors = new Set();
       let cursor = null, firstPage = null;
       do {
         const reply = await request({ type: 'thread_ledger.timeline', thread: threadId, full: true,
           ...(cursor ? { after_key: cursor } : {}) });
-        if (epoch !== selectionEpoch || selected !== threadId) return;
+        if (!current()) return;
         const page = readTimelinePage(reply);
         if (!firstPage) firstPage = page;
         fresh.push(...page.entries);
@@ -143,12 +152,21 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
         if (cursors.has(token)) throw new Error('Timeline cursor did not advance');
         cursors.add(token); cursor = page.nextKey;
       } while (true);
-      merge(fresh);
+      merge(fresh, started);
       // A successful empty initial load has no older cursor to preserve.
       if (!started || !known.size) { nextKey = firstPage.nextKey; started = true; }
       error = ''; notify();
-    } catch (_) { if (epoch === selectionEpoch) { error = 'History unavailable'; notify(); } }
+    } catch (_) {
+      // Once a scoped page has been shown, a background failure leaves that
+      // window and its cursor alone. Explicit refusal invalidates the selection.
+      if (current() && !started) { error = 'History unavailable'; notify(); }
+    }
   }
-  return { loadList, select, deselect, loadOlder: () => loadPage(selectionEpoch), refreshLatest, clear, snapshot: state };
+  function denySelection(threadId) {
+    if (selected !== threadId) return;
+    invalidateSelection(true);
+    notify();
+  }
+  return { loadList, select, deselect, denySelection, loadOlder: () => loadPage(selectionEpoch), refreshLatest, clear, snapshot: state };
 }
 module.exports = { createFixtureReadAdapter };

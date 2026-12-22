@@ -251,7 +251,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
       options.beforeSend(); frames.push(frame);
       if (frame.type === 'thread_ledger.thread.list') return list;
       if (frame.type === 'thread_ledger.thread.show') return show(frame);
-      if (frame.type === 'thread_ledger.timeline') return timeline();
+      if (frame.type === 'thread_ledger.timeline') return timeline(frame);
       return { type: prefix + '.ok', thread_id: threadId, request_id: options.requestId,
         ...(frame.type === pendingV2 ? { pending: [], next_key: null } : {}), ...await reply(frame) };
     } } });
@@ -304,6 +304,162 @@ test('blank composer recovers the first message by ID after losing its thread ID
   assert.ok(restored.doc.querySelector('[aria-label="Open Existing"]'));
   assert.equal(restored.button('New thread'), undefined);
 });
+
+function timelinePage(entries) {
+  const last = entries.at(-1);
+  return { ...wire.timeline, entries, next_key: last
+    ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+}
+
+function threadEvent(detail, sequence, openingWords, happenedAt = '2026-12-20T02:00:00Z') {
+  return { subject_kind: 'thread_event', entry_kind: 'thread_event', subject_stream: '',
+    subject_id: String(sequence), happened_at: happenedAt, author: 'fixture:desk',
+    pointer: { thread_id: threadId, sequence, actor_generation: 'fixture-desk-generation' },
+    opening_words: openingWords, detail, source_missing: false };
+}
+
+test('Chat presentation applies to a newly opened lead-only thread and to older metadata-only pages', async t => {
+  const opening = threadEvent('opened', 63, wire.show.title);
+  const lead = threadEvent('lead_set', 64, 'fixture:lead @ fixture-original-generation', '2026-12-20T02:00:01Z');
+  const replaced = threadEvent('lead_set', 65, 'fixture:other @ fixture-other-generation replaces fixture:lead @ fixture-original-generation',
+    '2026-12-20T04:00:00Z');
+  const cleared = threadEvent('lead_cleared', 66, 'fixture:other @ fixture-other-generation', '2026-12-20T04:00:01Z');
+  const message = { ...wire.timeline.entries[0], text: 'Read [the receipt](https://fixture.invalid/receipt).',
+    full_text: true, opening_words: 'Preview' };
+  const literal = { ...wire.timeline.entries[1], detail: 'opened', full_text: true, text: wire.show.title };
+  const warning = { ...threadEvent('notice', 67, 'Original source notice', '2026-12-20T04:00:02Z'), source_missing: true };
+  let started = false, refreshed = false;
+  const list = { ...wire.list, threads: [], start_protocol: 'composite_v2' };
+  const page = await openFirstMessage(t, {
+    list, show: () => wire.show,
+    reply(frame) {
+      assert.equal(frame.type, startV2);
+      started = true;
+      list.threads = wire.list.threads;
+      return { state: 'saved', dispatch_id: 'first' };
+    },
+    timeline({ after_key: after }) {
+      if (after?.[1] === '63') return timelinePage([]);
+      if (after) return timelinePage([lead, opening]);
+      return timelinePage(refreshed ? [warning, cleared, replaced, message, literal] : [message, literal]);
+    },
+  });
+  await page.edit(wire.show.title);
+  page.button('Send').click();
+  await flush();
+  assert.equal(started, true);
+  const history = page.doc.querySelector('.thread-inner');
+  assert.ok(history);
+  const earlier = page.button('Show earlier messages');
+  const before = [...history.querySelectorAll('[data-transcript-key]')].map(row => row.dataset.transcriptKey);
+  earlier.click(); await flush();
+  assert.deepEqual([...history.querySelectorAll('[data-transcript-key]')].map(row => row.dataset.transcriptKey), before);
+  assert.equal(earlier.hidden, false);
+  earlier.click(); await flush();
+  assert.deepEqual(page.calls('thread_ledger.timeline').at(-1).after_key, timelinePage([opening]).next_key);
+  assert.equal(earlier.hidden, true);
+  refreshed = true; await page.refresh();
+  assert.match(history.textContent, /Thread lead changed/);
+  assert.match(history.textContent, /Thread lead removed/);
+  assert.match(history.textContent, /Original source notice/);
+  assert.match(history.textContent, /Source unavailable/);
+  assert.doesNotMatch(history.textContent, /fixture-(original|other)-generation/);
+  assert.equal(history.querySelectorAll('.slot-chat-copy-btn').length, 2);
+  assert.equal(history.querySelector('.slot-chat-user-bubble').textContent, wire.show.title);
+  assert.equal(history.querySelector('a').getAttribute('href'), 'https://fixture.invalid/receipt');
+  assert.ok(history.querySelector('[title="2026-12-20T04:00:00Z"]'));
+});
+
+test('a delayed record joins its saved bubble by request and retains its position through a timeout', async t => {
+  const timestamp = n => new Date(Date.UTC(2026, 11, 20, 3, 0, n)).toISOString();
+  const base = Array.from({ length: 12 }, (_, n) => ({
+    ...wire.timeline.entries[0], subject_id: 'base-' + n, happened_at: timestamp(n), full_text: true,
+    text: 'Answer ' + n,
+  })).reverse();
+  let entries = base, delayed, fail = false;
+  const page = await recordPanel(t, {
+    timeline() {
+      if (fail) throw Object.assign(new Error('fixture timeout'), { code: 'thread_read_timeout' });
+      return timelinePage(entries);
+    },
+    reply: frame => frame.type === appendV2 ? new Promise(resolve => { delayed = resolve; }) : {},
+  });
+  await page.send('One exact message'); await flush();
+  const [sent] = page.calls(appendV2);
+  assert.ok(sent && delayed);
+  const scroller = page.doc.querySelector('.threads-history'), history = scroller.querySelector('.thread-inner');
+  const bubble = () => history.querySelector('.slot-chat-row.is-user');
+  const pending = bubble(), key = pending.dataset.transcriptKey;
+  assert.match(pending.textContent, /Sending/);
+  const rowHeight = row => row.matches('.is-user') ? 240 : 30;
+  const rows = () => [...history.querySelectorAll('[data-transcript-key]')];
+  Object.defineProperties(scroller, {
+    clientHeight: { value: 100 },
+    scrollHeight: { get: () => rows().reduce((height, row) => height + rowHeight(row), 0) },
+  });
+  scroller.getBoundingClientRect = () => ({ top: 0, bottom: 100 });
+  const box = scroller.ownerDocument.defaultView.HTMLElement.prototype.getBoundingClientRect;
+  t.mock.method(scroller.ownerDocument.defaultView.HTMLElement.prototype, 'getBoundingClientRect', function () {
+    if (!history.contains(this) || !this.dataset.transcriptKey) return box.call(this);
+    const visible = rows(), height = rowHeight(this);
+    const top = visible.slice(0, visible.indexOf(this)).reduce((sum, row) => sum + rowHeight(row), 0) - scroller.scrollTop;
+    return { top, bottom: top + height, width: 300, height };
+  });
+  scroller.scrollTop = 390;
+  fail = true; await page.refresh();
+  const timedOut = { sameBubble: bubble() === pending, notice: /History unavailable|Retry/.test(history.textContent), top: scroller.scrollTop };
+  fail = false;
+  entries = [{ ...wire.timeline.entries[1], subject_id: 'ledger-id', request_id: sent.request_id,
+    happened_at: timestamp(13), full_text: true, text: sent.input },
+    { ...base[0], subject_id: 'live-answer', happened_at: timestamp(12), text: 'Another answer' }, ...base];
+  await page.refresh();
+  assert.equal(bubble().dataset.transcriptKey, key);
+  assert.deepEqual(timedOut, { sameBubble: true, notice: false, top: 390 });
+  assert.equal(bubble(), pending);
+  assert.match(bubble().textContent, /Sent/);
+  assert.equal(scroller.scrollTop, 420);
+  delayed({ state: 'saved', dispatch_id: 'same-record' }); await flush();
+  assert.equal(history.querySelectorAll('.slot-chat-row.is-user').length, 1);
+  assert.equal(bubble(), pending);
+  assert.equal(page.calls(appendV2).length, 1);
+});
+
+test('distinct saved subjects with the same request ID keep both messages and keys', async t => {
+  const request = 'shared-request-id';
+  const input = { ...wire.timeline.entries[1], subject_id: request, request_id: request, full_text: true };
+  const other = { ...input, subject_stream: 'thread:thr-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    happened_at: '2026-12-20T02:59:00Z', text: 'Earlier merged message' };
+  const page = await recordPanel(t, { timeline: () => timelinePage([{ ...input, text: request }, other]) });
+  const rows = [...page.doc.querySelectorAll('.thread-inner .slot-chat-row.is-user')];
+  assert.deepEqual(rows.map(row => row.querySelector('.slot-chat-user-bubble').textContent), [other.text, request]);
+  assert.equal(new Set(rows.map(row => row.dataset.transcriptKey)).size, 2);
+  assert.ok(rows.every(row => row.dataset.threadRequestId === request));
+  await page.refresh();
+  assert.deepEqual([...page.doc.querySelectorAll('.thread-inner .slot-chat-row.is-user')], rows);
+});
+
+for (const route of ['show', 'timeline']) {
+  test('authenticated ' + route + ' denial clears verified history and composer', async t => {
+    let denied = false;
+    const refuse = () => { throw Object.assign(new Error('Thread unavailable'), { code: 'thread_unavailable' }); };
+    const page = await recordPanel(t, {
+      show: () => denied && route === 'show' ? refuse() : noLead,
+      timeline: () => denied && route === 'timeline' ? refuse() : wire.timeline,
+    });
+    const row = page.doc.querySelector('.thread-inner [data-transcript-key]');
+    assert.ok(row);
+    assert.ok(page.input);
+    const selection = page.doc.defaultView.getSelection();
+    selection.selectAllChildren(row);
+    assert.equal(selection.isCollapsed, false);
+    denied = true;
+    if (route === 'show') await page.send('Preserve the draft without dispatch');
+    else await page.refresh();
+    assert.equal(page.doc.querySelector('.thread-inner [data-transcript-key]'), null);
+    assert.equal(page.doc.querySelector('[data-next-message]'), null);
+    assert.equal(page.calls(appendV2).length, 0);
+  });
+}
 
 test('Deferred sends once only when the current show advertises V2 admission', async t => {
   const page = await recordPanel(t, { show: () => ({ ...noLead, state: 'parked' }),
