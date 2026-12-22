@@ -1867,15 +1867,16 @@ test('mounted By lane reacts to inventory alone and retains opening draft, focus
   const { document } = dom.window, scope = { namespace: 'a'.repeat(64), connectionGeneration: '1' };
   const rows = [{ ...wire.list.threads[0], filing: { home_lane: 'a', color_key: 'gray' } },
     { ...wire.list.threads[1], filing: { home_lane: 'b', color_key: 'gray' } }];
-  let reads = 0, listener, removed = 0;
+  let reads = 0, listener, removed = 0, connectionEpoch = 1, scopeLost = 0;
   let current = { inventory: { lanes: [{ lane_id: 'a', title: 'Same' }, { lane_id: 'b', title: 'Same' }] }, inventoryCurrent: true };
-  const cc = { threadScopeGet: async () => scope, threadList: async () => {
+  const cc = { threadScopeGet: async () => scope, webConnectionState: () => ({ open: true, epoch: connectionEpoch }), threadList: async () => {
     reads++; return { ...wire.list, threads: rows, start_protocol: 'composite_v2' };
   } };
   const panel = await mountThreadPanel(document.querySelector('#host'), {
     cc, env: dom.window, boundary: createThreadShellBoundary({ readScope: async () => scope }),
     openStore: async () => storeFixture(), transcriptView: { renderTranscriptTimelineHtml: () => '' },
     getInventory: () => current, subscribeInventory(fn) { listener = fn; return () => { removed++; }; },
+    onScopeLost() { scopeLost++; },
   });
   t.after(async () => { await panel.destroy(); dom.window.close(); });
   const headings = () => [...document.querySelectorAll('.threads-group')].map(n => n.textContent);
@@ -1895,6 +1896,12 @@ test('mounted By lane reacts to inventory alone and retains opening draft, focus
   assert.deepEqual(headings(), ['Lane unavailable', 'Lane unavailable']);
   assert.equal(document.querySelectorAll('.threads-row').length, 2);
   assert.equal(reads, 1);
+  connectionEpoch = 2;
+  current = { ...current, inventoryCurrent: true }; listener();
+  assert.equal(scopeLost, 1);
+  assert.deepEqual(headings(), []);
+  assert.equal(document.querySelectorAll('.threads-row').length, 0);
+  assert.equal(reads, 1);
   await panel.destroy();
   assert.equal(removed, 1);
   const after = document.querySelector('#host').innerHTML;
@@ -1902,15 +1909,14 @@ test('mounted By lane reacts to inventory alone and retains opening draft, focus
   assert.equal(document.querySelector('#host').innerHTML, after);
 });
 
-test('mounted native refresh accepts current detail without extra show or send authority', async t => {
+function observeThreadPanel(onState) {
   // Observe the existing adapter callback without adding a display or test hook to production.
   const adapterModule = require('../renderer/next/thread_read_session');
   const create = adapterModule.createFixtureReadAdapter;
   const panelPath = require.resolve('../renderer/next/thread_panel');
   const savedModule = require.cache[panelPath];
-  let snapshot;
   adapterModule.createFixtureReadAdapter = options => create({ ...options, onChange(state) {
-    snapshot = state; options.onChange(state);
+    onState(state); options.onChange(state);
   } });
   let mount;
   try {
@@ -1920,6 +1926,12 @@ test('mounted native refresh accepts current detail without extra show or send a
     require.cache[panelPath] = savedModule;
     adapterModule.createFixtureReadAdapter = create;
   }
+  return mount;
+}
+
+test('mounted native refresh accepts current detail without extra show or send authority', async t => {
+  let snapshot;
+  const mount = observeThreadPanel(state => { snapshot = state; });
   let show = { ...wire.show, lead: originalChat, chat: originalChat, append_target: null,
     waiting_for_operator: ['q-one'], revision: 'first' };
   const page = await recordPanel(t, { mount, show: () => show });
@@ -1938,4 +1950,26 @@ test('mounted native refresh accepts current detail without extra show or send a
   await page.refresh();
   assert.equal(snapshot.context.detailFacts, null);
   assert.equal(page.calls('thread_ledger.thread.show').length, 3);
+});
+
+test('mounted ledger refresh expires details while retaining draft, cursor and send control', async t => {
+  let snapshot;
+  const mount = observeThreadPanel(state => { snapshot = state; });
+  const page = await recordPanel(t, { mount, show: () => ({ ...wire.show, waiting_for_operator: ['q-one'] }) });
+  assert.deepEqual(snapshot.context.detailFacts.linkedOpenQuestionIds, ['q-one']);
+  assert.ok(page.input);
+  const cursor = snapshot.nextKey;
+  page.input.value = 'Keep this draft';
+  page.input.dispatchEvent(new page.doc.defaultView.Event('input', { bubbles: true }));
+  await flush();
+  const send = page.button('Send'), wasDisabled = send.disabled;
+  await page.refresh();
+  assert.equal(snapshot.context.detailFacts, null);
+  assert.deepEqual(snapshot.nextKey, cursor);
+  assert.equal(page.doc.querySelector('[data-next-message]'), page.input);
+  assert.equal(page.input.value, 'Keep this draft');
+  assert.equal(page.button('Send').disabled, wasDisabled);
+  assert.equal(page.calls('thread_ledger.thread.show').length, 1);
+  assert.equal(page.calls('thread_ledger.timeline').length, 2);
+  assert.equal(page.frames.filter(f => /thread\.append\.v[12]$/.test(f.type)).length, 0);
 });
