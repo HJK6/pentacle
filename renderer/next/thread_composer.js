@@ -7,7 +7,7 @@ const { mountWorkingRow, formatElapsed } = require('./chat_status');
 const { mountComposer } = require('./composer');
 
 async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, makeIntent, getShow, isCurrent, isCurrentRead = isCurrent,
-  closedRevision, destinations = [],
+  leadChange, closedRevision, destinations = [],
   cc, mediaEnabled = false, recordEnabled = false, pendingEnabled = false, onSends = () => {}, onSaved = () => {}, onReply = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView }) {
   if (!thread?.id || !outbox || !draftQueue || !actions || typeof makeIntent !== 'function' || typeof getShow !== 'function'
       || typeof isCurrent !== 'function' || typeof isCurrentRead !== 'function' || typeof acquirePreparation !== 'function') throw new TypeError('Thread composer dependencies required');
@@ -201,7 +201,9 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   if (outbox.records && pendingEnabled) {
     recordHost.setAttribute('aria-live', 'polite');
     host.append(recordHost);
-    records = createThreadRecordRecovery({ host: recordHost, threadId: thread.id, records: outbox.records, actions, getShow,
+    // Allow status checks after a manual reassignment, never background replay.
+    records = createThreadRecordRecovery({ host: recordHost, threadId: thread.id, records: outbox.records, actions,
+      getShow: leadChange ? undefined : getShow,
       readable, writable: () => recordEnabled && usable() && !sending, retry: retryRecord, onSends, onWorking, onReply,
       resume: intent => {
         if (!usable() || sending || input.value || composer.snapshot().attachmentCount) return;
@@ -210,9 +212,39 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
       } });
     void records.refresh().catch(() => {});
   }
+  let notice, restore, restoring = false;
+  const transition = leadChange?.();
+  if (transition) {
+    notice = host.ownerDocument.createElement('div'); notice.className = 'thread-recovery';
+    const row = host.ownerDocument.createElement('div'); row.className = 'thread-recovery-card';
+    row.textContent = transition.name + ' is now leading this thread.';
+    notice.append(row); host.append(notice);
+    if (transition.text) {
+      restore = host.ownerDocument.createElement('button'); restore.type = 'button';
+      restore.textContent = 'Restore draft'; row.append(restore);
+      restore.onclick = async () => {
+        if (restoring || restore.disabled || !usable() || sending || input.value) return;
+        const version = draftVersion;
+        restoring = true; restore.disabled = true;
+        let release;
+        try {
+          release = await acquirePreparation();
+          await getShow(thread.id);
+          if (!usable() || sending || input.value || composer.snapshot().attachmentCount || version !== draftVersion
+            || leadChange()?.text !== transition.text) return;
+          composer.setText(transition.text); changed(); restore.remove(); input.focus();
+        } catch (_) {
+          if (readable()) { intentError = 'Could not restore draft. Reopen the thread.'; announce(); }
+        } finally { restoring = false; release?.(); if (readable()) update(); }
+      };
+    }
+  }
   host.append(composer.element);
   renderRecovery(restored, true);
   const update = () => { send.disabled = !usable() || sending || attemptedVersion === draftVersion || storageFailed || (!input.value.trim() && !composer.snapshot().attachmentCount && !resumedIntent?.attachments) || !!(route && !route.value);
+    if (notice && !usable()) notice.remove();
+    else if (notice && !notice.parentNode) host.insertBefore(notice, composer.element);
+    if (restore) restore.disabled = restoring || !usable() || sending || !!input.value || !!composer.snapshot().attachmentCount;
     if (route) route.disabled = sending;
     saveAgain.hidden = !storageFailed; saveAgain.disabled = !readable(); };
   const saveCurrent = () => {
@@ -312,8 +344,23 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
     input.removeEventListener('input', changed);
     saveAgain.removeEventListener('click', saveCurrent);
     await composer.dispose(); await pending.catch(() => {});
-    status.remove(); saveAgain.remove(); recovery.remove(); recordHost.remove(); }, flush: () => pending,
+    notice?.remove(); status.remove(); saveAgain.remove(); recovery.remove(); recordHost.remove(); }, flush: () => pending,
   async refreshStatuses() {
+    if (leadChange && readable()) {
+      // A poll shares the action queue so it cannot supersede an explicit
+      // Restore or Send read, or restore a grant after a newer refusal.
+      let release;
+      try {
+        release = await acquirePreparation();
+        if (readable()) await getShow(thread.id);
+      } catch (_) {
+        // The panel retired write authority. Keep the readable draft in place.
+      } finally {
+        release?.();
+        if (readable()) update();
+      }
+    }
+    if (!readable()) return;
     await records?.refresh().catch(() => {});
     for (const check of [...statusChecks.values()]) { if (!readable()) return; await check(); }
   } };

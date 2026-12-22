@@ -322,6 +322,25 @@ function revokeThreadPicture(control, id) {
   if (state.layout.dash === currentPicture.id) state.layout = pictures.leavePicture(state.layout, innerWidth);
   syncLayout();
 }
+// A stream-keyed draft alone cannot identify the thread or agent generation
+// that owned the edit. Mark only keystrokes in the verified native thread.
+const threadEdits = new WeakMap();
+stage.addEventListener('input', event => {
+  const seat = threadSeat(), stream = threadStream();
+  if (!seat || !threadContext?.chat || cards[seat].id !== stream || !event.target.matches('[data-next-message]')
+    || !cards[seat].element.contains(event.target)) return;
+  const draft = drafts.get(stream);
+  if (draft) threadEdits.set(draft, { id: threadContext.id, generation: threadContext.chat.generation, version: draft.version });
+});
+function leadChange(id, { prior, lead }) {
+  const current = sessions().find(row => row.stream_id === lead.stream_id);
+  if (current && (current.session_generation !== lead.generation || isClosed(current) || current.closed_at)) return null;
+  const name = current && visibleChats().some(row => row.stream_id === lead.stream_id)
+    && (current.display_name || current.title);
+  const draft = drafts.get(prior.stream_id), edit = threadEdits.get(draft);
+  const text = edit?.id === id && edit.generation === prior.generation && edit.version === draft.version ? draft.text : '';
+  return { name: name && name !== lead.stream_id ? name : 'A new agent', text };
+}
 function bindThread(control, id, chat, receipts) {
   if (control !== activeThread || id !== threadContext?.id) return;
   const prior = threadContext.receipts;
@@ -967,7 +986,7 @@ function renderPopover() {
     popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
       initialThreadId: ordinaryThreadLink, transcriptView: view, env: window, onClose: closeThread, onReady: anchorPopover,
-      onNavigate: navigateThread, onBinding: bindThread, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
+      onNavigate: navigateThread, onBinding: bindThread, leadChange, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
     });
     return;

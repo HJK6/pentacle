@@ -243,6 +243,20 @@ through Chat after the start receipt, contextual `show.chat` and live
 session agree on the stream and generation. A lead alone cannot open
 Chat. Saved history remains available if the bound session goes away.
 
+For a thread created through the Chat picker, the bound front desk can
+set a different live lead after the original session is confirmed closed.
+That decision enables the ordinary thread composer. The original Chat
+registration stays with its first generation. The daemon starts no agent
+and forwards no old input. An interrupted operator request with a verified
+receipt stays in the original history as unanswered until a reply is proven.
+
+Use a fresh contextual show. With legacy writes enabled, `composite_v1`
+names the new lead in `append_target`. Send that exact pair as
+`expected_lead`. With `composite_v2`, the target is null. A fresh request
+is saved to the thread and the lead receives a reference to read and
+answer. Losing the verified assignment or restoring the old session
+revokes the composer. Earlier authorized history remains readable.
+
 For existing threads without a native binding, the scoped transcript
 uses Chat's message display, upload indicator and Working row. Opening
 metadata stays in the ledger, and the conversation shows lead changes in

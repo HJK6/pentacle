@@ -55,10 +55,10 @@ def _response(record):
     return {"state": state, "dispatch_id": record["route_id"]}
 
 
-def _sources(conn, ledger, identity, *, allow_home=False):
+def _sources(conn, ledger, identity, *, allow_home=False, history=False):
     return native._public_sources(conn, ledger, identity,
                                   getattr(ledger, "public_append_standing_checker", None),
-                                  allow_home=allow_home)
+                                  allow_home=allow_home, history=history)
 
 
 def _ready(conn, ledger):
@@ -160,7 +160,7 @@ class Destination(ThreadSource):
         shown = registry._show(conn, self.composite, self.identity)
         if native._eligible_lead(conn, self.ledger, shown) != self.expected:
             raise ValueError("thread_public_append_stale_lead")
-        if reservation(conn, key) or tags.receipt_rows(conn, key, self.expected["stream_id"]).fetchone():
+        if reservation(conn, key) or native.existing_receipt(conn, self.identity, key, self.expected["stream_id"]):
             raise ValueError(CONFLICT)
         if self.retry_of:
             original = route(conn, self.retry_of)

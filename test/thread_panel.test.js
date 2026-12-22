@@ -1797,3 +1797,66 @@ test('a replaced check-in read cannot resurrect a delayed, closed or revoked rec
   assert.equal(host.textContent, '');
   markers.clear(); window.close();
 });
+
+const originalChat = { stream_id: 'fixture:alex', generation: 'first' };
+const newRecordLead = { ...wire.show, append_protocol: 'composite_v2', pending_protocol: 'composite_v2', append_target: null };
+async function priorChatStore(t) {
+  const page = await recordPanel(t, { show: () => ({ ...wire.show, lead: originalChat, chat: originalChat, append_target: null }) });
+  assert.equal(page.input, null);
+  await page.close();
+  return page.store;
+}
+for (const show of [wire.show, newRecordLead]) {
+  test('manual lead change reopens a cached profile and sends once via ' + show.append_protocol, async t => {
+    const store = await priorChatStore(t);
+    const page = await recordPanel(t, { store, show: () => show, reply: frame => ({
+      state: frame.type === appendV2 ? 'saved' : 'admitted', dispatch_id: 'route' }) });
+    assert.ok(page.input);
+    const appends = () => page.frames.filter(f => /thread\.append\.v[12]$/.test(f.type));
+    assert.equal(appends().length, 0);
+    await page.send('One message for the new lead');
+    assert.equal(appends().length, 1);
+    assert.equal(appends()[0].input, 'One message for the new lead');
+    assert.deepEqual(appends()[0].expected_lead, show.append_target ?? undefined);
+  });
+}
+
+test('manual lead change refuses an unverified route and never adopts a different native Chat', async t => {
+  const store = await priorChatStore(t);
+  for (const change of [{ append_target: null, append_protocol: 'composite_v1' }, { lead_qualifies: false },
+    { lead: originalChat }, { lead: { ...originalChat, generation: 'changed' } }, { chat: null },
+    { chat: wire.show.lead }, { merged_into: 'other' }, { canonical_thread_id: 'other' },
+    { append_target: originalChat }, { append_protocol: 'composite_v1', append_target: originalChat }]) {
+    const page = await recordPanel(t, { store, show: () => ({ ...newRecordLead, ...change }) });
+    assert.equal(page.input, null, JSON.stringify(change));
+    await page.close();
+  }
+});
+
+test('manual lead change checks the exact record destination again before sending', async t => {
+  const store = await priorChatStore(t);
+  for (const read of [() => { throw new Error('timeout'); }, () => ({ ...newRecordLead, lead: originalChat }),
+    () => ({ ...newRecordLead, lead: { ...newRecordLead.lead, generation: 'changed' } })]) {
+    let fresh = true;
+    const page = await recordPanel(t, { store, show: () => fresh ? newRecordLead : read() });
+    assert.ok(page.input); fresh = false;
+    await page.send('Keep this draft');
+    assert.equal(page.calls(appendV2).length, 0);
+    assert.equal(page.input.value, 'Keep this draft');
+    await page.close();
+  }
+});
+
+test('manual lead change polls an unresolved record without automatically dispatching it again', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const store = await priorChatStore(t);
+  const page = await recordPanel(t, { store, show: () => newRecordLead, reply(frame) {
+    if (frame.type === lookupV2) return { original_request_id: frame.original_request_id, state: 'unknown' };
+    if (frame.type === appendV2) throw new Error('no acknowledgment');
+  } });
+  await page.send('Only by explicit choice');
+  await page.refresh(); now += 60000; await page.refresh();
+  assert.equal(page.calls(lookupV2).length, 2);
+  assert.equal(page.calls(appendV2).length, 1);
+});

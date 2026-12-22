@@ -247,14 +247,17 @@ def _source_scope(conn, ledger, identity):
     return sources, missing
 
 
-def ordinary_sources(conn, ledger, identity, *, allow_home=False):
+def ordinary_sources(conn, ledger, identity, *, allow_home=False, history=False):
     """Require an immutable positive origin for every linked thread source."""
     sources, missing = _source_scope(conn, ledger, identity)
     for source, key, opening in missing:
+        from thread_chat import manual_source
         from thread_home import reviewed_open
         from thread_start import proven
         reviewed_home = allow_home and reviewed_open(conn, ledger.composite_stream, source, opening)
-        if not reviewed_home and not proven(conn, ledger, source, key, opening):
+        if (not reviewed_home and not proven(conn, ledger, source, key, opening)
+                and not (len(sources) == 1 and source == identity
+                         and manual_source(conn, ledger.composite_stream, identity, history=history))):
             raise ValueError("thread_public_append_unauthorized")
     return sources
 
@@ -344,12 +347,12 @@ def _definitely_not_started(conn, reservation, receipts, *, composite_route=None
         return False
 
 
-def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False):
+def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False, history=False):
     if not allow_home:
         from thread_home import require_ordinary
 
         require_ordinary(conn, identity)
-    sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home)
+    sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home, history=history)
     if not allow_home:
         require_ordinary(conn, *sources)
     return _nonstanding_sources(conn, sources, is_standing)
@@ -410,6 +413,12 @@ def append_target(conn, ledger, current, auth):
         return None
 
 
+def existing_receipt(conn, identity, key, stream):
+    old = conn.execute("""SELECT subject_stream FROM v2_thread_filing_state
+        WHERE source='plus_change' AND subject_id=?""", (identity,)).fetchone()
+    return tags.receipt_rows(conn, key, stream).fetchone() or (old and tags.receipt_rows(conn, key, old[0]).fetchone())
+
+
 def reserve(conn, ledger, args, auth, *, is_standing=None, dispatch=None):
     """Reserve the immutable target and payload in the caller's transaction."""
     actor = thread_direct.operator(auth)
@@ -459,7 +468,7 @@ def reserve(conn, ledger, args, auth, *, is_standing=None, dispatch=None):
             or boundary.prior_failure_uncertain(conn, lead["stream_id"], lead["generation"])):
         raise ValueError("thread_receiver_pending")
     expected = (identity, actor, lead["stream_id"], lead["generation"], digest)
-    if tags.receipt_rows(conn, key, lead["stream_id"]).fetchone() is not None:
+    if existing_receipt(conn, identity, key, lead["stream_id"]):
         raise ValueError("thread_public_append_request_conflict")
     conn.execute("""INSERT INTO v2_thread_public_appends
         (request_id,thread_id,operator,lead_stream_id,lead_generation,input_digest) VALUES (?,?,?,?,?,?)""", (key, *expected))
@@ -482,10 +491,97 @@ def _matches_reservation(row, reservation):
 
 
 def timeline_operator(conn, ledger, identity, auth):
-    """Only the original operator may resume a public append on another client."""
+    """Validate the operator and the full source scope independently of current write access."""
     actor = thread_direct.operator(auth)
-    _public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
+    _public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None), history=True)
     return actor
+
+
+def _plus_history_source(conn, chat, birth):
+    """Only the original generation contributes history. A newer seat can only veto the read."""
+    from thread_chat import _closed, manual_source
+
+    if old := _closed(conn, chat):
+        return old if old["created_at"] == birth else None
+    # The desk change witnessed affirmative death before the original session row was replaced.
+    # Generation history records database times in ms. The exact session birth is on the claim.
+    if not manual_source(conn, None, chat["thread_id"], history=True):
+        return None
+    return conn.execute("""SELECT s.role,s.provider FROM v2_session_generation_history original
+        JOIN v2_session_generations g USING(host,session_name)
+        JOIN v2_session_generation_history latest
+          ON latest.host=g.host AND latest.session_name=g.session_name AND latest.generation=g.generation
+        JOIN sessions s ON s.host=g.host AND s.session_name=g.session_name
+        WHERE original.host=? AND original.session_name=? AND original.generation=?
+          AND original.provider IN ('claude','codex') AND original.closed_at IS NOT NULL
+          AND julianday(?)<=julianday(original.closed_at)
+          AND original.created_at<=original.closed_at AND original.closed_at<=latest.created_at
+          AND latest.generation<>original.generation AND latest.provider=s.provider
+          AND (s.status='open')=(latest.closed_at IS NULL) AND s.visibility IN ('default','visible')""",
+        (*chat["stream_id"].split(":", 1), chat["generation"], birth)).fetchone()
+
+
+def _plus_body(conn, identity, operator, row):
+    """Read only the original Plus operator's filed claim or its proven native turn."""
+    from receipt_proof import bound_input_proof
+    from store import _send_lifecycle_marker, _send_metadata
+    from store_work_lanes import _binding_streams_conn, _is_composite, _protected
+    from thread_chat import _plus
+    from thread_filing import find_reply
+
+    stream, key = row["subject_stream"], row["subject_id"]
+    chat = _plus(conn, identity)
+    if (not chat or chat["stream_id"] != stream or chat["actor"] != operator
+            or row["source_missing"] or stream in _binding_streams_conn(conn, None)):
+        return None
+    reply = row["subject_kind"] == "direct_reply"
+    if reply:
+        event = tags.bound_event(conn, row["pointer"]["event_id"])
+        if not event or event["stream_id"] != stream:
+            return None
+        prior = boundary._neighbors(conn, event, before=True)
+        if not prior or prior[0].get("kind") != "USER":
+            return None
+        key = prior[0].get("request_id")
+
+    # Require the automatic filing on this thread, including the input behind a reply.
+    message = conn.execute("""SELECT e.pointer_json,e.detail FROM v2_thread_entries e
+        JOIN v2_thread_tags t USING(subject_kind,subject_stream,subject_id)
+        WHERE e.subject_kind='direct_message' AND e.subject_stream=? AND e.subject_id=?
+        AND t.target_kind='thread' AND t.target_id=? AND t.origin='default' AND t.retired_at IS NULL
+        AND e.source_missing=0""", (stream, key, identity)).fetchone()
+    if not message or tags.live_tags(conn, ("direct_message", stream, key)) != [("thread", identity)]:
+        return None
+    rows = tags.receipt_rows(conn, key, stream)
+    claim = next(rows, None)
+    if (not claim or claim["state"] != "accepted" or claim["delivery"] != "accepted" or claim["actor_trusted"] != 1
+            or claim["actor_stream_id"] != operator or not claim["receipt_id"]):
+        return None
+    birth, generation = _send_lifecycle_marker(_send_metadata(claim) or {}) or (None, None)
+    if (generation != chat["generation"] or not birth
+            or (reply and event["session_created_at"] != birth)
+            or not (source := _plus_history_source(conn, chat, birth))
+            or _protected(dict(source)) or _is_composite(dict(source))):
+        return None
+    # The first landing is canonical. Interrupted filings point to the claim even after a late receipt.
+    receipt = claim if message["detail"] == "unanswered" else next((r for r in rows if tags.direct_receipt(r)), None)
+    pointer = json.loads(message["pointer_json"])
+    if (not receipt or receipt["actor_stream_id"] != operator or receipt["receipt_id"] != claim["receipt_id"]
+            or receipt["display_text"] != claim["display_text"] or type(pointer["receipt_rowid"]) is not int
+            or pointer != {"request_id": key, "receipt_rowid": receipt["receipt_rowid"]}):
+        return None
+    if receipt is not claim:
+        proof = json.loads(receipt["meta_json"])["_input_proof"]
+        if (proof["proof_generation"], proof["proof_session_created_at"]) != (generation, birth):
+            return None
+    if not reply:
+        return receipt["display_text"]
+    if (not receipt["submission_confirmed"] or prior[0].get("receipt_id") != receipt["receipt_id"]
+            or not bound_input_proof(receipt, birth, generation)):
+        return None
+    answer = find_reply(conn, stream, [receipt], receipt["created_at"], archived=tags.archived_event_table(conn))
+    if answer and answer.pointer == row["pointer"]:
+        return answer.text
 
 
 def timeline_body(conn, identity, operator, row):
@@ -498,7 +594,7 @@ def timeline_body(conn, identity, operator, row):
             WHERE request_id=? AND lead_stream_id=? AND thread_id=? AND operator=?""",
             (key, stream, identity, operator)).fetchone()
         if reservation is None:
-            return None
+            return _plus_body(conn, identity, operator, row)
         for receipt in tags.receipt_rows(conn, key, stream):
             if (receipt["submission_confirmed"] == 1 and tags.direct_receipt(receipt)
                     and _matches_reservation(receipt, reservation)):
@@ -510,7 +606,7 @@ def timeline_body(conn, identity, operator, row):
         if not conn.execute("""SELECT 1 FROM v2_thread_public_appends
                 WHERE reply_event_id=? AND reply_stream_id=? AND lead_stream_id=?
                 AND thread_id=? AND operator=?""", (event_id, stream, stream, identity, operator)).fetchone():
-            return None
+            return _plus_body(conn, identity, operator, row)
         event = tags.bound_event(conn, event_id)
         if (event is not None and event["stream_id"] == stream
                 and event["session_created_at"] == row["pointer"].get("session_created_at")):

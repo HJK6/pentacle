@@ -385,7 +385,7 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
                     row["request_id"] = ref[0]
             stream = row["subject_stream"]
             if stream not in checked and row.get("request_id") and thread_record.authorize_subject(
-                    conn, ledger, ("operator_message", stream, row["request_id"]), role, auth):
+                    conn, ledger, ("operator_message", stream, row["request_id"]), role, auth, history=True):
                 checked.add(stream)
         if full:
             _read_full_text(conn, row, identity, public_operator)
@@ -1216,6 +1216,8 @@ class ThreadLedger:
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
                     thread_record.guard_merge(conn, self, identity, args["survivor_id"])
+                if action == "thread.lead.set" and role == "desk" and lead != result.get("lead"):
+                    thread_chat.record_manual_change(conn, result, lead)
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,
                                                             result["thread_id"], actor, generation)
