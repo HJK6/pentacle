@@ -110,3 +110,82 @@ def test_picker_does_not_bind_starting_or_failed_agents(tmp_path, monkeypatch):
                 assert not h.tmux.inputs
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("timing", [
+    "continuous", "detached", "before-registration", "during-gap", "after-return", "retry",
+])
+def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(tmp_path, monkeypatch, timing):
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B
+    from test_thread_answer import seat
+    from test_thread_brief import LANE
+    from test_thread_record import opened, rpc
+
+    async def journey(h):
+        _, filing = await prepare(h)
+        await enable(h)
+        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
+
+        def place_lane(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_lanes SET stream_id=? WHERE lane_id=?",
+                             (h.ledger.composite_stream, LANE))
+
+        await h.store.submit(place_lane)
+        desk = seat(h, SEAT_A)
+        identity = await opened(h)
+        binding = dict(stream_id=SEAT_B, generation=h.gen[SEAT_B])
+        await native_event(h, SEAT_B, "Prior response", "assistant", "prior-final")
+        prior = await h.store.fetch_session_event_tail(SEAT_B, limit=10)
+        assert len(prior) == 1
+        await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+
+        async def register():
+            await rpc(h, "thread.file", desk, thread_id=identity, home_lane=LANE,
+                      expected_filing=0, register_chat=binding)
+
+        if timing != "before-registration":
+            await register()
+        async with clients(h, tmp_path) as devices:
+            for _, device in devices:
+                async with operator(h, device) as client:
+                    show = await client.rpc("thread_ledger.thread.show", thread_id=identity,
+                                            include_context=True, append_protocol="composite_v2")
+                    assert show["lead"] == binding
+                    if timing == "before-registration":
+                        assert "chat" not in show
+                    else:
+                        assert show["chat"] == binding
+                        assert show["filing"]["home_lane"] == LANE
+                    assert h.inputs_at(SEAT_B) == 0
+                    assert await h.store.fetch_session_event_tail(SEAT_B, limit=10) == prior
+                    page = await client.rpc("thread_ledger.timeline", thread=identity, full=True)
+                    assert not any(row["subject_kind"].startswith("direct_") for row in page["entries"])
+            if timing in {"detached", "during-gap", "after-return"}:
+                await rpc(h, "thread.lead.clear", desk, thread_id=identity)
+            if timing == "after-return":
+                await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+            async with operator(h, devices[1][1]) as client:
+                install_transcript(h, monkeypatch)
+                sent = await client.rpc("send", to_stream_id=SEAT_B, request_id="registered-input",
+                                        optimistic_id="registered-input", text="New input")
+                assert sent["submission_confirmed"] and h.inputs_at(SEAT_B) == 1
+                await native_event(h, SEAT_B, "New response", "assistant", "new-final")
+                # Delay filing across a registration or reassignment of the very same generation.
+                if timing in {"before-registration", "retry"}:
+                    await register()
+                if timing == "during-gap":
+                    await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+                original = await h.store.fetch_session_event_tail(SEAT_B, limit=10)
+                await filing.tick()
+                assert await h.store.fetch_session_event_tail(SEAT_B, limit=10) == original
+                if timing != "detached":
+                    await close_lead(h, binding)
+                stale = await client.rpc("thread_ledger.thread.show", thread_id=identity, include_context=True)
+                assert "chat" not in stale and not stale["lead_qualifies"]
+                page = await client.rpc("thread_ledger.timeline", thread=identity, full=True)
+                assert sorted(row["subject_kind"] for row in page["entries"]
+                              if row["subject_kind"].startswith("direct_")) == (
+                                  ["direct_message", "direct_reply"] if timing in {"continuous", "after-return", "retry"} else [])
+
+    _run(tmp_path, journey, front_desk=True)

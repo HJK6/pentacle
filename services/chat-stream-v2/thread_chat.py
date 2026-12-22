@@ -3,13 +3,16 @@ import asyncio
 import hashlib
 
 from store_lifecycle_authority import front_desk_spec
+from store_work_lanes import _validate_chat_pointer_conn
 import thread_direct
 import thread_leads
 import thread_record
 import thread_registry as registry
 import thread_start
+import thread_tags as tags
 
 SPAWN = "thread.spawn"
+DESK_CHAT = "desk-chat-"
 CHOICES = {"host", "provider", "model", "effort", "catalog_version", "resolution_source"}
 
 
@@ -20,13 +23,71 @@ def initialize(conn):
         UNIQUE(stream_id, generation))""")
 
 
+def _visible_lead(conn, parent, identity, binding):
+    if not binding or binding != thread_leads.current_lead(conn, identity):
+        return False
+    sid, generation = binding["stream_id"], binding["generation"]
+    try:
+        # Reuse Chat's visibility, generation and protected-seat checks.
+        _validate_chat_pointer_conn(conn, parent, binding, None)
+    except ValueError:
+        return False
+    return (not thread_direct.membership(conn, sid)
+            and not thread_leads.handoff_in_flight(conn, sid, generation)
+            and thread_leads.seat_active(conn, sid, generation)
+            and thread_leads.lead_may_read(conn, sid, generation, identity))
+
+
+def register_existing(conn, item, binding):
+    """Only the desk's explicit initial filing may register an existing Chat."""
+    identity = item["thread_id"]
+    if not _visible_lead(conn, item["stream_id"], identity, binding):
+        raise ValueError("thread_chat_unavailable")
+    key = DESK_CHAT + identity
+    sid, generation = binding["stream_id"], binding["generation"]
+    prior = conn.execute("""SELECT thread_id,spawn_key,stream_id,generation FROM v2_thread_chats
+        WHERE thread_id=? OR (stream_id=? AND generation=?)""", (identity, sid, generation)).fetchall()
+    if prior:
+        if len(prior) != 1 or tuple(prior[0]) != (identity, key, sid, generation):
+            raise ValueError("thread_chat_unavailable")
+        return
+    conn.execute("INSERT INTO v2_thread_chats VALUES (?,?,?,?)", (identity, key, sid, generation))
+    # Start after all prior receipts, even those the asynchronous filer has not read.
+    # An exact registration retry returns above and leaves this position unchanged.
+    conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
+        VALUES ('desk_chat_started',?,?,?)""", (sid, identity, tags.send_receipt_high_water(conn)))
+
+
+def receipt_target(conn, stream, generation, *, request_id=None):
+    """A retained desk registration must never collect a former lead's new messages."""
+    row = conn.execute("""SELECT c.thread_id,c.spawn_key,t.stream_id FROM v2_thread_chats c
+        JOIN v2_threads t USING(thread_id) WHERE c.stream_id=? AND c.generation=?""",
+        (stream, generation)).fetchone()
+    if not row:
+        return None
+    if row["spawn_key"].startswith(DESK_CHAT):
+        binding = {"stream_id": stream, "generation": generation}
+        if not _visible_lead(conn, row["stream_id"], row["thread_id"], binding):
+            return None
+        if request_id is not None:
+            start = conn.execute("""SELECT position FROM v2_thread_filing_state
+                WHERE source='desk_chat_started' AND subject_stream=? AND subject_id=?""",
+                (stream, row["thread_id"])).fetchone()
+            # Use the first receipt, including archived claims. A later landing
+            # cannot move an older input into the current assignment.
+            first = tags.receipt_rows(conn, request_id, stream).fetchone()
+            if not start or not first or first["receipt_rowid"] <= start[0]:
+                return None
+    return row["thread_id"]
+
+
 def advertise(conn, item):
-    """Only sessions created by this picker can use the native Chat surface."""
-    row = conn.execute("SELECT stream_id,generation FROM v2_thread_chats WHERE thread_id=?",
-                       (item["thread_id"],)).fetchone()
-    if (row and item["state"] == "open" and not item.get("merged_into")
-            and item["lead_qualifies"] and item["lead"] == dict(row)):
-        item["chat"] = dict(row)
+    """Only the registered generation can open the native Chat surface."""
+    if item["state"] != "open" or item.get("merged_into") or not item["lead_qualifies"]:
+        return
+    lead = item["lead"]
+    if receipt_target(conn, lead["stream_id"], lead["generation"]) == item["thread_id"]:
+        item["chat"] = dict(lead)
 
 
 async def spawn(ledger, args, auth):

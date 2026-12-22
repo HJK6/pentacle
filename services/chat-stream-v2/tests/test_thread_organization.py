@@ -243,3 +243,78 @@ def test_initial_filing_retry_cannot_acknowledge_a_later_revision(tmp_path):
         shown = await command(h, "show", tid, include_context=True)
         assert shown["filing"]["sequence"] == moved["sequence"] and shown["filing"]["home_lane"] == SECOND
     run(tmp_path, body)
+
+
+@pytest.mark.parametrize("already_filed", [False, True])
+def test_desk_registers_only_requested_live_chat_on_initial_filing(tmp_path, already_filed):
+    from test_thread_leads import seat, binding, close
+    from test_thread_record import rpc, enable
+
+    async def body(h):
+        await configure(h)
+        await enable(h)
+        await h.store.submit(lanes)
+        desk, agent = auth(h), await seat(h)
+        tid = (await command(h, "open", caller=desk, title="Existing Chat"))["thread_id"]
+        await command(h, "lead.set", tid, caller=desk, stream=agent["stream_id"])
+        request = dict(thread_id=tid, home_lane=LANE, expected_filing=0)
+        if already_filed:
+            prior = await rpc(h, "thread.file", desk, **request)
+        before = await command(h, "show", tid, include_context=True)
+        assert "chat" not in before and before["lead"] == binding(agent)
+        request["register_chat"] = binding(agent)
+        result = await rpc(h, "thread.file", desk, **request)
+        shown = await command(h, "show", tid, include_context=True)
+        assert shown.get("chat") == shown["lead"] == binding(agent)
+        assert shown["filing"]["sequence"] == result["sequence"]
+        if already_filed:
+            assert result["sequence"] == prior["sequence"]
+        assert (await rpc(h, "thread.file", desk, **request)) == result
+        assert await h.store.submit(lambda conn: conn.execute(
+            "SELECT count(*) FROM v2_thread_chats WHERE thread_id=?", (tid,)).fetchone()[0]) == 1
+        assert "chat" not in await command(h, "show", tid, caller=agent, include_context=True)
+        await close(h, agent)
+        assert "chat" not in await command(h, "show", tid, include_context=True)
+
+    run(tmp_path, body)
+
+
+def test_desk_chat_registration_refuses_mismatch_and_rolls_back_lane(tmp_path):
+    from sessions import VerbError
+    from test_thread_leads import seat, binding
+    from test_thread_record import rpc, enable
+
+    async def body(h):
+        await configure(h)
+        await enable(h)
+        await h.store.submit(lanes)
+        desk, agent = auth(h), await seat(h)
+        tid = (await command(h, "open", caller=desk, title="Not registered"))["thread_id"]
+        await command(h, "lead.set", tid, caller=desk, stream=agent["stream_id"])
+        request = dict(thread_id=tid, home_lane=LANE, expected_filing=0)
+        for invalid in (None, True, {}, binding(agent) | {"generation": "stale"},
+                        binding(agent) | {"stream_id": ROOT}):
+            with pytest.raises(VerbError, match="thread_chat_unavailable"):
+                await rpc(h, "thread.file", desk, register_chat=invalid, **request)
+        with pytest.raises(VerbError, match="thread_filing_invalid"):
+            await rpc(h, "thread.file", desk, register_chat=binding(agent),
+                      **(request | {"home_lane": "wl-missing"}))
+        await enable_evolution(h)
+        with pytest.raises(VerbError, match="thread_evolution_disabled"):
+            await rpc(h, "thread.file", OPERATOR, register_chat=binding(agent), **request)
+        with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
+            await rpc(h, "thread.file", agent, register_chat=binding(agent), **request)
+
+        def hide(conn):
+            with conn:
+                conn.execute("UPDATE sessions SET visibility='hidden' WHERE host=? AND session_name=?",
+                             agent["stream_id"].split(":"))
+
+        await h.store.submit(hide)
+        with pytest.raises(VerbError, match="thread_chat_unavailable"):
+            await rpc(h, "thread.file", desk, register_chat=binding(agent), **request)
+        shown = await command(h, "show", tid, include_context=True)
+        assert "chat" not in shown and shown["filing"]["sequence"] == 0
+        assert not await h.store.submit(lambda conn: conn.execute("SELECT 1 FROM v2_thread_chats").fetchone())
+
+    run(tmp_path, body)

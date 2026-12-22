@@ -423,6 +423,23 @@ after any later filing is stale, even if the lane matches. This path excludes
 private threads and the protected assistant home. Adding links or a goal,
 moving the thread and clearing the lane require evolution writes.
 
+To open an existing visible Chat from an ordinary thread on request, the
+current desk opens the thread and assigns the existing seat with
+`thread.lead.set`. Check the exact stream and generation against the
+qualifying lead in `thread.show`. Include that pair as
+`register_chat: {stream_id, generation}` in `thread_ledger.thread.file` with
+the home lane and `expected_filing: 0`. The same request works on an exact
+retry of the first placement. Check the lane and unchanged lead, then use
+an authorized operator's contextual `thread.show` to verify `chat`.
+
+Ordinary filing alone leaves Chat unregistered. Registration starts no
+agent, sends no input and does not copy prior messages. A conflicting
+registration or stale, hidden, private or transferring lead cannot register.
+Only sends that start after registration under the current assignment file
+to this thread. Restoring the same lead excludes sends from the gap, even
+if processing was delayed. Retrying the registration keeps the original
+receipt position. Previously filed history stays readable.
+
 A question tag can reference an existing `input_id`, `prior_question_id`
 and `change_id` on the same thread through its `context` object.
 For a private question, use the input key from the attempt delivered to

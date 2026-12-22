@@ -145,7 +145,7 @@ def file_thread(conn, ledger, args, actor, generation, *, role):
     registry.require_enabled(conn)
     stream = ledger.composite_stream
     identity = args.get("thread_id")
-    initial_only = tags.setting(conn, tags.EVOLUTION) != "on"
+    initial_only = "register_chat" in args or tags.setting(conn, tags.EVOLUTION) != "on"
     if initial_only:
         # A zero sequence can only create the first filing or replay that placement.
         if (role != "desk" or tags.setting(conn, tags.APPEND_V2) != "on"
@@ -184,6 +184,10 @@ def file_thread(conn, ledger, args, actor, generation, *, role):
                WHERE thread_id=? AND operation='filed' AND sequence<? LIMIT 1""",
             (identity, prior["sequence"])).fetchone():
         raise ValueError("thread_filing_stale")
+    if "register_chat" in args:
+        # Filing and registration commit together, including an exact retry of a prior placement.
+        import thread_chat
+        thread_chat.register_existing(conn, current, args["register_chat"])
     if (home, linked, goal, generation is None) == (
             prior["home_lane"], prior["linked_lanes"], prior["goal"], prior["operator_override"]):
         return prior
