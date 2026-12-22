@@ -105,14 +105,18 @@ async def with_desk_home(ledger, msg, auth):
     return {**msg, "thread_id": home} if home else msg
 
 
-async def admit(ledger, origin, auth, publisher, *, kind, key, question_key=None):
+async def admit(ledger, origin, auth, publisher, *, kind, key, question_key=None, plain_question=False):
     """Run inside the producer lifecycle lock shared with lead.set/clear."""
     if not ledger or not ledger.available or auth.get("token_verified") is not True:
         raise ValueError(DENIED)
 
     def check(conn):
         registry.require_enabled(conn)
-        if tags.setting(conn, tags.ASSET_WRITES) != "on":
+        # After cutover a text question needs a thread, even with reports disabled.
+        # Keep the same publisher, assignment and protected-home checks below.
+        if tags.setting(conn, tags.ASSET_WRITES) != "on" and not (
+                kind == "question" and plain_question and tags.setting(conn, tags.LEGACY_CUTOFF) == "on"
+                and tags.setting(conn, tags.APPEND_V2) == "on"):
             raise ValueError("thread_assets_disabled")
         role, actor, generation = ledger._authorize(conn, "thread.show", auth)
         if actor != publisher:

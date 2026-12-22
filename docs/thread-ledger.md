@@ -161,7 +161,11 @@ Both send a top-level `thread_id`. The daemon verifies the assignment
 and keeps the author even if a different lead later handles the answer
 or feedback. If the question acknowledgment is lost, use
 `agent-orch prompt status "$question_id"`. Never recreate it in chat.
-The setting `thread.assets.writes` defaults to off. After cutoff, the current desk
+The setting `thread.assets.writes` defaults to off. With legacy cutoff and
+V2 append both on, ordinary text questions (including text-only decision
+cards) can use these same authorized threads while assets stay off. Reports,
+report review cards, designs and cards with images still require asset writes.
+After cutoff, the current desk
 uses the protected home for its questions, reports and controls. Omit
 `--thread-id` to use that existing home or give its exact ID. A missing
 home or different destination refuses the write. Other authors must name

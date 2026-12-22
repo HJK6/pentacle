@@ -1273,7 +1273,8 @@ class Notify:
                                       question_id=str(msg.get("question_id") or ""))
         except ValueError as exc:
             if str(exc) == "thread_writer_upgrade_required":
-                return self._prompt_error(request_id, str(exc))
+                return self._prompt_error(request_id, str(exc), message=(
+                    "Use --thread-id for the thread you lead or ask through the desk."))
             return self._prompt_error(request_id, "prompt_invalid", message=str(exc))
         except NotificationStoreError as exc:
             return self._prompt_error(request_id, "notification_store_error", message=str(exc))
@@ -1399,10 +1400,13 @@ class Notify:
             report = _card_report(envelope)
             if report and msg["thread_id"] == "new":
                 raise ValueError("report_thread_mismatch")
+            card = envelope.get("card") or {}
+            plain_question = (not report and "design" not in card
+                              and not collect_blobs(card, envelope["options"]))
             frozen["origin_thread_id"], _, _ = await thread_assets.admit(
                 self.thread_ledger, msg["thread_id"], auth, producer,
                 kind="report" if report else "question", key=report["asset_id"] if report else question_id,
-                question_key=question_id)
+                question_key=question_id, plain_question=plain_question)
         if goal_question:
             async with self._goal_question_input:
                 if not await self._is_bound_front_desk(auth):
