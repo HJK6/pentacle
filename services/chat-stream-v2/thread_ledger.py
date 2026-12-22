@@ -42,6 +42,7 @@ import thread_delivery_resolver as resolver
 import thread_composite
 import thread_record
 import thread_start
+import thread_chat
 import thread_answer
 import thread_subscription
 import thread_source_events as source_events
@@ -52,11 +53,11 @@ import thread_work
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS
-           | {thread_work.PREVIEW, thread_record.APPEND, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.ANSWER,
+           | {thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.ANSWER,
                "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES
-          | {thread_record.APPEND, thread_start.START, thread_answer.ANSWER,
+          | {thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.ANSWER,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
@@ -841,6 +842,7 @@ class ThreadLedger:
                 thread_registry.initialize(conn)
                 thread_direct.initialize(conn)
                 thread_record.initialize(conn)
+                thread_chat.initialize(conn)
                 thread_public_append.initialize(conn)
                 organization.initialize(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
@@ -947,7 +949,7 @@ class ThreadLedger:
 
     def wire_handlers(self):
         handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
-        for action in ("thread.list", thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
+        for action in ("thread.list", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
                        *thread_home.READS):
             handlers["thread_ledger." + action] = self._handle_operator_record
         return handlers
@@ -999,6 +1001,8 @@ class ThreadLedger:
             raise ValueError("thread_ledger_unavailable")
         if action in thread_direct.ACTIONS:
             return await thread_direct.request(self, action, args, auth)
+        if action == thread_chat.SPAWN:
+            return await thread_chat.spawn(self, args, auth)
         if action == thread_start.START:
             return await thread_start.admit(self, args, auth)
         if action == thread_record.APPEND:
@@ -1134,6 +1138,7 @@ class ThreadLedger:
                     overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,
                                                      self.questions_path)
                     if role == "operator" and thread_start.available(conn, self, auth):
+                        overview["chat_spawn"] = True
                         overview["start_protocol"] = thread_record.PROTOCOL
                         overview["media_protocol"] = thread_record.MEDIA_PROTOCOL
                     return overview
@@ -1180,6 +1185,7 @@ class ThreadLedger:
                             continue
                         item["filing"] = organization.filing(conn, item["thread_id"])
                         if role == "operator" and action == "thread.show":
+                            thread_chat.advertise(conn, item)
                             item["append_protocol"] = "composite_v1"
                             item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
                             if args.get("append_protocol") == thread_record.PROTOCOL:

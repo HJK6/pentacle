@@ -174,6 +174,22 @@ agent-orch asset publish --asset-id "$asset_id" --type report --title "Findings"
 
 Retry with the original question or asset ID.
 
+### Open an empty agent chat
+
+On an authenticated overview with `chat_spawn: true`, the phone’s plus
+button opens the Chat picker. Send `thread_ledger.thread.spawn` with
+`request_id`, `host`, `provider`, `model`, `effort`, `catalog_version`,
+`resolution_source` and optional `account`. The selection launches an agent
+without sending any input. Retry an uncertain result with the same request
+ID and selection.
+
+A ready reply contains `thread_id` and `chat` with `stream_id` and
+`generation`. Reopen through the thread list and contextual `thread.show`.
+Mount Chat only while the returned binding matches the live session.
+The first user message follows the ordinary Chat path. Filing uses the
+generation recorded on the confirmed input to associate it and its reply
+with the thread.
+
 ### Start and settle a V2 request
 
 The wire actions below use the `thread_ledger.` prefix. On an authorized
