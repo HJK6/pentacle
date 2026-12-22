@@ -491,10 +491,68 @@ def _matches_reservation(row, reservation):
 
 
 def timeline_operator(conn, ledger, identity, auth):
-    """Only the original operator may resume a public append on another client."""
+    """Validate the operator and the full source scope independently of current write access."""
     actor = thread_direct.operator(auth)
-    _public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None))
+    _public_sources(conn, ledger, identity, getattr(ledger, "public_append_standing_checker", None), history=True)
     return actor
+
+
+def _plus_body(conn, identity, operator, row):
+    """Read only the original Plus operator's filed claim or its proven native turn."""
+    from receipt_proof import bound_input_proof
+    from store_work_lanes import _binding_streams_conn, _is_composite, _protected
+    from thread_chat import _closed, _plus
+    from thread_filing import find_reply
+
+    stream, key = row["subject_stream"], row["subject_id"]
+    chat = _plus(conn, identity)
+    if (not chat or chat["stream_id"] != stream or chat["actor"] != operator
+            or row["source_missing"] or not (old := _closed(conn, chat))
+            or _protected(dict(old)) or _is_composite(dict(old)) or stream in _binding_streams_conn(conn, None)):
+        return None
+    reply = row["subject_kind"] == "direct_reply"
+    if reply:
+        event = tags.bound_event(conn, row["pointer"]["event_id"])
+        if not event or event["stream_id"] != stream or event["session_created_at"] != old["created_at"]:
+            return None
+        prior = boundary._neighbors(conn, event, before=True)
+        if not prior or prior[0].get("kind") != "USER":
+            return None
+        key = prior[0].get("request_id")
+
+    # Require the automatic filing on this thread, including the input behind a reply.
+    message = conn.execute("""SELECT e.pointer_json,e.detail FROM v2_thread_entries e
+        JOIN v2_thread_tags t USING(subject_kind,subject_stream,subject_id)
+        WHERE e.subject_kind='direct_message' AND e.subject_stream=? AND e.subject_id=?
+        AND t.target_kind='thread' AND t.target_id=? AND t.origin='default' AND t.retired_at IS NULL
+        AND e.source_missing=0""", (stream, key, identity)).fetchone()
+    if not message or tags.live_tags(conn, ("direct_message", stream, key)) != [("thread", identity)]:
+        return None
+    rows = tags.receipt_rows(conn, key, stream)
+    claim = next(rows, None)
+    if (not claim or claim["state"] != "accepted" or claim["delivery"] != "accepted" or claim["actor_trusted"] != 1
+            or claim["actor_stream_id"] != operator or not claim["receipt_id"]
+            or json.loads(claim["meta_json"])["_send_lifecycle"] != [old["created_at"], chat["generation"]]):
+        return None
+    # The first landing is canonical. Interrupted filings point to the claim even after a late receipt.
+    receipt = claim if message["detail"] == "unanswered" else next((r for r in rows if tags.direct_receipt(r)), None)
+    pointer = json.loads(message["pointer_json"])
+    if (not receipt or receipt["actor_stream_id"] != operator or receipt["receipt_id"] != claim["receipt_id"]
+            or receipt["display_text"] != claim["display_text"] or type(pointer["receipt_rowid"]) is not int
+            or pointer != {"request_id": key, "receipt_rowid": receipt["receipt_rowid"]}):
+        return None
+    if receipt is not claim:
+        proof = json.loads(receipt["meta_json"])["_input_proof"]
+        if (proof["proof_generation"], proof["proof_session_created_at"]) != (chat["generation"], old["created_at"]):
+            return None
+    if not reply:
+        return receipt["display_text"]
+    if (not receipt["submission_confirmed"] or prior[0].get("receipt_id") != receipt["receipt_id"]
+            or not bound_input_proof(receipt, old["created_at"], chat["generation"])):
+        return None
+    answer = find_reply(conn, stream, [receipt], receipt["created_at"], archived=tags.archived_event_table(conn))
+    if answer and answer.pointer == row["pointer"]:
+        return answer.text
 
 
 def timeline_body(conn, identity, operator, row):
@@ -507,7 +565,7 @@ def timeline_body(conn, identity, operator, row):
             WHERE request_id=? AND lead_stream_id=? AND thread_id=? AND operator=?""",
             (key, stream, identity, operator)).fetchone()
         if reservation is None:
-            return None
+            return _plus_body(conn, identity, operator, row)
         for receipt in tags.receipt_rows(conn, key, stream):
             if (receipt["submission_confirmed"] == 1 and tags.direct_receipt(receipt)
                     and _matches_reservation(receipt, reservation)):
@@ -519,7 +577,7 @@ def timeline_body(conn, identity, operator, row):
         if not conn.execute("""SELECT 1 FROM v2_thread_public_appends
                 WHERE reply_event_id=? AND reply_stream_id=? AND lead_stream_id=?
                 AND thread_id=? AND operator=?""", (event_id, stream, stream, identity, operator)).fetchone():
-            return None
+            return _plus_body(conn, identity, operator, row)
         event = tags.bound_event(conn, event_id)
         if (event is not None and event["stream_id"] == stream
                 and event["session_created_at"] == row["pointer"].get("session_created_at")):

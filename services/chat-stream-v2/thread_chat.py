@@ -46,7 +46,7 @@ def visible_seat(conn, parent, binding):
 
 def _plus(conn, identity):
     # Plus is the operator's atomic open + initial lead, never a desk registration.
-    return conn.execute("""SELECT c.*, o.sequence, o.created_at FROM v2_thread_chats c
+    return conn.execute("""SELECT c.*, o.sequence, o.created_at, o.actor FROM v2_thread_chats c
         JOIN v2_thread_events o ON o.thread_id=c.thread_id AND o.operation='opened'
         JOIN v2_thread_events a ON a.thread_id=c.thread_id AND a.sequence=o.sequence+1
         JOIN v2_thread_lead_events l ON l.sequence=a.sequence

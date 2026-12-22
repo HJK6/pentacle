@@ -11,7 +11,7 @@ from store import Store
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_thread_direct import close_lead
 from test_thread_overlap import restart
-from test_thread_record import rpc
+from test_thread_record import opened, rpc
 from test_thread_registry import command
 from test_thread_spawn import (SPAWN, SpawnCtl, _native_machine, _TokenTmux, choice, clients, enable,
                                install_transcript, native_event, operator, prepare)
@@ -19,6 +19,54 @@ from test_thread_work_notice import drain, notices
 from thread_reply_duty import return_due
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+
+
+FIRST = "Opening line.\n\n" + "A longer question " * 13 + "END-FIRST"
+REPLY = "Original answer.\n\n" + "A longer answer " * 13 + "END-ANSWER"
+OUTSTANDING = "Keep this exact first line.\n\n" + "middle phrase " * 15 + "Critical last line."
+
+
+def full_native(page, sid, key, text):
+    row, = [r for r in page["entries"] if r["subject_stream"] == sid and r["subject_id"] == key]
+    assert row["opening_words"] == " ".join(text.split())[:160]
+    assert row.get("text") == text and row["full_text"] is True
+    assert text in page["text"]
+
+
+def previews(page):
+    assert any(r["subject_kind"].startswith("direct_") for r in page["entries"]), page
+    assert not any(r.get("full_text") for r in page["entries"] if r["subject_kind"].startswith("direct_"))
+    assert not any(end in json.dumps(page) for end in ("END-FIRST", "END-ANSWER", "Critical last line."))
+
+
+async def deny_unverified(h, client, tid, sid, answer, case):
+    if case == "moved":
+        other = await opened(h, "Unrelated thread")
+        for subject in ("direct_message:first", f"direct_reply:{answer}"):
+            await rpc(h, "tag.remove", subject=subject, stream=sid, tag="thread:" + tid)
+            await rpc(h, "tag.add", subject=subject, stream=sid, tag="thread:" + other)
+        previews(await client.rpc("thread_ledger.timeline", thread=other, full=True))
+        return
+    if case == "hidden":
+        await h.store.update_session(*sid.split(":"), visibility="hidden")
+    else:
+        def corrupt(conn):
+            with conn:
+                if case == "generation":
+                    conn.execute("UPDATE v2_session_generations SET generation='unrelated' WHERE host=? AND session_name=?",
+                                 sid.split(":"))
+                elif case == "pointer":
+                    # Another real receipt for this very request is still the wrong pointer.
+                    claim = tags.receipt_rows(conn, "first", sid).fetchone()
+                    conn.execute("""UPDATE v2_thread_entries SET pointer_json=json_set(pointer_json,'$.receipt_rowid',?)
+                        WHERE subject_kind='direct_message' AND subject_stream=? AND subject_id='first'""",
+                        (claim["receipt_rowid"], sid))
+                elif case == "reply-pointer":
+                    conn.execute("""UPDATE v2_thread_entries SET pointer_json=json_set(pointer_json,'$.session_created_at','other')
+                        WHERE subject_kind='direct_reply' AND subject_stream=?""", (sid,))
+        await h.store.submit(corrupt)
+    options = {"kind": "direct_reply"} if case == "reply-pointer" else {}
+    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True, **options))
 
 
 class Pane(_TokenTmux):
@@ -95,7 +143,8 @@ async def send_and_answer(h, client, tid, lead, filing, args):
 @pytest.mark.parametrize("case", [
     "confirmed", "live", "unknown", "closed", "operator", "before", "claimed", "landed",
     "revived", "lost-b", "stale-b", "detached", "late", "offline-b", "other-origin",
-    "archive", "archived-first", "legacy", "old-key",
+    "protected", "unlinked", "moved", "hidden", "generation", "pointer", "reply-pointer",
+    "archive", "archived-first", "legacy", "old-key", "denied", "native-answer",
 ])
 def test_manual_plus(tmp_path, monkeypatch, case):
     monkeypatch.chdir(tmp_path)
@@ -115,10 +164,11 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             install_transcript(h, monkeypatch)
 
             async def send(key):
-                return await client.rpc("send", to_stream_id=sid, request_id=key, optimistic_id=key, text=key)
+                return await client.rpc("send", to_stream_id=sid, request_id=key, optimistic_id=key,
+                                        text=OUTSTANDING if key == "unanswered" else FIRST)
 
             assert (await send("first"))["submission_confirmed"]
-            await native_event(h, sid, "First response", "assistant", "response")
+            answer = await native_event(h, sid, REPLY, "assistant", "response")
             await filing.tick()
             if case == "landed":
                 assert (await send("unanswered"))["submission_confirmed"]
@@ -189,7 +239,8 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             h.server.handlers.update(ledger.wire_handlers())
             await filing.tick()
             page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
-            assert {"first", "First response"} <= {row["opening_words"] for row in page["entries"]}
+            assert {" ".join(body.split())[:160] for body in (FIRST, REPLY)} <= {
+                row["opening_words"] for row in page["entries"]}
             if case in {"landed", "claimed", "late"}:
                 unmatched = [r for r in page["entries"] if r["subject_id"] == "unanswered"]
                 assert len(unmatched) == 1 and unmatched[0]["subject_stream"] == sid, unmatched
@@ -219,7 +270,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             assert (await show(client, tid, legacy=True))["append_target"] == lead
             args = dict(thread_id=tid, request_id="followup", input="Next question")
             if case == "old-key":
-                prior = dict(thread_id=tid, request_id="first", input="first")
+                prior = dict(thread_id=tid, request_id="first", input=FIRST)
                 for verb, options in (("v2", {}), ("v1", {"expected_lead": lead})):
                     replay = await client.rpc("thread_ledger.thread.append." + verb, **prior, **options)
                     assert replay.get("error_code") == "thread_public_append_request_conflict", replay
@@ -230,9 +281,34 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             history = await send_and_answer(h, client, tid, lead, filing, args)
             assert pane.created == 1 and h.inputs_at(sid) == (2 if case == "landed" else 1)
             if case in {"claimed", "late", "landed"}:
-                assert sum(r["subject_id"] == "unanswered" for r in history["entries"]) == 1
+                full_native(history, sid, "unanswered", OUTSTANDING)
+                assert await h.store.read_feature(lambda c: [
+                    dict(r) for r in tags.receipt_rows(c, "unanswered", sid)], slow=True) == rows
                 assert await h.store.read_feature(lambda c: tid in thread_organization.unanswered(
                     c, ledger.composite_stream, "operator:fixture"))
+            if case == "denied":
+                previews(await rpc(h, "timeline", thread=tid, full=True))  # Different authenticated principal.
+                previews(await client.rpc("thread_ledger.timeline", thread=tid))
+                ledger.public_append_standing_checker = lambda conn, source: True
+                for kind in ("direct_message", "direct_reply"):
+                    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True, kind=kind))
+                return
+            if case == "protected":
+                monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
+                await h.store.update_session(*sid.split(":"), role="reserved")
+                previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+                return
+            if case == "unlinked":
+                await rpc(h, "tag.remove", subject="direct_message:first", stream=sid, tag="thread:" + tid)
+                previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True, kind="direct_reply"))
+                return
+            if case in {"moved", "hidden", "generation", "pointer", "reply-pointer"}:
+                return await deny_unverified(h, client, tid, sid, answer, case)
+            if case == "native-answer":
+                full_native(history, sid, str(answer), REPLY)
+            elif case != "detached":
+                full_native(history, sid, "first", FIRST)
+                full_native(history, sid, str(answer), REPLY)
             if case == "revived":
                 monkeypatch.setattr(h.sessions.tmux, "session_state", lambda name: "alive", raising=False)
                 restored = await h.sessions.restore_reconciled(*sid.split(":"))
@@ -251,6 +327,9 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             await assert_closed(client, tid)
             history = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             assert sum(r.get("text") == "Second response" for r in history["entries"]) == 1, history
+            if case == "detached":
+                full_native(history, sid, "first", FIRST)
+                full_native(history, sid, str(answer), REPLY)
             assert h.inputs_at(SEAT_B) == 1
 
     _run(tmp_path, journey, front_desk=True)
