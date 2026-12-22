@@ -16,7 +16,8 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
           "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
-          "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags")
+          "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags",
+          "owes", "owes_due", "owes_lane", "updates", "closes")
 
 
 def _after_key(value):
@@ -112,6 +113,8 @@ def register(subparsers, handler):
     post.add_argument("--key", required=True, help="Retry key for this thread, 1 to 120 characters without whitespace")
     post.add_argument("--message", required=True, help="Text to post")
     post.add_argument("--status", action="store_true", default=None, help="Post a status line")
+    from .file_delivery import promise_options
+    promise_options(post)
     leads = threads.add_parser("lead", help="Manage a thread's lead").add_subparsers(required=True)
     assign = verb(leads, "set", "Assign a seat at its current generation", "thread.lead.set")
     assign.add_argument("thread_id")

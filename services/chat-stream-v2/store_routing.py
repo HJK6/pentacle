@@ -479,6 +479,9 @@ def _retarget_front_desk_notice_conn(
         return None
     if row["kind"] in outcome_custody.KINDS:
         return outcome_custody.claim(conn, row, metadata)
+    from thread_promise_refusals import KIND, retarget
+    if row["kind"] == KIND:
+        return retarget(conn, row, metadata, front_desk)
     from work_item_tracking import resolved_notice
     tracking = row["kind"] == "work_item_tracking" or resolved_notice(row, metadata)
     completion = (row["kind"] == "spec_completion_subscription"
@@ -3066,6 +3069,16 @@ class _RoutingStoreMixin:
                         raise ValueError("review_publication_refused")
                     guard(conn, stream_id, publication_key, actor_stream_id, actor_generation,
                           saved_payload, publication_tags)
+                promise_action = None
+                if public_home:
+                    import thread_promises
+                    if thread_promises.enabled() and thread_promises.requested(owed_flags or {}):
+                        if owed_authorize is None or desk_binding is None:
+                            raise ValueError("thread_promise_unavailable")
+                        owed_authorize(conn)
+                    saved_payload, saved_event, promise_action = thread_promises.prepare(
+                        conn, stream_id, publication_key, saved_payload, saved_event, owed_flags,
+                        actor_stream_id, actor_generation, store=self, desk_binding=desk_binding)
                 stored = _record_publication_conn(
                     conn, stream_id=stream_id, publication_key=publication_key,
                     dispatch_id=dispatch_id, reply_to_message_id=reply_to_message_id,
@@ -3093,10 +3106,14 @@ class _RoutingStoreMixin:
                 no_work = (direct_single_final and publish_kind == "prose"
                            and canonical_payload.get("response_state") == "final"
                            and owed_flags == {"owes": "none"})
-                if owed_authorize is not None and owed_flags and not no_work and not stored["duplicate"]:
+                if owed_authorize is not None and owed_flags and not no_work and not promise_action and not stored["duplicate"]:
                     owed_authorize(conn)
-                stored.update(publication_effects(conn,stream_id,publication_key,saved_payload,
-                    owed_flags or {},actor_stream_id,actor_generation,duplicate=stored.get("duplicate",False)))
+                if promise_action:
+                    thread_promises.commit(conn, stored, promise_action, owed_flags, actor_stream_id, actor_generation)
+                else:
+                    stored.update(publication_effects(conn,stream_id,publication_key,saved_payload,
+                        owed_flags or {},actor_stream_id,actor_generation,duplicate=stored.get("duplicate",False),
+                        primary=public_home))
                 if thread_tags_enabled:
                     from thread_lead_delivery import first_tags
                     with first_tags(conn, stream_id):
@@ -3139,9 +3156,12 @@ class _RoutingStoreMixin:
                 conn.rollback()
                 raise
 
-        return await self.commit_attachment_publication(
-            attachment_ids, stream_id, event.get('attachments') or [],
-            {'stream_id': actor_stream_id, 'generation': actor_generation}, _locked_op)
+        from contextlib import nullcontext
+        from thread_promise_notices import writer
+        async with writer(self) if public_home and owed_flags else nullcontext():
+            return await self.commit_attachment_publication(
+                attachment_ids, stream_id, event.get('attachments') or [],
+                {'stream_id': actor_stream_id, 'generation': actor_generation}, _locked_op)
 
     async def apply_assistant_composite_operation(
         self,
@@ -4324,6 +4344,7 @@ class _RoutingStoreMixin:
         undeliverable: bool = False,
         delivery_disposition: str | None = None,
         terminal_transport_code: str | None = None,
+        expected_attempt: int | None = None,
     ) -> bool:
         stamp = _routing_iso_now()
         evidence = {
@@ -4351,10 +4372,10 @@ class _RoutingStoreMixin:
                                      AND ? THEN json_set(metadata,'$.event_kind','failure','$.event_detail','delivery')
                                 ELSE metadata END, ?) ELSE metadata END,
                        lease_owner=NULL, lease_until=NULL
-                   WHERE notice_id=? AND lease_owner=?
+                   WHERE notice_id=? AND lease_owner=? AND (? IS NULL OR attempts=?)
                      AND delivered_at IS NULL AND terminal_at IS NULL""",
                 (stamp, reason[:400], reason[:400], next_action[:400], bool(evidence), undeliverable,
-                 json.dumps(evidence), notice_id, owner),
+                 json.dumps(evidence), notice_id, owner, expected_attempt, expected_attempt),
                 )
                 if cur.rowcount != 1:
                     return False
@@ -4363,6 +4384,9 @@ class _RoutingStoreMixin:
                 if reason.startswith("unproved_after_deadline") and row["tell_id"]:
                     from store import settle_linked_tell_conn
                     settle_linked_tell_conn(conn, row["tell_id"])
+                if row["kind"] == "owed_due":
+                    from thread_promise_notices import record_refusal
+                    record_refusal(conn, row, terminal_transport_code)
                 if row["kind"] == "thread_delivery":
                     from thread_work_notice import record_stop
                     record_stop(conn, row, terminal_transport_code)

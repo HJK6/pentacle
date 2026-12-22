@@ -66,7 +66,7 @@ function createThreadPopover(cc) {
       onClose: () => { if (current()) onClose?.(); },
       onNavigate: (id, picker) => { if (current()) options.onNavigate?.(handle, id, picker); },
       onRevoke: id => { if (current()) options.onRevoke?.(handle, id); },
-      onBinding: (id, chat) => { if (current()) options.onBinding?.(handle, id, chat); },
+      onBinding: (id, chat, receipts) => { if (current()) options.onBinding?.(handle, id, chat, receipts); },
     }).then(panel => {
       if (!current()) { panel.destroy(); return; }
       control = panel;

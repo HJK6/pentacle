@@ -23,3 +23,12 @@ def test_reply(monkeypatch, flags, state):
     args = parser.parse_args(argv)
     assert args.func(args) == 0
     assert seen == [dict(type="thread_ledger.thread.reply", message_id="first", message="Received", state=state)]
+
+
+@pytest.mark.parametrize("verb", ["reply", "answer"])
+def test_reply_commands_exclude_standalone_promise_options(verb, capsys):
+    with pytest.raises(SystemExit) as exit:
+        cli.build_parser().parse_args(["thread-ledger", "thread", verb, "--help"])
+    assert exit.value.code == 0
+    options = capsys.readouterr().out
+    assert "--owes" not in options and "--closes" not in options and "--updates" not in options

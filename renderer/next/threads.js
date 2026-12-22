@@ -95,6 +95,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
       for (const thread of entries) {
         const row = button('threads-row', '', () => select(thread.id));
         rowIds.set(row, thread.id);
+        row.dataset.threadId = thread.id;
         const state = thread.state === 'working' ? ', working' : thread.state === 'ask' ? ', needs you' : '';
         row.setAttribute('aria-label', `Open ${thread.title}${state}`);
         row.setAttribute('data-hue', hue(thread));

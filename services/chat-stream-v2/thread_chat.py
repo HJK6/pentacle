@@ -26,6 +26,12 @@ def initialize(conn):
 def _visible_lead(conn, parent, identity, binding):
     if not binding or binding != thread_leads.current_lead(conn, identity):
         return False
+    return (visible_seat(conn, parent, binding)
+            and thread_leads.lead_may_read(conn, binding["stream_id"], binding["generation"], identity))
+
+
+def visible_seat(conn, parent, binding):
+    """Check the Chat itself independently of current or retained assignment."""
     sid, generation = binding["stream_id"], binding["generation"]
     try:
         # Reuse Chat's visibility, generation and protected-seat checks.
@@ -34,8 +40,7 @@ def _visible_lead(conn, parent, identity, binding):
         return False
     return (not thread_direct.membership(conn, sid)
             and not thread_leads.handoff_in_flight(conn, sid, generation)
-            and thread_leads.seat_active(conn, sid, generation)
-            and thread_leads.lead_may_read(conn, sid, generation, identity))
+            and thread_leads.seat_active(conn, sid, generation))
 
 
 def register_existing(conn, item, binding):

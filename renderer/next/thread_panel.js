@@ -9,6 +9,7 @@ const { createThreadOutbox } = require('./thread_outbox');
 const { createThreadActions } = require('./thread_actions');
 const { mountThreadComposer } = require('./thread_composer');
 const { renderThreadHistory, threadChatEntries, withThreadSends } = require('./thread_history');
+const { promiseMarkers } = require('./promise_markers');
 const { createThreadDraftQueue } = require('./thread_draft_queue');
 const { createThreadChat } = require('./thread_chat');
 const { threadOpeningView } = require('./thread_opening');
@@ -174,7 +175,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           native ||= binding.native;
           if (native) {
             selectionLocked = true;
-            onBinding?.(payload.thread_id, binding.chat);
+            onBinding?.(payload.thread_id, binding.chat, result.promise_receipts);
           }
         }
         return result;
@@ -289,9 +290,11 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       async refreshStatuses() { await composer?.refreshStatuses?.(); } };
     activeComposer = control; return control;
   }
+  const markers = promiseMarkers(cc, env);
   view = mountThreads(host, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
       renderThreadHistory(node, entries, transcriptView, { chat: true });
       images.hydrate(node);
+      markers.showHistory(node, 'thread', boundary.current().threadId, entries);
     },
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
     onOrder(order) {
@@ -299,7 +302,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       if (order === 'recent') refreshRecent(refreshEpoch);
     },
     onSelect(id) {
-      stopRefresh(); sends = new Map(); native = false;
+      stopRefresh(); markers.clear(); sends = new Map(); native = false;
       selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
       boundary.select(id); lastShow = null;
       if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }
@@ -313,7 +316,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   }
   void opening.restore().then(() => { if (boundary.current().threadId) refresh(session.snapshot()); });
   return { destroy() {
-    if (disposed) return; disposed = true; stopRefresh(); opening.dispose(); boundary.invalidate();
+    if (disposed) return; disposed = true; stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
     const cleanup = view.destroy();
     return Promise.resolve(cleanup).catch(() => {}).then(() => draftQueue.close()).finally(() => store.close());
   } };

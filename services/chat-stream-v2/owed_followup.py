@@ -264,7 +264,7 @@ def change_of(action, args):
     return hashlib.sha256(json.dumps([action, asked], sort_keys=True, default=str).encode()).hexdigest()
 
 
-def act(conn, stream, action, args, now, nowdt):
+def act(conn, stream, action, args, now, nowdt, *, direct_promises=False):
     """Operator-evidenced change to one task reminder. Every action cites the operator message that asked for it."""
     mid = args.get('by_message')
     if not mid: raise ValueError('assistant_owed_evidence_invalid')
@@ -272,6 +272,10 @@ def act(conn, stream, action, args, now, nowdt):
     oid = resolve_message(conn, stream, evidence, args.get('owed_id'))
     if args.get('owed_id') and args['owed_id'] != oid: raise ValueError('assistant_owed_reminder_mismatch')
     item = owed_items.get(conn, stream, oid); fu = row(conn, oid)
+    from thread_promises import binding
+    if binding(conn, oid) or direct_promises and fu and fu["kind"] == "promise":
+        from thread_promise_refusals import DIRECT_REQUIRED
+        raise ValueError(DIRECT_REQUIRED)
     if not fu and action == 'edit' and item['state'] == 'open':
         raise ValueError('assistant_owed_followup_absent: a follow-up is set when the promise is opened')
     if not fu or (fu['kind'] != 'task' and action != 'edit'): raise ValueError('assistant_owed_not_found')

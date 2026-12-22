@@ -133,6 +133,20 @@ test('show completed across a daemon reconnect cannot grant a V2 append', async 
   await assert.rejects(reading, /unavailable/);
 });
 
+test('promise read is scoped and passes exactly one destination', async () => {
+  const sender = {};
+  let allowed = true;
+  const rpc = createThreadRpc({ authority: { isCurrent: () => allowed },
+    client: { sendCommand: async payload => payload } });
+  assert.deepEqual(await rpc.checkins({ sender }, 'ns', 'thread', 'first'),
+    { type: 'assistant.owed.checkins', thread_id: 'first' });
+  assert.deepEqual(await rpc.checkins({ sender }, 'ns', 'home', 'primary'),
+    { type: 'assistant.owed.checkins', home_stream_id: 'primary' });
+  assert.throws(() => rpc.checkins({ sender }, 'ns', 'unknown', 'first'));
+  allowed = false;
+  await assert.rejects(rpc.checkins({ sender }, 'ns', 'home', 'primary'));
+});
+
 test('only advertised scoped thread starts accept an empty picker request and preserve its identity', async () => {
   const sender = {}, scope = 'a'.repeat(64), frames = [];
   const client = { _ws: {}, _socketGeneration: 1, sendCommand(frame, prefix, options) {

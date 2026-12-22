@@ -355,7 +355,8 @@ def history(conn, oid):
 PROMISE_PAGE = 100
 PROMISES = """SELECT o.owed_id,o.label,o.source_id FROM v2_assistant_owed o
  JOIN v2_assistant_owed_work w ON w.owed_id=o.owed_id AND w.commitment='work'
- WHERE o.stream_id=? AND o.state='open' AND o.owed_id>? ORDER BY o.owed_id LIMIT ?"""
+ WHERE o.stream_id=? AND o.state='open' AND o.owed_id>?
+ AND NOT EXISTS(SELECT 1 FROM v2_promise_threads p WHERE p.owed_id=o.owed_id) ORDER BY o.owed_id LIMIT ?"""
 PAGE_LINKS = "SELECT owed_id,spec_id,requirement FROM v2_assistant_owed_links WHERE state='active' AND owed_id IN ({}) ORDER BY owed_id,spec_id"
 
 
@@ -477,7 +478,7 @@ NONTERMINAL = ("SELECT spec_id FROM v2_work_item_observations WHERE json_extract
                "OR json_extract(record_json,'$.member.status') NOT IN ('completed','deprecated')")
 
 
-def queue_conn(conn, stream, now_iso, *, questions=None):
+def queue_conn(conn, stream, now_iso, *, questions=None, home=None):
     """Every nonterminal indexed spec once, grouped, with its promises; counts cover every row before any preview.
 
     questions maps spec IDs to open operator question counts, or is None when that reader is unavailable."""
@@ -501,7 +502,7 @@ def queue_conn(conn, stream, now_iso, *, questions=None):
             ranks.setdefault(item['spec_id'], item['rank'])
     promised = {}
     for row in conn.execute("""SELECT l.spec_id,l.owed_id FROM v2_assistant_owed_links l JOIN v2_assistant_owed o ON o.owed_id=l.owed_id
-            WHERE o.stream_id=? AND o.state='open' AND l.state='active' ORDER BY l.owed_id""", (stream,)):
+            WHERE o.stream_id=? AND o.state='open' AND l.state='active' AND o.owed_id NOT IN (SELECT owed_id FROM v2_promise_threads WHERE home=0 OR thread_id IS NOT ?) ORDER BY l.owed_id""", (stream, home)):
         promised.setdefault(row['spec_id'], []).append(row['owed_id'])
     rows = []
     for spec in specs:
@@ -554,7 +555,7 @@ def queue_conn(conn, stream, now_iso, *, questions=None):
             'questions_available': questions is not None, 'rows': rows}
 
 
-def promise_groups(conn, stream):
+def promise_groups(conn, stream, *, home=None):
     """Open items by kind for the Owed section: work (with progress), message-only, unclassified and private reminders."""
     result = []
     parks = parks_conn(conn, [r[0] for r in conn.execute(
@@ -563,7 +564,8 @@ def promise_groups(conn, stream):
     for row in conn.execute("SELECT o.owed_id,o.label,o.due_at,o.source_id,o.spec_id,o.lane_id,o.created_at,w.commitment,f.kind "
                             "FROM v2_assistant_owed o LEFT JOIN v2_assistant_owed_work w ON w.owed_id=o.owed_id "
                             "LEFT JOIN v2_assistant_owed_followup f ON f.owed_id=o.owed_id "
-                            "WHERE o.stream_id=? AND o.state='open'", (stream,)):
+                            "WHERE o.stream_id=? AND o.state='open' AND o.owed_id NOT IN "
+                            "(SELECT owed_id FROM v2_promise_threads WHERE home=0 OR thread_id IS NOT ?)", (stream, home)):
         item = dict(row)
         found = evaluate(conn, item['owed_id'], parks=parks) if item['commitment'] else None
         item['progress'] = 'task' if item.pop('kind') == 'task' else found['progress'] if found else 'unclassified'

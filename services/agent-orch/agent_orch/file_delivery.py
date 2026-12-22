@@ -5,6 +5,7 @@ lookup carriers; publication authority and provenance remain daemon-owned.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 from datetime import datetime
 import hashlib
@@ -32,6 +33,34 @@ _SECRET_DIRS = ('.ssh', '.aws', '.gnupg', '.azure', '.kube', '.agent-orch',
     'Library/Keychains')
 
 
+class _ShipmentSelection(argparse.Action):
+    def __call__(self, parser, namespace, value, option_string=None):
+        spec, sep, identity = value.partition("=")
+        selected = dict(getattr(namespace, self.dest, None) or {})
+        if not sep or not spec or not identity.strip() or spec in selected:
+            raise argparse.ArgumentError(self, "supply one SPEC=VALUE per shipment")
+        selected[spec] = identity
+        setattr(namespace, self.dest, selected)
+
+
+def promise_options(parser):
+    parser.add_argument("--owes", help="Open a promise in a standalone post")
+    parser.add_argument("--updates", help="Promise ID receiving a delay and new time")
+    parser.add_argument("--closes", action="append", help="Promise ID delivered by this new post")
+    parser.add_argument("--owes-due", help="Next update, as a positive duration or an offset timestamp")
+    parser.add_argument("--expected-revision", type=int, help="Current promise revision")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--owes-spec", action="append", help="Require accepted work for this spec")
+    target.add_argument("--owes-lane")
+    parser.add_argument("--owes-shipped", action="append", help="Require deployment of this spec")
+    parser.add_argument("--owes-message-only", action="store_true", help="Record a follow-up with no work requirement")
+
+    parser.add_argument("--owes-candidate", dest="owes_candidates", action=_ShipmentSelection,
+                        metavar="SPEC=BUILD", help="Pin the promised build for a shipped requirement")
+    parser.add_argument("--shipment-report", dest="shipment_reports", action=_ShipmentSelection,
+                        metavar="SPEC=REPORT", help="Identify the deployment receipt for the result")
+
+
 def owed_targets(args):
     """Work links for a publication: one spec stays a string so an older daemon reads it; more become a list."""
     payload = {}
@@ -39,6 +68,9 @@ def owed_targets(args):
         values = getattr(args, field, None)
         if values:
             payload[field] = values[0] if field == 'owes_spec' and len(values) == 1 else list(values)
+    for field in ('owes_candidates', 'shipment_reports'):
+        if getattr(args, field, None):
+            payload[field] = getattr(args, field)
     if getattr(args, 'owes_message_only', False):
         payload['owes_kind'] = 'message'
     return payload
@@ -237,7 +269,7 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
                 payload[field] = getattr(args, field)
         if getattr(args, 'why', None) is not None:
             payload['note_reason'] = args.why
-        for field in ('owes', 'owes_due', 'owes_lane', 'closes'):
+        for field in ('owes', 'owes_due', 'owes_lane', 'closes', 'updates', 'expected_revision'):
             if getattr(args, field, None) is not None:
                 payload[field] = getattr(args, field)
         payload.update(owed_targets(args))
@@ -272,6 +304,15 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
                 result['owed_id'] = None
             elif isinstance(owed_id, str) and re.fullmatch(r'owed-[0-9a-f]{12}', owed_id):
                 result['owed_id'] = owed_id
+                when, revision = response.get('next_check_in'), response.get('revision')
+                if (isinstance(when, str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z', when)
+                        and type(revision) is int and revision > 0):
+                    try:
+                        datetime.fromisoformat(when)
+                    except ValueError:
+                        pass
+                    else:
+                        result.update(next_check_in=when, revision=revision)
             closed = response.get('closed_owed_ids')
             if isinstance(closed, list) and all(isinstance(i, str) and re.fullmatch(r'owed-[0-9a-f]{12}', i) for i in closed):
                 result['closed_owed_ids'] = closed

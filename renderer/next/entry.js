@@ -42,6 +42,7 @@ const { createMicrophonePreference } = require('./microphone');
 const { mountSettingsFields } = require('./settings_fields');
 const { trackScroll } = require('./scroll_activity');
 const { createShellBridge } = require('./shell_bridge');
+const { promiseMarkers, withPromiseReceipts } = require('./promise_markers');
 const { createThreadPopover } = require('./thread_popover');
 const { decodeThreadTimelineKey, readAssistantHistoryPage } = require('./threads_read_model');
 const { renderThreadHistory } = require('./thread_history');
@@ -321,11 +322,14 @@ function revokeThreadPicture(control, id) {
   if (state.layout.dash === currentPicture.id) state.layout = pictures.leavePicture(state.layout, innerWidth);
   syncLayout();
 }
-function bindThread(control, id, chat) {
+function bindThread(control, id, chat, receipts) {
   if (control !== activeThread || id !== threadContext?.id) return;
+  const prior = threadContext.receipts;
   threadContext.chat = chat;
+  threadContext.receipts = chat ? receipts : null;
   const seat = threadSeat();
   if (seat && cards[seat].id !== threadStream()) syncLayout();
+  else if (seat && chat && (prior || receipts)) paintRows(cards[seat].transcript, chat.stream_id);
 }
 function navigateThread(control, id, picker) {
   if (control !== threadsControl && control !== activeThread) return;
@@ -695,6 +699,8 @@ function paintTranscript(element, id, place = null) {
   } else moveTo(scroller, pane, scroller.scrollHeight);
   return true;
 }
+const homeMarkers = promiseMarkers(cc, window);
+const boundMarkers = promiseMarkers(cc, window);
 function paintRows(element, id) {
   const pane = paneFor(element);
   if (element.dataset.streamId !== (id || '')) {
@@ -702,7 +708,11 @@ function paintRows(element, id) {
     Object.assign(pane, { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
   }
   element.dataset.streamId = id || '';
-  if (!id) { element.textContent = 'Loading chat…'; return; }
+  if (!id) {
+    if (element === assistantInner) homeMarkers.clear();
+    element.textContent = 'Loading chat…';
+    return;
+  }
   // Repainting would drop a selection the reader is still making.
   if (element.dataset.rendered !== undefined && selecting(element)) { pane.deferred = true; return; }
   pane.deferred = false;
@@ -723,6 +733,14 @@ function paintRows(element, id) {
   const arrived = stick ? 0 : newTailRows(store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false })?.transcriptItems, pane.tail);
   if (arrived) { pane.rows += arrived; detail = select(); }
   pane.tail = detail?.transcriptItems?.at(-1)?.id ?? null;
+  const seat = threadSeat();
+  const bound = seat && element === cards[seat].transcript && threadContext?.id && threadStream() === id;
+  if (bound) detail = withPromiseReceipts(detail, threadContext.id, threadContext.receipts);
+  const markers = element === assistantInner ? homeMarkers : bound ? boundMarkers : null;
+  if (markers) {
+    const publications = (detail?.transcriptItems || []).filter(item => item.messageId?.startsWith('publication:'));
+    markers.show(element, bound ? 'thread' : 'home', bound ? threadContext.id : id, publications.map(item => [item.id, item.messageId.slice(12)]));
+  }
   const transcript = view.renderTranscriptTimelineHtml(detail, undefined, { showDashboardLinks: true, pictureCards: true, streamId: id, allowQueuedSendNow: true, allowFailedDiscard: true });
   const status = historyReads.status(id);
   pane.waiting = !!status.message;
@@ -744,6 +762,7 @@ function paintRows(element, id) {
   decorateAgentRows(element);
   element.dataset.rendered = html;
   element.dataset.linkVersion = linkVersion;
+  markers?.paint();
   if (element === assistantInner) {
     linkAssistantNames(element, targets);
     for (const update of element.querySelectorAll('.slot-chat-lane-update[data-lane-id]')) {
@@ -1085,6 +1104,7 @@ function render() {
 function syncLayout(admitted = null) {
   const seat = threadSeat();
   const stream = seat && threadStream();
+  if (!stream || stream === NEW_CHAT || cards[seat].id !== stream) boundMarkers.clear();
   if (stream && stream !== NEW_CHAT) {
     const other = seat === 'chat' ? 'chat2' : 'chat';
     if (state.layout[other] === stream) state.layout = layout.shut(state.layout, other, innerWidth);
@@ -1336,6 +1356,7 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
   older.hidden = true;
   const transcript = node('div', 'thread-inner', body);
   const entries = new Map();
+  const markers = promiseMarkers(cc, window);
   let cursor, loading = false, checkingScope = false, rendered;
   function matchesScope(current) {
     return current?.namespace === scope.namespace && current.connectionGeneration === scope.connectionGeneration;
@@ -1360,11 +1381,13 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
     if (stamp === rendered) return;
     rendered = stamp;
     renderThreadHistory(transcript, rows.reverse(), view);
+    markers.showHistory(transcript, 'home', streamId, rows);
     if (!rows.length && cursor === null) transcript.textContent = 'Earlier history unavailable';
   }
   const reader = { streamId, refresh, checkScope, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
   earlierAssistantReader = reader;
   dialog.addEventListener('close', () => {
+    markers.clear();
     dialog.remove();
     if (earlierAssistantReader !== reader) return;
     earlierAssistantReader = null;
@@ -1395,6 +1418,7 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
       else if (!first) body.scrollTop = top + body.scrollHeight - height;
     } catch {
       if (!dialog.open || earlierAssistantReader !== reader) return;
+      markers.clear();
       entries.clear();
       older.hidden = true;
       cursor = null;
@@ -1703,6 +1727,8 @@ async function loadSnapshot() {
   } finally { recoveryPending = false; if (recoveryEpoch !== null && readySignals !== signal && cc.webConnectionState?.()?.open) void loadSnapshot().catch(() => {}); }
 }
 cc.onDisconnect?.(({ epoch }) => {
+  homeMarkers.clear();
+  boundMarkers.clear();
   earlierAssistantReader?.close();
   if (state.popover === 'threads') closePopover();
   closeThread();

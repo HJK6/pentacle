@@ -441,6 +441,7 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     },
     threadList: (namespace, view, mode) => threadCall('thread-ledger:list', namespace,
       ...(view === 'open_attention' ? [view, ...(mode === 'refresh' ? [mode] : [])] : [])),
+    promiseCheckins: (namespace, kind, id) => threadCall('thread-ledger:checkins', namespace, kind, id),
     threadShow: (namespace, threadId, protocol) => threadCall('thread-ledger:show', namespace, threadId,
       ...(protocol === 'composite_v2' ? [protocol] : [])),
     threadTimeline: (namespace, threadId, afterKey) => threadCall('thread-ledger:timeline', namespace, threadId, afterKey),

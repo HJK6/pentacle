@@ -1958,6 +1958,25 @@ class AssistantComposite:
         return current
 
     async def publish(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
+        import thread_promises as promises
+        from thread_promise_refusals import record
+
+        direct_request = (self.config.name == primary_assistant_name()
+                          and promises.enabled() and promises.requested(msg))
+        try:
+            if direct_request:
+                promises.reject_combined(promises.fields(msg), msg, private=True, key=msg.get("request_id"))
+            return await self._publish(msg, actor_stream_id=actor_stream_id)
+        except ValueError as exc:
+            if direct_request:
+                auth = msg.get("_auth_context") or {}
+                await self.store.submit(lambda conn: record(conn, self.owed, "assistant.publish",
+                                                            msg, auth, exc), settle_on_cancel=True)
+            raise
+
+    async def _publish(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
+        import thread_promises as promises
+
         if not self.enabled:
             raise ValueError("assistant_composite_disabled")
         # Ledger availability selects the filing path, never who can publish.
@@ -1969,8 +1988,9 @@ class AssistantComposite:
             "reply_to_message_id", "reply_to_question_id", "publish_kind", "message",
             "attachment_ids", "dashboard_link", "evidence_refs", "response_state", "reply_to_message_ids",
             "reply_set", "reply_subset", "note_type", "ref", "note_reason",
-            "owes", "owes_due", "owes_spec", "owes_shipped", "owes_kind", "owes_lane", "closes",
-        }
+        } | promises.LEGACY_FIELDS
+        if self.config.name == primary_assistant_name():
+            publish_fields.update(promises.REQUEST_FIELDS)
         if configured_primary:
             publish_fields.update(("tags", "none_reason"))
         if {str(key) for key in msg if not str(key).startswith("_")} - publish_fields:
@@ -2166,8 +2186,7 @@ class AssistantComposite:
             reply_to_message_ids=reply_to_message_ids,
             reply_set=reply_set,
             defer_tag_filing=configured_primary and not ledger_ready, desk_binding=self.owed.binding,
-            owed_flags={k: msg[k] for k in ("owes", "owes_due", "owes_spec", "owes_shipped", "owes_kind", "owes_lane", "closes")
-                        if k in msg},
+            owed_flags=promises.fields(msg),
             owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
             public_home=self.config.name == primary_assistant_name(),
             publication_ledger=self.thread_ledger if primary else None,
@@ -2202,7 +2221,7 @@ class AssistantComposite:
             "owed_id": stored.get("owed_id"),
             "closed_owed_ids": stored.get("closed_owed_ids", []),
             **({field: stored[field] for field in ("tags", "tags_unresolved")} if primary else {}),
-            **{field: stored[field] for field in ("deferred_filing", "deferred_pending", "reply_to_message_ids")
+            **{field: stored[field] for field in ("deferred_filing", "deferred_pending", "reply_to_message_ids", "next_check_in", "revision")
                if field in stored},
         }
 

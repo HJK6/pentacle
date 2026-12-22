@@ -45,13 +45,13 @@ async def daemon(tmp_path):
         yield h
 
 
-async def cli(h, seat, token, key, *, status=False, error=None):
+async def cli(h, seat, token, key, *, status=False, error=None, extra=()):
     env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ["PYTHONPATH"],
            "HOME": os.environ["HOME"], "AGENT_ORCH_STREAM_ID": seat[0], "AGENT_ORCH_STREAM_TOKEN": token,
            "AGENT_ORCH_WS_URL": h.url, "AGENT_ORCH_HOST_ID": "node-a"}
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "agent_orch.cli", "thread-ledger", "thread", "post", h.thread,
-        "--key", key, "--message", "Update " + key, "--json", *(["--status"] if status else []),
+        "--key", key, "--message", "Update " + key, "--json", *extra, *(["--status"] if status else []),
         env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), 15)

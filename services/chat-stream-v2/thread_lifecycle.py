@@ -141,7 +141,9 @@ def check_pending(conn, stream, thread_id, *, preserve_owed=False):
     sources = json.dumps(thread_source_ids(conn, thread_id))
     if not preserve_owed and conn.execute("""SELECT 1 FROM v2_assistant_owed o JOIN json_each(o.source_ids) source
             JOIN v2_thread_tags t ON t.subject_id=source.value AND t.subject_stream=o.stream_id
-            WHERE o.stream_id=? AND o.state='open' AND t.subject_kind='operator_message'
+            WHERE o.stream_id=? AND o.state='open'
+            AND NOT EXISTS (SELECT 1 FROM v2_promise_threads p WHERE p.owed_id=o.owed_id)
+            AND t.subject_kind='operator_message'
             AND t.target_kind='thread' AND t.retired_at IS NULL
             AND t.target_id IN (SELECT value FROM json_each(?)) LIMIT 1""", (stream, sources)).fetchone():
         raise ValueError("thread_commitment_pending")
@@ -183,6 +185,9 @@ def transition_guard(conn, stream, thread_id, action, args, actor, generation, q
     if action in {"thread.park", "thread.defer", "thread.finish", "thread.retire", "thread.merge",
                   "thread.lead.clear", "thread.lead.set"}:
         check_pending(conn, stream, thread_id)
+    if action in {"thread.finish", "thread.retire"}:
+        from thread_promises import guard_close
+        guard_close(conn, stream, thread_id)
     return True
 
 
@@ -288,6 +293,8 @@ def _merge_plan(conn, stream, identity, survivor, questions_path):
             if owner is None or membership(conn, row[0]) != key:
                 raise ValueError("thread_merge_access_conflict")
         check_pending(conn, stream, key)
+    from thread_promises import guard_close
+    guard_close(conn, stream, identity)
     import thread_leads as leads
     links = [dict(row) for row in conn.execute("""SELECT subject_kind,subject_stream,subject_id
         FROM v2_thread_tags WHERE target_kind='thread' AND target_id=? AND retired_at IS NULL
@@ -321,7 +328,11 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
             raise ValueError("thread_question_pending")
         for key in sources:
             check_pending(conn, stream, key, preserve_owed=True)
-        if action != "thread.finish":
+        if action == "thread.finish":
+            # Legacy desk commitments survive cleanup. A thread promise still needs its owner.
+            from thread_promises import guard_close
+            guard_close(conn, stream, identity)
+        else:
             check_close(conn, identity, questions_path, report_error)
     else:
         require_evolution(conn)
@@ -353,6 +364,11 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
             from thread_direct import audience
             decision["retains_staffing"] = (tags.setting(conn, tags.APPEND_V2) == "on"
                                              and audience(conn, identity) is None)
+        if managed(conn, identity) and not decision.get("retains_staffing"):
+            # A managed return cannot release the only conversational owner.
+            # The existing scheduled deferral retains its lead.
+            from thread_promises import guard_close
+            guard_close(conn, stream, identity)
     elif action in {"thread.finish", "thread.retire"}:
         if action == "thread.finish":
             decision["evidence"] = ("Operator ruling recorded by the desk" if desk_cleanup

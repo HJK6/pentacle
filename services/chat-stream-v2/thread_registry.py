@@ -276,6 +276,9 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
                                      desk_merge=desk_merge, desk_cleanup=desk_cleanup,
                                      validate_split=validate_split if owner is None else None,
                                      register_detached=register_detached if owner is None else None)
+        if action == "thread.finish":
+            from thread_promises import guard_close
+            guard_close(conn, stream, identity)
         if current["merged_into"] is not None:
             raise ValueError("thread_merged")
         if action == "thread.lead.set":

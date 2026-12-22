@@ -24,6 +24,7 @@ import uuid
 
 import outcome_custody
 from account_notices import NOTICE_KINDS as ACCOUNT_NOTICE_KINDS, PRIMARY_KINDS as ACCOUNT_PRIMARY_NOTICE_KINDS
+from thread_promise_refusals import KIND as PROMISE_REFUSAL
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES, PROOF_TERMINAL_BOUND_S
 from message_envelopes import build_message_envelope, build_notice_body
 from v2_runtime import env_number
@@ -129,7 +130,7 @@ def recipient_generation_key(kind: str) -> str | None:
         return "root_generation"
     if kind == "spawn_delivery_failed":
         return "parent_generation"
-    if kind in {"owed_due", "assistant_filing_deferred"}:
+    if kind in {"owed_due", "assistant_filing_deferred", PROMISE_REFUSAL}:
         return "generation"
     if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NOTICE_KIND_NOTIFICATION_SUPERSEDED}:
         return "producer_session_generation"
@@ -154,7 +155,7 @@ _PRODUCER = ("producer_stream_id", "producer_session_generation")
 # (notifications store owner of record); a cap reminder and a revoked screen
 # lease are about that seat itself.
 HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder", "screen_lease_revoked",
-                          "thread_lead_return"})
+                          "thread_lead_return", PROMISE_REFUSAL})
 # Delivery forwards these fences only when present (legacy rows lack them).
 _OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
 # Fences only the kind's registered guard checks; delivery forwards no wire field for them.
@@ -514,6 +515,47 @@ class OutboundNoticeQueue:
             outcome = await self._attempted_desk_copy(row)
             if outcome is not None:
                 return outcome
+        refusal = kind == PROMISE_REFUSAL
+        reminder = kind == "owed_due" and metadata.get("promise_revision")
+        first_input = int(row.get("attempts") or 0) <= 1
+        if (reminder or refusal) and not first_input:
+            # An unreserved body was never pasted. Retire a crashed
+            # preparation under the new lease so only the current handler
+            # can receive a fresh attempt on the same logical episode.
+            if metadata.get("guarded_input"):
+                from thread_promise_notices import evidence
+                state, _ = await self.store.submit(lambda c: evidence(c, row, metadata))
+                if state == "delivered":
+                    if await self.store.complete_outbound_notice(row["notice_id"], owner=self.owner) and reminder:
+                        await self._delivered_callbacks[kind](row)
+                    return "delivered"
+                if state == "conflict":
+                    return await self._retry(row, "receipt_conflict", "reconcile the original check-in receipt",
+                                             proof_pending=True)
+                if state in {"negative", "unreserved"}:
+                    if reminder:
+                        reason = "not_landed" if state == "negative" else "assistant_owed_stale"
+                        await self._terminal(row, reason, "reselect the current handler",
+                                             failure_code="assistant_owed_stale")
+                        return "terminal"
+                    first_input = state == "unreserved"
+            if not first_input:
+                # An ingress reservation authorizes receipt lookup after a handoff.
+                try:
+                    prior = await self.comms.reconcile_notification_answer(
+                        row["tell_id"], row["recipient_stream_id"], metadata["generation"])
+                except Exception:
+                    prior = None
+                status = (prior or {}).get("reply", {}).get("delivery_status")
+                if status == "delivered":
+                    if await self.store.complete_outbound_notice(row["notice_id"], owner=self.owner) and reminder:
+                        await self._delivered_callbacks[kind](row)
+                    return "delivered"
+                if status == "not_landed" and reminder:
+                    await self._terminal(row, "not_landed", "recheck the current handler")
+                    return "terminal"
+                return await self._retry(row, "submission_proof_pending", "recover the original promise notice receipt",
+                                         proof_pending=True)
         guard = self._guards.get(guard_kind)
         if guard is not None:
             try:
@@ -528,7 +570,8 @@ class OutboundNoticeQueue:
                 )
             if decision is not None and decision.action != "deliver":
                 if decision.action == "terminal":
-                    await self._terminal(row, decision.reason, decision.next_action)
+                    await self._terminal(row, decision.reason, decision.next_action,
+                                         failure_code=decision.reason if metadata.get("promise_revision") else None)
                     return "terminal"
                 if decision.action == "defer":
                     # Nothing was sent, so the next pass must still be a first
@@ -621,8 +664,17 @@ class OutboundNoticeQueue:
                 if metadata.get("family") == "work_lane.v1" and metadata.get("policy_mode") == "immediate":
                     from front_desk_digest import WAKE_TOKEN
                     message["_front_desk_wake_token"] = WAKE_TOKEN
-            if kind in {"owed_due", "assistant_filing_deferred"}:
+            if kind in {"owed_due", "assistant_filing_deferred", PROMISE_REFUSAL}:
                 message["_notification_answer_generation"] = metadata["generation"]
+            if reminder or refusal:
+                owner = next((x for x in self.owed if x.composite.config.stream_id == row["source_stream_id"]), None)
+                if owner is None:
+                    raise ValueError("assistant_owed_unavailable")
+                from thread_promise_notices import admission
+                message["_promise_admission"] = admission(owner, row, metadata)
+            if refusal:
+                from front_desk_digest import WAKE_TOKEN
+                message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind in {"gate_queue", "screen_lease_contended"} and metadata.get("authority_generation"):
                 # Desk-addressed: the claim retargets to the current desk first.
                 message["_notification_answer_generation"] = metadata["authority_generation"]
@@ -654,7 +706,7 @@ class OutboundNoticeQueue:
             digest = self.front_desk_digest
             ledger = self.thread_ledger
             switched_timing = ledger is not None and ledger.subscriber_timing
-            if kind == "thread_delivery" or (switched_timing and (desk_copy or tracking)):
+            if refusal or kind == "thread_delivery" or (switched_timing and (desk_copy or tracking)):
                 # Claimable copies and reminders have already selected immediate.
                 message["_thread_desk_timing"] = ResolvedTiming("immediate", tuple(metadata.get("thread_subject", ())))
             elif (digest is not None and switched_timing and not metadata.get("front_desk_digest")
@@ -671,7 +723,7 @@ class OutboundNoticeQueue:
                 if callable(deliver_notice):
                     reply = await deliver_notice(
                         message,
-                        check_existing=int(row.get("attempts") or 0) > 1,
+                        check_existing=not first_input,
                     )
                 else:
                     # Small in-process test transports and older adapters expose
@@ -685,6 +737,12 @@ class OutboundNoticeQueue:
                     return outcome
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
+            if refusal:
+                return await self._retry(row, code or "promise_input_pending", "verify current desk and original receipt",
+                                         proof_pending=True)
+            if reminder and code == "assistant_owed_stale":
+                await self._terminal(row, code, "select the current handler and revision", failure_code=code)
+                return "terminal"
             if desk_copy and code in {"subscription_binding_changed", "unknown_session"}:
                 await self.store.fail_outbound_notice(
                     str(row["notice_id"]), owner=self.owner, error=code,
@@ -710,6 +768,9 @@ class OutboundNoticeQueue:
             return await self._retry(row, reason, "retry after the recorded backoff",
                                      proof_pending=self._pending_digest(row))
 
+        if refusal and (not isinstance(reply, dict) or reply.get("delivery_status") != "delivered"):
+            return await self._retry(row, "promise_input_pending", "verify current desk and original receipt",
+                                     proof_pending=True)
         if isinstance(reply, dict) and reply.get("assistant_backend_ingress") == "persisted_suppressed":
             await self._terminal(row, "persisted_suppressed", "routine ingress persisted without provider delivery",
                                  disposition={"drop": "dropped", "hold": "next_wake"}.get(
@@ -718,7 +779,7 @@ class OutboundNoticeQueue:
         from account_pool_control import POOL_ERRORS
         if isinstance(reply,dict) and reply.get("error_code") in POOL_ERRORS:
             await self._terminal(row, reply["error_code"], "pool refusal is terminal; inspect current account status",
-                                 failure_code=reply["error_code"] if work_notice else None)
+                                 failure_code=reply["error_code"] if work_notice or metadata.get("promise_revision") else None)
             return "terminal"
         if not (isinstance(reply, dict) and reply.get("delivery_status") == "delivered"):
             proof_pending = (
@@ -866,7 +927,13 @@ class OutboundNoticeQueue:
 
         metadata = row.get("metadata") or {}
         metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
-        if row.get("kind") == "work_item_tracking" or resolved_notice(row, metadata):
+        if proof_pending and (row.get("kind") == PROMISE_REFUSAL
+                              or row.get("kind") == "owed_due" and metadata.get("promise_revision")):
+            # A receipt may arrive after the normal proof deadline. Keep
+            # reconciling the same tell, never create a new physical input.
+            settle_due = False
+            attempts = min(attempts, 6)
+        elif row.get("kind") == "work_item_tracking" or resolved_notice(row, metadata):
             # Keep one intent through an extended outage. The generation-fenced
             # transport checks existing proof before any input.
             attempts = min(attempts, 6)
@@ -977,6 +1044,7 @@ class OutboundNoticeQueue:
             undeliverable=undeliverable,
             delivery_disposition={"hold": "next_wake", "drop": "dropped"}.get(disposition, disposition),
             terminal_transport_code=failure_code,
+            **({"expected_attempt": row["attempts"]} if row.get("kind") == "owed_due" else {}),
         )
         if (committed and undeliverable and row.get('kind') == NOTICE_KIND_LANE_DIGEST
                 and self.front_desk_digest is not None):

@@ -2109,6 +2109,9 @@ def thread_ledger(args):
     from .thread_ledger_cli import FIELDS
     payload = {"type": "thread_ledger." + args.ledger_action}
     payload.update({key: getattr(args, key) for key in FIELDS if getattr(args, key, None) is not None})
+    if args.ledger_action == "thread.post":
+        from .file_delivery import owed_targets
+        payload.update(owed_targets(args))
     return _assistant_call(args, payload, plain_text=not args.json)
 
 
@@ -2197,7 +2200,7 @@ def assistant_publish(args: argparse.Namespace) -> int:
             payload[field] = getattr(args, field)
     if getattr(args, "why", None) is not None:
         payload["note_reason"] = args.why
-    payload.update({k: getattr(args,k) for k in ("owes", "owes_due", "owes_lane", "closes") if getattr(args,k,None) is not None})
+    payload.update({k: getattr(args,k) for k in ("owes", "owes_due", "owes_lane", "closes", "updates", "expected_revision") if getattr(args,k,None) is not None})
     from .file_delivery import owed_targets
     payload.update(owed_targets(args))
     if getattr(args, "tags", None):
@@ -2271,6 +2274,16 @@ def assistant_priorities(args):
 
 def assistant_owed(args):
     payload = {"type": "assistant.owed." + args.owed_action}
+    if args.owed_action == "reconcile":
+        try:
+            payload["mapping"] = _json_flag(args, "mapping", dict) or {}
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.home_thread_id:
+            payload["home_thread_id"] = args.home_thread_id
+        if args.apply_digest is not None:
+            payload["apply_digest"] = args.apply_digest
     if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
     for key in ("owed_id", "label", "message_id", "publication_key", "due", "lane_id", "delivered_by", "withdrawn_by", "superseded_by", "void", "reason", "closed", "since",
                 "text", "at", "interval", "local_time", "tz", "extra", "by_message", "until", "followup_interval", "followup_extra",
@@ -7026,18 +7039,9 @@ def build_parser() -> argparse.ArgumentParser:
         publication.add_argument("--tag", dest="tags", action="append",
                                  help="Publication goal:<id>, lane:<id>, thread:<id>, management, idea, issue, general_question, or none (repeatable)")
         publication.add_argument("--none-reason", help="Explain --tag none in one nonblank line of up to 200 characters")
-    for owed_flags_parser in (assistant_publish_parser, send_file_parser):
-        owed_flags_parser.add_argument("--owes")
-        owed_flags_parser.add_argument("--owes-due")
-        target = owed_flags_parser.add_mutually_exclusive_group()
-        target.add_argument("--owes-spec", action="append",
-                            help="A spec this promise needs accepted (repeatable with work links enabled)")
-        target.add_argument("--owes-lane")
-        owed_flags_parser.add_argument("--owes-shipped", action="append",
-                                       help="A spec this promise needs only shipped, by its verified release (work links enabled)")
-        owed_flags_parser.add_argument("--owes-message-only", action="store_true",
-                                       help="Declare at opening that this promise needs no work (work links enabled)")
-        owed_flags_parser.add_argument("--closes", action="append")
+    from .file_delivery import promise_options
+    for publication in (assistant_publish_parser, send_file_parser):
+        promise_options(publication)
     classify_parser = assistant_sub.add_parser(
         "classify", help="classify each pending input by its exact tags before replying")
     classify_parser.add_argument("--request-id", required=True)
@@ -7138,11 +7142,15 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "decide": p.add_argument("--input-identity", required=True)
     owed_parser = assistant_sub.add_parser("owed", help="read and manage follow-up items")
     owed_sub = owed_parser.add_subparsers(dest="owed_action", required=True)
-    for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume", "relink", "queue"):
+    for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume", "relink", "queue", "reconcile"):
         owed_flags_parser = owed_sub.add_parser(action)
         owed_flags_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
         owed_flags_parser.add_argument("--timeout", type=float, default=30)
         owed_flags_parser.set_defaults(func=assistant_owed)
+        if action == "reconcile":
+            owed_flags_parser.add_argument("--home-thread-id", help="Verified private home, required for an empty inventory")
+            owed_flags_parser.add_argument("--mapping-file", help="Private JSON map of legacy IDs to verified receipts")
+            owed_flags_parser.add_argument("--apply-digest", help="Apply the reviewed snapshot. Default is read-only")
         if action in {"show", "close", "relink"}: owed_flags_parser.add_argument("owed_id")
         if action in {"edit", "done", "cancel", "snooze", "pause", "resume"}:
             # The reminder is named by the user's reply target; an id is only for naming one when no reply target exists.

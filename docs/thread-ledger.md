@@ -722,6 +722,9 @@ agent-orch thread-ledger thread post <thread-id> --key first --message "The draf
 agent-orch thread-ledger thread post <thread-id> --key progress --message "Checking the draft." --status
 ```
 
+The direct promise writer uses standalone prose posts. See the check-in and
+shipment evidence rules in [Assistant owed items](assistant-owed-items.md#direct-promise-posts).
+
 Each post adds one assistant line to the chat and one entry on the thread
 timeline. It sends no input or notification to the front desk and no push.
 The event carries the lead in `raw.actor_stream_id`, the seat and generation

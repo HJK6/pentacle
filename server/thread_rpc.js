@@ -118,6 +118,11 @@ function createThreadRpc({ client, authority } = {}) {
     }
     return reply;
   }
+  function checkins(event, scope, kind, id) {
+    if (!present(id) || !['home', 'thread'].includes(kind)) throw new TypeError('Conversation unavailable');
+    const target = kind === 'home' ? { home_stream_id: id } : { thread_id: id };
+    return read(event.sender, scope, { type: 'assistant.owed.checkins', ...target }, 'assistant.owed.checkins');
+  }
   function timeline(event, scope, threadId, afterKey) {
     if (!present(threadId) || (afterKey != null && (!Array.isArray(afterKey) || afterKey.length !== 4
       || afterKey.some(value => typeof value !== 'string')))) throw new TypeError('Thread unavailable');
@@ -189,6 +194,6 @@ function createThreadRpc({ client, authority } = {}) {
     });
   }
   function invalidate(sender) { openings.delete(sender); shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
-  return { list, show, timeline, homeResolve, homeHistory, status, statusV2, pending, append, spawn, start, startStatus, invalidate };
+  return { list, show, timeline, checkins, homeResolve, homeHistory, status, statusV2, pending, append, spawn, start, startStatus, invalidate };
 }
 module.exports = { createThreadRpc };

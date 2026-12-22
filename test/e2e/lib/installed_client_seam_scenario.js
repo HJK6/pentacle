@@ -188,6 +188,10 @@ async function installedClientSeam(ctx) {
         (mode === 'legacy' ? negativeObservation.preview.length === 1 : negativeObservation.preview.length === 0)
         && JSON.stringify(negativeObservation.history) === JSON.stringify([fixture.text]), negativeObservation);
     }
+    if (process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT) {
+      const { checkPromiseHistory } = require('./thread_promises_scenario');
+      await checkPromiseHistory(ctx, action, wait, identity);
+    }
   } finally {
     fs.writeFileSync(capturePath, JSON.stringify(identity, null, 2));
     await Promise.all(sockets.map(socket => new Promise(resolve => {

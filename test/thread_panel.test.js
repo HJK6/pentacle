@@ -252,6 +252,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
       if (frame.type === 'thread_ledger.thread.list') return typeof list === 'function' ? list() : list;
       if (frame.type === 'thread_ledger.thread.show') return show(frame);
       if (frame.type === 'thread_ledger.timeline') return timeline(frame);
+      if (frame.type === 'assistant.owed.checkins') return {type:'assistant.owed.checkins.ok',as_of:'2030-01-01T10:00:00Z',checkins:[]};
       return { type: prefix + '.ok', thread_id: threadId, request_id: options.requestId,
         ...(frame.type === pendingV2 ? { pending: [], next_key: null } : {}), ...await reply(frame) };
     } } });
@@ -1565,3 +1566,234 @@ for (const picker of [false, true]) {
     });
   }
 }
+
+test('Overdue follows the visible publication and ignores a late result after switching scope', async () => {
+  const { promiseMarkers } = require('../renderer/next/promise_markers');
+  const { window } = new JSDOM('<main><article></article><article></article></main>');
+  const host = window.document.querySelector('main');
+  const [first, second] = host.children;
+  first.dataset.transcriptKey = JSON.stringify(['s', 'a']);
+  second.dataset.transcriptKey = JSON.stringify(['s', 'b']);
+  let resolve, pending;
+  const cc = { threadScopeGet: async () => ({ namespace: 'x', connectionGeneration: '1' }),
+    webConnectionState: () => ({ open: true, epoch: 1 }),
+    promiseCheckins: () => new Promise(done => { resolve = done; }) };
+  const markers = promiseMarkers(cc, { setTimeout: cb => { pending = cb; }, clearTimeout: () => {} });
+  const pairs = [['a', 'first'], ['b', 'second']];
+  const reply = overdue => ({ type: 'assistant.owed.checkins.ok', as_of: '2030-01-01T00:00:00Z',
+    checkins: [{ publication_key: 'first', overdue, due_at: '2030-01-01T00:00:01Z' }] });
+  const flush = () => new Promise(done => setImmediate(done));
+  markers.show(host, 'thread', 'one', pairs);
+  await flush(); resolve(reply(false)); await flush();
+  assert.equal(host.textContent, '');
+  void pending(); await flush(); resolve(reply(true)); await flush();
+  assert.equal(first.textContent, 'Overdue');
+  assert.equal(second.textContent, '');
+  const healthy = cc.promiseCheckins;
+  cc.promiseCheckins = async () => { throw Object.assign(new Error('Thread read timed out'), {code:'thread_read_timeout'}); };
+  await pending();
+  assert.equal(first.textContent, 'Overdue');
+  cc.promiseCheckins = async () => { throw new Error('Thread authorization changed'); };
+  await pending();
+  assert.equal(first.textContent, '');
+  cc.promiseCheckins = healthy;
+  void pending(); await flush(); const stale = resolve;
+  markers.show(host, 'home', 'two', pairs);
+  await flush(); stale(reply(true)); resolve(reply(false)); await flush();
+  assert.equal(host.textContent, '');
+  markers.clear();
+  window.close();
+});
+
+test('earlier home history scopes overdue to the visible private publication and clears on close', async () => {
+  const { promiseMarkers } = require('../renderer/next/promise_markers');
+  const { window } = new JSDOM('<main><article></article><article></article></main>');
+  const host = window.document.querySelector('main');
+  const rows = ['private', 'other'].map((subjectStream, index) => {
+    const identity = ['publication', subjectStream, 'receipt'];
+    host.children[index].dataset.transcriptKey = JSON.stringify(['', JSON.stringify(identity)]);
+    return { subjectStream, subjectKind: 'publication', subjectId: 'receipt', identity };
+  });
+  const reads = [];
+  const markers = promiseMarkers({ threadScopeGet: async () => ({ namespace: 'x', connectionGeneration: '1' }),
+    webConnectionState: () => ({ open: true, epoch: 1 }),
+    promiseCheckins: async (...args) => {
+      reads.push(args);
+      return { type: 'assistant.owed.checkins.ok', as_of: '2030-01-01T01:00:00Z',
+        checkins: [{ publication_key: 'receipt', overdue: true, due_at: '2030-01-01T00:00:00Z' }] };
+    } }, window);
+  markers.showHistory(host, 'home', 'private', rows);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(reads, [['x', 'home', 'private']]);
+  assert.equal(host.firstChild.textContent, 'Overdue');
+  assert.equal(host.lastChild.textContent, '');
+  markers.clear();
+  assert.equal(host.textContent, '');
+  window.close();
+});
+
+test('thread selection marks only the visible publication and keeps its original request pairing', async t => {
+  const dom = new JSDOM('<main></main>');
+  const host = dom.window.document.querySelector('main');
+  const scope = { namespace: 'a'.repeat(64), connectionGeneration: '1' };
+  const boundary = createThreadShellBoundary({ readScope: async () => scope });
+  const reads = [];
+  const cc = {
+    threadScopeGet: async () => scope, webConnectionState: () => ({ open: true, epoch: 1 }),
+    threadList: async () => wire.list, threadShow: async () => wire.show, threadTimeline: async () => wire.timeline,
+    promiseCheckins: async (...args) => {
+      reads.push(args);
+      return { type: 'assistant.owed.checkins.ok', as_of: '2030-01-01T10:00:00Z',
+        checkins: wire.timeline.entries.slice(0, 4).map(entry => ({
+          publication_key: entry.subject_id, overdue: true, due_at: '2030-01-01T09:00:00Z',
+        })) };
+    },
+  };
+  const transcriptView = { renderTranscriptTimelineHtml({ transcriptItems }) {
+    return transcriptItems.map(item =>
+      `<article data-transcript-key='${JSON.stringify(['', item.id])}'>${item.text}</article>`).join('');
+  } };
+  const panel = await mountThreadPanel(host, { cc, boundary, env: dom.window, openStore: async () => storeFixture(), transcriptView });
+  t.after(async () => { await panel.destroy(); dom.window.close(); });
+  host.querySelector('[aria-label="Open Existing"]').click();
+  await flush(); await flush(); await flush();
+  assert.deepEqual(reads, [[scope.namespace, 'thread', wire.list.threads[0].thread_id]]);
+  const flags = host.querySelectorAll('[data-check-in="overdue"]');
+  assert.equal(flags.length, 1);
+  const answer = flags[0].closest('article');
+  assert.equal(answer.textContent, 'Overdue' + wire.timeline.entries[0].text);
+  const input = [...host.querySelectorAll('article')].find(row => row.textContent === wire.timeline.entries[1].text);
+  assert.equal(input.dataset.threadRequestId, wire.timeline.entries[1].request_id);
+  assert.equal(answer.dataset.threadRequestId, input.dataset.threadRequestId);
+});
+
+test('installed check-in proof rejects a wrong local time, duplicate or different receipt in the real transcript', () => {
+  const { samplePublication, expectedTime } = require('./e2e/lib/thread_promises_scenario');
+  const { renderThreadHistory } = require('../renderer/next/thread_history');
+  const dom = new JSDOM('<main></main>', { runScripts: 'outside-only' });
+  const env = dom.window;
+  env.eval(chatView);
+  const host = env.document.querySelector('main');
+  const receipt = { message: 'Fixture thread waiting', when: '2030-01-01T08:01:00.123456Z',
+    created_at: '2030-01-01T07:01:00Z', publication_key: 'thread-post:one:open' };
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const expected = expectedTime(receipt, zone === 'Etc/Unknown' ? undefined : zone);
+  const entry = { identity: ['publication', 'thread:one', receipt.publication_key],
+    kind: 'reply', happenedAt: receipt.created_at, text: receipt.message + '\n\nNext update by ' + receipt.when };
+  const sample = () => samplePublication(env, 'main', 'thread', 'one', receipt, expected);
+  renderThreadHistory(host, [entry], env.chatView);
+  assert.equal(sample().matches, true);
+  const other = { ...entry, identity:['publication','thread:one','other'], text:'Separate record' };
+  renderThreadHistory(host, [entry, other], env.chatView);
+  const badge = env.document.createElement('strong');
+  badge.dataset.checkIn = 'overdue';
+  const articles = host.querySelectorAll('[data-transcript-key]');
+  const correct = [...articles].find(row => row.textContent.includes(receipt.message));
+  const adjacent = [...articles].find(row => row !== correct);
+  adjacent.append(badge);
+  assert.equal(sample().flags, 1);
+  assert.equal(sample().marked, false);
+  correct.append(badge);
+  assert.equal(sample().marked, true);
+  renderThreadHistory(host, [{...entry, text:receipt.message}, {...other, text:other.text + '\nNext update by ' + receipt.when}], env.chatView);
+  assert.equal(sample().matches, false);
+  renderThreadHistory(host, [entry, entry], env.chatView);
+  assert.equal(sample().matches, false);
+  renderThreadHistory(host, [{ ...entry, identity: ['publication', 'thread:one', 'another'] }], env.chatView);
+  assert.equal(sample().matches, false);
+  renderThreadHistory(host, [{ ...entry, text: entry.text.replace('08:01', '08:02') }], env.chatView);
+  assert.equal(sample().matches, false);
+  env.close();
+});
+
+for (const kind of ['home','thread']) test('Overdue survives ' + kind + ' history growth on timeout only in scope', async () => {
+  const { promiseMarkers } = require('../renderer/next/promise_markers');
+  const { window } = new JSDOM('<main><article></article><article></article></main>');
+  const host = window.document.querySelector('main');
+  const [first, second] = host.children;
+  first.dataset.transcriptKey = JSON.stringify(['s','a']);
+  second.dataset.transcriptKey = JSON.stringify(['s','b']);
+  let epoch = 1, namespace = 'viewer', pending;
+  const cc = { threadScopeGet: async () => ({ namespace, connectionGeneration:String(epoch) }),
+    webConnectionState: () => ({ open:true, epoch }),
+    promiseCheckins: async () => ({ type:'assistant.owed.checkins.ok', as_of:'2030-01-01T00:00:00Z',
+      checkins:[{publication_key:'first',overdue:true}] }) };
+  const markers = promiseMarkers(cc, { setTimeout: cb => { pending = cb; }, clearTimeout: () => {} });
+  const flush = () => new Promise(done => setImmediate(done));
+  const pairs = [['a','first'],['b','second']];
+  markers.show(host, kind, 'one', pairs.slice(0,1));
+  await flush();
+  assert.equal(first.textContent, 'Overdue');
+  cc.promiseCheckins = async () => { throw Object.assign(new Error(), {code:'thread_read_timeout'}); };
+  markers.show(host, kind, 'one', pairs);
+  assert.equal(first.textContent, 'Overdue', 'same generation keeps its flag synchronously');
+  await flush();
+  assert.equal(first.textContent, 'Overdue');
+  assert.equal(second.textContent, '');
+  markers.show(host, kind, 'one', pairs.slice(1));
+  await flush();
+  assert.equal(host.textContent, '');
+  markers.show(host, kind, 'one', pairs);
+  await flush();
+  assert.equal(first.textContent, 'Overdue');
+  namespace = 'other';
+  await pending();
+  assert.equal(host.textContent, '');
+  epoch++;
+  markers.show(host, kind, 'one', pairs);
+  await flush();
+  assert.equal(host.textContent, '');
+  markers.clear(); window.close();
+});
+
+test('installed inventory proof rejects private previews, IDs, hidden hits and inflated counts', () => {
+  const { verifyInventory } = require('./e2e/lib/thread_promises_scenario');
+  const expected = { ids:['visible'], count:1, title:'Same title', preview:'Ordinary' };
+  const list = { threads:[{ thread_id:'visible', title:expected.title, preview:'Ordinary' }] };
+  const rendered = [{ id:'visible', title:expected.title, preview:'Ordinary', text:'Same title Ordinary' }];
+  assert.equal(verifyInventory(expected, list, rendered, 'private-id'), true);
+  for (const altered of [{count:2}, {total:2}, {results:['Fixture home waiting']},
+      {threads:[{...list.threads[0],preview:'private-id'}]}, {threads:[...list.threads,...list.threads]}]) {
+    assert.equal(verifyInventory(expected, {...list,...altered}, rendered, 'private-id'), false);
+  }
+  for (const altered of [{id:'other'}, {title:'missing'}, {preview:'wrong'}, {text:'Fixture home update'}]) {
+    assert.equal(verifyInventory(expected, list, [{...rendered[0],...altered}], 'private-id'), false);
+  }
+});
+
+test('a replaced check-in read cannot resurrect a delayed, closed or revoked receipt', async () => {
+  const { promiseMarkers } = require('../renderer/next/promise_markers');
+  const { window } = new JSDOM('<main><article></article></main>');
+  const host = window.document.querySelector('main');
+  host.firstChild.dataset.transcriptKey = JSON.stringify(['s','a']);
+  let open = true, timer, finish;
+  const flush = () => new Promise(done => setImmediate(done));
+  const cc = { threadScopeGet: async () => ({ namespace:'session', connectionGeneration:'1' }),
+    webConnectionState: () => ({ open, epoch:1 }),
+    promiseCheckins: async () => new Promise(resolve => { finish = checkins =>
+      resolve({type:'assistant.owed.checkins.ok', as_of:'2030-01-01T00:00:00Z', checkins}); }) };
+  const markers = promiseMarkers(cc, {setTimeout: cb => {timer = cb;}, clearTimeout: () => {}});
+  const current = [['a','first']], older = [...current, ['b','second']];
+  const due = [{publication_key:'first', overdue:true}];
+  const read = async pairs => { markers.show(host, 'thread', 'one', pairs); await flush(); return finish; };
+  (await read(current))(due); await flush();
+  assert.equal(host.textContent, 'Overdue');
+  const prior = await read(older);
+  (await read(current))([{publication_key:'delayed', overdue:false, due_at:'2030-01-02T00:00:00Z'}]);
+  await flush();
+  prior(due); await flush();
+  assert.equal(host.textContent, '');
+  const outstanding = timer(); await flush();
+  finish(due); await outstanding;
+  assert.equal(host.textContent, 'Overdue');
+  (await read(older))([]); await flush();
+  assert.equal(host.textContent, '');
+  (await read(current))(due); await flush();
+  cc.promiseCheckins = async () => { throw new Error('scope_denied'); };
+  await timer();
+  assert.equal(host.textContent, '');
+  open = false;
+  markers.show(host, 'thread', 'one', older);
+  assert.equal(host.textContent, '');
+  markers.clear(); window.close();
+});

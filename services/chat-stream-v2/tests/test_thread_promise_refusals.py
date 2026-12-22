@@ -209,3 +209,116 @@ def test_record_answer_refuses_combined_request(tmp_path, monkeypatch):
                 assert (await owner("thread_ledger." + ANSWER, request_id="same-answer", **fields))["state"] == "answered"
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_batch_refusal_is_atomic_and_plain_batch_still_answers(tmp_path):
+    from test_assistant_batched_replies import (
+        COMPOSITE, GOAL, ack_args, daemon, enable_strict_tags, land, publication_count, query,
+    )
+
+    with daemon(tmp_path, extra_env={SWITCH: "1"}) as (state, cli):
+        enable_strict_tags(cli)
+        d1 = land(state, tmp_path, "first")
+        d2 = land(state, tmp_path, "second")
+        base = ack_args(d1, "first", "first", "second")
+        final = [("prose" if item == "status" else "final" if item == "acknowledged" else
+                  "publish:" + d1 if item == "publish:" + d1 + ":ack" else item) for item in base]
+        count = publication_count(tmp_path)
+        for _ in range(2):
+            result = cli(*final, "--owes", "Send an update", "--owes-due", "+2h", expected=1)
+            assert result["error_code"] == "thread_promise_direct_required"
+        assert publication_count(tmp_path) == count
+        assert not query(tmp_path, "SELECT 1 FROM v2_assistant_composite_routes WHERE answered_by_event_id IS NOT NULL")
+        assert len(query(tmp_path, "SELECT 1 FROM v2_outbound_notices WHERE kind=?", (REFUSAL,))) == 1
+        plain = cli(*final)
+        assert plain["type"] == "assistant.publish.ok"
+        assert plain["owed_id"] is None
+        assert plain["closed_dispatch_ids"] == [d2]
+        rows = query(tmp_path, """SELECT reply_to_message_id FROM v2_assistant_composite_publications
+            WHERE stream_id=? AND event_id=? ORDER BY reply_to_message_id""", (COMPOSITE, plain["event_id"]))
+        assert rows == [{"reply_to_message_id": "first"}, {"reply_to_message_id": "second"}]
+
+
+@pytest.mark.parametrize("rebind", ["queued", "staged"])
+def test_private_refusal_is_delivered_once_to_current_desk(tmp_path, monkeypatch, rebind):
+    import asyncio
+
+    from comms import Comms
+    from main import assemble_sessions
+    from store_lifecycle_authority import front_desk_spec
+    from test_assistant_hot_rebind import _seat
+    from test_outbound_notices import _CodexNoticeSpawn, _DelayedUserProof
+    from test_owed_followup import setup
+    from test_promise_custody import Pane
+
+    monkeypatch.setenv(SWITCH, "1")
+
+    async def journey(h):
+        setup(h)
+        h.store.lifecycle_front_desk = front_desk_spec(h.composite)
+        host, _ = ROOT.split(":", 1)
+        new = host + ":new-desk"
+        replacement = await _seat(h.store, new)
+        pane = Pane()
+        sessions = assemble_sessions(h.store, tmux=pane, local_host=host)
+        proof = _DelayedUserProof()
+        proof.landed = True
+        h.queue.comms = Comms(h.store, sessions, _CodexNoticeSpawn(pane), submission_proof=proof)
+
+        async def move():
+            await h.store.recover_assistant_binding(name=h.composite.config.name, target_stream_id=new,
+                                                     target_generation=replacement["session_generation"])
+
+        source = await h.route("question")
+        combined = reply(h, source, owes="Follow up", owes_due="+2h")
+
+        async def refuse():
+            with pytest.raises(ValueError, match="thread_promise_direct_required"):
+                await h.composite.publish(combined, actor_stream_id=ROOT)
+
+        await asyncio.gather(refuse(), refuse())
+        notice, = await private_refusals(h)
+        if rebind == "staged":
+            pane.wait_at = "load-buffer"
+            delivery = asyncio.create_task(h.queue.deliver_now(notice["notice_id"]))
+            await asyncio.wait_for(pane.reached.wait(), 5)
+            try:
+                await move()
+            finally:
+                pane.release.set()
+            assert not await delivery
+            assert pane.inputs == []
+        else:
+            await move()
+
+        await refuse()
+        # Replace the queue after the handoff. The saved outbox key survives.
+        from outbound_notices import OutboundNoticeQueue
+        successor_queue = OutboundNoticeQueue(h.store, h.queue.comms)
+        successor_queue.owed.append(h.composite.owed)
+        assert await successor_queue.deliver_now(notice["notice_id"]), await private_refusals(h)
+        assert not await successor_queue.deliver_now(notice["notice_id"])
+        await refuse()
+        row, = await private_refusals(h)
+        assert row["delivered_at"] and row["recipient_stream_id"] == new
+        assert pane.inputs == [("paste-buffer", "=new-desk:"), ("send-keys", "=new-desk:")]
+        assert not await h.publications(source["dispatch_id"])
+
+    run(tmp_path, journey)
+
+
+def test_primary_switch_preserves_the_other_composite_legacy_writer(tmp_path, monkeypatch):
+    monkeypatch.setenv(SWITCH, "1")
+
+    async def journey(h):
+        source = await h.route("legacy-answer")
+        monkeypatch.setattr("assistant_composite.primary_assistant_name", lambda *args: "primary-elsewhere")
+        combined = reply(h, source, owes="Send the result", owes_due="+3h")
+        publication = await h.composite.publish(combined, actor_stream_id=ROOT)
+        oid = publication["owed_id"]
+        completed = await h.composite.publish(note(h, "legacy-complete", ref="owed:" + oid, closes=[oid]),
+                                               actor_stream_id=ROOT)
+        assert completed["closed_owed_ids"] == [oid]
+        assert not await private_refusals(h)
+
+    run(tmp_path, journey)
