@@ -186,6 +186,7 @@ def test_record_answer_refuses_combined_request(tmp_path, monkeypatch):
     from test_assistant_composite_addressing import SEAT_B
     from test_thread_answer import ANSWER, answer, bind, save, status
     from test_thread_record import opened
+    from test_thread_start import clients
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv(SWITCH, "1")
@@ -196,14 +197,15 @@ def test_record_answer_refuses_combined_request(tmp_path, monkeypatch):
         await enable(h)
         saved = await save(h, identity)
         sequence = await bind(h, identity)
-        async with seat(h, SEAT_B) as owner:
-            fields = answer(saved, sequence)
-            for _ in range(2):
-                refused = await owner("thread_ledger." + ANSWER, request_id="same-answer",
-                                      **fields, owes="Send the build", owes_due="+1h")
-                assert refused.get("error_code") == "thread_promise_direct_required", refused
-            assert (await status(h, saved))["state"] != "answered"
-            assert len(await private_refusals(h)) == 1
-            assert (await owner("thread_ledger." + ANSWER, request_id="same-answer", **fields))["state"] == "answered"
+        async with clients(h, tmp_path):
+            async with seat(h, SEAT_B) as owner:
+                fields = answer(saved, sequence)
+                for _ in range(2):
+                    refused = await owner("thread_ledger." + ANSWER, request_id="same-answer",
+                                          **fields, owes="Send the build", owes_due="+1h")
+                    assert refused.get("error_code") == "thread_promise_direct_required", refused
+                assert (await status(h, saved))["state"] != "answered"
+                assert len(await private_refusals(h)) == 1
+                assert (await owner("thread_ledger." + ANSWER, request_id="same-answer", **fields))["state"] == "answered"
 
     _run(tmp_path, journey, front_desk=True)
