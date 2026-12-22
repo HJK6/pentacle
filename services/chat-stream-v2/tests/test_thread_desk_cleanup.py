@@ -251,3 +251,123 @@ def test_exact_retry_when_desk_action_closed_its_own_ruling_source(tmp_path, act
         assert len(await timeline(h, tid)) == len(before) + 1
 
     run(tmp_path, body)
+
+
+async def cleanup_pair(h, *, missing_target_origin=True, missing_picker_origin=True, link_to=None):
+    """Operator opens have no desk public origin. File before switching to cleanup mode."""
+    from test_thread_filing import insert_receipt
+    from test_thread_registry import enable_evolution
+
+    await configure(h)
+    await h.store.submit(lanes)
+    await enable_evolution(h)
+    desk = auth(h)
+    target_actor = OPERATOR if missing_target_origin else desk
+    target = (await command(h, "open", caller=target_actor, title="Filed"))["thread_id"]
+    await command(h, "file", target, caller=desk, home_lane=LANE, expected_filing=0)
+    picker_actor = OPERATOR if missing_picker_origin else desk
+    picker = (await command(h, "open", caller=picker_actor, title="Picker"))["thread_id"]
+    if link_to:
+        source = (await command(h, "open", title="Linked source"))["thread_id"]
+        survivor = target if link_to == "target" else picker
+        plan = await command(h, "merge.preview", source, survivor_id=survivor)
+        await command(h, "merge", source, request_id="link", reason="Duplicate", survivor_id=survivor,
+                      expected_revision=plan["expected_revision"],
+                      expected_survivor_revision=plan["expected_survivor_revision"])
+
+    def seed(conn):
+        with conn:
+            insert_receipt(conn, 101, request="send-cleanup")
+    await h.store.submit(seed)
+    await h.ledger.request("tag.add", {"subject": "direct_message:send-cleanup", "tag": "thread:" + picker}, OPERATOR)
+    await h.ledger.request("setting.set", {"name": tags.EVOLUTION, "value": "off"}, OPERATOR)
+    await h.ledger.request("setting.set", {"name": tags.APPEND_V2, "value": "on"}, OPERATOR)
+    return target, picker
+
+
+@pytest.mark.parametrize("missing_target_origin,missing_picker_origin",
+                         [(True, False), (False, True), (True, True), (False, False)])
+def test_cleanup_does_not_require_or_confer_public_append(tmp_path, missing_target_origin, missing_picker_origin):
+    import thread_public_append
+    from test_thread_direct import OPERATOR as sender
+
+    async def body(h):
+        tid, picker = await cleanup_pair(h, missing_target_origin=missing_target_origin,
+                                         missing_picker_origin=missing_picker_origin)
+
+        def origins(conn):
+            return {row["thread_id"]: tuple(row) for row in conn.execute("SELECT * FROM v2_thread_public_origins")}
+
+        before = await h.store.submit(origins)
+        assert (tid not in before) == missing_target_origin
+        assert (picker not in before) == missing_picker_origin
+        transitions = [("finish", "finished"), ("reopen", "open"), ("park", "parked"), ("reopen", "open")]
+        for index, (action, state) in enumerate(transitions):
+            args = dict(await request(h, tid, f"cleanup-{index}"), ruling_message_id="send-cleanup")
+            if action == "park":
+                args["due_at"] = "2099-01-01T00:00:00Z"
+            result = await command(h, action, tid, caller=auth(h), **args)
+            assert result["state"] == state
+            retry = await command(h, action, tid, caller=auth(h), **args)
+            assert retry["revision"] == result["revision"]
+            with pytest.raises(ValueError, match="thread_request_conflict"):
+                await command(h, action, tid, caller=auth(h), **dict(args, reason="Different"))
+
+        assert await h.store.submit(origins) == before
+        for key in (tid, picker):
+            if key not in before:
+                send = dict(thread_id=key, request_id="append-check", input="A follow-up")
+                with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+                    await h.store.submit(lambda conn: thread_public_append.reserve(conn, h.ledger, send, sender))
+
+    run(tmp_path, body)
+
+
+@pytest.mark.parametrize("linked_to", ["target", "picker"])
+@pytest.mark.parametrize("guard,error", [
+    ("ordinary", None),
+    ("home", "thread_not_found"),
+    ("private", "thread_public_append_unauthorized"),
+    ("standing", "thread_public_append_unauthorized"),
+    ("unknown", "thread_public_append_audience_unavailable"),
+    ("foreign", "thread_public_append_unauthorized"),
+    ("duplicate_open", "thread_public_append_unauthorized"),
+])
+def test_cleanup_checks_every_linked_source(tmp_path, linked_to, guard, error):
+    import thread_registry
+    from test_assistant_owed import ASSISTANT
+
+    async def body(h):
+        tid, picker = await cleanup_pair(h, link_to=linked_to)
+        survivor = tid if linked_to == "target" else picker
+        _, source = await h.store.submit(lambda conn: thread_registry.thread_source_ids(conn, survivor))
+
+        def protect(conn):
+            with conn:
+                if guard == "home":
+                    conn.execute("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical) VALUES (?,?,1)",
+                                 (ASSISTANT, source))
+                if guard == "private":
+                    conn.execute("""INSERT INTO v2_thread_direct_starts
+                        (thread_id,request_id,operator,intent_digest,launch_json)
+                        VALUES (?,'direct','operator:private','digest','{}')""", (source,))
+                if guard == "foreign":
+                    conn.execute("UPDATE v2_threads SET stream_id='other' WHERE thread_id=?", (source,))
+                if guard == "duplicate_open":
+                    conn.execute("""INSERT INTO v2_thread_events (thread_id,operation,title,actor,created_at)
+                        SELECT thread_id,operation,title,actor,created_at FROM v2_thread_events
+                        WHERE thread_id=? AND operation='opened'""", (source,))
+
+        await h.store.submit(protect)
+        if guard in ("standing", "unknown"):
+            standing = True if guard == "standing" else None
+            h.ledger.public_append_standing_checker = lambda conn, key: standing if key == source else False
+        args = dict(await request(h, tid), ruling_message_id="send-cleanup")
+        if error is None:
+            assert (await command(h, "finish", tid, caller=auth(h), **args))["state"] == "finished"
+        else:
+            with pytest.raises(ValueError, match=error):
+                await command(h, "finish", tid, caller=auth(h), **args)
+            assert (await command(h, "show", tid))["revision"] == args["expected_revision"]
+
+    run(tmp_path, body)
