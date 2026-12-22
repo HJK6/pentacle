@@ -5,6 +5,7 @@ import sqlite3
 
 from _shared.question_card import QUESTION_SKIP_TEXT, validate_question_card
 from _shared.work_goals import EPIC_ID, goal_id
+from store_work_lanes import WORK_STATES
 import thread_assets
 import thread_direct
 import thread_home
@@ -70,10 +71,11 @@ def _goal(conn, ledger, row, destination, state):
     record = state.get("goal_observations", {}).get(epic) or {}
     lane = (record.get("facts") or {}).get("lane_id")
     if (record.get("quality") != "fresh" or not lane
-            or ("lane", lane, "thread.file") not in [tuple(item) for item in live]
-            or not conn.execute("""SELECT 1 FROM v2_assistant_composite_lanes
-                WHERE stream_id=? AND lane_id=? AND work_state IS NOT NULL""",
-                                (ledger.composite_stream, lane)).fetchone()):
+            or ("lane", lane, "thread.file") not in [tuple(item) for item in live]):
+        return None
+    visible = conn.execute("""SELECT work_state FROM v2_assistant_composite_lanes
+        WHERE stream_id=? AND lane_id=?""", (ledger.composite_stream, lane)).fetchone()
+    if not visible or visible[0] not in WORK_STATES:
         return None
     return {"kind": "goal_linked", "goal_id": goal_id(epic)}
 

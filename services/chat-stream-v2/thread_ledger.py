@@ -749,6 +749,18 @@ class ThreadLedger:
     async def verify_home_history_operator(self, auth):
         await asyncio.to_thread(thread_record.operator, self, auth)
 
+    async def read_assistant_thread_origins(self, stream, page, auth):
+        from assistant_thread_origins import strip_origins, _authorized, _annotate
+
+        page = strip_origins(page)
+        if not _authorized(self, stream, auth):
+            return page
+        try:
+            result = await self.store.read_feature(lambda conn: _annotate(conn, stream, page))
+        except (TimeoutError, OSError, ValueError, sqlite3.Error, RetentionError):
+            return page
+        return result if _authorized(self, stream, auth) else page
+
     async def close_blocked(self, target):
         return await self.write(lambda conn: thread_public_append.close_blocked(conn, target))
 

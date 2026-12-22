@@ -141,15 +141,3 @@ def _annotate(conn, stream, page):
         result.append({**event, "raw": {**event["raw"], "thread_origin": origin}}
                       if origin and isinstance(event.get("raw"), dict) else event)
     return result
-
-
-async def enrich_page(ledger, stream, page, auth):
-    """One bounded read of current evidence; recheck the original socket after it."""
-    page = strip_origins(page)
-    if not _authorized(ledger, stream, auth):
-        return page
-    try:
-        result = await ledger.store.read_feature(lambda conn: _annotate(conn, stream, page))
-    except (TimeoutError, OSError, ValueError, sqlite3.Error, RetentionError):
-        return page
-    return result if _authorized(ledger, stream, auth) else page

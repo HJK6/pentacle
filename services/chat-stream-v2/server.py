@@ -6470,8 +6470,6 @@ class Server:
         origin_auth: dict[str, Any] | None = None,
     ) -> Any:
         """Walk a bounded cursor page at a time, yielding wire-ready frames."""
-        import assistant_thread_origins
-
         remaining = limit
         cursor = before_daemon_seq
         sent_frame = False
@@ -6526,11 +6524,16 @@ class Server:
                 _page_composite = self._composite_for(stream_id)
                 if _page_composite is not None:
                     page = await _page_composite.enrich_events(page)
-                page = assistant_thread_origins.strip_origins(page)
+                page = [
+                    {**event, "raw": {key: value for key, value in event["raw"].items()
+                                      if key != "thread_origin"}}
+                    if isinstance(event.get("raw"), dict) and "thread_origin" in event["raw"] else event
+                    for event in page
+                ]
+                read_origins = getattr(getattr(self, "thread_ledger", None), "read_assistant_thread_origins", None)
                 if (origin_auth is not None and _page_composite is not None
-                        and _page_composite is self.assistant_composite):
-                    annotated = await assistant_thread_origins.enrich_page(
-                        getattr(self, "thread_ledger", None), stream_id, page, origin_auth)
+                        and _page_composite is self.assistant_composite and callable(read_origins)):
+                    annotated = await read_origins(stream_id, page, origin_auth)
                     prefix, suffix = _event_frame_parts(
                         frame_type="request_stream_events.chunk", request_id=request_id,
                         stream_id=stream_id, complete=False,

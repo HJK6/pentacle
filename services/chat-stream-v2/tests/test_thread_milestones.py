@@ -470,3 +470,29 @@ def test_undo_reassigned_review_cannot_annotate_old_occurrence(tmp_path, monkeyp
                     assert not annotations(old)
                     assert not annotations(await pages(client, target))
     _run(tmp_path, body, front_desk=True)
+
+
+def test_noncanonical_lane_cannot_prove_goal_link(tmp_path):
+    from store_work_lanes import work_lane_rows_conn
+
+    async def body(h):
+        await prepare(h)
+        thread = await opened(h, "Visible lane")
+        def state(conn, value):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_lanes SET stream_id=?,work_state=? WHERE lane_id=?",
+                             (h.ledger.composite_stream, value, LANE))
+        await h.store.submit(lambda c: state(c, "active"))
+        filing = await command(h, "file", thread, home_lane=LANE, goal=GOAL, expected_filing=0)
+        expected = {("thread_event", str(filing["sequence"])): {"kind": "goal_linked", "goal_id": goal_id(GOAL)}}
+        async with clients(h, tmp_path) as devices:
+            async with operator(h, devices[0][1]) as client:
+                assert annotations(await pages(client, thread)) == expected
+                await h.store.submit(lambda c: state(c, "legacy_hold"))
+                visible = await h.store.read_feature(
+                    lambda c: [row["lane_id"] for row in work_lane_rows_conn(c, include_done=True)])
+                assert LANE not in visible
+                assert annotations(await pages(client, thread)) == {}
+                await h.store.submit(lambda c: state(c, "done"))
+                assert annotations(await pages(client, thread)) == expected
+    _run(tmp_path, body, front_desk=True)

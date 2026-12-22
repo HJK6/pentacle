@@ -138,7 +138,7 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
         h.composite.dispatch = deliver
         h.composite.broadcast = AsyncMock()
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
-        async with clients(h, tmp_path) as ((credential, envelope), (_, phone)):
+        async with clients(h, tmp_path) as ((credential, envelope), (phone_credential, phone)):
             async with operator(h, envelope) as client:
                 for identity in ("classified", "unfiled"):
                     saved = await client.rpc("send", stream_id=COMPOSITE_CHAT,
@@ -275,7 +275,7 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
 
                 # Revoke between pages of one request. The first page was authorized;
                 # a new optional read on the same connection must lose its proof.
-                original_enrich = origins.enrich_page
+                original_enrich = h.ledger.read_assistant_thread_origins
                 count = 0
                 async def revoke_after_page(*args, **kwargs):
                     nonlocal count
@@ -285,7 +285,7 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                         h.server.operator_credential_registry.revoke(credential)
                     return result
                 with monkeypatch.context() as patch:
-                    patch.setattr(origins, "enrich_page", revoke_after_page)
+                    patch.setattr(h.ledger, "read_assistant_thread_origins", revoke_after_page)
                     revoked = await history(client, include_thread_origins=True, chunk_limit=1)
                 assert count >= 4
                 assert direction(revoked) == {pub: expected[pub]}
@@ -301,5 +301,15 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                 async with operator(h, phone) as remaining:
                     assert direction(await history(remaining, include_thread_origins=True)) == {
                         "classified": expected["classified"]}
+                    original_annotation = origins._annotate
+                    def revoke_during_read(*args):
+                        result = original_annotation(*args)
+                        h.server.operator_credential_registry.revoke(phone_credential)
+                        return result
+                    before = await history(remaining)
+                    with monkeypatch.context() as patch:
+                        patch.setattr(origins, "_annotate", revoke_during_read)
+                        after = await history(remaining, include_thread_origins=True)
+                    assert after == before
 
     _run(tmp_path, journey, front_desk=True)
