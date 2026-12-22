@@ -403,25 +403,65 @@ def _fact_names_recipient(notice, fact):
     return fact["owner"] == notice["recipient_stream_id"] and generation in (None, fact["owner_generation"])
 
 
-def prepare_inherited_watch_requests(conn, source, generation, target, target_generation, child):
-    """Keep the desk's replay keys and stable watch IDs when two owners used the same request ID."""
-    occupied = """SELECT request_id FROM v2_watch_wake WHERE owner=? AND owner_generation=?
-                  UNION ALL SELECT request_id FROM v2_watch_cancellations WHERE owner=? AND owner_generation=?"""
-    target_keys = (target, target_generation) * 2
-    watches = "SELECT id FROM v2_watch_wake WHERE owner=? AND owner_generation=? AND child=? AND child_generation=?"
-    source_keys = (source, generation, *child)
-    for row in conn.execute(f"SELECT id, fingerprint, data FROM v2_watch_wake WHERE id IN ({watches}) "
-                            f"AND request_id IN ({occupied})", source_keys + target_keys).fetchall():
-        # The inherited registration's new replay key is visible in watch.list.
-        # Its immutable id still identifies the same subscription for cancellation.
+class AmbiguousWatchRequest(ValueError):
+    code = "ambiguous_watch_request"
+
+
+def _watch_requests(conn, owner, generation):
+    """Registration and cancellation share one replay namespace."""
+    rows = conn.execute("""
+        SELECT request_id, id, child, child_generation, 'register' AS operation
+        FROM v2_watch_wake WHERE owner=? AND owner_generation=?
+        UNION ALL
+        SELECT c.request_id, w.id, w.child, w.child_generation, 'cancel'
+        FROM v2_watch_cancellations c LEFT JOIN v2_watch_wake w
+          ON w.id=c.target AND w.owner=c.owner AND w.owner_generation=c.owner_generation AND w.kind=c.kind
+        WHERE c.owner=? AND c.owner_generation=?""", (owner, generation) * 2)
+    by_key = {}
+    for row in rows:
+        key = row["request_id"]
+        if not key or not row["id"] or key in by_key:
+            raise AmbiguousWatchRequest("ambiguous_watch_request")
+        by_key[key] = row
+    return by_key
+
+
+class WatchCollision(ValueError):
+    code = "watch_request_conflict"
+
+
+def prepare_inherited_watch_requests(conn, source, generation, target, target_generation,
+                                     child=None, *, check_only=False):
+    """Preserve stable ids. Only incoming collisions get a fresh replay key."""
+    incoming = _watch_requests(conn, source, generation)
+    existing = _watch_requests(conn, target, target_generation)
+    occupied = incoming.keys() | existing.keys()
+    changed = []
+    for old, row in incoming.items():
+        if old not in existing or (child and (row["child"], row["child_generation"]) != tuple(child)):
+            continue
+        if check_only:
+            raise WatchCollision("watch_request_conflict")
         key = uuid.uuid4().hex
-        fingerprint = {**json.loads(row["fingerprint"]), "request_id": key}
-        data = {**json.loads(row["data"]), "request_id": key}
-        conn.execute("UPDATE v2_watch_wake SET request_id=?, fingerprint=?, data=? WHERE id=?",
-                     (key, _json(fingerprint), _json(data), row["id"]))
-    conn.execute(f"""UPDATE v2_watch_cancellations SET request_id=lower(hex(randomblob(16)))
-                     WHERE owner=? AND owner_generation=? AND target IN ({watches}) AND request_id IN ({occupied})""",
-                 (source, generation) + source_keys + target_keys)
+        if key in occupied:
+            raise AmbiguousWatchRequest("ambiguous_watch_request")
+        occupied.add(key)
+        if row["operation"] == "register":
+            registration = conn.execute("SELECT fingerprint,data FROM v2_watch_wake WHERE id=?",
+                                        (row["id"],)).fetchone()
+            fingerprint, data = map(json.loads, registration)
+            if fingerprint["request_id"] != old or data["request_id"] != old:
+                raise AmbiguousWatchRequest("ambiguous_watch_request")
+            fingerprint["request_id"] = data["request_id"] = key
+            conn.execute("UPDATE v2_watch_wake SET request_id=?, fingerprint=?, data=? WHERE id=?",
+                         (key, _json(fingerprint), _json(data), row["id"]))
+        else:
+            conn.execute("UPDATE v2_watch_cancellations SET request_id=? "
+                         "WHERE owner=? AND owner_generation=? AND request_id=?",
+                         (key, source, generation, old))
+        changed.append({"id": row["id"], "operation": row["operation"],
+                        "old_request_id": old, "request_id": key})
+    return changed
 
 
 def move_watch_custody_conn(conn, source, generation, target, target_generation, *, child=None,
@@ -435,6 +475,8 @@ def move_watch_custody_conn(conn, source, generation, target, target_generation,
         return 0  # Closed-owner recovery retains its manual restore path.
     if not _live(conn, target, target_generation):
         raise ValueError("stale_generation")
+    prepare_inherited_watch_requests(conn, source, generation, target, target_generation,
+                                     child, check_only=True)
     from work_owed import move_disposition_custody_conn
     move_disposition_custody_conn(conn, source, generation, target, target_generation, child=child)
     where = "owner=? AND owner_generation=?"
@@ -488,6 +530,19 @@ def move_watch_custody_conn(conn, source, generation, target, target_generation,
 
 
 class _WatchWakeStoreMixin:
+    async def prepare_handoff_watches(self, source, generation, target, target_generation, *, record=None):
+        # Re-keying and persisting the mapping form one commit. A lost
+        # receipt comparison rolls the entire change back.
+        def op(conn):
+            with conn:
+                if not _live(conn, source, generation) or not _live(conn, target, target_generation):
+                    raise ValueError("stale_generation")
+                changed = prepare_inherited_watch_requests(
+                    conn, source, generation, target, target_generation, check_only=record is None)
+                if changed:
+                    return record(conn, changed)
+        return await self.submit(op)
+
     async def transfer_watch_custody(self, source, generation, target, target_generation, *, defer_notices=False):
         def op(conn):
             with conn:
@@ -505,8 +560,15 @@ class _WatchWakeStoreMixin:
         def op(conn):
             if not _live(conn, owner, generation):
                 raise ValueError("stale_generation")
-            return [_decode(r) for r in conn.execute("SELECT * FROM v2_watch_wake WHERE kind=? AND owner=? AND owner_generation=? ORDER BY rowid",
-                                                     (kind, owner, generation))]
+            cancelled = {}
+            for row in conn.execute("SELECT target,request_id FROM v2_watch_cancellations "
+                                    "WHERE kind=? AND owner=? AND owner_generation=? ORDER BY rowid",
+                                    (kind, owner, generation)):
+                cancelled.setdefault(row["target"], []).append(row["request_id"])
+            rows = conn.execute("SELECT * FROM v2_watch_wake WHERE kind=? AND owner=? AND owner_generation=? ORDER BY rowid",
+                                (kind, owner, generation))
+            return [{**_decode(row), **({"cancellation_request_ids": cancelled[row["id"]]}
+                                        if row["id"] in cancelled else {})} for row in rows]
         return await self.submit(op)
 
     async def cancel_watch_wake(self, kind, owner, generation, key, *, request_id=None):

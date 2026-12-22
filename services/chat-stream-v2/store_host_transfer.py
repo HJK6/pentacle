@@ -691,18 +691,21 @@ def handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions=froze
     return moved
 
 
-def handoff_custody_move_conn(conn,sid,gen,target,tgen,transferred_questions=frozenset()):
+def handoff_custody_move_conn(conn,sid,gen,target,tgen,transferred_questions=frozenset(),*,record=None):
     """One writer transaction, taken before selection: unclaimed notices and live advisory holds follow a handoff."""
     from coordination_holds import reassign_owner_holds_conn
     conn.execute('BEGIN IMMEDIATE')
     try:
         notices=handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions)
         holds=reassign_owner_holds_conn(conn,sid,gen,target,tgen)
+        moved={'notices_moved':len(notices),'holds_moved':len(holds),'notice_ids':notices,'hold_ids':holds}
+        if record is not None:
+            moved['receipt']=record(conn,moved)
         conn.commit()
     except BaseException:
         conn.rollback()
         raise
-    return {'notices_moved':len(notices),'holds_moved':len(holds),'notice_ids':notices,'hold_ids':holds}
+    return moved
 
 
 # Unanswered direct operator routes whose CURRENT custody is a seat: resolved,

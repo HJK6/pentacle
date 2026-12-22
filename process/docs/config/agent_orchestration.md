@@ -97,6 +97,8 @@ Ask for user input only for a decision, fact or action that the user alone can s
 
 Never close another seat or use a report's terminate option without the corresponding grant. A successor handoff includes the current spec and evidence, and a named owner. Avoid blocking waits when independent work remains; use durable completion notifications and bounded retrieval.
 
+Check the [handoff receipt](../../../docs/handoff_delivery.md) before relying on a successor. Open questions and reminders follow automatically. Keep the original spawn key and both generations for any desk disposition. A timed-out watch request needs a lookup by its original request ID.
+
 ## Typed completion reports
 
 The [agent-orch report contract](../../../services/agent-orch/README.md#completion-report-contract) is runtime authority; use the candidate CLI's `report --help`. These shell examples are templates for real commissioned seats and evidence, never commands to post fabricated reports to a live daemon. Set `CANDIDATE_SHA` to the frozen full 40-hex Git SHA and `GATE_DIGEST` to the SHA256 of the actual evidence index. A scope names paths and checked behavior, including exclusions.

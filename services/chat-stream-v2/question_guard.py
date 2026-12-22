@@ -590,6 +590,21 @@ class QuestionGuard:
 
     # -- handoff ----------------------------------------------------------------
 
+    @staticmethod
+    def _pending_owned(conn, stream_id, generation):
+        for key, raw in conn.execute(
+                "SELECT k,v FROM kv WHERE k GLOB ? OR k GLOB ?",
+                (SCHEDULE_PREFIX + "*", SPAWN_PREFIX + "*")).fetchall():
+            binding = json.loads(raw)
+            if (binding.get("owner_stream_id") == stream_id and binding.get("decision") is None
+                    and binding.get("owner_generation") in (None, "", generation)):
+                yield key, binding
+
+    async def pending_references(self, stream_id, generation):
+        return await self.write(lambda conn: [
+            {"question_id": b["question_id"], "action_sha256": b["action_sha256"]}
+            for _, b in self._pending_owned(conn, stream_id, generation)])
+
     async def transfer_bindings(self, source: dict[str, Any], successor: dict[str, Any]) -> int:
         """Move undecided obligations to the verified successor and revoke the predecessor."""
         old, old_generation = str(source.get("stream_id") or ""), str(source.get("session_generation") or "")
@@ -600,12 +615,7 @@ class QuestionGuard:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 moved = 0
-                for key, raw in conn.execute(
-                        "SELECT k,v FROM kv WHERE k GLOB ? OR k GLOB ?", (SCHEDULE_PREFIX + "*", SPAWN_PREFIX + "*")).fetchall():
-                    binding = json.loads(raw)
-                    if (binding.get("owner_stream_id") != old or binding.get("decision") is not None
-                            or (binding.get("owner_generation") and binding["owner_generation"] != old_generation)):
-                        continue
+                for key, binding in self._pending_owned(conn, old, old_generation):
                     transfer_binding_tx(conn, key, binding, old, old_generation, new, new_generation, at)
                     moved += 1
                 conn.commit()

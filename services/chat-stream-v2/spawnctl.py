@@ -55,6 +55,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import tmux_transport
 import spawn_creation
+import handoff as handoffs
 import hashlib
 import json
 import logging
@@ -478,6 +479,7 @@ class SpawnCtl:
         # Spawn tasks between persisting the pre-paste watermark and the paste.
         self._delivery_critical: set[asyncio.Task[Any] | None] = set()
         # Task-owned source fences cannot be supplied in a client payload.
+        self._handoffs: dict[tuple[str, str], handoffs.Operation] = {}
         self._handoff_fences: dict[asyncio.Task[Any], tuple[str, str]] = {}
         self._codex_boot_semaphores: dict[str, asyncio.Semaphore] = {}
         # Serialize the complete admission lifecycle for one native Claude
@@ -2090,6 +2092,20 @@ class SpawnCtl:
             state = await self.store.transfer_authority_state(auth.get('stream_id'), auth.get('session_generation'))
             if state:
                 raise TransferError('authority_' + state)
+        # A second live call must be able to observe a published handoff
+        # while the first call still holds the actor lock.
+        host = str(msg.get("host") or local_host).strip()
+        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        if msg.get("handoff") and (host, key) in self._handoffs:
+            record = await self.store.spawn_record_for_key(host, key)
+            if record and record["kind"] == "terminal" and record["row"]["state"] == "delivered":
+                row = record["row"]
+                (msg.get("_auth_context") or {}).pop("wip_decision", None)
+                if self._spawn_payload_hash(msg) != row.get("request_payload_hash"):
+                    raise VerbError("idempotency_key_conflict", "key belongs to a different spawn request")
+                return await self._reply_from_replay(host, str(msg.get("request_id") or ""),
+                    "terminal", row, key, dead_is_error=False)
+        if auth.get('token_verified'):
             context = actor_context.set((auth.get('stream_id'), auth.get('session_generation')))
         try:
             task = asyncio.create_task(self._spawn_effect_guarded(msg, local_host, admission=admission))
@@ -2373,7 +2389,7 @@ class SpawnCtl:
 
     async def _reply_from_replay(
         self, host: str, request_id: str, kind: str, row: dict[str, Any],
-        idempotency_key: str, *, dead_is_error: bool = True,
+        idempotency_key: str, *, dead_is_error: bool = True, caller=None,
     ) -> dict[str, Any]:
         """Build the truthful reply for a same-key spawn that the atomic claim
         resolved to an existing session — no second pane. Carries the AC9 admitted
@@ -2394,9 +2410,29 @@ class SpawnCtl:
         if kind == "terminal":
             state = str(row.get("state"))
             if state == "delivered":
+                operation = receipt.get("handoff")
+                if operation and handoffs.unfinished(operation) and caller:
+                    auth = caller.get("_auth_context") or {}
+                    expected = operation.get("authorization") or {}
+                    if (operation.get("kind") in ("self", "parent") and auth.get("token_verified")
+                            and (auth.get("stream_id"), auth.get("session_generation"))
+                            == (expected.get("actor"), expected.get("generation"))
+                            and self._spawn_payload_hash(caller) == row.get("request_payload_hash")):
+                        operation = await handoffs.recover(self, operation, caller=True)
+                        receipt = {**receipt, "handoff": operation}
+                if operation:
+                    # A dead successor is a manual handoff stop. Never advise
+                    # respawning it under a new request.
+                    dead_is_error = False
                 # A terminal DELIVERED outcome with a still-live row is the clean
                 # replay: same spawn.ok, same stream id, no new pane.
                 session = self.sessions.get(f"{host}:{recorded_name}")
+                if operation and (not session or session.get("status") != "open"
+                                  or session.get("session_generation") != operation.get("successor_generation")):
+                    return {"type": "spawn.ok", "ok": True, "request_id": recorded_request_id,
+                            "stream_id": f"{host}:{recorded_name}", "replayed": True,
+                            "do_not_respawn": True, "handoff": operation,
+                            "initial_prompt_delivery": receipt, **admitted}
                 if dead_is_error:
                     dead_reason = await self._replayed_seat_dead_reason(host, recorded_name, session)
                     if dead_reason is not None:
@@ -2668,7 +2704,7 @@ class SpawnCtl:
                     f"idempotency_key already bound to a different spawn payload on {host}",
                 )
             return await self._reply_from_replay(
-                host, request_id, recorded["kind"], prior, idempotency_key,
+                host, request_id, recorded["kind"], prior, idempotency_key, caller=msg,
             )
 
         model_routing = self.store.model_routing.launch
@@ -2740,6 +2776,10 @@ class SpawnCtl:
 
         if replay := await recorded_reply():
             return replay
+        if msg.get("handoff") and (msg.get("_auth_context") or {}).get("token_verified"):
+            refusal = await self.sessions.may_mutate_seat(msg["_auth_context"], predecessor)
+            if refusal:
+                raise VerbError(refusal, "Handoff requires the current owner, parent or lifecycle manager")
         commissioner_options = {}
         if (open_overrides.get("role", msg.get("role")) == "lead" and spec_binding.get("spec_id")
                 and not authority_restore_request(msg)):
@@ -2825,7 +2865,7 @@ class SpawnCtl:
                     raise VerbError("stale_owner_generation", "Handoff source generation changed")
                 if status == "replay":
                     return await self._reply_from_replay(
-                        host, request_id, claim["kind"], claim["row"], idempotency_key
+                        host, request_id, claim["kind"], claim["row"], idempotency_key, caller=msg
                     )
                 if status == "conflict":
                     raise VerbError(
@@ -2905,12 +2945,22 @@ class SpawnCtl:
         # Set on entry to the ordinary confirmed-failure write: an escape from
         # there on keeps the base teardown, so a committed failure frees the name.
         failure_recording = False
+        handoff_key = (host, idempotency_key or request_id)
         # Preserve prompt intent across failures before `_prepare_brief`.
         delivery_receipt: dict[str, Any] = {
             "state": "requested" if self._prompt_requested(msg) else "not_requested"
         }
         try:
             policy = getattr(self.sessions, "assistant", None)
+            if msg.get("handoff"):
+                protected = policy and policy.protects(predecessor)
+                pending = handoffs.pending(msg, predecessor, f"{host}:{name}", spawn_generation,
+                    daemon=self.sessions.local_host, request_id=request_id, key=handoff_key[1],
+                    payload_hash=payload_hash or self._spawn_payload_hash(msg),
+                    grant=await self.store.lifecycle_authority_current() if protected else None)
+                if pending["kind"] == "manager":
+                    pending["authorization"]["manager"] = await self.store.lifecycle_authority_effective()
+                self._handoffs[handoff_key] = handoffs.Operation(self, pending)
             if policy is not None and policy.protects(open_flds):
                 await policy.available(
                     host, excluding=f"{host}:{name}",
@@ -3122,14 +3172,12 @@ class SpawnCtl:
                 # Admission is complete; partial post-steps must preserve the
                 # live successor and replay honestly, never enter spawn rollback.
                 if msg.get("handoff"):
-                    disposition = await self._finish_handoff(msg, f"{host}:{name}")
                     try:
-                        if not await self.store.record_handoff_outcome(host, name, request_id, disposition):
-                            raise RuntimeError("handoff receipt request fence moved")
+                        disposition = await self._finish_handoff({**msg, "request_id": request_id}, f"{host}:{name}")
                     except Exception:
-                        log.exception("handoff disposition persistence failed")
-                        disposition = {**disposition, "state": "indeterminate", "stage": "receipt",
-                                       "error_code": "handoff_receipt_unconfirmed"}
+                        log.exception("Handoff interrupted after delivery for %s:%s", host, name)
+                        disposition = {**self._handoffs[handoff_key].receipt, "state": "indeterminate",
+                                       "stage": "receipt", "error_code": "handoff_receipt_unconfirmed"}
                     reply["initial_prompt_delivery"]["handoff"] = disposition
                     reply["handoff"] = disposition
                 return reply
@@ -3491,6 +3539,8 @@ class SpawnCtl:
                 )
             raise
         finally:
+            if msg.get("handoff"):
+                self._handoffs.pop(handoff_key, None)
             if boot_semaphore is not None:
                 boot_semaphore.release()
             # The id is released on BOTH paths: on success the sessions row is
@@ -4102,9 +4152,11 @@ class SpawnCtl:
             resolution["model_routing"] = receipt["model_routing"] = decision
         _idem_key = str(msg.get("idempotency_key") or request_id).strip()
         if msg.get("handoff"):
-            receipt["handoff"] = {"state": "pending", "stage": "post_steps",
-                                  "predecessor": msg.get("handoff_from_stream_id"),
-                                  "successor": f"{host}:{name}"}
+            _idem_key = _idem_key or request_id
+            operation = self._handoffs[host, _idem_key]
+            operation.receipt["authorization"]["account_binding"] = handoffs.binding_digest(
+                open_flds.get("account_binding"))
+            receipt["handoff"] = operation.receipt
         await self.store.set_spawn_outcome(
             host, name, "delivered", request_id=request_id,
             reason=receipt["state"], delivery_evidence=evidence,
@@ -4459,137 +4511,26 @@ class SpawnCtl:
             raise VerbError("stale_owner_generation", "Scheduled handoff owner generation changed or is unbound")
         return str(generation)
 
-    async def _require_reserved_successor(self, source_id: str, source_generation: str, successor_id: str) -> str:
-        """Return the reserved successor's generation, or refuse and close this seat.
-
-        Only the one successor that this source generation reserved at its
-        spawn claim may take its work or custody. A late stale candidate gets
-        no authority first, then is closed through the normal session close."""
-        succ_host, succ_name = self.sessions.split(successor_id)
-        async with self.sessions._lifecycle_lock(succ_host, succ_name):
-            reserved = await self.store.handoff_successor(source_id, source_generation)
-            successor = await self.store.fetch_session(succ_host, succ_name) or {}
-            generation = str(successor.get("session_generation") or "")
-            reserved_id = f"{reserved['host']}:{reserved['session_name']}" if reserved else None
-            if reserved is not None and (reserved_id, reserved["successor_generation"]) == (successor_id, generation):
-                return generation
-            closed = {}
-            if successor.get("status") == "open":
-                closed = await self.sessions._close_locked(succ_host, succ_name, reason="handoff_successor_stale",
-                                                           expected_generation=generation)
-            log.warning("handoff successor refused source=%s successor=%s reserved=%s",
-                        source_id, successor_id, reserved_id)
-            raise VerbError("handoff_successor_stale", "This seat is not the source's reserved successor",
-                            reserved_successor=reserved_id,
-                            stale_closed=successor.get("status") != "open"
-                            or not any(closed.get(k) for k in ("failed", "stale_generation", "deferred")))
-
     async def _finish_handoff(self, msg: dict[str, Any], successor_stream_id: str) -> dict[str, Any]:
-        """Stop at the first failed post-step; keep the admitted successor.
-
-        Scheduled stale-owner rejection retains its pre-effect rollback contract.
-        Other failures are durable partial outcomes, recovered explicitly through
-        existing reparent/close authority rather than another successor spawn.
-        """
-        handoff_from = str(msg.get("handoff_from_stream_id") or "").strip()
-        result: dict[str, Any] = {"state": "incomplete", "predecessor": handoff_from,
-                                 "successor": successor_stream_id, "children_moved": 0, "prompts_moved": 0}
-        if ":" not in handoff_from:
-            return {**result, "stage": "source", "error_code": "handoff_source_unknown"}
-        src_host, src_name = handoff_from.split(":", 1)
-        policy = getattr(self.sessions, "assistant", None)
-        held = self._handoff_fences.get(asyncio.current_task())
-        fenced = bool(held and held[0] == handoff_from)
-        stage = "source"
-        try:
-            async with policy.authority_lock if policy and not fenced else nullcontext():
-                async with self.sessions._lifecycle_lock(src_host, src_name) if not fenced else nullcontext():
-                    source = await self.store.fetch_session(src_host, src_name)
-                    admitted_generation = self._scheduled_handoff_generation(msg, source, policy)
-                    if fenced and admitted_generation != held[1]:
-                        raise VerbError("stale_owner_generation", "Scheduled handoff admission binding changed")
-                    if source is None or source.get("status") != "open":
-                        raise VerbError("handoff_source_closed", "Handoff source is no longer open")
-                    source_generation = admitted_generation or self.sessions._row_generation(source)
-                    stage = "successor"
-                    # The claim recorded the generation as the store reads it.
-                    reserved_generation = await self._require_reserved_successor(
-                        handoff_from, str(source.get("session_generation") or ""), successor_stream_id)
-                    stage = "children"
-                    if bool(msg.get("reparent_children", True)):
-                        result["children_moved"] = None  # a partial exception leaves the count unknown
-                        result["children_moved"] = await self.sessions.reparent_children(handoff_from, successor_stream_id)
-                    succ_host, succ_name = self.sessions.split(successor_stream_id)
-                    # Retain the live successor's generation through ownership
-                    # transfer and retirement; acquire lifecycle before graph.
-                    async with self.sessions._lifecycle_lock(succ_host, succ_name), self.sessions._graph_lock:
-                        successor = await self.store.fetch_session(succ_host, succ_name)
-                        if successor is None or successor.get("status") != "open":
-                            raise VerbError("handoff_successor_closed", "Handoff successor is no longer open")
-                        if str(successor.get("session_generation") or "") != reserved_generation:
-                            raise VerbError("handoff_successor_stale", "Handoff successor generation changed")
-                        await self.store.work_lane_handoff(handoff_from, successor_stream_id, check_only=True)
-                        await self.sessions._guard_child_preservation(handoff_from)
-                        stage = "prompts"
-                        notify = getattr(self, "consent_notify", None)
-                        if notify is not None:
-                            result["prompts_moved"] = None
-                            result["prompts_moved"] = await notify.transfer_questions_for_handoff(source, successor)
-                        # The exact generation's open work lane follows the successor.
-                        stage = "work_lanes"
-                        result["work_lanes_moved"] = len(
-                            await self.store.work_lane_handoff(handoff_from, successor_stream_id))
-                        stage = "watch_custody"
-                        result["watches_moved"] = await self.store.transfer_watch_custody(
-                            handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
-                            str(successor.get("session_generation") or ""), defer_notices=True)
-                        stage = "custody"
-                        owned = frozenset()
-                        if notify is not None:
-                            owned = await notify.questions_owned_by(
-                                successor_stream_id, str(successor.get("session_generation") or ""))
-                        moved = await self.store.handoff_custody_move(
-                            handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
-                            str(successor.get("session_generation") or ""), owned)
-                        result["notices_moved"] = moved["notices_moved"]
-                        result["holds_moved"] = moved["holds_moved"]
-                        stage = "source_close"
-                        self.sessions.assistant.guard_close(source, "handed_off")
-                        closed = await self.sessions._close_locked(src_host, src_name, reason="handed_off",
-                            close_kind="handed_off", expected_generation=source_generation)
-                        if closed.get("stale_generation") and admitted_generation:
-                            raise VerbError("stale_owner_generation", "Scheduled handoff owner generation changed")
-                        if any(closed.get(key) for key in ("failed", "stale_generation", "already_closed")):
-                            raise VerbError("handoff_source_not_closed", str(closed.get("reason") or "Source retirement not confirmed"))
-                        stage = "authority_carry"
-                        auth = msg.get("_auth_context") or {}
-                        scheduled = auth.get("service_actor") == "daemon:scheduler"
-                        carry_allowed = not scheduled or bool(admitted_generation)
-                        if scheduled and carry_allowed:
-                            grant = await self.store.lifecycle_authority_current()
-                            carry_allowed = (grant["stream_id"] == handoff_from
-                                and grant["session_generation"] == admitted_generation)
-                        if policy and policy.protects(source) and carry_allowed:
-                            moved = await self.store.lifecycle_authority_carry_on_handoff(
-                                handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
-                                str(successor.get("session_generation") or ""), policy.role)
-                            if moved:
-                                await self.hooks.on_authority_carried(moved, successor_stream_id, scheduled)
-        except Exception as exc:
-            if getattr(exc, "code", "") == "stale_owner_generation":
-                raise
-            result.update(stage=stage, error_code=getattr(exc, "code", "handoff_post_step_failed"),
-                          error=str(exc)[:300], **getattr(exc, "extra", {}))
-            result["next_action"] = "Inspect successor and partial ownership; reparent remaining children, then explicitly close predecessor"
-            log.warning("handoff incomplete predecessor=%s successor=%s stage=%s code=%s",
-                        handoff_from, successor_stream_id, stage, result["error_code"],
-                        extra={"subsystem": "lifecycle", "bug_ref": "handoff_post_steps_atomicity_2026_09"})
-            return result
-        result.update(state="complete", stage="complete")
-        log.info("handoff complete predecessor=%s successor=%s children=%s prompts=%s",
-                 handoff_from, successor_stream_id, result["children_moved"], result["prompts_moved"],
-                 extra={"subsystem": "lifecycle", "bug_ref": "handoff_post_steps_atomicity_2026_09"})
-        return result
+        """Complete an admitted spawn, or a direct lifecycle transition."""
+        source_id = str(msg.get("handoff_from_stream_id") or "").strip()
+        host, name = self.sessions.split(successor_stream_id)
+        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        operation = self._handoffs.get((host, key or msg.get("request_id")))
+        if operation is None:
+            if ":" not in source_id:
+                return {"state": "incomplete", "stage": "source", "error_code": "handoff_source_unknown"}
+            source = await self.store.fetch_session(*self.sessions.split(source_id))
+            target = await self.store.fetch_session(host, name)
+            operation = handoffs.Operation(self, {
+                "predecessor": source_id, "successor": successor_stream_id,
+                "source_generation": (source or {}).get("session_generation"),
+                "successor_generation": (target or {}).get("session_generation"),
+                "kind": "scheduled" if (msg.get("_auth_context") or {}).get("service_actor") == "daemon:scheduler" else "direct",
+                "reparent_children": bool(msg.get("reparent_children", True)),
+                "steps": {}, "children_moved": 0, "prompts_moved": 0,
+            })
+        return await operation.run(msg)
 
     # -- reservation identity probes (spec §D1) ------------------------------
 
@@ -4835,6 +4776,8 @@ class SpawnCtl:
         burning an invisible provider seat. Ambiguous rollback liveness retains
         the intent for a later reconciliation pass.
 
+        Delivered handoffs share that rotation. Their pending delivery receipt
+        authorizes custody recovery only, never another launch or adoption.
         Startup retains the existing full local pass. The existing
         SessionReconciler also calls this with ``recurring=True, limit=1``;
         positive host evidence and one actor-local rotation keep that pass both
@@ -4886,6 +4829,20 @@ class SpawnCtl:
                     if configured and not self.hosts.is_online(host):
                         continue
             actionable.append(res)
+        # Rotate delivered work and undelivered intents together. A recurring
+        # pass still admits at most one operation. Never enter adoption or
+        # rollback for an existing delivery.
+        pending = await self.store.read_feature(
+            lambda conn: list(handoffs.candidates(conn, self.sessions.local_host)))
+        for row, receipt in pending:
+            if not handoffs.proved(row, receipt):
+                if not recurring:
+                    legacy = {**receipt, "host": row["host"], "request_id": row["request_id"],
+                              "key": row["idempotency_key"]}
+                    handoffs.log_stop(handoffs.manual(legacy, "receipt", "handoff_proof_missing"))
+                continue
+            if (row["host"], receipt["key"]) not in self._handoffs:
+                actionable.append({**row, "handoff": receipt})
         actionable.sort(key=lambda row: (str(row.get("host") or ""), str(row.get("session_name") or "")))
         if recurring and actionable and self._intent_reconcile_cursor:
             cursor = self._intent_reconcile_cursor
@@ -4904,6 +4861,9 @@ class SpawnCtl:
             prior_owner = str(res.get("owner_instance_id") or "")
             if recurring:
                 self._intent_reconcile_cursor = f"{host}:{name}"
+            if res.get("handoff"):
+                await handoffs.recover(self, res["handoff"])
+                continue
             claimed = False
             if self.instance_id:
                 claimed = await self.store.claim_spawn_intent(

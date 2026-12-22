@@ -3081,7 +3081,9 @@ class Notify:
         if parts:
             await self._db.call('project_host_transfers', parts)
 
-    async def transfer_questions_for_handoff(self, source: dict, successor: dict) -> int:
+    async def transfer_questions_for_handoff(
+        self, source: dict, successor: dict, *, recover_questions: frozenset[str] = frozenset(),
+    ) -> int:
         """Caller retains the source/successor lifecycle locks through close."""
         await self._await_ready()
         nids = await self._db.call("transfer_open_questions_for_handoff",
@@ -3090,17 +3092,43 @@ class Notify:
         if self.question_guard is not None:
             # The bound action and its release authority follow the same verified transition.
             await self.question_guard.transfer_bindings(source, successor)
+        if recover_questions:
+            # A previous attempt can commit the address before guard transfer.
+            # Rebuild only open cards still held by this exact successor.
+            owned = await self._open_seat_questions(successor["stream_id"], successor["session_generation"])
+            recovered = [q["notification_id"] for q in owned if q["question_id"] in recover_questions]
+            nids = list(dict.fromkeys([*nids, *recovered]))
         for nid in nids:
             await self._broadcast_notification_by_id(nid)
         return len(nids)
 
-    async def questions_owned_by(self, stream_id: str, generation: str) -> frozenset[str]:
-        """Notification ids of open questions whose asking pair is now exactly (stream_id, generation)."""
+    async def handoff_question_state(self, question_id: str) -> dict | None:
         await self._await_ready()
-        questions = await self._db.call("list_agent_questions", producer_stream_id=stream_id, open_only=True)
-        return frozenset(str(q["notification_id"]) for q in questions
-                         if q.get("producer_stream_id") == stream_id
-                         and q.get("producer_session_generation") == generation)
+        row = await self._db.call("get_agent_question", question_id)
+        if row:
+            return {field: row.get(field) for field in
+                    ("state", "producer_stream_id", "producer_session_generation")}
+
+    async def _open_seat_questions(self, stream_id: str, generation: str) -> list[dict]:
+        """Thread questions retain their author. Their handler follows the thread binding."""
+        await self._await_ready()
+        questions = await self._db.call("list_agent_questions", producer_stream_id=stream_id,
+                                        open_only=True, limit=None)
+        return [q for q in questions if q.get("origin_thread_id") is None
+                and q.get("producer_stream_id") == stream_id
+                and q.get("producer_session_generation") == generation]
+
+    async def handoff_references(self, stream_id: str, generation: str) -> dict:
+        """Read both stores separately so an interrupted guard transfer is visible."""
+        questions = await self._open_seat_questions(stream_id, generation)
+        guards = (await self.question_guard.pending_references(stream_id, generation)
+                  if self.question_guard is not None else [])
+        return {"questions": [q["question_id"] for q in questions], "permissions": guards}
+
+    async def questions_owned_by(self, stream_id: str, generation: str) -> frozenset[str]:
+        """Notification IDs held directly by this seat generation."""
+        questions = await self._open_seat_questions(stream_id, generation)
+        return frozenset(str(q["notification_id"]) for q in questions)
 
     async def _expire_if_stale(self, question: dict | None) -> dict | None:
         """If an open question's asker is gone/replaced, expire the pair and

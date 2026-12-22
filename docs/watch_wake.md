@@ -50,8 +50,10 @@ the predecessor's notices. Insertion and baseline advancement are atomic.
 receipts from the predecessor's exact generation to the successor before
 retirement. Their ids, notes, due times and consumed state stay intact. Pending
 notices tied to those facts follow the successor with the same notice identity.
-A custody-key conflict stops handoff before retiring the source and reports an
-incomplete handoff for explicit recovery.
+A replay-key collision stops the first attempt before questions move. The
+daemon resumes automatically and changes only conflicting incoming keys.
+Cancellation keeps its key occupied. See [handoff delivery](handoff_delivery.md)
+for list readback, timeout reconciliation and manual stops.
 
 Reparenting one child moves only watches, facts and cancellation receipts bound
 to that child from its old parent to the new parent. The old parent's unrelated

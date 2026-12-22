@@ -49,6 +49,9 @@ async def daemon(tmp_path, *, with_reconciler=False, restart=False, keep_panes=F
                     spawnctl=ctl, local_host=HOST)
     server.notify = notify
     server.handlers.update(notify.wire_handlers())
+    # Match main.run: stale-question retirement must see the adopted rows.
+    if restart:
+        await sessions.refresh()
     await notify.start()
     async def closed(sid, *, session_generation=None, reason=""):
         await notify.expire_questions_for_closed_producer(sid, generation=session_generation)
@@ -56,9 +59,7 @@ async def daemon(tmp_path, *, with_reconciler=False, restart=False, keep_panes=F
     try:
         await link_specs(store, SPEC)
         token = "fixture-source-token"
-        if restart:
-            await sessions.refresh()
-        else:
+        if not restart:
             await tmux.new_session("source", COMMAND)
             await sessions.open(HOST, "source", provider="claude",
                                 effective_model="claude-sonnet-5", effective_effort="high")
@@ -94,6 +95,9 @@ async def daemon(tmp_path, *, with_reconciler=False, restart=False, keep_panes=F
                 server.reconciler = SessionReconciler(sessions, Hosts(local_host=HOST))
                 fixture += (port, server.reconciler)
             yield fixture
+    except BaseException:
+        keep_panes = False
+        raise
     finally:
         await server.close()
         pending = list(ctl._background_spawns)

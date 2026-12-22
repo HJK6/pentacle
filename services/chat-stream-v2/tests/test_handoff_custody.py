@@ -169,7 +169,8 @@ def test_retry_after_partial_handoff_moves_nothing_twice():
     asyncio.run(run())
 
 
-def test_custody_move_is_one_writer_transaction(monkeypatch):
+@pytest.mark.parametrize("failure", ["hold", "receipt"])
+def test_custody_move_is_one_writer_transaction(monkeypatch, failure):
     import coordination_holds
 
     def broken(*args):
@@ -180,9 +181,14 @@ def test_custody_move_is_one_writer_transaction(monkeypatch):
             gen, sgen = await seats(store, opened)
             await enqueue(store, 'atomic', gen)
             held = await hold_for(store, SOURCE)
-            monkeypatch.setattr(coordination_holds, 'reassign_owner_holds_conn', broken)
-            with pytest.raises(RuntimeError, match='hold step failed'):
-                await store.handoff_custody_move(SOURCE, gen, SUCCESSOR, sgen)
+            def fail_receipt(conn, moved):
+                assert moved['notice_ids'] == ['atomic'] and moved['hold_ids'] == [held['id']]
+                raise RuntimeError('receipt step failed')
+
+            if failure == 'hold':
+                monkeypatch.setattr(coordination_holds, 'reassign_owner_holds_conn', broken)
+            with pytest.raises(RuntimeError, match=f'{failure} step failed'):
+                await store.handoff_custody_move(SOURCE, gen, SUCCESSOR, sgen, record=fail_receipt)
             row = await notice(store, 'atomic')
             assert row['recipient_stream_id'] == SOURCE and row['metadata']['generation'] == gen
             hold = await store.submit(lambda c: dict(c.execute('SELECT * FROM holds WHERE id=?', (held['id'],)).fetchone()))

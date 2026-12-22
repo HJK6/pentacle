@@ -49,6 +49,11 @@ change between fence commit and that check. The pending-input check under the pa
 the pre-termination check under the lifecycle lock also use ThreadLedger.write to observe
 committed receiver holds. These locked checks run on the writer.
 
+Spawn reconciliation discovers delivered handoffs on the feature reader.
+Under both lifecycle locks, `handoff.Operation.references` reads reminder IDs
+on the writer to observe the exact state before and after custody changes.
+Receipt revisions and watch key changes use the writer in the same transaction.
+
 Protected scheduled handoffs are an exception to the lock rule. They retain
 authority and lifecycle locks across account selection. The advisory pool
 preflight in `AccountRuntime._pool_launch` may wait up to one second on the

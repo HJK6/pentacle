@@ -49,6 +49,10 @@ The focused regressions are `test_tell_late_proof_ack_diagnostic.py` and
 
 ## Outbox delivery outcomes after a handoff
 
+The [handoff delivery contract](handoff_delivery.md) describes the separate
+spawn receipt, pending question and reminder custody, and how to inspect a
+stopped transfer. A successful tell does not prove handoff completion.
+
 The [outbox](../services/chat-stream-v2/README.md) creates one delivery outcome
 per adverse notice. Its original target and generation stay in metadata. Before
 input, a closed target can pass that outcome through a unique chain of direct
