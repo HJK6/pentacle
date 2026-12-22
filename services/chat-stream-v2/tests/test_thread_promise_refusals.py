@@ -1,0 +1,181 @@
+"""Direct promise admission rejects combined writes and keeps answer duty intact."""
+
+import pytest
+
+from store_routing import _open_direct_dispatches_conn
+from test_advisor_rule_forward import input_row, operator
+from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, _run
+from test_assistant_owed import ASSISTANT, ROOT, auth, note, owed, reply
+from test_thread_cutover import cutoff
+from test_thread_direct import prepare
+from test_thread_direct_home import seat
+from test_thread_publish_tags import run
+from test_thread_record import enable, rpc
+from test_thread_registry import command
+from test_thread_leads import NEXT, seat as lead_seat
+from test_thread_replies import prepare as delegated
+
+SWITCH = "PENTACLE_THREAD_PROMISES_ENABLED"
+REFUSAL = "thread_promise_refusal"
+
+
+async def private_refusals(h):
+    return await h.store.submit(lambda conn: [dict(row) for row in conn.execute(
+        "SELECT * FROM v2_outbound_notices WHERE kind=?", (REFUSAL,))])
+
+
+async def new_home_input(h, clients, key):
+    async with operator(h, clients[0][1]) as writer:
+        stored = await writer.rpc("send", request_id=key, stream_id=COMPOSITE_CHAT,
+                                  msg_id=key, message="What is next?", thread_home_v2=True)
+        assert stored.get("receipt_id"), stored
+    await h.composite._run_worker()
+    return (await input_row(h, key))["dispatch_id"]
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("state", ["final", "acknowledged"])
+def test_home_rpc_refuses_combined_answer(tmp_path, monkeypatch, state):
+    from test_thread_start import clients
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(SWITCH, "1")
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        await enable(h)
+        await cutoff(h)
+
+        async def deliver(_):
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = deliver
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        async with clients(h, tmp_path) as devices:
+            key = "protected-input"
+            dispatch = await new_home_input(h, devices, key)
+            answer = dict(request_id="publish:" + dispatch + (":ack" if state == "acknowledged" else ""),
+                          composite_stream_id=COMPOSITE_CHAT, dispatch_id=dispatch,
+                          reply_to_message_id=key, response_state=state,
+                          publish_kind="status" if state == "acknowledged" else "prose",
+                          message="Private reply body")
+            async with seat(h, SEAT_A) as desk:
+                for _ in range(2):
+                    refused = await desk("assistant.publish", **answer, owes="Send the result", owes_due="+2h")
+                    assert refused.get("error_code") == "thread_promise_direct_required", refused
+                pending = await h.store.submit(lambda conn: _open_direct_dispatches_conn(conn, COMPOSITE_CHAT))
+                assert [row["input_identity"] for row in pending] == [key]
+                denied, = await private_refusals(h)
+                assert "Private reply body" not in str(denied)
+                assert denied["recipient_stream_id"] == SEAT_A
+                assert (await desk("assistant.publish", **answer)).get("event_id")
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_delegated_final_refuses_promise_fields_and_can_still_answer(tmp_path, monkeypatch):
+    monkeypatch.setenv(SWITCH, "1")
+
+    async def journey(h):
+        await delegated(h)
+        answer = dict(message_id="a", state="final", message="Delegated answer")
+        for _ in range(2):
+            with pytest.raises(ValueError, match="^thread_promise_direct_required"):
+                await command(h, "reply", caller=h.lead, **answer, owes="Send the result", owes_due="+2h")
+        assert not await h.publications(h.dispatch)
+        denial, = await private_refusals(h)
+        assert "Delegated answer" not in str(denial)
+        assert (await command(h, "reply", caller=h.lead, **answer)).get("event_id")
+
+    run(tmp_path, journey)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_historical_result_never_settles_existing_promise(tmp_path, monkeypatch, linked):
+    from test_assistant_owed_links import GUIDE, index, observe
+
+    async def journey(h):
+        source = await h.route("promise-source")
+        if linked:
+            monkeypatch.setenv("PENTACLE_ASSISTANT_WORK_LINKS_ENABLED", "1")
+            await index(h)
+            await observe(h, GUIDE, "completed")
+        fields = {"owes_spec": GUIDE} if linked else {}
+        first = await h.composite.publish(reply(h, source, owes="Send the result", **fields), actor_stream_id=ROOT)
+        oid = first["owed_id"]
+        publication = await h.composite.publish(note(h, "past-result", ref="owed:" + oid), actor_stream_id=ROOT)
+        assert publication["event_id"]
+
+        monkeypatch.setenv(SWITCH, "1")
+        for _ in range(2):
+            with pytest.raises(ValueError, match="^thread_promise_direct_required"):
+                await owed(h, "close", owed_id=oid, delivered_by="past-result")
+        assert (await owed(h, "show", owed_id=oid))["item"]["state"] == "open"
+        refusal, = await private_refusals(h)
+        assert oid in str(refusal)
+        assert refusal["source_stream_id"] == ASSISTANT
+
+    run(tmp_path, journey)
+
+
+@pytest.mark.parametrize("actor", ["hidden", "stale", "unrelated"])
+def test_only_current_visible_assignment_can_post(tmp_path, monkeypatch, actor):
+    monkeypatch.setenv(SWITCH, "1")
+
+    async def journey(h):
+        await delegated(h)
+        caller = h.lead
+        if actor == "hidden":
+            def hide(conn):
+                with conn:
+                    conn.execute("UPDATE sessions SET visibility='hidden' WHERE host=? AND session_name=?",
+                                 caller["stream_id"].split(":", 1))
+            await h.store.submit(hide)
+        elif actor == "stale":
+            caller = dict(h.lead, session_generation="previous-generation")
+        else:
+            caller = await lead_seat(h, NEXT)
+        snapshot = await h.answers()
+        for _ in range(2):
+            with pytest.raises(ValueError, match="^thread_promise_unavailable"):
+                await command(h, "post", h.thread, caller=caller, key="refused-owner",
+                              message="Never visible", owes="Send the result", owes_due="+1h")
+        assert await h.answers() == snapshot
+        denial, = await private_refusals(h)
+        assert "Never visible" not in str(denial)
+
+    run(tmp_path, journey)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_automated_household_publication_cannot_open_promise(tmp_path, monkeypatch):
+    from test_thread_start import clients
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(SWITCH, "1")
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        await enable(h)
+        await cutoff(h)
+
+        async def deliver(_):
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = deliver
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        async with clients(h, tmp_path) as devices:
+            await new_home_input(h, devices, "household-source")
+        home, = (await rpc(h, "thread.list"))["threads"]
+        note = dict(request_id="household-due:fixture", composite_stream_id=COMPOSITE_CHAT,
+                    publish_kind="prose", response_state="final", note_type="reminder",
+                    ref="message:household-source", tags=["thread:" + home["thread_id"]], message="Due today")
+        async with seat(h, SEAT_A) as desk:
+            for _ in range(2):
+                refused = await desk("assistant.publish", **note, owes="Follow up", owes_due="+1h")
+                assert refused.get("error_code") == "thread_promise_direct_required", refused
+            refusal, = await private_refusals(h)
+            assert "Due today" not in str(refusal)
+            assert (await desk("assistant.publish", **note)).get("event_id")
+
+    _run(tmp_path, journey, front_desk=True)
