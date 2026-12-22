@@ -12,15 +12,15 @@ function createThreadDraftQueue({ namespace, outbox } = {}) {
   function item(threadId) {
     if (typeof threadId !== 'string' || !threadId) throw new TypeError('Thread ID required');
     let value = threads.get(threadId);
-    if (!value) { value = { tail: Promise.resolve(), sequence: 0, text: null, failed: false }; threads.set(threadId, value); }
+    if (!value) { value = { tail: Promise.resolve(), sequence: 0, edit: null, failed: false }; threads.set(threadId, value); }
     return value;
   }
-  function save(threadId, text, resumeId) {
+  function save(threadId, text, resumeId, images) {
     if (typeof text !== 'string') throw new TypeError('Draft text required');
-    const value = item(threadId), sequence = ++value.sequence; value.text = text;
-    const work = value.tail.catch(() => {}).then(() => outbox.saveDraft(threadId, text, resumeId));
+    const value = item(threadId), sequence = ++value.sequence; value.edit = { text, ...(resumeId && {resumeId}), ...(images?.length && {attachments: images}) };
+    const work = value.tail.catch(() => {}).then(() => outbox.saveDraft(threadId, text, resumeId, images));
     value.tail = work; own.add(work);
-    work.then(() => { if (value.sequence === sequence) { value.failed = false; value.text = null; } },
+    work.then(() => { if (value.sequence === sequence) { value.failed = false; value.edit = null; } },
       () => { if (value.sequence === sequence) value.failed = true; }).finally(() => own.delete(work));
     return work;
   }
@@ -33,7 +33,7 @@ function createThreadDraftQueue({ namespace, outbox } = {}) {
       // write left a recoverable in-memory edit.
       const persisted = await readOutbox.readDraftSnapshot(threadId);
       if (observed !== value.tail) continue;
-      if (value.failed) return { text: value.text, version: 0, failed: true };
+      if (value.failed) return { ...value.edit, version: 0, failed: true };
       return { ...persisted, failed: false };
     }
   }

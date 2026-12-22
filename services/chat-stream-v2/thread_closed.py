@@ -65,14 +65,14 @@ def _destination(conn, ledger, actor, auth, key, body, decision):
 
 async def admit(ledger, args, auth):
     actor = start._operator(ledger, auth)
-    identity, key = record._fields(args, "input", "closed_decision")
+    identity, key = record._fields(args, "input", "closed_decision", "attachments", "voice")
     decision = _choice(identity, args["closed_decision"])
-    body = record.text(args.get("input"))
+    message = await record.submission(ledger, args, auth)
     saved = await ledger.store.admit_assistant_composite_input(
         stream_id=ledger.composite_stream, input_identity=key, input_request_id=key, actor_stream_id=actor,
-        body=body, attachments=[], reply_to_message_id=None, reply_to_question_id=None,
+        **message, reply_to_message_id=None, reply_to_question_id=None,
         operator_admission=lambda: start._operator(ledger, auth),
-        open_thread=lambda conn: _destination(conn, ledger, actor, auth, key, body, decision))
+        open_thread=lambda conn: _destination(conn, ledger, actor, auth, key, message["body"], decision))
     return dict(request_id=key, thread_id=identity, destination_thread_id=saved["stream_id"].removeprefix("thread:"),
                 **record._response(saved))
 

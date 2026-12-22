@@ -25,7 +25,7 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
       }
       const row = doc.createElement('div'); row.className = 'thread-recovery-card'; row.dataset.threadRequestId = id;
       const copy = doc.createElement('div'); copy.className = 'thread-recovery-copy';
-      const text = doc.createElement('span'); text.textContent = item.intent.input;
+      const text = doc.createElement('span'); text.textContent = item.intent.input || 'Image';
       const label = doc.createElement('b');
       label.textContent = { sending: 'Sending', failed: 'Failed', draft: 'Draft' }[presentation.state];
       copy.append(text, label); row.append(copy); host.append(row);

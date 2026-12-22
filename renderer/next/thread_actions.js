@@ -16,7 +16,7 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
   const check = (intent, guard = isCurrent) => { if (!active || typeof guard !== 'function' || guard(intent) !== true) throw new Error('Thread scope unavailable'); };
   const checkRead = intent => { if (!active || typeof isCurrentRead !== 'function' || isCurrentRead(intent) !== true) throw new Error('Thread scope unavailable'); };
   const statusCommand = createThreadStatusPreparer(nextId);
-  async function deliver(command, saved, guard, onHandoff) {
+  async function deliver(command, saved, guard, onHandoff, { replay = false } = {}) {
     check(saved, guard); outstandingReceipts++;
     try {
       const pending = transport(command.prefix, command.payload, command.options);
@@ -27,7 +27,7 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
       if ((!active && !allowDetachedReceipts) || isCurrentRead(saved) !== true) throw new Error('Thread scope unavailable');
       let state;
       if (command.prefix === 'thread_ledger.thread.append.v2') {
-        state = await outbox.records.accept(command.payload, response);
+        state = await outbox.records.accept(command.payload, response, { replay });
       } else {
         const evidence = { threadId: saved.thread_id, requestId: saved.request_id, response };
         state = response?.type === 'thread_ledger.thread.append.v1.error'
@@ -41,7 +41,8 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
   async function send({ intent, show, fresh, draftVersion, confirmed = false, onBeforePersist = () => {}, onCommitted = () => {}, onStarted = () => {}, onHandoff = () => {} } = {}) {
     const guard = captureWrite(); check(intent, guard);
     if (confirmed !== true) throw new TypeError('Explicit Send is required');
-    if (!Number.isSafeInteger(draftVersion) || draftVersion < 1) throw new TypeError('Persisted draft version is required');
+    const standaloneVoice = intent?.type === 'thread_ledger.thread.append.v2' && intent.voice && draftVersion === undefined;
+    if (!standaloneVoice && (!Number.isSafeInteger(draftVersion) || draftVersion < 1)) throw new TypeError('Persisted draft version is required');
     const command = prepareThreadAppend(intent, show, fresh);
     onBeforePersist();
     if (command.prefix === 'thread_ledger.thread.append.v2') {
@@ -83,7 +84,7 @@ function createThreadActions({ outbox, transport, nextId, isCurrent, isCurrentRe
       const current = await outbox.records.accept(request, response);
       if (current.state !== 'unknown' || !online()) return current;
       const command = prepareThreadAppend(current.intent, show, true);
-      return deliver(command, current.intent, guard, () => {});
+      return deliver(command, current.intent, guard, () => {}, { replay: true });
     }
     return result;
   }

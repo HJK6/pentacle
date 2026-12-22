@@ -122,14 +122,16 @@ function mountComposer({
   recorderOptions,
   draftOnly = false,
   submitText,
+  submitMedia,
+  onImagesChanged,
   placeholder,
 } = {}) {
   if (!host?.ownerDocument) throw new TypeError('Composer host element is required.');
   // Scoped conversations own submission and receipts. Keep session media and
   // the generic send bridge out of that path.
   const scoped = typeof submitText === 'function';
-  const textOnly = draftOnly || scoped;
-  if (!textOnly && (!chatStore || typeof chatStore.sendTurn !== 'function')) throw new TypeError('Shared chat store is required.');
+  const textOnly = draftOnly || (scoped && typeof submitMedia !== 'function');
+  if (!scoped && !textOnly && (!chatStore || typeof chatStore.sendTurn !== 'function')) throw new TypeError('Shared chat store is required.');
   const document = host.ownerDocument;
   const draftMap = drafts instanceof Map ? drafts : new Map();
   const resolveStreamId = typeof streamId === 'function' ? streamId : () => streamId;
@@ -207,7 +209,7 @@ function mountComposer({
   let pendingTake = null;
   let pendingBubble = null;
   let pendingVoiceGeneration = 0;
-  let attachmentGeneration = 0;
+  let attachmentGeneration = 0, preparing = 0;
   let fileGeneration = 0;
 
   function currentStreamId() {
@@ -258,7 +260,8 @@ function mountComposer({
       chip.dataset.attachmentId = item.id;
       const image = document.createElement('img');
       image.className = 'next-composer-attachment-preview';
-      image.src = item.previewUrl;
+      if (item.previewUrl) image.src = item.previewUrl;
+      else image.hidden = true;
       image.alt = item.name || 'Attached image';
       const metadata = document.createElement('span');
       metadata.className = 'next-composer-attachment-name';
@@ -285,10 +288,17 @@ function mountComposer({
     setError('');
     renderAttachments();
     updateControls();
+    onImagesChanged?.();
   }
 
   async function addFiles(files) {
     if (textOnly) return;
+    preparing++;
+    try { await prepareImages(files); }
+    finally { preparing--; }
+  }
+
+  async function prepareImages(files) {
     const selected = Array.from(files || []);
     if (!selected.length) return;
     const generation = ++attachmentGeneration;
@@ -341,12 +351,14 @@ function mountComposer({
     if (!disposed && generation === attachmentGeneration) {
       renderAttachments();
       updateControls();
+      onImagesChanged?.();
     }
   }
 
   async function uploadAttachments(items) {
     const uploaded = [];
     for (const item of items) {
+      if (item.saved) { uploaded.push(item.saved); continue; }
       if (typeof cc?.chatUploadBlob !== 'function') throw new Error('Image upload is unavailable.');
       const result = await cc.chatUploadBlob({ dataBase64: item.dataBase64, sizeHintBytes: item.bytes });
       if (!result?.ok || !result.blob_sha) throw new Error(result?.error || 'Image upload failed.');
@@ -362,7 +374,30 @@ function mountComposer({
   async function sendText() {
     if (disposed || draftOnly) return;
     if (scoped) {
-      if (!sendButton.disabled && input.value.trim()) await submitText(input.value);
+      if (sendButton.disabled || sendPending) return;
+      if (preparing) {
+        setError('Wait for the images to finish loading before sending.');
+        return;
+      }
+      if (!draft.attachments.length) {
+        if (input.value.trim()) await submitText(input.value);
+        return;
+      }
+      const images = draft.attachments.slice(), version = draft.version;
+      sendPending = true;
+      setError('');
+      try {
+        const attachments = await uploadAttachments(images);
+        if (disposed || preparing || version !== draft.version) throw new Error('Draft changed. Check your message and send again.');
+        const saved = await submitMedia(input.value, { attachments }, undefined, () => {
+          for (const image of images) releaseAttachment(image);
+          draft.attachments = draft.attachments.filter(item => !images.includes(item));
+          if (!disposed) { renderAttachments(); updateControls(); }
+        });
+        if (!saved) throw new Error('Could not save the images. Check the thread and try again.');
+      } catch (reason) {
+        setError(reason.message || 'Image upload failed.');
+      } finally { sendPending = false; }
       return;
     }
     const stream = currentStreamId();
@@ -657,9 +692,10 @@ function mountComposer({
       }, {
         upload: blob => uploadVoiceBlob(cc, blob),
         transcribe: payload => cc.chatTranscribeBlob(payload),
-        send: ({ streamId: target, text, meta, identity }) => chatStore.sendTurn(target, text, [], { meta, identity }),
+        send: scoped ? ({ text, meta }) => submitMedia(text, meta, takeId)
+          : ({ streamId: target, text, meta, identity }) => chatStore.sendTurn(target, text, [], { meta, identity }),
         telemetry: (event, tags) => env.PentacleChatCore?.logTelemetry?.(event, tags),
-        commit: unit => cc.chatOutboundCommit?.(unit),
+        commit: scoped ? undefined : unit => cc.chatOutboundCommit?.(unit),
         outcome: operationId => cc.chatOutboundGet?.(operationId),
         cancel: operationId => cc.chatOutboundCancel?.(operationId),
         origin: target => {
@@ -761,6 +797,13 @@ function mountComposer({
     element,
     focus() { input.focus(); },
     // Update only this mounted editor; no synthetic input event or persistence.
+    // A recovered draft persists uploaded references only, never local preview URLs.
+    savedImages() { return draft.attachments.flatMap(item => item.saved ? [item.saved] : []); },
+    setSavedImages(images) {
+      if (!scoped || !images?.length || draft.attachments.length) return;
+      draft.attachments = images.map((saved, index) => ({ saved, id: 'saved-' + index, name: 'Image ' + (index + 1) }));
+      renderAttachments(); updateControls();
+    },
     setText(value) { input.value = String(value ?? ''); setDraftText(input.value); },
     cancelRecording,
     async dispose() {
@@ -768,6 +811,7 @@ function mountComposer({
       await cancelRecording();
       disposed = true;
       attachmentGeneration++;
+      if (scoped) draft.attachments.forEach(releaseAttachment);
       for (const [target, type, handler] of listeners) target.removeEventListener(type, handler);
       listeners.length = 0;
       element.remove();

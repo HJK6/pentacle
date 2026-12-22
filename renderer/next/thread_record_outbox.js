@@ -1,5 +1,5 @@
 'use strict';
-const { threadRecordAppend, decodeThreadRecord } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { threadMedia, threadRecordAppend, decodeThreadRecord } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 
 // Keep the V1 index readable by old clients. Both versions consume drafts
 // atomically in the same profile, but only this index owns thread records.
@@ -50,14 +50,16 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       const ids = await index(tx, intent.thread_id);
       if (ids.includes(intent.request_id)) {
         const prior = await read(tx, intent.thread_id, intent.request_id);
-        if (prior?.state !== 'draft' || prior.intent.input !== intent.input) throw new Error('Draft changed');
+        if (prior?.state !== 'draft' || prior.intent.input !== intent.input
+            || JSON.stringify(threadMedia(prior.intent)) !== JSON.stringify(threadMedia(intent))) throw new Error('Draft changed');
         await consumeDraft(tx, intent, draftVersion);
         await tx.put(rowKey(intent.request_id), {intent, state: 'not_submitted', dispatchId: null});
         return intent;
       }
       if (await tx.get(rowKey(intent.request_id)) != null
         || await tx.get(key('request', intent.request_id)) != null) throw new Error('Thread record already exists');
-      await consumeDraft(tx, intent, draftVersion);
+      // A recording has its own identity and never consumes a newer typed draft.
+      if (!intent.voice || draftVersion !== undefined) await consumeDraft(tx, intent, draftVersion);
       await tx.put(rowKey(intent.request_id), { intent, state: 'not_submitted', dispatchId: null });
       await tx.put(indexKey(intent.thread_id), [...ids, intent.request_id]);
       return intent;
@@ -68,18 +70,20 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
     return transaction(async tx => {
       const prior = await read(tx, intent.thread_id, intent.request_id);
       if (prior?.state !== 'not_submitted' || prior.intent.input !== intent.input
+        || JSON.stringify(threadMedia(prior.intent)) !== JSON.stringify(threadMedia(intent))
         || JSON.stringify(prior.intent.closed_decision) !== JSON.stringify(intent.closed_decision)) throw new Error('Thread retry unavailable');
       await tx.put(rowKey(intent.request_id), { ...prior, state: 'unknown' });
       return prior.intent;
     });
   }
-  function accept(request, response) {
+  function accept(request, response, { replay = false } = {}) {
     return transaction(async tx => {
       const id = request.original_request_id ?? request.request_id;
       const prior = await read(tx, request.thread_id, id);
       if (!prior || prior.state === 'not_submitted') throw new Error('Thread record unavailable');
       if (!['unknown', 'saved'].includes(prior.state)) return prior;
-      const refused = request.type === prior.intent.type && response?.type === request.type + '.error'
+      // A replay can fail validation after the original has already been saved.
+      const refused = !replay && request.type === prior.intent.type && response?.type === request.type + '.error'
         && response.thread_id === request.thread_id && response.request_id === id && response.refused === true;
       const result = decodeThreadRecord(response, request, prior.dispatchId ?? undefined, prior.intent.closed_decision);
       let next;

@@ -58,3 +58,19 @@ test('a linked opening forwards only a valid, immutable source reference', async
   for (const linked_from of [null, 'bad', '', 1]) assert.throws(() => send({...payload, linked_from}));
   assert.throws(() => send({...payload, source_title: 'Hidden'}));
 });
+
+test('thread media survives the authorized append boundary and cannot become a text send', () => {
+  const client = { _ws: {}, sendCommand(frame, prefix, options) { options.beforeSend(); return frame; } };
+  const send = payload => dispatchAuthorizedAppend({ client, payload, sender: {}, authorized: () => true, destinationCurrent: () => true });
+  const attachments = [{ key: 'a'.repeat(64), mime: 'image/png', width: 10, height: 12, bytes: 65 }];
+  for (const target of [{ type: 'thread_ledger.thread.append.v2', thread_id: 'thr-' + 'a'.repeat(32) },
+    { type: 'thread_ledger.thread.start.v2' }]) {
+    for (const media of [{ attachments }, { voice: { duration_s: 4 } }]) {
+      const payload = { ...target, request_id: 'record', input: 'Look at this', ...media };
+      const saved = send(payload);
+      assert.deepEqual(saved, payload);
+      assert.ok(Object.isFrozen(saved.attachments?.[0] || saved.voice));
+    }
+    assert.throws(() => send({ ...target, request_id: 'record', input: 'caption', attachments: [{}] }));
+  }
+});

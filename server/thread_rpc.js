@@ -1,7 +1,7 @@
 'use strict';
 
 const { decodeThreadShow, decodeThreadTimelineKey, hasThreadAppendTarget } = require('../pentacle-chat-core/src/services/threadTimeline.ts');
-const { canWriteThreadRecord, threadRecordLookup, threadPendingLookup, startLookup, openingRefusal,
+const { acceptsThreadMedia, canWriteThreadRecord, threadRecordLookup, threadPendingLookup, startLookup, openingRefusal,
   closedRevision, matchesRecordTarget } = require('../pentacle-chat-core/src/services/threadRecord.ts');
 const { runScopedThreadOperation } = require('./thread_scope');
 const { dispatchAuthorizedAppend } = require('./thread_append_guard');
@@ -22,6 +22,7 @@ function createThreadRpc({ client, authority } = {}) {
     const candidate = { scope, socket: client._ws, generation: client._socketGeneration, enabled: false };
     openings.set(event.sender, candidate);
     const result = await read(event.sender, scope, { type: 'thread_ledger.thread.list', include_context: true, overview: true }, 'thread_ledger.thread.list');
+    candidate.media_protocol = result?.media_protocol;
     candidate.enabled = result?.type === 'thread_ledger.thread.list.ok' && result.start_protocol === 'composite_v2';
     return result;
   }
@@ -37,7 +38,7 @@ function createThreadRpc({ client, authority } = {}) {
       try {
         return await dispatchAuthorizedAppend({ client, sender, payload,
           authorized: candidate => current(candidate, scope),
-          destinationCurrent: () => accepted?.enabled && openings.get(sender) === accepted &&
+          destinationCurrent: (_, frame) => accepted?.enabled && acceptsThreadMedia(frame, accepted) && openings.get(sender) === accepted &&
             accepted.scope === scope && accepted.socket === client._ws && accepted.generation === client._socketGeneration });
       } catch (error) {
         const refused = openingRefusal(error, original);
@@ -110,7 +111,7 @@ function createThreadRpc({ client, authority } = {}) {
         return !!accepted && accepted.scope === scope && accepted.threadId === snapshot.thread_id
           && accepted.daemonSocket === client._ws && accepted.daemonGeneration === client._socketGeneration
           && (accepted.record ? snapshot.type === 'thread_ledger.thread.append.v2'
-            && matchesRecordTarget(accepted.show, accepted.threadId, true, snapshot.closed_decision)
+            && acceptsThreadMedia(snapshot, accepted.show) && matchesRecordTarget(accepted.show, accepted.threadId, true, snapshot.closed_decision)
             : snapshot.type === 'thread_ledger.thread.append.v1'
               && accepted.lead.stream_id === snapshot.expected_lead.stream_id
               && accepted.lead.generation === snapshot.expected_lead.generation);
@@ -120,7 +121,7 @@ function createThreadRpc({ client, authority } = {}) {
           && error.request_id === payload.request_id && (error.thread_id === undefined || error.thread_id === payload.thread_id)
           && ['thread_transition_invalid', 'thread_append_v2_disabled', 'thread_revision_conflict', 'thread_evolution_disabled',
             'thread_public_append_unauthorized', 'thread_direct_unauthorized', 'thread_public_append_audience_unavailable',
-            'thread_not_found']
+            'thread_not_found', 'thread_media_invalid', 'attachment_invalid', 'attachment_missing', 'attachment_fetch_failed']
             .includes(error.error_code)) {
           return { type: error.type, thread_id: payload.thread_id, request_id: error.request_id, refused: true };
         }

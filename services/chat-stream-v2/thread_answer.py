@@ -81,7 +81,7 @@ def read(conn, ledger, args, auth):
     rows = timeline_rows(conn, ("thread", assigned), limit=limit, after_key=args.get("after_key"),
                          actor=assignment["stream_id"], work=True)
     enrich_timeline(conn, ledger, rows, assigned, "seat", auth, True, byte_budget=WS_MAX_SIZE)
-    return dict(result, state="saved", input=saved["body"], entries=rows,
+    return dict(result, state="saved", input=saved["body"], entries=rows, **record.media(conn, saved),
                 next_key=timeline_key(rows[-1]) if rows else None)
 
 

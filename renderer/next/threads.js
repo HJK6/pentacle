@@ -134,9 +134,15 @@ function mountThreads(root, { icons, onFullScreen, onNavigate, onSwitch, attachT
     links.replaceChildren();
     if (thread.linkedFrom && threads.some(row => row.id === thread.linkedFrom))
       links.append(button('', 'Open source', () => select(thread.linkedFrom)));
-    if (thread.canLink && onLink) links.append(button('', 'New linked thread', async () => {
-      if (await onLink(thread.id) && selected === thread.id) select(null);
-    }));
+    if (thread.canLink && onLink) {
+      const link = button('icon-button', '', async () => {
+        if (await onLink(thread.id) && selected === thread.id) select(null);
+      });
+      link.title = 'New linked thread';
+      link.setAttribute('aria-label', link.title);
+      link.innerHTML = '<svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10m0-2c0-7 12 0 12-7m-3-3h6m-3-3v6"/></svg>';
+      links.append(link);
+    }
     links.hidden = !links.childElementCount;
   }
   function paintThread(thread) {

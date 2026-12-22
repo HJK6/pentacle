@@ -299,6 +299,10 @@ let threadsControl = null, activeThread = null;
 const threadSeat = () => Object.keys(cards).find(key => state.layout[key] === THREAD_PANE);
 const seatElement = key => state.layout[key] === THREAD_PANE ? threadCard : cards[key].element;
 for (const event of ['focusin', 'pointerdown']) threadCard.addEventListener(event, () => usePane(threadSeat()));
+threadCard.addEventListener('click', event => {
+  const button = event.target.closest(pictures.selector);
+  if (button?.dataset.viewerSrc && threadSeat()) openPicture(threadCard, button, threadSeat());
+});
 function closeThread() {
   const key = threadSeat();
   if (key) closeCard(key);
@@ -837,6 +841,15 @@ function attachTranscriptScroll(transcript, resetWindow) {
   });
   return () => observer?.disconnect();
 }
+function openPicture(transcript, thumbnail, source) {
+  const picture = pictures.pictureFrom(transcript, thumbnail);
+  state.layout = layout.follow(state.layout, source, picture.id, innerWidth);
+  if (state.layout.dash === picture.id) {
+    currentPicture = { ...picture, thread: transcript === threadCard };
+    void pictureViewer.open(picture, () => imageAttachments.source(thumbnail));
+  }
+  syncLayout();
+}
 function attachTranscript(transcript, source) {
   attachTranscriptScroll(transcript, () => paintTranscript(transcript, transcript.dataset.streamId));
   transcript.addEventListener('click', event => {
@@ -852,13 +865,7 @@ function attachTranscript(transcript, source) {
   }
   const thumbnail = event.target.closest(pictures.selector);
   if (thumbnail) {
-    const picture = pictures.pictureFrom(transcript, thumbnail);
-    state.layout = layout.follow(state.layout, source, picture.id, innerWidth);
-    if (state.layout.dash === picture.id) {
-      currentPicture = picture;
-      void pictureViewer.open(picture, () => imageAttachments.source(thumbnail));
-    }
-    syncLayout();
+    openPicture(transcript, thumbnail, source);
     return;
   }
   const laneLink = event.target.closest('.next-lane-name-link');
@@ -1020,6 +1027,9 @@ function render() {
   if (state.popover) renderPopover();
 }
 function syncLayout(admitted = null) {
+  const seat = threadSeat();
+  if (!seat && currentPicture?.thread && state.layout.dash === currentPicture.id)
+    state.layout = pictures.leavePicture(state.layout, innerWidth);
   document.documentElement.dataset.rail = state.layout.rail;
   const visible = layout.fits(state.layout, innerWidth);
   if ((visible.assistant || innerWidth < layout.PHONE_WIDTH) && state.layout.overlay) state.layout = layout.dismissAssistant(state.layout);
@@ -1041,7 +1051,6 @@ function syncLayout(admitted = null) {
     card.setStream(id, id && admitted?.stream_id === id ? admitted : null);
     card.setVisible(!!id && visible.cards.includes(key), state.layout.solo === key, overlay);
   }
-  const seat = threadSeat();
   if (!seat) delete threadCard.dataset.pane;
   if (!seat && activeThread) { activeThread.destroy(); activeThread = null; }
   threadCard.hidden = !seat || !visible.cards.includes(seat);

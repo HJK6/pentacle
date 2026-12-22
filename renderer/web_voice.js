@@ -144,7 +144,7 @@ function createVoiceTake({ streamId, blob, durationS, id, levels = [], interrupt
         }
         if (discarded) return;
         if (!transcript) throw new Error('Nothing was recognized.');
-        const optimisticId = io.send({ streamId, text: transcript, meta: { voice: { duration_s: durationS } }, ...(identity ? { identity } : {}) });
+        const optimisticId = await io.send({ streamId, text: transcript, meta: { voice: { duration_s: durationS } }, ...(identity ? { identity } : {}) });
         if (!optimisticId) throw new Error('Originating chat is unavailable.');
         blob = null;
         emit({ status: 'sent', optimisticId }); beacon('dispatched');

@@ -1,5 +1,6 @@
 'use strict';
 const { threadRecordAppend, closedRevision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
+const { createImageAttachments } = require('./image_attachments');
 const { mountThreads } = require('./threads');
 const { createFixtureReadAdapter } = require('./thread_read_session');
 const { openThreadIndexedStore } = require('./thread_indexed_store');
@@ -55,6 +56,15 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       throw new Error('Thread scope unavailable');
     }
   }
+  // Blob and transcription calls use the Web bridge, which can change accounts.
+  const scoped = name => async payload => {
+    await checkScope();
+    const result = await cc[name](payload);
+    await checkScope();
+    return result;
+  };
+  const media = {chatUploadBlob: scoped('chatUploadBlob'), chatTranscribeBlob: scoped('chatTranscribeBlob')};
+  const images = createImageAttachments(scoped('chatFetchBlob'));
   const scopedStore = { async transact(work) {
     await checkScope(); const result = await store.transact(work); await checkScope(); return result;
   } };
@@ -65,7 +75,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   } };
   const draftOutbox = createThreadOutbox({ store: detachedStore, scope: namespace, clientId: 'web-profile' });
   const draftQueue = createThreadDraftQueue({ namespace, outbox: draftOutbox });
-  const opening = threadOpeningView({ doc: host.ownerDocument, env, cc, namespace,
+  const opening = threadOpeningView({ doc: host.ownerDocument, env, cc, media, namespace,
     store: scopedStore, checkScope, async refresh(openId) {
       await session.loadList();
       if (!disposed && openId && !boundary.current().threadId) view.open(openId);
@@ -75,7 +85,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     try {
       if (payload.type === 'thread_ledger.thread.list') {
         const result = await cc.threadList(namespace);
-        opening.enable(result?.type === 'thread_ledger.thread.list.ok' && result.start_protocol === 'composite_v2');
+        opening.enable(result?.type === 'thread_ledger.thread.list.ok' && result.start_protocol === 'composite_v2', result.media_protocol === 'thread_media_v1');
         return result;
       }
       if (payload.type === 'thread_ledger.thread.show') {
@@ -148,7 +158,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       const selectedState = session.snapshot();
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
       const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env,
-        recordEnabled: selectionRecord,
+        recordEnabled: selectionRecord, cc: media, mediaEnabled: selectionRecord && lastShow?.media_protocol === 'thread_media_v1',
         closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
         pendingEnabled: selectionRecord || (selectedState.context && lastShow?.pending_protocol === 'composite_v2'),
         onReply: refreshHistory, onSaved: refreshHistory,
@@ -164,8 +174,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           if (!writeCapability?.isCurrent() || !lastShow) throw new Error('Thread unavailable');
           return lastShow;
         },
-        makeIntent: (id, input, show, decision) => {
-          const intent = { thread_id: id, request_id: env.crypto.randomUUID(), input, ...(decision && {closed_decision: decision}) };
+        makeIntent: (id, input, show, decision, media, requestId) => {
+          const intent = { thread_id: id, request_id: requestId || env.crypto.randomUUID(), input, ...media, ...(decision && {closed_decision: decision}) };
           return selectionRecord ? threadRecordAppend(intent) : { ...intent, expected_lead: { ...show.append_target } };
         } });
       if (closed || disposed || !readCurrent()) { actions.invalidate(); await mounted.dispose(); }
@@ -180,7 +190,10 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       async refreshStatuses() { await composer?.refreshStatuses?.(); } };
     activeComposer = control; return control;
   }
-  view = mountThreads(host, { icons, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory: (node, entries) => renderThreadHistory(node, entries, transcriptView),
+  view = mountThreads(host, { icons, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
+      renderThreadHistory(node, entries, transcriptView);
+      images.hydrate(node);
+    },
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
     onSelect(id) {
       stopRefresh();

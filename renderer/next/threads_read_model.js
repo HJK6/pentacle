@@ -36,14 +36,14 @@ function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
 }
 
 function readTimelinePage(reply) {
-  return presentTimelinePage(decodeThreadTimeline(reply));
+  return presentTimelinePage(decodeThreadTimeline(reply), true);
 }
 
 function readAssistantHistoryPage(reply, sourceId, streamId, anchorKey) {
   return presentTimelinePage(decodeAssistantHomeHistory(reply, sourceId, streamId, anchorKey));
 }
 
-function presentTimelinePage(page) {
+function presentTimelinePage(page, threadMedia = false) {
   if (!page) throw new TypeError('Invalid thread timeline response or cursor');
   return {
     entries: page.entries.map(row => {
@@ -51,6 +51,9 @@ function presentTimelinePage(page) {
       return {
         identity: [row.subject_kind, row.subject_stream, row.subject_id],
         kind: presentation === 'activity' ? 'event' : presentation,
+        ...(threadMedia && presentation === 'input' && body.full && !body.sourceMissing && {
+          ...(row.attachments && { attachments: row.attachments }), ...(row.voice && { voice: row.voice }),
+        }),
         text: body.text, fullText: body.full, preview: presentation !== 'activity' && !body.full,
         sourceMissing: body.sourceMissing, happenedAt: row.happened_at, detail: row.detail,
         author: row.author, pointer: row.pointer, requestId: row.request_id,

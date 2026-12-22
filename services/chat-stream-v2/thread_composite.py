@@ -109,7 +109,7 @@ class ThreadSource:
         else:
             _file_input(conn, record, self.identity)
 
-    async def save(self, actor, body, auth):
+    async def save(self, actor, body, auth, *, attachments=None, meta=None):
         return await self.ledger.store.admit_assistant_composite_input(
             stream_id=self.stream,
             input_identity=self.key,
@@ -117,7 +117,7 @@ class ThreadSource:
             body=body,
             actor_stream_id=actor,
             operator_admission=lambda: thread_direct.operator(auth),
-            attachments=[],
+            attachments=attachments or [], meta=meta,
             reply_to_message_id=None,
             reply_to_question_id=None,
             destination=self,

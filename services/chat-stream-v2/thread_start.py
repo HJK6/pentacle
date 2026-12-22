@@ -133,7 +133,7 @@ def _open(conn, ledger, auth, actor, parent, key, body, linked_from=None):
             raise ValueError("thread_append_v2_disabled")
         if composite.route(conn, key):
             raise ValueError(composite.CONFLICT)
-        title = " ".join(body.split())[:160]
+        title = " ".join(body.split())[:160] or "Image"
         opened = registry.request(conn, parent, "thread.open", dict(title=title, request_id=key),
                                   actor, None, questions_path=ledger.questions_path)
         identity = opened["thread_id"]
@@ -153,17 +153,17 @@ def is_start(item, parent, identity):
 
 async def admit(ledger, args, auth):
     actor = _operator(ledger, auth)
-    key = _request_id(args, "input", "linked_from")
+    key = _request_id(args, "input", "linked_from", "attachments", "voice")
     link = composite._identity({"thread_id": args["linked_from"]}) if "linked_from" in args else None
-    body = record.text(args.get("input"))
+    message = await record.submission(ledger, args, auth)
     parent = ledger.composite_stream
     if not parent:
         raise ValueError("thread_composite_unavailable")
     saved = await ledger.store.admit_assistant_composite_input(
-        stream_id=parent, input_identity=key, input_request_id=key, actor_stream_id=actor, body=body,
-        attachments=[], reply_to_message_id=None, reply_to_question_id=None,
+        stream_id=parent, input_identity=key, input_request_id=key, actor_stream_id=actor,
+        **message, reply_to_message_id=None, reply_to_question_id=None,
         operator_admission=lambda: _operator(ledger, auth),
-        open_thread=lambda conn: _open(conn, ledger, auth, actor, parent, key, body, link))
+        open_thread=lambda conn: _open(conn, ledger, auth, actor, parent, key, message["body"], link))
     return dict(thread_id=saved["stream_id"].removeprefix("thread:"), request_id=key, **record._response(saved))
 
 
