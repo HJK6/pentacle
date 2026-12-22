@@ -128,8 +128,15 @@ async def test_home_finish_refuses_without_current_proof(voice_harness, monkeypa
             monkeypatch.setattr("desk_stamp.load_strict", lambda: None)
         return await send(frame)
 
-    finisher._send = at_submit
-    await upload_voice(h, m, voice_mandate(intent))
+    # Submission can start before the final upload ACK reaches the client.
+    # Revoke only after that ACK so we exercise the submit-time refusal.
+    submit = Gate(at_submit) if case == "revoked" else None
+    finisher._send = submit or at_submit
+    try:
+        await upload_voice(h, m, voice_mandate(intent))
+    finally:
+        if submit is not None:
+            submit.release.set()
     data = (await settle(h, intent["operation_id"]))["data"]
     assert data["server_finish_failed_code"] == expected
     assert not await user_rows(h, stream)
