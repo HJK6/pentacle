@@ -33,6 +33,18 @@ a very quiet signal, short utterances, the acoustic threshold and mixed segments
 Actual model replay is also needed to establish recognition quality for a
 particular deployed model; portable fixtures do not establish that quality.
 
+On Apple hosts, the MLX adapter keeps one Whisper model loaded. Different
+audio lengths can leave large pools of unused Metal buffers. After warmup
+and every decode, including failed calls and first-window rescoring, the
+adapter calls `mlx.core.clear_cache()` before releasing the inference lock.
+The live model weights remain available for the next request.
+
+To check memory on macOS, compare `footprint -p PID -f bytes --swapped`
+before and after repeated batches of varied speech. Check physical footprint
+and IOAccelerator after the process settles. RSS can drop while graphics
+allocations stay charged. In an isolated replay, compare MLX active and
+cached bytes separately and verify transcript output and latency.
+
 Local host-directed actions require comma-separated single-word host labels in `MIC_LOCAL_ACTIONS_HOSTS`. `MIC_LOCAL_ACTIONS_DEFAULT_HOST`, when set, must belong to that list. Missing host configuration cannot silently select a machine. `MIC_LOCAL_ACTIONS` enables the optional router; `MIC_LOCAL_ACTIONS_WAKE=shared` shares Zephyr's wake, while `separate` uses the product wake “Hey Pentacle”. Zephyr remains the assistant identity.
 
 Legacy `local` and `ssh` speech modes require an absolute `MIC_VOICE_SPEAKER_SCRIPT`. `MIC_VOICE_SPEAKER_MODE=local` also requires an executable local file. SSH mode requires `MIC_VOICE_SPEAKER_SSH` and uses remote `python3`; the caller provisions the script/interpreter. Text travels as stdin JSON, with bounded deadlines and a matching completion receipt. No private script or interpreter fallback is shipped. The default resident mode uses the `MIC_KOKORO_*`, clip and output settings documented below.

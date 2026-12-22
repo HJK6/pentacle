@@ -13,6 +13,8 @@ def test_apple_backend_rejects_changed_model_or_compute():
 
 def test_apple_backend_warms_once_and_keeps_hints_explicit(monkeypatch):
     calls = []
+    core = SimpleNamespace(clear_cache=lambda: None)
+    monkeypatch.setitem(sys.modules, 'mlx', SimpleNamespace(core=core))
     fake = SimpleNamespace(transcribe=lambda audio, **kw: calls.append((audio, kw)) or
         dict(text='Recognized words.', language='en', segments=[dict(text='Recognized words.')]))
     monkeypatch.setitem(sys.modules, 'mlx_whisper', fake)
@@ -39,6 +41,38 @@ def test_apple_backend_warms_once_and_keeps_hints_explicit(monkeypatch):
     for clip in ('0,60', '30,60', '0'):
         with pytest.raises(ValueError, match='first window'):
             model.transcribe('upload.wav', clip_timestamps=clip)
+
+
+def test_apple_releases_unused_buffers_before_unlock_even_on_error(monkeypatch):
+    import apple_asr
+
+    events = []
+
+    class Lock:
+        def __enter__(self):
+            events.append('lock')
+
+        def __exit__(self, *exc):
+            events.append('unlock')
+
+    def decode(audio, **options):
+        events.append('decode')
+        if isinstance(audio, str) and audio == 'bad.wav':
+            raise ValueError('invalid audio')
+        return dict(segments=[dict(text='OK')], language='en')
+
+    monkeypatch.setattr(apple_asr, 'threading', SimpleNamespace(RLock=Lock))
+    monkeypatch.setitem(sys.modules, 'mlx_whisper', SimpleNamespace(transcribe=decode))
+    core = SimpleNamespace(clear_cache=lambda: events.append('clear'))
+    monkeypatch.setitem(sys.modules, 'mlx', SimpleNamespace(core=core))
+
+    model = apple_asr.AppleWhisperModel('large-v3', 'metal', 'float16')
+    model.transcribe('upload.wav', initial_prompt='sample')
+    with pytest.raises(ValueError, match='invalid audio'):
+        model.transcribe('bad.wav')
+    segments, info = model.transcribe('upload.wav', clip_timestamps='0,30')
+    assert [s.text for s in segments] == ['OK'] and info.language == 'en'
+    assert events == ['lock', 'decode', 'clear', 'unlock'] * 4
 
 
 def test_listener_selects_one_apple_model_handle(monkeypatch):
