@@ -1215,3 +1215,22 @@ for (const opening of [false, true]) {
     });
   }
 }
+
+for (const state of ['finished', 'parked', 'open']) {
+  test('direct link loads ' + state + ' by ID without adding it to browsing', async t => {
+    const dom = new JSDOM('<div id="host"></div>'), namespace = 'a'.repeat(64), calls = [];
+    const boundary = createThreadShellBoundary({ readScope: async () => ({ namespace, connectionGeneration: '1' }) });
+    const id = wire.show.thread_id;
+    const cc = { async threadScopeGet() { return { namespace, connectionGeneration: '1' }; },
+      async threadList(scope, view) { calls.push(['list', view]); return { ...wire.list, view, threads: [] }; },
+      async threadShow(scope, key) { calls.push(['show', key]); return { ...wire.show, state }; },
+      async threadTimeline(scope, key) { calls.push(['timeline', key]); return wire.timeline; } };
+    const panel = await mountThreadPanel(dom.window.document.querySelector('#host'), { cc, boundary, env: dom.window,
+      initialThreadId: id, openStore: async () => storeFixture(), transcriptView: { renderTranscriptTimelineHtml: () => '' } });
+    t.after(() => { panel.destroy(); dom.window.close(); });
+    await flush(); await flush();
+    assert.deepEqual(calls, [['list', 'open_attention'], ['show', id], ['timeline', id]]);
+    assert.ok(dom.window.document.querySelector('.threads-detail'));
+    assert.match(dom.window.document.body.textContent, /Existing/);
+  });
+}

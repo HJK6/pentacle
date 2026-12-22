@@ -41,16 +41,30 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     selectionEpoch++; selected = null; context = null; entries = [];
     nextKey = null; loading = false; started = false; error = 'Thread unavailable';
   }
+  async function show(threadId) {
+    const reply = await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true });
+    return { ...readThreadContext(reply, threadId, getInventory()), state: reply.state ?? null,
+      canonicalThreadId: reply.canonical_thread_id ?? null, mergedInto: reply.merged_into ?? null };
+  }
   async function loadList() {
     const epoch = ++listEpoch;
     try {
-      const reply = await request({ type: 'thread_ledger.thread.list', overview: true });
+      const reply = await request({ type: 'thread_ledger.thread.list', overview: true, view: 'open_attention' });
       if (epoch !== listEpoch) return;
       const decoded = readThreadList(reply, getInventory());
       list = decoded.map((row, index) => ({ ...row,
         canonicalThreadId: reply.threads[index].canonical_thread_id ?? null,
         mergedInto: reply.threads[index].merged_into ?? null }));
-      const selectedRow = selected && list.find(row => row.id === selected);
+      let selectedRow = selected && list.find(row => row.id === selected);
+      if (selected && !selectedRow && reply.view === 'open_attention') {
+        // A filtered list is not an access decision. Require a current,
+        // exact show and preserve the existing draft and timeline window.
+        const current = selectionEpoch;
+        let detail;
+        try { detail = await show(selected); } catch (_) {}
+        if (epoch !== listEpoch || current !== selectionEpoch) return;
+        if (detail) context = selectedRow = detail;
+      }
       const invalid = selected && (!selectedRow || selectedRow.mergedInto
         || (selectedRow.canonicalThreadId && selectedRow.canonicalThreadId !== selected)
         || selectedRow.threadState === 'unregistered');
@@ -86,10 +100,9 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     const epoch = ++selectionEpoch;
     selected = threadId; context = null; entries = []; nextKey = null; started = false; loading = false; error = ''; notify();
     try {
-      const reply = await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true });
+      const detail = await show(threadId);
       if (epoch !== selectionEpoch || selected !== threadId) return;
-      context = { ...readThreadContext(reply, threadId, getInventory()), state: reply.state ?? null,
-        canonicalThreadId: reply.canonical_thread_id ?? null, mergedInto: reply.merged_into ?? null };
+      context = detail;
       // Preserve the selected identity. No silent switch to a merge survivor.
       if (context.mergedInto || (context.canonicalThreadId && context.canonicalThreadId !== threadId)
         || context.state === 'unregistered') {

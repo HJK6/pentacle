@@ -18,10 +18,11 @@ function createThreadRpc({ client, authority } = {}) {
     beforeSend() { if (!current(sender, scope)) throw new Error('Thread scope unavailable'); },
   }));
   const openings = new WeakMap();
-  async function list(event, scope) {
+  async function list(event, scope, view) {
     const candidate = { scope, socket: client._ws, generation: client._socketGeneration, enabled: false };
     openings.set(event.sender, candidate);
-    const result = await read(event.sender, scope, { type: 'thread_ledger.thread.list', include_context: true, overview: true }, 'thread_ledger.thread.list');
+    const result = await read(event.sender, scope, { type: 'thread_ledger.thread.list', include_context: true, overview: true,
+      ...(view === 'open_attention' ? { view } : {}) }, 'thread_ledger.thread.list');
     candidate.chatSpawn = result?.type === 'thread_ledger.thread.list.ok' && result.chat_spawn === true;
     candidate.media_protocol = result?.media_protocol;
     candidate.enabled = result?.type === 'thread_ledger.thread.list.ok' && result.start_protocol === 'composite_v2';

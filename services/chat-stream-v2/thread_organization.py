@@ -19,7 +19,42 @@ VISIBLE_SOURCE = """NOT EXISTS (
          json_extract(e.pointer_json,'$.recipient_stream_id')))"""
 
 
-def overview(conn, stream, state, actor, path):
+def unanswered(conn, stream, actor):
+    """Physical threads with work awaiting a reply, before canonical folding."""
+    from thread_record import OUTSTANDING
+
+    # V2 ownership follows the work tag on merge undo. A failed V1 launch
+    # with no input is terminal, unlike an outstanding V2 request.
+    result = {row[0] for row in conn.execute(f"""
+        SELECT COALESCE((SELECT thread_id FROM v2_thread_work_tags
+                         WHERE work_id='request:'||input_request_id), substr(stream_id,8))
+        FROM {tags.ROUTE_TABLE} WHERE {OUTSTANDING}
+        UNION
+        SELECT substr(stream_id,8) FROM {tags.ROUTE_TABLE}
+        WHERE stream_id GLOB 'thread:*' AND route_id GLOB 'thread-route-*'
+          AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END IS NOT 'thread_v2'
+          AND answered_by_event_id IS NULL
+          AND (error_code IS NULL OR error_code NOT IN ('not_delivered','failed_after_delivery'))
+    """)}
+    # Acknowledgement is not a final. Keep the original audience predicates
+    # on tagged assistant inputs and registered native Chat receipts.
+    result.update(row[0] for row in conn.execute(f"""
+        SELECT DISTINCT t.target_id FROM v2_thread_tags t
+        JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
+        WHERE t.target_kind='thread' AND t.retired_at IS NULL
+          AND {VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}
+          AND ((e.subject_kind='operator_message' AND e.subject_stream=? AND NOT EXISTS (
+            SELECT 1 FROM v2_assistant_composite_publications p
+            WHERE p.stream_id=e.subject_stream AND p.reply_to_message_id=e.subject_id
+              AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final')))
+          OR (e.subject_kind='direct_message' AND EXISTS (
+            SELECT 1 FROM v2_thread_filing_state f WHERE f.source='reply'
+              AND f.subject_stream=e.subject_stream AND f.subject_id=e.subject_id AND f.reply_state IN ('waiting','no_reply'))))
+    """, (actor, stream)))
+    return result
+
+
+def overview(conn, stream, state, actor, path, *, browse=False):
     """One registry snapshot, batch placement and activity. Revision work stays on show."""
     registry.require_enabled(conn)
     if not stream:
@@ -31,10 +66,8 @@ def overview(conn, stream, state, actor, path):
             FROM v2_thread_events e LEFT JOIN v2_thread_lifecycle_events l USING(sequence)
             WHERE operation IN ('merged','merge_undo_open','merge_undo_finished') ORDER BY e.sequence"""):
         canonical[identity] = target if operation == "merged" else identity
-    private = {
-        r[0]
-        for r in conn.execute("SELECT thread_id FROM v2_thread_direct_starts WHERE operator IS NOT ?", (actor,))
-    }
+    direct = dict(conn.execute("SELECT thread_id,operator FROM v2_thread_direct_starts"))
+    private = {key for key, owner in direct.items() if owner != actor}
     items, activity, placements, linked = [], {}, {}, {}
     for row in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.rowid DESC", (stream,)):
         if state is not None and state != row["state"]:
@@ -98,8 +131,19 @@ def overview(conn, stream, state, actor, path):
         if question:
             linked.setdefault(question, set()).add(key)
     waiting = set()
-    if path is not None and linked:
+    browsing = browse and state is None
+    if path is not None and (linked or browsing):
         with tags.open_questions(path) as db:
+            # Origin is recorded before the tagging pass. Respect the
+            # current work assignment if a merge has since been undone.
+            if browsing and any(r[1] == "origin_thread_id" for r in db.execute("PRAGMA table_info(agent_questions)")):
+                moved = {k.removeprefix("question:"): dest for k, dest in conn.execute(
+                    "SELECT work_id,thread_id FROM v2_thread_work_tags WHERE work_id GLOB 'question:*'")}
+                for qid, origin in db.execute("""SELECT question_id,origin_thread_id FROM agent_questions
+                        WHERE state='open' AND origin_thread_id IS NOT NULL"""):
+                    key = moved.get(qid, origin)
+                    if origin not in private and key not in private:
+                        waiting.add(canonical.get(key, key))
             for row in db.execute(
                 f"""SELECT question_id FROM {tags.QUESTION_TABLE}
                     WHERE question_id IN (SELECT value FROM json_each(?)) AND state='open'""",
@@ -124,7 +168,20 @@ def overview(conn, stream, state, actor, path):
                 mark=identity,
             ),
         )
-    return {"threads": items, "text": "\n".join(map(registry._line, items)) or "No threads."}
+    extras = {}
+    if browsing:
+        extras["view"] = "open_attention"
+        from thread_direct import pending
+        attention = waiting | {canonical.get(k, k) for k in unanswered(conn, stream, actor) if k not in private}
+        def visible(item):
+            key = item["thread_id"]
+            if item["state"] == "open":
+                return True
+            if item["merged_into"] or key in private:
+                return False
+            return key in attention or (key in direct and pending(conn, key))
+        items = [item for item in items if visible(item)]
+    return {**extras, "threads": items, "text": "\n".join(map(registry._line, items)) or "No threads."}
 
 
 def filing(conn, identity):
@@ -203,6 +260,63 @@ def file_thread(conn, ledger, args, actor, generation, *, role):
         targets.append(("goal", goal))
     tags.add_tags(conn, entry, targets, origin="thread.file", actor=actor, generation=generation)
     return filing(conn, identity)
+
+
+def _operator_reference(conn, ledger, reference):
+    """The caller supplies an ID, never the message, author or its ownership."""
+    import assistant_owed
+    import thread_composite
+
+    stream = ledger.composite_stream
+    if assistant_owed.operator_route(conn, stream, reference):
+        return True
+    entry = tags.resolve(conn, "direct_message", reference)
+    if not entry or entry.author != "operator" or not entry.pointer.get("receipt_rowid"):
+        return False
+    owners = [key for kind, key in tags.live_tags(conn, entry.subject) if kind == "thread"]
+    if len(owners) != 1:
+        return False
+    origin, = owners
+    row = conn.execute(registry.CURRENT + " AND t.thread_id=? AND " + thread_home.VISIBLE_THREAD,
+                       (stream, origin)).fetchone()
+    if not row or row["state"] != "open":
+        return False
+    thread_composite._sources(conn, ledger, origin)
+    return True
+
+
+def desk_cleanup(conn, ledger, action, args, role):
+    """Authorize just the current desk, in the same transaction as the state event."""
+    import thread_composite
+    import thread_record
+
+    if (role != "desk" or action not in lifecycle.LEGACY
+            or tags.setting(conn, tags.APPEND_V2) != "on" or tags.setting(conn, tags.EVOLUTION) != "off"):
+        raise ValueError("thread_evolution_disabled")
+    allowed = thread_record.ENVELOPE | {"expected_revision", "reason", "ruling_message_id"}
+    if action == "thread.park":
+        allowed.add("due_at")
+        if not args.get("due_at"):
+            raise ValueError("thread_return_required")
+    stream, identity = ledger.composite_stream, args.get("thread_id")
+    reference = args["ruling_message_id"]
+    if (set(args) - allowed or not isinstance(reference, str) or not reference.strip()
+            or not _operator_reference(conn, ledger, reference)
+            or not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity)
+            or not filing(conn, identity)["home_lane"]):
+        raise ValueError("thread_cleanup_unauthorized")
+    sources = thread_composite._sources(conn, ledger, identity)
+    # Publication-only promises have no input IDs. Preserve both forms in
+    # place and return identifiers only, never private labels or content.
+    return [row[0] for row in conn.execute("""
+        SELECT DISTINCT o.owed_id FROM v2_assistant_owed o JOIN v2_thread_tags t
+        ON t.subject_stream=o.stream_id AND t.target_kind='thread' AND t.retired_at IS NULL
+        AND t.target_id IN (SELECT value FROM json_each(?))
+        WHERE o.stream_id=? AND o.state='open'
+          AND ((t.subject_kind='operator_message' AND t.subject_id IN (SELECT value FROM json_each(o.source_ids)))
+            OR (t.subject_kind='publication' AND (t.subject_id=o.opened_by
+                OR (o.source_kind='publication' AND t.subject_id=o.source_id))))
+        ORDER BY o.owed_id""", (json.dumps(sources), stream))]
 
 
 def initialize(conn):
