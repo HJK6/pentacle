@@ -295,6 +295,23 @@ an unpaged list. Each authorized row includes `filing.home_lane`,
 `last_visible_at` and `waiting`. Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
 
+The shared chat core's `groupThreadsByLane` groups the received list by
+`filing.home_lane` in source order. Distinct lane IDs stay distinct even when
+their titles match. A null lane, an absent filing and an unresolved lane ID
+have separate group identities. Resolve titles only from the current
+authorized lane inventory. Counts and attention totals cover received rows
+only, and a lane refresh reprojects the accepted list without a list fetch.
+Recent retains its own waiting-first order.
+
+The core's `threadListStatusFacts` uses the overview's exact thread ID,
+state, visible time and tri-state `waiting`. `threadDetailStatusFacts` uses
+the accepted contextual show's revision and unique open question IDs in
+`waiting_for_operator`. Detail requires the current authorized list row and
+a fresh, matching physical and canonical thread on the same connection and
+selection. An empty linked list leaves the overview attention bit intact.
+Clear supplemental detail on invalidation or a history refresh without an
+accepted show. This detail grants no append authority.
+
 In the operator overview, a currently accessible registered Chat can
 advance an open thread’s activity time. Use the later of the ledger time
 and the visible message preview time for that exact generation. Tools,
@@ -974,6 +991,36 @@ with the last one seen.
 
 A request entry's pointer carries the request's delivery decisions as soon as
 the request is filed; it does not wait for `rebuild`.
+
+An unscoped registered operator can opt into `include_milestones: true`
+on the existing full `thread_ledger.timeline` read for a thread. Eligible
+entries may carry a `milestone` object with one of these shapes.
+
+- `{kind: "goal_linked", goal_id}` on a filed event with its original live
+  goal tag and a currently visible matching lane. It records a filing.
+- `{kind: "design_review", question_id, revision_id}` on the validated
+  design-review question occurrence.
+- `{kind: "design_result", question_id, revision_id, outcome}` on the
+  corresponding answered occurrence. The outcome is `approved` only with
+  a verified operator selection of the sole approval option, `feedback`
+  for verified direct free-text feedback, or `answered` otherwise.
+
+The subject triple, order, text and next key retain their existing meanings.
+Sources without immutable review provenance, current ordinary audience
+access or complete proof omit the optional metadata. Questions and answers
+can be on separate pages.
+
+For the primary assistant history, an unscoped registered operator can opt
+into `include_thread_origins: true` on `request_stream_events`. The
+server may add `raw.thread_origin` with `direction: "for"` or `"from"`
+and the exact ordinary `thread_id`. A For label requires the original
+landed operator route and one active thread classification. A From label
+requires a recorded lead publication with matching destination and writer
+proof. Recheck the destination's current registry and audience on each
+page. The existing `raw.thread` remains historical metadata. Protected
+Home handoffs, manual mirrors and ordinary assistant speech have no
+inferred direction. Both additions are read-only, optional, and omitted if
+the original page's byte budget or proof cannot support them.
 
 ### Availability
 

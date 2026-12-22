@@ -239,7 +239,8 @@ const chatView = require('esbuild').buildSync({
 }).outputFiles[0].text;
 
 async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(64), show = () => noLead,
-  reply = () => ({}), list = wire.list, select = true, onRevoke, onNavigate, onScopeCheck, media = {}, timeline = () => wire.timeline } = {}) {
+  reply = () => ({}), list = wire.list, select = true, onRevoke, onNavigate, onScopeCheck, media = {}, timeline = () => wire.timeline,
+  mount = mountThreadPanel } = {}) {
   const dom = new JSDOM('<div id="host"></div>', { runScripts: 'outside-only' }), env = dom.window, doc = env.document;
   env.eval(chatView);
   const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
@@ -261,7 +262,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
       if (channel === 'thread-scope:get') { onScopeCheck?.(); return Promise.resolve({ namespace }); }
       return rpc[channel.split(':')[1]]({ sender }, ...args);
     } }, {});
-  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc: {...cc, ...media}, env, onRevoke, onNavigate,
+  const panel = await mount(doc.querySelector('#host'), { cc: {...cc, ...media}, env, onRevoke, onNavigate,
     boundary: createThreadShellBoundary({ readScope: cc.threadScopeGet }),
     openStore: async () => store, transcriptView: env.chatView,
     icons: { threads: '<svg data-test-thread></svg>' } });
@@ -1859,4 +1860,82 @@ test('manual lead change polls an unresolved record without automatically dispat
   await page.refresh(); now += 60000; await page.refresh();
   assert.equal(page.calls(lookupV2).length, 2);
   assert.equal(page.calls(appendV2).length, 1);
+});
+
+test('mounted By lane reacts to inventory alone and retains opening draft, focus and authorized rows', async t => {
+  const dom = new JSDOM('<div id="host"></div>', { pretendToBeVisual: true });
+  const { document } = dom.window, scope = { namespace: 'a'.repeat(64), connectionGeneration: '1' };
+  const rows = [{ ...wire.list.threads[0], filing: { home_lane: 'a', color_key: 'gray' } },
+    { ...wire.list.threads[1], filing: { home_lane: 'b', color_key: 'gray' } }];
+  let reads = 0, listener, removed = 0;
+  let current = { inventory: { lanes: [{ lane_id: 'a', title: 'Same' }, { lane_id: 'b', title: 'Same' }] }, inventoryCurrent: true };
+  const cc = { threadScopeGet: async () => scope, threadList: async () => {
+    reads++; return { ...wire.list, threads: rows, start_protocol: 'composite_v2' };
+  } };
+  const panel = await mountThreadPanel(document.querySelector('#host'), {
+    cc, env: dom.window, boundary: createThreadShellBoundary({ readScope: async () => scope }),
+    openStore: async () => storeFixture(), transcriptView: { renderTranscriptTimelineHtml: () => '' },
+    getInventory: () => current, subscribeInventory(fn) { listener = fn; return () => { removed++; }; },
+  });
+  t.after(async () => { await panel.destroy(); dom.window.close(); });
+  const headings = () => [...document.querySelectorAll('.threads-group')].map(n => n.textContent);
+  assert.deepEqual(headings(), ['Same', 'Same']);
+  [...document.querySelectorAll('button')].find(button => button.textContent === 'New thread').click();
+  await flush();
+  const opening = document.querySelector('[aria-label="First message"]');
+  opening.value = 'Keep my draft'; opening.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  opening.focus(); opening.setSelectionRange(2, 5);
+  current = { inventory: { lanes: [{ lane_id: 'a', title: 'Renamed' }, { lane_id: 'b', title: 'Same' }] }, inventoryCurrent: true };
+  listener();
+  assert.deepEqual(headings(), ['Renamed', 'Same']);
+  assert.equal(document.activeElement, opening);
+  assert.equal(opening.value, 'Keep my draft');
+  assert.deepEqual([opening.selectionStart, opening.selectionEnd], [2, 5]);
+  current = { ...current, inventoryCurrent: false }; listener();
+  assert.deepEqual(headings(), ['Lane unavailable', 'Lane unavailable']);
+  assert.equal(document.querySelectorAll('.threads-row').length, 2);
+  assert.equal(reads, 1);
+  await panel.destroy();
+  assert.equal(removed, 1);
+  const after = document.querySelector('#host').innerHTML;
+  listener();
+  assert.equal(document.querySelector('#host').innerHTML, after);
+});
+
+test('mounted native refresh accepts current detail without extra show or send authority', async t => {
+  // Observe the existing adapter callback without adding a display or test hook to production.
+  const adapterModule = require('../renderer/next/thread_read_session');
+  const create = adapterModule.createFixtureReadAdapter;
+  const panelPath = require.resolve('../renderer/next/thread_panel');
+  const savedModule = require.cache[panelPath];
+  let snapshot;
+  adapterModule.createFixtureReadAdapter = options => create({ ...options, onChange(state) {
+    snapshot = state; options.onChange(state);
+  } });
+  let mount;
+  try {
+    delete require.cache[panelPath];
+    mount = require(panelPath).mountThreadPanel;
+  } finally {
+    require.cache[panelPath] = savedModule;
+    adapterModule.createFixtureReadAdapter = create;
+  }
+  let show = { ...wire.show, lead: originalChat, chat: originalChat, append_target: null,
+    waiting_for_operator: ['q-one'], revision: 'first' };
+  const page = await recordPanel(t, { mount, show: () => show });
+  assert.deepEqual(snapshot.context.detailFacts.linkedOpenQuestionIds, ['q-one']);
+  assert.equal(snapshot.context.appendTarget, null);
+  assert.equal(page.input, null);
+  show = { ...show, revision: 'next', waiting_for_operator: [] };
+  await page.refresh();
+  assert.deepEqual(snapshot.context.detailFacts.linkedOpenQuestionIds, []);
+  assert.equal(snapshot.context.detailFacts.revision, 'next');
+  assert.equal(page.calls('thread_ledger.thread.show').length, 2);
+  assert.equal(page.calls('thread_ledger.timeline').length, 2);
+  assert.equal(page.doc.querySelector('[data-next-message]'), null);
+  assert.equal(page.frames.filter(f => /thread\.append\.v[12]$/.test(f.type)).length, 0);
+  show = { ...show, waiting_for_operator: [null] };
+  await page.refresh();
+  assert.equal(snapshot.context.detailFacts, null);
+  assert.equal(page.calls('thread_ledger.thread.show').length, 3);
 });

@@ -96,9 +96,23 @@ def test_open_card_is_visible_before_the_tagging_pass(tmp_path):
         seed_question(db, "q-origin")
         with db._conn:
             db._conn.execute("UPDATE agent_questions SET origin_thread_id=? WHERE question_id='q-origin'", (tid,))
-        assert (await rows(h, **BROWSE))[tid]["waiting"]
+        before = (await rows(h, **BROWSE))[tid]
+        detail = await command(h, "show", tid, include_context=True)
+        assert before["waiting"] is True and before["state"] == "finished"
+        assert before["last_visible_at"]
+        assert detail["thread_id"] == detail["canonical_thread_id"] == tid
+        assert detail["waiting_for_operator"] == []
+        await h.ledger.request("tag.add", {"subject": "question:q-origin", "tag": "thread:" + tid}, OPERATOR)
+        assert (await rows(h, **BROWSE))[tid]["waiting"] is True
+        linked = await command(h, "show", tid, include_context=True)
+        assert linked["waiting_for_operator"] == ["q-origin"]
+        assert linked["revision"] != detail["revision"]
         set_stored_answer(db, "q-origin", {"text": "Answered"})
         assert tid not in await rows(h, **BROWSE)
+        assert (await rows(h, overview=True, include_context=True))[tid]["waiting"] is False
+        answered = await command(h, "show", tid, include_context=True)
+        assert answered["waiting_for_operator"] == []
+        assert answered["revision"] != linked["revision"]
     run_with_questions(tmp_path, body)
 
 

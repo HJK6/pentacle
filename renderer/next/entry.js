@@ -67,6 +67,11 @@ let pendingThreadLink = new URLSearchParams(location.search).get('thread');
 const laneReads = createLaneReads({ show: (laneId, options) => cc.workLanesShow(laneId, options) });
 const laneConnection = { stateVersion: null, connected: false, error: null };
 const laneListeners = new Set();
+function invalidateLaneInventory() {
+  if (!laneInventoryCurrent) return;
+  laneInventoryCurrent = false;
+  for (const listener of laneListeners) listener(laneInventory);
+}
 let lanesControl = null;
 let questionsControl = null;
 const questionNotifications = createQuestionNotifications(() => questionsControl?.update({ notifications: questionNotifications.values() }), { promptList: args => cc.promptList(args) });
@@ -75,7 +80,7 @@ function applyLaneFrame(frame) {
   if (frame.connected === false) {
     if (!applyVersionedConnectionState(laneConnection, frame, () => {})) return;
     renderVersionNotice();
-    laneInventoryCurrent = false;
+    invalidateLaneInventory();
     lanesControl?.render();
     return;
   }
@@ -85,10 +90,10 @@ function applyLaneFrame(frame) {
     // Connection snapshots carry state_version; daemon inventory pushes do not.
     if (frame.connected !== true || !applyVersionedConnectionState(laneConnection, frame, () => {})) return;
     renderVersionNotice();
-    if (!frame.work_lanes) return;
+    if (!frame.work_lanes) { invalidateLaneInventory(); return; }
   }
   const next = core.applyWorkLanesFrame(laneInventory, frame);
-  if (next === laneInventory) return;
+  if (next === laneInventory) { invalidateLaneInventory(); return; }
   laneInventory = next;
   laneInventoryCurrent = laneConnection.connected;
   laneReads.updateInventory(next);
@@ -988,6 +993,7 @@ function renderPopover() {
       initialThreadId: ordinaryThreadLink, transcriptView: view, env: window, onClose: closeThread, onReady: anchorPopover,
       onNavigate: navigateThread, onBinding: bindThread, leadChange, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
+      subscribeInventory: listener => { laneListeners.add(listener); return () => laneListeners.delete(listener); },
     });
     return;
   }
@@ -1753,7 +1759,7 @@ cc.onDisconnect?.(({ epoch }) => {
   closeThread();
   recoveryEpoch = null;
   inventoryIds = null;
-  laneInventoryCurrent = false;
+  invalidateLaneInventory();
   laneConnection.connected = false;
   laneConnection.stateVersion = null;
   historyReads.setConnected(false);

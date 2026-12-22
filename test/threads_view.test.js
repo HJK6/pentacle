@@ -75,3 +75,19 @@ test('shows supplied lane and state markers, timeline markers, and a reversible 
   find(root, n => n.attributes['aria-label'] === 'Restore thread').fire('click');
   assert.doesNotMatch(root.className, /threads-maximized/);
 });
+
+test('By lane keeps equal labels separate by identity and keeps Recent independent', () => {
+  const { root, view } = setup();
+  view.update([
+    { ...fixtures[0], lane: 'No lane', laneGroupKey: 'lane:actual', waiting: false, updatedAt: 1 },
+    { ...fixtures[1], lane: 'No lane', laneGroupKey: 'none', waiting: true, updatedAt: 0 },
+    { id: 'three', title: 'Unknown A', lane: 'Lane unavailable', laneGroupKey: 'lane:a' },
+    { id: 'four', title: 'Unknown B', lane: 'Lane unavailable', laneGroupKey: 'lane:b' },
+  ]);
+  assert.deepEqual(root.children.filter(n => n.className === 'threads-group').map(n => n.textContent),
+    ['No lane', 'No lane', 'Lane unavailable', 'Lane unavailable']);
+  text(root, 'Recent').fire('click');
+  assert.equal(root.children.filter(n => n.className === 'threads-group').length, 0);
+  assert.deepEqual(root.children.filter(n => n.className === 'threads-row').map(n => n.attributes['aria-label']),
+    ['Open Second thread', 'Open First thread', 'Open Unknown B', 'Open Unknown A']);
+});

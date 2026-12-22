@@ -954,7 +954,17 @@ class ThreadLedger:
         for action in ("thread.list", "thread.show", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
                        *thread_home.READS):
             handlers["thread_ledger." + action] = self._handle_operator_record
+        handlers["thread_ledger.timeline"] = self._handle_milestone_timeline
         return handlers
+
+    async def _handle_milestone_timeline(self, msg, *, admit_operator=None):
+        # Supplementary facts use the original socket without changing the
+        # history read's existing authorization.
+        auth = dict(msg.get("_auth_context") or {})
+        auth["milestone_operator"] = admit_operator() if admit_operator and msg.get("include_milestones") is True else None
+        return await self.handle(dict(msg, _auth_context=auth))
+
+    _handle_milestone_timeline.takes_operator_admission = True
 
     async def _handle_operator_record(self, msg, *, admit_operator=None):
         # Pin the server's connection-bound proof across queueing and transaction entry.
@@ -1435,7 +1445,19 @@ class ThreadLedger:
                 if name in tags.RETIRED:
                     result["retired"] = True
                     lines = [f"{name} {value} (retired)"]
-            return result | {"text": "\n".join([heading, *lines])}
+            response = result | {"text": "\n".join([heading, *lines])}
+            if action == "timeline" and args.get("include_milestones") is True:
+                from server import WS_MAX_SIZE
+                from thread_milestones import annotate
+
+                base_frame = {"type": "thread_ledger.timeline.ok", **response}
+                if args.get("request_id") is not None:
+                    base_frame["request_id"] = args["request_id"]
+                budget = max(0, WS_MAX_SIZE - len(json.dumps(base_frame).encode()))
+                annotate(conn, self, rows, target, role,
+                         dict(auth, current_operator=auth.get("milestone_operator")),
+                         full=full, include_milestones=True, extra_byte_budget=budget)
+            return response
 
         if action in WRITES:
             def mutate(conn):

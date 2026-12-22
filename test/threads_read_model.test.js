@@ -80,3 +80,16 @@ test('only a full current input exposes its media in the thread conversation', (
     stream_id: 'fixture:assistant', source_thread_id: wire.show.thread_id};
   assert.equal(readAssistantHistoryPage(earlier, earlier.source_thread_id, earlier.stream_id).entries[0].attachments, undefined);
 });
+
+test('lane groups preserve identity through equal titles, missing and unresolved inventory', () => {
+  const row = (id, lane) => ({ ...wire.list.threads[0], thread_id: id, canonical_thread_id: id,
+    filing: lane === undefined ? undefined : { home_lane: lane, color_key: 'gray', linked_lanes: ['elsewhere'] } });
+  const reply = { ...wire.list, threads: [row('a', 'x'), row('b', null), row('c', 'y'), row('d', undefined), row('e', 'z')] };
+  const inventory = { lanes: [{ lane_id: 'x', title: 'No lane' }, { lane_id: 'y', title: 'No lane' }] };
+  const current = readThreadList(reply, { inventory, inventoryCurrent: true });
+  assert.deepEqual(current.map(row => row.laneGroupKey), ['lane:x', 'none', 'lane:y', 'unknown', 'lane:z']);
+  assert.deepEqual(current.map(row => row.lane), ['No lane', 'No lane', 'No lane', 'Lane unavailable', 'Lane unavailable']);
+  const expired = readThreadList(reply, { inventory });
+  assert.deepEqual(expired.map(row => row.laneGroupKey), current.map(row => row.laneGroupKey));
+  assert.deepEqual(expired.map(row => row.lane), ['Lane unavailable', 'No lane', 'Lane unavailable', 'Lane unavailable', 'Lane unavailable']);
+});

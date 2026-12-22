@@ -44,32 +44,6 @@ async def seed_design(h, db, thread, qid="q-review", *, origin=True, card=None, 
     return question
 
 
-def install_reader(h, monkeypatch, *, extra_byte_budget=None):
-    """Test-only assembly on main; the ledger integration belongs to the lead.
-
-    Exercise the real server's registered connection admission and base timeline.
-    The helper receives the resulting page and performs its own fresh read.
-    """
-    from thread_milestones import annotate
-    from thread_ledger import _target
-
-    request = h.ledger.request
-
-    async def with_milestones(action, args, auth):
-        page = await request(action, args, auth)
-        if action == "timeline":
-            def enrich(conn):
-                role, _, _ = h.ledger._authorize(conn, action, auth)
-                annotate(conn, h.ledger, page["entries"], _target(args), role, auth,
-                         full=args.get("full"), include_milestones=args.get("include_milestones"),
-                         extra_byte_budget=extra_byte_budget)
-            await h.store.read_feature(enrich)
-        return page
-
-    monkeypatch.setattr(h.ledger, "request", with_milestones)
-    monkeypatch.setitem(h.server.handlers, "thread_ledger.timeline", h.ledger._handle_operator_record)
-
-
 async def pages(client, thread, *, opted=True, limit=1, **extra):
     args = dict(thread=thread, full=True, limit=limit) | extra
     if opted:
@@ -101,7 +75,6 @@ def strip_milestones(pages):
 def test_design_question_and_answer_on_separate_pages(tmp_path, monkeypatch):
     async def body(h):
         await prepare(h)
-        install_reader(h, monkeypatch)
         thread = await opened(h, "Review")
         h.ledger.questions_path = str(tmp_path / "questions.db")
         with closing(NotificationStore(h.ledger.questions_path)) as db:
@@ -175,7 +148,6 @@ def test_design_question_and_answer_on_separate_pages(tmp_path, monkeypatch):
 def test_filing_occurrence_retains_its_own_goal(tmp_path, monkeypatch):
     async def body(h):
         await prepare(h)
-        install_reader(h, monkeypatch)
         thread = await opened(h, "Goal links")
 
         def own_lane(conn):
@@ -280,7 +252,6 @@ def test_filing_occurrence_retains_its_own_goal(tmp_path, monkeypatch):
 def test_answer_provenance(tmp_path, monkeypatch, answer, outcome):
     async def body(h):
         await prepare(h)
-        install_reader(h, monkeypatch)
         thread = await opened(h, "Review")
         h.ledger.questions_path = str(tmp_path / "questions.db")
         with closing(NotificationStore(h.ledger.questions_path)) as db:
@@ -297,7 +268,6 @@ def test_answer_provenance(tmp_path, monkeypatch, answer, outcome):
 def test_invalid_unavailable_and_non_design_sources(tmp_path, monkeypatch):
     async def body(h):
         await prepare(h)
-        install_reader(h, monkeypatch)
         thread, other = await opened(h, "Review"), await opened(h, "Other")
         h.ledger.questions_path = str(tmp_path / "questions.db")
         with closing(NotificationStore(h.ledger.questions_path)) as db:
@@ -346,7 +316,6 @@ def test_invalid_unavailable_and_non_design_sources(tmp_path, monkeypatch):
 def test_current_owner_follows_merge_and_undo(tmp_path, monkeypatch):
     async def body(h):
         await prepare(h)
-        install_reader(h, monkeypatch)
         first, second = await opened(h, "Source"), await opened(h, "Target")
         h.ledger.questions_path = str(tmp_path / "questions.db")
         with closing(NotificationStore(h.ledger.questions_path)) as db:
@@ -376,23 +345,27 @@ def test_no_budget_preserves_base(tmp_path, monkeypatch, boundary):
         expected = {"kind": "design_review", "question_id": "q-review", "revision_id": REVISION}
         cost = len(json.dumps({"milestone": expected}).encode())
         budget = 0 if boundary == 0 else cost if boundary == 1 else cost - 1
-        install_reader(h, monkeypatch, extra_byte_budget=budget)
         thread = await opened(h, "Review")
         h.ledger.questions_path = str(tmp_path / "questions.db")
         with closing(NotificationStore(h.ledger.questions_path)) as db:
             await seed_design(h, db, thread)
             async with clients(h, tmp_path) as devices:
                 async with operator(h, devices[0][1]) as client:
-                    enriched = await pages(client, thread)
-                    assert strip_milestones(enriched) == await pages(client, thread, opted=False)
-                    assert annotations(enriched) == ({("question", "q-review"): expected} if boundary == 1 else {})
+                    import server
+                    fields = dict(thread=thread, full=True, kind="question", limit=1, request_id="budget-proof")
+                    base = await client.rpc("thread_ledger.timeline", **fields)
+                    assert len(base["entries"]) == 1
+                    with monkeypatch.context() as patch:
+                        patch.setattr(server, "WS_MAX_SIZE", len(json.dumps(base).encode()) + budget)
+                        enriched = await client.rpc("thread_ledger.timeline", **fields, include_milestones=True)
+                    assert strip_milestones([enriched]) == [base]
+                    assert annotations([enriched]) == ({("question", "q-review"): expected} if boundary == 1 else {})
     _run(tmp_path, body, front_desk=True)
 
 
 def test_private_sources_ordinary_target_and_home_ownership(tmp_path, monkeypatch):
     async def body(h):
         await prepare(h)
-        install_reader(h, monkeypatch)
         ordinary, private, home = [await opened(h, title) for title in ("Ordinary", "Private", "Home")]
         def own_lane(conn):
             with conn:
@@ -442,7 +415,6 @@ def test_private_sources_ordinary_target_and_home_ownership(tmp_path, monkeypatc
 def test_revoked_during_optional_read_and_unregistered_reader(tmp_path, monkeypatch):
     async def body(h):
         await prepare(h)
-        install_reader(h, monkeypatch)
         thread = await opened(h, "Review")
         h.ledger.questions_path = str(tmp_path / "questions.db")
         with closing(NotificationStore(h.ledger.questions_path)) as db:
@@ -474,7 +446,6 @@ def test_revoked_during_optional_read_and_unregistered_reader(tmp_path, monkeypa
 def test_undo_reassigned_review_cannot_annotate_old_occurrence(tmp_path, monkeypatch):
     async def body(h):
         await prepare(h)
-        install_reader(h, monkeypatch)
         source, target = await opened(h, "Source"), await opened(h, "Target")
         h.ledger.questions_path = str(tmp_path / "questions.db")
         with closing(NotificationStore(h.ledger.questions_path)) as db:

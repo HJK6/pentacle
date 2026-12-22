@@ -2206,3 +2206,33 @@ test('manual lead change refresh waits for an earlier restore check and retires 
   assert.doesNotMatch(s.shown()[0].textContent, /Blair is now leading/);
   assert.equal(s.appends.length, 0);
 });
+
+test('Threads popover immediately reprojects lane titles from authorized shell inventory', async t => {
+  const reads = [];
+  const row = threadWire.list.threads[0];
+  const s = openShell(t, 1440, null, false, window => {
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadList(scope, view) {
+        reads.push(view); return { ...threadWire.list, view, threads: [
+          { ...row, filing: { home_lane: 'fixture-a', color_key: 'gray' } },
+          { ...row, thread_id: 'other', canonical_thread_id: 'other', title: 'Second', filing: { home_lane: 'fixture-b', color_key: 'gray' } },
+        ] };
+      },
+    });
+  });
+  await flush();
+  const lane = (id, title) => ({ lane_id: id, title, state: 'active' });
+  const inventory = title => ({ lanes: [lane('fixture-a', title), lane('fixture-b', 'Original')] });
+  s.frame({ connected: true, state_version: 1, work_lanes: inventory('Original') });
+  s.$('button[aria-label="Threads"]').click();
+  for (let i = 0; i < 80 && !s.$('.threads-row'); i++) await flush();
+  const headings = () => [...s.window.document.querySelectorAll('.threads-group')].map(n => n.textContent);
+  assert.deepEqual(headings(), ['Original', 'Original']);
+  s.frame({ type: 'work_lanes.inventory', ...inventory('Renamed') });
+  assert.deepEqual(headings(), ['Renamed', 'Original']);
+  s.frame({ connected: true, state_version: 2 });
+  assert.deepEqual(headings(), ['Lane unavailable', 'Lane unavailable']);
+  assert.deepEqual(reads, ['open_attention']);
+});
