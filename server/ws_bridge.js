@@ -20,6 +20,7 @@
 // emits `destroyed`, which is the same signal the adapter already listens for
 // to tear a window's attachments down.
 
+const { isCurrentCommandTimeout } = require('../main/command_timeout');
 const { WEB_LOCAL, WEB_UNSUPPORTED } = require('../main/cc_handlers');
 
 function errorPayload(id, code, message) {
@@ -150,6 +151,9 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse } = {
       } catch (e) {
         if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
           if (connections.get(socket) !== connection || !authorizedSenders.has(connection.sender)) return undefined;
+          if ((method === 'thread-ledger:show' || method === 'thread-ledger:timeline')
+            && isCurrentCommandTimeout(e) && authorizeScopedResponse?.(connection.sender, method, args, null) === true)
+            return rawSend(socket, errorPayload(id, 'thread_read_timeout', 'Thread read timed out'));
           return rawSend(socket, errorPayload(id, 'thread_unavailable', 'Thread unavailable'));
         }
         logger.warn(`[web] ${method} threw: ${e && e.message}`);

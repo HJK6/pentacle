@@ -1911,3 +1911,39 @@ test('lead-only thread counts new messages while reading and uses Chat’s scrol
   assert.equal(history.scrollTop, history.scrollHeight - history.clientHeight);
   assert.equal(jump.hidden, true);
 });
+
+test('losing access to the selected conversation removes its open picture', async t => {
+  let denied = false, poll;
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    window.HTMLImageElement.prototype.decode = async () => {};
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    const set = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms) => {
+      if (ms === 5000) { poll = fn; return 0; }
+      return set(fn, ms);
+    };
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadList() { return threadWire.list; },
+      async threadShow() { return threadWire.show; },
+      async chatFetchBlob() { return { ok: true, content_b64: 'YWJj' }; },
+      async threadTimeline() {
+        if (denied) throw Object.assign(new Error('Thread unavailable'), { code: 'thread_unavailable' });
+        const image = { ...threadWire.timeline.entries[1], full_text: true, text: 'Caption',
+          attachments: [{ key: 'a'.repeat(64), mime: 'image/png' }] };
+        return { ...threadWire.timeline, entries: [image],
+          next_key: [image.happened_at, image.subject_id, image.subject_kind, image.subject_stream] };
+      },
+    });
+  });
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  (await eventually(() => s.$('.thread-card .slot-chat-media-button[data-viewer-src]'))).click();
+  await eventually(() => s.$('.picture-card:not([hidden]) .picture-image[src]') && poll);
+  denied = true;
+  await poll();
+  assert.equal(s.$('.thread-card [data-transcript-key]'), null);
+  assert.equal(s.$('.picture-card').hidden, true);
+  assert.equal(s.$('.picture-image').hasAttribute('src'), false);
+});

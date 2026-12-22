@@ -316,6 +316,11 @@ function closeThread() {
   const key = threadSeat();
   if (key) closeCard(key);
 }
+function revokeThreadPicture(control, id) {
+  if (control !== activeThread || id !== threadContext?.id || !currentPicture?.thread) return;
+  if (state.layout.dash === currentPicture.id) state.layout = pictures.leavePicture(state.layout, innerWidth);
+  syncLayout();
+}
 function bindThread(control, id, chat) {
   if (control !== activeThread || id !== threadContext?.id) return;
   threadContext.chat = chat;
@@ -943,7 +948,7 @@ function renderPopover() {
     popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
       initialThreadId: ordinaryThreadLink, transcriptView: view, env: window, onClose: closeThread, onReady: anchorPopover,
-      onNavigate: navigateThread, onBinding: bindThread, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
+      onNavigate: navigateThread, onBinding: bindThread, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
     });
     return;

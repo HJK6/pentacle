@@ -20,7 +20,7 @@ const readDenied = value => ['thread_unavailable', 'thread_ledger_unauthorized',
 
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
-  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, getInventory = () => ({}) } = {}) {
+  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onRevoke, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, getInventory = () => ({}) } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace) throw new Error('Threads unavailable');
@@ -62,7 +62,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       && boundary.current().scope === namespace;
     if (!current()) return;
     const visible = () => current() && !foregroundReads && !host.ownerDocument.hidden;
-    const read = visible() ? session.loadList({ isCurrent: visible, onAccepted: enableOpening }) : Promise.resolve();
+    const read = visible() ? session.loadList({ passive: true, isCurrent: visible, onAccepted: enableOpening }) : Promise.resolve();
     void read.finally(() => {
       if (current()) refreshTimer = env.setTimeout(() => refreshRecent(epoch), 5000);
     });
@@ -86,6 +86,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     boundary.select(null);
     if (native) onBinding?.(threadId, null);
     session.denySelection(threadId);
+    onRevoke?.(threadId);
   }
   function loseScope() {
     if (disposed || !boundary.current().scope) return;
@@ -140,11 +141,11 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       await loadList();
       if (!disposed && openId && !boundary.current().threadId) view.open(openId);
     } });
-  const request = async payload => {
+  const request = async (payload, passive = false) => {
     const started = boundary.current();
     try {
       if (payload.type === 'thread_ledger.thread.list') {
-        return await cc.threadList(namespace, payload.view);
+        return await cc.threadList(namespace, payload.view, ...(passive ? ['refresh'] : []));
       }
       if (payload.type === 'thread_ledger.thread.show') {
         const selection = boundary.current(); const result = await cc.threadShow(namespace, payload.thread_id, 'composite_v2');

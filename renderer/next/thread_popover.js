@@ -65,6 +65,7 @@ function createThreadPopover(cc) {
     void mountThreadPanel(root, { ...options, cc, boundary, onScopeLost: unavailable,
       onClose: () => { if (current()) onClose?.(); },
       onNavigate: (id, picker) => { if (current()) options.onNavigate?.(handle, id, picker); },
+      onRevoke: id => { if (current()) options.onRevoke?.(handle, id); },
       onBinding: (id, chat) => { if (current()) options.onBinding?.(handle, id, chat); },
     }).then(panel => {
       if (!current()) { panel.destroy(); return; }

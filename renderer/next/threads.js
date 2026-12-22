@@ -9,6 +9,7 @@ const chatEntryKey = typeof module !== 'undefined' ? require('./thread_history')
 function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOrder, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink } = {}) {
   const doc = root.ownerDocument;
   const hostClass = root.className || '';
+  const rowIds = new WeakMap();
   const drafts = new Map();
   const composerDrafts = new Map();
   let threads = [], selected = null, order = switchFrom ? 'recent' : 'lane', maximized = false;
@@ -62,12 +63,13 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     }
     // Only list rows follow the opening composer. Keep it mounted during
     // refresh so typing, selection and focus survive changes in activity.
+    const focusedId = rowIds.get(doc.activeElement);
     if (opening?.parentNode === root) {
       while (opening.nextSibling) opening.nextSibling.remove();
     } else {
       paintListHeader();
     }
-    paintRows(items);
+    paintRows(items, focusedId);
   }
   function paintListHeader() {
     const head = el('div', 'threads-list-head');
@@ -80,7 +82,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     head.append(tabs); root.append(head);
     if (opening) root.append(opening);
   }
-  function paintRows(items) {
+  function paintRows(items, focusedId) {
     if (!threads.length) { root.append(el('p', 'threads-empty', 'No threads to show.')); return; }
     const groups = new Map();
     for (const thread of items) {
@@ -92,11 +94,13 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
       if (group) root.append(el('div', 'threads-group', group));
       for (const thread of entries) {
         const row = button('threads-row', '', () => select(thread.id));
+        rowIds.set(row, thread.id);
         const state = thread.state === 'working' ? ', working' : thread.state === 'ask' ? ', needs you' : '';
         row.setAttribute('aria-label', `Open ${thread.title}${state}`);
         row.setAttribute('data-hue', hue(thread));
         const body = el('span', 'threads-row-body'); body.append(el('strong', '', thread.title), el('span', '', thread.preview || ''));
         row.append(mark(thread), body, el('span', 'threads-time', thread.timeLabel || '')); root.append(row);
+        if (thread.id === focusedId) row.focus({ preventScroll: true });
       }
     }
   }

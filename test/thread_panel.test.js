@@ -239,7 +239,7 @@ const chatView = require('esbuild').buildSync({
 }).outputFiles[0].text;
 
 async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(64), show = () => noLead,
-  reply = () => ({}), list = wire.list, select = true, media = {}, timeline = () => wire.timeline } = {}) {
+  reply = () => ({}), list = wire.list, select = true, onRevoke, onNavigate, onScopeCheck, media = {}, timeline = () => wire.timeline } = {}) {
   const dom = new JSDOM('<div id="host"></div>', { runScripts: 'outside-only' }), env = dom.window, doc = env.document;
   env.eval(chatView);
   const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
@@ -249,7 +249,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
   const rpc = createThreadRpc({ authority, client: { _ws: {}, _socketGeneration: 1,
     async sendCommand(frame, prefix, options) {
       options.beforeSend(); frames.push(frame);
-      if (frame.type === 'thread_ledger.thread.list') return list;
+      if (frame.type === 'thread_ledger.thread.list') return typeof list === 'function' ? list() : list;
       if (frame.type === 'thread_ledger.thread.show') return show(frame);
       if (frame.type === 'thread_ledger.timeline') return timeline(frame);
       return { type: prefix + '.ok', thread_id: threadId, request_id: options.requestId,
@@ -257,10 +257,10 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
     } } });
   const cc = buildCc({ connectionState, on() {}, fire() {},
     call(channel, ...args) {
-      if (channel === 'thread-scope:get') return Promise.resolve({ namespace });
+      if (channel === 'thread-scope:get') { onScopeCheck?.(); return Promise.resolve({ namespace }); }
       return rpc[channel.split(':')[1]]({ sender }, ...args);
     } }, {});
-  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc: {...cc, ...media}, env,
+  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc: {...cc, ...media}, env, onRevoke, onNavigate,
     boundary: createThreadShellBoundary({ readScope: cc.threadScopeGet }),
     openStore: async () => store, transcriptView: env.chatView,
     icons: { threads: '<svg data-test-thread></svg>' } });
@@ -440,9 +440,11 @@ test('distinct saved subjects with the same request ID keep both messages and ke
 
 for (const route of ['show', 'timeline']) {
   test('authenticated ' + route + ' denial clears verified history and composer', async t => {
+    const revoked = [];
     let denied = false;
     const refuse = () => { throw Object.assign(new Error('Thread unavailable'), { code: 'thread_unavailable' }); };
     const page = await recordPanel(t, {
+      onRevoke: id => revoked.push(id),
       show: () => denied && route === 'show' ? refuse() : noLead,
       timeline: () => denied && route === 'timeline' ? refuse() : wire.timeline,
     });
@@ -453,8 +455,10 @@ for (const route of ['show', 'timeline']) {
     selection.selectAllChildren(row);
     assert.equal(selection.isCollapsed, false);
     denied = true;
+    assert.deepEqual(revoked, []);
     if (route === 'show') await page.send('Preserve the draft without dispatch');
     else await page.refresh();
+    assert.deepEqual(revoked, [threadId], 'retire any open or loading picture for this selection');
     assert.equal(page.doc.querySelector('.thread-inner [data-transcript-key]'), null);
     assert.equal(page.doc.querySelector('[data-next-message]'), null);
     assert.equal(page.calls(appendV2).length, 0);
@@ -1488,3 +1492,76 @@ test('an unchanged Recent refresh leaves the saved draft recovery action focused
   assert.equal(reads, 3);
   assert.equal(document.activeElement, resume);
 });
+
+test('Recent keeps keyboard focus on the same result across reorder', async t => {
+  let reads = 0;
+  const id = 'thr-' + '1'.repeat(32);
+  const row = wire.list.threads[0];
+  const page = await recordPanel(t, { select: false, list: () => ({ ...wire.list, threads: [
+    { ...row, last_visible_at: '2026-12-20T00:00:00Z' },
+    { ...row, thread_id: id, canonical_thread_id: id, title: 'Later',
+      last_visible_at: ++reads > 2 ? '2026-12-21T00:00:00Z' : '2026-12-19T00:00:00Z' },
+  ] }) });
+  Object.defineProperty(page.doc, 'hidden', { value: false });
+  page.button('Recent').click(); await flush();
+  const first = page.doc.querySelector('.threads-row');
+  assert.equal(first.getAttribute('aria-label'), 'Open Existing');
+  first.focus(); await page.refresh();
+  assert.equal(page.doc.querySelector('.threads-row').getAttribute('aria-label'), 'Open Later');
+  assert.equal(page.doc.activeElement.getAttribute('aria-label'), 'Open Existing');
+});
+
+for (const picker of [false, true]) {
+  for (const outcome of ['pending', 'overloaded', 'denied']) {
+    test(`passive Recent read ${outcome} during ${picker ? 'picker' : 'first message'} dispatch`, async t => {
+      let lists = 0, release, start, armed = false;
+      const advertised = { ...wire.list, view: 'open_attention', start_protocol: 'composite_v2', chat_spawn: picker };
+      const page = await recordPanel(t, { select: false,
+        onNavigate: (_, open) => { if (open) start = open; },
+        onScopeCheck() {
+          if (armed) { armed = false; if (outcome !== 'pending') release(); }
+        },
+        list() {
+          if (++lists !== 2) return advertised;
+          return new Promise((resolve, reject) => {
+            release = () => outcome === 'pending' ? resolve(advertised) : reject({
+              type: 'thread_ledger.thread.list.error',
+              error_code: outcome === 'overloaded' ? 'server_overloaded' : 'thread_ledger_unauthorized',
+              retryable: outcome === 'overloaded',
+            });
+          });
+        },
+        reply: () => picker ? { chat: { stream_id: 'fixture:chat', generation: 'g1' } }
+          : { state: 'saved', dispatch_id: 'fixture-start' } });
+      Object.defineProperty(page.doc, 'hidden', { value: false });
+      page.button('Recent').click(); await flush();
+      assert.equal(lists, 2);
+      page.button('New thread').click(); await flush();
+      if (picker) {
+        armed = true;
+        await start({ idempotencyKey: 'choice-id', hostId: 'host', provider: 'provider', model: 'model',
+          effort: 'high', catalogVersion: '1', resolutionSource: 'test' });
+      } else {
+        const draft = page.doc.querySelector('[aria-label="First message"]');
+        draft.value = 'Open once';
+        draft.dispatchEvent(new page.doc.defaultView.Event('input'));
+        await flush();
+        armed = true;
+        page.button('Send').click();
+      }
+      await flush(); await flush();
+      assert.equal(armed, false);
+      const type = picker ? 'thread_ledger.thread.spawn' : startV2;
+      const starts = page.calls(type);
+      assert.equal(starts.length, Number(outcome !== 'denied'));
+      if (starts.length) {
+        const before = page.frames.slice(0, page.frames.indexOf(starts[0]));
+        assert.equal(before.filter(f => f.type === 'thread_ledger.thread.list').length, 2, 'no opening preflight');
+        assert.equal(picker ? starts[0].request_id : starts[0].input, picker ? 'choice-id' : 'Open once');
+      }
+      if (outcome === 'pending') release();
+      await flush();
+      assert.equal(page.calls(type).length, starts.length, 'no extra send on poll completion');
+    });
+  }
+}

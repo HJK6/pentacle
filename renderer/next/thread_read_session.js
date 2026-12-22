@@ -53,10 +53,10 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     return { ...readThreadContext(reply, threadId, getInventory()), state: reply.state ?? null,
       canonicalThreadId: reply.canonical_thread_id ?? null, mergedInto: reply.merged_into ?? null };
   }
-  async function loadList({ isCurrent, onAccepted } = {}) {
+  async function loadList({ isCurrent, onAccepted, passive = false } = {}) {
     const epoch = ++listEpoch;
     try {
-      const reply = await request({ type: 'thread_ledger.thread.list', overview: true, view: 'open_attention' });
+      const reply = await request({ type: 'thread_ledger.thread.list', overview: true, view: 'open_attention' }, passive);
       if (epoch !== listEpoch || (isCurrent && !isCurrent())) return;
       const decoded = readThreadList(reply, getInventory());
       onAccepted?.(reply);
