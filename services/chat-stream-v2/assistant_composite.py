@@ -996,6 +996,7 @@ class AssistantComposite:
             "reply_to_question_id": question_id,
             "home_question": home_question,
         })
+        finishing = (msg.get("_auth_context") or {}).get("outbound_finisher") is True
         record = await self.store.admit_assistant_composite_input(
             stream_id=self.config.stream_id,
             input_identity=input_identity,
@@ -1020,8 +1021,8 @@ class AssistantComposite:
             binding_env=self._env_binding(),
             operator_admission=operator_admission,
             # Server-owned (finisher) sends only; installed clients are unchanged.
-            expected_origin_generation=msg.get("_voice_operation_generation")
-            if (msg.get("_auth_context") or {}).get("outbound_finisher") is True else None,
+            expected_origin_generation=msg.get("_voice_operation_generation") if finishing else None,
+            outbound_operation_id=msg.get("operation_id") if finishing else None,
         )
         receipt_id = record.get("receipt_id")
         from thread_home import CAPABILITY

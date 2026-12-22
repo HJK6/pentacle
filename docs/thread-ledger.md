@@ -76,6 +76,15 @@ unstaffed public group of the previous home admission or opens a group
 in the same transaction. The title grants no authority. The direct
 dispatch goes to the bound desk. No second worker receives the input.
 
+For [committed uploads](../services/chat-stream-v2/docs/committed-outbound-send.md),
+the daemon finishes the original operator request even after disconnect.
+The send handler selects the same primary home after the credential and desk
+checks. In the input transaction the daemon checks the submitting mandate
+against the actor, stream, generation, operation, request and message IDs.
+The resulting `outbound_mandate_v1` origin proves home membership for
+receipts and replies. It grants no registered-socket privileges. A client
+retry keeps the same message ID and returns the original receipt.
+
 When classifying pending replies, include the tag listed under
 `required_thread_tags` for each corresponding input. Use the returned
 reply commands. A desk final must name the original dispatch and message
