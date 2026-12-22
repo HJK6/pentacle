@@ -500,10 +500,10 @@ def test_spoken_alias_follows_catalog_change_and_version_stays_pinned(tmp_path, 
     import local_actions
     from _shared import spawn_profiles as sp
     path = tmp_path / 'spawn_defaults.json'
-    assert sp.canonical_model('claude', 'sonnet') == 'claude-sonnet-5-5'
+    assert sp.canonical_model('claude', 'sonnet') == 'claude-sonnet-5-6'
     config = json.loads(sp.SPAWN_DEFAULTS_PATH.read_text())
     entries = config['models']['claude']
-    entries['claude-sonnet-5-5']['aliases'].remove('sonnet')
+    entries['claude-sonnet-5-6']['aliases'].remove('sonnet')
     entries['claude-sonnet-5']['aliases'].append('sonnet')
     path.write_text(json.dumps(config))
     monkeypatch.setattr(sp, 'SPAWN_DEFAULTS_PATH', path)
