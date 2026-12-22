@@ -210,3 +210,36 @@ def test_desk_initial_filing_requires_open_ordinary_sources(tmp_path):
         assert not await h.store.submit(lambda conn: conn.execute(
             "SELECT 1 FROM v2_thread_events WHERE operation='filed'").fetchone())
     run(tmp_path, body)
+
+
+def test_initial_filing_retry_cannot_acknowledge_a_later_revision(tmp_path):
+    from sessions import VerbError
+    from test_thread_record import rpc
+
+    async def body(h):
+        await configure(h)
+        await h.store.submit(lanes)
+        desk = auth(h)
+        tid = (await command(h, "open", caller=desk, title="Release"))["thread_id"]
+        await rpc(h, "setting.set", name="thread.append.v2.enabled", value="on")
+        initial = dict(thread_id=tid, home_lane=LANE, expected_filing=0)
+        filed = await rpc(h, "thread.file", desk, **initial)
+        await enable_evolution(h)
+        moved = await rpc(h, "thread.file", desk, thread_id=tid, home_lane=SECOND,
+                          expected_filing=filed["sequence"])
+
+        def history(conn):
+            return [row[0] for row in conn.execute("""SELECT sequence FROM v2_thread_events
+                WHERE thread_id=? AND operation='filed' ORDER BY sequence""", (tid,))]
+
+        sequences = [filed["sequence"], moved["sequence"]]
+        assert await h.store.submit(history) == sequences
+        retry = initial | dict(home_lane=SECOND)
+        assert await rpc(h, "thread.file", desk, **retry) == moved
+        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
+        with pytest.raises(VerbError, match="thread_filing_stale"):
+            await rpc(h, "thread.file", desk, **retry)
+        assert await h.store.submit(history) == sequences
+        shown = await command(h, "show", tid, include_context=True)
+        assert shown["filing"]["sequence"] == moved["sequence"] and shown["filing"]["home_lane"] == SECOND
+    run(tmp_path, body)

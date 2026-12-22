@@ -145,7 +145,8 @@ def file_thread(conn, ledger, args, actor, generation, *, role):
     registry.require_enabled(conn)
     stream = ledger.composite_stream
     identity = args.get("thread_id")
-    if tags.setting(conn, tags.EVOLUTION) != "on":
+    initial_only = tags.setting(conn, tags.EVOLUTION) != "on"
+    if initial_only:
         # A zero sequence can only create the first filing or replay that placement.
         if (role != "desk" or tags.setting(conn, tags.APPEND_V2) != "on"
                 or type(args.get("expected_filing")) is not int or args["expected_filing"] != 0
@@ -178,6 +179,11 @@ def file_thread(conn, ledger, args, actor, generation, *, role):
     prior = filing(conn, identity)
     if prior["operator_override"] and generation is not None:
         raise ValueError("thread_filing_locked")
+    if initial_only and prior["sequence"] and conn.execute(
+            """SELECT 1 FROM v2_thread_events
+               WHERE thread_id=? AND operation='filed' AND sequence<? LIMIT 1""",
+            (identity, prior["sequence"])).fetchone():
+        raise ValueError("thread_filing_stale")
     if (home, linked, goal, generation is None) == (
             prior["home_lane"], prior["linked_lanes"], prior["goal"], prior["operator_override"]):
         return prior
