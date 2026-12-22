@@ -213,6 +213,11 @@ def test_real_dispatch_report_coverage_restart(tmp_path, case):
             else:
                 await request("enroll", position=previous, checks=checks, evidence="source")
             occ = await due_occurrence(store, surface, rid)
+            # The one-hour timeout probes can cross midnight and expire a second daily run.
+            next_due = datetime.now(timezone.utc) + timedelta(days=1)
+            await store.submit(lambda c: (c.execute(
+                "UPDATE v2_recurring_schedules SET next_fire_at_utc=? WHERE recurring_id=?",
+                (_iso(next_due), rid)), c.commit()))
             assert (await surface.recurring_inventory())[0]["loop_run"]["state"] == "scheduled"
             from test_codex_ssh_free_readiness import EventProof
             class Proof:
