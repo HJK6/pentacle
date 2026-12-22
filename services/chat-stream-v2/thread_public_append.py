@@ -497,23 +497,47 @@ def timeline_operator(conn, ledger, identity, auth):
     return actor
 
 
+def _plus_history_source(conn, chat, birth):
+    """Only the original generation contributes history. A newer seat can only veto the read."""
+    from thread_chat import _closed, manual_source
+
+    if old := _closed(conn, chat):
+        return old if old["created_at"] == birth else None
+    # The desk change witnessed affirmative death before the original session row was replaced.
+    # Generation history records database times in ms. The exact session birth is on the claim.
+    if not manual_source(conn, None, chat["thread_id"], history=True):
+        return None
+    return conn.execute("""SELECT s.role,s.provider FROM v2_session_generation_history original
+        JOIN v2_session_generations g USING(host,session_name)
+        JOIN v2_session_generation_history latest
+          ON latest.host=g.host AND latest.session_name=g.session_name AND latest.generation=g.generation
+        JOIN sessions s ON s.host=g.host AND s.session_name=g.session_name
+        WHERE original.host=? AND original.session_name=? AND original.generation=?
+          AND original.provider IN ('claude','codex') AND original.closed_at IS NOT NULL
+          AND julianday(?)<=julianday(original.closed_at)
+          AND original.created_at<=original.closed_at AND original.closed_at<=latest.created_at
+          AND latest.generation<>original.generation AND latest.provider=s.provider
+          AND (s.status='open')=(latest.closed_at IS NULL) AND s.visibility IN ('default','visible')""",
+        (*chat["stream_id"].split(":", 1), chat["generation"], birth)).fetchone()
+
+
 def _plus_body(conn, identity, operator, row):
     """Read only the original Plus operator's filed claim or its proven native turn."""
     from receipt_proof import bound_input_proof
+    from store import _send_lifecycle_marker, _send_metadata
     from store_work_lanes import _binding_streams_conn, _is_composite, _protected
-    from thread_chat import _closed, _plus
+    from thread_chat import _plus
     from thread_filing import find_reply
 
     stream, key = row["subject_stream"], row["subject_id"]
     chat = _plus(conn, identity)
     if (not chat or chat["stream_id"] != stream or chat["actor"] != operator
-            or row["source_missing"] or not (old := _closed(conn, chat))
-            or _protected(dict(old)) or _is_composite(dict(old)) or stream in _binding_streams_conn(conn, None)):
+            or row["source_missing"] or stream in _binding_streams_conn(conn, None)):
         return None
     reply = row["subject_kind"] == "direct_reply"
     if reply:
         event = tags.bound_event(conn, row["pointer"]["event_id"])
-        if not event or event["stream_id"] != stream or event["session_created_at"] != old["created_at"]:
+        if not event or event["stream_id"] != stream:
             return None
         prior = boundary._neighbors(conn, event, before=True)
         if not prior or prior[0].get("kind") != "USER":
@@ -531,8 +555,13 @@ def _plus_body(conn, identity, operator, row):
     rows = tags.receipt_rows(conn, key, stream)
     claim = next(rows, None)
     if (not claim or claim["state"] != "accepted" or claim["delivery"] != "accepted" or claim["actor_trusted"] != 1
-            or claim["actor_stream_id"] != operator or not claim["receipt_id"]
-            or json.loads(claim["meta_json"])["_send_lifecycle"] != [old["created_at"], chat["generation"]]):
+            or claim["actor_stream_id"] != operator or not claim["receipt_id"]):
+        return None
+    birth, generation = _send_lifecycle_marker(_send_metadata(claim) or {}) or (None, None)
+    if (generation != chat["generation"] or not birth
+            or (reply and event["session_created_at"] != birth)
+            or not (source := _plus_history_source(conn, chat, birth))
+            or _protected(dict(source)) or _is_composite(dict(source))):
         return None
     # The first landing is canonical. Interrupted filings point to the claim even after a late receipt.
     receipt = claim if message["detail"] == "unanswered" else next((r for r in rows if tags.direct_receipt(r)), None)
@@ -543,12 +572,12 @@ def _plus_body(conn, identity, operator, row):
         return None
     if receipt is not claim:
         proof = json.loads(receipt["meta_json"])["_input_proof"]
-        if (proof["proof_generation"], proof["proof_session_created_at"]) != (chat["generation"], old["created_at"]):
+        if (proof["proof_generation"], proof["proof_session_created_at"]) != (generation, birth):
             return None
     if not reply:
         return receipt["display_text"]
     if (not receipt["submission_confirmed"] or prior[0].get("receipt_id") != receipt["receipt_id"]
-            or not bound_input_proof(receipt, old["created_at"], chat["generation"])):
+            or not bound_input_proof(receipt, birth, generation)):
         return None
     answer = find_reply(conn, stream, [receipt], receipt["created_at"], archived=tags.archived_event_table(conn))
     if answer and answer.pointer == row["pointer"]:

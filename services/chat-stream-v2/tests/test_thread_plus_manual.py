@@ -69,6 +69,35 @@ async def deny_unverified(h, client, tid, sid, answer, case):
     previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True, **options))
 
 
+async def resume_plus(h, client, tid, old, machine):
+    """Reopen the original provider session through the operator's native spawn RPC."""
+    from test_spawn_resume import _write_transcript
+
+    sid = old["stream_id"]
+    original = await h.store.fetch_session(*sid.split(":"))
+    native = original["claude_session_id"]
+    assert original["status"] == "closed" and native
+    _write_transcript(machine, session_id=native)
+    result = await client.rpc("spawn", schema="SpawnRequestV2", request_id="resume-plus",
+                              idempotency_key="resume-plus", resume_session_id=native,
+                              spawn_profile="desktop_manual", **choice())
+    assert result["type"] == "spawn.ok", result
+    if result["state"] in ("starting", "queued"):
+        result = await client.rpc("await_spawn", spawn_request_id="resume-plus")
+    assert result["state"] == "ready" and result["stream_id"] == sid
+    new = await h.store.fetch_session(*sid.split(":"))
+    assert new["status"] == "open" and new["claude_session_id"] == native
+    assert new["session_generation"] != old["generation"]
+    assert "chat" not in await show(client, tid)
+    legacy = await show(client, tid, legacy=True)
+    assert not legacy.get("append_target") and legacy["lead"]["stream_id"] == SEAT_B
+    refused = await client.rpc("thread_ledger.thread.append.v1", thread_id=tid, request_id="blocked-v1",
+                               input="No", expected_lead=legacy["lead"])
+    assert refused.get("error_code") == "thread_public_append_unauthorized", refused
+    await assert_closed(client, tid)
+    assert h.inputs_at(SEAT_B) == 1
+
+
 class Pane(_TokenTmux):
     async def capture(self, name):
         return "❯\n⏵⏵ bypass permissions"
@@ -144,6 +173,8 @@ async def send_and_answer(h, client, tid, lead, filing, args):
     "confirmed", "live", "unknown", "closed", "operator", "before", "claimed", "landed",
     "revived", "lost-b", "stale-b", "detached", "late", "offline-b", "other-origin",
     "protected", "unlinked", "moved", "hidden", "generation", "pointer", "reply-pointer",
+    "resume", "resume-claim", "resume-missing", "resume-reply", "resume-protected",
+    "resume-generation", "resume-hidden", "resume-later", "resume-pointer",
     "archive", "archived-first", "legacy", "old-key", "denied", "native-answer",
 ])
 def test_manual_plus(tmp_path, monkeypatch, case):
@@ -153,8 +184,9 @@ def test_manual_plus(tmp_path, monkeypatch, case):
     async def journey(h):
         ledger, filing = await prepare(h)
         pane = Pane()
+        machine = _native_machine(tmp_path)
         monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=pane,
-                                                         machine=_native_machine(tmp_path)))
+                                                         machine=machine))
         async with clients(h, tmp_path) as (_, (_, phone)), operator(h, phone) as client:
             await enable(h)
             first = await client.rpc(SPAWN, request_id="plus", **choice())
@@ -172,7 +204,8 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             await filing.tick()
             if case == "landed":
                 assert (await send("unanswered"))["submission_confirmed"]
-            if case in {"claimed", "late"}:
+            interrupted = case in {"claimed", "late", "resume-claim"}
+            if interrupted:
                 submitted, resume = asyncio.Event(), asyncio.Event()
                 original = h.comms._submit_send_plan
 
@@ -194,7 +227,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 await close_lead(h, old)
             elif case not in {"live", "before"}:
                 await die(h, pane, old)
-            if case in {"claimed", "late"}:
+            if interrupted:
                 paste = h.tmux.paste
 
                 async def missing(name, text, **kwargs):
@@ -203,7 +236,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                     await paste(name, text, **kwargs)
 
                 monkeypatch.setattr(h.tmux, "paste", missing)
-                if case == "claimed":
+                if case in {"claimed", "resume-claim"}:
                     resume.set()
                     outcome = await send_task
                     assert not outcome["submission_confirmed"] and h.inputs_at(sid) == 1
@@ -241,7 +274,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             assert {" ".join(body.split())[:160] for body in (FIRST, REPLY)} <= {
                 row["opening_words"] for row in page["entries"]}
-            if case in {"landed", "claimed", "late"}:
+            if interrupted or case == "landed":
                 unmatched = [r for r in page["entries"] if r["subject_id"] == "unanswered"]
                 assert len(unmatched) == 1 and unmatched[0]["subject_stream"] == sid, unmatched
                 # A confirmed send can be waiting for its first filing at the desk change.
@@ -280,7 +313,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 return await legacy_send(h, client, tid, old, lead, filing, args)
             history = await send_and_answer(h, client, tid, lead, filing, args)
             assert pane.created == 1 and h.inputs_at(sid) == (2 if case == "landed" else 1)
-            if case in {"claimed", "late", "landed"}:
+            if interrupted or case == "landed":
                 full_native(history, sid, "unanswered", OUTSTANDING)
                 assert await h.store.read_feature(lambda c: [
                     dict(r) for r in tags.receipt_rows(c, "unanswered", sid)], slow=True) == rows
@@ -309,7 +342,41 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             elif case != "detached":
                 full_native(history, sid, "first", FIRST)
                 full_native(history, sid, str(answer), REPLY)
-            if case == "revived":
+            if case.startswith("resume"):
+                await resume_plus(h, client, tid, old, machine)
+                if case in {"resume-generation", "resume-hidden", "resume-pointer"}:
+                    return await deny_unverified(h, client, tid, sid, answer, case.removeprefix("resume-"))
+                if case == "resume-later":
+                    # Even a default tag cannot join another generation's input to A's history.
+                    later = "A different generation. " * 12 + "END-LATER"
+                    result = await client.rpc("send", to_stream_id=sid, request_id="later", text=later)
+                    assert result["submission_confirmed"], result
+
+                    def tag_later(conn):
+                        with conn:
+                            entry = tags.resolve(conn, "direct_message", "later", sid)
+                            tags.add_tags(conn, entry, [("thread", tid)], origin="default")
+                            assert tags.live_tags(conn, entry.subject) == [("thread", tid)]
+                    await ledger.write(tag_later)
+                if case == "resume-missing":
+                    def lose_history(conn):
+                        with conn:
+                            conn.execute("DELETE FROM v2_session_generation_history WHERE generation=?", (old["generation"],))
+                    await h.store.submit(lose_history)
+                    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+                    return
+                if case == "resume-protected":
+                    monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "reserved")
+                    await h.store.update_session(*sid.split(":"), role="reserved")
+                    previews(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+                    return
+                if case == "resume-reply":
+                    full_native(await client.rpc("thread_ledger.timeline", thread=tid, full=True,
+                                                 kind="direct_reply"), sid, str(answer), REPLY)
+                ledger, filing = await restart(h, ledger)
+                h.composite.thread_ledger = ledger
+                h.server.handlers.update(ledger.wire_handlers())
+            elif case == "revived":
                 monkeypatch.setattr(h.sessions.tmux, "session_state", lambda name: "alive", raising=False)
                 restored = await h.sessions.restore_reconciled(*sid.split(":"))
                 assert restored["restored"]
@@ -327,7 +394,16 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             await assert_closed(client, tid)
             history = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             assert sum(r.get("text") == "Second response" for r in history["entries"]) == 1, history
-            if case == "detached":
+            if case.startswith("resume"):
+                previews(await rpc(h, "timeline", thread=tid, full=True))
+                if case == "resume-claim":
+                    full_native(history, sid, "unanswered", OUTSTANDING)
+                    assert await h.store.read_feature(lambda c: [
+                        dict(r) for r in tags.receipt_rows(c, "unanswered", sid)], slow=True) == rows
+            if case == "resume-later":
+                newer, = [r for r in history["entries"] if r["subject_id"] == "later"]
+                assert not newer.get("full_text") and "END-LATER" not in json.dumps(history)
+            if case in {"detached", "revived"} or case.startswith("resume"):
                 full_native(history, sid, "first", FIRST)
                 full_native(history, sid, str(answer), REPLY)
             assert h.inputs_at(SEAT_B) == 1
