@@ -12,14 +12,24 @@ class AppleWhisperModel:
         if (model, device, compute_type) != ('large-v3', 'metal', 'float16'):
             raise ValueError('Apple ASR requires large-v3/metal/float16; no fallback')
         import mlx_whisper
+        from mlx import core as mx
         self.runtime = mlx_whisper
+        self._clear_cache = mx.clear_cache
         self.lock = threading.RLock()
         # Compile before publishing readiness. This is internal silence, never
         # a capture event, wake result or retained recording.
+        self._decode(np.zeros(16000, dtype=np.float32),
+                     path_or_hf_repo=self.repository, language='en',
+                     condition_on_previous_text=False, verbose=None)
+
+    def _decode(self, audio, **options):
         with self.lock:
-            self.runtime.transcribe(np.zeros(16000, dtype=np.float32),
-                path_or_hf_repo=self.repository, language='en',
-                condition_on_previous_text=False, verbose=None)
+            try:
+                return self.runtime.transcribe(audio, **options)
+            finally:
+                # Different input lengths leave reusable Metal buffers in MLX.
+                # Return unused buffers before the next caller, keeping live weights.
+                self._clear_cache()
 
     def transcribe(self, audio, *, beam_size=1, language='en', vad_filter=False,
                    condition_on_previous_text=False, hotwords=None, initial_prompt=None,
@@ -37,7 +47,6 @@ class AppleWhisperModel:
         # beam-search implementation; refuse other beam counts explicitly.
         if initial_prompt is not None or hotwords:
             options['initial_prompt'] = initial_prompt if initial_prompt is not None else hotwords
-        with self.lock:
-            result = self.runtime.transcribe(audio, **options)
+        result = self._decode(audio, **options)
         segments = [SimpleNamespace(**segment) for segment in result['segments']]
         return iter(segments), SimpleNamespace(language=result['language'])
