@@ -117,6 +117,13 @@ def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, acto
 
     validate_accountable_staffing_conn(conn, thread_id, stream_id, generation)
     sequence = _write(conn, thread_id, "lead_set", stream_id, generation, previous, actor, actor_generation)
+    # Restoring even the same lead must not collect inputs sent while it was detached.
+    if conn.execute("""SELECT 1 FROM v2_thread_filing_state
+            WHERE source='desk_chat_started' AND subject_stream=? AND subject_id=?""",
+            (stream_id, thread_id)).fetchone():
+        conn.execute("""UPDATE v2_thread_filing_state SET position=?
+            WHERE source='desk_chat_started' AND subject_stream=? AND subject_id=?""",
+            (tags.send_receipt_high_water(conn), stream_id, thread_id))
     sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation, handoff=handoff)
     return sequence
 

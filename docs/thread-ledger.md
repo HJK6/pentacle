@@ -435,7 +435,10 @@ an authorized operator's contextual `thread.show` to verify `chat`.
 Ordinary filing alone leaves Chat unregistered. Registration starts no
 agent, sends no input and does not copy prior messages. A conflicting
 registration or stale, hidden, private or transferring lead cannot register.
-Losing the assignment stops new Chat receipts from filing to the old thread.
+Only sends that start after registration under the current assignment file
+to this thread. Restoring the same lead excludes sends from the gap, even
+if processing was delayed. Retrying the registration keeps the original
+receipt position. Previously filed history stays readable.
 
 A question tag can reference an existing `input_id`, `prior_question_id`
 and `change_id` on the same thread through its `context` object.
