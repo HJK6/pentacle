@@ -2,7 +2,83 @@
 
 The daemon keeps a composite-owned record of explicit follow-up work. It does not infer promises from prose. Records survive front-desk rebinds. Only the current verified front desk and an operator credential may write; the current ruling advisor may also read.
 
-## Publish or recognize work
+## Direct promise posts
+
+The direct writer uses `PENTACLE_THREAD_PROMISES_ENABLED`, which defaults off.
+It requires an applied inventory, strict publication, the ordinary thread
+registry and reply mode, and the primary assistant's verified home writer. A promise belongs
+to one thread and its original audience. The current visible owner posts
+the commitment, a delay, or the result separately from any answer. The
+current desk uses a proactive prose result in the assistant's protected home.
+
+```sh
+agent-orch thread-ledger thread post '<thread-id>' --key build-promise \
+  --message "I will send the map export build when it ships." --owes "Map export build" --owes-due +2h \
+  --owes-shipped spec_fixture__map_export --owes-candidate spec_fixture__map_export=map-export-2.4.0
+agent-orch thread-ledger thread post '<thread-id>' --key build-delay \
+  --message "The device checks are still running." --updates '<owed-id>' --expected-revision 1 --owes-due +3h
+agent-orch thread-ledger thread post '<thread-id>' --key build-result \
+  --message "The validated build is at https://downloads.example.org/map-export/2.4.0." \
+  --closes '<owed-id>' --expected-revision 2 --shipment-report spec_fixture__map_export=report-map-export-2-4-0
+```
+
+In this example, the shipment report records deployment of `map-export-2.4.0`
+for `spec_fixture__map_export`. Use the owed ID returned by the opening post.
+
+For the primary assistant, use `agent-orch assistant publish --proactive --publish-kind prose
+--note-type result --tag thread:<verified-home-id> --request-id <stable-key>`.
+Include `--ref message:<home-input-id>` for an opening or
+`--ref owed:<owed-id>` for a delay or result. Supply the same promise flags
+as the examples. The visible message records the UTC check-in. History
+renders it in the reader's time zone. Exact retries return the saved result
+under current authority. Reuse the same key and fields for a retry.
+
+For linked work, use `--owes-spec <spec-id>` for acceptance and
+`--owes-shipped <spec-id> --owes-candidate <spec-id>=<build>` for shipment.
+On a fresh shipment result include `--shipment-report <spec-id>=<report-id>`.
+The daemon verifies the original build, current requirement, exact installed
+deployment receipt and audience. Past publications, automated posts, delegated
+answers, silent changes and ambiguous deployment evidence leave the promise
+open. The caller gets a refusal and the current desk gets one private notice.
+
+The existing due scan delivers one private reminder per open check-in revision.
+If a delivery is uncertain, the daemon holds the original receipt and alerts
+the desk privately. Reassignment preserves due state and confirmed delivery.
+An ordinary scheduled deferral with retained staffing preserves the original
+destination and time. Reopen it through the authorized thread operation before
+posting. Finishing a thread or relinquishing custody through a managed return
+requires resolving its open promises. The ordinary history owns its receipts.
+The registered Chat in Threads displays them in the thread's view of Chat.
+
+### Review and import legacy rows
+
+Keep direct writes paused during review. The current verified desk can
+preview a private mapping with `agent-orch assistant owed reconcile
+--home-thread-id <verified-home-id> --mapping-file <path>`. Each map entry
+uses a legacy owed ID and has `thread_id`, `opening`, `publication` and
+`due`. Supply the opening key and the visible receipt that stated the time.
+The receipt for an undated item must contain a line with the owed ID and the
+offset-bearing UTC time, separated by a space. A linked shipment also needs
+a `candidates` map from spec to build, with a visible line containing the
+owed ID, spec ID and candidate.
+
+The preview returns counts for open, closed and task rows, blocking owed IDs,
+the home and a digest. The digest binds the owed preimages, sources, receipts,
+work links, notice state and authoritative send evidence. A separately approved
+apply supplies the same map and `--apply-digest`. Apply imports only open
+promises in the verified home, preserves the original IDs and delivery markers,
+and fences the earlier writers and repeat schedules. A changed row or receipt
+requires a fresh review. An identical apply returns its existing receipt.
+
+For rollback, pause the direct writer and keep the compatible reader on the
+current store. Retain the prior inventory, accepted map and new receipts.
+The cutover fence holds legacy promise mutations after pausing. Keep private
+task reminders on their existing path. Restore mutation and reminder dispatch
+only after the compatible candidate verifies the saved revisions and receipts.
+
+## Legacy publication and recognition
+
+These commands apply to the legacy writer before the direct cutover.
 
 Both `agent-orch assistant publish` and `agent-orch send-file` accept:
 
@@ -33,7 +109,7 @@ Delivered evidence must be a publication of the same composite newer than the so
 
 An `owed:<id>` proactive reference is allowed on result, problem, reminder and other notes. A reference alone does not close anything.
 
-## Work links
+## Legacy work links
 
 `PENTACLE_ASSISTANT_WORK_LINKS_ENABLED` (default off) is the single rollout
 setting for work links. It is independent of `PENTACLE_ASSISTANT_OWES_REQUIRED`.
@@ -158,7 +234,7 @@ held questions. An unavailable question reader is reported as
 questions. The read runs on the
 feature reader and does not take the writer.
 
-## Due delivery and switch
+## Legacy due delivery and switch
 
 Each outbox pass queues an overdue open item for the currently bound desk. The durable notice identity includes item, recipient and generation. Its guard retires stale recipients and closed items. Successful delivery records `due_notice_at`; tick also reconciles durable outbox completions if a process stopped before the delivery callback. With no binding, nothing is queued. These notices bypass the digest but retain normal outbox delivery safety.
 
@@ -166,7 +242,7 @@ Each outbox pass queues an overdue open item for the currently bound desk. The d
 
 ## Per-reminder follow-up
 
-Two outcomes stay separate. A **desk promise** closes on delivery evidence or a valid operator change, as above. A **private task reminder** stays open until the user marks it done or cancels it; sending or reading a nudge never completes it, and `--closes`, `--delivered-by`, `--withdrawn-by`, `--superseded-by` and a desk `--void` all refuse a task (`assistant_owed_task_close_invalid`); only the user's `done` or `cancel` closes one. A record with no follow-up row is the legacy one-shot and behaves exactly as before.
+A **private task reminder** stays open until the user marks it done or cancels it; sending or reading a nudge never completes it, and `--closes`, `--delivered-by`, `--withdrawn-by`, `--superseded-by` and a desk `--void` all refuse a task (`assistant_owed_task_close_invalid`); only the user's `done` or `cancel` closes one. A record with no follow-up row is the legacy one-shot and behaves exactly as before.
 
 ### Setting
 

@@ -1338,6 +1338,21 @@
     "not_applicable": null
   },
   {
+    "command": "assistant owed reconcile",
+    "argv": [
+      "assistant",
+      "owed",
+      "reconcile",
+      "--home-thread-id",
+      "fixture-home",
+      "--mapping-file",
+      "__JSON__"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "assistant learning",
     "argv": [
       "assistant",

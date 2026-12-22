@@ -46,7 +46,8 @@ def compose(facts):
     return text
 
 class Brief:
-    def __init__(self,store,composite,server=None,notify=None,clock=time.time):
+    def __init__(self,store,composite,server=None,notify=None,clock=time.time,*,auth=None):
+        self.auth = auth
         self.store,self.composite,self.server=store,composite,server
         self.notify,self.clock=notify,clock
         self.builders={n:getattr(self,n) for n in ORDER}
@@ -65,11 +66,18 @@ class Brief:
         result = await self.store.submit(lambda c: snapshot(c,self.composite.config.stream_id))
         lines = [f"  {r['rank']}. {clip(r['label'])} owner {clip(r['owner'] or 'front desk')} source {clip(r['source'])}" for r in result['items'][:12]]
         return Section(f"Priorities: {len(result['items'])} open, revision {result['revision']}",lines)
+    def home_scope(self, conn, binding):
+        caller = self.auth if self.auth is not None else dict(token_verified=True,
+            stream_id=binding.get("stream_id"), session_generation=binding.get("generation"))
+        return self.composite.owed.home_scope(conn, caller)
+
     async def owed(self,binding,now):
         stream=self.composite.config.stream_id
-        count=(await self.rows("SELECT COUNT(*) n,SUM(due_at IS NOT NULL AND julianday(due_at)<julianday(?)) overdue FROM v2_assistant_owed WHERE stream_id=? AND state='open'",(utc(now),stream)))[0]
         from owed_links import promise_groups
-        items=await self.store.read_feature(lambda c:promise_groups(c,stream))
+        from assistant_owed import stamp
+        items=await self.store.read_feature(lambda c:promise_groups(c,stream,home=self.home_scope(c,binding)))
+        current = stamp(now)
+        count = dict(n=len(items), overdue=sum(bool(r["due_at"] and r["due_at"] <= current) for r in items))
         kinds={}
         for r in items:kinds[r['progress']]=kinds.get(r['progress'],0)+1
         # What needs the desk first: a result ready to deliver, a promise needing links, then the rest by due time.
@@ -82,13 +90,13 @@ class Brief:
                    open='work',message='message only',unclassified='unclassified',task='private reminder')
         detail=', '.join(f"{label[k]} {n}" for k,n in sorted(kinds.items(),key=lambda x:list(label).index(x[0])))
         return Section(f"Owed: {count['n']} open, {count['overdue'] or 0} overdue"+(f"; {detail}" if detail else ''),
-                       [f"  {r['owed_id']} {label[r['progress']]} due {r['due_at'] or 'no due'} {clip(r['label'])} source {str(r['source_id'])[:8]} {target(r)}" for r in items[:15]])
+                       [f"  {r['owed_id']} {label[r['progress']]} {'Overdue' if r['due_at'] and r['due_at']<=current else 'due'} {r['due_at'] or 'no due'} {clip(r['label'])} source {str(r['source_id'])[:8]} {target(r)}" for r in items[:15]])
     async def work(self,binding,now):
         from owed_links import queue_conn,question_counts
         stream=self.composite.config.stream_id
         # The same current-and-held reader as the full queue; None (unknown, never zero) when it is unavailable.
         counts=await question_counts(self.store,self.composite,self.notify or getattr(self.server,'notify',None))
-        data=await self.store.read_feature(lambda c:queue_conn(c,stream,utc(now),questions=counts))
+        data=await self.store.read_feature(lambda c:queue_conn(c,stream,utc(now),questions=counts,home=self.home_scope(c,binding)))
         if not data['available']:raise RuntimeError('work_index_unavailable')
         lines=[f"  {r['group']} {clip(r['spec_id'])} {r['status']}{' ('+r['reason']+')' if r['reason'] else ''}"
                f"{' priority '+str(r['priority']) if r['priority'] else ''}{' promises '+','.join(r['promises']) if r['promises'] else ''}"

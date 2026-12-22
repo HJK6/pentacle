@@ -239,7 +239,7 @@ const chatView = require('esbuild').buildSync({
 }).outputFiles[0].text;
 
 async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(64), show = () => noLead,
-  reply = () => ({}), list = wire.list, select = true, media = {}, timeline = () => wire.timeline } = {}) {
+  reply = () => ({}), list = wire.list, select = true, onRevoke, onNavigate, onScopeCheck, media = {}, timeline = () => wire.timeline } = {}) {
   const dom = new JSDOM('<div id="host"></div>', { runScripts: 'outside-only' }), env = dom.window, doc = env.document;
   env.eval(chatView);
   const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
@@ -249,18 +249,19 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
   const rpc = createThreadRpc({ authority, client: { _ws: {}, _socketGeneration: 1,
     async sendCommand(frame, prefix, options) {
       options.beforeSend(); frames.push(frame);
-      if (frame.type === 'thread_ledger.thread.list') return list;
+      if (frame.type === 'thread_ledger.thread.list') return typeof list === 'function' ? list() : list;
       if (frame.type === 'thread_ledger.thread.show') return show(frame);
-      if (frame.type === 'thread_ledger.timeline') return timeline();
+      if (frame.type === 'thread_ledger.timeline') return timeline(frame);
+      if (frame.type === 'assistant.owed.checkins') return {type:'assistant.owed.checkins.ok',as_of:'2030-01-01T10:00:00Z',checkins:[]};
       return { type: prefix + '.ok', thread_id: threadId, request_id: options.requestId,
         ...(frame.type === pendingV2 ? { pending: [], next_key: null } : {}), ...await reply(frame) };
     } } });
   const cc = buildCc({ connectionState, on() {}, fire() {},
     call(channel, ...args) {
-      if (channel === 'thread-scope:get') return Promise.resolve({ namespace });
+      if (channel === 'thread-scope:get') { onScopeCheck?.(); return Promise.resolve({ namespace }); }
       return rpc[channel.split(':')[1]]({ sender }, ...args);
     } }, {});
-  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc: {...cc, ...media}, env,
+  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc: {...cc, ...media}, env, onRevoke, onNavigate,
     boundary: createThreadShellBoundary({ readScope: cc.threadScopeGet }),
     openStore: async () => store, transcriptView: env.chatView,
     icons: { threads: '<svg data-test-thread></svg>' } });
@@ -304,6 +305,166 @@ test('blank composer recovers the first message by ID after losing its thread ID
   assert.ok(restored.doc.querySelector('[aria-label="Open Existing"]'));
   assert.equal(restored.button('New thread'), undefined);
 });
+
+function timelinePage(entries) {
+  const last = entries.at(-1);
+  return { ...wire.timeline, entries, next_key: last
+    ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+}
+
+function threadEvent(detail, sequence, openingWords, happenedAt = '2026-12-20T02:00:00Z') {
+  return { subject_kind: 'thread_event', entry_kind: 'thread_event', subject_stream: '',
+    subject_id: String(sequence), happened_at: happenedAt, author: 'fixture:desk',
+    pointer: { thread_id: threadId, sequence, actor_generation: 'fixture-desk-generation' },
+    opening_words: openingWords, detail, source_missing: false };
+}
+
+test('Chat presentation applies to a newly opened lead-only thread and to older metadata-only pages', async t => {
+  const opening = threadEvent('opened', 63, wire.show.title);
+  const lead = threadEvent('lead_set', 64, 'fixture:lead @ fixture-original-generation', '2026-12-20T02:00:01Z');
+  const replaced = threadEvent('lead_set', 65, 'fixture:other @ fixture-other-generation replaces fixture:lead @ fixture-original-generation',
+    '2026-12-20T04:00:00Z');
+  const cleared = threadEvent('lead_cleared', 66, 'fixture:other @ fixture-other-generation', '2026-12-20T04:00:01Z');
+  const message = { ...wire.timeline.entries[0], text: 'Read [the receipt](https://fixture.invalid/receipt).',
+    full_text: true, opening_words: 'Preview' };
+  const literal = { ...wire.timeline.entries[1], detail: 'opened', full_text: true, text: wire.show.title };
+  const warning = { ...threadEvent('notice', 67, 'Original source notice', '2026-12-20T04:00:02Z'), source_missing: true };
+  let started = false, refreshed = false;
+  const list = { ...wire.list, threads: [], start_protocol: 'composite_v2' };
+  const page = await openFirstMessage(t, {
+    list, show: () => wire.show,
+    reply(frame) {
+      assert.equal(frame.type, startV2);
+      started = true;
+      list.threads = wire.list.threads;
+      return { state: 'saved', dispatch_id: 'first' };
+    },
+    timeline({ after_key: after }) {
+      if (after?.[1] === '63') return timelinePage([]);
+      if (after) return timelinePage([lead, opening]);
+      return timelinePage(refreshed ? [warning, cleared, replaced, message, literal] : [message, literal]);
+    },
+  });
+  await page.edit(wire.show.title);
+  page.button('Send').click();
+  await flush();
+  assert.equal(started, true);
+  const history = page.doc.querySelector('.thread-inner');
+  assert.ok(history);
+  const earlier = page.button('Show earlier messages');
+  const before = [...history.querySelectorAll('[data-transcript-key]')].map(row => row.dataset.transcriptKey);
+  earlier.click(); await flush();
+  assert.deepEqual([...history.querySelectorAll('[data-transcript-key]')].map(row => row.dataset.transcriptKey), before);
+  assert.equal(earlier.hidden, false);
+  earlier.click(); await flush();
+  assert.deepEqual(page.calls('thread_ledger.timeline').at(-1).after_key, timelinePage([opening]).next_key);
+  assert.equal(earlier.hidden, true);
+  refreshed = true; await page.refresh();
+  assert.match(history.textContent, /Thread lead changed/);
+  assert.match(history.textContent, /Thread lead removed/);
+  assert.match(history.textContent, /Original source notice/);
+  assert.match(history.textContent, /Source unavailable/);
+  assert.doesNotMatch(history.textContent, /fixture-(original|other)-generation/);
+  assert.equal(history.querySelectorAll('.slot-chat-copy-btn').length, 2);
+  assert.equal(history.querySelector('.slot-chat-user-bubble').textContent, wire.show.title);
+  assert.equal(history.querySelector('a').getAttribute('href'), 'https://fixture.invalid/receipt');
+  assert.ok(history.querySelector('[title="2026-12-20T04:00:00Z"]'));
+});
+
+test('a delayed record joins its saved bubble by request and retains its position through a timeout', async t => {
+  const timestamp = n => new Date(Date.UTC(2026, 11, 20, 3, 0, n)).toISOString();
+  const base = Array.from({ length: 12 }, (_, n) => ({
+    ...wire.timeline.entries[0], subject_id: 'base-' + n, happened_at: timestamp(n), full_text: true,
+    text: 'Answer ' + n,
+  })).reverse();
+  let entries = base, delayed, fail = false;
+  const page = await recordPanel(t, {
+    timeline() {
+      if (fail) throw Object.assign(new Error('fixture timeout'), { code: 'thread_read_timeout' });
+      return timelinePage(entries);
+    },
+    reply: frame => frame.type === appendV2 ? new Promise(resolve => { delayed = resolve; }) : {},
+  });
+  await page.send('One exact message'); await flush();
+  const [sent] = page.calls(appendV2);
+  assert.ok(sent && delayed);
+  const scroller = page.doc.querySelector('.threads-history'), history = scroller.querySelector('.thread-inner');
+  const bubble = () => history.querySelector('.slot-chat-row.is-user');
+  const pending = bubble(), key = pending.dataset.transcriptKey;
+  assert.match(pending.textContent, /Sending/);
+  const rowHeight = row => row.matches('.is-user') ? 240 : 30;
+  const rows = () => [...history.querySelectorAll('[data-transcript-key]')];
+  Object.defineProperties(scroller, {
+    clientHeight: { value: 100 },
+    scrollHeight: { get: () => rows().reduce((height, row) => height + rowHeight(row), 0) },
+  });
+  scroller.getBoundingClientRect = () => ({ top: 0, bottom: 100 });
+  const box = scroller.ownerDocument.defaultView.HTMLElement.prototype.getBoundingClientRect;
+  t.mock.method(scroller.ownerDocument.defaultView.HTMLElement.prototype, 'getBoundingClientRect', function () {
+    if (!history.contains(this) || !this.dataset.transcriptKey) return box.call(this);
+    const visible = rows(), height = rowHeight(this);
+    const top = visible.slice(0, visible.indexOf(this)).reduce((sum, row) => sum + rowHeight(row), 0) - scroller.scrollTop;
+    return { top, bottom: top + height, width: 300, height };
+  });
+  scroller.scrollTop = 390;
+  fail = true; await page.refresh();
+  const timedOut = { sameBubble: bubble() === pending, notice: /History unavailable|Retry/.test(history.textContent), top: scroller.scrollTop };
+  fail = false;
+  entries = [{ ...wire.timeline.entries[1], subject_id: 'ledger-id', request_id: sent.request_id,
+    happened_at: timestamp(13), full_text: true, text: sent.input },
+    { ...base[0], subject_id: 'live-answer', happened_at: timestamp(12), text: 'Another answer' }, ...base];
+  await page.refresh();
+  assert.equal(bubble().dataset.transcriptKey, key);
+  assert.deepEqual(timedOut, { sameBubble: true, notice: false, top: 390 });
+  assert.equal(bubble(), pending);
+  assert.match(bubble().textContent, /Sent/);
+  assert.equal(scroller.scrollTop, 420);
+  delayed({ state: 'saved', dispatch_id: 'same-record' }); await flush();
+  assert.equal(history.querySelectorAll('.slot-chat-row.is-user').length, 1);
+  assert.equal(bubble(), pending);
+  assert.equal(page.calls(appendV2).length, 1);
+});
+
+test('distinct saved subjects with the same request ID keep both messages and keys', async t => {
+  const request = 'shared-request-id';
+  const input = { ...wire.timeline.entries[1], subject_id: request, request_id: request, full_text: true };
+  const other = { ...input, subject_stream: 'thread:thr-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    happened_at: '2026-12-20T02:59:00Z', text: 'Earlier merged message' };
+  const page = await recordPanel(t, { timeline: () => timelinePage([{ ...input, text: request }, other]) });
+  const rows = [...page.doc.querySelectorAll('.thread-inner .slot-chat-row.is-user')];
+  assert.deepEqual(rows.map(row => row.querySelector('.slot-chat-user-bubble').textContent), [other.text, request]);
+  assert.equal(new Set(rows.map(row => row.dataset.transcriptKey)).size, 2);
+  assert.ok(rows.every(row => row.dataset.threadRequestId === request));
+  await page.refresh();
+  assert.deepEqual([...page.doc.querySelectorAll('.thread-inner .slot-chat-row.is-user')], rows);
+});
+
+for (const route of ['show', 'timeline']) {
+  test('authenticated ' + route + ' denial clears verified history and composer', async t => {
+    const revoked = [];
+    let denied = false;
+    const refuse = () => { throw Object.assign(new Error('Thread unavailable'), { code: 'thread_unavailable' }); };
+    const page = await recordPanel(t, {
+      onRevoke: id => revoked.push(id),
+      show: () => denied && route === 'show' ? refuse() : noLead,
+      timeline: () => denied && route === 'timeline' ? refuse() : wire.timeline,
+    });
+    const row = page.doc.querySelector('.thread-inner [data-transcript-key]');
+    assert.ok(row);
+    assert.ok(page.input);
+    const selection = page.doc.defaultView.getSelection();
+    selection.selectAllChildren(row);
+    assert.equal(selection.isCollapsed, false);
+    denied = true;
+    assert.deepEqual(revoked, []);
+    if (route === 'show') await page.send('Preserve the draft without dispatch');
+    else await page.refresh();
+    assert.deepEqual(revoked, [threadId], 'retire any open or loading picture for this selection');
+    assert.equal(page.doc.querySelector('.thread-inner [data-transcript-key]'), null);
+    assert.equal(page.doc.querySelector('[data-next-message]'), null);
+    assert.equal(page.calls(appendV2).length, 0);
+  });
+}
 
 test('Deferred sends once only when the current show advertises V2 admission', async t => {
   const page = await recordPanel(t, { show: () => ({ ...noLead, state: 'parked' }),
@@ -1234,3 +1395,405 @@ for (const state of ['finished', 'parked', 'open']) {
     assert.match(dom.window.document.body.textContent, /Existing/);
   });
 }
+
+test('Recent rechecks visible activity on entry and while open, retiring a late list when reading', async t => {
+  const dom = new JSDOM('<div id="host"></div>', { pretendToBeVisual: true });
+  const { document } = dom.window, scope = { namespace: 'a'.repeat(64), connectionGeneration: '1' };
+  const boundary = createThreadShellBoundary({ readScope: async () => scope });
+  const timers = new Map();
+  const env = Object.create(dom.window);
+  env.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+  env.clearTimeout = fn => timers.delete(fn);
+  const row = wire.list.threads[0], other = 'thr-' + '1'.repeat(32), waiting = 'thr-' + '2'.repeat(32);
+  let reads = 0, release;
+  const cc = {
+    async threadScopeGet() { return scope; },
+    async threadShow() { return wire.show; },
+    async threadTimeline() { return wire.timeline; },
+    async threadList(ns, view) {
+      assert.equal(ns, scope.namespace);
+      assert.equal(view, 'open_attention');
+      reads++;
+      if (reads === 4) return new Promise(resolve => { release = resolve; });
+      return { ...wire.list, view, start_protocol: 'composite_v2', threads: [
+        { ...row, thread_id: waiting, canonical_thread_id: waiting, title: 'Waiting',
+          waiting: true, last_visible_at: '2026-12-22T09:00:00Z' },
+        { ...row, last_visible_at: '2026-12-22T11:28:00Z' },
+        { ...row, thread_id: other, canonical_thread_id: other, title: 'Native',
+          last_visible_at: reads === 2 ? '2026-12-22T18:29:00Z' : '2026-12-22T10:43:00Z' },
+      ] };
+    },
+  };
+  const store = storeFixture();
+  await store.transact(tx => tx.put(JSON.stringify(['public-opening-v2', scope.namespace]), { draft: 'First draft' }));
+  const panel = await mountThreadPanel(document.querySelector('#host'), { cc, boundary, env,
+    openStore: async () => store, transcriptView: { renderTranscriptTimelineHtml: () => '' } });
+  t.after(async () => { await panel.destroy(); dom.window.close(); });
+  const titles = () => Array.from(document.querySelectorAll('.threads-row strong'), node => node.textContent);
+  const tick = async () => {
+    assert.equal(timers.size, 1);
+    const [fn] = timers.keys(); timers.delete(fn); void fn(); await flush();
+  };
+  assert.equal(timers.size, 0);
+  document.querySelector('.threads-tabs button:last-child').click();
+  await flush();
+  assert.deepEqual(titles(), ['Waiting', 'Native', 'Existing']);
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+  await tick();
+  assert.equal(reads, 2);
+  delete document.hidden;
+  const first = document.querySelector('[aria-label="First message"]');
+  first.focus();
+  first.setSelectionRange(2, 5);
+  await tick();
+  assert.deepEqual(titles(), ['Waiting', 'Existing', 'Native']);
+  assert.equal(document.activeElement, first);
+  assert.equal(first.value, 'First draft');
+  assert.deepEqual([first.selectionStart, first.selectionEnd], [2, 5]);
+  document.querySelector('.threads-tabs button:first-child').click();
+  assert.equal(timers.size, 0);
+  document.querySelector('.threads-tabs button:last-child').click();
+  await flush();
+  document.querySelector('[aria-label="Open Existing"]').click();
+  await flush(); await flush();
+  const input = document.querySelector('[data-next-message]');
+  input.value = 'still here';
+  release({ ...wire.list, threads: [] });
+  await flush();
+  assert.equal(document.querySelector('[data-next-message]'), input);
+  assert.equal(input.value, 'still here');
+  assert.equal(reads, 4);
+  await panel.destroy();
+  assert.equal(timers.size, 0);
+});
+
+test('an unchanged Recent refresh leaves the saved draft recovery action focused', async t => {
+  const dom = new JSDOM('<div id="host"></div>', { pretendToBeVisual: true });
+  const { document } = dom.window, scope = { namespace: 'b'.repeat(64), connectionGeneration: '1' };
+  const boundary = createThreadShellBoundary({ readScope: async () => scope });
+  const store = storeFixture();
+  await store.transact(tx => tx.put(JSON.stringify(['public-opening-v2', scope.namespace]), {
+    draft: '', refused: [{ request_id: 'earlier', input: 'Save for later' }],
+  }));
+  let tick, reads = 0;
+  const env = Object.create(dom.window);
+  env.setTimeout = fn => { tick = fn; return fn; };
+  env.clearTimeout = () => {};
+  const cc = { async threadScopeGet() { return scope; },
+    async threadList() { reads++; return { ...wire.list, start_protocol: 'composite_v2' }; } };
+  const panel = await mountThreadPanel(document.querySelector('#host'), { cc, boundary, env, openStore: async () => store });
+  t.after(async () => { await panel.destroy(); dom.window.close(); });
+  document.querySelector('.threads-tabs button:last-child').click();
+  await flush();
+  const resume = document.querySelector('.thread-recovery button');
+  assert.equal(resume.textContent, 'Resume');
+  resume.focus();
+  assert.equal(document.activeElement, resume);
+  tick(); await flush();
+  assert.equal(reads, 3);
+  assert.equal(document.activeElement, resume);
+});
+
+test('Recent keeps keyboard focus on the same result across reorder', async t => {
+  let reads = 0;
+  const id = 'thr-' + '1'.repeat(32);
+  const row = wire.list.threads[0];
+  const page = await recordPanel(t, { select: false, list: () => ({ ...wire.list, threads: [
+    { ...row, last_visible_at: '2026-12-20T00:00:00Z' },
+    { ...row, thread_id: id, canonical_thread_id: id, title: 'Later',
+      last_visible_at: ++reads > 2 ? '2026-12-21T00:00:00Z' : '2026-12-19T00:00:00Z' },
+  ] }) });
+  Object.defineProperty(page.doc, 'hidden', { value: false });
+  page.button('Recent').click(); await flush();
+  const first = page.doc.querySelector('.threads-row');
+  assert.equal(first.getAttribute('aria-label'), 'Open Existing');
+  first.focus(); await page.refresh();
+  assert.equal(page.doc.querySelector('.threads-row').getAttribute('aria-label'), 'Open Later');
+  assert.equal(page.doc.activeElement.getAttribute('aria-label'), 'Open Existing');
+});
+
+for (const picker of [false, true]) {
+  for (const outcome of ['pending', 'overloaded', 'denied']) {
+    test(`passive Recent read ${outcome} during ${picker ? 'picker' : 'first message'} dispatch`, async t => {
+      let lists = 0, release, start, armed = false;
+      const advertised = { ...wire.list, view: 'open_attention', start_protocol: 'composite_v2', chat_spawn: picker };
+      const page = await recordPanel(t, { select: false,
+        onNavigate: (_, open) => { if (open) start = open; },
+        onScopeCheck() {
+          if (armed) { armed = false; if (outcome !== 'pending') release(); }
+        },
+        list() {
+          if (++lists !== 2) return advertised;
+          return new Promise((resolve, reject) => {
+            release = () => outcome === 'pending' ? resolve(advertised) : reject({
+              type: 'thread_ledger.thread.list.error',
+              error_code: outcome === 'overloaded' ? 'server_overloaded' : 'thread_ledger_unauthorized',
+              retryable: outcome === 'overloaded',
+            });
+          });
+        },
+        reply: () => picker ? { chat: { stream_id: 'fixture:chat', generation: 'g1' } }
+          : { state: 'saved', dispatch_id: 'fixture-start' } });
+      Object.defineProperty(page.doc, 'hidden', { value: false });
+      page.button('Recent').click(); await flush();
+      assert.equal(lists, 2);
+      page.button('New thread').click(); await flush();
+      if (picker) {
+        armed = true;
+        await start({ idempotencyKey: 'choice-id', hostId: 'host', provider: 'provider', model: 'model',
+          effort: 'high', catalogVersion: '1', resolutionSource: 'test' });
+      } else {
+        const draft = page.doc.querySelector('[aria-label="First message"]');
+        draft.value = 'Open once';
+        draft.dispatchEvent(new page.doc.defaultView.Event('input'));
+        await flush();
+        armed = true;
+        page.button('Send').click();
+      }
+      await flush(); await flush();
+      assert.equal(armed, false);
+      const type = picker ? 'thread_ledger.thread.spawn' : startV2;
+      const starts = page.calls(type);
+      assert.equal(starts.length, Number(outcome !== 'denied'));
+      if (starts.length) {
+        const before = page.frames.slice(0, page.frames.indexOf(starts[0]));
+        assert.equal(before.filter(f => f.type === 'thread_ledger.thread.list').length, 2, 'no opening preflight');
+        assert.equal(picker ? starts[0].request_id : starts[0].input, picker ? 'choice-id' : 'Open once');
+      }
+      if (outcome === 'pending') release();
+      await flush();
+      assert.equal(page.calls(type).length, starts.length, 'no extra send on poll completion');
+    });
+  }
+}
+
+test('Overdue follows the visible publication and ignores a late result after switching scope', async () => {
+  const { promiseMarkers } = require('../renderer/next/promise_markers');
+  const { window } = new JSDOM('<main><article></article><article></article></main>');
+  const host = window.document.querySelector('main');
+  const [first, second] = host.children;
+  first.dataset.transcriptKey = JSON.stringify(['s', 'a']);
+  second.dataset.transcriptKey = JSON.stringify(['s', 'b']);
+  let resolve, pending;
+  const cc = { threadScopeGet: async () => ({ namespace: 'x', connectionGeneration: '1' }),
+    webConnectionState: () => ({ open: true, epoch: 1 }),
+    promiseCheckins: () => new Promise(done => { resolve = done; }) };
+  const markers = promiseMarkers(cc, { setTimeout: cb => { pending = cb; }, clearTimeout: () => {} });
+  const pairs = [['a', 'first'], ['b', 'second']];
+  const reply = overdue => ({ type: 'assistant.owed.checkins.ok', as_of: '2030-01-01T00:00:00Z',
+    checkins: [{ publication_key: 'first', overdue, due_at: '2030-01-01T00:00:01Z' }] });
+  const flush = () => new Promise(done => setImmediate(done));
+  markers.show(host, 'thread', 'one', pairs);
+  await flush(); resolve(reply(false)); await flush();
+  assert.equal(host.textContent, '');
+  void pending(); await flush(); resolve(reply(true)); await flush();
+  assert.equal(first.textContent, 'Overdue');
+  assert.equal(second.textContent, '');
+  const healthy = cc.promiseCheckins;
+  cc.promiseCheckins = async () => { throw Object.assign(new Error('Thread read timed out'), {code:'thread_read_timeout'}); };
+  await pending();
+  assert.equal(first.textContent, 'Overdue');
+  cc.promiseCheckins = async () => { throw new Error('Thread authorization changed'); };
+  await pending();
+  assert.equal(first.textContent, '');
+  cc.promiseCheckins = healthy;
+  void pending(); await flush(); const stale = resolve;
+  markers.show(host, 'home', 'two', pairs);
+  await flush(); stale(reply(true)); resolve(reply(false)); await flush();
+  assert.equal(host.textContent, '');
+  markers.clear();
+  window.close();
+});
+
+test('earlier home history scopes overdue to the visible private publication and clears on close', async () => {
+  const { promiseMarkers } = require('../renderer/next/promise_markers');
+  const { window } = new JSDOM('<main><article></article><article></article></main>');
+  const host = window.document.querySelector('main');
+  const rows = ['private', 'other'].map((subjectStream, index) => {
+    const identity = ['publication', subjectStream, 'receipt'];
+    host.children[index].dataset.transcriptKey = JSON.stringify(['', JSON.stringify(identity)]);
+    return { subjectStream, subjectKind: 'publication', subjectId: 'receipt', identity };
+  });
+  const reads = [];
+  const markers = promiseMarkers({ threadScopeGet: async () => ({ namespace: 'x', connectionGeneration: '1' }),
+    webConnectionState: () => ({ open: true, epoch: 1 }),
+    promiseCheckins: async (...args) => {
+      reads.push(args);
+      return { type: 'assistant.owed.checkins.ok', as_of: '2030-01-01T01:00:00Z',
+        checkins: [{ publication_key: 'receipt', overdue: true, due_at: '2030-01-01T00:00:00Z' }] };
+    } }, window);
+  markers.showHistory(host, 'home', 'private', rows);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(reads, [['x', 'home', 'private']]);
+  assert.equal(host.firstChild.textContent, 'Overdue');
+  assert.equal(host.lastChild.textContent, '');
+  markers.clear();
+  assert.equal(host.textContent, '');
+  window.close();
+});
+
+test('thread selection marks only the visible publication and keeps its original request pairing', async t => {
+  const dom = new JSDOM('<main></main>');
+  const host = dom.window.document.querySelector('main');
+  const scope = { namespace: 'a'.repeat(64), connectionGeneration: '1' };
+  const boundary = createThreadShellBoundary({ readScope: async () => scope });
+  const reads = [];
+  const cc = {
+    threadScopeGet: async () => scope, webConnectionState: () => ({ open: true, epoch: 1 }),
+    threadList: async () => wire.list, threadShow: async () => wire.show, threadTimeline: async () => wire.timeline,
+    promiseCheckins: async (...args) => {
+      reads.push(args);
+      return { type: 'assistant.owed.checkins.ok', as_of: '2030-01-01T10:00:00Z',
+        checkins: wire.timeline.entries.slice(0, 4).map(entry => ({
+          publication_key: entry.subject_id, overdue: true, due_at: '2030-01-01T09:00:00Z',
+        })) };
+    },
+  };
+  const transcriptView = { renderTranscriptTimelineHtml({ transcriptItems }) {
+    return transcriptItems.map(item =>
+      `<article data-transcript-key='${JSON.stringify(['', item.id])}'>${item.text}</article>`).join('');
+  } };
+  const panel = await mountThreadPanel(host, { cc, boundary, env: dom.window, openStore: async () => storeFixture(), transcriptView });
+  t.after(async () => { await panel.destroy(); dom.window.close(); });
+  host.querySelector('[aria-label="Open Existing"]').click();
+  await flush(); await flush(); await flush();
+  assert.deepEqual(reads, [[scope.namespace, 'thread', wire.list.threads[0].thread_id]]);
+  const flags = host.querySelectorAll('[data-check-in="overdue"]');
+  assert.equal(flags.length, 1);
+  const answer = flags[0].closest('article');
+  assert.equal(answer.textContent, 'Overdue' + wire.timeline.entries[0].text);
+  const input = [...host.querySelectorAll('article')].find(row => row.textContent === wire.timeline.entries[1].text);
+  assert.equal(input.dataset.threadRequestId, wire.timeline.entries[1].request_id);
+  assert.equal(answer.dataset.threadRequestId, input.dataset.threadRequestId);
+});
+
+test('installed check-in proof rejects a wrong local time, duplicate or different receipt in the real transcript', () => {
+  const { samplePublication, expectedTime } = require('./e2e/lib/thread_promises_scenario');
+  const { renderThreadHistory } = require('../renderer/next/thread_history');
+  const dom = new JSDOM('<main></main>', { runScripts: 'outside-only' });
+  const env = dom.window;
+  env.eval(chatView);
+  const host = env.document.querySelector('main');
+  const receipt = { message: 'Fixture thread waiting', when: '2030-01-01T08:01:00.123456Z',
+    created_at: '2030-01-01T07:01:00Z', publication_key: 'thread-post:one:open' };
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const expected = expectedTime(receipt, zone === 'Etc/Unknown' ? undefined : zone);
+  const entry = { identity: ['publication', 'thread:one', receipt.publication_key],
+    kind: 'reply', happenedAt: receipt.created_at, text: receipt.message + '\n\nNext update by ' + receipt.when };
+  const sample = () => samplePublication(env, 'main', 'thread', 'one', receipt, expected);
+  renderThreadHistory(host, [entry], env.chatView);
+  assert.equal(sample().matches, true);
+  const other = { ...entry, identity:['publication','thread:one','other'], text:'Separate record' };
+  renderThreadHistory(host, [entry, other], env.chatView);
+  const badge = env.document.createElement('strong');
+  badge.dataset.checkIn = 'overdue';
+  const articles = host.querySelectorAll('[data-transcript-key]');
+  const correct = [...articles].find(row => row.textContent.includes(receipt.message));
+  const adjacent = [...articles].find(row => row !== correct);
+  adjacent.append(badge);
+  assert.equal(sample().flags, 1);
+  assert.equal(sample().marked, false);
+  correct.append(badge);
+  assert.equal(sample().marked, true);
+  renderThreadHistory(host, [{...entry, text:receipt.message}, {...other, text:other.text + '\nNext update by ' + receipt.when}], env.chatView);
+  assert.equal(sample().matches, false);
+  renderThreadHistory(host, [entry, entry], env.chatView);
+  assert.equal(sample().matches, false);
+  renderThreadHistory(host, [{ ...entry, identity: ['publication', 'thread:one', 'another'] }], env.chatView);
+  assert.equal(sample().matches, false);
+  renderThreadHistory(host, [{ ...entry, text: entry.text.replace('08:01', '08:02') }], env.chatView);
+  assert.equal(sample().matches, false);
+  env.close();
+});
+
+for (const kind of ['home','thread']) test('Overdue survives ' + kind + ' history growth on timeout only in scope', async () => {
+  const { promiseMarkers } = require('../renderer/next/promise_markers');
+  const { window } = new JSDOM('<main><article></article><article></article></main>');
+  const host = window.document.querySelector('main');
+  const [first, second] = host.children;
+  first.dataset.transcriptKey = JSON.stringify(['s','a']);
+  second.dataset.transcriptKey = JSON.stringify(['s','b']);
+  let epoch = 1, namespace = 'viewer', pending;
+  const cc = { threadScopeGet: async () => ({ namespace, connectionGeneration:String(epoch) }),
+    webConnectionState: () => ({ open:true, epoch }),
+    promiseCheckins: async () => ({ type:'assistant.owed.checkins.ok', as_of:'2030-01-01T00:00:00Z',
+      checkins:[{publication_key:'first',overdue:true}] }) };
+  const markers = promiseMarkers(cc, { setTimeout: cb => { pending = cb; }, clearTimeout: () => {} });
+  const flush = () => new Promise(done => setImmediate(done));
+  const pairs = [['a','first'],['b','second']];
+  markers.show(host, kind, 'one', pairs.slice(0,1));
+  await flush();
+  assert.equal(first.textContent, 'Overdue');
+  cc.promiseCheckins = async () => { throw Object.assign(new Error(), {code:'thread_read_timeout'}); };
+  markers.show(host, kind, 'one', pairs);
+  assert.equal(first.textContent, 'Overdue', 'same generation keeps its flag synchronously');
+  await flush();
+  assert.equal(first.textContent, 'Overdue');
+  assert.equal(second.textContent, '');
+  markers.show(host, kind, 'one', pairs.slice(1));
+  await flush();
+  assert.equal(host.textContent, '');
+  markers.show(host, kind, 'one', pairs);
+  await flush();
+  assert.equal(first.textContent, 'Overdue');
+  namespace = 'other';
+  await pending();
+  assert.equal(host.textContent, '');
+  epoch++;
+  markers.show(host, kind, 'one', pairs);
+  await flush();
+  assert.equal(host.textContent, '');
+  markers.clear(); window.close();
+});
+
+test('installed inventory proof rejects private previews, IDs, hidden hits and inflated counts', () => {
+  const { verifyInventory } = require('./e2e/lib/thread_promises_scenario');
+  const expected = { ids:['visible'], count:1, title:'Same title', preview:'Ordinary' };
+  const list = { threads:[{ thread_id:'visible', title:expected.title, preview:'Ordinary' }] };
+  const rendered = [{ id:'visible', title:expected.title, preview:'Ordinary', text:'Same title Ordinary' }];
+  assert.equal(verifyInventory(expected, list, rendered, 'private-id'), true);
+  for (const altered of [{count:2}, {total:2}, {results:['Fixture home waiting']},
+      {threads:[{...list.threads[0],preview:'private-id'}]}, {threads:[...list.threads,...list.threads]}]) {
+    assert.equal(verifyInventory(expected, {...list,...altered}, rendered, 'private-id'), false);
+  }
+  for (const altered of [{id:'other'}, {title:'missing'}, {preview:'wrong'}, {text:'Fixture home update'}]) {
+    assert.equal(verifyInventory(expected, list, [{...rendered[0],...altered}], 'private-id'), false);
+  }
+});
+
+test('a replaced check-in read cannot resurrect a delayed, closed or revoked receipt', async () => {
+  const { promiseMarkers } = require('../renderer/next/promise_markers');
+  const { window } = new JSDOM('<main><article></article></main>');
+  const host = window.document.querySelector('main');
+  host.firstChild.dataset.transcriptKey = JSON.stringify(['s','a']);
+  let open = true, timer, finish;
+  const flush = () => new Promise(done => setImmediate(done));
+  const cc = { threadScopeGet: async () => ({ namespace:'session', connectionGeneration:'1' }),
+    webConnectionState: () => ({ open, epoch:1 }),
+    promiseCheckins: async () => new Promise(resolve => { finish = checkins =>
+      resolve({type:'assistant.owed.checkins.ok', as_of:'2030-01-01T00:00:00Z', checkins}); }) };
+  const markers = promiseMarkers(cc, {setTimeout: cb => {timer = cb;}, clearTimeout: () => {}});
+  const current = [['a','first']], older = [...current, ['b','second']];
+  const due = [{publication_key:'first', overdue:true}];
+  const read = async pairs => { markers.show(host, 'thread', 'one', pairs); await flush(); return finish; };
+  (await read(current))(due); await flush();
+  assert.equal(host.textContent, 'Overdue');
+  const prior = await read(older);
+  (await read(current))([{publication_key:'delayed', overdue:false, due_at:'2030-01-02T00:00:00Z'}]);
+  await flush();
+  prior(due); await flush();
+  assert.equal(host.textContent, '');
+  const outstanding = timer(); await flush();
+  finish(due); await outstanding;
+  assert.equal(host.textContent, 'Overdue');
+  (await read(older))([]); await flush();
+  assert.equal(host.textContent, '');
+  (await read(current))(due); await flush();
+  cc.promiseCheckins = async () => { throw new Error('scope_denied'); };
+  await timer();
+  assert.equal(host.textContent, '');
+  open = false;
+  markers.show(host, 'thread', 'one', older);
+  assert.equal(host.textContent, '');
+  markers.clear(); window.close();
+});

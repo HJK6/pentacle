@@ -1767,3 +1767,264 @@ test('a plain finished thread link reads the original outside browse, without op
   assert.ok(s.$('.stage .threads-detail'));
   assert.equal(s.$('.stage .threads-detail .next-chat-title').textContent, wire.show.title);
 });
+
+function useRealChatView(window) {
+  const { outputFiles: [view] } = require('esbuild').buildSync({
+    entryPoints: [require.resolve('../renderer/src/shared_transcript_view.ts')],
+    bundle: true, format: 'iife', globalName: 'fixtureChatView', platform: 'browser', write: false,
+  });
+  window.eval(view.text);
+  Object.assign(window.PentacleChatView, window.fixtureChatView);
+}
+
+for (const entry of ['ordinary Chat', 'finished thread link']) {
+  test(entry + ' shares copy and message presentation without opening a lead stream', async t => {
+    const wire = threadWire, copies = [], calls = [], linked = entry !== 'ordinary Chat';
+    const [answerWire, questionWire] = wire.timeline.entries;
+    const answer = 'Read [this receipt](https://fixture.invalid/receipt).';
+    const question = 'Is the receipt ready?';
+    const entries = [
+      { ...answerWire, opening_words: answer, text: answer, full_text: true },
+      { ...questionWire, opening_words: question, text: question, full_text: true },
+      { subject_kind: 'thread_event', entry_kind: 'thread_event', subject_stream: '', subject_id: '64',
+        happened_at: '2026-12-20T02:00:01Z', author: 'fixture:desk', detail: 'lead_set',
+        opening_words: 'fixture:a @ generation-a', source_missing: false, pointer: { sequence: 64 } },
+      { subject_kind: 'thread_event', entry_kind: 'thread_event', subject_stream: '', subject_id: '63',
+        happened_at: '2026-12-20T02:00:00Z', author: 'fixture:desk', detail: 'opened',
+        opening_words: wire.show.title, source_missing: false, pointer: { sequence: 63 } },
+    ];
+    const s = openShell(t, 1440, null, false, window => {
+      useRealChatView(window);
+      Object.defineProperty(window.navigator, 'clipboard', { value: { async writeText(text) { copies.push(text); } } });
+      window.PentacleChatStore.selectSessionDetail = id => ({ streamId: id, transcriptItems: [
+        { id: 'question', kind: 'USER', isUser: true, tone: 'user', displayRule: 'bubble:user', text: question },
+        { id: 'answer', kind: 'ASSIST_TEXT', tone: 'assistant', displayRule: 'bubble:assistant', text: answer },
+      ] });
+      if (linked) {
+        window.history.replaceState(null, '', '/next/?thread=' + wire.show.thread_id);
+        window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true };
+      }
+      window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+      Object.assign(window.cc, {
+        async threadHomeResolve() { throw new Error('thread_not_found'); },
+        async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+        async threadList() { return { ...wire.list, threads: [] }; },
+        async threadShow(scope, threadId) {
+          calls.push(['show', scope, threadId]);
+          return { ...wire.show, state: 'finished', closed_protocol: 'composite_v2', revision: 'fixture-revision' };
+        },
+        async threadTimeline(scope, threadId) {
+          calls.push(['timeline', scope, threadId]);
+          const last = entries.at(-1);
+          return { ...wire.timeline, entries, next_key: [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] };
+        },
+        async threadSpawn() { calls.push(['spawn']); },
+        async threadAppend() { calls.push(['append']); },
+      });
+    });
+    await flush();
+    if (!linked) s.choose('a');
+    const history = await eventually(() => {
+      const host = s.shown()[0]?.querySelector('.thread-inner');
+      return host?.querySelectorAll('.slot-chat-copy-btn').length === 2 && host;
+    });
+    assert.match(history.textContent, /Is the receipt ready\?/);
+    assert.doesNotMatch(history.textContent, /Existing|generation-a/);
+    assert.equal(history.querySelector('a').getAttribute('href'), 'https://fixture.invalid/receipt');
+    history.querySelector('.slot-chat-copy-btn').click(); await flush();
+    assert.deepEqual(copies, [question]);
+    await eventually(() => s.shown()[0].querySelector('[data-next-message]'));
+    if (linked) {
+      assert.ok(s.shown()[0].querySelector('[aria-label="Send destination"]'));
+      assert.equal(s.focused.some(ids => ids.includes('fixture:a')), false);
+      assert.deepEqual(calls, ['show', 'timeline'].map(type => [type, 'a'.repeat(64), wire.show.thread_id]));
+    } else {
+      assert.ok(s.focused.at(-1).includes('fixture:a'));
+      assert.deepEqual(calls, []);
+    }
+  });
+}
+
+test('lead-only thread counts new messages while reading and uses Chat’s scroll-to-bottom control', async t => {
+  const latest = n => ({ ...threadWire.timeline.entries[0], subject_id: 'answer-' + n,
+    happened_at: new Date(Date.UTC(2026, 11, 21, 0, 0, n)).toISOString(), full_text: true, text: 'New answer ' + n });
+  const initial = Array.from({ length: 20 }, (_, n) => latest(n)).reverse();
+  const metadata = { subject_kind: 'thread_event', entry_kind: 'thread_event', subject_stream: '', subject_id: 'older-opening',
+    happened_at: '2026-12-20T02:00:00Z', author: 'fixture:desk', detail: 'opened', opening_words: threadWire.show.title,
+    source_missing: false, pointer: { sequence: 1 } };
+  const notice = { ...metadata, subject_id: 'notice', detail: 'notice', opening_words: 'Scheduled notice',
+    happened_at: '2026-12-21T00:00:23.000Z' };
+  let entries = initial, nextPoll;
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    const set = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms) => {
+      if (ms === 5000) { nextPoll = fn; return 0; }
+      return set(fn, ms);
+    };
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadList() { return threadWire.list; },
+      async threadShow() { return threadWire.show; },
+      async threadTimeline(_scope, _id, after) {
+        const rows = !after ? entries : after[1] === metadata.subject_id ? [] : [metadata];
+        const last = rows.at(-1);
+        return { ...threadWire.timeline, entries: rows,
+          next_key: last ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+      },
+    });
+  });
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  const pane = await eventually(() => s.shown()[0]?.querySelector('.threads-history .slot-chat-copy-btn') && s.shown()[0]);
+  const history = pane.querySelector('.threads-history');
+  const jump = pane.querySelector('.next-scroll-bottom');
+  const rowCount = () => history.querySelectorAll('[data-transcript-key]').length;
+  Object.defineProperties(history, {
+    clientHeight: { value: 100 },
+    scrollHeight: { get: () => rowCount() * 30 },
+  });
+  const scrollTo = top => { history.scrollTop = top; history.dispatchEvent(new s.window.Event('scroll')); };
+  scrollTo(500);
+  assert.equal(jump.hidden, true);
+  scrollTo(90);
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom');
+  pane.querySelector('.threads-older').click(); await flush();
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom');
+  const afterOlder = history.scrollTop;
+  entries = [notice, latest(22), latest(21), ...initial];
+  await nextPoll();
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom, 2 unread');
+  assert.equal(afterOlder, 90);
+  assert.equal(history.scrollTop, 90);
+  assert.match(jump.textContent, /2/);
+  assert.match(history.textContent, /Scheduled notice/);
+  await nextPoll();
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom, 2 unread');
+  jump.click();
+  assert.equal(jump.hidden, true);
+  assert.equal(jump.getAttribute('aria-label'), 'Scroll to bottom');
+  entries = [latest(24), ...entries];
+  await nextPoll();
+  assert.equal(history.scrollTop, history.scrollHeight - history.clientHeight);
+  assert.equal(jump.hidden, true);
+});
+
+test('losing access to the selected conversation removes its open picture', async t => {
+  let denied = false, poll;
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    window.HTMLImageElement.prototype.decode = async () => {};
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    const set = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms) => {
+      if (ms === 5000) { poll = fn; return 0; }
+      return set(fn, ms);
+    };
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadList() { return threadWire.list; },
+      async threadShow() { return threadWire.show; },
+      async chatFetchBlob() { return { ok: true, content_b64: 'YWJj' }; },
+      async threadTimeline() {
+        if (denied) throw Object.assign(new Error('Thread unavailable'), { code: 'thread_unavailable' });
+        const image = { ...threadWire.timeline.entries[1], full_text: true, text: 'Caption',
+          attachments: [{ key: 'a'.repeat(64), mime: 'image/png' }] };
+        return { ...threadWire.timeline, entries: [image],
+          next_key: [image.happened_at, image.subject_id, image.subject_kind, image.subject_stream] };
+      },
+    });
+  });
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  (await eventually(() => s.$('.thread-card .slot-chat-media-button[data-viewer-src]'))).click();
+  await eventually(() => s.$('.picture-card:not([hidden]) .picture-image[src]') && poll);
+  denied = true;
+  await poll();
+  assert.equal(s.$('.thread-card [data-transcript-key]'), null);
+  assert.equal(s.$('.picture-card').hidden, true);
+  assert.equal(s.$('.picture-image').hasAttribute('src'), false);
+});
+
+test('only the bound Chat decorates the original publication and drops it on replacement', async t => {
+  const s = boundShell(t);
+  const reads = [];
+  s.window.cc.webConnectionState = () => ({open:true, epoch:1});
+  s.window.cc.promiseCheckins = async (...args) => {
+    reads.push(args);
+    return {type:'assistant.owed.checkins.ok', as_of:'2030-01-01T11:00:00Z',
+      checkins:[{publication_key:'one', overdue:true, due_at:'2030-01-01T10:00:00Z'}]};
+  };
+  const select = s.window.PentacleChatStore.selectSessionDetail;
+  const render = s.window.PentacleChatView.renderTranscriptTimelineHtml;
+  s.window.PentacleChatStore.selectSessionDetail = (id, ...args) => id === binding.stream_id
+    ? { transcriptItems:[{id:'agent-message', messageId:'publication:one'}] } : select(id, ...args);
+  s.window.PentacleChatView.renderTranscriptTimelineHtml = (detail, unused, options) =>
+    options?.streamId === binding.stream_id
+      ? `<p data-transcript-key='["fixture:a","agent-message"]'>Update</p>`
+      : render(detail, unused, options);
+  await flush();
+  s.choose('a');
+  await eventually(() => s.$('.chat-card:not([hidden]) [data-transcript-key]'));
+  assert.deepEqual(reads, []);
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  const row = await eventually(() => s.$('.chat-card:not([hidden]) .next-chat-machine[aria-label=Thread]')
+    ?.closest('.chat-card').querySelector('[data-transcript-key]'));
+  await eventually(() => row.querySelector('[data-check-in]'));
+  assert.equal(row.textContent, 'OverdueUpdate');
+  assert.equal(row.querySelectorAll('[data-check-in]').length, 1);
+  assert.deepEqual(reads, [['a'.repeat(64), 'thread', threadWire.show.thread_id]]);
+  s.rows[1].session_generation = 'replacement';
+  s.update();
+  await eventually(() => s.$('.thread-card:not([hidden]) .threads-history'));
+  assert.equal(s.$('[data-check-in]'), null);
+  assert.equal(s.calls.some(([name]) => name === 'send'), false);
+});
+
+test('a returned Chat shows each successor receipt only in its thread with the current overdue marker', async t => {
+  const s = boundShell(t);
+  const id = threadWire.show.thread_id;
+  let refresh;
+  const timeout = s.window.setTimeout.bind(s.window);
+  s.window.setTimeout = (fn, ms, ...rest) => {
+    if (ms === 5000) refresh = fn;
+    return timeout(fn, ms, ...rest);
+  };
+  const receipt = {thread_id:id, publication_key:'thread-post:' + id + ':delay',
+    timestamp:'2026-05-13T12:00:01Z', text:'Successor delay', author:'fixture:successor'};
+  const done = {...receipt, publication_key:'thread-post:' + id + ':done', text:'Successor result'};
+  const show = s.window.cc.threadShow;
+  s.window.cc.threadShow = async (...args) => ({...await show(...args),
+    promise_receipts:[receipt, receipt, {...receipt, thread_id:'other', publication_key:'wrong', text:'Other thread'}]});
+  s.window.cc.webConnectionState = () => ({open:true, epoch:1});
+  s.window.cc.promiseCheckins = async () => ({type:'assistant.owed.checkins.ok', as_of:'2030-01-01T11:00:00Z',
+    checkins:[{publication_key:receipt.publication_key, overdue:true, due_at:'2030-01-01T10:00:00Z'}]});
+  const select = s.window.PentacleChatStore.selectSessionDetail;
+  const render = s.window.PentacleChatView.renderTranscriptTimelineHtml;
+  s.window.PentacleChatStore.selectSessionDetail = (stream, ...args) => stream === binding.stream_id
+    ? {transcriptItems:[{id:'agent-message', messageId:'publication:original', text:'Native opening'}]} : select(stream, ...args);
+  s.window.PentacleChatView.renderTranscriptTimelineHtml = (detail, unused, options) =>
+    options?.streamId === binding.stream_id ? detail.transcriptItems.map(row =>
+      "<p data-transcript-key='" + JSON.stringify([binding.stream_id,row.id]) + "'>" + row.text + "</p>").join('')
+      : render(detail, unused, options);
+  await flush();
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  const card = await eventually(() => s.$('.chat-card:not([hidden]) .next-chat-machine[aria-label=Thread]')?.closest('.chat-card'));
+  const texts = () => Array.from(card.querySelectorAll('[data-transcript-key]'), row => row.textContent);
+  await eventually(() => texts().includes('Native opening'));
+  assert.deepEqual(texts().map(x => x.replace(/^Overdue/,'')), ['Native opening','Successor delay']);
+  await eventually(() => texts().includes('OverdueSuccessor delay'));
+  s.window.cc.threadShow = async (...args) => ({...await show(...args), promise_receipts:[receipt,done]});
+  s.window.cc.promiseCheckins = async () => ({type:'assistant.owed.checkins.ok', as_of:'2030-01-01T12:00:00Z', checkins:[]});
+  await refresh();
+  await eventually(() => texts().includes('Successor result') && !card.querySelector('[data-check-in]'));
+  assert.deepEqual(texts(), ['Native opening','Successor delay','Successor result']);
+  s.rows[1].session_generation = 'replacement';
+  s.update();
+  await eventually(() => s.$('.thread-card:not([hidden]) .threads-history'));
+  assert.equal(s.$('.chat-card:not([hidden]) [data-check-in]'), null);
+});

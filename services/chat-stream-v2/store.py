@@ -7073,7 +7073,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             phase="not_started")
 
     async def put_tell_delivery(self, tell_id: str, envelope: dict[str, Any], *, tracking_target=None,
-                                goal_questions=None, outcome_token: str | None = None, thread_work_check=None) -> int:
+                                goal_questions=None, outcome_token: str | None = None, thread_work_check=None, promise_check=None) -> int:
         """Remember a tell delivery envelope so a retry replays it instead of
         injecting again, and return its ledger row id — the row's `rowid`, which
         `tell.ok` surfaces as v1's `ledger_row_id` (QA #10). The id is stamped
@@ -7158,6 +7158,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute("BEGIN IMMEDIATE")
                 if thread_work_check is not None:
                     thread_work_check(conn, tell_id, envelope["delivery"])
+                elif promise_check is not None:
+                    if not promise_check(conn, tell_id, envelope["delivery"]):
+                        from sessions import VerbError
+                        raise VerbError("assistant_owed_stale", "promise or recipient changed before input")
                 elif outcome_token is not None:
                     self._prepare_outcome(conn, tell_id, envelope["delivery"], outcome_token)
                 elif subscription:
@@ -7171,7 +7175,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return _op(conn)
 
         guarded = (tracking_target is not None or subscription or outcome_token is not None
-                   or thread_work_check is not None)
+                   or promise_check is not None or thread_work_check is not None)
         return await self.submit(prepare_guarded if guarded else _op)
 
     async def promote_tell_delivery(

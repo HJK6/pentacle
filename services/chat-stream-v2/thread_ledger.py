@@ -742,7 +742,9 @@ class ThreadLedger:
         return composite.config.stream_id if composite is not None else None
 
     async def write(self, fn, *, settle_on_cancel=False):
-        return await self.store.submit(fn, settle_on_cancel=settle_on_cancel)
+        from thread_promise_notices import writer
+        async with writer(self.store):
+            return await self.store.submit(fn, settle_on_cancel=settle_on_cancel)
 
     async def verify_home_history_operator(self, auth):
         await asyncio.to_thread(thread_record.operator, self, auth)
@@ -949,7 +951,7 @@ class ThreadLedger:
 
     def wire_handlers(self):
         handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
-        for action in ("thread.list", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
+        for action in ("thread.list", "thread.show", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
                        *thread_home.READS):
             handlers["thread_ledger." + action] = self._handle_operator_record
         return handlers
@@ -974,6 +976,12 @@ class ThreadLedger:
         from thread_brief import read_sections
 
         def load(conn):
+            role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+            if role == "seat":
+                # A handler receives only their own filed check-ins. Do not
+                # grant the desk's lane history, questions or other work.
+                from thread_brief import handler_brief
+                return handler_brief(conn, self.composite, target, actor, generation)
             self._authorize(conn, "brief", auth)
             if target[0] == "thread":
                 thread_home.require_ordinary(conn, target[1])
@@ -1052,6 +1060,10 @@ class ThreadLedger:
             if lead and sessions is not None:
                 lock = sessions._lifecycle_lock(*sessions.split(lead["stream_id"]))
 
+        import thread_promises
+        promise_intent = (action in {thread_answer.ANSWER, "thread.reply", "thread.post"}
+                          and thread_promises.enabled() and thread_promises.requested(args))
+
         def operation(conn, external=None):
             if action in thread_home.READS:
                 stream = self.composite_stream
@@ -1097,15 +1109,19 @@ class ThreadLedger:
             if action == thread_answer.READ:
                 return thread_answer.read(conn, self, args, auth)
             if action == thread_answer.ANSWER:
+                if promise_intent:
+                    raise ValueError("thread_promise_direct_required")
                 return thread_answer.answer(conn, self, args, auth)
             if action in thread_record.READS:
                 return thread_record.read(conn, self, action, args, auth)
             if action == "thread.append.status":
                 return thread_composite.status(conn, self, args, auth)
             if action == "thread.reply":
+                if promise_intent:
+                    raise ValueError("thread_promise_direct_required")
                 return thread_lead_reply.reply(conn, self, args, auth)
             if action == "thread.post":
-                return thread_lead_publish.post(conn, self.composite_stream, args, auth)
+                return thread_lead_publish.post(conn, self.composite_stream, args, auth, ledger=self)
             role, actor, generation = self._authorize(conn, action, auth)
             if action.startswith("thread."):
                 thread_home.require_ordinary(conn, identity, args.get("survivor_id"))
@@ -1129,7 +1145,13 @@ class ThreadLedger:
             if action == "thread.review":
                 return organization.review(conn, self, actor)
             if action in thread_registry.ACTIONS:
-                if role == "seat":
+                from thread_promises import handler, view
+                retained = (role == "seat" and action == "thread.show" and isinstance(identity, str)
+                            and not thread_leads.lead_may_read(conn, actor, generation, identity)
+                            and handler(conn, actor, generation, identity)
+                            and thread_registry.canonical_thread_id(conn, identity) == identity
+                            and view(conn, self.composite_stream, identity, self.composite.owed.stamp()))
+                if role == "seat" and not retained:
                     _require_lead(conn, actor, generation, args.get("thread_id"))
                 if (releasing or splitting) and isinstance(identity, str) and current_binding(conn) != (lead, scope):
                     raise ValueError("thread_revision_conflict")
@@ -1137,6 +1159,8 @@ class ThreadLedger:
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
                     overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,
                                                      self.questions_path, browse=args.get("view") == "open_attention")
+                    if role == "operator":
+                        thread_chat.include_recent_activity(conn, overview["threads"], getattr(self.server, "sessions", None))
                     if role == "operator" and thread_start.available(conn, self, auth):
                         overview["chat_spawn"] = True
                         overview["start_protocol"] = thread_record.PROTOCOL
@@ -1168,6 +1192,27 @@ class ThreadLedger:
                                                  questions_path=self.questions_path, report_error=report_error)
                 if cleanup is not None:
                     result["open_owed_ids"] = cleanup
+                read_promises = False
+                if role == "operator" and action in {"thread.show", "thread.lead.set"}:
+                    try:
+                        thread_record.operator(self, auth)
+                    except ValueError:
+                        pass
+                    else:
+                        read_promises = True
+                if action in {"thread.show", "thread.lead.set"} and thread_direct.audience(conn, identity) is None:
+                    # A scheduled deferral hides the lead in the ordinary show result.
+                    assigned = (thread_leads.retained_lead(conn, identity)
+                                if action == "thread.lead.set" and role == "desk" else None)
+                    desk_handoff = (assigned and assigned["stream_id"] == args.get("stream")
+                                    and handler(conn, assigned["stream_id"], assigned["generation"], identity))
+                    if read_promises or retained or desk_handoff or handler(conn, actor, generation, identity):
+                        promises = view(conn, self.composite_stream, identity, self.composite.owed.stamp())
+                        if promises:
+                            result["promises"] = promises
+                            result["text"] += "".join(
+                                f"\n{p['owed_id']} r{p['revision']} {p['label']} "
+                                f"{'Overdue' if p['overdue'] else 'Due'} {p['due_at']}" for p in promises)
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
                     thread_record.guard_merge(conn, self, identity, args["survivor_id"])
@@ -1192,6 +1237,11 @@ class ThreadLedger:
                         item["filing"] = organization.filing(conn, item["thread_id"])
                         if role == "operator" and action == "thread.show":
                             thread_chat.advertise(conn, item)
+                            if item.get("chat") and read_promises:
+                                from thread_promises import record_receipts
+                                receipts = record_receipts(conn, self.composite_stream, item["thread_id"])
+                                if receipts:
+                                    item["promise_receipts"] = receipts
                             item["append_protocol"] = "composite_v1"
                             item["append_target"] = thread_public_append.append_target(conn, self, item, auth)
                             if args.get("append_protocol") == thread_record.PROTOCOL:
@@ -1387,9 +1437,15 @@ class ThreadLedger:
 
         if action in WRITES:
             def mutate(conn):
-                with ExitStack() as external, conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    result = operation(conn, external)
+                try:
+                    with ExitStack() as external, conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        result = operation(conn, external)
+                except ValueError as exc:
+                    if promise_intent:
+                        from thread_promise_refusals import record
+                        record(conn, getattr(self.composite, "owed", None), action, args, auth, exc)
+                    raise
                 if action == "setting.set" and result["name"] in {tags.REQUIRED, tags.KINDS}:
                     self.store.no_reply_final_suffix = tags.tag_argument(conn)
                 if action == "setting.set" and result["name"] == tags.LEGACY_CUTOFF:
@@ -1427,7 +1483,8 @@ class ThreadLedger:
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
             if action in {"thread.post", "thread.reply"}:
-                await thread_lead_publish.fanout(self.composite, result)
+                if result["stream_id"] == self.composite_stream:
+                    await thread_lead_publish.fanout(self.composite, result)
                 return thread_lead_publish.receipt(result)
             if action == "setting.set" and result["name"] in {tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY}:
                 if self.composite is not None and self.composite.sessions is not None:

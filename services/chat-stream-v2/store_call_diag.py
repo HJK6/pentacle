@@ -146,6 +146,7 @@ FEATURE_GROUPS = (
     ("watch_wake", ("_WatchWakeStoreMixin.evaluate_watch_wake", "_WatchWakeStoreMixin.missed_wake_alarm")),
     ("window_schedule", ("WindowSchedule.run_forever.locals.due", "WindowSchedule.materialise_due_recurring.locals.due")),
     ("owed_items", ("OwedItems.tick",)),
+    ("thread_promise_notices", ("thread_promise_notices.",)),
     ("external_work", ("_ExternalWorkStoreMixin._external_work_txn",)),
     ("front_desk_digest", ("FrontDeskDigest.tick",)),
     ("outbound_finisher", ("VoiceOperationsStoreMixin.outbound_rows",)),

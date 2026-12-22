@@ -18,7 +18,36 @@ function createThreadRpc({ client, authority } = {}) {
     beforeSend() { if (!current(sender, scope)) throw new Error('Thread scope unavailable'); },
   }));
   const openings = new WeakMap();
-  async function list(event, scope, view) {
+  // A passive refresh can retire a withdrawn grant, never create or extend
+  // one. In particular, merely starting a refresh must not interrupt Send.
+  async function refreshList(sender, scope) {
+    const prior = openings.get(sender);
+    const sameConnection = () => prior && prior.scope === scope && prior.socket === client._ws
+      && prior.generation === client._socketGeneration && current(sender, scope);
+    if (prior && !sameConnection()) openings.delete(sender);
+    let result;
+    try {
+      result = await read(sender, scope, { type: 'thread_ledger.thread.list', include_context: true,
+        overview: true, view: 'open_attention' }, 'thread_ledger.thread.list');
+    } catch (error) {
+      const refused = ['thread_ledger_unauthorized', 'thread_disabled', 'thread_not_found',
+        'thread_public_read_unauthorized', 'thread_direct_unauthorized'].includes(error?.error_code);
+      if (openings.get(sender) === prior && (refused || !sameConnection())) openings.delete(sender);
+      throw error;
+    }
+    if (!prior || openings.get(sender) !== prior || !sameConnection()) {
+      if (openings.get(sender) === prior) openings.delete(sender);
+      return { ...result, chat_spawn: undefined, start_protocol: undefined, media_protocol: undefined };
+    }
+    const ok = result?.type === 'thread_ledger.thread.list.ok';
+    if (!ok || result.chat_spawn !== true) prior.chatSpawn = false;
+    if (!ok || result.start_protocol !== 'composite_v2') prior.enabled = false;
+    if (!ok || result.media_protocol !== prior.media_protocol) prior.media_protocol = undefined;
+    return { ...result, chat_spawn: prior.chatSpawn && result.chat_spawn,
+      start_protocol: prior.enabled ? result.start_protocol : undefined, media_protocol: prior.media_protocol };
+  }
+  async function list(event, scope, view, mode) {
+    if (view === 'open_attention' && mode === 'refresh') return refreshList(event.sender, scope);
     const candidate = { scope, socket: client._ws, generation: client._socketGeneration, enabled: false };
     openings.set(event.sender, candidate);
     const result = await read(event.sender, scope, { type: 'thread_ledger.thread.list', include_context: true, overview: true,
@@ -88,6 +117,11 @@ function createThreadRpc({ client, authority } = {}) {
         daemonSocket, daemonGeneration });
     }
     return reply;
+  }
+  function checkins(event, scope, kind, id) {
+    if (!present(id) || !['home', 'thread'].includes(kind)) throw new TypeError('Conversation unavailable');
+    const target = kind === 'home' ? { home_stream_id: id } : { thread_id: id };
+    return read(event.sender, scope, { type: 'assistant.owed.checkins', ...target }, 'assistant.owed.checkins');
   }
   function timeline(event, scope, threadId, afterKey) {
     if (!present(threadId) || (afterKey != null && (!Array.isArray(afterKey) || afterKey.length !== 4
@@ -160,6 +194,6 @@ function createThreadRpc({ client, authority } = {}) {
     });
   }
   function invalidate(sender) { openings.delete(sender); shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
-  return { list, show, timeline, homeResolve, homeHistory, status, statusV2, pending, append, spawn, start, startStatus, invalidate };
+  return { list, show, timeline, checkins, homeResolve, homeHistory, status, statusV2, pending, append, spawn, start, startStatus, invalidate };
 }
 module.exports = { createThreadRpc };

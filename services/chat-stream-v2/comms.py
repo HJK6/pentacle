@@ -1837,6 +1837,8 @@ class Comms:
         envelope = {"payload_digest": payload_digest(target, body), "reply": reply, "delivery": delivery}
         if callable(msg.get("_thread_work_check")):
             await self.store.put_tell_delivery(tell_id, envelope, thread_work_check=msg["_thread_work_check"])
+        elif callable(msg.get("_promise_admission")):
+            await self.store.put_tell_delivery(tell_id, envelope, promise_check=msg["_promise_admission"])
         elif "_outcome_claim" in msg:
             await self.store.put_tell_delivery(tell_id, envelope, outcome_token=msg["_outcome_claim"])
         elif msg.get("_tracking_input_token") is TRACKING_INPUT_TOKEN:
@@ -1907,7 +1909,10 @@ class Comms:
         async with self._account_input_guard(stream_id, claim=True, execution=preserve_newlines, recovery_verb=recovery_verb):
             if before_paste is not None and isinstance(replacement := await before_paste(watermark), str):
                 body = replacement
-            if preserve_newlines:
+            msg = _POOL_INPUT_MESSAGE.get()
+            if msg and callable(msg.get("_promise_admission")):
+                await msg["_promise_paste"](msg, tmux, name, body)
+            elif preserve_newlines:
                 if urgent:
                     await tmux.run("send-keys", "-t", f"={name}:", "Escape")
                 await tmux.paste(name, body, preserve_newlines=True)
@@ -2312,7 +2317,9 @@ class Comms:
                "to_stream_id":route["final_target"],"delivery_status":"not_landed",**exc.extra}
         await self.store.put_tell_delivery(tell_id,{"payload_digest":digest,"reply":reply,
             "delivery":{"tell_id":tell_id,"to_stream_id":route["final_target"],"text":"",
-                        "delivery_status":"not_landed","submission_confirmed":False,"reason":exc.code}})
+                        "delivery_status":"not_landed","submission_confirmed":False,"reason":exc.code,
+                        **({"notification_answer_generation":msg["_notification_answer_generation"]}
+                           if callable(msg.get("_promise_admission")) else {})}})
         return reply
 
     @asynccontextmanager

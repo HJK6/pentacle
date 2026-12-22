@@ -96,6 +96,26 @@ test('a selection change discards an in-flight bridge', async () => {
   assert.deepEqual(session.snapshot().history.map(x => x.text), ['1']);
 });
 
+test('a superseded refresh cannot restore an obsolete projection over newer history', async () => {
+  let resolveOld, reads = 0;
+  const session = createFixtureReadAdapter({ request: async payload => {
+    if (payload.type === 'thread_ledger.thread.show') return { type: 'thread_ledger.thread.show.ok', ...item };
+    reads++;
+    if (reads === 2) return new Promise(resolve => { resolveOld = resolve; });
+    if (reads === 3) return wire([row(10), { ...row(9), text: 'Current answer' }]);
+    return wire([row(9)]);
+  } });
+  await session.select('a');
+  const originalCursor = session.snapshot().nextKey;
+  const slow = session.refreshLatest();
+  await flush();
+  await session.refreshLatest();
+  resolveOld(wire([{ ...row(9), text: 'Old projection' }]));
+  await slow;
+  assert.deepEqual(session.snapshot().history.map(entry => entry.text), ['Current answer', '10']);
+  assert.deepEqual(session.snapshot().nextKey, originalCursor);
+});
+
 test('keyed mounted transcript keeps the visible row through a simultaneous prepend and append', t => {
   const dom = new JSDOM('<div id="root"></div>'); t.after(() => dom.window.close());
   const root = dom.window.document.querySelector('#root');

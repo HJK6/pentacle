@@ -133,6 +133,20 @@ test('show completed across a daemon reconnect cannot grant a V2 append', async 
   await assert.rejects(reading, /unavailable/);
 });
 
+test('promise read is scoped and passes exactly one destination', async () => {
+  const sender = {};
+  let allowed = true;
+  const rpc = createThreadRpc({ authority: { isCurrent: () => allowed },
+    client: { sendCommand: async payload => payload } });
+  assert.deepEqual(await rpc.checkins({ sender }, 'ns', 'thread', 'first'),
+    { type: 'assistant.owed.checkins', thread_id: 'first' });
+  assert.deepEqual(await rpc.checkins({ sender }, 'ns', 'home', 'primary'),
+    { type: 'assistant.owed.checkins', home_stream_id: 'primary' });
+  assert.throws(() => rpc.checkins({ sender }, 'ns', 'unknown', 'first'));
+  allowed = false;
+  await assert.rejects(rpc.checkins({ sender }, 'ns', 'home', 'primary'));
+});
+
 test('only advertised scoped thread starts accept an empty picker request and preserve its identity', async () => {
   const sender = {}, scope = 'a'.repeat(64), frames = [];
   const client = { _ws: {}, _socketGeneration: 1, sendCommand(frame, prefix, options) {
@@ -166,4 +180,79 @@ test('only browsing requests open plus attention, audit readers still get the or
   await rpc.list({ sender }, 'scope');
   assert.deepEqual(frames[0], { ...frames[1], view: 'open_attention' });
   assert.equal(Object.hasOwn(frames[1], 'view'), false);
+});
+
+test('only a local read deadline on the same authorized connection is transient', async t => {
+  const client = new (require('../main/chat_stream_client').constructor)();
+  const scope = 'a'.repeat(64), replies = [];
+  let authorized = true, action;
+  client.connected = true;
+  client._ws = { readyState: 1, terminate() {}, send(raw) { action?.(JSON.parse(raw)); } };
+  t.after(() => client.destroy());
+  const send = client.sendCommand.bind(client);
+  client.sendCommand = (payload, prefix, options) => send(payload, prefix, { ...options, timeoutMs: 20 });
+  const authority = { isCurrent: (_, ns) => authorized && ns === scope };
+  const rpc = createThreadRpc({ client, authority });
+  const bridge = createWsBridge({ table: { 'thread-ledger:timeline': { mode: 'invoke', handler: rpc.timeline } },
+    authorizeScopedResponse: (sender, method, args) => authority.isCurrent(sender, args[0]) });
+  const socket = { send: raw => replies.push(JSON.parse(raw)) };
+  bridge.addSocket(socket);
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  async function read(onSend) {
+    action = onSend;
+    await bridge.handleMessage(socket, JSON.stringify({ id: replies.length + 1, method: 'thread-ledger:timeline',
+      args: [scope, wire.show.thread_id, null] }));
+    return replies.at(-1).error.code;
+  }
+  assert.equal(await read(packet => queueMicrotask(() => client._handleCommandResponse({
+    type: packet.type + '.error', request_id: packet.request_id, error: 'timed_out',
+  }))), 'thread_unavailable', 'daemon error is never a local deadline');
+  assert.equal(await read(() => { client._socketGeneration++; }), 'thread_unavailable');
+  assert.equal(await read(() => { authorized = false; }), 'thread_unavailable');
+  authorized = true;
+  assert.equal(await read(), 'thread_read_timeout');
+});
+
+test('passive lists never grant or restore opening permission and a denial retires it', async () => {
+  const sender = {}, scope = 'scope', event = { sender };
+  const list = { type: 'thread_ledger.thread.list.ok', chat_spawn: true, start_protocol: 'composite_v2' };
+  let reply = list, current = true, starts = 0;
+  const client = { _ws: {}, _socketGeneration: 1, async sendCommand(frame, prefix, options) {
+    options.beforeSend();
+    if (frame.type === 'thread_ledger.thread.list') {
+      assert.deepEqual(frame, { type: 'thread_ledger.thread.list', include_context: true, overview: true, view: 'open_attention' });
+      return reply;
+    }
+    starts++;
+    return { type: prefix + '.ok', request_id: frame.request_id };
+  } };
+  const rpc = createThreadRpc({ client, authority: { isCurrent: (s, ns) => current && s === sender && ns === scope } });
+  const spawn = () => rpc.spawn(event, scope, { type: 'thread_ledger.thread.spawn', request_id: 'choice',
+    host: 'local', provider: 'codex', model: 'example', effort: 'high', catalog_version: 'v1', resolution_source: 'explicit_override' });
+  const poll = () => rpc.list(event, scope, 'open_attention', 'refresh');
+  const open = () => rpc.list(event, scope, 'open_attention');
+  await poll();
+  await assert.rejects(spawn(), /unavailable/);
+  await open();
+  let release;
+  reply = new Promise(resolve => { release = resolve; });
+  const late = poll();
+  await spawn();
+  reply = { type: list.type, threads: [] };
+  await poll();
+  release(list); await late;
+  await assert.rejects(spawn(), /unavailable/);
+  reply = list; await poll();
+  await assert.rejects(spawn(), /unavailable/);
+  await open();
+  current = false;
+  await assert.rejects(poll(), /scope/);
+  current = true;
+  await assert.rejects(spawn(), /unavailable/);
+  await open();
+  client._socketGeneration++;
+  await poll();
+  await assert.rejects(spawn(), /unavailable/);
+  assert.equal(starts, 1);
 });

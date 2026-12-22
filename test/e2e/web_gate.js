@@ -609,7 +609,8 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
         assertNotStopping(runtime);
         const hostLog = fs.openSync(path.join(scratch, 'host.log'), 'a');
         const proc = spawn(process.execPath, [entry, '--profile', profile, '--port', String(hostPort), ...hostAuthArgs],
-          { cwd: ROOT, stdio: ['ignore', hostLog, hostLog], env: { ...process.env, PENTACLE_RUNTIME_DIR: runtimeDir } });
+          { cwd: ROOT, stdio: ['ignore', hostLog, hostLog], env: { ...process.env, PENTACLE_RUNTIME_DIR: runtimeDir,
+            ...(installed && fixture && hostAuthArgs.length ? { PENTACLE_CONFIG: profile } : {}) } });
         runtime.hostProc = proc;
         let dead = false;
         proc.once('exit', () => { dead = true; });

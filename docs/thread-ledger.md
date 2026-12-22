@@ -244,11 +244,22 @@ session agree on the stream and generation. A lead alone cannot open
 Chat. Saved history remains available if the bound session goes away.
 
 For existing threads without a native binding, the scoped transcript
-uses Chat's message display, upload indicator and Working row. Sending and
-Sent belong to a single bubble. Working tracks outstanding replies.
-Retry and discard apply only to an unsent request. The web outbox claims
+uses Chat's message display, upload indicator and Working row. Opening
+metadata stays in the ledger, and the conversation shows lead changes in
+plain language. Retained pages keep their ledger cursors, including pages
+made up of opening metadata. A reader above the latest messages keeps
+their place and sees the count of new messages on **Scroll to bottom**.
+Sending and Sent share one bubble when a single saved input matches the
+local request. Working tracks outstanding replies. Retry and discard apply
+only to an unsent request. The web outbox claims
 each draft revision in the same transaction that saves its request, so
 another tab cannot submit the same draft under a second ID.
+
+A background read timeout keeps a verified transcript in place. Scope
+changes and authenticated read refusals clear the transcript and composer.
+The web bridge reports scoped server failures as **Thread unavailable**,
+so this response also clears the view when the bridge cannot distinguish a
+server timeout from an authorization refusal.
 
 #### V1 follow-up
 
@@ -269,6 +280,13 @@ Use `thread.list` with `include_context: true` and `overview: true` for
 an unpaged list. Each authorized row includes `filing.home_lane`,
 `last_visible_at` and `waiting`. Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
+
+In the operator overview, a currently accessible registered Chat can
+advance an open thread’s activity time. Use the later of the ledger time
+and the visible message preview time for that exact generation. Tools,
+hidden activity and an unregistered lead cannot advance it. The web
+Recent tab refreshes on entry and every five seconds while visible.
+Threads waiting for the operator still come first.
 
 For browsing, add `view: "open_attention"` without a state. The reply
 echoes this view and includes open threads and accessible finished or
@@ -703,6 +721,9 @@ agent-orch thread-ledger setting set thread.lead.publish.mode post
 agent-orch thread-ledger thread post <thread-id> --key first --message "The draft is ready."
 agent-orch thread-ledger thread post <thread-id> --key progress --message "Checking the draft." --status
 ```
+
+The direct promise writer uses standalone prose posts. See the check-in and
+shipment evidence rules in [Assistant owed items](assistant-owed-items.md#direct-promise-posts).
 
 Each post adds one assistant line to the chat and one entry on the thread
 timeline. It sends no input or notification to the front desk and no push.

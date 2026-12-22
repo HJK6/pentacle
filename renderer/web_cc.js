@@ -439,7 +439,9 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
         || !/^[0-9a-f]{64}$/.test(result.namespace)) return null;
       return { namespace: result.namespace, connectionGeneration: String(after.epoch) };
     },
-    threadList: (namespace, view) => threadCall('thread-ledger:list', namespace, ...(view === 'open_attention' ? [view] : [])),
+    threadList: (namespace, view, mode) => threadCall('thread-ledger:list', namespace,
+      ...(view === 'open_attention' ? [view, ...(mode === 'refresh' ? [mode] : [])] : [])),
+    promiseCheckins: (namespace, kind, id) => threadCall('thread-ledger:checkins', namespace, kind, id),
     threadShow: (namespace, threadId, protocol) => threadCall('thread-ledger:show', namespace, threadId,
       ...(protocol === 'composite_v2' ? [protocol] : [])),
     threadTimeline: (namespace, threadId, afterKey) => threadCall('thread-ledger:timeline', namespace, threadId, afterKey),

@@ -26,6 +26,12 @@ def initialize(conn):
 def _visible_lead(conn, parent, identity, binding):
     if not binding or binding != thread_leads.current_lead(conn, identity):
         return False
+    return (visible_seat(conn, parent, binding)
+            and thread_leads.lead_may_read(conn, binding["stream_id"], binding["generation"], identity))
+
+
+def visible_seat(conn, parent, binding):
+    """Check the Chat itself independently of current or retained assignment."""
     sid, generation = binding["stream_id"], binding["generation"]
     try:
         # Reuse Chat's visibility, generation and protected-seat checks.
@@ -34,8 +40,7 @@ def _visible_lead(conn, parent, identity, binding):
         return False
     return (not thread_direct.membership(conn, sid)
             and not thread_leads.handoff_in_flight(conn, sid, generation)
-            and thread_leads.seat_active(conn, sid, generation)
-            and thread_leads.lead_may_read(conn, sid, generation, identity))
+            and thread_leads.seat_active(conn, sid, generation))
 
 
 def register_existing(conn, item, binding):
@@ -79,6 +84,34 @@ def receipt_target(conn, stream, generation, *, request_id=None):
             if not start or not first or first["receipt_rowid"] <= start[0]:
                 return None
     return row["thread_id"]
+
+
+def include_recent_activity(conn, items, sessions):
+    """Only the operator's current native Chats can advance visible thread activity."""
+    message_time = getattr(sessions, "chat_message_time", None)
+    if message_time is None:
+        return
+    eligible = {item["thread_id"]: item for item in items
+                if item["state"] == "open" and item["canonical_thread_id"] == item["thread_id"]
+                and not item["merged_into"] and "last_visible_at" in item}
+    if not eligible:
+        return
+    for identity, sid, generation in conn.execute("SELECT thread_id,stream_id,generation FROM v2_thread_chats"):
+        item = eligible.get(identity)
+        if item is None:
+            continue
+        stamp = message_time(sid, generation)
+        if not stamp:
+            continue
+        # Compare instants rather than strings with different offsets or precision.
+        try:
+            when = tags.instant(stamp.strip().replace("z", "Z"))
+            if item["last_visible_at"] and when <= tags.instant(item["last_visible_at"]):
+                continue
+        except (ValueError, OverflowError):
+            continue
+        if _visible_lead(conn, item["stream_id"], identity, {"stream_id": sid, "generation": generation}):
+            item["last_visible_at"] = tags.timestamp(when)
 
 
 def advertise(conn, item):

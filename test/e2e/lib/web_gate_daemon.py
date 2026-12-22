@@ -205,10 +205,15 @@ else:
             raise ValueError('invalid isolated client seam fixture')
         original_bind, original_close = Server.bind, Server.close
 
+        # Observe success at the real dispatch boundary. Never replace an RPC result.
+        from thread_promises_fixture import observe_reads
+        observe_reads(Server, scratch)
+
         async def seam_driver(server):
             await server.inventory_ready.wait()
             emitter = InventoryEmitter(server.sessions, server.broadcast, min_interval_s=0)
             command = scratch / 'client-seam-command.json'
+            promises = None
             try:
                 while True:
                     if command.exists():
@@ -222,6 +227,14 @@ else:
                         elif action == 'replay':
                             tail = await server.store.fetch_session_event_tail(SEAM_STREAM, limit=1)
                             await server.broadcast({'type': 'chat.event', 'event': tail[-1]})
+                        elif action in {'promise-open', 'promise-due', 'promise-delay', 'promise-final'}:
+                            from thread_promises_fixture import PromiseJourney
+                            if promises is None:
+                                promises = PromiseJourney(server.assistant_composite)
+                            state = await promises.advance(action.removeprefix('promise-'))
+                            from thread_promises_fixture import denied_clients
+                            state["denied"] = await denied_clients(server, registry_path, promises.stream, promises.thread, promises.home)
+                            scratch.joinpath('promise-state.json').write_text(json.dumps(state))
                         else:
                             raise ValueError('unknown client seam action')
                         await emitter.emit_if_changed(immediate=True)

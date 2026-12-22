@@ -24,7 +24,7 @@ function fullTable() {
   const authority = createThreadScopeAuthority();
   collector.handle('thread-scope:get', authority.get);
   const rpc = createThreadRpc({ client: stubClient, authority });
-  for (const method of ['list', 'show', 'timeline', 'homeResolve', 'homeHistory', 'status', 'statusV2', 'pending', 'append', 'spawn', 'start', 'startStatus']) {
+  for (const method of ['list', 'show', 'timeline', 'checkins', 'homeResolve', 'homeHistory', 'status', 'statusV2', 'pending', 'append', 'spawn', 'start', 'startStatus']) {
     collector.handle(`thread-ledger:${method}`, rpc[method]);
   }
   return collector.table;
@@ -40,6 +40,7 @@ const BROWSER_LOCAL = new Set([
 const scope = 'a'.repeat(64);
 const threadCalls = new Map([
   ['threadScopeGet', ['thread-scope:get', []]],
+  ['promiseCheckins', ['thread-ledger:checkins', [scope, 'thread', wire.show.thread_id]]],
   ['threadList', ['thread-ledger:list', [scope]]],
   ['threadShow', ['thread-ledger:show', [scope, wire.show.thread_id]]],
   ['threadTimeline', ['thread-ledger:timeline', [scope, wire.show.thread_id, null]]],

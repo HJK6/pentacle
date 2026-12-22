@@ -1118,7 +1118,7 @@ class Server:
             "assistant.pending-replies": self._on_assistant_pending_replies,
             **{"assistant.owed." + action: self._on_assistant_owed
                for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume",
-                              "relink", "queue")},
+                              "relink", "queue", "reconcile", "checkins")},
             **{"assistant.priorities." + action: self._on_assistant_priorities for action in ("list", "add", "move", "remove", "owner")},
             "assistant.operation": self._on_assistant_operation,
             "work.unattended": self._on_work_unattended,
@@ -5545,7 +5545,7 @@ class Server:
         )
         return {"type": "transcribe_blob.ok", **result}
 
-    async def _on_assistant_brief(self, msg):
+    async def _on_assistant_brief(self, msg, *, admit_operator=None):
         from assistant_brief import Brief
         composite = self._composite_for_message(msg)
         if composite is None:
@@ -5555,8 +5555,12 @@ class Server:
             await self.store.submit(lambda conn: composite.owed.authorize(conn, msg.get('_auth_context') or {}, False))
         except ValueError as exc:
             raise VerbError('assistant_brief_unauthorized', 'brief requires front desk, advisor, or operator') from exc
-        text = await Brief(self.store, composite, server=self).text('requested')
+        auth = dict(msg.get('_auth_context') or {})
+        auth["current_operator"] = admit_operator() if admit_operator else None
+        text = await Brief(self.store, composite, server=self, auth=auth).text('requested')
         return {'type': 'assistant.brief.ok', 'text': text}
+
+    _on_assistant_brief.takes_operator_admission = True
 
     async def _on_coordination_hold(self, msg):
         from coordination_holds import Holds
@@ -5598,17 +5602,21 @@ class Server:
         except ValueError as exc:
             raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
 
-    async def _on_assistant_owed(self, msg: dict[str, Any]) -> dict[str, Any]:
+    async def _on_assistant_owed(self, msg: dict[str, Any], *, admit_operator=None) -> dict[str, Any]:
         composite = self._composite_for_message(msg)
         if composite is None or (msg.get("composite_stream_id") and not composite.is_stream(msg["composite_stream_id"])):
             raise VerbError("assistant_owed_unauthorized", "assistant composite unavailable")
         composite.owed.server = self
         try:
             action = msg["type"].rsplit(".", 1)[1]
-            result = await composite.owed.request(action, msg, msg.get("_auth_context") or {})
+            auth = dict(msg.get("_auth_context") or {})
+            auth["current_operator"] = admit_operator() if admit_operator else None
+            result = await composite.owed.request(action, msg, auth)
             return {"type": msg["type"] + ".ok", **result}
         except ValueError as exc:
             raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
+
+    _on_assistant_owed.takes_operator_admission = True
 
     async def _on_assistant_publish(self, msg: dict[str, Any]) -> dict[str, Any]:
         composite = self._composite_for_message(msg)

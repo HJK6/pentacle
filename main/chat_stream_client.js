@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const WebSocket = require('ws');
 const perf = require('./perf_telemetry');
+const { markCommandTimeout } = require('./command_timeout');
 const { validateVoiceAnswers } = require('./voice_answers_meta');
 const { runtimeDirectory, desktopRuntimePath } = require('./runtime_paths');
 const { OrdinaryRequestQueue, BYPASS, BACKGROUND } = require('./chat_stream_request_queue');
@@ -654,6 +655,7 @@ try {
         this._fetchBlobChunks.delete(request_id);
         const error = { type: `${prefix}.error`, request_id, error: 'timed_out',
           message: `${prefix} timed out after ${timeoutMs || 30000}ms` };
+        markCommandTimeout(error, this, ws, generation);
         if (queue && job.state === 'active') {
           // A caller timeout says nothing about the daemon's credit. Keep a
           // bounded tombstone, without dropping the shared web-host socket.

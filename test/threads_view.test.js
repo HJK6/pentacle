@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { mountThreads } = require('../renderer/next/threads');
 
 class Element {
-  constructor(doc, tag) { this.ownerDocument = doc; this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.textContent = ''; this.value = ''; }
+  constructor(doc, tag) { this.ownerDocument = doc; this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.dataset = {}; this.textContent = ''; this.value = ''; }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(name, value) { this.attributes[name] = value; }

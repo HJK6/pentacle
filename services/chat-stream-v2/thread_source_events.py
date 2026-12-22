@@ -265,6 +265,9 @@ def _notice(conn, row, meta):
     elif kind == "work_item_tracking" and _identity(meta.get("lead_notice_id")):
         kind = "work_item_tracking_desk"
     elif kind == "owed_due" and (related := _identity(meta.get("owed_id"))):
+        if meta.get("promise_revision"):
+            # Private reminders have a recipient, never a second lane or goal audience.
+            return None
         owed = conn.execute("SELECT spec_id,lane_id FROM v2_assistant_owed WHERE owed_id=?", (related,)).fetchone()
         if owed is not None:
             spec, lane = spec or owed[0], lane or owed[1]

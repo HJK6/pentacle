@@ -426,16 +426,20 @@ def review(conn, ledger, actor):
     from thread_direct import audience, _show
     stream, questions_path = ledger.composite_stream, ledger.questions_path
     titles, settled, overdue = {}, [], []
-    now = tags.timestamp()
+    now = ledger.composite.owed.stamp()
     promises = {}
     for row in conn.execute("""SELECT owed_id,source_ids,due_at FROM v2_assistant_owed
-            WHERE stream_id=? AND state='open' ORDER BY due_at,owed_id""", (stream,)):
+            WHERE stream_id=? AND state='open' AND owed_id NOT IN (SELECT owed_id FROM v2_promise_threads) ORDER BY due_at,owed_id""", (stream,)):
         for source in json.loads(row["source_ids"]):
             promises.setdefault(source, []).append((row["owed_id"], row["due_at"]))
     for thread in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.thread_id", (stream,)):
-        if thread["state"] != "open":
-            continue
         identity = thread["thread_id"]
+        from thread_promises import view
+        tracked = view(conn, stream, identity, ledger.composite.owed.stamp())
+        if thread["state"] != "open":
+            overdue.extend(dict(thread_id=identity, owed_id=p["owed_id"], due_at=p["due_at"])
+                           for p in tracked if p["overdue"])
+            continue
         owner = audience(conn, identity)
         if owner and owner != actor:
             continue
@@ -451,6 +455,7 @@ def review(conn, ledger, actor):
             AND {thread_home.VISIBLE_SUBJECT} ORDER BY id""",
             (json.dumps(sources), stream))]
         outstanding = {item for source in inputs for item in promises.get(source, ())}
+        outstanding.update((p["owed_id"], p["due_at"]) for p in tracked)
         due = sorted(item for item in outstanding if item[1] and item[1] <= now)
         overdue.extend(dict(thread_id=identity, owed_id=key, due_at=date) for key, date in due)
         if private and (private["pending"] or any(q["state"] == "open" for q in private["questions"])):

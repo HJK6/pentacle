@@ -1297,7 +1297,13 @@ class _WorkLanesStoreMixin:
             except BaseException:
                 conn.rollback()
                 raise
-        return await self.submit(_op)
+        if check_only:
+            return await self.submit(_op)
+        # Normal handoff holds the graph. Direct transfers also serialize
+        # with the physical check-in input until Enter has settled.
+        from thread_promise_notices import writer
+        async with writer(self):
+            return await self.submit(_op, settle_on_cancel=True)
 
     async def work_lane_history_readable(self, stream_id: str, generation: str | None,
                                          env_binding: dict[str, str] | None) -> bool:

@@ -754,6 +754,15 @@ class Sessions:
                 result["agents"] = next(r["agents"] for r in self.list_open() if r["stream_id"] == stream_id)
             return result
 
+    def chat_message_time(self, stream_id: str, generation: str) -> str | None:
+        """Read the Chat preview clock without projecting or returning its content."""
+        with self._inventory_context():
+            row = self._inv.get(stream_id)
+            if (row and row.get("session_generation") == generation and row.get("status") == "open"
+                    and (row.get("visibility") or "default") in ("default", "visible")):
+                return row.get("_last_message_at")
+            return None
+
     def operator_activity(self, stream_id: str) -> dict[str, Any] | None:
         """The current generation and operator-typing stamp, without projection."""
         with self._inventory_context():

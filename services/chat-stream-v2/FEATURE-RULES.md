@@ -138,3 +138,10 @@ The scheduler's pending-binding scan and `schedule get`'s guard readback use the
 
 The retro and guidance desk verbs own `retro_guidance_rpc:RetroGuidance.write`. Its reads run on the feature reader and
 its tables are created through that caller at boot, before the verbs or the guidance notice guard are served.
+
+Promise notices own `thread_promise_notices:write_notice` for standalone mutations.
+The pre-body reservation commits under the graph, recipient lifecycle, and promise ingress
+locks. Refusals from assistant publication enter the outbox after the publication attempt
+has unwound. Both writes settle before cancellation releases their caller. Retry evidence
+reads run on the feature reader before input locks or effects. Outbound notices supply the
+reserved paste callback to Comms through the internal delivery envelope.

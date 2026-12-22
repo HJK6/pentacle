@@ -105,7 +105,7 @@ def _header(conn, target, facts):
 def _owed(conn, target, facts, stream):
     rows = conn.execute("""SELECT o.owed_id,o.spec_id,o.lane_id,o.label,o.due_at,o.created_at,w.owed_id IS NOT NULL AS classified
         FROM v2_assistant_owed o LEFT JOIN v2_assistant_owed_work w ON w.owed_id=o.owed_id
-        WHERE o.stream_id=? AND o.state='open' ORDER BY o.created_at DESC,o.owed_id""", (stream,)).fetchall()
+        WHERE o.stream_id=? AND o.state='open' AND o.owed_id NOT IN (SELECT owed_id FROM v2_promise_threads) ORDER BY o.created_at DESC,o.owed_id""", (stream,)).fetchall()
     # A promise can need several specs and a spec can serve several promises: any active link to a member counts once.
     # Classified promises match by active links only; their original target and any lane input are audit history.
     linked = set()
@@ -199,9 +199,25 @@ def read_sections(conn, composite, target, now):
     return reached, paused, facts, header, owed, thread, gaps
 
 
+def handler_brief(conn, composite, target, actor, generation):
+    import thread_leads, thread_organization, thread_promises
+    identity = thread_leads.lead_thread_of(conn, actor)
+    if identity and thread_promises.handler(conn, actor, generation, identity):
+        filing = thread_organization.filing(conn, identity)
+        if target in (("lane", filing["home_lane"]), ("goal", filing["goal"])):
+            rows = thread_promises.view(conn, composite.config.stream_id, identity, composite.owed.stamp())
+            if rows:
+                return {"promises": rows, "text": "\n".join(
+                    f"{p['owed_id']} r{p['revision']} {clip(p['label'])} "
+                    f"{'Overdue' if p['overdue'] else 'Due'} {p['due_at']}" for p in rows)}
+    raise ValueError("thread_ledger_unauthorized")
+
+
 async def brief(ledger, target, auth):
-    reached, paused, facts, header, owed, thread, gaps = await ledger.read_brief_facts(
-        target, auth, datetime.now(timezone.utc))
+    sections = await ledger.read_brief_facts(target, auth, datetime.now(timezone.utc))
+    if isinstance(sections, dict):
+        return sections
+    reached, paused, facts, header, owed, thread, gaps = sections
     try:
         notify = getattr(ledger.server, "notify", None)
         if facts is None or notify is None:
