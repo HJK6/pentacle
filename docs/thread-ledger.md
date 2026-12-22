@@ -385,6 +385,14 @@ and the current revision. Use `file` with `thread_id`, `expected_filing`
 (the last filing sequence, initially zero), `home_lane`, optional
 `linked_lanes` and `goal`. The home lane supplies the color. A null home
 clears filing. An operator override prevents later automatic changes.
+
+With `thread.evolution.writes` off and `thread.append.v2.enabled` on, only
+the current desk may file an open ordinary thread. Supply a home lane and
+`expected_filing: 0` for the initial placement or its exact retry. A retry
+after any later filing is stale, even if the lane matches. This path excludes
+private threads and the protected assistant home. Adding links or a goal,
+moving the thread and clearing the lane require evolution writes.
+
 A question tag can reference an existing `input_id`, `prior_question_id`
 and `change_id` on the same thread through its `context` object.
 For a private question, use the input key from the attempt delivered to

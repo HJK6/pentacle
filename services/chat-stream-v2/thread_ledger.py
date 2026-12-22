@@ -1121,7 +1121,7 @@ class ThreadLedger:
                 question = thread_registry.lifecycle.proposal(conn, self.composite_stream, args.get("action"), args)
                 return {"question": question}
             if action == "thread.file":
-                return organization.file_thread(conn, self.composite_stream, args, actor, generation)
+                return organization.file_thread(conn, self, args, actor, generation, role=role)
             if action == "thread.review":
                 return organization.review(conn, self, actor)
             if action in thread_registry.ACTIONS:

@@ -140,11 +140,23 @@ def filing(conn, identity):
             "color_key": (resolve_hue(hue[0]) if hue else None) or "gray", "mark": identity}
 
 
-def file_thread(conn, stream, args, actor, generation):
+def file_thread(conn, ledger, args, actor, generation, *, role):
     """The first lane on a filing event is home. Never reassign the work or copy messages."""
     registry.require_enabled(conn)
-    registry.require_evolution(conn)
+    stream = ledger.composite_stream
     identity = args.get("thread_id")
+    initial_only = tags.setting(conn, tags.EVOLUTION) != "on"
+    if initial_only:
+        # A zero sequence can only create the first filing or replay that placement.
+        if (role != "desk" or tags.setting(conn, tags.APPEND_V2) != "on"
+                or type(args.get("expected_filing")) is not int or args["expected_filing"] != 0
+                or not args.get("home_lane") or args.get("linked_lanes", []) != []
+                or args.get("goal") is not None):
+            raise ValueError("thread_evolution_disabled")
+        if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
+            raise ValueError("thread_id_invalid")
+        import thread_composite
+        thread_composite._sources(conn, ledger, identity)
     from thread_direct import audience
     if generation is None and audience(conn, identity) not in (None, actor):
         raise ValueError("thread_direct_unauthorized")
@@ -167,6 +179,11 @@ def file_thread(conn, stream, args, actor, generation):
     prior = filing(conn, identity)
     if prior["operator_override"] and generation is not None:
         raise ValueError("thread_filing_locked")
+    if initial_only and prior["sequence"] and conn.execute(
+            """SELECT 1 FROM v2_thread_events
+               WHERE thread_id=? AND operation='filed' AND sequence<? LIMIT 1""",
+            (identity, prior["sequence"])).fetchone():
+        raise ValueError("thread_filing_stale")
     if (home, linked, goal, generation is None) == (
             prior["home_lane"], prior["linked_lanes"], prior["goal"], prior["operator_override"]):
         return prior
