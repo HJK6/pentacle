@@ -431,8 +431,9 @@ def test_real_pane_checkpoint_survives_private_daemon_restart(tmp_path, aperture
         assert not pending.thread.is_alive()
         cell.release()
         cell.daemon.start()
-        settled = rm.wait_for(lambda: cell.outcomes(name), 30)
-        assert settled, "private daemon did not reconcile the persisted checkpoint"
+        # Reconciliation commits the outcome before releasing the reservation.
+        settled = rm.wait_for(lambda: cell.outcomes(name) and not cell.reservations(name), 30)
+        assert settled, "private daemon did not record the outcome and release the reservation"
         after = cell.snapshot("recovered", name)
         awaited = rm.rpc(cell.daemon.url, {"type": "await_spawn", "spawn_request_id": request})
         status = rm.rpc(cell.daemon.url, {"type": "spawn_status", "idempotency_key": "checkpoint-key"})
