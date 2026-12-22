@@ -61,6 +61,7 @@ const panes = new WeakMap();
 let laneInventory = core.emptyWorkLanesInventory();
 let laneInventoryCurrent = false;
 let pendingLaneLink = new URLSearchParams(location.search).get('lane');
+let ordinaryThreadLink = null;
 let pendingThreadLink = new URLSearchParams(location.search).get('thread');
 const laneReads = createLaneReads({ show: (laneId, options) => cc.workLanesShow(laneId, options) });
 const laneConnection = { stateVersion: null, connected: false, error: null };
@@ -921,7 +922,7 @@ function renderPopover() {
   if (state.popover === 'threads') {
     popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
-      transcriptView: view, env: window, onClose: closeThread, onReady: anchorPopover,
+      initialThreadId: ordinaryThreadLink, transcriptView: view, env: window, onClose: closeThread, onReady: anchorPopover,
       onNavigate: navigateThread, onBinding: bindThread, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
     });
@@ -1397,8 +1398,21 @@ async function openProtectedThreadLink(session) {
     if (ledgerParam && (!requestedAnchor || messageId)) return;
     const scope = await cc.threadScopeGet?.();
     if (!scope) return;
-    const resolved = await cc.threadHomeResolve?.(scope.namespace, threadId, messageId, ...(requestedAnchor ? [requestedAnchor] : []));
+    let resolved;
+    try {
+      resolved = await cc.threadHomeResolve?.(scope.namespace, threadId, messageId, ...(requestedAnchor ? [requestedAnchor] : []));
+    } catch (_) {
+      if (messageId || ledgerParam) return;
+    }
     const current = await cc.threadScopeGet?.();
+    if (!messageId && !ledgerParam && /^thr-[a-f0-9]{32}$/.test(threadId)
+        && (!resolved || resolved.type === 'thread_ledger.assistant.home.resolve.error')
+        && current?.namespace === scope.namespace && current.connectionGeneration === scope.connectionGeneration
+        && assistantSession()?.stream_id === session.stream_id && !activeThread && !state.popover) {
+      ordinaryThreadLink = threadId;
+      try { openThreads(); } finally { ordinaryThreadLink = null; }
+      return;
+    }
     const anchor = decodeThreadTimelineKey(resolved?.ledger_anchor);
     if (current?.namespace !== scope.namespace || current.connectionGeneration !== scope.connectionGeneration
         || assistantSession()?.stream_id !== session.stream_id

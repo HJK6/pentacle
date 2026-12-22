@@ -1136,7 +1136,7 @@ class ThreadLedger:
                 desk = front_desk_spec(self.composite) if action == "thread.lead.set" else None
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
                     overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,
-                                                     self.questions_path)
+                                                     self.questions_path, browse=args.get("view") == "open_attention")
                     if role == "operator" and thread_start.available(conn, self, auth):
                         overview["chat_spawn"] = True
                         overview["start_protocol"] = thread_record.PROTOCOL
@@ -1154,7 +1154,11 @@ class ThreadLedger:
                 desk_merge = (role == "desk" and action in ("thread.merge", thread_work.UNDO)
                               and "ruling_id" not in args and (tags.setting(conn, tags.APPEND_V2) == "on"
                               or tags.setting(conn, tags.ASSET_WRITES) == "on"))
+                cleanup = None
+                if "ruling_message_id" in args:
+                    cleanup = organization.desk_cleanup(conn, self, action, args, role, actor, generation)
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
+                                                 desk_cleanup=cleanup is not None,
                                                  front_desk=desk,
                                                  desk_merge=desk_merge,
                                                  validate_split=(lambda c, a: thread_work.validate(c, self, a, external))
@@ -1162,6 +1166,8 @@ class ThreadLedger:
                                                  register_detached=(lambda c, source, assigned: thread_home.register_detached_source(
                                                      c, self, self.composite_stream, source, assigned)) if splitting else None,
                                                  questions_path=self.questions_path, report_error=report_error)
+                if cleanup is not None:
+                    result["open_owed_ids"] = cleanup
                 if action in {"thread.merge.preview", "thread.merge"}:
                     thread_public_append.guard_unfiled_merge(conn, identity)
                     thread_record.guard_merge(conn, self, identity, args["survivor_id"])

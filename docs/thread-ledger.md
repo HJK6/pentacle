@@ -161,7 +161,11 @@ Both send a top-level `thread_id`. The daemon verifies the assignment
 and keeps the author even if a different lead later handles the answer
 or feedback. If the question acknowledgment is lost, use
 `agent-orch prompt status "$question_id"`. Never recreate it in chat.
-The setting `thread.assets.writes` defaults to off. After cutoff, the current desk
+The setting `thread.assets.writes` defaults to off. With legacy cutoff and
+V2 append both on, ordinary text questions (including text-only decision
+cards) can use these same authorized threads while assets stay off. Reports,
+report review cards, designs and cards with images still require asset writes.
+After cutoff, the current desk
 uses the protected home for its questions, reports and controls. Omit
 `--thread-id` to use that existing home or give its exact ID. A missing
 home or different destination refuses the write. Other authors must name
@@ -256,6 +260,17 @@ Use `thread.list` with `include_context: true` and `overview: true` for
 an unpaged list. Each authorized row includes `filing.home_lane`,
 `last_visible_at` and `waiting`. Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
+
+For browsing, add `view: "open_attention"` without a state. The reply
+echoes this view and includes open threads and accessible finished or
+parked conversations with an open question or an outstanding input.
+The existing return worker reopens scheduled threads. An open promise
+alone does not put a parked conversation back in the browser. Omit the
+view for a full inventory, audit or title search. An explicit `state`
+still requests exactly that state. A filtered list cannot establish or
+revoke access to a selected thread. Use an authorized `thread.show`
+and `timeline` by original ID, including for history links. Never
+redirect a missing or merged selection to a different conversation.
 
 ### Closed messages in V2
 
@@ -447,7 +462,25 @@ the asking lead. The original operator can see the native input reference
 on the corresponding question in `direct.show`. The survivor includes
 linked question history until the merge is undone.
 
-For cleanup, send `thread_id`, `expected_revision`, a unique `request_id`
+With evolution off and V2 append enabled, the current desk can record
+an operator decision on a previously filed ordinary thread through
+`thread.finish`, `thread.park` or `thread.reopen`. Supply the original
+`thread_id`, a fresh `expected_revision`, a stable `request_id`, a
+nonempty `reason` and `ruling_message_id`. For a park include `due_at`
+in UTC. Use the input ID of a composite operator message or a trusted
+landed operator send filed to an open ordinary thread of the same home.
+The ledger verifies provenance. The desk must check the decision covers
+the chosen target and action. A publication, seat tell or caller-supplied
+message body cannot substitute for the input.
+
+This path refuses protected, private and unfiled destinations, pending
+replies and active questions. It does not modify promises. Reconcile the
+returned `open_owed_ids` with the before and after records, including
+promises opened on publications. Finishing or parking releases the
+lead. Reopening restores the thread, without restoring that assignment.
+No other lifecycle or filing permission changes.
+
+For cleanup with evolution enabled, send `thread_id`, `expected_revision`, a unique `request_id`
 and a reason. Read again if activity has changed the revision. The
 operator can decide directly. For an ordinary thread the bound desk can
 use `proposal` with the full action name (such as `thread.retire`) and

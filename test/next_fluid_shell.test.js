@@ -1746,3 +1746,24 @@ test('a listed binding opens Chat once, keeps its draft and restores saved histo
   assert.equal(s.appends.length, 0);
   assert.equal(input, null);
 });
+
+test('a plain finished thread link reads the original outside browse, without opening a home alias', async t => {
+  const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
+  const calls = [], id = wire.show.thread_id;
+  const s = openShell(t, 1440, null, false, window => {
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    window.history.replaceState(null, '', '/next/?thread=' + id);
+    window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true };
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadHomeResolve() { throw new Error('thread_not_found'); },
+      async threadList(scope, view) { calls.push(view); return { ...wire.list, view, threads: [] }; },
+      async threadShow(scope, key) { calls.push(['show', key]); return { ...wire.show, state: 'finished' }; },
+      async threadTimeline(scope, key) { calls.push(['timeline', key]); return wire.timeline; },
+    });
+  });
+  for (let i = 0; i < 80 && calls.length < 3; i++) await flush();
+  assert.deepEqual(calls, ['open_attention', ['show', id], ['timeline', id]]);
+  assert.ok(s.$('.stage .threads-detail'));
+  assert.equal(s.$('.stage .threads-detail .next-chat-title').textContent, wire.show.title);
+});

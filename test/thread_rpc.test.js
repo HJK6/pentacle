@@ -155,3 +155,15 @@ test('only advertised scoped thread starts accept an empty picker request and pr
   await assert.rejects(rpc.spawn({sender}, scope, frame), /unavailable/);
   assert.equal(frames.length, 2);
 });
+
+test('only browsing requests open plus attention, audit readers still get the original overview', async () => {
+  const frames = [];
+  const rpc = createThreadRpc({ client: { _ws: {}, sendCommand(payload) {
+    frames.push(payload); return Promise.resolve({ type: payload.type + '.ok' });
+  } }, authority: { isCurrent: () => true } });
+  const sender = {};
+  await rpc.list({ sender }, 'scope', 'open_attention');
+  await rpc.list({ sender }, 'scope');
+  assert.deepEqual(frames[0], { ...frames[1], view: 'open_attention' });
+  assert.equal(Object.hasOwn(frames[1], 'view'), false);
+});

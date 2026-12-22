@@ -524,12 +524,19 @@ def test_one_off_report_review_uses_the_report_thread_and_rejects_mismatches(tmp
     _run(tmp_path, body, front_desk=True)
 
 
-def test_interrupted_desk_question_reuses_its_opening(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_picture", [False, True])
+def test_interrupted_desk_question_reuses_its_opening(tmp_path, monkeypatch, with_picture):
+    from test_typed_question_cards import _ask as card_ask, _cases, _seeded
+
     async def body(h):
         async with setup(h, tmp_path, monkeypatch) as (_, notify, assets):
             home = await protected_home(h, tmp_path, monkeypatch)
             desk = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
             question = dict(_ask("q-public", producer=SEAT_A), thread_id=home, _auth_context=desk)
+
+            if with_picture:
+                question = dict(card_ask(_seeded(_cases()["decision-pictures"]), "q-public",
+                                         producer=SEAT_A, generation=h.gen[SEAT_A]), thread_id=home)
 
             async def interrupt(*args, **kwargs):
                 raise ValueError("interrupted")
@@ -543,9 +550,70 @@ def test_interrupted_desk_question_reuses_its_opening(tmp_path, monkeypatch):
             assert await notify._db.call("get_agent_question", "q-public") is None
         async with services(h, tmp_path) as (notify, _):
             await enable(h, "off")
-            assert (await notify.prompt(question))["type"] == "prompt.error"
+            retry = await notify.prompt(question)
+            if with_picture:
+                assert retry["type"] == "prompt.error"
+                assert retry["message"] == "thread_assets_disabled"
+                assert await notify._db.call("get_agent_question", "q-public") is None
+            else:
+                assert retry["type"] == "prompt.ask.ok", retry
+                assert retry["question"]["origin_thread_id"] == home
             await enable(h, "on")
             saved = (await notify.prompt(question))["question"]
+            if not with_picture:
+                assert saved["notification_id"] == retry["question"]["notification_id"]
             assert saved["origin_thread_id"] == home
             assert len((await h.ledger.request("thread.list", {}, OPERATOR))["threads"]) == 1
+    _run(tmp_path, body, front_desk=True)
+
+
+@pytest.mark.parametrize("target", ["desk", "explicit_home", "lead"])
+def test_cutover_plain_questions_without_report_assets(tmp_path, monkeypatch, target):
+    async def body(h):
+        async with setup(h, tmp_path, monkeypatch, enabled=False) as (thread, notify, assets):
+            home = await protected_home(h, tmp_path, monkeypatch)
+            if target == "lead":
+                question = ask(h, thread)
+                origin = thread
+            else:
+                desk = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+                question = dict(_ask("q-public", producer=SEAT_A), _auth_context=desk)
+                origin = home
+                if target == "explicit_home":
+                    question["thread_id"] = home
+                    question["envelope"]["card"] = {"v": 1, "kind": "decision"}
+            result = await notify.prompt(question)
+            assert result["type"] == "prompt.ask.ok", result
+            saved = result["question"]
+            assert saved["origin_thread_id"] == origin
+            retry = await notify.prompt(question)
+            assert retry["question"]["notification_id"] == saved["notification_id"]
+            assert (await answer(notify))["answer"]["selections"] == ["yes"]
+            assert (await assets.asset(publish(h, thread)))["type"] == "asset.error"
+            assert await assets.report_row(SENDER, "findings") is None
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_cutover_question_boundaries_without_report_assets(tmp_path, monkeypatch):
+    from test_report_cards_real_assets import _card
+    from test_typed_question_cards import _ask as card_ask
+    from test_thread_record import enable as enable_append
+
+    async def body(h):
+        async with setup(h, tmp_path, monkeypatch, enabled=False) as (thread, notify, _):
+            home = await protected_home(h, tmp_path, monkeypatch)
+            unbound = ask(h, thread)
+            del unbound["thread_id"]
+            denied = await notify.prompt(unbound)
+            assert denied["error_code"] == "thread_writer_upgrade_required"
+            assert "--thread-id" in denied.get("message", "") and "desk" in denied["message"]
+            report = card_ask(_card(SENDER, 1, asset_id="findings"), "review",
+                              producer=SENDER, generation=h.gen[SENDER])
+            assert (await notify.prompt(dict(report, thread_id=thread)))["message"] == "thread_assets_disabled"
+            assert (await notify.prompt(ask(h, home)))["type"] == "prompt.error"
+            other = await opened(h, "Other")
+            assert (await notify.prompt(ask(h, other)))["type"] == "prompt.error"
+            await enable_append(h, "off")
+            assert (await notify.prompt(ask(h, thread)))["type"] == "prompt.error"
+            assert await notify._db.call("get_agent_question", "q-public") is None
     _run(tmp_path, body, front_desk=True)

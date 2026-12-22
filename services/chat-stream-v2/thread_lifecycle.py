@@ -130,7 +130,7 @@ def require_authority(conn, stream, action, args, actor, generation, questions_p
         raise denied
 
 
-def check_pending(conn, stream, thread_id):
+def check_pending(conn, stream, thread_id, *, preserve_owed=False):
     from thread_reply_duty import show
 
     replies, _ = show(conn, stream, thread_id)
@@ -139,7 +139,7 @@ def check_pending(conn, stream, thread_id):
         raise ValueError("thread_pending_reply")
     from thread_registry import thread_source_ids
     sources = json.dumps(thread_source_ids(conn, thread_id))
-    if conn.execute("""SELECT 1 FROM v2_assistant_owed o JOIN json_each(o.source_ids) source
+    if not preserve_owed and conn.execute("""SELECT 1 FROM v2_assistant_owed o JOIN json_each(o.source_ids) source
             JOIN v2_thread_tags t ON t.subject_id=source.value AND t.subject_stream=o.stream_id
             WHERE o.stream_id=? AND o.state='open' AND t.subject_kind='operator_message'
             AND t.target_kind='thread' AND t.retired_at IS NULL
@@ -196,7 +196,7 @@ def _request_json(action, args):
     # Ignore transport fields (the same request enters through request() or handle()).
     names = ("thread_id", "request_id", "expected_revision", "reason", "evidence",
              "due_at", "return_event", "successor_id", "survivor_id",
-             "expected_survivor_revision", "ruling_id", "work_tags")
+             "expected_survivor_revision", "ruling_id", "ruling_message_id", "work_tags")
     if action == "thread.answer.v2":
         names += ("original_request_id", "dispatch_id", "state")
     fields = {key: args[key] for key in names if key in args}
@@ -298,7 +298,7 @@ def _merge_plan(conn, stream, identity, survivor, questions_path):
 
 
 def request(conn, stream, action, args, actor, generation, current, *, questions_path=None, report_error=None,
-            desk_merge=False, validate_split=None, register_detached=None):
+            desk_merge=False, desk_cleanup=False, validate_split=None, register_detached=None):
     from thread_registry import _show, canonical_thread_id, revision
 
     identity = current["thread_id"]
@@ -309,8 +309,23 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
     if replay(conn, identity, action, args, actor, generation):
         return _show(conn, stream, identity, questions_path=questions_path)
     from thread_registry import require_evolution
-    require_evolution(conn)
-    transition_guard(conn, stream, identity, action, args, actor, generation, questions_path, desk_merge=desk_merge)
+    if desk_cleanup:
+        from thread_organization import unanswered, waiting
+        if args.get("expected_revision") != revision(conn, identity, questions_path):
+            raise ValueError("thread_revision_conflict")
+        from thread_registry import thread_source_ids
+        sources = thread_source_ids(conn, identity)
+        if unanswered(conn, stream, actor).intersection(sources):
+            raise ValueError("thread_pending_reply")
+        if waiting(conn, identity, questions_path):
+            raise ValueError("thread_question_pending")
+        for key in sources:
+            check_pending(conn, stream, key, preserve_owed=True)
+        if action != "thread.finish":
+            check_close(conn, identity, questions_path, report_error)
+    else:
+        require_evolution(conn)
+        transition_guard(conn, stream, identity, action, args, actor, generation, questions_path, desk_merge=desk_merge)
     _text(args.get("request_id"), "thread_request_id_invalid")
     if canonical_thread_id(conn, identity) != identity and action != "thread.merge.undo":
         raise ValueError("thread_merged")
@@ -319,6 +334,8 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
         reason = "Superseded"
     decision = {"action": action, "expected_revision": args["expected_revision"],
                 "reason": _text(reason, "thread_reason_required")}
+    if desk_cleanup:
+        decision["ruling_message_id"] = args["ruling_message_id"]
     if args.get("ruling_id") is not None:
         decision["ruling_id"] = args["ruling_id"]
     survivor = None
@@ -338,7 +355,8 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
                                              and audience(conn, identity) is None)
     elif action in {"thread.finish", "thread.retire"}:
         if action == "thread.finish":
-            decision["evidence"] = _text(args.get("evidence"), "thread_finish_evidence_required")
+            decision["evidence"] = ("Operator ruling recorded by the desk" if desk_cleanup
+                                    else _text(args.get("evidence"), "thread_finish_evidence_required"))
         if args.get("successor_id") is not None:
             successor = args["successor_id"]
             if successor == identity or not isinstance(successor, str) or not conn.execute(

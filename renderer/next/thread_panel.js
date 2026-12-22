@@ -14,7 +14,7 @@ const { threadOpeningView } = require('./thread_opening');
 
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
-  icons, switchFrom, onFullScreen, onNavigate, onBinding, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, getInventory = () => ({}) } = {}) {
+  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, getInventory = () => ({}) } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace) throw new Error('Threads unavailable');
@@ -103,7 +103,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     const started = boundary.current();
     try {
       if (payload.type === 'thread_ledger.thread.list') {
-        const result = await cc.threadList(namespace);
+        const result = await cc.threadList(namespace, payload.view);
         opening.enable(result?.type === 'thread_ledger.thread.list.ok' && result.start_protocol === 'composite_v2', result.media_protocol === 'thread_media_v1',
           result?.type === 'thread_ledger.thread.list.ok' && result.chat_spawn === true);
         return result;
@@ -149,7 +149,13 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   function refresh(state) {
     if (disposed || !view) return;
     if (!state.selected && boundary.current().threadId) { boundary.select(null); lastShow = null; }
-    view.update(state.list.map(row => row.id !== state.selected ? row : {
+    const rows = state.list.slice();
+    // Only the detail face can use this placeholder. It never enters the
+    // browser, destination list or outbox, and show still owns authority.
+    if (state.selected && !rows.some(row => row.id === state.selected)) {
+      rows.push({ id: state.selected, title: '' });
+    }
+    view.update(rows.map(row => row.id !== state.selected ? row : {
       ...row, ...(state.context || {}), title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       ...(state.error && !state.context ? { subtitle: '', lane: '', hue: 'neutral' } : {}),
       linkedFrom: state.context && lastShow?.linked_from,
@@ -243,6 +249,10 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
     } });
   await session.loadList();
+  if (!disposed && initialThreadId && !boundary.current().threadId && !session.snapshot().error) {
+    refresh({ ...session.snapshot(), selected: initialThreadId });
+    view.open(initialThreadId);
+  }
   void opening.restore().then(() => { if (boundary.current().threadId) refresh(session.snapshot()); });
   return { destroy() {
     if (disposed) return; disposed = true; stopRefresh(); opening.dispose(); boundary.invalidate();

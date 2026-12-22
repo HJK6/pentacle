@@ -103,3 +103,32 @@ test('refresh adds a correlated answer without losing the earlier source cursor'
   assert.equal(result.history.find(item => item.text === 'Correlated reply').requestId, 'request-2');
   assert.equal(result.history.length, 2);
 });
+
+test('open_attention refresh revalidates a filtered selection by ID without losing history', async () => {
+  let visible = true, allowed = true;
+  const adapter = createFixtureReadAdapter({ request: async payload => {
+    if (payload.type === 'thread_ledger.thread.list') {
+      assert.equal(payload.view, 'open_attention');
+      return { ...list(visible ? [row] : []), view: payload.view };
+    }
+    if (payload.type === 'thread_ledger.thread.show' && allowed) {
+      return { type: 'thread_ledger.thread.show.ok', ...row, state: visible ? 'open' : 'finished' };
+    }
+    if (payload.type === 'thread_ledger.timeline') return page;
+    throw new Error('Revoked');
+  } });
+  await adapter.loadList();
+  assert.equal(adapter.snapshot().list.length, 1);
+  await adapter.select('a');
+  visible = false;
+  await adapter.loadList();
+  const state = adapter.snapshot();
+  assert.deepEqual(state.list, []);
+  assert.equal(state.selected, 'a');
+  assert.equal(state.context.threadState, 'finished');
+  assert.equal(state.history.length, 1);
+  allowed = false;
+  await adapter.loadList();
+  assert.equal(adapter.snapshot().selected, null);
+  assert.deepEqual(adapter.snapshot().history, []);
+});
