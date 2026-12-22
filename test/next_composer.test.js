@@ -178,7 +178,9 @@ test('Target State 6: picker keeps the current JPEG/PNG contract and sends throu
   assert.equal(u.send.hidden, false);
 
   u.send.click();
+  assert.equal(u.document.querySelector('[data-next-upload]')?.textContent, 'Uploading');
   await waitFor(() => u.calls.some(call => call.type === 'sendTurn'), 'the shared store attachment send');
+  assert.equal(u.document.querySelector('[data-next-upload]').hidden, true);
   const upload = u.calls.find(call => call.type === 'chatUploadBlob');
   assert.equal(upload.payload.sizeHintBytes, image.size);
   const sent = u.calls.find(call => call.type === 'sendTurn').args;
@@ -354,4 +356,16 @@ test('fluid voice: a pending permission request is retired before the next pane 
   assert.equal(first.controller.snapshot().voicePhase, 'idle');
   assert.equal(second.controller.snapshot().voicePhase, 'recording');
   await second.controller.cancelRecording();
+});
+
+test('a session generation change while submission is pending cannot redirect the message', async t => {
+  const sessions = [{ stream_id:'fixture:chat', session_kind:'session', session_generation:'first' }];
+  const u = fixture(t, {sessions});
+  u.input.value = 'keep here';
+  u.input.dispatchEvent(new u.dom.window.Event('input'));
+  u.send.click();
+  sessions[0].session_generation = 'second';
+  await flush();
+  assert.equal(u.calls.filter(row => row.type === 'sendTurn').length, 0);
+  assert.equal(u.input.value, 'keep here');
 });

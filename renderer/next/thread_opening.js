@@ -2,7 +2,7 @@
 const { mountComposer } = require('./composer');
 const { createThreadOpening, validThreadOpening } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 
-function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, refresh }) {
+function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, refresh, onNew }) {
   const key = JSON.stringify(['public-opening-v2', namespace]);
   const service = createThreadOpening({
     nextId: () => env.crypto.randomUUID(), online: () => enabled && !disposed && env.navigator?.onLine !== false,
@@ -20,7 +20,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
     },
   });
   let timer, disposed = false;
-  let source, enabled = false, ready = false, busy = false, expanded = false, pending, refused = [];
+  let picker = false, source, enabled = false, ready = false, busy = false, expanded = false, pending, refused = [];
   const drafts = doc.createElement('div');
   drafts.className = 'thread-recovery';
   const node = doc.createElement('div'), host = doc.createElement('div'), note = doc.createElement('span');
@@ -40,19 +40,20 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
   }
   const open = doc.createElement('button'), action = doc.createElement('button');
   node.hidden = true; node.className = 'threads-compose';
-  open.type = action.type = 'button'; open.textContent = 'New thread';
+  open.type = action.type = 'button'; open.textContent = 'New thread'; open.className = 'next-chat-new';
   note.className = 'threads-compose-note'; note.setAttribute('role', 'status');
   const unlink = doc.createElement('button');
   unlink.type = 'button'; unlink.textContent = 'Remove link';
   node.append(open, unlink, host, note, action, drafts);
   function render() {
-    node.hidden = !ready || (!enabled && !pending && !refused.length && !note.textContent);
+    if (disposed) return;
+    node.hidden = !ready || (!enabled && !picker && !pending && !refused.length && !note.textContent);
     unlink.hidden = !source; unlink.disabled = busy;
     host.hidden = !expanded || !enabled;
     if (!host.hidden) editFirst();
     if (editor) host.querySelector('[data-next-send]').disabled = busy || !!pending || !enabled;
     box.placeholder = source ? 'First message in a linked thread' : 'First message in a public thread';
-    open.hidden = !enabled || expanded || !!pending;
+    open.hidden = !picker && (!enabled || expanded || !!pending);
     action.hidden = !pending;
     action.textContent = pending?.state === 'failed' ? 'Retry' : 'Check status';
     action.disabled = busy || (pending?.state === 'failed' && !enabled);
@@ -76,7 +77,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
       drafts.append(body, resume);
     }
   }
-  open.onclick = () => { expanded = true; render(); box.focus(); };
+  open.onclick = () => { if (picker) return onNew(); expanded = true; render(); box.focus(); };
   const failed = () => { note.textContent = 'Could not access the saved draft.'; render(); };
   async function run(explicit = false, input = box.value, media, consume) {
     if (busy || disposed || (media && (!canMedia || pending))) return false;
@@ -121,7 +122,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
   action.onclick = () => run(true);
   return { node, setSource, canLink: () => ready && enabled && !busy && !pending && !box.value && !source && !editor?.snapshot().attachmentCount,
     dispose() { disposed = true; env.clearTimeout(timer); void editor?.dispose(); },
-    enable(value, supported) { enabled = value; canMedia = supported; render(); },
+    enable(value, supported, chatSpawn) { picker = !!onNew && chatSpawn === true; enabled = value; canMedia = supported; render(); },
     async restore() {
     try {
       const saved = await service.load();

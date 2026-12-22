@@ -156,7 +156,7 @@ test('scope rotation during a delayed close does not restore the old draft into 
   t.after(async () => { await second.destroy(); dom.window.close(); });
 });
 
-test('two explicit inputs refresh history and visibly pair each answer by its request ID', async t => {
+test('two explicit inputs refresh history and keep the request ID on each answer without repeating input', async t => {
   const dom = new JSDOM('<div id="host"></div>'), namespace = '9'.repeat(64), store = storeFixture(), events = [], sends = [];
   const boundary = createThreadShellBoundary({ readScope: async () => ({ namespace, connectionGeneration: '1' }) });
   const cc = { async threadScopeGet() { return { namespace, connectionGeneration: '1' }; }, async threadList() { return wire.list; },
@@ -190,8 +190,8 @@ test('two explicit inputs refresh history and visibly pair each answer by its re
   }
   assert.equal(sends.length, 2); assert.notEqual(sends[0].request_id, sends[1].request_id);
   const rows = [...dom.window.document.querySelectorAll('[data-transcript-key]')];
-  assert.equal(rows.find(row => row.textContent === 'answer 1').nextElementSibling.textContent, 'Reply to: first input');
-  assert.equal(rows.find(row => row.textContent === 'answer 2').nextElementSibling.textContent, 'Reply to: second input');
+  assert.equal(rows.find(row => row.textContent === 'answer 1').dataset.threadRequestId, sends[0].request_id);
+  assert.equal(rows.find(row => row.textContent === 'answer 2').dataset.threadRequestId, sends[1].request_id);
 });
 
 test('thread face fails closed when scope cannot be obtained', async () => {
@@ -233,9 +233,15 @@ const pendingV2 = 'thread_ledger.thread.pending.v2';
 const threadId = wire.show.thread_id;
 const noLead = { ...wire.show, append_protocol: 'composite_v2', lead: null, lead_qualifies: false, append_target: null };
 
+const chatView = require('esbuild').buildSync({
+  entryPoints: [require.resolve('../renderer/src/shared_transcript_view.ts')],
+  bundle: true, format: 'iife', globalName: 'chatView', platform: 'browser', write: false,
+}).outputFiles[0].text;
+
 async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(64), show = () => noLead,
-  reply = () => ({}), list = wire.list, select = true, media = {} } = {}) {
-  const dom = new JSDOM('<div id="host"></div>'), env = dom.window, doc = env.document;
+  reply = () => ({}), list = wire.list, select = true, media = {}, timeline = () => wire.timeline } = {}) {
+  const dom = new JSDOM('<div id="host"></div>', { runScripts: 'outside-only' }), env = dom.window, doc = env.document;
+  env.eval(chatView);
   const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
   env.setTimeout = fn => timers.push(fn);
   env.clearTimeout = () => {};
@@ -245,7 +251,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
       options.beforeSend(); frames.push(frame);
       if (frame.type === 'thread_ledger.thread.list') return list;
       if (frame.type === 'thread_ledger.thread.show') return show(frame);
-      if (frame.type === 'thread_ledger.timeline') return wire.timeline;
+      if (frame.type === 'thread_ledger.timeline') return timeline();
       return { type: prefix + '.ok', thread_id: threadId, request_id: options.requestId,
         ...(frame.type === pendingV2 ? { pending: [], next_key: null } : {}), ...await reply(frame) };
     } } });
@@ -256,12 +262,13 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
     } }, {});
   const panel = await mountThreadPanel(doc.querySelector('#host'), { cc: {...cc, ...media}, env,
     boundary: createThreadShellBoundary({ readScope: cc.threadScopeGet }),
-    openStore: async () => store, transcriptView: { renderTranscriptTimelineHtml: () => '' } });
+    openStore: async () => store, transcriptView: env.chatView,
+    icons: { threads: '<svg data-test-thread></svg>' } });
   async function close() { await panel.destroy(); env.close(); }
   t.after(close);
   if (select) doc.querySelector('[aria-label="Open Existing"]').click();
   await flush();
-  const button = label => [...doc.querySelectorAll('button')].find(b => !b.hidden && b.textContent === label);
+  const button = label => [...doc.querySelectorAll('button')].find(b => !b.hidden && (b.textContent === label || (label === 'Retry' && b.getAttribute('aria-label') === 'Retry sending')));
   const input = doc.querySelector('[data-next-message]');
   return { doc, frames, close, button, input, connectionState, store,
     box: createThreadOutbox({ store, scope: namespace, clientId: 'web-profile' }),
@@ -304,7 +311,74 @@ test('Deferred sends once only when the current show advertises V2 admission', a
   await page.send('Quick question');
   assert.equal(page.calls(appendV2).length, 1);
   assert.equal(page.calls('thread_ledger.thread.append.v1').length, 0);
-  assert.match(page.doc.body.textContent, /Working/);
+  assert.ok(page.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
+});
+
+test('two tabs and rapid Enter plus click claim one restored draft, a later edit can repeat it', async t => {
+  const store = storeFixture();
+  const box = createThreadOutbox({ store, scope: 'a'.repeat(64), clientId: 'web-profile' });
+  await box.saveDraft(threadId, 'same words');
+  const options = { store, reply: () => ({ state: 'saved', dispatch_id: 'one' }) };
+  const a = await recordPanel(t, options), b = await recordPanel(t, options);
+  for (const tab of [a, b]) {
+    tab.input.dispatchEvent(new tab.doc.defaultView.KeyboardEvent('keydown', {key: 'Enter'}));
+    tab.button('Send').click();
+  }
+  await flush();
+  assert.equal(a.calls(appendV2).length + b.calls(appendV2).length, 1);
+  assert.equal((await box.records.list(threadId)).length, 1);
+  assert.equal(a.input.value, ''); assert.equal(b.input.value, '');
+  await a.send('same words');
+  assert.equal((await box.records.list(threadId)).length, 2);
+});
+
+test('a burst of typing saves the submitted revision and the next draft without waiting for every keystroke', async t => {
+  const drafts = [];
+  const store = storeFixture(async (next, old) => {
+    for (const [key, row] of next) {
+      if (row?.text && row.version !== old.get(key)?.version) drafts.push(row.text);
+    }
+  });
+  const page = await recordPanel(t, { store, reply: () => ({ state: 'saved', dispatch_id: 'one' }) });
+  const edit = text => {
+    page.input.value = text;
+    page.input.dispatchEvent(new page.doc.defaultView.Event('input', { bubbles: true }));
+  };
+  for (const text of ['a', 'an', 'ans', 'answer']) edit(text);
+  page.button('Send').click();
+  edit('next draft');
+  await flush();
+  assert.deepEqual(drafts, ['answer', 'next draft']);
+  assert.deepEqual(page.calls(appendV2).map(frame => frame.input), ['answer']);
+  assert.equal(page.input.value, 'next draft');
+  assert.equal(await page.box.readDraft(threadId), 'next draft');
+});
+
+test('Chat renders one inline send through early history, late receipt and Working', async t => {
+  let release, saved;
+  const page = await recordPanel(t, { timeline: () => saved || wire.timeline, reply(frame) {
+    if (frame.type === appendV2) return new Promise(resolve => { release = () => resolve({ state: 'saved', dispatch_id: 'one' }); });
+    if (frame.type === lookupV2) throw Error('not available');
+  } });
+  await page.send('a single send');
+  const [sent] = page.calls(appendV2);
+  assert.ok(page.doc.querySelector('.slot-chat-row.is-user .slot-chat-send-status.is-sending .next-send-glyph'));
+  assert.equal(page.doc.querySelector('.thread-recovery-card'), null);
+  const input = { ...wire.timeline.entries[1], request_id: sent.request_id, subject_id: sent.request_id,
+    text: sent.input, opening_words: sent.input, happened_at: '2026-12-20T04:00:00Z' };
+  saved = {...wire.timeline, entries: [input, ...wire.timeline.entries]};
+  await page.refresh();
+  assert.equal(page.doc.body.textContent.split(sent.input).length, 2);
+  release(); await flush();
+  assert.ok(page.doc.querySelector('.slot-chat-send-status.is-sent'));
+  assert.ok(page.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
+  assert.equal(page.calls(appendV2).length, 1);
+});
+
+test('thread header uses the Threads icon and replies omit raw identities and quotes', async t => {
+  const page = await recordPanel(t);
+  assert.ok(page.doc.querySelector('.card-head [data-test-thread]'));
+  assert.doesNotMatch(page.doc.body.textContent, /localhost:seat-b|Reply to:/);
 });
 
 test('Active without a lead sends an exact V2 record from the mounted web composer', async t => {
@@ -318,7 +392,7 @@ test('Active without a lead sends an exact V2 record from the mounted web compos
   assert.equal(page.input.value, '');
   assert.equal(page.calls('thread_ledger.timeline').length, 2, 're-read the saved message before the periodic refresh');
   assert.match(page.doc.body.textContent, /Sent/);
-  assert.match(page.doc.body.textContent, /Working/);
+  assert.ok(page.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
   assert.equal(page.button('Retry'), undefined);
   assert.equal(page.calls('thread_ledger.thread.append.v1').length, 0);
   for (const show of page.calls('thread_ledger.thread.show')) {
@@ -333,7 +407,7 @@ test('cold start reads pending work beyond the first authorized page without a l
     : { pending: [], next_key: 7 } });
   assert.deepEqual(page.calls(pendingV2).map(frame => frame.after_key), [undefined, 7]);
   assert.match(page.doc.body.textContent, /Sent/);
-  assert.match(page.doc.body.textContent, /Working/);
+  assert.ok(page.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
   assert.equal(page.calls(appendV2).length, 0);
 });
 
@@ -409,13 +483,13 @@ test('a lost acknowledgment survives restart and account switch. Only fresh stat
   assert.equal(restarted.button('Retry'), undefined);
   state = 'saved'; await restarted.refresh();
   assert.match(restarted.doc.body.textContent, /Sent/);
-  assert.match(restarted.doc.body.textContent, /Working/);
+  assert.ok(restarted.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
   state = 'unknown'; await restarted.refresh();
   assert.match(restarted.doc.body.textContent, /Sent/);
   assert.doesNotMatch(restarted.doc.body.textContent, /Sending/);
   state = 'answered'; await restarted.refresh();
   assert.match(restarted.doc.body.textContent, /Sent/);
-  assert.doesNotMatch(restarted.doc.body.textContent, /Working/);
+  assert.equal(restarted.doc.querySelector('.next-working-time').parentNode.hidden, true);
   assert.equal(restarted.calls(appendV2).length, 0);
   assert.equal(restarted.calls('thread_ledger.thread.append.v1').length, 0);
   const reads = restarted.calls(lookupV2);
@@ -434,7 +508,7 @@ test('offline preflight permits only explicit same-ID Retry with the exact origi
   await first.send('  offline\noriginal  ');
   assert.equal(first.calls(appendV2).length, 0);
   assert.match(first.doc.body.textContent, /Failed/);
-  assert.ok(first.button('Retry'));
+  assert.ok(first.button('Retry').querySelector('svg'));
   const [saved] = await first.box.records.list(threadId);
   assert.equal(saved.state, 'not_submitted');
   assert.equal(saved.intent.input, '  offline\noriginal  ');
@@ -452,6 +526,20 @@ test('offline preflight permits only explicit same-ID Retry with the exact origi
   assert.equal('retry_of' in saved.intent, false);
   assert.equal(resumed.button('Retry'), undefined);
   assert.match(resumed.doc.body.textContent, /Sent/);
+});
+
+test('Chat discard removes only the unsent turn and cannot race a retry into a second send', async t => {
+  const page = await recordPanel(t);
+  Object.defineProperty(page.doc.defaultView.navigator, 'onLine', { value: false });
+  await page.send('Remove this one');
+  await page.send('Leave this one');
+  const cancel = page.doc.querySelector('[aria-label="Cancel and delete"]');
+  assert.ok(cancel);
+  cancel.click(); await flush();
+  assert.deepEqual((await page.box.records.list(threadId)).map(row => row.intent.input), ['Leave this one']);
+  assert.equal(page.calls(appendV2).length, 0);
+  assert.doesNotMatch(page.doc.body.textContent, /Remove this one/);
+  assert.ok(page.button('Retry'));
 });
 
 test('closed send requires a choice and preserves the ID through a lost destination receipt', async t => {
@@ -569,7 +657,8 @@ test('a late save cannot reopen a dropped request or revert the next request', a
   stale = true; await page.refresh();
   assert.deepEqual((await page.box.records.list(threadId)).map(item => item.state), ['dropped', 'answered']);
   assert.match(page.doc.body.textContent, /Sent/);
-  assert.doesNotMatch(page.doc.body.textContent, /Sending|Working|Retry/);
+  assert.doesNotMatch(page.doc.body.textContent, /Sending|Retry/);
+  assert.ok(page.doc.querySelector('.next-working-time').parentNode.hidden);
 });
 
 test('rollback supports pending reads without enabling V2 writes and rejects a mismatched pending page', async t => {
@@ -581,12 +670,12 @@ test('rollback supports pending reads without enabling V2 writes and rejects a m
       if (phase === 'done') return { pending: [], next_key: null };
       return { pending: [{ state: 'saved', request_id: 'other-device', dispatch_id: 'remote', thread_id: threadId }], next_key: null };
     } });
-  assert.match(page.doc.body.textContent, /Working/);
+  assert.ok(page.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
   phase = 'invalid'; await page.refresh();
-  assert.match(page.doc.body.textContent, /Working/);
+  assert.ok(page.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
   phase = 'done'; await page.refresh();
   assert.match(page.doc.body.textContent, /Sent/);
-  assert.doesNotMatch(page.doc.body.textContent, /Working/);
+  assert.equal(page.doc.querySelector('.next-working-time').parentNode.hidden, true);
   assert.equal(page.calls(appendV2).length, 0);
 });
 
@@ -600,7 +689,7 @@ test('a pending page proves a lost write was saved even if status is unavailable
   await page.send('persisted');
   await page.refresh();
   assert.match(page.doc.body.textContent, /Sent/);
-  assert.match(page.doc.body.textContent, /Working/);
+  assert.ok(page.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
   assert.doesNotMatch(page.doc.body.textContent, /Sending/);
   assert.equal((await page.box.records.list(threadId))[0].dispatchId, 'proof');
 });
@@ -618,7 +707,8 @@ test('a scope change during handoff cannot apply a late V2 receipt to a new acco
   assert.equal((await page.box.records.list(threadId))[0].state, 'unknown');
   const other = await recordPanel(t, { store: page.store, namespace: 'c'.repeat(64) });
   assert.deepEqual(await other.box.records.list(threadId), []);
-  assert.doesNotMatch(other.doc.body.textContent, /only in this account|Working/);
+  assert.doesNotMatch(other.doc.body.textContent, /only in this account/);
+  assert.ok(other.doc.querySelector('.next-working-time').parentNode.hidden);
   assert.equal(other.calls(lookupV2).length, 0);
 });
 
@@ -634,7 +724,7 @@ test('long pending reads resume from their cursor on the next refresh and keep I
   const calls = page.calls(pendingV2);
   assert.deepEqual(calls.map(frame => frame.after_key), [undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
   assert.equal(new Set(calls.map(frame => frame.request_id)).size, 10);
-  assert.match(page.doc.body.textContent, /Working/);
+  assert.ok(page.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
 });
 
 test('a fresh draft survives a missing acknowledgment and the original keeps its ID through rollback', async t => {
@@ -655,7 +745,7 @@ test('a fresh draft survives a missing acknowledgment and the original keeps its
   assert.equal(resumed.calls(lookupV2)[0].original_request_id, original.request_id);
   assert.equal(resumed.calls('thread_ledger.thread.append.v1').length, 0);
   assert.match(resumed.doc.body.textContent, /Sent/);
-  assert.match(resumed.doc.body.textContent, /Working/);
+  assert.ok(resumed.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
   assert.equal(resumed.button('Retry'), undefined);
 });
 
@@ -938,6 +1028,7 @@ test('removing an image during upload cannot send the changed draft or the old p
   }});
   await pickPhoto(page);
   await page.send('Caption');
+  assert.equal(page.doc.querySelector('[data-next-upload]').textContent, 'Uploading');
   page.doc.querySelector('[data-next-remove-attachment]').click();
   finish(uploaded); await flush();
   assert.equal(page.calls(appendV2).length, 0);

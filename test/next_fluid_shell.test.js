@@ -1570,7 +1570,7 @@ test('Threads opens a chat pane, sends in its own scope and survives other menus
     Object.assign(window.cc, {
       onDisconnect(fn) { disconnect = fn; },
       async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
-      async threadList() { return wire.list; },
+      async threadList() { return { ...wire.list, start_protocol: 'composite_v2' }; },
       async threadShow() { return wire.show; },
       async threadTimeline() { return wire.timeline; },
       async threadAppend(scope, frame) { sent.push(frame); return { ...wire.append, request_id: frame.request_id }; },
@@ -1591,6 +1591,25 @@ test('Threads opens a chat pane, sends in its own scope and survives other menus
   assert.ok(pane.querySelector('.card-head'));
   assert.ok(pane.querySelector('.thread .thread-inner'));
   assert.equal(pane.querySelector('.terminal,.status,[aria-label=Delete],[aria-label=Rename]'), null);
+  const title = pane.querySelector('.next-chat-title');
+  title.getBoundingClientRect = () => ({left: 453});
+  title.closest('.card-title').getBoundingClientRect = () => ({bottom: 72});
+  title.click();
+  await until(() => s.$('.popover.chat-switch .next-chat-pick'));
+  const menu = s.$('.popover');
+  assert.equal(menu.style.getPropertyValue('--switch-x'), '445px');
+  assert.equal(menu.style.getPropertyValue('--switch-y'), '78px');
+  assert.equal(menu.querySelector('.threads-tabs, .threads-group, .next-chat-delete'), null);
+  assert.equal(menu.querySelector('[aria-current=true]').textContent, 'Existing');
+  assert.equal(title.getAttribute('aria-expanded'), 'true');
+  await until(() => menu.querySelector('.next-chat-new:not([hidden])'));
+  menu.querySelector('.next-chat-new').click();
+  assert.ok(menu.querySelector('[aria-label="First message"]'));
+  title.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Escape', bubbles:true }));
+  assert.equal(menu.hidden, true);
+  assert.equal(title.getAttribute('aria-expanded'), 'false');
+  assert.equal(s.window.document.activeElement, title);
+  assert.ok(pane.querySelector('.threads-mark svg circle'));
   const input = draft(s, '.threads-detail', 'first\nsecond');
   input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', shiftKey:true, bubbles:true }));
   assert.equal(sent.length, 0);
@@ -1611,4 +1630,119 @@ test('Threads opens a chat pane, sends in its own scope and survives other menus
   disconnect({ epoch: 1 });
   assert.equal(s.$('.threads-detail'), null);
   assert.equal(s.shown().length, 1);
+});
+
+const threadWire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
+const binding = { stream_id: 'fixture:a', generation: 'generation-a' };
+async function eventually(read) {
+  for (let i = 0; i < 80 && !read(); i++) await flush();
+  assert.ok(read(), String(read));
+  return read();
+}
+function boundShell(t, { chat = binding, lose = false } = {}) {
+  const starts = [], appends = [];
+  let disconnect;
+  const shell = openShell(t, 1080, null, false, window => {
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    Object.assign(window.cc, {
+      onDisconnect(fn) { disconnect = fn; },
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadList() { return { ...threadWire.list, start_protocol: 'composite_v2', chat_spawn: true }; },
+      async threadShow() { return { ...threadWire.show, chat, lead: chat, append_protocol:'composite_v2', append_target: null }; },
+      async threadTimeline() { return threadWire.timeline; },
+      async threadAppend(scope, payload) { appends.push(payload); },
+      async chatSpawnCatalog() { return { ok:true, catalog: { catalog_version:'v1',
+        profiles: { desktop_manual: { codex: ['model','high'] } }, models: { codex: { model: { efforts:['high'] } } } } }; },
+      async threadSpawn(scope, frame) {
+        starts.push(frame);
+        if (lose && starts.length === 1) throw new Error('Connection lost');
+        return { type:'thread_ledger.thread.spawn.ok', request_id:frame.request_id, thread_id:threadWire.show.thread_id, chat:binding };
+      },
+    });
+  });
+  shell.rows[1].session_generation = binding.generation;
+  shell.rows[2].session_generation = 'generation-b';
+  async function start() {
+    shell.$('[aria-label=Threads]').click();
+    (await eventually(() => shell.$('.popover .next-chat-new:not([hidden])'))).click();
+    (await eventually(() => shell.$('.setup [data-set=provider]'))).click();
+    shell.$('.setup [data-set=model]').click();
+    const button = shell.$('.setup .start');
+    assert.equal(button.textContent, 'Start thread');
+    button.click(); button.click();
+  }
+  return { ...shell, starts, appends, start, disconnect: () => disconnect({epoch:1}) };
+}
+
+test('New thread uses Chat picker, retries the same empty start and opens the actual Chat card', async t => {
+  const s = boundShell(t, {lose:true});
+  await s.start();
+  await eventually(() => s.$('.setup [role=alert]'));
+  s.disconnect();
+  await s.start();
+  const card = await eventually(() => s.$('.chat-card:not([hidden]) [data-next-message]')?.closest('.chat-card'));
+  assert.equal(s.starts.length, 2);
+  assert.ok(s.starts[0].request_id);
+  assert.deepEqual(s.starts[1], s.starts[0]);
+  assert.deepEqual(Object.keys(s.starts[0]).sort(), ['catalog_version','effort','host','model','provider','request_id','resolution_source','type']);
+  assert.equal(s.starts[0].type, 'thread_ledger.thread.spawn');
+  assert.ok(!card.classList.contains('thread-card'));
+  assert.match(card.querySelector('.thread-inner').textContent, /Transcript for fixture:a/);
+  assert.ok(s.focused.at(-1).includes('fixture:a'));
+  assert.ok(card.querySelector('.next-chat-machine svg circle'));
+  card.querySelector('.next-chat-title').click();
+  await eventually(() => s.$('.popover.chat-switch .next-chat-new'));
+  s.$('.stage').click();
+  const box = draft(s, '.chat-card:not([hidden])', 'ordinary chat');
+  box.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', bubbles:true }));
+  await eventually(() => s.calls.some(([name]) => name === 'send'));
+  assert.equal(s.calls.filter(([name]) => name === 'send').length, 1);
+  assert.equal(s.appends.length, 0);
+  s.rows[1].session_generation = 'another';
+  s.update();
+  await eventually(() => s.$('.thread-card:not([hidden]) .threads-history'));
+  assert.equal(s.$('.chat-card:not([hidden]) [data-next-message]'), null);
+  assert.equal(s.focused.at(-1).includes('fixture:a'), false);
+});
+
+test('a contradictory spawn receipt never grants either composer, even with another live agent', async t => {
+  const s = boundShell(t, {chat:{stream_id:'fixture:b',generation:'generation-b'}});
+  await s.start();
+  await eventually(() => s.$('.thread-card:not([hidden]) .threads-history .thread-inner')?.textContent);
+  assert.equal(s.$('.chat-card:not([hidden]) [data-next-message]'), null);
+  assert.equal(s.focused.some(ids => ids.includes('fixture:b')), false);
+});
+
+test('a listed binding opens Chat once, keeps its draft and restores saved history when the agent leaves', async t => {
+  const s = boundShell(t);
+  await flush();
+  s.choose('a');
+  draft(s, '.chat-card:not([hidden])', 'draft for the agent');
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  await eventually(() => s.$('.chat-card:not([hidden]) .next-chat-machine[aria-label=Thread]'));
+  assert.equal(s.shown().length, 1);
+  assert.equal(s.shown()[0].querySelector('[data-next-message]').value, 'draft for the agent');
+  s.rows.splice(1, 1);
+  s.inventory();
+  await eventually(() => s.$('.thread-card:not([hidden]) .threads-history .thread-inner')?.textContent);
+  assert.equal(s.shown().length, 1);
+  assert.equal(s.shown()[0].querySelector('[data-next-message]'), null);
+  // A closed agent disappears from show.chat even on another device's
+  // thread. A fresh socket may still advertise the scoped append protocol.
+  s.disconnect();
+  s.window.cc.threadShow = async () => ({ ...threadWire.show, lead:null, lead_qualifies:false,
+    append_target:null, append_protocol:'composite_v2' });
+  s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  await eventually(() => s.$('.thread-card:not([hidden]) .threads-history .thread-inner')?.textContent);
+  await eventually(() => s.shown()[0].querySelector('.composer-host[hidden], [data-next-message]'));
+  const input = s.shown()[0].querySelector('[data-next-message]');
+  if (input) {
+    draft(s, '.chat-card:not([hidden])', 'do not redirect');
+    input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', bubbles:true }));
+    for (let i = 0; i < 80; i++) await flush();
+  }
+  assert.equal(s.appends.length, 0);
+  assert.equal(input, null);
 });

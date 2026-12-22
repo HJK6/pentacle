@@ -3,7 +3,7 @@
 const PENCIL = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m4 16-1 5 5-1L21 7l-4-4zM14 6l4 4"/></svg>';
 const TRASH = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5h15M9.5 6.5V5A1.5 1.5 0 0 1 11 3.5h2A1.5 1.5 0 0 1 14.5 5v1.5M6.5 6.5l.8 11.7a2 2 0 0 0 2 1.8h5.4a2 2 0 0 0 2-1.8l.8-11.7M10.2 10.5v5.5M13.8 10.5v5.5"/></svg>';
 
-function mountChatList(host, { choose, rename, remove }) {
+function mountChatList(host, { choose, rename, remove, creation, emptyText = 'No chats yet.' }) {
   const doc = host.ownerDocument;
   const make = (tag, cls, text) => {
     const node = doc.createElement(tag);
@@ -23,11 +23,13 @@ function mountChatList(host, { choose, rename, remove }) {
   let asking = null;
   let mounted = true;
 
-  const newButton = button('next-chat-new', 'New chat');
-  newButton.setAttribute('aria-label', 'New chat');
-  newButton.onclick = () => choose(null);
-  const empty = make('div', 'empty', 'No chats yet.');
-  host.append(newButton, empty);
+  if (!creation) {
+    creation = button('next-chat-new', 'New chat');
+    creation.setAttribute('aria-label', 'New chat');
+    creation.onclick = () => choose(null);
+  }
+  const empty = make('div', 'empty', emptyText);
+  host.append(creation, empty);
 
   function restoreFocus(id, selector) { rows.get(id)?.element.querySelector(selector)?.focus(); }
   function finish(edit, save, restore) {

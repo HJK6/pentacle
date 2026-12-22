@@ -114,7 +114,7 @@ test('an immediately answered retry refreshes the successor reply', async t => {
   await flush(); await flush(); assert.deepEqual(replies, ['successor']);
 });
 
-test('two replies are visibly paired by their actual request IDs even in reverse order', () => {
+test('two replies retain request IDs without visible quotations even in reverse order', () => {
   const dom = new JSDOM('<div id="host"></div>'), host = dom.window.document.querySelector('#host');
   const item = (identity, kind, text, requestId) => ({ identity: [identity], kind, text, requestId,
     happenedAt: '2026-01-01T00:00:00Z', author: 'fixture', pointer: {}, preview: false, sourceMissing: false });
@@ -125,8 +125,9 @@ test('two replies are visibly paired by their actual request IDs even in reverse
   renderThreadHistory(host, entries, renderer);
   const rows = [...host.querySelectorAll('[data-transcript-key]')];
   const first = rows.find(row => row.textContent === 'answer one'), second = rows.find(row => row.textContent === 'answer two');
-  assert.equal(first.nextElementSibling.textContent, 'Reply to: first input');
-  assert.equal(second.nextElementSibling.textContent, 'Reply to: second input');
+  assert.equal(first.dataset.threadRequestId, 'req-1');
+  assert.equal(second.dataset.threadRequestId, 'req-2');
+  assert.doesNotMatch(host.textContent, /Reply to:|fixture/);
   renderThreadHistory(host, [entries[0]], renderer);
   assert.equal(host.querySelector('.thread-reply-context'), null);
   renderThreadHistory(host, [entries[0], entries[3], item('duplicate','input','different input','req-2')], renderer);

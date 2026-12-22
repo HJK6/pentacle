@@ -30,7 +30,8 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   const deleteButton = button('Delete', icons.trash, 'icon-button');
   const { head, heading, titleRow, title, titleName, subtitle: model, fullButton, closeButton, body, inner, composerMount } =
     mountChatFrame(card, { icons, leading: machine, tools: [statusButton, terminalButton, renameButton, deleteButton],
-      onSwitch: () => onSwitch(key), onFullScreen: () => onFullScreen(key), onClose: () => onClose(key) });
+      onSwitch: event => { if (thread) event.stopPropagation(); onSwitch(key); },
+      onFullScreen: () => onFullScreen(key), onClose: () => onClose(key) });
   const copyButton = button('Copy agent ID', COPY, 'next-chat-copy');
   titleRow.append(copyButton);
   let copyPending = false, copyTimer = null;
@@ -62,7 +63,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   for (const el of [terminalMount, statusMount, newChatMount]) el.hidden = true;
 
   let selected = null, admitted = null, mode = 'thread', composer = null;
-  let newChatControl = null, selection = 0, restoredScroll = null;
+  let thread = null, newChatControl = null, selection = 0, restoredScroll = null;
   let terminal = null, terminalGeneration = 0, terminalQueue = Promise.resolve();
   const session = () => sessions().find(s => s.stream_id === selected) ??
     (admitted?.stream_id === selected ? admitted : null);
@@ -150,7 +151,13 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     const host = s && (s.host || (String(s.stream_id || '').includes(':') ? s.stream_id.split(':')[0] : ''));
     const roster = config.hostIds || ['local'];
     machine.hidden = !host || !hostPresentation.showMachineIcons(config, roster, knownHosts());
-    if (!machine.hidden) {
+    if (thread) {
+      machine.hidden = false;
+      machine.title = 'Thread';
+      machine.setAttribute('role', 'img');
+      machine.setAttribute('aria-label', 'Thread');
+      machine.innerHTML = icons.threads;
+    } else if (!machine.hidden) {
       const label = hostPresentation.hostLabel(config, host); machine.title = label; machine.setAttribute('role', 'img'); machine.setAttribute('aria-label', label);
       const sigil = (machineSigil || env.PentacleCosmic?.machineSigil)?.(hostPresentation.hostSigil(config, host, roster), {size: 22, color: 'currentColor'});
       machine.replaceChildren(...(sigil ? [sigil] : []));
@@ -292,8 +299,8 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
       newChatControl = mountNewChatForm(newChatMount, {
         catalog: response.catalog, machineOptions: hosts.map(id => ({ id, label: hostPresentation.hostLabel(config, id) })),
         localHostId: config.chatStream?.localHost || config.localHostId || 'local', accountLabels: config.chatStream?.accountLabels || {},
-        spawn: request => cc.chatSpawnV2(request),
-        store,
+        thread: !!thread, spawn: thread?.picker || (request => cc.chatSpawnV2(request)),
+        store: thread ? null : store,
         onStarted: ({ streamId, session }) => { if (generation === selection) onStarted(key, streamId, session); },
       });
     } catch (error) {
@@ -307,8 +314,9 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     });
   }
 
-  function setStream(id, seed) {
-    if (id === selected) return;
+  function setStream(id, seed, context = null) {
+    if (id === selected && thread === context) return;
+    thread = context;
     ++selection;
     resetCopy();
     if (editing) { const edit = editing; editing = null; edit.input.remove(); title.hidden = false; }

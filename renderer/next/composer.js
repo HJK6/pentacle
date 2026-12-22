@@ -188,7 +188,12 @@ function mountComposer({
   error.className = 'next-composer-error';
   error.setAttribute('role', 'alert');
   error.hidden = true;
-  element.append(form, error);
+  const upload = document.createElement('div');
+  upload.className = 'next-upload';
+  upload.dataset.nextUpload = '';
+  upload.setAttribute('role', 'status');
+  upload.hidden = true;
+  element.append(upload, form, error);
   host.appendChild(element);
 
   const listeners = [];
@@ -356,6 +361,14 @@ function mountComposer({
   }
 
   async function uploadAttachments(items) {
+    if (!items.some(item => !item.saved)) return items.map(item => item.saved);
+    upload.hidden = false;
+    upload.textContent = 'Uploading';
+    try { return await uploadImages(items); }
+    finally { upload.hidden = true; upload.textContent = ''; }
+  }
+
+  async function uploadImages(items) {
     const uploaded = [];
     for (const item of items) {
       if (item.saved) { uploaded.push(item.saved); continue; }
@@ -406,6 +419,7 @@ function mountComposer({
     if (sendPending || (!literal.trim() && !attachments.length)) return;
     if (!stream) { setError('Select a connected chat before sending.'); return; }
     const session = chatStore.getState?.()?.sessions?.find(item => item.stream_id === stream);
+    const generation = session?.session_generation;
     const text = session?.session_kind === 'assistant_composite' ? literal : literal.trim();
     const textAtSend = literal;
     const versionAtSend = draft.version;
@@ -415,6 +429,9 @@ function mountComposer({
     updateControls();
     try {
       const descriptors = await uploadAttachments(attachments);
+      if (generation && !chatStore.getState().sessions?.some(row =>
+        row.stream_id === stream && row.session_generation === generation && !row.closed && !row.closed_at && row.status !== 'closed'))
+        throw new Error('The chat session changed. Check the conversation before sending.');
       const optimisticId = chatStore.sendTurn(stream, text, descriptors);
       if (!optimisticId) throw new Error('Chat send failed.');
       for (const item of attachments) item.sent = true;
@@ -770,7 +787,7 @@ function mountComposer({
   on(input, 'keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
-      void sendText();
+      if (!event.repeat) void sendText();
     }
   });
   on(form, 'submit', event => { event.preventDefault(); void sendText(); });

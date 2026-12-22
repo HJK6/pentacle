@@ -72,7 +72,12 @@ function createThreadOutbox({ store, scope, clientId } = {}) {
     const draftKey = key('draft', intent.thread_id), current = await tx.get(draftKey); check();
     if (current != null && (typeof current.text !== 'string' || !Number.isSafeInteger(current.version) || current.version < 1)) throw new Error('Stored thread draft is invalid');
     if (!current || current.version < draftVersion) throw new Error('Thread draft version unavailable');
-    if (current?.version === draftVersion) {
+    // A newer edit can already exist. Claim the exact submitted revision
+    // inside the intent transaction so a stale tab cannot send it again.
+    const claim = key('draft-claim', intent.thread_id, draftVersion);
+    if (await tx.get(claim)) throw Object.assign(new Error('Draft already sent'), { code: 'draft_claimed' });
+    await tx.put(claim, intent.request_id);
+    if (current.version === draftVersion) {
       if (current.text !== intent.input) throw new Error('Thread draft does not match intent');
       if (!Number.isSafeInteger(current.version + 1)) throw new Error('Thread draft version exhausted');
       await tx.put(draftKey, { text: '', version: current.version + 1 }); check();

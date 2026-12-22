@@ -5,47 +5,52 @@ const { threadRecordPresentation } = require('../../pentacle-chat-core/src/servi
 // Local delivery and remote work are independent. Pending pages include
 // requests made on other devices and can be older than the visible transcript.
 function createThreadRecordRecovery({ host, threadId, records, actions, readable, writable,
-  retry, resume, announce, onReply, getShow }) {
+  retry, resume, onSends, onWorking, onReply, getShow }) {
   const doc = host.ownerDocument;
-  let local = [], revision = 0, reading = false, status = '';
+  let local = [], revision = 0, reading = false;
   let pending = new Map(), collecting = new Map(), cursor, lookupOffset = 0;
   const resolved = new Set();
 
+  const visible = new Set();
   function render() {
-    const labels = new Set();
+    const sends = new Map();
     host.replaceChildren();
-    for (const item of local) {
-      const id = item.intent.request_id;
-      const presentation = threadRecordPresentation(item.state);
-      if (presentation.state === 'sent') {
-        labels.add('Sent');
-        if (presentation.working) labels.add('Working');
-        else resolved.add(id);
+    const working = new Set();
+    for (const { intent, state, destinationThreadId } of local) {
+      const id = intent.request_id;
+      const presentation = threadRecordPresentation(state);
+      if (presentation.state === 'draft') {
+        const row = doc.createElement('div'); row.className = 'thread-recovery-card';
+        row.textContent = 'Draft · ' + (intent.input || 'Image');
+        const button = doc.createElement('button'); button.type = 'button'; button.textContent = 'Resume';
+        button.onclick = () => resume(intent);
+        row.append(button); host.append(row);
         continue;
       }
-      const row = doc.createElement('div'); row.className = 'thread-recovery-card'; row.dataset.threadRequestId = id;
-      const copy = doc.createElement('div'); copy.className = 'thread-recovery-copy';
-      const text = doc.createElement('span'); text.textContent = item.intent.input || 'Image';
-      const label = doc.createElement('b');
-      label.textContent = { sending: 'Sending', failed: 'Failed', draft: 'Draft' }[presentation.state];
-      copy.append(text, label); row.append(copy); host.append(row);
-      if (presentation.state === 'draft' && resume) {
-        const button = doc.createElement('button'); button.type = 'button'; button.textContent = 'Resume';
-        button.onclick = () => resume(item.intent);
-        row.append(button);
-      }
-      if (presentation.retry && writable()) {
-        const button = doc.createElement('button'); button.type = 'button'; button.textContent = 'Retry';
-        button.addEventListener('click', () => { if (!button.disabled) { button.disabled = true; void retry(item.intent); } });
-        row.append(button);
-      }
+      if (presentation.working) working.add(id);
+      else if (presentation.state === 'sent') resolved.add(id);
+      if (destinationThreadId && destinationThreadId !== threadId) continue;
+      // Do not append old saved messages from outside the loaded history.
+      if (presentation.state !== 'sent') visible.add(id);
+      sends.set(id, { local: visible.has(id), text: intent.input, attachments: intent.attachments, voice: intent.voice,
+        ...(presentation.state === 'sent' ? { receiptCaption: 'sent' } : { sendState: presentation.state }),
+        ...(presentation.retry && writable() && { optimisticId: id }) });
     }
-    if (resolved.size) labels.add('Sent');
     for (const id of pending.keys()) {
-      if (!resolved.has(id)) { labels.add('Sent'); labels.add('Working'); break; }
+      if (!resolved.has(id)) working.add(id);
+      if (!sends.has(id)) sends.set(id, { receiptCaption: 'sent' });
     }
-    status = [...labels].join(' · '); announce();
+    onWorking(working.values().next().value);
+    onSends(sends);
   }
+  async function act(id, discard) {
+    const item = local.find(row => row.intent.request_id === id);
+    if (!item || !writable() || !threadRecordPresentation(item.state).retry) return;
+    if (!discard) return retry(item.intent);
+    await records.discard(threadId, id);
+    if (readable()) await reload();
+  }
+  function track(id) { visible.add(id); }
 
   async function reload() {
     const ticket = ++revision;
@@ -100,6 +105,6 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
       if (changed && readable()) await reload();
     } finally { reading = false; }
   }
-  return { reload, refresh, status: () => status };
+  return { reload, refresh, act, track };
 }
 module.exports = { createThreadRecordRecovery };
