@@ -240,6 +240,13 @@ def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
                         (turn[0],)).fetchone():
             return
     if not tags.live_tags(conn, entry.subject):
+        # A Chat receipt belongs only to the specific generation launched by the picker.
+        if not direct and row["submission_confirmed"]:
+            generation = (json.loads(row["meta_json"]).get("_input_proof") or {}).get("proof_generation")
+            chat = conn.execute("SELECT thread_id FROM v2_thread_chats WHERE stream_id=? AND generation=?",
+                                (stream, generation)).fetchone()
+            if chat:
+                direct = chat[0]
         targets = [("thread", direct)] if direct else tags.seat_targets(conn, stream, front_desk=front_desk, snapshot=snapshot)
         tags.add_tags(conn, entry, targets, origin="default")
     conn.execute("""INSERT INTO v2_thread_filing_state
