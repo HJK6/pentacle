@@ -166,16 +166,44 @@ def test_automated_household_publication_cannot_open_promise(tmp_path, monkeypat
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
         async with clients(h, tmp_path) as devices:
             await new_home_input(h, devices, "household-source")
-        home, = (await rpc(h, "thread.list"))["threads"]
-        note = dict(request_id="household-due:fixture", composite_stream_id=COMPOSITE_CHAT,
-                    publish_kind="prose", response_state="final", note_type="reminder",
-                    ref="message:household-source", tags=["thread:" + home["thread_id"]], message="Due today")
-        async with seat(h, SEAT_A) as desk:
+            home, = (await rpc(h, "thread.list"))["threads"]
+            note = dict(request_id="household-due:fixture", composite_stream_id=COMPOSITE_CHAT,
+                        publish_kind="prose", response_state="final", note_type="reminder",
+                        ref="message:household-source", tags=["thread:" + home["thread_id"]], message="Due today")
+            async with seat(h, SEAT_A) as desk:
+                for _ in range(2):
+                    refused = await desk("assistant.publish", **note, owes="Follow up", owes_due="+1h")
+                    assert refused.get("error_code") == "thread_promise_direct_required", refused
+                refusal, = await private_refusals(h)
+                assert "Due today" not in str(refusal)
+                assert (await desk("assistant.publish", **note)).get("event_id")
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_record_answer_refuses_combined_request(tmp_path, monkeypatch):
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_answer import ANSWER, answer, bind, save, status
+    from test_thread_record import opened
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(SWITCH, "1")
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        identity = await opened(h)
+        await enable(h)
+        saved = await save(h, identity)
+        sequence = await bind(h, identity)
+        async with seat(h, SEAT_B) as owner:
+            fields = answer(saved, sequence)
             for _ in range(2):
-                refused = await desk("assistant.publish", **note, owes="Follow up", owes_due="+1h")
+                refused = await owner("thread_ledger." + ANSWER, request_id="same-answer",
+                                      **fields, owes="Send the build", owes_due="+1h")
                 assert refused.get("error_code") == "thread_promise_direct_required", refused
-            refusal, = await private_refusals(h)
-            assert "Due today" not in str(refusal)
-            assert (await desk("assistant.publish", **note)).get("event_id")
+            assert (await status(h, saved))["state"] != "answered"
+            assert len(await private_refusals(h)) == 1
+            assert (await owner("thread_ledger." + ANSWER, request_id="same-answer", **fields))["state"] == "answered"
 
     _run(tmp_path, journey, front_desk=True)
