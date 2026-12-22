@@ -1959,6 +1959,7 @@ class AssistantComposite:
 
     async def publish(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
         import thread_promises as promises
+        from thread_promise_notices import write_notice
         from thread_promise_refusals import record
 
         direct_request = (self.config.name == primary_assistant_name()
@@ -1970,8 +1971,7 @@ class AssistantComposite:
         except ValueError as exc:
             if direct_request:
                 auth = msg.get("_auth_context") or {}
-                await self.store.submit(lambda conn: record(conn, self.owed, "assistant.publish",
-                                                            msg, auth, exc), settle_on_cancel=True)
+                await write_notice(self.store, lambda conn: record(conn, self.owed, "assistant.publish", msg, auth, exc))
             raise
 
     async def _publish(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:

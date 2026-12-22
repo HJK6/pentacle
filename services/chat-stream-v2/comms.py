@@ -1911,8 +1911,7 @@ class Comms:
                 body = replacement
             msg = _POOL_INPUT_MESSAGE.get()
             if msg and callable(msg.get("_promise_admission")):
-                from thread_promise_notices import paste
-                await paste(self.store, msg, tmux, name, body)
+                await msg["_promise_paste"](msg, tmux, name, body)
             elif preserve_newlines:
                 if urgent:
                     await tmux.run("send-keys", "-t", f"={name}:", "Escape")

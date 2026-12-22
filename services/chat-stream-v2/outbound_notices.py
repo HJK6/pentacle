@@ -523,8 +523,8 @@ class OutboundNoticeQueue:
             # preparation under the new lease so only the current handler
             # can receive a fresh attempt on the same logical episode.
             if metadata.get("guarded_input"):
-                from thread_promise_notices import evidence
-                state, _ = await self.store.submit(lambda c: evidence(c, row, metadata))
+                from thread_promise_notices import read_evidence
+                state, _ = await read_evidence(self.store, row, metadata)
                 if state == "delivered":
                     if await self.store.complete_outbound_notice(row["notice_id"], owner=self.owner) and reminder:
                         await self._delivered_callbacks[kind](row)
@@ -670,8 +670,9 @@ class OutboundNoticeQueue:
                 owner = next((x for x in self.owed if x.composite.config.stream_id == row["source_stream_id"]), None)
                 if owner is None:
                     raise ValueError("assistant_owed_unavailable")
-                from thread_promise_notices import admission
+                from thread_promise_notices import admission, paste
                 message["_promise_admission"] = admission(owner, row, metadata)
+                message["_promise_paste"] = partial(paste, self.store)
             if refusal:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN

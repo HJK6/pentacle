@@ -268,7 +268,7 @@ def test_registered_chat_return_keeps_thread_receipts_out_of_personal_history(tm
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_separate_bart_post_and_delay_replay_after_the_original_time(tmp_path, monkeypatch):
+def test_separate_home_post_and_delay_replay_after_the_original_time(tmp_path, monkeypatch):
     import assistant_owed
     from test_assistant_home_protection import _landed
     from test_thread_promise_refusals import new_home_input

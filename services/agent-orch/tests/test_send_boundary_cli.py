@@ -121,6 +121,40 @@ def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_p
         assert str(tmp_path / "missing-service-file") in output.err
 
 
+@pytest.mark.parametrize("apply", [False, True], ids=["preview", "apply"])
+def test_assistant_owed_reconcile_dispatch(monkeypatch, tmp_path, capsys, apply):
+    monkeypatch.setattr(os, "environ", {
+        "HOME": str(tmp_path), "AGENT_ORCH_HOST_ID": "fixture",
+        "AGENT_ORCH_STREAM_ID": "fixture:desk", "AGENT_ORCH_WS_URL": "ws://127.0.0.1:8765",
+        "AGENT_ORCH_STREAM_TOKEN": "synthetic-seat-token",
+    })
+    mapping = {
+        "owed-0123456789ab": {
+            "thread_id": "fixture-home", "opening": "fixture-opening",
+            "publication": "fixture-publication", "due": "2035-04-01T13:00:00Z",
+        },
+    }
+    path = tmp_path / "legacy-promises.json"
+    path.write_text(json.dumps(mapping))
+    socket = Socket()
+    monkeypatch.setattr(w.websockets, "connect", lambda *args, **kwargs: Connection(socket))
+    argv = ["assistant", "owed", "reconcile", "--home-thread-id", "fixture-home", "--mapping-file", str(path)]
+    expected = {"type": "assistant.owed.reconcile", "home_thread_id": "fixture-home", "mapping": mapping}
+    if apply:
+        digest = "a" * 64
+        argv += ["--apply-digest", digest]
+        expected["apply_digest"] = digest
+
+    assert cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["type"] == "assistant.owed.reconcile.ok"
+    hello, frame = [item for raw in socket.raw if (item := json.loads(raw))["type"] != "pong"]
+    assert hello["from_stream_id"] == "fixture:desk"
+    assert hello["stream_token"] == "synthetic-seat-token"
+    assert frame.pop("request_id").startswith("assistant-")
+    assert frame == expected
+    assert socket.closed
+
+
 def test_command_local_catches_do_not_swallow_service_error():
     # Audit every package catch, including command modules imported by the CLI.
     # Reader's intentionally isolated JSON translator is the sole exception.

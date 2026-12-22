@@ -6,10 +6,10 @@ The daemon keeps a composite-owned record of explicit follow-up work. It does no
 
 The direct writer uses `PENTACLE_THREAD_PROMISES_ENABLED`, which defaults off.
 It requires an applied inventory, strict publication, the ordinary thread
-registry and reply mode, and the verified Bart home writer. A promise belongs
+registry and reply mode, and the primary assistant's verified home writer. A promise belongs
 to one thread and its original audience. The current visible owner posts
-the commitment, a delay, or the result separately from any answer. Bart's
-current desk uses a proactive prose result in his protected home.
+the commitment, a delay, or the result separately from any answer. The
+current desk uses a proactive prose result in the assistant's protected home.
 
 ```sh
 agent-orch thread-ledger thread post <thread-id> --key build-promise \
@@ -20,7 +20,7 @@ agent-orch thread-ledger thread post <thread-id> --key build-result \
   --message "The validated build is available at <link>." --closes <owed-id> --expected-revision 2
 ```
 
-For Bart, use `agent-orch assistant publish --proactive --publish-kind prose
+For the primary assistant, use `agent-orch assistant publish --proactive --publish-kind prose
 --note-type result --tag thread:<verified-home-id> --request-id <stable-key>`.
 Include `--ref message:<home-input-id>` for an opening or
 `--ref owed:<owed-id>` for a delay or result. Supply the same promise flags

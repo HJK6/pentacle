@@ -15,7 +15,7 @@ from test_thread_publish_tags import run
 from test_thread_registry import configure, command, opened
 from tmux_transport import Tmux
 
-FIRST, NEXT = "hosta:parent", "hosta:replacement"
+FIRST, NEXT = "checkin-fixture:parent", "checkin-fixture:replacement"
 
 
 async def notices(h):
@@ -48,7 +48,7 @@ class Pane(_CodexNoticeTmux):
 async def fixture(h):
     h.clock = setup(h)
     h.pane = Pane()
-    h.sessions = assemble_sessions(h.store, tmux=h.pane, local_host="hosta")
+    h.sessions = assemble_sessions(h.store, tmux=h.pane, local_host="checkin-fixture")
     async def agent(stream):
         seat = await h.sessions.open(*stream.split(":"), provider="codex")
         return dict(stream_id=stream, token_verified=True, session_generation=seat["session_generation"])
@@ -427,9 +427,9 @@ def test_proof_poll_does_not_block_transfer_or_new_revision(tmp_path, monkeypatc
 def test_reparent_during_queue_staging_can_take_recipient_routing_lock(tmp_path, monkeypatch):
     async def body(h):
         row = await fixture(h)
-        parent = await h.sessions.open("hosta", "original", provider="codex")
-        await h.store.update_session(*FIRST.split(":"), parent_stream_id="hosta:original")
-        auth = dict(stream_id="hosta:original", session_generation=parent["session_generation"], token_verified=True)
+        parent = await h.sessions.open("checkin-fixture", "original", provider="codex")
+        await h.store.update_session(*FIRST.split(":"), parent_stream_id="checkin-fixture:original")
+        auth = dict(stream_id="checkin-fixture:original", session_generation=parent["session_generation"], token_verified=True)
         h.pane.wait_at = "load-buffer"
         original = h.store.update_session
 

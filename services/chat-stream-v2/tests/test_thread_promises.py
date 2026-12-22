@@ -370,9 +370,9 @@ def test_real_notice_ingress_and_lost_proof(tmp_path, monkeypatch, change):
                 return await super().paste(target, body, **kwargs)
 
         tmux = GuardedPane()
-        sessions = assemble_sessions(h.store, tmux=tmux, local_host="hosta")
-        lead = await sessions.open("hosta", "parent", provider="codex")
-        h.lead = dict(stream_id="hosta:parent", token_verified=True, session_generation=lead["session_generation"])
+        sessions = assemble_sessions(h.store, tmux=tmux, local_host="checkin-fixture")
+        lead = await sessions.open("checkin-fixture", "parent", provider="codex")
+        h.lead = dict(stream_id="checkin-fixture:parent", token_verified=True, session_generation=lead["session_generation"])
         await configure(h)
         await mode(h, "reply")
         h.thread = await opened(h, "Current")

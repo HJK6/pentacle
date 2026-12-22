@@ -75,6 +75,10 @@ def evidence(conn, row, meta):
     return "unreserved", None
 
 
+async def read_evidence(store, row, metadata):
+    return await store.read_feature(lambda conn: evidence(conn, row, metadata))
+
+
 def _identity(row, meta):
     return [row["tell_id"], row["recipient_stream_id"], meta["generation"], row["attempts"]]
 
@@ -196,6 +200,11 @@ def writer(store):
     return ingress_lock(store) if promises.enabled() else nullcontext()
 
 
+async def write_notice(store, operation):
+    """Commit a standalone promise notice mutation through the serialized writer."""
+    return await store.submit(operation, settle_on_cancel=True)
+
+
 async def paste(store, msg, tmux, name, body):
     from sessions import VerbError
 
@@ -222,7 +231,7 @@ async def paste(store, msg, tmux, name, body):
                 await locks.enter_async_context(ingress_lock(store))
                 if cancelled:
                     raise asyncio.CancelledError()
-                await store.submit(enter, settle_on_cancel=True)
+                await write_notice(store, enter)
             await tmux.paste(name, body, before_body=before_body)
 
     # A cancelled queue worker cannot release custody while a transport
