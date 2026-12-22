@@ -125,3 +125,88 @@ def test_review_requires_final_reply_and_no_outstanding_promise(tmp_path):
         assert not result["settled"]
         assert result["overdue"] == [{"thread_id": tid, "owed_id": oid, "due_at": "2001-01-01T00:00:00Z"}]
     run(tmp_path, body)
+
+
+def test_desk_initial_filing_on_v2_without_evolution(tmp_path):
+    from sessions import VerbError
+    from test_thread_leads import seat
+    from test_thread_record import rpc
+
+    async def body(h):
+        await configure(h)
+        await h.store.submit(lanes)
+        desk = auth(h)
+        tid = (await command(h, "open", caller=desk, title="Release"))["thread_id"]
+        lead = await seat(h)
+        await command(h, "lead.set", tid, caller=desk, stream=lead["stream_id"])
+        before = await command(h, "show", tid, include_context=True)
+        assert before["lead_qualifies"] and before["filing"]["home_lane"] is None
+        request = dict(thread_id=tid, home_lane=LANE, expected_filing=0)
+        with pytest.raises(VerbError, match="thread_evolution_disabled"):
+            await rpc(h, "thread.file", desk, **request)
+        await rpc(h, "setting.set", name="thread.append.v2.enabled", value="on")
+        await rpc(h, "setting.set", name="thread.legacy.cutoff", value="on")
+        with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
+            await rpc(h, "thread.file", lead, **request)
+        with pytest.raises(VerbError, match="thread_evolution_disabled"):
+            await rpc(h, "thread.file", OPERATOR, **request)
+        for change in (dict(home_lane=None), dict(linked_lanes=[SECOND]), dict(goal=GOAL),
+                       dict(expected_filing=False), dict(expected_filing=None)):
+            with pytest.raises(VerbError, match="thread_evolution_disabled"):
+                await rpc(h, "thread.file", desk, **(request | change))
+        with pytest.raises(VerbError, match="thread_filing_invalid"):
+            await rpc(h, "thread.file", desk, **(request | dict(home_lane="wl-missing")))
+        filed = await rpc(h, "thread.file", desk, **request)
+        assert filed["home_lane"] == LANE and not filed["operator_override"]
+        assert filed["sequence"] > 0
+        assert await rpc(h, "thread.file", desk, **request) == filed
+        with pytest.raises(VerbError, match="thread_filing_stale"):
+            await rpc(h, "thread.file", desk, **(request | dict(home_lane=SECOND)))
+        shown = await command(h, "show", tid, include_context=True)
+        item, = (await command(h, "list", include_context=True, overview=True))["threads"]
+        assert shown["filing"] == item["filing"]
+        assert item["filing"]["home_lane"] == LANE and shown["lead"] == before["lead"]
+        for change in (dict(home_lane=SECOND), dict(home_lane=None), dict(linked_lanes=[SECOND]),
+                       dict(goal=GOAL)):
+            with pytest.raises(VerbError, match="thread_evolution_disabled"):
+                await rpc(h, "thread.file", desk, **(request | dict(expected_filing=filed["sequence"]) | change))
+        assert (await command(h, "show", tid, include_context=True))["filing"] == shown["filing"]
+        for setting in ("thread.evolution.writes", "thread.lane.ownership"):
+            assert (await rpc(h, "setting.get", name=setting))["value"] == "off"
+    run(tmp_path, body)
+
+
+def test_desk_initial_filing_requires_open_ordinary_sources(tmp_path):
+    from sessions import VerbError
+    from test_thread_record import rpc
+
+    async def body(h):
+        await configure(h)
+        await h.store.submit(lanes)
+        desk = auth(h)
+        home, direct, parked, standing = [
+            (await command(h, "open", caller=desk, title=title))["thread_id"]
+            for title in ("Home", "Direct", "Parked", "Standing")
+        ]
+        unverified = await opened(h, "Without an origin")
+        await command(h, "park", parked)
+
+        def protect(conn):
+            with conn:
+                conn.execute("""INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical)
+                    VALUES (?,?,1)""", (ASSISTANT, home))
+                conn.execute("""INSERT INTO v2_thread_direct_starts
+                    (thread_id,request_id,operator,intent_digest,launch_json)
+                    VALUES (?,'start','operator:private','digest','{}')""", (direct,))
+
+        await h.store.submit(protect)
+        h.ledger.public_append_standing_checker = lambda conn, identity: identity == standing
+        await rpc(h, "setting.set", name="thread.append.v2.enabled", value="on")
+        for tid, error in ((home, "thread_not_found"), (direct, "thread_public_append_unauthorized"),
+                           (parked, "thread_not_open"), (standing, "thread_public_append_unauthorized"),
+                           (unverified, "thread_public_append_unauthorized"), ([], "thread_id_invalid")):
+            with pytest.raises(VerbError, match=error):
+                await rpc(h, "thread.file", desk, thread_id=tid, home_lane=LANE, expected_filing=0)
+        assert not await h.store.submit(lambda conn: conn.execute(
+            "SELECT 1 FROM v2_thread_events WHERE operation='filed'").fetchone())
+    run(tmp_path, body)
