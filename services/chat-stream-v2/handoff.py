@@ -280,6 +280,7 @@ class Operation:
             or target.get("status") != "open"
             or target.get("session_generation") != successor_generation
         ):
+            self.stage = "successor"
             raise Stop("handoff_successor_closed")
         await self.reserved(target)
         binding = self.receipt.get("authorization", {}).get("account_binding")
@@ -368,10 +369,14 @@ class Operation:
         # Save source references before any effect. An intervening successor
         # close can expire a question before the next reconciliation pass.
         affected = dict(self.receipt.get("affected", {}))
-        for name, values in (await self.references(*self.pair[:2])).items():
+        current = await self.references(*self.pair[:2])
+        for name, values in current.items():
             previous = affected.get(name, [])
             affected[name] = previous + [v for v in values if v not in previous]
-        await self.advance(affected=affected)
+        # Only cards awaiting publication can be replayed. A later interruption
+        # at watch custody must not announce an already completed move again.
+        pending = self.receipt.get("pending_cards", []) + current.get("questions", [])
+        await self.advance(affected=affected, pending_cards=list(dict.fromkeys(pending)))
 
     async def inventory(self):
         owners = {}
@@ -415,8 +420,11 @@ class Operation:
             await self.store.prepare_handoff_watches(*self.pair)
             self.stage = "prompts"
             notify = getattr(self.ctl, "consent_notify", None)
-            count = await notify.transfer_questions_for_handoff(source, target) if notify else 0
-            await self.record_step("prompts", "work_lanes", prompts_moved=r["prompts_moved"] + count)
+            pending = r.get("pending_cards") if self.recovering else None
+            options = {"recover_questions": frozenset(pending)} if pending else {}
+            count = await notify.transfer_questions_for_handoff(source, target, **options) if notify else 0
+            await self.record_step("prompts", "work_lanes", prompts_moved=r["prompts_moved"] + count,
+                                   pending_cards=[])
             self.stage = "work_lanes"
             lanes = await self.store.work_lane_handoff(self.source, self.target)
             await self.record_step(
@@ -432,15 +440,25 @@ class Operation:
             )
             self.stage = "custody"
             owned = await notify.questions_owned_by(*self.pair[2:]) if notify else frozenset()
-            moved = await self.store.handoff_custody_move(*self.pair, owned)
-            await self.record_step(
-                "custody",
-                "source_close",
-                notices_moved=r.get("notices_moved", 0) + moved["notices_moved"],
-                holds_moved=r.get("holds_moved", 0) + moved["holds_moved"],
-                notice_ids=r.get("notice_ids", []) + moved["notice_ids"],
-                hold_ids=r.get("hold_ids", []) + moved["hold_ids"],
-            )
+            prior = self.receipt
+
+            def record_custody(conn, moved):
+                # Once moved, the rows no longer match a source-side retry.
+                # A lost receipt comparison must roll back the moves as well.
+                return advance_conn(
+                    conn, prior, stage="source_close", steps={**prior["steps"], "custody": "done"},
+                    notices_moved=prior.get("notices_moved", 0) + moved["notices_moved"],
+                    holds_moved=prior.get("holds_moved", 0) + moved["holds_moved"],
+                    notice_ids=prior.get("notice_ids", []) + moved["notice_ids"],
+                    hold_ids=prior.get("hold_ids", []) + moved["hold_ids"],
+                )
+
+            if self.durable:
+                moved = await self.store.handoff_custody_move(*self.pair, owned, record=record_custody)
+                self.receipt = moved["receipt"]
+            else:
+                moved = await self.store.handoff_custody_move(*self.pair, owned)
+                await self.record_step("custody", "source_close", **moved)
             self.stage = "source_close"
             if self.durable:
                 owners = await self.inventory()

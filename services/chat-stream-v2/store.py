@@ -8102,11 +8102,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def handoff_custody_move(
         self, source: str, source_generation: str, target: str, target_generation: str,
-        transferred_questions: frozenset[str] = frozenset(),
+        transferred_questions: frozenset[str] = frozenset(), *, record=None,
     ) -> dict[str, Any]:
         """Unclaimed notices and live advisory holds follow a handoff in one transaction."""
         return await self.submit(lambda conn: host_transfer.handoff_custody_move_conn(
-            conn, source, source_generation, target, target_generation, transferred_questions))
+            conn, source, source_generation, target, target_generation, transferred_questions, record=record))
 
     async def lifecycle_authority_carry_on_handoff(
         self, source: str, source_generation: str, successor: str,

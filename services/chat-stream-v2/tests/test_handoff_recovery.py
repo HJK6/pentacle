@@ -122,6 +122,11 @@ def test_interruption_after_committed_stage(monkeypatch, stage):
             await opened("child", parent_stream_id=SOURCE)
             save = handoff.Operation.record_step
             close = sessions._close_locked
+            move = store.handoff_custody_move
+
+            async def after_move(*args, **kwargs):
+                await move(*args, **kwargs)
+                raise asyncio.CancelledError()
 
             async def after_save(op, name, *args, **kwargs):
                 await save(op, name, *args, **kwargs)
@@ -134,6 +139,8 @@ def test_interruption_after_committed_stage(monkeypatch, stage):
 
             with monkeypatch.context() as patch:
                 patch.setattr(handoff.Operation, "record_step", after_save)
+                if stage == "custody":
+                    patch.setattr(store, "handoff_custody_move", after_move)
                 if stage == "source_close":
                     patch.setattr(sessions, "_close_locked", after_close)
                 if stage == "receipt":
@@ -725,7 +732,8 @@ def test_unrelated_actor_cannot_admit_or_resume_handoff(monkeypatch):
     asyncio.run(run())
 
 
-def test_recovery_after_notice_commit_preserves_one_notice_and_hold(monkeypatch):
+@pytest.mark.parametrize("stop", ["before_close", "after_commit", "successor_closed"])
+def test_recovery_after_notice_commit_preserves_one_notice_and_hold(monkeypatch, stop):
     from test_handoff_custody import enqueue, hold_for, notice
 
     async def run():
@@ -733,21 +741,40 @@ def test_recovery_after_notice_commit_preserves_one_notice_and_hold(monkeypatch)
             msg = await request(store, sessions, opened, "self")
             await enqueue(store, "unique", msg["_auth_context"]["session_generation"])
             hold = await hold_for(store, SOURCE)
+            move = store.handoff_custody_move
+
+            async def interrupt_after_commit(*args, **kwargs):
+                moved = await move(*args, **kwargs)
+                assert moved["notice_ids"] == ["unique"] and moved["hold_ids"] == [hold["id"]]
+                raise asyncio.CancelledError()
+
             with monkeypatch.context() as patch:
-                patch.setattr(sessions, "_close_locked", interrupt)
+                if stop == "before_close":
+                    patch.setattr(sessions, "_close_locked", interrupt)
+                else:
+                    patch.setattr(store, "handoff_custody_move", interrupt_after_commit)
                 with pytest.raises(asyncio.CancelledError):
                     await ctl.spawn(msg, HOST)
             prior = await status(ctl)
-            assert prior["notice_ids"] == ["unique"] and prior["hold_ids"] == [hold["id"]]
             committed = await notice(store, "unique")
             assert committed["recipient_stream_id"] == TARGET
+            closed = stop == "successor_closed"
+            if closed:
+                await sessions.close(HOST, "next")
             await ctl.reconcile_spawn_intents()
             final = await status(ctl)
-            assert final["state"] == "complete"
-            assert final["hold_ids"] == prior["hold_ids"] and final["notice_ids"] == prior["notice_ids"]
+            assert final["state"] == ("incomplete" if closed else "complete")
+            assert final["recovery"] == ("manual" if closed else "complete")
+            assert prior.get("notice_ids") == final.get("notice_ids") == ["unique"]
+            assert prior.get("hold_ids") == final.get("hold_ids") == [hold["id"]]
             assert final["notices_moved"] == final["holds_moved"] == 1
             assert await notice(store, "unique") == committed
-            assert tmux.killed == ["source"]
+            if closed:
+                assert final["stage"] == "successor"
+                assert final["error_code"] == "handoff_successor_closed"
+                assert "source" in tmux.live
+            else:
+                assert tmux.killed == ["source"]
 
     asyncio.run(run())
 

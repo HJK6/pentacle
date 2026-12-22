@@ -34,6 +34,14 @@ def test_question_and_timed_wake_follow_two_successive_handoffs(tmp_path, monkey
             assert (await rpc(ask))["type"] == "prompt.ask.ok"
             initial = await notify._db.call("get_agent_question", "q-trip")
             guard = guards.wire_guard(store, notify, ctl)
+            addresses = []
+
+            async def observe_card(frame):
+                card = frame.get("notification") or {}
+                if card.get("notification_id") == initial["notification_id"]:
+                    addresses.append(card["answer_to_stream_id"])
+
+            monkeypatch.setattr(notify, "_broadcast", observe_card)
             # Keep the permitted start identical. An implicit new parent
             # changes the bound action and must still fail guard checks.
             action = spawn_payload(
@@ -68,6 +76,7 @@ def test_question_and_timed_wake_follow_two_successive_handoffs(tmp_path, monkey
                         patch.setattr(guard, "transfer_bindings", fail_transfer)
                         stopped = (await rpc(payload))["handoff"]
                     assert (stopped["stage"], stopped["recovery"]) == ("prompts", "retryable")
+                    assert addresses == [HOST + ":second"]
                     owners = stopped["owners"]
                     assert owners[target]["questions"] == ["q-trip"]
                     assert owners[target]["permissions"] == owners[target]["reminders"] == []
@@ -106,6 +115,7 @@ def test_question_and_timed_wake_follow_two_successive_handoffs(tmp_path, monkey
                 )
                 auth = {"from_stream_id": target, "stream_token": token}
                 prev = name
+            assert addresses == [HOST + ":second", HOST + ":third"]
             (binding,) = await guard.bindings_for("q-trip")
             assert binding[1]["owner_epoch"] == 3
             assert binding[1]["owner_stream_id"] == target
@@ -278,7 +288,7 @@ def test_accepted_late_wake_cannot_disappear(tmp_path, external):
 
 
 @pytest.mark.parametrize("committed", [False, True])
-def test_same_handoff_retry_after_temporary_watch_error(tmp_path, committed):
+def test_same_handoff_retry_after_temporary_watch_error(tmp_path, committed, monkeypatch):
     async def run():
         async with daemon(tmp_path) as (store, _sessions, _ctl, notify, rpc):
             ask = _ask("q-trip-retry", producer=SOURCE)
@@ -298,6 +308,13 @@ def test_same_handoff_retry_after_temporary_watch_error(tmp_path, committed):
                 },
                 now=now,
             )
+            cards = []
+
+            async def observe_card(frame):
+                if frame["type"] == "notification":
+                    cards.append(frame["notification"]["notification_id"])
+
+            monkeypatch.setattr(notify, "_broadcast", observe_card)
             original = store.transfer_watch_custody
 
             async def fail(*args, **kwargs):
@@ -326,6 +343,7 @@ def test_same_handoff_retry_after_temporary_watch_error(tmp_path, committed):
                 "same request did not complete the outstanding wake transfer"
             )
             assert q["producer_stream_id"] == HOST + ":next"
+            assert cards == [q["notification_id"]]
             assert retried["handoff"]["state"] == "complete"
             assert retried["handoff"]["watches_moved"] == 1
 

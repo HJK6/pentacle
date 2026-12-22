@@ -3081,7 +3081,9 @@ class Notify:
         if parts:
             await self._db.call('project_host_transfers', parts)
 
-    async def transfer_questions_for_handoff(self, source: dict, successor: dict) -> int:
+    async def transfer_questions_for_handoff(
+        self, source: dict, successor: dict, *, recover_questions: frozenset[str] = frozenset(),
+    ) -> int:
         """Caller retains the source/successor lifecycle locks through close."""
         await self._await_ready()
         nids = await self._db.call("transfer_open_questions_for_handoff",
@@ -3090,6 +3092,12 @@ class Notify:
         if self.question_guard is not None:
             # The bound action and its release authority follow the same verified transition.
             await self.question_guard.transfer_bindings(source, successor)
+        if recover_questions:
+            # A previous attempt can commit the address before guard transfer.
+            # Rebuild only open cards still held by this exact successor.
+            owned = await self._open_seat_questions(successor["stream_id"], successor["session_generation"])
+            recovered = [q["notification_id"] for q in owned if q["question_id"] in recover_questions]
+            nids = list(dict.fromkeys([*nids, *recovered]))
         for nid in nids:
             await self._broadcast_notification_by_id(nid)
         return len(nids)

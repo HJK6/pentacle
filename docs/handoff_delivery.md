@@ -34,6 +34,11 @@ was admitted. A schedule can already be `fired` while handoff is incomplete.
   reused name or spawn a replacement to settle the receipt. Old incomplete
   receipts without sufficient proof are read-only and may lack these fields.
 
+The receipt saves the moved notice and hold IDs in the same transaction as
+their ownership changes. If the card address commits before the guard moves,
+recovery finishes the guard transfer and refreshes the open card by ID for the
+verified successor. A retry after that step leaves the published card alone.
+
 The daemon logs the original key, stage and reason for a stopped handoff.
 A watch key collision stops the first attempt before question transfer.
 Registration and cancellation keys share one namespace, including cancelled
