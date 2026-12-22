@@ -8,9 +8,11 @@ from _shared.spawn_profiles import SpawnProfileError, catalog, resolve_handoff, 
 
 def test_sonnet5_and_opus_generations_are_spawnable_across_all_efforts() -> None:
     for alias, canonical in (
-        ("sonnet", "claude-sonnet-5-5"), ("sonnet-5.5", "claude-sonnet-5-5"),
+        ("sonnet", "claude-sonnet-5-6"), ("sonnet-5.6", "claude-sonnet-5-6"),
+        ("claude-sonnet-5-6", "claude-sonnet-5-6"), ("sonnet-5.5", "claude-sonnet-5-5"),
         ("claude-sonnet-5-5", "claude-sonnet-5-5"), ("claude-sonnet-5", "claude-sonnet-5"),
-        ("opus-5", "claude-opus-5-5"), ("opus-5.5", "claude-opus-5-5"),
+        ("opus-5", "claude-opus-5-6"), ("opus-5.6", "claude-opus-5-6"),
+        ("claude-opus-5-6", "claude-opus-5-6"), ("opus-5.5", "claude-opus-5-5"),
         ("claude-opus-5-5", "claude-opus-5-5"), ("claude-opus-5", "claude-opus-5"),
     ):
         for effort in ("low", "medium", "high", "xhigh", "max"):
@@ -26,6 +28,28 @@ def test_sonnet5_and_opus_generations_are_spawnable_across_all_efforts() -> None
     # the profile default is unchanged: bare "opus" and no-model both stay opus-4-8
     assert resolve_spawn(provider="claude", model="opus")["model"] == "claude-opus-4-8"
     assert resolve_spawn(provider="claude")["model"] == "claude-opus-4-8"
+
+
+@pytest.mark.parametrize(
+    ("alias", "canonical"),
+    [
+        pytest.param("sonnet", "claude-sonnet-5-6", id="sonnet"),
+        pytest.param("opus-5", "claude-opus-5-6", id="opus-5"),
+        pytest.param("sonnet-5.5", "claude-sonnet-5-5", id="sonnet-5.5"),
+        pytest.param("opus-5.5", "claude-opus-5-5", id="opus-5.5"),
+        pytest.param("claude-sonnet-5-5", "claude-sonnet-5-5", id="claude-sonnet-5-5"),
+        pytest.param("claude-opus-5-5", "claude-opus-5-5", id="claude-opus-5-5"),
+    ],
+)
+def test_shipped_model_alias_resolves(alias: str, canonical: str) -> None:
+    assert resolve_spawn(provider="claude", model=alias)["model"] == canonical
+
+
+def test_shipped_catalog_lists_claude_56() -> None:
+    expected = {"claude-opus-5-6", "claude-sonnet-5-6"}
+    result = catalog()
+    assert expected <= result["models"]["claude"].keys()
+    assert expected <= result["available_models"]["claude"].keys()
 
 
 def test_validate_v2_accepts_alias_and_returns_canonical() -> None:
@@ -476,9 +500,14 @@ def test_opus5_handoff_preserves_full_id_after_alias_moves() -> None:
         source_provider="claude", source_model="claude-opus-5",
         source_effort="high", source_role="worker", model="opus-5",
     )
-    assert overridden.spawn["model"] == "claude-opus-5-5"
+    assert overridden.spawn["model"] == "claude-opus-5-6"
     assert "model" in overridden.changed_fields
     assert "claude-opus-5" not in spawn_profiles.INTENTIONALLY_UNSPAWNABLE["claude"]
+    for model in ("claude-opus-5-5", "claude-sonnet-5-5"):
+        inherited = resolve_handoff(source_provider="claude", source_model=model,
+                                    source_effort="high", source_role="worker")
+        assert inherited.spawn["model"] == model
+        assert inherited.changed_fields == ()
 
 
 def test_available_models_defaults_to_the_full_public_catalog() -> None:
