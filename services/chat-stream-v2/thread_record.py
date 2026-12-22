@@ -69,7 +69,7 @@ def operator(ledger, auth):
     return actor
 
 
-def authorize_subject(conn, ledger, subject, role, auth):
+def authorize_subject(conn, ledger, subject, role, auth, *, history=False):
     """Apply the public audience to both original text and tag metadata."""
     kind, stream, key = subject
     if not stream.startswith("thread:"):
@@ -85,7 +85,7 @@ def authorize_subject(conn, ledger, subject, role, auth):
     if role == "operator":
         operator(ledger, auth)
     registry.require_enabled(conn)
-    composite._sources(conn, ledger, stream.removeprefix("thread:"))
+    composite._sources(conn, ledger, stream.removeprefix("thread:"), history=history)
     return True
 
 

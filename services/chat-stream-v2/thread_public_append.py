@@ -247,14 +247,17 @@ def _source_scope(conn, ledger, identity):
     return sources, missing
 
 
-def ordinary_sources(conn, ledger, identity, *, allow_home=False):
+def ordinary_sources(conn, ledger, identity, *, allow_home=False, history=False):
     """Require an immutable positive origin for every linked thread source."""
     sources, missing = _source_scope(conn, ledger, identity)
     for source, key, opening in missing:
+        from thread_chat import manual_source
         from thread_home import reviewed_open
         from thread_start import proven
         reviewed_home = allow_home and reviewed_open(conn, ledger.composite_stream, source, opening)
-        if not reviewed_home and not proven(conn, ledger, source, key, opening):
+        if (not reviewed_home and not proven(conn, ledger, source, key, opening)
+                and not (len(sources) == 1 and source == identity
+                         and manual_source(conn, ledger.composite_stream, identity, history=history))):
             raise ValueError("thread_public_append_unauthorized")
     return sources
 
@@ -344,12 +347,12 @@ def _definitely_not_started(conn, reservation, receipts, *, composite_route=None
         return False
 
 
-def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False):
+def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False, history=False):
     if not allow_home:
         from thread_home import require_ordinary
 
         require_ordinary(conn, identity)
-    sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home)
+    sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home, history=history)
     if not allow_home:
         require_ordinary(conn, *sources)
     return _nonstanding_sources(conn, sources, is_standing)
@@ -410,6 +413,12 @@ def append_target(conn, ledger, current, auth):
         return None
 
 
+def existing_receipt(conn, identity, key, stream):
+    old = conn.execute("""SELECT subject_stream FROM v2_thread_filing_state
+        WHERE source='plus_change' AND subject_id=?""", (identity,)).fetchone()
+    return tags.receipt_rows(conn, key, stream).fetchone() or (old and tags.receipt_rows(conn, key, old[0]).fetchone())
+
+
 def reserve(conn, ledger, args, auth, *, is_standing=None, dispatch=None):
     """Reserve the immutable target and payload in the caller's transaction."""
     actor = thread_direct.operator(auth)
@@ -459,7 +468,7 @@ def reserve(conn, ledger, args, auth, *, is_standing=None, dispatch=None):
             or boundary.prior_failure_uncertain(conn, lead["stream_id"], lead["generation"])):
         raise ValueError("thread_receiver_pending")
     expected = (identity, actor, lead["stream_id"], lead["generation"], digest)
-    if tags.receipt_rows(conn, key, lead["stream_id"]).fetchone() is not None:
+    if existing_receipt(conn, identity, key, lead["stream_id"]):
         raise ValueError("thread_public_append_request_conflict")
     conn.execute("""INSERT INTO v2_thread_public_appends
         (request_id,thread_id,operator,lead_stream_id,lead_generation,input_digest) VALUES (?,?,?,?,?,?)""", (key, *expected))

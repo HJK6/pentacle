@@ -187,6 +187,34 @@ def _file_completion(conn, row, state):
     return entry
 
 
+def file_interrupted(conn, chat, old):
+    """Preserve A's operator claims as unanswered. This never writes a transport result."""
+    sid, tid = chat["stream_id"], chat["thread_id"]
+    floor = conn.execute("""SELECT position FROM v2_thread_filing_state
+        WHERE source='plus_started' AND subject_stream=? AND subject_id=?""", (sid, tid)).fetchone()
+    rows = tags.history_query(conn, f"""SELECT rowid AS receipt_rowid,* FROM {tags.RECEIPT_TABLE}
+        WHERE to_stream_id=? AND rowid>? AND state='accepted' AND delivery='accepted'
+          AND actor_trusted=1 AND actor_stream_id GLOB 'operator:?*'
+          AND json_valid(meta_json) AND json_extract(meta_json,'$._send_lifecycle[1]')=?
+          AND json_extract(meta_json,'$._send_lifecycle[0]')=? ORDER BY rowid""",
+        (sid, floor[0] if floor else 0, chat["generation"], old["created_at"]), receipt_stream=sid)
+    for row in rows:
+        key = row["request_id"]
+        subject = ("direct_message", sid, key)
+        if (not floor and tags.instant(row["created_at"]) <= tags.instant(chat["created_at"])
+                or tags.live_tags(conn, subject) or thread_composite.route(conn, key)
+                or tags.resolve(conn, *subject) is not None
+                or conn.execute("""SELECT 1 FROM v2_thread_filing_state
+                    WHERE source='reply' AND subject_stream=? AND subject_id=?""", (sid, key)).fetchone()):
+            continue
+        entry = tags.Entry(subject, "direct_message", row["created_at"], "operator", row["display_text"],
+                           {"request_id": key, "receipt_rowid": row["receipt_rowid"]}, "unanswered")
+        tags.add_tags(conn, entry, [("thread", tid)], origin="default")
+        conn.execute("""INSERT INTO v2_thread_filing_state
+            (source,subject_stream,subject_id,happened_at,reply_state) VALUES ('reply',?,?,?,'waiting')""",
+            (sid, key, row["created_at"]))
+
+
 def _file_receipt(conn, row, start, front_desk, snapshot, ledger):
     stream, identity = row["to_stream_id"], row["request_id"]
     composite = thread_composite.route(conn, identity)

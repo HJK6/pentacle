@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 
+from store_assistant_binding import _seat_conn
 from store_lifecycle_authority import front_desk_spec
 from store_work_lanes import _validate_chat_pointer_conn
 import thread_direct
@@ -41,6 +42,90 @@ def visible_seat(conn, parent, binding):
     return (not thread_direct.membership(conn, sid)
             and not thread_leads.handoff_in_flight(conn, sid, generation)
             and thread_leads.seat_active(conn, sid, generation))
+
+
+def _plus(conn, identity):
+    # Plus is the operator's atomic open + initial lead, never a desk registration.
+    return conn.execute("""SELECT c.*, o.sequence, o.created_at FROM v2_thread_chats c
+        JOIN v2_thread_events o ON o.thread_id=c.thread_id AND o.operation='opened'
+        JOIN v2_thread_events a ON a.thread_id=c.thread_id AND a.sequence=o.sequence+1
+        JOIN v2_thread_lead_events l ON l.sequence=a.sequence
+        WHERE c.thread_id=? AND c.spawn_key GLOB 'thread-chat-*' AND length(c.spawn_key)=76
+          AND substr(c.spawn_key,13) NOT GLOB '*[^a-f0-9]*'
+          AND o.actor GLOB 'operator:?*' AND o.actor_generation IS NULL
+          AND a.operation='lead_set' AND a.actor=o.actor AND a.actor_generation IS NULL
+          AND l.previous_stream_id IS NULL AND l.previous_generation IS NULL
+          AND l.lead_stream_id=c.stream_id AND l.lead_generation=c.generation""", (identity,)).fetchone()
+
+
+def _closed(conn, chat):
+    from store import DEATH_EVIDENCE
+    old = _seat_conn(conn, chat["stream_id"])
+    if old is None and tags.archived_event_table(conn) and conn.execute(
+            "SELECT 1 FROM receipt_archive.sqlite_schema WHERE name='sessions'").fetchone():
+        # Retention moves the closed session but leaves the generation index on the writer.
+        old = conn.execute("""SELECT s.*,g.generation AS session_generation
+            FROM receipt_archive.sessions s JOIN main.v2_session_generations g USING(host,session_name)
+            WHERE g.host=? AND g.session_name=?""", chat["stream_id"].split(":", 1)).fetchone()
+    if (not old or old["session_generation"] != chat["generation"] or old["status"] != "closed"
+            or not old["closed_at"] or old["visibility"] not in {"default", "visible"}):
+        return
+    history = conn.execute("""SELECT death_evidence FROM v2_session_generation_history
+        WHERE host=? AND session_name=? AND generation=?""", (*chat["stream_id"].split(":", 1), chat["generation"])).fetchone()
+    if (old["presumed_dead_fired_at"] == old["closed_at"] == old["dead_open_closed_at"]
+            or history and history[0] in DEATH_EVIDENCE):
+        return old
+
+
+def _live_lead(conn, parent, identity, binding):
+    row = _seat_conn(conn, binding["stream_id"])
+    return (row and row["provider"] in {"claude", "codex"} and row["pane_status"] == "pane_alive"
+            and not row["offline_since_ts"] and not row["presumed_dead_at"]
+            and _visible_lead(conn, parent, identity, binding))
+
+
+def record_manual_change(conn, item, previous):
+    """Only the authenticated desk writer can witness the order of death and assignment."""
+    tid, lead = item["thread_id"], item["lead"]
+    chat = _plus(conn, tid)
+    if (not chat or previous != dict(stream_id=chat["stream_id"], generation=chat["generation"])
+            or not lead or lead["stream_id"] == previous["stream_id"] or not _live_lead(conn, item["stream_id"], tid, lead)
+            or not (old := _closed(conn, chat))):
+        return
+    assignment = thread_leads.current_assignment(conn, tid)
+    if not assignment:
+        return
+    conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state
+        (source,subject_stream,subject_id,position,happened_at) VALUES ('plus_change',?,?,?,?)""",
+        (chat["stream_id"], tid, assignment["assignment_sequence"], old["closed_at"]))
+    from thread_filing import file_interrupted
+    file_interrupted(conn, chat, old)
+
+
+def manual_source(conn, parent, identity, *, history=False):
+    chat = _plus(conn, identity)
+    if not chat or thread_direct.membership(conn, chat["stream_id"]):
+        return False
+    proof = conn.execute("""SELECT f.position,f.happened_at,l.lead_stream_id,l.lead_generation
+        FROM v2_thread_filing_state f JOIN v2_thread_lead_events l ON l.sequence=f.position
+        JOIN v2_thread_events e ON e.sequence=l.sequence AND e.thread_id=f.subject_id
+        WHERE f.source='plus_change' AND f.subject_stream=? AND f.subject_id=?
+          AND e.operation='lead_set' AND e.actor_generation IS NOT NULL
+          AND l.previous_stream_id=f.subject_stream AND l.previous_generation=?""",
+        (chat["stream_id"], identity, chat["generation"])).fetchone()
+    if history or not proof:
+        return bool(proof)
+    # Retention keeps the generation index. A returned pane or reused name invalidates the grant.
+    closed = conn.execute("""SELECT 1 FROM v2_session_generations g
+        JOIN v2_session_generation_history h USING(host,session_name,generation)
+        LEFT JOIN sessions s USING(host,session_name)
+        WHERE g.host=? AND g.session_name=? AND g.generation=? AND h.closed_at IS NOT NULL
+          AND (s.host IS NULL OR (s.status='closed' AND s.closed_at=? AND s.visibility IN ('default','visible')))""",
+        (*chat["stream_id"].split(":", 1), chat["generation"], proof["happened_at"])).fetchone()
+    lead = dict(stream_id=proof["lead_stream_id"], generation=proof["lead_generation"])
+    return (closed
+            and thread_leads.current_assignment(conn, identity) == dict(lead, assignment_sequence=proof["position"])
+            and _live_lead(conn, parent, identity, lead))
 
 
 def register_existing(conn, item, binding):
@@ -179,6 +264,8 @@ async def spawn(ledger, args, auth):
                 registry.request(conn, parent, "thread.lead.set", {"thread_id": identity, "stream": sid},
                                  actor, None, front_desk=front_desk_spec(ledger.composite))
                 conn.execute("INSERT INTO v2_thread_chats VALUES (?,?,?,?)", (identity, token, sid, generation))
+                conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,subject_id,position)
+                    VALUES ('plus_started',?,?,?)""", (sid, identity, tags.send_receipt_high_water(conn)))
             if not thread_leads.lead_may_read(conn, sid, generation, identity):
                 raise ValueError("thread_spawn_unavailable")
             return {"thread_id": identity, "chat": {"stream_id": sid, "generation": generation}}

@@ -1,0 +1,244 @@
+"""A desk decision, following confirmed death, may reopen only the ordinary thread composer."""
+import asyncio
+import json
+
+import pytest
+
+import test_send_semantics
+import thread_tags as tags
+import thread_organization
+from store import Store
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+from test_thread_direct import close_lead
+from test_thread_overlap import restart
+from test_thread_record import rpc
+from test_thread_registry import command
+from test_thread_spawn import (SPAWN, SpawnCtl, _native_machine, _TokenTmux, choice, clients, enable,
+                               install_transcript, native_event, operator, prepare)
+from test_thread_work_notice import drain, notices
+from thread_reply_duty import return_due
+
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+
+
+class Pane(_TokenTmux):
+    async def capture(self, name):
+        return "❯\n⏵⏵ bypass permissions"
+
+
+def seat(h, stream):
+    return dict(token_verified=True, stream_id=stream, session_generation=h.gen[stream])
+
+
+async def show(client, tid, legacy=False):
+    extra = {} if legacy else {"append_protocol": "composite_v2"}
+    return await client.rpc("thread_ledger.thread.show", thread_id=tid, include_context=True, **extra)
+
+
+async def die(h, pane, old):
+    host, name = old["stream_id"].split(":")
+    await pane.kill_session(name)
+    stamp = tags.timestamp()
+    assert await h.sessions.mark_reconciled_dead(host, name, expected_generation=old["generation"],
+                                                 presumed_dead_at=stamp, closed_at=stamp)
+    await h.sessions.refresh()
+
+
+async def assert_closed(client, tid):
+    row = await show(client, tid)
+    assert not row.get("append_target") and row.get("append_protocol") != "composite_v2", row
+    result = await client.rpc("thread_ledger.thread.append.v2", thread_id=tid, request_id="blocked", input="No")
+    assert result.get("error_code") == "thread_public_append_unauthorized", result
+
+
+async def legacy_send(h, client, tid, old, lead, filing, args):
+    sid = old["stream_id"]
+    stale = await client.rpc("thread_ledger.thread.append.v1", **args, expected_lead=old)
+    assert stale.get("error_code") == "thread_public_append_stale_lead", stale
+    saved = await client.rpc("thread_ledger.thread.append.v1", **args, expected_lead=lead)
+    assert "error_code" not in saved, saved
+    for _ in range(2):
+        await filing.tick()
+    assert h.inputs_at(SEAT_B) == 1 and h.inputs_at(sid) == 1
+    await native_event(h, SEAT_B, "Legacy answer", "assistant", "legacy-final")
+    await filing.tick()
+    page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+    assert sum(r.get("text") == "Legacy answer" for r in page["entries"]) == 1, page
+
+
+async def send_and_answer(h, client, tid, lead, filing, args):
+    """Save on the operator socket, drain by reference and answer as the assigned generation."""
+    saved = await client.rpc("thread_ledger.thread.append.v2", **args)
+    assert saved.get("state") == "saved", saved
+    assert (await client.rpc("thread_ledger.thread.append.v2", **args))["dispatch_id"] == saved["dispatch_id"]
+    for _ in range(2):
+        await return_due(h.composite)
+        await drain(h)
+    notice, = await notices(h)
+    assert notice["recipient_stream_id"] == SEAT_B and h.inputs_at(SEAT_B) == 1
+    assert json.loads(notice["metadata"])["root_generation"] == lead["generation"]
+    sequence = int(notice["body"].split("thread read ")[1].split()[3])
+    ref = dict(thread_id=tid, original_request_id="followup", assignment_sequence=sequence)
+    reader = seat(h, SEAT_B)
+    read = await rpc(h, "thread.read.v2", reader, request_id="read", **ref)
+    assert read["input"] == args["input"] and read["dispatch_id"] == saved["dispatch_id"]
+    answer = await rpc(h, "thread.answer.v2", reader, request_id="answer", **ref,
+                       dispatch_id=read["dispatch_id"], state="final", message="Second response")
+    assert answer["state"] == "answered"
+    await filing.tick()
+    history = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+    assert sum(r.get("text") == "Second response" for r in history["entries"]) == 1, history
+    assert sum(r.get("text") == "Next question" for r in history["entries"]) == 1
+    return history
+
+
+@pytest.mark.parametrize("case", [
+    "confirmed", "live", "unknown", "closed", "operator", "before", "claimed", "landed",
+    "revived", "lost-b", "stale-b", "detached", "late", "offline-b", "other-origin",
+    "archive", "archived-first", "legacy", "old-key",
+])
+def test_manual_plus(tmp_path, monkeypatch, case):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "manual.db")))
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        pane = Pane()
+        monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=pane,
+                                                         machine=_native_machine(tmp_path)))
+        async with clients(h, tmp_path) as (_, (_, phone)), operator(h, phone) as client:
+            await enable(h)
+            first = await client.rpc(SPAWN, request_id="plus", **choice())
+            tid, old = first["thread_id"], first["chat"]
+            sid = old["stream_id"]
+            assert (await show(client, tid))["chat"] == old
+            install_transcript(h, monkeypatch)
+
+            async def send(key):
+                return await client.rpc("send", to_stream_id=sid, request_id=key, optimistic_id=key, text=key)
+
+            assert (await send("first"))["submission_confirmed"]
+            await native_event(h, sid, "First response", "assistant", "response")
+            await filing.tick()
+            if case == "landed":
+                assert (await send("unanswered"))["submission_confirmed"]
+            if case in {"claimed", "late"}:
+                submitted, resume = asyncio.Event(), asyncio.Event()
+                original = h.comms._submit_send_plan
+
+                async def pause(plan, **kw):
+                    submitted.set()
+                    await asyncio.wait_for(resume.wait(), 5)
+                    return await original(plan, **kw)
+
+                monkeypatch.setattr(h.comms, "_submit_send_plan", pause)
+                send_task = asyncio.create_task(send("unanswered"))
+                await asyncio.wait_for(submitted.wait(), 5)
+                claim = await h.store.get_send_receipt(sid, "unanswered")
+                assert claim["state"] == "accepted" and not claim["submission_confirmed"]
+
+            desk = seat(h, SEAT_A)
+            if case == "unknown":
+                await h.store.update_session(*sid.split(":"), pane_status="pane_dead")
+            elif case == "closed":
+                await close_lead(h, old)
+            elif case not in {"live", "before"}:
+                await die(h, pane, old)
+            if case in {"claimed", "late"}:
+                paste = h.tmux.paste
+
+                async def missing(name, text, **kwargs):
+                    if name == sid.split(":")[1]:
+                        raise OSError("pane gone")
+                    await paste(name, text, **kwargs)
+
+                monkeypatch.setattr(h.tmux, "paste", missing)
+                if case == "claimed":
+                    resume.set()
+                    outcome = await send_task
+                    assert not outcome["submission_confirmed"] and h.inputs_at(sid) == 1
+                    assert outcome["receipt_id"] == claim["receipt_id"]
+            async def archive():
+                from retention import RetentionJob, Schema, ensure_archive
+                await ledger.write(lambda c: ensure_archive(c.history_archive_path, Schema(c)))
+                assert (await RetentionJob(h.store).run_pass()).sessions_moved >= 1
+                assert await h.store.fetch_session(*sid.split(":")) is None
+
+            if case == "archived-first":
+                await archive()
+            if case == "other-origin":
+                def change_origin(conn):
+                    with conn:
+                        conn.execute("UPDATE v2_thread_chats SET spawn_key='desk-chat-'||thread_id")
+                await h.store.submit(change_origin)
+            options = {} if case == "operator" else {"caller": desk}
+            result = await command(h, "lead.set", tid, stream=SEAT_B, **options)
+            lead = {"stream_id": SEAT_B, "generation": h.gen[SEAT_B]}
+            assert result["lead"] == lead
+            if case == "late":
+                resume.set()
+                outcome = await send_task
+                assert not outcome["submission_confirmed"] and outcome["receipt_id"] == claim["receipt_id"]
+            if case == "before":
+                await die(h, pane, old)
+            if case in {"before", "unknown", "live", "operator", "closed", "other-origin"}:
+                await assert_closed(client, tid)
+                return
+            ledger, filing = await restart(h, ledger)
+            h.composite.thread_ledger = ledger
+            h.server.handlers.update(ledger.wire_handlers())
+            await filing.tick()
+            page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+            assert {"first", "First response"} <= {row["opening_words"] for row in page["entries"]}
+            if case in {"landed", "claimed", "late"}:
+                unmatched = [r for r in page["entries"] if r["subject_id"] == "unanswered"]
+                assert len(unmatched) == 1 and unmatched[0]["subject_stream"] == sid, unmatched
+                if case != "landed":
+                    assert unmatched[0]["detail"] == "unanswered"
+                    receipt = await h.store.get_send_receipt(sid, "unanswered")
+                    assert receipt["receipt_id"] == claim["receipt_id"] and not receipt["submission_confirmed"]
+                assert await h.store.read_feature(lambda c: tid in thread_organization.unanswered(
+                    c, ledger.composite_stream, "operator:fixture"))
+            if case == "archive":
+                await archive()
+            current = await show(client, tid)
+            assert current.get("lead") == lead and "chat" not in current, current
+            assert current["append_protocol"] == "composite_v2" and current["append_target"] is None
+            assert (await show(client, tid, legacy=True))["append_target"] == lead
+            args = dict(thread_id=tid, request_id="followup", input="Next question")
+            if case == "old-key":
+                prior = dict(thread_id=tid, request_id="first", input="first")
+                for verb, options in (("v2", {}), ("v1", {"expected_lead": lead})):
+                    replay = await client.rpc("thread_ledger.thread.append." + verb, **prior, **options)
+                    assert replay.get("error_code") == "thread_public_append_request_conflict", replay
+                assert h.inputs_at(SEAT_B) == 0
+                return
+            if case == "legacy":
+                return await legacy_send(h, client, tid, old, lead, filing, args)
+            history = await send_and_answer(h, client, tid, lead, filing, args)
+            assert pane.created == 1 and h.inputs_at(sid) == (2 if case == "landed" else 1)
+            if case in {"claimed", "late", "landed"}:
+                assert sum(r["subject_id"] == "unanswered" for r in history["entries"]) == 1
+                assert await h.store.read_feature(lambda c: tid in thread_organization.unanswered(
+                    c, ledger.composite_stream, "operator:fixture"))
+            if case == "revived":
+                monkeypatch.setattr(h.sessions.tmux, "session_state", lambda name: "alive", raising=False)
+                restored = await h.sessions.restore_reconciled(*sid.split(":"))
+                assert restored["restored"]
+            elif case in {"lost-b", "stale-b"}:
+                await close_lead(h, lead)
+                if case == "stale-b":
+                    new = await h.sessions.open(*SEAT_B.split(":"), provider="claude", pane_status="pane_alive")
+                    assert new["session_generation"] != lead["generation"]
+            elif case == "detached":
+                await command(h, "lead.clear", tid, caller=desk)
+            elif case == "offline-b":
+                await h.store.update_session(*SEAT_B.split(":"), pane_status="pane_dead")
+            else:
+                return
+            await assert_closed(client, tid)
+            history = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+            assert sum(r.get("text") == "Second response" for r in history["entries"]) == 1, history
+            assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
