@@ -69,7 +69,7 @@ def config(tmp_path):
             "self_person": "owner", "cosmo_url": "https://household.example.invalid",
             "cosmo_token_file": str(tmp_path / "cosmo.token"), "host_id": "fixture-host",
             "seat_cwd": str(tmp_path), "composite_stream_id": "fixture-chat:assistant",
-            "operator_request_ref": "message:fixture-request",
+            "operator_request_ref": "message:fixture-request", "home_thread_id": "thr-" + "a"*32,
             "ws_url": "ws://127.0.0.1:7799", "agent_orch": ["agent-orch"]}
 
 
@@ -279,6 +279,9 @@ def test_wrapper_resolves_fresh_binding_and_only_passes_token_path(config, monke
     with sqlite3.connect(config["sessions_db"]) as db:
         db.execute("CREATE TABLE v2_assistant_direct_binding (name TEXT, stream_id TEXT, generation TEXT, revision INTEGER)")
         db.execute("INSERT INTO v2_assistant_direct_binding VALUES ('assistant','fixture-host:desk-a','generation-1',1)")
+        db.execute("CREATE TABLE v2_assistant_home_threads (stream_id TEXT, thread_id TEXT, canonical INTEGER)")
+        db.execute("INSERT INTO v2_assistant_home_threads VALUES (?,?,1)",
+                   (config["composite_stream_id"], config["home_thread_id"]))
     for stream in ("fixture-host:desk-a", "fixture-host:desk-b"):
         path = tmp_path / ".pentacle-stream-tokens" / (tool.digest(stream)[:24]+".token")
         path.parent.mkdir(exist_ok=True); path.write_text("synthetic-secret"); path.chmod(0o600)
@@ -298,6 +301,9 @@ def test_wrapper_resolves_fresh_binding_and_only_passes_token_path(config, monke
         db.execute("UPDATE v2_assistant_direct_binding SET stream_id='fixture-host:desk-b'")
     wrapper.publish("household-due:"+DAY, "Body")
     assert len(calls) == 4
+    for command, _ in calls[1::2]:
+        assert command.count("--tag") == 1 and "--none-reason" not in command
+        assert command[command.index("--tag")+1] == "thread:" + config["home_thread_id"]
     assert calls[1][1]["env"]["AGENT_ORCH_STREAM_ID"] == "fixture-host:desk-a"
     assert calls[3][1]["env"]["AGENT_ORCH_STREAM_ID"] == "fixture-host:desk-b"
     assert "--response-state" in calls[1][0] and "final" in calls[1][0]
@@ -427,3 +433,19 @@ def test_missing_committed_ledger_keeps_same_alert_unacknowledged(config, monkey
     assert next(iter(alerts.values()))["receipt"] is None
     assert len(reads) == 2 and len(attempts) == 2
     assert attempts[0] == attempts[1]
+
+
+def test_manual_receipt_suppresses_pending_retry_without_affecting_next_day(config):
+    sink = Sink()
+    sink.fail_publish = True
+    assert invoke(config, population([row()]), sink)["status"] == "failed"
+    frozen = state(config)
+    record = frozen["days"][DAY]
+    assert record["status"] == "pending"
+    record.update(status="delivered", receipt={"delivery": "manual", "event_id": 1234})
+    tool.atomic_json(Path(config["state_root"]) / "delivery.json", frozen)
+    sink.fail_publish = False
+    assert invoke(config, population([row()]), sink)["status"] == "delivered"
+    assert len(sink.publish_attempts) == 1 and state(config)["days"][DAY] == record
+    assert invoke(config, population([row()]), sink, at="2026-11-13T08:00:00-06:00")["status"] == "delivered"
+    assert list(sink.published) == ["household-due:2026-11-13"]

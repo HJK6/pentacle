@@ -19,6 +19,7 @@ The config must be an owned regular file with mode `0600`; state directories use
   "cosmo_token_file": "/private/config/household.token",
   "self_person": "owner",
   "composite_stream_id": "home:assistant",
+  "home_thread_id": "thr-0123456789abcdef0123456789abcdef",
   "operator_request_ref": "message:operator-request-id",
   "host_id": "home",
   "seat_cwd": "/private/agent-workspace",
@@ -30,7 +31,7 @@ The config must be an owned regular file with mode `0600`; state directories use
 }
 ```
 
-The FD installs this reminder job under its existing local account. It reads only
+The FD installs this reminder job under its existing local account. For binding discovery it reads
 `stream_id`, `generation`, `revision` from `v2_assistant_direct_binding` at the
 configured `name`, using SQLite URI `mode=ro`, `query_only=ON` and a one-second
 connection timeout. This is an untrusted discovery hint. The existing protected
@@ -45,6 +46,13 @@ identities/tokens are cleared, and an empty `AGENT_ORCH_TOKEN` suppresses operat
 credential loading. No operator authority, credential minting/copying, worker
 borrowing or generic identity selection is used. This path is specific to this
 FD-installed reminder job.
+
+Set `home_thread_id` in the private config to the raw ID of the composite's
+canonical home. Before each reminder the job checks that ID against the sole
+canonical row in `v2_assistant_home_threads` for `composite_stream_id`, using
+the same read-only connection settings. A missing, malformed, or stale value
+stops publication. The CLI receives one `--tag thread:<home_thread_id>`.
+The daemon still enforces the current destination and posting permissions.
 
 Set `operator_request_ref` to the existing operator dispatch or message that
 authorized these reminders. The job refuses missing or malformed values before
@@ -92,8 +100,11 @@ and conversation history on that morning; rehearsal proves no live operator send
 An exclusive nonblocking file lock protects `delivery.json`. The pending body,
 SHA256 and `household-due:YYYY-MM-DD` request key are atomically saved and fsynced
 before publication. Retries use that exact body/key, including after an ambiguous
-RPC result or FD handoff. Only `assistant.publish.ok` marks a production day
-delivered. Existing daemon dedup also prevents duplicate pushes on replay.
+RPC result or FD handoff. The automatic sender marks a day delivered only
+on `assistant.publish.ok`. If the desk delivered the reminder by hand, verify the
+final event, home, request reference and date before enabling retries. Under
+the same lock, preserve the frozen record and atomically set that pending day
+to `delivered` with a manual receipt containing the verified event ID. Existing daemon dedup also prevents duplicate pushes on replay.
 
 A complete empty read closes the day as `empty`; later additions wait until the
 next morning. Open overdue items repeat once on later days. Failed/malformed
