@@ -1,5 +1,7 @@
 """Thread direction on an authorized, disposable primary assistant history."""
 import json
+import hashlib
+import sqlite3
 from unittest.mock import AsyncMock
 
 import pytest
@@ -34,6 +36,88 @@ async def history(client, **fields):
 def direction(events):
     return {e["message_id"]: e["raw"]["thread_origin"] for e in events
             if "thread_origin" in (e.get("raw") or {})}
+
+
+async def assert_ordinary_audience(h, client, phone, credential, first, other, published, expected):
+    """A corrupt destination tag cannot disclose direct or protected membership."""
+    def retag(conn, identity):
+        conn.execute("UPDATE v2_thread_tags SET target_id=? WHERE target_kind='thread' "
+                     "AND subject_kind='operator_message' AND subject_stream=? AND subject_id='classified' "
+                     "AND retired_at IS NULL", (identity, COMPOSITE_CHAT))
+
+    def private(conn):
+        with conn:
+            conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?,?,?,?,?)",
+                         (other, "synthetic-private", "operator:" + credential, "fixture", "{}"))
+            retag(conn, other)
+    await h.store.submit(private)
+    async with operator(h, phone) as secondary:
+        redacted = await secondary.rpc("thread_ledger.thread.show", thread_id=other)
+        assert redacted.get("title") == "Private thread", redacted
+        assert "filing" not in redacted
+        base = await history(secondary)
+        tagged = await history(secondary, include_thread_origins=True)
+        assert direction(tagged) == {published: expected[published]}
+        assert origins.strip_origins(tagged) == base
+    assert direction(await history(client, include_thread_origins=True)) == {published: expected[published]}
+
+    # Scope the other registered device to a different stream; flags cannot grant
+    # primary history on top of this ordinary authorization error.
+    _, foreign_envelope = h.server.operator_credential_registry.issue(
+        "pentacle-mobile", scope={"stream": SEAT_A})
+    async with operator(h, foreign_envelope) as restricted:
+        base = await restricted.rpc("request_stream_events", stream_id=COMPOSITE_CHAT)
+        tagged = await restricted.rpc("request_stream_events", stream_id=COMPOSITE_CHAT,
+                                      include_thread_origins=True)
+        assert base.get("error_code") and tagged.get("error_code") == base["error_code"]
+        assert "events" not in base and "events" not in tagged
+
+    def protected(conn):
+        with conn:
+            conn.execute("DELETE FROM v2_thread_direct_starts WHERE thread_id=?", (other,))
+            conn.execute("INSERT INTO v2_assistant_home_threads(stream_id,thread_id,canonical,used) "
+                         "VALUES (?,?,0,0)", (COMPOSITE_CHAT, other))
+    await h.store.submit(protected)
+    assert direction(await history(client, include_thread_origins=True)) == {published: expected[published]}
+
+    def restore(conn):
+        with conn:
+            conn.execute("DELETE FROM v2_assistant_home_threads WHERE thread_id=?", (other,))
+            retag(conn, first)
+    await h.store.submit(restore)
+    assert direction(await history(client, include_thread_origins=True)) == expected
+
+
+async def assert_optional_failure(h, client, publication, expected, monkeypatch):
+    """Malformed and missing optional sources keep the original wire page usable."""
+    def damage(conn):
+        key = publication["publication_key"]
+        prior = conn.execute("SELECT canonical_payload_json,payload_digest FROM v2_assistant_composite_publications "
+                             "WHERE publication_key=?", (key,)).fetchone()
+        # The digest matches the malformed stored JSON, so decoding is actually exercised.
+        bad = "{"
+        with conn:
+            conn.execute("UPDATE v2_assistant_composite_publications SET canonical_payload_json=?,payload_digest=? "
+                         "WHERE publication_key=?", (bad, hashlib.sha256(bad.encode()).hexdigest(), key))
+        return tuple(prior)
+    prior = await h.store.submit(damage)
+    try:
+        base = await history(client)
+        tagged = await history(client, include_thread_origins=True)
+        assert direction(tagged) == {"classified": expected["classified"]}
+        assert origins.strip_origins(tagged) == base
+    finally:
+        def restore(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_publications SET canonical_payload_json=?,payload_digest=? "
+                             "WHERE publication_key=?", (*prior, publication["publication_key"]))
+        await h.store.submit(restore)
+
+    def unavailable(*_):
+        raise sqlite3.OperationalError("synthetic optional source unavailable")
+    with monkeypatch.context() as patch:
+        patch.setattr(origins, "_annotate", unavailable)
+        assert await history(client, include_thread_origins=True) == await history(client)
 
 
 def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
@@ -94,7 +178,10 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                 assert len(tagged) == len(base)
                 assert [{**e, "raw": {k: v for k, v in e["raw"].items() if k != "thread_origin"}}
                         for e in tagged] == base
-                assert direction(await history(client, include_thread_origins=True, chunk_limit=1)) == expected
+                chunked = await history(client, include_thread_origins=True, chunk_limit=1)
+                assert chunked == tagged
+                assert await history(client, include_thread_origins=True,
+                                     before_daemon_seq=chunked[-1]["daemon_seq"]) == tagged[:-1]
                 assert direction(await history(client, include_thread_origins="true")) == {}
                 assert direction(await history(client, include_thread_origins=True, limit=1)) == {}
                 assert all(not direction([call.args[0]["event"]]) for call in h.composite.broadcast.await_args_list
@@ -104,6 +191,16 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                     "pentacle-mobile", scope={"stream": COMPOSITE_CHAT})
                 async with operator(h, scope) as scoped:
                     assert direction(await history(scoped, include_thread_origins=True)) == {}
+                async with seat(h, SEAT_B) as unauthorized:
+                    before = await unauthorized("request_stream_events", stream_id=COMPOSITE_CHAT)
+                    after = await unauthorized("request_stream_events", stream_id=COMPOSITE_CHAT,
+                                               include_thread_origins=True)
+                    assert before["type"] == after["type"] in {"request_stream_events.ok", "request_stream_events.error"}
+                    assert before.get("error_code") == after.get("error_code")
+                    assert origins.strip_origins(after.get("events", [])) == before.get("events", [])
+                    assert direction(after.get("events", [])) == {}
+                await assert_optional_failure(h, client, publication, expected, monkeypatch)
+                await assert_ordinary_audience(h, client, phone, credential, first, other, pub, expected)
 
                 # Altered packet identities and an invented field cannot establish a direction.
                 def changed_events(conn):
