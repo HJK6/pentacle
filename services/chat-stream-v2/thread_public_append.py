@@ -213,8 +213,8 @@ def record_public_open(conn, stream, identity, actor, generation):
                  (identity, stream, actor, generation, row[0]["sequence"]))
 
 
-def ordinary_sources(conn, ledger, identity, *, allow_home=False):
-    """Require an immutable positive origin for every linked thread source."""
+def _source_scope(conn, ledger, identity):
+    """Check the entire audience and any recorded origins. Missing origins need separate proof for sends."""
     if ledger.composite is None or not ledger.composite_stream:
         raise ValueError("thread_public_append_audience_unavailable")
     try:
@@ -224,6 +224,7 @@ def ordinary_sources(conn, ledger, identity, *, allow_home=False):
         raise ValueError("thread_public_append_audience_unavailable") from exc
     if not sources or sources[0] != canonical or identity not in sources:
         raise ValueError("thread_public_append_audience_unavailable")
+    missing = []
     for source in sources:
         row = conn.execute("SELECT stream_id,request_id FROM v2_threads WHERE thread_id=?", (source,)).fetchone()
         openings = conn.execute("""SELECT sequence,actor,actor_generation FROM v2_thread_events
@@ -233,11 +234,7 @@ def ordinary_sources(conn, ledger, identity, *, allow_home=False):
                 or thread_direct.audience(conn, source) is not None):
             raise ValueError("thread_public_append_unauthorized")
         if origin is None:
-            from thread_home import reviewed_open
-            from thread_start import proven
-            reviewed_home = allow_home and reviewed_open(conn, ledger.composite_stream, source, openings[0])
-            if not reviewed_home and not proven(conn, ledger, source, row["request_id"], openings[0]):
-                raise ValueError("thread_public_append_unauthorized")
+            missing.append((source, row["request_id"], openings[0]))
         elif (not origin["actor"] or not origin["actor_generation"]
               or (origin["stream_id"], origin["actor"], origin["actor_generation"], origin["opening_sequence"])
               != (row["stream_id"], openings[0]["actor"], openings[0]["actor_generation"], openings[0]["sequence"])):
@@ -247,6 +244,18 @@ def ordinary_sources(conn, ledger, identity, *, allow_home=False):
             stream = tag[0]
             if stream and (thread_direct.reserved_name(stream) or thread_direct.membership(conn, stream) is not None):
                 raise ValueError("thread_public_append_unauthorized")
+    return sources, missing
+
+
+def ordinary_sources(conn, ledger, identity, *, allow_home=False):
+    """Require an immutable positive origin for every linked thread source."""
+    sources, missing = _source_scope(conn, ledger, identity)
+    for source, key, opening in missing:
+        from thread_home import reviewed_open
+        from thread_start import proven
+        reviewed_home = allow_home and reviewed_open(conn, ledger.composite_stream, source, opening)
+        if not reviewed_home and not proven(conn, ledger, source, key, opening):
+            raise ValueError("thread_public_append_unauthorized")
     return sources
 
 
@@ -343,6 +352,20 @@ def _public_sources(conn, ledger, identity, is_standing, *, allow_home=False):
     sources = ordinary_sources(conn, ledger, identity, allow_home=allow_home)
     if not allow_home:
         require_ordinary(conn, *sources)
+    return _nonstanding_sources(conn, sources, is_standing)
+
+
+def desk_cleanup_sources(conn, ledger, identity):
+    """An authenticated lifecycle decision grants no right to send to the thread."""
+    from thread_home import require_ordinary
+
+    require_ordinary(conn, identity)
+    sources, _ = _source_scope(conn, ledger, identity)
+    require_ordinary(conn, *sources)
+    return _nonstanding_sources(conn, sources, getattr(ledger, "public_append_standing_checker", None))
+
+
+def _nonstanding_sources(conn, sources, is_standing):
     if is_standing is not None:
         for source in sources:
             try:

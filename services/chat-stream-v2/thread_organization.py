@@ -265,7 +265,7 @@ def file_thread(conn, ledger, args, actor, generation, *, role):
 def _operator_reference(conn, ledger, reference):
     """The caller supplies an ID, never the message, author or its ownership."""
     import assistant_owed
-    import thread_composite
+    import thread_public_append
 
     stream = ledger.composite_stream
     if assistant_owed.operator_route(conn, stream, reference):
@@ -281,13 +281,13 @@ def _operator_reference(conn, ledger, reference):
                        (stream, origin)).fetchone()
     if not row or row["state"] != "open":
         return False
-    thread_composite._sources(conn, ledger, origin)
+    thread_public_append.desk_cleanup_sources(conn, ledger, origin)
     return True
 
 
 def desk_cleanup(conn, ledger, action, args, role, actor, generation):
     """Authorize just the current desk, in the same transaction as the state event."""
-    import thread_composite
+    import thread_public_append
     import thread_record
 
     if (role != "desk" or action not in lifecycle.LEGACY
@@ -304,7 +304,7 @@ def desk_cleanup(conn, ledger, action, args, role, actor, generation):
             or not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity)
             or not filing(conn, identity)["home_lane"]):
         raise ValueError("thread_cleanup_unauthorized")
-    sources = thread_composite._sources(conn, ledger, identity)
+    sources = thread_public_append.desk_cleanup_sources(conn, ledger, identity)
     # The first transition can close the ruling's own thread. Only a stored
     # match for this actor, generation and exact request can reuse its proof.
     if not lifecycle.replay(conn, identity, action, args, actor, generation):
