@@ -197,7 +197,8 @@ def open_item(conn,stream,args,actor,generation,now,*,opened_by='',source_ids=No
     return get(conn,stream,oid)
 
 
-def close_item(conn,stream,oid,kind,ref,reason,now,*,direct_result=False,evidence_stream=None):
+def close_item(conn,stream,oid,kind,ref,reason,now,*,direct_result=False,evidence_stream=None,
+               allow_legacy_lane_card=False):
     import thread_promises
     item=get(conn,stream,oid)
     if item['state']!='open':raise ValueError('assistant_owed_not_open')
@@ -216,7 +217,7 @@ def close_item(conn,stream,oid,kind,ref,reason,now,*,direct_result=False,evidenc
     elif kind=='delivered':
         evidence=publication(conn,evidence_stream or stream,ref)
         if instant(evidence['created_at'])<=instant(item['source_at']):raise ValueError('assistant_owed_evidence_invalid')
-        legacy_card = (not thread_promises.enabled() and not owed_links.work_row(conn,oid)
+        legacy_card = (allow_legacy_lane_card and not owed_links.work_row(conn,oid)
                        and evidence.get("publish_kind") == "lane_update" and not item['opened_by'])
         if not direct_result and not legacy_card and not delivering(conn,stream,item,evidence):
             raise ValueError('assistant_owed_evidence_invalid: cite a later delivering final or result note, not the opening or an acknowledgment')
@@ -426,7 +427,8 @@ class OwedItems:
                     options=[(k,args[k]) for k in ('delivered_by','withdrawn_by','superseded_by','void') if args.get(k)]
                     if len(options)!=1:raise ValueError('assistant_owed_evidence_invalid')
                     k,ref=options[0];kind={'delivered_by':'delivered','withdrawn_by':'withdrawn','superseded_by':'superseded','void':'void'}[k]
-                    result={'item':close_item(conn,stream,oid,kind,ref,args.get('reason'),now)}
+                    result={'item':close_item(conn,stream,oid,kind,ref,args.get('reason'),now,
+                                              allow_legacy_lane_card=not active)}
                 elif action=='remind':result={'item':owed_followup.attach(conn,owed_followup.remind(conn,stream,args,auth.get('stream_id'),auth.get('session_generation'),now,nowdt))}
                 elif action in owed_followup.ACTIONS:result={'item':owed_followup.attach(conn,owed_followup.act(conn,stream,action,args,now,nowdt,direct_promises=active))}
                 elif action=='relink':

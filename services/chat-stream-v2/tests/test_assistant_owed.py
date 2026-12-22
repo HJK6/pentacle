@@ -171,6 +171,29 @@ async def card(h,r,key):
     return await h.store.record_assistant_composite_publication(stream_id=ASSISTANT,publication_key=key,dispatch_id=r['dispatch_id'],reply_to_message_id=r['input_identity'],reply_to_question_id=None,publish_kind='lane_update',attachment_ids=[],evidence_refs=[],canonical_payload={'dispatch_id':r['dispatch_id'],'reply_to_message_id':r['input_identity'],'publish_kind':'lane_update','message':'Lane finished'},event={'stream_id':ASSISTANT,'kind':'ASSIST_TEXT','text':'Lane finished'})
 
 
+@pytest.mark.parametrize("promises", ["0", "1"], ids=["direct-off", "direct-on"])
+def test_secondary_legacy_lane_card_close(tmp_path, monkeypatch, promises):
+    monkeypatch.setenv("PENTACLE_THREAD_PROMISES_ENABLED", promises)
+    monkeypatch.setenv("PENTACLE_ASSISTANT_WORK_LINKS_ENABLED", "0")
+    monkeypatch.setenv("PENTACLE_ASSISTANT_OWED_PROMISE_FOLLOWUP_DEFAULT", "0")
+
+    async def body(h):
+        source = await h.route("request-a")
+        monkeypatch.setattr("assistant_composite.primary_assistant_name", lambda *args: "primary-elsewhere")
+        assert h.composite.config.name != "primary-elsewhere"
+        opened = (await owed(h, "open", label="Send the result", message_id="request-a"))["item"]
+        oid = opened["owed_id"]
+        assert opened["state"] == "open"
+        await card(h, source, "lane-card-a")
+        closed = (await owed(h, "close", owed_id=oid, delivered_by="lane-card-a"))["item"]
+        assert (closed["state"], closed["closed_kind"], closed["closed_ref"]) == (
+            "closed", "delivered", "lane-card-a",
+        )
+        assert (await owed(h, "show", owed_id=oid))["item"] == closed
+
+    run(tmp_path, body)
+
+
 def test_delivered_by_lane_card_and_foreign_publication(tmp_path):
     async def body(h):
         r=await h.route('request-a');oid=(await owed(h,'open',label='result',message_id='request-a'))['item']['owed_id']

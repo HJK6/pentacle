@@ -12,13 +12,18 @@ the commitment, a delay, or the result separately from any answer. The
 current desk uses a proactive prose result in the assistant's protected home.
 
 ```sh
-agent-orch thread-ledger thread post <thread-id> --key build-promise \
-  --message "I will send the build link when it ships." --owes "Build link" --owes-due +2h
-agent-orch thread-ledger thread post <thread-id> --key build-delay \
-  --message "The device checks are still running." --updates <owed-id> --expected-revision 1 --owes-due +3h
-agent-orch thread-ledger thread post <thread-id> --key build-result \
-  --message "The validated build is available at <link>." --closes <owed-id> --expected-revision 2
+agent-orch thread-ledger thread post '<thread-id>' --key build-promise \
+  --message "I will send the map export build when it ships." --owes "Map export build" --owes-due +2h \
+  --owes-shipped spec_fixture__map_export --owes-candidate spec_fixture__map_export=map-export-2.4.0
+agent-orch thread-ledger thread post '<thread-id>' --key build-delay \
+  --message "The device checks are still running." --updates '<owed-id>' --expected-revision 1 --owes-due +3h
+agent-orch thread-ledger thread post '<thread-id>' --key build-result \
+  --message "The validated build is at https://downloads.example.org/map-export/2.4.0." \
+  --closes '<owed-id>' --expected-revision 2 --shipment-report spec_fixture__map_export=report-map-export-2-4-0
 ```
+
+In this example, the shipment report records deployment of `map-export-2.4.0`
+for `spec_fixture__map_export`. Use the owed ID returned by the opening post.
 
 For the primary assistant, use `agent-orch assistant publish --proactive --publish-kind prose
 --note-type result --tag thread:<verified-home-id> --request-id <stable-key>`.
