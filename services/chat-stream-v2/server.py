@@ -5206,6 +5206,12 @@ class Server:
             if auth.get("operator_authenticated") is not True:
                 raise VerbError("assistant_send_unauthorized", "assistant composite send requires authenticated caller")
             literal = msg.get("text") if "text" in msg else msg.get("message")
+            # A background upload has no live socket. Select the primary home
+            # only for our finisher; the writer checks its durable mandate.
+            if auth.get("outbound_finisher") is True:
+                msg = {**msg, "thread_home_v2": (
+                    composite is self.assistant_composite and desk_map_ok and not desk_dispatch
+                )}
             admission = (operator_admission if composite is self.assistant_composite
                          and (literal is None or isinstance(literal, str)) else None)
             try:

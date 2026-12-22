@@ -2169,6 +2169,7 @@ class _RoutingStoreMixin:
         binding_env: dict[str, str] | None = None,
         voice_answers: dict[str, Any] | None = None,
         expected_origin_generation: str | None = None,
+        outbound_operation_id: str | None = None,
         operator_admission: Callable[[], str | None] | None = None,
         home_ledger=None,
         destination=None,
@@ -2358,6 +2359,7 @@ class _RoutingStoreMixin:
                     record["duplicate"] = True
                     conn.commit()
                     return record
+                mandate_origin = None
                 if public_home and not scoped_credential_id and not desk_dispatch:
                     import thread_tags
                     if home_report is not None:
@@ -2369,8 +2371,14 @@ class _RoutingStoreMixin:
                             raise ValueError("assistant_home_report_pending")
                     if (thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on"
                             or thread_tags.setting(conn, thread_tags.PROTECTED_HOME) != "off"):
-                        if not direct_primary or home_ledger is None or not operator_origin():
+                        if not direct_primary or home_ledger is None:
                             raise ValueError("thread_writer_upgrade_required")
+                        if not operator_origin():
+                            import thread_home
+                            mandate_origin = thread_home.mandate_origin(
+                                conn, stream_id, expected_origin_generation, actor_stream_id,
+                                outbound_operation_id, input_request_id, input_identity,
+                            )
                         import thread_record
                         admission_payload["home_thread_id"] = thread_record.home_group(
                             conn, home_ledger, stream_id, actor_stream_id, input_identity)
@@ -2468,7 +2476,7 @@ class _RoutingStoreMixin:
                         canonical_attachments, reply_to_message_id, reply_to_question_id, actor_stream_id,
                         "queued", None,
                         json.dumps(admission_payload, sort_keys=True, ensure_ascii=False) if admission_payload else None,
-                        timestamp, timestamp, operator_origin(),
+                        timestamp, timestamp, mandate_origin or operator_origin(),
                     ),
                 )
                 receipt_id = _ensure_receipt(conn, timestamp) if direct_primary or destination is not None else None

@@ -201,17 +201,35 @@ def _is_primary(ledger, stream):
                 and config.direct_primary and ledger.composite_stream == stream)
 
 
+# Home receipt proof only. Never confer registered-socket authority on a worker.
+MANDATE_ORIGIN = "outbound_mandate_v1"
+
+
+def mandate_origin(conn, stream, generation, actor, operation, request, identity):
+    """Bind the send to the operator's committed upload in the USER transaction."""
+    if not operation or not generation or not conn.execute("""
+        SELECT 1 FROM voice_operations
+        WHERE principal=? AND operation_id=? AND origin_stream_id=? AND origin_generation=?
+          AND json_extract(data, '$.state')='submitting'
+          AND json_extract(data, '$.attempt.request_id')=?
+          AND json_extract(data, '$.server_mandate.request_id')=?
+          AND json_extract(data, '$.server_mandate.msg_id')=?
+        """, (actor, operation, stream, generation, request, request, identity)).fetchone():
+        raise ValueError("thread_writer_upgrade_required")
+    return MANDATE_ORIGIN
+
+
 def _input_proof(conn, stream, input_id):
     return conn.execute(f"""SELECT json_extract(r.route_json,'$.home_thread_id') AS thread_id,s.receipt_id
         FROM {tags.ROUTE_TABLE} r JOIN {tags.RECEIPT_TABLE} s
           ON s.to_stream_id=r.stream_id AND s.request_id=r.input_request_id
-        WHERE r.stream_id=? AND r.input_identity=? AND r.operator_origin=?
+        WHERE r.stream_id=? AND r.input_identity=? AND r.operator_origin IN (?,?)
           AND r.actor_stream_id GLOB 'operator:*'
           AND json_extract(r.route_json,'$.admission_mode')='direct_primary'
           AND NOT coalesce(json_extract(r.route_json,'$.desk_dispatch'),0)
           AND s.optimistic_id=r.input_identity AND s.actor_stream_id=r.actor_stream_id
           AND s.actor_trusted=1 AND s.state='landed' AND s.submission_confirmed=1
-        """, (stream, input_id, OPERATOR_ORIGIN)).fetchone()
+        """, (stream, input_id, OPERATOR_ORIGIN, MANDATE_ORIGIN)).fetchone()
 
 
 def _input_source(conn, stream, input_id):
