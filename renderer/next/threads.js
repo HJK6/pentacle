@@ -4,7 +4,7 @@ const createFrame = typeof module !== 'undefined' ? require('./chat_frame').moun
 
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
-function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink } = {}) {
+function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOrder, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink } = {}) {
   const doc = root.ownerDocument;
   const hostClass = root.className || '';
   const drafts = new Map();
@@ -40,6 +40,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     if (id) switchFrom = null;
     if (!id) maximized = false;
     onSelect(id); paint(); onNavigate?.(id);
+    if (!id) onOrder?.(order);
   }
   function paintList() {
     const items = threads.slice();
@@ -61,7 +62,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     head.append(el('strong', '', 'Threads'));
     const tabs = el('div', 'threads-tabs');
     for (const [key, label] of [['lane', 'By lane'], ['recent', 'Recent']]) {
-      const tab = button(order === key ? 'active' : '', label, () => { order = key; paint(); });
+      const tab = button(order === key ? 'active' : '', label, () => { order = key; paint(); onOrder?.(order); });
       tab.setAttribute('aria-pressed', String(order === key)); tabs.append(tab);
     }
     head.append(tabs); root.append(head);

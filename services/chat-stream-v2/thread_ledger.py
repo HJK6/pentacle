@@ -1137,6 +1137,8 @@ class ThreadLedger:
                 if action == "thread.list" and args.get("overview") is True and args.get("include_context") is True:
                     overview = organization.overview(conn, self.composite_stream, args.get("state"), actor,
                                                      self.questions_path, browse=args.get("view") == "open_attention")
+                    if role == "operator":
+                        thread_chat.include_recent_activity(conn, overview["threads"], getattr(self.server, "sessions", None))
                     if role == "operator" and thread_start.available(conn, self, auth):
                         overview["chat_spawn"] = True
                         overview["start_protocol"] = thread_record.PROTOCOL

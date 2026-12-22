@@ -270,6 +270,13 @@ an unpaged list. Each authorized row includes `filing.home_lane`,
 `last_visible_at` and `waiting`. Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
 
+In the operator overview, a currently accessible registered Chat can
+advance an open thread’s activity time. Use the later of the ledger time
+and the visible message preview time for that exact generation. Tools,
+hidden activity and an unregistered lead cannot advance it. The web
+Recent tab refreshes on entry and every five seconds while visible.
+Threads waiting for the operator still come first.
+
 For browsing, add `view: "open_attention"` without a state. The reply
 echoes this view and includes open threads and accessible finished or
 parked conversations with an open question or an outstanding input.

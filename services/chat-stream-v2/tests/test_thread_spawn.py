@@ -76,6 +76,15 @@ def test_picker_waits_for_ready_binds_once_and_never_sends_input(tmp_path, monke
                 page = await client.rpc("thread_ledger.timeline", thread=identity, full=True)
                 assert sorted(row["subject_kind"] for row in page["entries"]
                               if row["subject_kind"].startswith("direct_")) == ["direct_message", "direct_reply"], page
+                # An additional native reply never entered the ledger. Rebuild the Chat
+                # preview from its durable history, as on a cold daemon.
+                await native_event(h, binding["stream_id"], "Further reply", "assistant", "next-final")
+                await h.sessions.refresh()
+                latest = (await h.store.fetch_session_event_tail(binding["stream_id"], limit=1))[0]
+                recent = await client.rpc("thread_ledger.thread.list", overview=True, include_context=True,
+                                          view="open_attention")
+                assert recent["threads"][0]["last_visible_at"] == latest["timestamp"]
+                assert "chat" not in recent["threads"][0]
                 await close_lead(h, binding)
                 stale = await client.rpc("thread_ledger.thread.show", thread_id=identity, include_context=True)
                 assert "chat" not in stale

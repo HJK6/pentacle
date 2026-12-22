@@ -46,15 +46,19 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     return { ...readThreadContext(reply, threadId, getInventory()), state: reply.state ?? null,
       canonicalThreadId: reply.canonical_thread_id ?? null, mergedInto: reply.merged_into ?? null };
   }
-  async function loadList() {
+  async function loadList({ isCurrent, onAccepted } = {}) {
     const epoch = ++listEpoch;
     try {
       const reply = await request({ type: 'thread_ledger.thread.list', overview: true, view: 'open_attention' });
-      if (epoch !== listEpoch) return;
+      if (epoch !== listEpoch || (isCurrent && !isCurrent())) return;
       const decoded = readThreadList(reply, getInventory());
-      list = decoded.map((row, index) => ({ ...row,
+      onAccepted?.(reply);
+      const rows = decoded.map((row, index) => ({ ...row,
         canonicalThreadId: reply.threads[index].canonical_thread_id ?? null,
         mergedInto: reply.threads[index].merged_into ?? null }));
+      // Suppress idle repaints only for polling. Even an empty initial list mounts the composer.
+      if (isCurrent && !selected && !error && JSON.stringify(rows) === JSON.stringify(list)) return;
+      list = rows;
       let selectedRow = selected && list.find(row => row.id === selected);
       if (selected && !selectedRow && reply.view === 'open_attention') {
         // A filtered list is not an access decision. Require a current,
@@ -71,7 +75,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       if (invalid) invalidateSelection(); else error = '';
       notify();
     } catch (_) {
-      if (epoch === listEpoch) {
+      if (epoch === listEpoch && (!isCurrent || isCurrent())) {
         list = [];
         if (selected) invalidateSelection();
         error = 'List unavailable'; notify();

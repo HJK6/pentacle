@@ -1234,3 +1234,66 @@ for (const state of ['finished', 'parked', 'open']) {
     assert.match(dom.window.document.body.textContent, /Existing/);
   });
 }
+
+test('Recent rechecks visible activity on entry and while open, retiring a late list when reading', async t => {
+  const dom = new JSDOM('<div id="host"></div>', { pretendToBeVisual: true });
+  const { document } = dom.window, scope = { namespace: 'a'.repeat(64), connectionGeneration: '1' };
+  const boundary = createThreadShellBoundary({ readScope: async () => scope });
+  const timers = new Map();
+  const env = Object.create(dom.window);
+  env.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+  env.clearTimeout = fn => timers.delete(fn);
+  const row = wire.list.threads[0], other = 'thr-' + '1'.repeat(32), waiting = 'thr-' + '2'.repeat(32);
+  let reads = 0, release;
+  const cc = {
+    async threadScopeGet() { return scope; },
+    async threadShow() { return wire.show; },
+    async threadTimeline() { return wire.timeline; },
+    async threadList(ns, view) {
+      assert.equal(ns, scope.namespace);
+      assert.equal(view, 'open_attention');
+      reads++;
+      if (reads === 4) return new Promise(resolve => { release = resolve; });
+      return { ...wire.list, view, threads: [
+        { ...row, thread_id: waiting, canonical_thread_id: waiting, title: 'Waiting',
+          waiting: true, last_visible_at: '2026-12-22T09:00:00Z' },
+        { ...row, last_visible_at: '2026-12-22T11:28:00Z' },
+        { ...row, thread_id: other, canonical_thread_id: other, title: 'Native',
+          last_visible_at: reads === 2 ? '2026-12-22T18:29:00Z' : '2026-12-22T10:43:00Z' },
+      ] };
+    },
+  };
+  const panel = await mountThreadPanel(document.querySelector('#host'), { cc, boundary, env,
+    openStore: async () => storeFixture(), transcriptView: { renderTranscriptTimelineHtml: () => '' } });
+  t.after(async () => { await panel.destroy(); dom.window.close(); });
+  const titles = () => Array.from(document.querySelectorAll('.threads-row strong'), node => node.textContent);
+  const tick = async () => {
+    assert.equal(timers.size, 1);
+    const [fn] = timers.keys(); timers.delete(fn); void fn(); await flush();
+  };
+  assert.equal(timers.size, 0);
+  document.querySelector('.threads-tabs button:last-child').click();
+  await flush();
+  assert.deepEqual(titles(), ['Waiting', 'Native', 'Existing']);
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+  await tick();
+  assert.equal(reads, 2);
+  delete document.hidden;
+  await tick();
+  assert.deepEqual(titles(), ['Waiting', 'Existing', 'Native']);
+  document.querySelector('.threads-tabs button:first-child').click();
+  assert.equal(timers.size, 0);
+  document.querySelector('.threads-tabs button:last-child').click();
+  await flush();
+  document.querySelector('[aria-label="Open Existing"]').click();
+  await flush(); await flush();
+  const input = document.querySelector('[data-next-message]');
+  input.value = 'still here';
+  release({ ...wire.list, threads: [] });
+  await flush();
+  assert.equal(document.querySelector('[data-next-message]'), input);
+  assert.equal(input.value, 'still here');
+  assert.equal(reads, 4);
+  await panel.destroy();
+  assert.equal(timers.size, 0);
+});

@@ -318,3 +318,62 @@ def test_desk_chat_registration_refuses_mismatch_and_rolls_back_lane(tmp_path):
         assert not await h.store.submit(lambda conn: conn.execute("SELECT 1 FROM v2_thread_chats").fetchone())
 
     run(tmp_path, body)
+
+
+def test_recent_counts_only_visible_messages_in_the_registered_chat(tmp_path):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from main import assemble_sessions
+    import thread_tags as tags
+    from test_thread_leads import seat, binding, close
+    from test_thread_record import rpc, enable
+
+    async def body(h):
+        await configure(h)
+        await enable(h)
+        await h.store.submit(lanes)
+        desk, agent = auth(h), await seat(h)
+        sid = agent["stream_id"]
+        tid = (await command(h, "open", caller=desk, title="Existing Chat"))["thread_id"]
+        await command(h, "lead.set", tid, caller=desk, stream=sid)
+        sessions = assemble_sessions(h.store, local_host="fixture-root")
+        await sessions.refresh()
+        h.ledger.server = SimpleNamespace(sessions=sessions)
+
+        async def recent(caller=OPERATOR, **extra):
+            result = await command(h, "list", caller=caller, include_context=True, overview=True, **extra)
+            return next(row for row in result["threads"] if row["thread_id"] == tid)
+
+        before = await recent()
+        later = tags.instant(before["last_visible_at"]) + timedelta(hours=1)
+        event = dict(stream_id=sid, timestamp=later.isoformat(), kind="ASSIST_TEXT", text="Visible reply")
+        sessions.apply_genuine_activity_event(sid, event, expected_generation=agent["session_generation"])
+        assert await recent() == before  # A lead alone is not a Chat.
+        await sessions.refresh()
+        await rpc(h, "thread.file", desk, thread_id=tid, home_lane=LANE, expected_filing=0,
+                  register_chat=binding(agent))
+        ledger = await recent(desk)
+        older = dict(event, timestamp=before["last_visible_at"])
+        sessions.apply_genuine_activity_event(sid, older, expected_generation=agent["session_generation"])
+        assert await recent() == ledger  # A later filing keeps priority.
+        await h.store.append_session_event(sid, event, identity="reply", limit=500)
+        sessions.apply_genuine_activity_event(sid, event, expected_generation=agent["session_generation"])
+        expected = dict(ledger, last_visible_at=tags.timestamp(later))
+        assert await recent(view="open_attention") == expected
+        for kind, raw in [("TOOL_USE", {}), ("ASSIST_TEXT", {"is_sidechain": True})]:
+            sessions.apply_genuine_activity_event(sid, dict(event, kind=kind, raw=raw,
+                timestamp=tags.timestamp(later + timedelta(minutes=1))))
+        assert await recent() == expected
+        await sessions.refresh()
+        assert await recent() == expected
+        await h.store.update_session(*sid.split(":"), visibility="hidden")
+        assert await recent() == ledger
+        await h.store.update_session(*sid.split(":"), visibility="default")
+        assert await recent() == expected
+        await close(h, agent)
+        assert await recent() == ledger  # The cached inventory still has the old generation.
+        await seat(h)
+        assert await recent() == ledger
+
+    run(tmp_path, body)

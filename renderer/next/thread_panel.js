@@ -39,6 +39,29 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     });
   }
   function stopRefresh() { refreshEpoch++; if (refreshTimer != null) env.clearTimeout(refreshTimer); refreshTimer = null; }
+  let foregroundReads = 0;
+  function enableOpening(result) {
+    opening.enable(result.start_protocol === 'composite_v2', result.media_protocol === 'thread_media_v1',
+      result.chat_spawn === true);
+  }
+  async function loadList() {
+    // A background read must never supersede a newly created thread's lookup.
+    foregroundReads++;
+    try { await session.loadList({ onAccepted: enableOpening }); }
+    finally { foregroundReads--; }
+  }
+  function refreshRecent(epoch) {
+    const current = () => !disposed && epoch === refreshEpoch && !boundary.current().threadId
+      && boundary.current().scope === namespace;
+    if (!current()) return;
+    // Repainting the list would detach a focused first-message composer.
+    const visible = () => current() && !foregroundReads && !host.ownerDocument.hidden
+      && !opening.node.contains(host.ownerDocument.activeElement);
+    const read = visible() ? session.loadList({ isCurrent: visible, onAccepted: enableOpening }) : Promise.resolve();
+    void read.finally(() => {
+      if (current()) refreshTimer = env.setTimeout(() => refreshRecent(epoch), 5000);
+    });
+  }
   function scheduleRefresh(threadId, epoch) {
     if (disposed || epoch !== refreshEpoch || boundary.current().threadId !== threadId) return;
     refreshTimer = env.setTimeout(async () => {
@@ -85,7 +108,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   async function startChat(choice) {
     try {
       const receipt = await chat.start(choice);
-      await session.loadList();
+      await loadList();
       if (disposed || !session.snapshot().list.some(row => row.id === receipt.id)) throw new Error();
       await receipt.complete();
       if (!disposed) view.open(receipt.id);
@@ -96,17 +119,14 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   }
   const opening = threadOpeningView({ doc: host.ownerDocument, env, cc, media, namespace,
     store: scopedStore, checkScope, onNew: () => onNavigate?.(null, startChat), async refresh(openId) {
-      await session.loadList();
+      await loadList();
       if (!disposed && openId && !boundary.current().threadId) view.open(openId);
     } });
   const request = async payload => {
     const started = boundary.current();
     try {
       if (payload.type === 'thread_ledger.thread.list') {
-        const result = await cc.threadList(namespace, payload.view);
-        opening.enable(result?.type === 'thread_ledger.thread.list.ok' && result.start_protocol === 'composite_v2', result.media_protocol === 'thread_media_v1',
-          result?.type === 'thread_ledger.thread.list.ok' && result.chat_spawn === true);
-        return result;
+        return await cc.threadList(namespace, payload.view);
       }
       if (payload.type === 'thread_ledger.thread.show') {
         const selection = boundary.current(); const result = await cc.threadShow(namespace, payload.thread_id, 'composite_v2');
@@ -240,6 +260,10 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       images.hydrate(node);
     },
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
+    onOrder(order) {
+      stopRefresh();
+      if (order === 'recent') refreshRecent(refreshEpoch);
+    },
     onSelect(id) {
       stopRefresh(); sends = new Map(); native = false;
       selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
@@ -248,7 +272,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       const epoch = refreshEpoch;
       selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
     } });
-  await session.loadList();
+  await loadList();
   if (!disposed && initialThreadId && !boundary.current().threadId && !session.snapshot().error) {
     refresh({ ...session.snapshot(), selected: initialThreadId });
     view.open(initialThreadId);
