@@ -288,7 +288,12 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         isCurrent: () => canWrite(writeCapability), isCurrentRead: readCurrent, acquirePreparation,
         getShow: async () => {
           if (!readCurrent() || selectionLocked) throw new Error('Thread unavailable');
-          await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true });
+          try {
+            await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true });
+          } catch (error) {
+            if (change) writeCapability = null;
+            throw error;
+          }
           if (!readCurrent()) throw new Error('Thread unavailable');
           if (selectionLocked) {
             writeCapability = null; throw new Error('Thread destination changed. Reselect the thread.');

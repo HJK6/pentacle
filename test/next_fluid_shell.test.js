@@ -2134,3 +2134,75 @@ test('manual lead change on reopen keeps the scoped draft and cancels a late res
   assert.equal(s.box().value, 'Keep my new words');
   assert.equal(s.appends.length, 0);
 });
+
+test('manual lead change refresh retires a withdrawn grant and label without requiring a Send click', async t => {
+  const s = await manualChange(t);
+  await s.tick(s.ready);
+  await eventually(s.box);
+  const input = draft(s, '.thread-card', 'Keep these words');
+  const send = s.shown()[0].querySelector('[data-next-send]');
+  await eventually(() => !send.disabled);
+  let reads = 0;
+  await s.tick(() => {
+    reads++;
+    return { ...s.ready, lead: null, lead_qualifies: false, append_protocol: 'composite_v1' };
+  });
+  assert.equal(reads, 1);
+  assert.equal(send.disabled, true);
+  assert.doesNotMatch(s.shown()[0].textContent, /Blair is now leading/);
+  assert.equal(s.restore(), undefined);
+  assert.ok(s.shown()[0].querySelector('.threads-history .thread-inner')?.textContent);
+  assert.equal(s.box(), input);
+  assert.equal(input.value, 'Keep these words');
+  send.click(); await flush();
+  assert.equal(s.appends.length, 0);
+});
+
+test('manual lead change refresh serializes a failed poll with Send and resumes only on a fresh grant', async t => {
+  const s = await manualChange(t);
+  await s.tick(s.ready);
+  await eventually(s.box);
+  const input = draft(s, '.thread-card', 'My pending words');
+  const send = s.shown()[0].querySelector('[data-next-send]');
+  await eventually(() => !send.disabled);
+  let reject, reads = 0;
+  const poll = s.tick(() => {
+    reads++;
+    return new Promise((resolve, fail) => { reject = fail; });
+  });
+  await eventually(() => reject);
+  send.click(); await flush();
+  assert.equal(reads, 1);
+  reject(Object.assign(new Error('timeout'), { code: 'thread_read_timeout' }));
+  await poll;
+  assert.equal(send.disabled, true);
+  assert.equal(s.appends.length, 0);
+  assert.equal(input.value, 'My pending words');
+  await s.tick(s.ready);
+  assert.equal(input, s.box());
+  assert.equal(send.disabled, false);
+  assert.match(s.shown()[0].textContent, /Blair is now leading/);
+  assert.equal(s.appends.length, 0);
+});
+
+test('manual lead change refresh waits for an earlier restore check and retires its grant', async t => {
+  const s = await manualChange(t);
+  await s.tick(s.ready);
+  await eventually(s.box);
+  let resolve, reads = 0;
+  s.window.cc.threadShow = () => new Promise(done => { resolve = done; });
+  s.restore().click();
+  await eventually(() => resolve);
+  const poll = s.tick(() => {
+    reads++;
+    return { ...s.ready, lead: null, lead_qualifies: false, append_protocol: 'composite_v1' };
+  });
+  await flush(); assert.equal(reads, 0);
+  resolve(s.ready);
+  await poll;
+  assert.equal(reads, 1);
+  assert.equal(s.box().value, 'Unsent for Alex');
+  assert.equal(s.shown()[0].querySelector('[data-next-send]').disabled, true);
+  assert.doesNotMatch(s.shown()[0].textContent, /Blair is now leading/);
+  assert.equal(s.appends.length, 0);
+});

@@ -242,6 +242,8 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   host.append(composer.element);
   renderRecovery(restored, true);
   const update = () => { send.disabled = !usable() || sending || attemptedVersion === draftVersion || storageFailed || (!input.value.trim() && !composer.snapshot().attachmentCount && !resumedIntent?.attachments) || !!(route && !route.value);
+    if (notice && !usable()) notice.remove();
+    else if (notice && !notice.parentNode) host.insertBefore(notice, composer.element);
     if (restore) restore.disabled = restoring || !usable() || sending || !!input.value || !!composer.snapshot().attachmentCount;
     if (route) route.disabled = sending;
     saveAgain.hidden = !storageFailed; saveAgain.disabled = !readable(); };
@@ -344,6 +346,21 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
     await composer.dispose(); await pending.catch(() => {});
     notice?.remove(); status.remove(); saveAgain.remove(); recovery.remove(); recordHost.remove(); }, flush: () => pending,
   async refreshStatuses() {
+    if (leadChange && readable()) {
+      // A poll shares the action queue so it cannot supersede an explicit
+      // Restore or Send read, or restore a grant after a newer refusal.
+      let release;
+      try {
+        release = await acquirePreparation();
+        if (readable()) await getShow(thread.id);
+      } catch (_) {
+        // The panel retired write authority. Keep the readable draft in place.
+      } finally {
+        release?.();
+        if (readable()) update();
+      }
+    }
+    if (!readable()) return;
     await records?.refresh().catch(() => {});
     for (const check of [...statusChecks.values()]) { if (!readable()) return; await check(); }
   } };
