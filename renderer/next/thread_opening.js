@@ -122,7 +122,11 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
   action.onclick = () => run(true);
   return { node, setSource, canLink: () => ready && enabled && !busy && !pending && !box.value && !source && !editor?.snapshot().attachmentCount,
     dispose() { disposed = true; env.clearTimeout(timer); void editor?.dispose(); },
-    enable(value, supported, chatSpawn) { picker = !!onNew && chatSpawn === true; enabled = value; canMedia = supported; render(); },
+    enable(value, supported, chatSpawn) {
+      const nextPicker = !!onNew && chatSpawn === true;
+      if (picker === nextPicker && enabled === value && canMedia === supported) return;
+      picker = nextPicker; enabled = value; canMedia = supported; render();
+    },
     async restore() {
     try {
       const saved = await service.load();

@@ -1305,3 +1305,30 @@ test('Recent rechecks visible activity on entry and while open, retiring a late 
   await panel.destroy();
   assert.equal(timers.size, 0);
 });
+
+test('an unchanged Recent refresh leaves the saved draft recovery action focused', async t => {
+  const dom = new JSDOM('<div id="host"></div>', { pretendToBeVisual: true });
+  const { document } = dom.window, scope = { namespace: 'b'.repeat(64), connectionGeneration: '1' };
+  const boundary = createThreadShellBoundary({ readScope: async () => scope });
+  const store = storeFixture();
+  await store.transact(tx => tx.put(JSON.stringify(['public-opening-v2', scope.namespace]), {
+    draft: '', refused: [{ request_id: 'earlier', input: 'Save for later' }],
+  }));
+  let tick, reads = 0;
+  const env = Object.create(dom.window);
+  env.setTimeout = fn => { tick = fn; return fn; };
+  env.clearTimeout = () => {};
+  const cc = { async threadScopeGet() { return scope; },
+    async threadList() { reads++; return { ...wire.list, start_protocol: 'composite_v2' }; } };
+  const panel = await mountThreadPanel(document.querySelector('#host'), { cc, boundary, env, openStore: async () => store });
+  t.after(async () => { await panel.destroy(); dom.window.close(); });
+  document.querySelector('.threads-tabs button:last-child').click();
+  await flush();
+  const resume = document.querySelector('.thread-recovery button');
+  assert.equal(resume.textContent, 'Resume');
+  resume.focus();
+  assert.equal(document.activeElement, resume);
+  tick(); await flush();
+  assert.equal(reads, 3);
+  assert.equal(document.activeElement, resume);
+});
