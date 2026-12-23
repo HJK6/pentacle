@@ -93,3 +93,25 @@ test('lane groups preserve identity through equal titles, missing and unresolved
   assert.deepEqual(expired.map(row => row.laneGroupKey), current.map(row => row.laneGroupKey));
   assert.deepEqual(expired.map(row => row.lane), ['Lane unavailable', 'No lane', 'Lane unavailable', 'Lane unavailable', 'Lane unavailable']);
 });
+
+test('only a bounded valid progress line and strict waiting facts reach the list projection', () => {
+  const fixture = require('../pentacle-chat-core/tests/fixtures/thread-list-preview-v1.json');
+  const rows = readThreadList(fixture.list, { inventory: fixture.inventory, inventoryCurrent: true });
+  assert.deepEqual(rows.map(row => row.waiting), [false, true, true, null, null, false]);
+  assert.deepEqual(rows.map(row => row.preview), [
+    'The scroll fix is in review.', 'Two dates are available. Pick one.', 'Review the Beat and Melody editor.', undefined, undefined, 'Boots and goggles are checked off.',
+  ]);
+  assert.deepEqual(rows.map(row => row.laneGroupKey), ['lane:lane-a', 'lane:lane-b', 'lane:lane-a', 'none', 'unknown', 'lane:lane-b']);
+  assert.equal(rows[3].updatedAt, null);
+  assert.equal(rows[3].lane, 'No lane');
+  assert.equal(rows[4].lane, 'Lane unavailable');
+});
+
+test('authorized list marks are distinct and independent of activity order, lane names and labels', () => {
+  const source = require('../pentacle-chat-core/tests/fixtures/thread-list-preview-v1.json');
+  const first = readThreadList(source.list, { inventory: source.inventory, inventoryCurrent: true });
+  const second = readThreadList({ ...source.list, threads: source.list.threads.slice().reverse().map(row => ({ ...row, title: 'Renamed' })) });
+  assert.equal(new Set(first.map(row => row.mark)).size, first.length);
+  assert.ok(first.every(row => typeof row.mark === 'string' && row.mark.startsWith('M')));
+  assert.deepEqual(new Map(second.map(row => [row.id, row.mark])), new Map(first.map(row => [row.id, row.mark])));
+});

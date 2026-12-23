@@ -23,10 +23,10 @@ function fixture(t) {
   } };
   const makeHost = createThreadPopover(cc);
   let current;
-  async function open() {
+  async function open(options = {}) {
     current = makeHost(host, {env,transcriptView,openStore:async () => ({
       close() {}, async transact(work) { return work({get: async () => undefined}); },
-    })});
+    }), ...options});
     await flush();
     return current;
   }
@@ -80,4 +80,33 @@ test('closing during initial list does not permit a namespace switch on reopen',
   calls[0](wire.list);
   await flush();
   assert.equal(host.textContent, 'Threads unavailable.');
+});
+
+test('browse tab, lane identity and list scroll survive closing and reopening within one scope', async t => {
+  const {host, calls, open, cc} = fixture(t);
+  const source = require('../pentacle-chat-core/tests/fixtures/thread-list-preview-v1.json');
+  const options = { getInventory: () => ({ inventory: source.inventory, inventoryCurrent: true }) };
+  const first = await open(options);
+  calls[0](source.list); await flush();
+  const tabs = () => [...host.querySelectorAll('.threads-tabs button')];
+  const groups = () => [...host.querySelectorAll('.threads-group')];
+  assert.equal(tabs()[0].getAttribute('aria-pressed'), 'true');
+  tabs()[1].click();
+  assert.equal(groups()[0].getAttribute('aria-expanded'), 'true');
+  groups()[0].click(); groups()[1].click();
+  assert.equal(groups()[0].getAttribute('aria-expanded'), 'false');
+  host.querySelector('.threads-list').scrollTop = 73;
+  first.destroy();
+  const second = await open(options); calls[1](source.list); await flush();
+  assert.equal(tabs()[1].getAttribute('aria-pressed'), 'true');
+  assert.equal(groups()[0].getAttribute('aria-expanded'), 'false');
+  assert.equal(groups()[1].getAttribute('aria-expanded'), 'true');
+  assert.equal(host.querySelector('.threads-list').scrollTop, 73);
+  second.destroy();
+  cc.threadScopeGet = async () => ({ namespace: 'a'.repeat(64), connectionGeneration: '2' });
+  await open(options); calls[2](source.list); await flush();
+  assert.equal(tabs()[1].getAttribute('aria-pressed'), 'true');
+  assert.equal(groups()[0].getAttribute('aria-expanded'), 'false');
+  assert.equal(groups()[1].getAttribute('aria-expanded'), 'true');
+  assert.equal(host.querySelector('.threads-list').scrollTop, 73);
 });

@@ -98,7 +98,16 @@ function createFilingFreshness() {
     state.floor = issued;
     state.current = null;
   }
-  return { begin: () => ++issued, observe, observeInventory, hue, invalidate,
+  // A confirmed detail denial retires earlier browse observations, not merely their hue.
+  // Keep the fence in the same scoped ticket sequence used by every mounted panel.
+  function denyBrowse(id) {
+    entry(id).browseDeniedAt = ++issued;
+    invalidate(id);
+  }
+  function allowsBrowse(id, ticket) {
+    return ticket > (threads.get(id)?.browseDeniedAt ?? 0);
+  }
+  return { begin: () => ++issued, observe, observeInventory, hue, invalidate, denyBrowse, allowsBrowse,
     invalidateAll() { for (const id of threads.keys()) invalidate(id); },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     publish() { for (const listener of listeners) listener(); } };

@@ -304,7 +304,7 @@ their titles match. A null lane, an absent filing and an unresolved lane ID
 have separate group identities. Resolve titles only from the current
 authorized lane inventory. Counts and attention totals cover received rows
 only, and a lane refresh reprojects the accepted list without a list fetch.
-Recent retains its own waiting-first order. The operator overview may include
+The operator overview may include
 a plain optional `status_preview` from the newest visible authored progress.
 Use its result or outcome only, collapse whitespace and truncate to 160
 Unicode codepoints including any ellipsis. No objective, next action, owner
@@ -318,6 +318,25 @@ sources. A fresh history read confirms the result. Timeouts, uncertain or
 inaccessible facts, private or merged-away IDs and response-budget exhaustion
 omit the preview without dropping the row or changing its activity time.
 Older services may omit the field entirely.
+
+Recent uses the shared waiting-first order and opens on first browse. Needs you
+counts only `waiting: true`; the other visible rows appear under Latest activity.
+Unknown attention stays unknown, and the Lanes view shows a positive count
+only when a member is proven waiting. Lane totals and expansions use the same
+received browse rows. Optional `status_preview` is the authorized newest progress
+fact from the list response, rendered as a single line when the shared decoder
+accepts its normalized text of at most 160 Unicode code points. A missing or
+malformed preview has no substitute. `threadMarks` resolves symbol collisions
+over the whole authorized browse population, independent of activity order,
+name or lane. The transient Web picker retains tab, expanded lane identities and
+scroll across verified reconnects within the same namespace, while every list
+read must establish current connection authority. An explicit thread read denial
+retires that row from all mounted browse surfaces and fences earlier requests
+in the shared scoped filing ticket sequence. A fresh authorized browse read may
+restore the row. Selecting a browse row
+opens the existing Chat face full width; Escape and outside dismissal restore
+trigger focus without changing the selected conversation or draft. Both tabs
+use the existing passive list refresh, with no separate per-row Status read.
 
 All overview views prove waiting from both open linked questions and open
 question origins, including before their tagging pass. An unavailable origin
@@ -357,9 +376,9 @@ accepted show. This detail grants no append authority.
 In the operator overview, a currently accessible registered Chat can
 advance an open thread’s activity time. Use the later of the ledger time
 and the visible message preview time for that exact generation. Tools,
-hidden activity and an unregistered lead cannot advance it. The web
-Recent tab refreshes on entry and every five seconds while visible.
-Threads waiting for the operator still come first.
+hidden activity and an unregistered lead cannot advance it. The Web
+picker loads on entry and refreshes every five seconds while visible.
+Threads waiting for the operator still come first in Recent.
 
 For browsing, add `view: "open_attention"` without a state. The reply
 echoes this view and includes open threads and accessible finished or

@@ -389,7 +389,7 @@ function colorThreadMark(control, id, hue) {
   if (seat && stream && cards[seat].id === stream) cards[seat].setThreadMarkHue(hue);
   return hue;
 }
-function navigateThread(control, id, picker) {
+function navigateThread(control, id, picker, browseChoice = false) {
   if (control !== threadsControl && control !== activeThread) return;
   threadContext = { id, picker, chat: null };
   if ((id || picker) && control === threadsControl) {
@@ -399,6 +399,8 @@ function navigateThread(control, id, picker) {
     control.moveTo(threadCard);
     closePopover();
     state.layout = layout.show(pictures.leavePicture(state.layout, innerWidth), 'chat', THREAD_PANE, innerWidth);
+    const seat = threadSeat();
+    if (browseChoice && seat && state.layout.solo !== seat) state.layout = layout.toggleFullScreen(state.layout, seat, innerWidth);
     syncLayout();
   } else if (id && control === activeThread) {
     syncLayout();
@@ -1386,7 +1388,8 @@ function anchorPopover() {
   const maxLeft = innerWidth - popover.offsetWidth - 8;
   const maxTop = innerHeight - popover.offsetHeight - 8;
   popover.style.setProperty('--anchor-x', `${Math.max(8, Math.min(anchor.left, maxLeft))}px`);
-  popover.style.setProperty('--anchor-y', `${Math.max(8, Math.min(anchor.top, maxTop))}px`);
+  const anchorTop = state.popover === 'threads' ? Math.min(anchor.top, 82) : anchor.top;
+  popover.style.setProperty('--anchor-y', `${Math.max(8, Math.min(anchorTop, maxTop))}px`);
   popover.style.setProperty('--rail-bottom', `${top}px`);
 }
 function openChat(id) {
@@ -1675,6 +1678,9 @@ const updates = createUpdateCheck({ ownId: config.buildId, getBuild: () => cc.ge
 const checkForUpdate = () => { void updates.check(); };
 setInterval(checkForUpdate, 10 * 60 * 1000);
 document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && state.popover === 'threads' && !threadSwitch) {
+    event.preventDefault(); closePopover(); threadsButton.focus(); return;
+  }
   if (event.key === 'Escape' && state.popover && (chatList || threadSwitch)) {
     if (chatList?.escape()) return;
     const anchor = threadSwitch?.title || (switchSeat ? cards[switchSeat].title : chatsButton);
@@ -1691,7 +1697,22 @@ document.addEventListener('keydown', event => {
     syncLayout();
   }
 });
-document.addEventListener('click', event => { const path = event.composedPath?.() || []; if (state.popover === 'switch') { if (!path.includes(cards[switchSeat].title) && !path.includes(popover)) closePopover(); return; } if (state.popover && !path.includes(popover) && !path.includes(rail) && !popover.contains(event.target) && !rail.contains(event.target)) closePopover(); });
+document.addEventListener('click', event => {
+  const path = event.composedPath?.() || [];
+  if (state.popover === 'switch') {
+    if (!path.includes(cards[switchSeat].title) && !path.includes(popover)) closePopover();
+    return;
+  }
+  if (state.popover === 'threads' && !threadSwitch) {
+    if (!path.includes(popover) && !path.includes(threadsButton)
+      && !popover.contains(event.target) && !threadsButton.contains(event.target)) {
+      closePopover(); threadsButton.focus();
+    }
+    return;
+  }
+  if (state.popover && !path.includes(popover) && !path.includes(rail)
+    && !popover.contains(event.target) && !rail.contains(event.target)) closePopover();
+});
 document.addEventListener('pointerdown', event => {
   if (state.layout.overlay && !event.composedPath().includes(assistant) && !event.composedPath().includes(brand)) dismissOverlay();
 });

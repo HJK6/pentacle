@@ -98,7 +98,7 @@ async function checkPromiseHistory(ctx, action, wait, identity) {
           await wait("!!document.querySelector('.threads-row')", Boolean, 'ordinary control');
           const items = await session.eval(`[...document.querySelectorAll('.threads-row')].map(n =>
             ({id:n.dataset.threadId, title:n.querySelector('strong')?.textContent,
-              preview:n.querySelector('.threads-row-body > span')?.textContent, text:n.textContent}))`);
+              preview:n.querySelector('.threads-preview')?.textContent, text:n.textContent}))`);
           const list = await session.eval(`(async () => window.cc.threadList((await window.cc.threadScopeGet()).namespace))()`);
           report.ok('only the ordinary conversation can be found by title, ID or preview',
             verifyInventory(inventory, list, items, protectedId), items);

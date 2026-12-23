@@ -243,9 +243,9 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
   mount = mountThreadPanel, recorderOptions } = {}) {
   const dom = new JSDOM('<div id="host"></div>', { runScripts: 'outside-only' }), env = dom.window, doc = env.document;
   env.eval(chatView);
-  const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
-  env.setTimeout = fn => timers.push(fn);
-  env.clearTimeout = () => {};
+  const timers = new Set(), frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
+  env.setTimeout = fn => { timers.add(fn); return fn; };
+  env.clearTimeout = fn => timers.delete(fn);
   const authority = { isCurrent: (s, ns) => s === sender && ns === namespace && connectionState.open };
   const rpc = createThreadRpc({ authority, client: { _ws: {}, _socketGeneration: 1,
     async sendCommand(frame, prefix, options) {
@@ -275,7 +275,10 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
   return { doc, frames, close, button, input, connectionState, store,
     box: createThreadOutbox({ store, scope: namespace, clientId: 'web-profile' }),
     calls: type => frames.filter(f => f.type === type),
-    async refresh() { await timers.shift()(); await flush(); },
+    async refresh() {
+      for (const fn of [...timers]) if (timers.delete(fn)) await fn();
+      await flush();
+    },
     async send(text) {
       input.value = text; input.dispatchEvent(new env.Event('input', { bubbles: true }));
       button('Send').click(); await flush();
@@ -1492,9 +1495,9 @@ test('Recent rechecks visible activity on entry and while open, retiring a late 
     assert.equal(timers.size, 1);
     const [fn] = timers.keys(); timers.delete(fn); void fn(); await flush();
   };
-  assert.equal(timers.size, 0);
-  document.querySelector('.threads-tabs button:last-child').click();
-  await flush();
+  assert.equal(timers.size, 1);
+  assert.deepEqual(titles(), ['Waiting', 'Existing', 'Native']);
+  await tick();
   assert.deepEqual(titles(), ['Waiting', 'Native', 'Existing']);
   Object.defineProperty(document, 'hidden', { configurable: true, value: true });
   await tick();
@@ -1508,10 +1511,11 @@ test('Recent rechecks visible activity on entry and while open, retiring a late 
   assert.equal(document.activeElement, first);
   assert.equal(first.value, 'First draft');
   assert.deepEqual([first.selectionStart, first.selectionEnd], [2, 5]);
-  document.querySelector('.threads-tabs button:first-child').click();
-  assert.equal(timers.size, 0);
   document.querySelector('.threads-tabs button:last-child').click();
-  await flush();
+  assert.equal(timers.size, 1);
+  document.querySelector('.threads-tabs button:first-child').click();
+  assert.equal(timers.size, 1);
+  await tick();
   document.querySelector('[aria-label="Open Existing"]').click();
   await flush(); await flush();
   const input = document.querySelector('[data-next-message]');
@@ -1541,14 +1545,13 @@ test('an unchanged Recent refresh leaves the saved draft recovery action focused
     async threadList() { reads++; return { ...wire.list, start_protocol: 'composite_v2' }; } };
   const panel = await mountThreadPanel(document.querySelector('#host'), { cc, boundary, env, openStore: async () => store });
   t.after(async () => { await panel.destroy(); dom.window.close(); });
-  document.querySelector('.threads-tabs button:last-child').click();
   await flush();
   const resume = document.querySelector('.thread-recovery button');
   assert.equal(resume.textContent, 'Resume');
   resume.focus();
   assert.equal(document.activeElement, resume);
   tick(); await flush();
-  assert.equal(reads, 3);
+  assert.equal(reads, 2);
   assert.equal(document.activeElement, resume);
 });
 
@@ -1559,7 +1562,7 @@ test('Recent keeps keyboard focus on the same result across reorder', async t =>
   const page = await recordPanel(t, { select: false, list: () => ({ ...wire.list, threads: [
     { ...row, last_visible_at: '2026-12-20T00:00:00Z' },
     { ...row, thread_id: id, canonical_thread_id: id, title: 'Later',
-      last_visible_at: ++reads > 2 ? '2026-12-21T00:00:00Z' : '2026-12-19T00:00:00Z' },
+      last_visible_at: ++reads > 1 ? '2026-12-21T00:00:00Z' : '2026-12-19T00:00:00Z' },
   ] }) });
   Object.defineProperty(page.doc, 'hidden', { value: false });
   page.button('Recent').click(); await flush();
@@ -1593,7 +1596,7 @@ for (const picker of [false, true]) {
         reply: () => picker ? { chat: { stream_id: 'fixture:chat', generation: 'g1' } }
           : { state: 'saved', dispatch_id: 'fixture-start' } });
       Object.defineProperty(page.doc, 'hidden', { value: false });
-      page.button('Recent').click(); await flush();
+      await page.refresh();
       assert.equal(lists, 2);
       page.button('New thread').click(); await flush();
       if (picker) {
@@ -1936,8 +1939,10 @@ test('mounted By lane reacts to inventory alone and retains opening draft, focus
     onScopeLost() { scopeLost++; },
   });
   t.after(async () => { await panel.destroy(); dom.window.close(); });
-  const headings = () => [...document.querySelectorAll('.threads-group')].map(n => n.textContent);
+  document.querySelector('.threads-tabs button:last-child').click();
+  const headings = () => [...document.querySelectorAll('.threads-group-name')].map(n => n.textContent);
   assert.deepEqual(headings(), ['Same', 'Same']);
+  document.querySelector('.threads-group[aria-expanded=false]').click();
   [...document.querySelectorAll('button')].find(button => button.textContent === 'New thread').click();
   await flush();
   const opening = document.querySelector('[aria-label="First message"]');
@@ -2370,4 +2375,73 @@ test('receipt-before-reload remains visible through failed latest pages, then ex
   assert.equal(afterSuccess, 1);
   assert.equal(reopened.calls(appendV2).length, 0);
   assert.equal(afterFailedReload, 1, 'a failed later page does not retire a confirmed send');
+});
+
+test('QA probe: denied detail retires its browse title, preview and count on Back', async t => {
+  let denied = false;
+  const revoked = [];
+  const page = await recordPanel(t, {
+    select: false, onRevoke: id => revoked.push(id),
+    list: { ...wire.list, threads: [{ ...wire.list.threads[0], waiting: true, status_preview: 'Previously authorized progress' }] },
+    show: () => noLead,
+    timeline: () => {
+      if (denied) throw Object.assign(new Error('Thread unavailable'), { code: 'thread_unavailable' });
+      return wire.timeline;
+    }
+  });
+  const doc = page.doc;
+  assert.equal(doc.querySelector('.threads-needs-you').textContent, 'Needs you · 1');
+  assert.equal(doc.querySelector('.threads-preview').textContent, 'Previously authorized progress');
+  doc.querySelector('[data-thread-id]').click();
+  await flush();
+  assert.ok(doc.querySelector('[data-next-message]'));
+  denied = true;
+  await page.refresh();
+  assert.deepEqual(revoked, [threadId]);
+  assert.equal(doc.querySelector('[data-next-message]'), null);
+  doc.querySelector('.threads-back').click();
+  await flush();
+  const row = doc.querySelector('[data-thread-id]');
+  assert.equal(row, null, 'denied row must be retired from browse immediately');
+});
+
+test('QA wire: malformed optional timestamp must preserve all browse rows', async t => {
+  const source = require('../pentacle-chat-core/tests/fixtures/thread-list-preview-v1.json');
+  const page = await recordPanel(t, { select: false, list: {...source.list,
+    threads: source.list.threads.map((row, i) => i === 0 ? {...row, last_visible_at: 17} : row)
+  }});
+  const rows = [...page.doc.querySelectorAll('.threads-row')];
+  assert.equal(rows.length, source.list.threads.length);
+});
+
+test('QA wire: malformed optional waiting/preview are omitted; legacy rows survive', async t => {
+  const rows = wire.list.threads.map(({ waiting, status_preview, last_visible_at, filing, ...row }, index) =>
+    index === 0 ? {...row, waiting: 'true', status_preview: {bogus: 'text'}} : row);
+  const page = await recordPanel(t, { select: false, list: {...wire.list, threads: rows} });
+  assert.equal(page.doc.querySelectorAll('.threads-row').length, rows.length);
+  assert.equal(page.doc.querySelector('.threads-needs-you'), null);
+  assert.equal(page.doc.querySelector('.threads-preview'), null);
+});
+
+test('QA control: ordinary refresh keeps confirmed rows while pending, then clears removed row and count', async t => {
+  let reads = 0, deliver;
+  const waiting = {...wire.list.threads[0], waiting: true, status_preview: 'Previously authorized progress'};
+  const keep = {...wire.list.threads[1], waiting: false};
+  const page = await recordPanel(t, { select:false, list: () => {
+    if (++reads === 1) return {...wire.list, threads:[waiting, keep]};
+    return new Promise(resolve => {deliver = resolve;});
+  }});
+  const doc = page.doc;
+  Object.defineProperty(doc,'hidden',{value:false});
+  assert.equal(doc.querySelector('.threads-needs-you').textContent,'Needs you · 1');
+  await page.refresh();
+  assert.equal(typeof deliver,'function');
+  assert.equal(doc.querySelector('.threads-needs-you').textContent,'Needs you · 1');
+  assert.equal(doc.querySelector('.threads-preview').textContent,'Previously authorized progress');
+  deliver({...wire.list, threads:[keep]});
+  await flush(); await flush();
+  assert.equal(doc.querySelector('[data-thread-id="'+threadId+'"]'),null);
+  assert.equal(doc.querySelector('.threads-needs-you'), null);
+  assert.equal(doc.querySelector('.threads-preview'), null);
+  assert.equal(doc.querySelectorAll('.threads-row').length, 1);
 });
