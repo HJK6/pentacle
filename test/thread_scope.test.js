@@ -188,3 +188,30 @@ test('private origin read must be denied to the nonoperator Web sender, while or
   assert.notEqual(sent.at(-1).include_thread_origins,true);
   assert.equal(forbidden.result?.originEvents,undefined,'nonoperator cannot receive private origin evidence');
 });
+
+test('origin invalidation reaches only a currently authorized Web sender', () => {
+  const viewers = new WeakMap();
+  let authority, namespace = 'a'.repeat(64);
+  const bridge = createWsBridge({table:{}, authorizeThreadOrigins(event) {
+    const scope = authority.get(event);
+    return scope?.namespace ? () => authority.isCurrent(event.sender, scope.namespace) : null;
+  }});
+  authority = createThreadScopeAuthority({ identityAuth: true, viewerForSender: sender => viewers.get(sender),
+    isOperator: viewer => viewer === 'operator', isAuthorizedSender: sender => bridge.isAuthorizedSender(sender),
+    readScope: () => namespace });
+  const socket = () => ({frames:[],send(input){this.frames.push(JSON.parse(input));}});
+  const operator=socket(), visitor=socket(), sender=bridge.addSocket(operator);
+  viewers.set(sender,'operator'); viewers.set(bridge.addSocket(visitor),'visitor');
+  const changed={type:'assistant.thread_origins.changed',stream_id:'assistant:assistant'};
+  bridge.broadcast('chat-stream:frame', changed);
+  assert.deepEqual(operator.frames,[{event:'chat-stream:frame',args:[changed]}]);
+  assert.deepEqual(visitor.frames,[]);
+  namespace = null;
+  bridge.broadcast('chat-stream:frame', changed);
+  assert.equal(operator.frames.length,1);
+  assert.equal(visitor.frames.length,0);
+  const ordinary={type:'chat.event',event:{message_id:'ordinary',text:'Hello'}};
+  bridge.broadcast('chat-stream:frame', ordinary);
+  assert.deepEqual(visitor.frames,[{event:'chat-stream:frame',args:[ordinary]}]);
+  assert.deepEqual(operator.frames.at(-1),visitor.frames[0]);
+});

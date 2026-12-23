@@ -535,6 +535,18 @@ class _EncodedFrame:
     origin_guard: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
 
 
+def _strip_thread_origin_facts(event):
+    """Ordinary event transport does not carry optional or legacy origin facts."""
+    raw = event.get("raw")
+    if not isinstance(raw, dict):
+        return event
+    legacy = raw.get("assistant_composite") is True
+    if "thread_origin" not in raw and not (legacy and "thread" in raw):
+        return event
+    return {**event, "raw": {key: value for key, value in raw.items()
+                             if key != "thread_origin" and not (legacy and key == "thread")}}
+
+
 def _check_frame_origins(frame: _EncodedFrame) -> _EncodedFrame:
     if frame.origin_guard is None or frame.origin_guard():
         return frame
@@ -2137,6 +2149,20 @@ class Server:
             for frame in result
         ]
 
+    def _origin_invalidation_authorized(self, websocket, credentials=None):
+        trust = self._connection_trust.get(websocket)
+        if (not self._operator_authenticated(websocket) or websocket in self._client_authenticated_streams
+                or trust is None or not self._client_assistant_composite_v1.get(websocket, False)):
+            return False
+        if credentials is None:
+            try:
+                credentials = self.operator_credential_registry.load().credentials
+            except (OSError, ValueError):
+                return False
+        credential = credentials.get(trust.credential_id)
+        return bool(credential and not credential.get("revoked_at") and not credential.get("scope")
+                    and credential.get("client_kind") == trust.client_kind)
+
     async def broadcast(self, frame: dict[str, Any]) -> None:
         """Project a top-level frame for each connected client before enqueue."""
         frame_type = str(frame.get("type") or "")
@@ -2167,15 +2193,8 @@ class Server:
         for websocket in tuple(recipients):
             if websocket in self._client_system_producers:
                 continue
-            if origin_credentials is not None:
-                trust = self._connection_trust.get(websocket)
-                if (not self._operator_authenticated(websocket) or websocket in self._client_authenticated_streams
-                        or trust is None or not self._client_assistant_composite_v1.get(websocket, False)):
-                    continue
-                credential = origin_credentials.get(trust.credential_id)
-                if (not credential or credential.get("revoked_at") or credential.get("scope")
-                        or credential.get("client_kind") != trust.client_kind):
-                    continue
+            if origin_credentials is not None and not self._origin_invalidation_authorized(websocket, origin_credentials):
+                continue
             if frame_type == "work_lanes.inventory" and self.work_lanes is not None:
                 if websocket in self._client_dot_connections or websocket in self._client_scoped_connections:
                     continue
@@ -2320,7 +2339,9 @@ class Server:
                             self._diag_acquired(websocket, measurement)
                             # Projection may predate a proof rejection while
                             # this queued frame waits for the send lock.
-                            if websocket in self._operator_rejected:
+                            if (websocket in self._operator_rejected or
+                                    (_frame_type == "assistant.thread_origins.changed"
+                                     and not self._origin_invalidation_authorized(websocket))):
                                 continue
                             with self._diag_send(websocket, frame, _frame_type, broadcast=True):
                                 await websocket.send(frame)
@@ -3864,6 +3885,8 @@ class Server:
                 "sessions": [self._dot_project_session(s) for s in sessions if isinstance(s, dict)
                              and not is_direct_stream(s.get("stream_id"))],
             }
+        if frame_type == "chat.event" and isinstance(payload.get("event"), dict):
+            payload = {**payload, "event": _strip_thread_origin_facts(payload["event"])}
         # Stream-scoped credential (Cosmo): every outbound frame is filtered to the
         # one scope stream; a revoked scoped connection receives nothing.
         scope_stream = self._scoped_stream_for(websocket)
@@ -6558,12 +6581,7 @@ class Server:
                 _page_composite = self._composite_for(stream_id)
                 if _page_composite is not None:
                     page = await _page_composite.enrich_events(page)
-                page = [
-                    {**event, "raw": {key: value for key, value in event["raw"].items()
-                                      if key != "thread_origin"}}
-                    if isinstance(event.get("raw"), dict) and "thread_origin" in event["raw"] else event
-                    for event in page
-                ]
+                page = [_strip_thread_origin_facts(event) for event in page]
                 ledger = getattr(self, "thread_ledger", None)
                 read_origins = getattr(ledger, "read_assistant_thread_origins", None)
                 check_origins = getattr(ledger, "assistant_thread_origins_authorized", None)

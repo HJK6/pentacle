@@ -76,3 +76,23 @@ test('only an exact primary history request returns private origin evidence and 
   finish(frame);
   assert.equal((await delayed).originEvents, undefined);
 });
+
+test('ordinary live frames and shared host event cache discard origin metadata', t => {
+  const frame = require('./fixtures/assistant-thread-origin-wire.json')[6];
+  const event = structuredClone(frame.events[0]);
+  event.raw.thread = {id:'thr-'+'b'.repeat(32), title:'Private origin name'};
+  const previous = {events: client._events, emit:client._emitFrame};
+  const sent = [];
+  client._events = []; client._emitFrame = payload => sent.push(payload);
+  t.after(() => { client._events = previous.events; client._emitFrame = previous.emit; });
+  client._push(event);
+  client._forwardFrame({type:'chat.event',event});
+  client._forwardFrame({type:'snapshot',events:[event]});
+  for (const row of [client._events[0],sent[0].event,sent[1].events[0]]) {
+    assert.equal(row.raw.thread_origin,undefined);
+    assert.equal(row.raw.thread,undefined);
+    assert.equal(row.message_id,event.message_id);
+    assert.equal(row.text,event.text);
+  }
+  assert.ok(event.raw.thread_origin,'source remains available for exact authorized history proof');
+});

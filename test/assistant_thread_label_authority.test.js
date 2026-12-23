@@ -53,3 +53,14 @@ test('a scope change and an exact show refusal erase labels, with no substitute 
   assert.equal(replyRoute({...show(c), canonical_thread_id:a},c),null);
   assert.equal(replyRoute({...show(c), chat:{stream_id:'x',generation:'g'}},c),null);
 });
+
+test('redacted supplemental browse and exact show cannot label an old origin', async () => {
+  const hidden = id => ({thread_id:id, canonical_thread_id:id, merged_into:null, state:'open', title:'Private thread'});
+  const deniedRows = readThreadList({...wire.list, threads:[hidden(a),row(b)]});
+  const projection = createAssistantThreadLabels({
+    cc:{threadScopeGet:async()=>scope,threadShow:async(_,id)=>({...hidden(id),type:'thread_ledger.thread.show.ok'})},
+    readBrowse:async()=>deniedRows,primary:()=> 'assistant:assistant',items:()=>[input,answer],getInventory:()=>({}),onChange(){},
+  });
+  await projection.request();
+  assert.deepEqual([...projection.labels().keys()],[b]);
+});

@@ -195,7 +195,23 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                 _, scope = h.server.operator_credential_registry.issue(
                     "pentacle-mobile", scope={"stream": COMPOSITE_CHAT})
                 async with operator(h, scope) as scoped:
-                    assert direction(await history(scoped, include_thread_origins=True)) == {}
+                    ordinary = await history(scoped, include_thread_origins=True)
+                    assert direction(ordinary) == {}
+                    assert all("thread" not in event.get("raw", {}) for event in ordinary)
+                    # The stored publication has legacy raw.thread provenance and
+                    # optional origin metadata must never ride a live frame.
+                    publication_event = next(event for event in tagged if event["message_id"] == pub)
+                    contaminated = {**publication_event, "raw": {**publication_event["raw"],
+                        "thread": {"id": first, "title": "Private origin title"}}}
+                    await h.server.broadcast({"type": "chat.event", "event": contaminated})
+                    import asyncio
+                    async with asyncio.timeout(3):
+                        while True:
+                            frame = await scoped.recv()
+                            if frame.get("type") == "chat.event" and frame["event"].get("message_id") == pub:
+                                break
+                    assert frame["event"]["text"] == publication_event["text"]
+                    assert "thread_origin" not in frame["event"]["raw"] and "thread" not in frame["event"]["raw"]
                 async with seat(h, SEAT_B) as unauthorized:
                     before = await unauthorized("request_stream_events", stream_id=COMPOSITE_CHAT)
                     after = await unauthorized("request_stream_events", stream_id=COMPOSITE_CHAT,
@@ -827,5 +843,31 @@ def test_home_origin_revocation_at_encoded_frame_delivery(tmp_path, monkeypatch,
                                                   direction(annotated)["publication:" + answer["publication_key"]]}
                 assert revoked
                 assert await history(client, include_thread_origins=True) == base
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_live_origin_invalidation_rechecks_registration_at_send(tmp_path, monkeypatch):
+    import asyncio
+
+    monkeypatch.chdir(tmp_path)
+    async def journey(h):
+        await prepare(h)
+        async with clients(h, tmp_path) as ((credential, envelope), _):
+            async with operator(h, envelope) as client:
+                ws = next(socket for socket, trust in h.server._connection_trust.items()
+                          if trust.credential_id == credential)
+                lock = h.server._client_send_locks[ws]
+                async with lock:
+                    await h.server.broadcast({"type": "assistant.thread_origins.changed", "stream_id": COMPOSITE_CHAT})
+                    h.server.operator_credential_registry.revoke(credential)
+                await h.server.broadcast({"type": "chat.event", "event": {
+                    "stream_id": COMPOSITE_CHAT, "message_id": "sentinel", "kind": "ASSIST_TEXT", "text": "Ordinary event"}})
+                async with asyncio.timeout(3):
+                    while True:
+                        frame = await client.recv()
+                        assert frame.get("type") != "assistant.thread_origins.changed"
+                        if frame.get("type") == "chat.event" and frame["event"].get("message_id") == "sentinel":
+                            break
 
     _run(tmp_path, journey, front_desk=True)

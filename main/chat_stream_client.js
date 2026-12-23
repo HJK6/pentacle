@@ -38,6 +38,17 @@ const HISTORY_REQUEST_MAX_EVENTS = 64;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const { nullLimits, validatedLimits, limitsHealthFromFrame } = require('./limits_contract');
 
+// Origin facts are private to an exact authorized history RPC. Ordinary
+// frames and the shared host cache keep the underlying chat event only.
+function stripSharedThreadFacts(event) {
+  const raw = event?.raw;
+  if (!raw || (!Object.hasOwn(raw, 'thread_origin') && !(raw.assistant_composite === true && Object.hasOwn(raw, 'thread')))) return event;
+  const safe = { ...raw };
+  delete safe.thread_origin;
+  if (safe.assistant_composite === true) delete safe.thread;
+  return { ...event, raw: safe };
+}
+
 function operatorAuthError(code) {
   const error = new Error(code);
   error.code = code;
@@ -1076,11 +1087,7 @@ try {
       const received = Array.isArray(reply?.events) ? reply.events : [];
       // Origins are an opt-in read-time association. Only the requesting
       // renderer receives them; never keep or broadcast them with ordinary history.
-      const events = received.map(event => {
-        if (!event?.raw || !Object.hasOwn(event.raw, 'thread_origin')) return event;
-        const { thread_origin: _origin, ...raw } = event.raw;
-        return { ...event, raw };
-      });
+      const events = received.map(stripSharedThreadFacts);
       const complete = reply?.complete === true && Array.isArray(reply.events);
       let originEvents;
       if (origins && complete && socketGeneration === this._socketGeneration && this._primaryHistoryStream() === stream_id
@@ -1605,14 +1612,19 @@ try {
   }
 
   _push(event) {
-    this._events.push(event);
+    this._events.push(stripSharedThreadFacts(event));
     if (this._events.length > this._recentLimit) {
       this._events.splice(0, this._events.length - this._recentLimit);
     }
   }
 
   _forwardFrame(msg) {
-    if (this._emitFrame) this._emitFrame({ ...msg, state_version: this._stateVersion });
+    if (!this._emitFrame) return;
+    const frame = { ...msg, state_version: this._stateVersion };
+    if (frame.type === 'chat.event') frame.event = stripSharedThreadFacts(frame.event);
+    if (Array.isArray(frame.events)) frame.events = frame.events.map(stripSharedThreadFacts);
+    delete frame.originEvents;
+    this._emitFrame(frame);
   }
 
   // User sends are a focused interaction. If a socket has silently missed its
@@ -1766,8 +1778,9 @@ try {
           events: Array.isArray(msg.events) ? msg.events.length : 0,
           sessions: Array.isArray(msg.sessions) ? msg.sessions.length : 0,
         });
-        this._events = Array.isArray(msg.events) ? msg.events.slice(-this._recentLimit) : [];
-        this._drafts = msg.drafts || {};
+        this._events = Array.isArray(msg.events) ? msg.events.slice(-this._recentLimit).map(stripSharedThreadFacts) : [];
+        this._drafts = Object.fromEntries(Object.entries(msg.drafts || {}).map(([streamId, event]) =>
+          [streamId, stripSharedThreadFacts(event)]));
         this._sessions = Array.isArray(msg.sessions) ? msg.sessions : [];
         this._capabilities = msg.capabilities && typeof msg.capabilities === 'object' ? { ...msg.capabilities } : {};
         this._hostedDashboardPolicy = msg.hostedDashboardPolicy || null;
@@ -1789,6 +1802,7 @@ try {
           connected: true,
           hostedDashboardPolicy: this._hostedDashboardPolicy,
           events: this._events,
+          drafts: this._drafts,
           schedules: this._schedules,
           recurring: this._recurring,
         });
@@ -1822,7 +1836,7 @@ try {
       } else if (msg.type === 'chat.event' && msg.event) {
         this._forwardFrame(msg);
         if (msg.event.kind === 'DRAFT' && msg.event.stream_id) {
-          this._drafts[msg.event.stream_id] = msg.event;
+          this._drafts[msg.event.stream_id] = stripSharedThreadFacts(msg.event);
         }
         this._push(msg.event);
       } else {
