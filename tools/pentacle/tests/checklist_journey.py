@@ -165,8 +165,9 @@ args=sys.argv[1:]
 with open({str(self.git_calls)!r},'a') as out: out.write(json.dumps(args)+'\\n')
 verb=args[2:] if args[:1]==['-C'] else args
 if verb[:1]==['fetch'] and verb[1] not in {[str(self.release), str(self.empty_release)]!r}: sys.exit(93)
-if verb[:1]==['clone']:
-    args=[{str(self.release)!r} if v=={OFFICIAL!r} else v for v in args]
+if verb[:1]==['clone'] and {OFFICIAL!r} in args:
+    # Keep the directory name the official URL would give.
+    args=[{str(self.release)!r} if v=={OFFICIAL!r} else v for v in args]+(['pentacle'] if args[-1]=={OFFICIAL!r} else [])
 os.execv({real_git!r},[{real_git!r},*args])
 ''')
         wrapper.chmod(0o700)
