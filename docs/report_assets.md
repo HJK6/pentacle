@@ -246,6 +246,16 @@ agent-orch asset comments reply plan c1 --text "Peak load" --session host:seat
 agent-orch asset comments resolve plan c1 --note "Verified" --session host:seat
 ```
 
+The current front desk may also read another seat's report and its comments, reply to an existing comment and resolve one, on either version, if the report has no thread. It must name the revision it read, which `asset get` prints:
+
+```sh
+agent-orch asset get plan --session host:seat
+agent-orch asset comments plan --session host:seat
+agent-orch asset comments reply plan c1 --text "Fixed in the next build" --session host:seat --expected-revision 3
+```
+
+The daemon checks the desk's stream and generation against the live binding while it holds off desk changes, uses that verified name on the comment whatever the request says, and stores the caller, generation and reason in the asset store's `desk_comment_audit` table. Every other verb stays refused. A successor seat gains nothing from its handoff.
+
 Get requests the stored version. Run review after every notice and answer. Omit `--json` for lines and `--session` for your own row. Review, reply and resolve take optional `--session`, `--spec-id` and `--json`. A verified seat owning the row or sharing its work item can read, reply under sent unresolved top comments and resolve or reopen sent top comments without a card or revision. Use the same add and resolve frames without `expected_revision`. Author replies are sent immediately. Only sent entries appear to seats, including in `asset.comments.list` and write responses. The review command uses these frames.
 
 ```jsonl

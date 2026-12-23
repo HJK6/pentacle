@@ -89,6 +89,20 @@ def _is_primary_address(address: str) -> bool:
     return bool(cleaned) and cleaned.count("/") == 1
 
 
+def _is_collaboration_reply(payload: dict) -> bool:
+    """Only suppress a reply when Codex attributes every item to its collaboration tool."""
+    metadata = payload.get("internal_chat_message_metadata_passthrough")
+    items = metadata.get("content_item_metadata") if isinstance(metadata, dict) else None
+    content = payload.get("content")
+    if not isinstance(content, list) or not isinstance(items, list) or len(items) != len(content):
+        return False
+    for item in items:
+        origin = item.get("provenance") if isinstance(item, dict) else None
+        if not isinstance(origin, dict) or origin.get("type") != "tool" or origin.get("namespace") != "collaboration":
+            return False
+    return bool(items)
+
+
 def _payload_text(payload: dict) -> str:
     """Concatenate a Codex message payload's content items into one string.
 
@@ -303,12 +317,8 @@ def normalize_codex_rollout_record(
         return _stamp_jsonl_event_identity([make("USER", text)], record_uuid)
 
     if payload_type == "agent_message":
-        # the provider's own sub-agent protocol (`/root` <-> `/root/<child>`), not a
-        # peer-delivery message. Direction decides: a message addressed TO the
-        # pane's primary agent is inbound work arriving at this seat and counts;
-        # one the primary agent sent outward does not. Dropping these entirely
-        # (an earlier implementation did) makes real inbound messages invisible to the
-        # turn count.
+        # Ordinary inbound messages count as turns. A native tool reply belongs
+        # to the existing turn, even when addressed to the primary agent.
         text = _payload_text(payload)
         if not text.strip():
             return []
@@ -316,6 +326,8 @@ def normalize_codex_rollout_record(
         author = str(payload.get("author") or "")
         directed = {"author": author, "recipient": recipient}
         if _is_primary_address(recipient):
+            if _is_collaboration_reply(payload):
+                return []
             return _stamp_jsonl_event_identity(
                 [make("TELL", text, {"sender": author, "peer_payload": text, **directed})],
                 record_uuid,

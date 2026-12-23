@@ -234,6 +234,8 @@ class Review:
         self.record = record
         self.revision = record["revision"]
         self.sections = {s["id"]: s for s in outline(doc)}
+        # An unbound version 1 report has no unsent state: every comment is already visible.
+        self.sends = doc.get("schema_version") == 2 or bool(record.get("origin_thread_id"))
         state = conn.execute(f"SELECT * FROM report_reviews WHERE {SCOPE}", self.key).fetchone()
         if state and state["revision"] == self.revision:
             self.accepts = json.loads(state["accepts"])
@@ -303,7 +305,7 @@ class Review:
             self.accepts.pop(sid, None)
         return dict(section_id=sid, accepted=accepted)
 
-    def comment(self, msg, actor, now):
+    def comment(self, msg, actor, now, *, resolve_once=False):
         action = msg["type"].split(".")[-1]
         operator = actor == "operator"
         cid = msg.get("comment_id", str(uuid4()) if action == "add" else None)
@@ -321,7 +323,8 @@ class Review:
                 if not isinstance(parent, str):
                     raise ReviewError("comment_parent_invalid")
                 top = self.conn.execute(f"""SELECT * FROM asset_comments WHERE {SCOPE} AND comment_id=?
-                    AND sent_revision IS NOT NULL AND parent_comment_id IS NULL""", (*self.key, parent)).fetchone()
+                    AND (sent_revision IS NOT NULL OR NOT ?) AND parent_comment_id IS NULL""",
+                    (*self.key, parent, self.sends)).fetchone()
                 if top is None or (top["resolved"] and not row):
                     raise ReviewError("comment_parent_invalid")
                 sid, bid, part, text = top["section_id"], top["block_id"], top["part"], top["excerpt"]
@@ -343,18 +346,20 @@ class Review:
                      body,author,parent_comment_id,created_at,updated_at,sent_revision)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (cid, *self.key, sid, bid or "", part, text, body, actor, parent, now, now,
-                     None if operator else self.revision))
+                     None if operator or not self.sends else self.revision))
         elif not row or row_key(row) != self.key:
             raise ReviewError("comment_not_found")
         elif action == "resolve":
-            if not operator and row["sent_revision"] is None:
+            unsent = self.sends and row["sent_revision"] is None
+            if not operator and unsent:
                 raise ReviewError("comment_not_found")
             if row["parent_comment_id"]:
                 raise ReviewError("comment_parent_invalid")
-            if row["sent_revision"] is None:
+            if unsent:
                 raise ReviewError("comment_unsent")
             resolved = msg.get("resolved", True)
-            if self.record.get("origin_thread_id") and not operator and (row["resolved"] or resolved is not True):
+            once = resolve_once or self.record.get("origin_thread_id") and not operator
+            if once and (row["resolved"] or resolved is not True):
                 raise ReviewError("comment_already_resolved")
             if not isinstance(resolved, bool):
                 raise ReviewError("asset_invalid", message="resolved must be boolean")

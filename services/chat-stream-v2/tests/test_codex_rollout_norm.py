@@ -219,6 +219,53 @@ def test_inbound_agent_message_counts_outbound_does_not() -> None:
     assert inbound[0]["raw"].get("sender") == "agent/primary/worker"
 
 
+@pytest.mark.parametrize(("message_type", "sealed"), [
+    ("FINAL_ANSWER", []), ("MESSAGE", []),
+    ("MESSAGE", [{"type": "encrypted_content", "encrypted_content": "sample"}]),
+])
+def test_collaboration_reply_adds_no_bubble_or_turn(message_type, sealed):
+    # Codex 0.171.0 to 0.177.3 send the native helper result back to the parent
+    # as an agent_message; an interim one also carries an encrypted item.
+    # Identical words from a user or a peer are still visible.
+    text = f"Message Type: {message_type}\nTask name: /root\nSender: /root/sample\nPayload:\nChild reply"
+    content = [{"type": "input_text", "text": text}]
+    internal = {
+        "type": "agent_message", "author": "/root/sample", "recipient": "/root", "content": sealed + content,
+        "internal_chat_message_metadata_passthrough": {
+            "content_item_metadata": [{"provenance": {"type": "tool", "namespace": "collaboration"}}
+                                      for _ in sealed + content],
+        },
+    }
+    typed = {"type": "message", "role": "user", "content": content}
+    peer = {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": f"[from hosta:v2-abc] [tell:t1]\n{text}"},
+    ]}
+    final = {"type": "message", "role": "assistant", "phase": "final_answer",
+             "content": [{"type": "output_text", "text": "Parent reply"}]}
+    records = [{"type": "response_item", "ordinal": i, "payload": payload}
+               for i, payload in enumerate((typed, peer, internal, final))]
+    events = normalize_codex_rollout_records(records, host="h", session_name="v2-codex")
+    assert [(event["kind"], event["text"]) for event in events] == [
+        ("USER", text), ("TELL", text), ("ASSIST_TEXT", "Parent reply"),
+    ]
+    assert sum(event["kind"] in INBOUND_TURN_KINDS for event in events) == 2
+    assert events[1]["raw"]["peer_payload"] == text
+    assert events[2]["raw"]["phase"] == "final_answer"
+
+
+@pytest.mark.parametrize("provenance", [None, {"type": "tool", "namespace": "other"},
+                                        {"type": "user", "namespace": "collaboration"}])
+def test_unrelated_agent_message_provenance_still_counts_as_tell(provenance):
+    text = "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/sample\nPayload:\nChild reply"
+    record = {"type": "response_item", "payload": {
+        "type": "agent_message", "author": "/root/sample", "recipient": "/root",
+        "content": [{"type": "input_text", "text": text}],
+        "internal_chat_message_metadata_passthrough": {"content_item_metadata": [{"provenance": provenance}]},
+    }}
+    event, = normalize_codex_rollout_records([record], host="h", session_name="v2-codex")
+    assert (event["kind"], event["text"], event["raw"]["sender"]) == ("TELL", text, "/root/sample")
+
+
 def test_classifier_covers_the_synthetic_envelope_inventory() -> None:
     """The classifier recognizes the setup-envelope vocabulary."""
     for tag in ("<environment_context>", "<recommended_plugins>", "<turn_aborted>"):
