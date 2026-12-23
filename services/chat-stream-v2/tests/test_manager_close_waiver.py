@@ -142,6 +142,19 @@ def test_remote_manager_close_keeps_intent_distinct_from_death(case, monkeypatch
                    "request_id": "manager-remote-close", "_auth_context": {
                        "token_verified": True, "stream_id": "local-peer:manager",
                        "session_generation": manager["session_generation"]}}
+            if case in {"offline", "busy", "unknown"}:
+                # A plain manager close cannot prove the seat idle or gone.
+                with pytest.raises(VerbError) as refused:
+                    await server._on_close(msg)
+                assert refused.value.code == "session_working"
+                assert refused.value.extra["fence_cause"] == {
+                    "offline": "host_unreachable", "busy": "working", "unknown": "capture_unproven"}[case]
+                assert (await store.fetch_session("remote-peer", "v2-offline"))["status"] == "open"
+                assert await store.get_deferred_reap("remote-peer:v2-offline") is None
+                assert peer.kills == 0
+                if case != "offline":
+                    return
+                msg = {**msg, "force": True, "request_id": "manager-remote-close-forced"}
             reply = await server._on_close(msg)
             row = await store.fetch_session("remote-peer", "v2-offline")
             deferred = await store.get_deferred_reap("remote-peer:v2-offline")

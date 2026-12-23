@@ -370,3 +370,15 @@ async def test_A1_claim_mismatch_both_direct_callers_await_sink(via_server):
         assert fact.episode_id == expected_episode('close_claim_mismatch', {'report_id': 'report-synthetic'}, ('report_id',))
     finally:
         store.stop()
+
+
+@pytest.mark.parametrize("cause,stage", [
+    ("working", "working"), ("capture_unproven", "capture_unproven"),
+    ("pane_unconfirmed", "pane_unconfirmed"), ("subagent_running", "subagent_running"),
+    ("seat is still working; free text", None), (None, None),
+])
+def test_reap_fenced_alert_keeps_the_fixed_cause_code(cause, stage):
+    fields = {'stream_id': 'fixture:v2-test', 'generation': 'g1', 'fence_cause': cause}
+    fact = adapt('reap_fenced', fields)
+    assert fact.stage == stage
+    assert fact.episode_id == expected_episode('reap_fenced', fields, ('stream_id', 'generation'))

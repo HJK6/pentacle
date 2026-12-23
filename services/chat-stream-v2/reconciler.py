@@ -581,7 +581,9 @@ class SessionReconciler:
                 result = await self.sessions.close(
                     host, name, "self_close_backlog_sweep",
                     expected_generation=generation, requires_hidden=True,
-                    defer_if_working=True,
+                    # requires_idle beside defer: a running subagent's
+                    # ambiguous screen defers too, never closes.
+                    defer_if_working=True, requires_idle=True,
                     attribution={
                         "closed_by": "self_close_sweep",
                         "auth_kind": authorized_by,

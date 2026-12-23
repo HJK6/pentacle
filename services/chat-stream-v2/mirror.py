@@ -209,6 +209,7 @@ def _extract_live_state(pane_text: str, provider: str) -> dict[str, object]:
     # hides `Working (`.
     normalized = [re.sub(r"^[•◦⎿]\s+", "", line) for line in lines]
     last_line = normalized[-1] if normalized else ""
+    interrupt_ambiguous = False
     if str(provider or "").lower() == "claude":
         is_working, working_label = _extract_claude_working_status(normalized)
         # Explicit-command smoke panes have no provider metadata and use the
@@ -217,11 +218,18 @@ def _extract_live_state(pane_text: str, provider: str) -> dict[str, object]:
         if not is_working:
             is_working, working_label = _extract_codex_working_status(normalized)
         # A streaming reply has no spinner row; the footer still offers
-        # interrupt. A background agent keeps that hint on an idle seat.
+        # interrupt. A running subagent keeps that hint on an idle seat, so
+        # with one the hint proves nothing: the screen reads idle and only a
+        # guarded close treats it as unproven. Other subagent footer text
+        # (`/tasks to see subagents`) keeps the screen idle without that
+        # finding. `← N agent` is a link, not work.
         footer = " · ".join(_claude_footer(lines))
-        if not is_working and "esc to interrupt" in footer and "agent" not in footer:
-            is_working, working_label = True, "Responding"
         background = _extract_claude_background(lines)
+        if not is_working and "esc to interrupt" in footer:
+            if any("subagent" in label for label in background):
+                interrupt_ambiguous = True
+            elif "subagent" not in footer:
+                is_working, working_label = True, "Responding"
     else:
         is_working, working_label = _extract_codex_working_status(normalized)
         background = _extract_codex_background(normalized)
@@ -231,6 +239,7 @@ def _extract_live_state(pane_text: str, provider: str) -> dict[str, object]:
         "working": is_working,
         "working_label": working_label,
         "background": background,
+        "interrupt_ambiguous": interrupt_ambiguous,
         "question": None,      # pane_question parser not lifted (lane 6)
     }
 

@@ -70,11 +70,12 @@ class Journey:
                               "2026-09-27T00:00:00Z"))
         await self.store.submit(op)
 
-    async def request(self):
+    async def request(self, *, defer=True, **guard):
         result = await self.server._on_close({
             "type": "close", "host": HOST, "session_name": "lane",
             "request_id": "close-lane", "reason": "accepted lane finished",
-            "defer_if_working": True, "_auth_context": await self.auth("primary"),
+            **({"defer_if_working": True} if defer else {}), **guard,
+            "_auth_context": await self.auth("primary"),
         })
         await self.rulings.stop()
         self.rid = result["ruling_request_id"]
@@ -384,4 +385,56 @@ def test_existing_unruled_deadline_release_also_preserves_safe_deferral(monkeypa
                 "SELECT body FROM v2_outbound_notices WHERE notice_id=?",
                 ("assistant-lane-ruling-unruled:" + env.rid,)).fetchone())
             assert body is not None and "admitted unruled: session_close " in body[0]
+    asyncio.run(go())
+
+
+def test_approved_plain_close_meeting_busy_seat_stays_pending_and_retries():
+    """A ruled close with no explicit choice gets the busy check on release. A
+    busy seat leaves the ruling approved and deferred, never approved but not
+    closed, and the next tick closes it once idle."""
+    async def go():
+        async with journey() as env:
+            await env.request(defer=False)
+            accepted = await env.approve()
+            assert env.tmux.kills == 0, accepted
+            assert accepted["outcome"]["type"] == "close.deferred"
+            assert (await env.row())["state"] == "approved"
+            await env.rulings.tick()
+            assert env.tmux.kills == 0 and (await env.row())["state"] == "approved"
+            env.tmux.text = "ready\n"
+            await env.rulings.tick()
+            assert (await env.store.fetch_session(HOST, "lane"))["status"] == "closed"
+            assert (await env.row())["state"] == "done" and env.tmux.kills == 1
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("guard", ["reap", "requires_idle"])
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+def test_approved_explicit_guard_meeting_busy_seat_stays_pending_and_retries(guard, restart, tmp_path):
+    """A ruled close that chose reap or requires_idle is not approved-but-not-closed
+    on a busy seat: it stays pending, survives a restart and closes once idle."""
+    async def go():
+        async with journey(tmp_path / "sessions.db") as env:
+            await env.request(defer=False, **{guard: True})
+            accepted = await env.approve()
+            assert env.tmux.kills == 0 and accepted["outcome"]["type"] == "close.deferred", accepted
+            assert (await env.row())["state"] == "approved"
+            active = env
+            if restart:
+                env.store.stop()
+                reopened = Store(str(tmp_path / "sessions.db"))
+                reopened.start()
+                active = Journey(reopened, env.tmux, env.config)
+                active.rid = env.rid
+                await active.sessions.refresh()
+            try:
+                await active.rulings.tick()
+                assert env.tmux.kills == 0 and (await active.row())["state"] == "approved"
+                env.tmux.text = "ready\n"
+                await active.rulings.tick()
+                assert (await active.row())["state"] == "done" and env.tmux.kills == 1
+            finally:
+                if restart:
+                    await active.rulings.stop()
+                    active.store.stop()
     asyncio.run(go())
