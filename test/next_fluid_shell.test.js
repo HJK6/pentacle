@@ -2687,7 +2687,9 @@ test('registered thread Status chip opens the single side panel without replacin
 });
 
 test('Bart mounted reply labels use the real history fixture, exact older source and addressed native composer', async t => {
-  const core = require('../pentacle-chat-core/src/index.ts');
+  const bundledCore = require('esbuild').buildSync({ entryPoints:[require.resolve('../pentacle-chat-core/src/index.ts')],
+    bundle:true, format:'iife', globalName:'fixtureCore', platform:'node', write:false }).outputFiles[0].text;
+  const core = new Function('require', bundledCore + '\nreturn fixtureCore;')(require);
   const capture = require('./fixtures/bart-thread-origin-wire.json');
   const initial = capture[6], older = capture[3], correction = capture[14];
   const threadId = initial.events[0].raw.thread_origin.thread_id;
@@ -2700,9 +2702,9 @@ test('Bart mounted reply labels use the real history fixture, exact older source
   const namespace = 'a'.repeat(64), scope = {namespace,connectionGeneration:'1'};
   const sessions = [
     { stream_id:stream, session_kind:'assistant_composite', session_generation:initial.session_generation,
-      title:'Bart', provider:'composite', host:'assistant', session_name:'assistant', online:true },
+      title:'Bart', visibility:'visible', provider:'composite', host:'assistant', session_name:'assistant', online:true },
     { stream_id:native.stream_id, session_generation:native.generation, session_kind:'session',
-      title:'Registered', provider:'codex', host:'fixture', session_name:'registered', online:true },
+      title:'Registered', visibility:'default', provider:'codex', host:'fixture', session_name:'registered', online:true },
   ];
   let model = {...core.initialPentacleStreamState,sessions};
   let allowed = true, changed = false, listReads = 0, nativeSends = [], historyCalls = [];
@@ -2784,4 +2786,59 @@ test('Bart mounted reply labels use the real history fixture, exact older source
   allowed=false;s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
   await eventually(()=>!s.$('[data-bart-thread-open]'));
   assert.equal(s.$('[data-pane=assistant] .thread-inner').dataset.rendered.includes('Music composer'),false);
+});
+
+test('Bart saved-thread reply preserves its draft through Cancel and writes once using the existing scoped editor', async t => {
+  const wire = threadWire, id = wire.show.thread_id, scope = {namespace:'a'.repeat(64),connectionGeneration:'1'};
+  const stream = 'fixture:assistant', answer = { id:'bart-answer', messageId:'publication:synthetic', daemonSeq:12,
+    timestamp:'2026-12-23T07:00:00Z', kind:'ASSIST_TEXT', text:'Answer for this thread', displayRule:'bubble:assistant',
+    tone:'assistant', isUser:false, threadOrigin:{direction:'from',threadId:id} };
+  let authorized=true, linked=false, writes=[];
+  const s=openShell(t,1080,null,false,window=>{
+    useRealChatView(window);
+    window.indexedDB=require('./helpers/thread_indexed_db').fakeIndexedDB();
+    const store=window.PentacleChatStore;
+    Object.assign(store,{
+      selectSessionDetail: requested => ({transcriptItems:requested===stream?[{...answer,...(!linked&&{threadOrigin:undefined})}]:[],remainingCount:0}),
+      replaceThreadOrigins(_stream,page){linked=!!page&&authorized;},
+    });
+    Object.assign(window.cc,{
+      threadScopeGet:async()=>authorized?scope:null,
+      threadList:async()=>wire.list,
+      threadShow:async(_,requested)=>{
+        assert.equal(requested,id);
+        if(!authorized)throw Object.assign(new Error('Thread unavailable'),{code:'thread_unavailable'});
+        return {...wire.show,append_protocol:'composite_v2',append_target:null};
+      },
+      threadTimeline:async()=>wire.timeline,
+      threadPending:async(_,requested,requestId)=>({type:'thread_ledger.thread.pending.v2.ok',thread_id:requested,request_id:requestId,records:[],next_key:null}),
+      threadAppend:async(_,payload)=>{writes.push(payload);return{type:'thread_ledger.thread.append.v2.ok',thread_id:payload.thread_id,request_id:payload.request_id,state:'saved',dispatch_id:'fixture-dispatch'};},
+      requestStreamEvents:async args=>({ok:true,complete:true,stream_id:args.streamId,received:1,exhausted:true,originEvents:authorized?[answer]:[]}),
+    });
+  });
+  await eventually(()=>s.$('[data-bart-thread-reply]'));
+  draft(s,'[data-pane=assistant]','Bart draft stays');
+  s.$('[data-bart-thread-reply]').click();
+  const first=await eventually(()=>s.$('.bart-thread-address [data-next-message]'));
+  first.value='Saved thread draft';first.dispatchEvent(new s.window.Event('input',{bubbles:true}));
+  for(let i=0;i<10;i++)await flush();
+  s.$('[aria-label="Cancel thread reply"]').click();
+  assert.equal(s.$('[data-pane=assistant] [data-next-message]').value,'Bart draft stays');
+  s.$('[data-bart-thread-reply]').click();
+  const second=await eventually(()=>s.$('.bart-thread-address [data-next-message]'));
+  assert.equal(second.value,'Saved thread draft');
+  assert.equal(s.$('.threads-detail'),null);
+  s.$('.bart-thread-address [data-next-send]').click();
+  await eventually(()=>writes.length);
+  assert.equal(writes.length,1);assert.equal(writes[0].thread_id,id);assert.equal(writes[0].input,'Saved thread draft');
+  assert.equal(writes[0].type,'thread_ledger.thread.append.v2');
+  assert.equal(s.calls.some(([action])=>action==='send'),false);
+  await eventually(()=>!second.value);
+  second.value='Keep after denial';second.dispatchEvent(new s.window.Event('input',{bubbles:true}));
+  for(let i=0;i<10;i++)await flush();
+  authorized=false;
+  s.$('.bart-thread-address [data-next-send]').click();
+  for(let i=0;i<10;i++)await flush();
+  assert.equal(writes.length,1);
+  assert.match(s.$('.bart-thread-address').textContent,/unavailable|saved/i);
 });

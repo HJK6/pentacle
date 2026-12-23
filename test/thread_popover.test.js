@@ -132,6 +132,7 @@ test('reopening a confirmed list paints it before the next list reply, then refr
 
 test('reopening a confirmed conversation paints its page before show and timeline refresh, and a refusal retires it', async t => {
   const {host, calls, open, cc} = fixture(t);
+  cc.threadTimeline = async () => wire.timeline;
   const first = await open(); calls[0](wire.list); await flush();
   host.querySelector('[aria-label="Open Existing"]').click(); await flush(); await flush();
   assert.match(host.textContent, /Both checks passed/);
@@ -199,6 +200,7 @@ test('Assistant browse and the mounted picker share one scoped passive list and 
 
 test('cached direct link verifies by ID while the attention list filters it, and late reads respect Back', async t => {
   const {host, calls, open, cc} = fixture(t);
+  cc.threadTimeline = async () => wire.timeline;
   const first = await open(); calls[0](wire.list); await flush();
   host.querySelector('[aria-label="Open Existing"]').click(); await flush(); await flush();
   assert.match(host.textContent, /Both checks passed/); first.destroy();

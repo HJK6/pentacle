@@ -48,8 +48,6 @@ const { createChatWindow, chatFor, renderLedgerHistory, paneFor, selecting, atLa
 const { createChatHistory } = require('./chat_history');
 const { createBartThreadLabels, replyRoute, sameScope } = require('./bart_thread_labels');
 const { registeredSendGuard } = require('./thread_chat');
-const { createThreadShellBoundary } = require('./thread_shell_boundary');
-const { mountThreadPanel } = require('./thread_panel');
 const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
@@ -454,9 +452,12 @@ function openThreads() {
   threadsButton.setAttribute('aria-expanded', 'true');
 }
 const addressedDrafts = new Map();
+const addressNotice = node('div', 'bart-thread-address-error', assistantComposer);
+addressNotice.setAttribute('role', 'status'); addressNotice.hidden = true;
+function showAddressNotice(text = '') { addressNotice.textContent = text; addressNotice.hidden = !text; }
 let addressedThread = null, addressRevision = 0;
 function clearAddress() {
-  addressRevision++;
+  addressRevision++; showAddressNotice();
   if (!addressedThread) return;
   const prior = addressedThread;
   addressedThread = null;
@@ -470,7 +471,7 @@ function cancelAddress() {
   assistantComposerControl?.focus();
 }
 function refuseAddress(address) {
-  if (addressedThread !== address) return;
+  if (addressedThread !== address || address.refused) return;
   address.refused = true;
   address.dispose?.();
   address.root.querySelector('.bart-thread-address-heading span').textContent = 'Thread reply unavailable';
@@ -481,17 +482,22 @@ function refuseAddress(address) {
 async function addressBartReply(id) {
   const label = bartLabels.labels().get(id);
   if (!label?.writable || !label.route || !label.scope) return;
-  const ticket = ++addressRevision;
+  const ticket = ++addressRevision; showAddressNotice();
+  const failed = () => {
+    if (ticket !== addressRevision) return;
+    showAddressNotice('Thread unavailable. Select it again.');
+    bartLabels.clear(); void bartLabels.request(true);
+  };
   const home = assistantSession()?.stream_id;
   let start, route;
   try {
     start = await cc.threadScopeGet();
-    if (!sameScope(start, label.scope)) return;
+    if (!sameScope(start, label.scope)) { failed(); return; }
     route = replyRoute(decodeThreadShow(await cc.threadShow(start.namespace, id, 'composite_v2', 'refresh'), id), id);
-    if (!sameScope(start, await cc.threadScopeGet())) return;
-  } catch (_) { return; }
-  if (ticket !== addressRevision || assistantSession()?.stream_id !== home || bartLabels.labels().get(id) !== label
-    || !route || JSON.stringify(route) !== JSON.stringify(label.route)) return;
+    if (!sameScope(start, await cc.threadScopeGet())) { failed(); return; }
+  } catch (_) { failed(); return; }
+  if (ticket !== addressRevision || assistantSession()?.stream_id !== home) return;
+  if (bartLabels.labels().get(id) !== label || !route || JSON.stringify(route) !== JSON.stringify(label.route)) { failed(); return; }
   clearAddress();
   void assistantComposerControl?.dispose?.();
   assistantComposerStream = home;
@@ -517,21 +523,12 @@ async function addressBartReply(id) {
     address.control = control; address.dispose = () => void control.dispose();
     control.focus();
   } else {
-    editor.textContent = 'Loading thread…';
-    const boundary = createThreadShellBoundary({ readScope: async () => {
-      const current = await cc.threadScopeGet();
-      return addressedThread === address && sameScope(start, current) ? current : null;
-    } });
-    address.dispose = () => { boundary.invalidate(); void address.control?.destroy(); };
-    try {
-      editor.replaceChildren();
-      const control = await mountThreadPanel(editor, { cc, boundary, env: window, initialThreadId: id,
-        addressedRoute: route, addressedVoice: voice, recorderOptions: microphone.recorderOptions,
-        getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
-        onScopeLost: () => refuseAddress(address), onRevoke: () => refuseAddress(address) });
-      if (addressedThread !== address || address.refused) { void control.destroy(); return; }
-      address.control = control;
-    } catch (_) { refuseAddress(address); }
+    const control = mountThreadPopover(editor, { env: window, initialThreadId: id,
+      addressedRoute: route, addressedVoice: voice, addressedScope: start, recorderOptions: microphone.recorderOptions,
+      getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
+      onScopeLost: () => refuseAddress(address), onRevoke: () => refuseAddress(address) });
+    address.control = control;
+    address.dispose = () => control.destroy();
   }
 }
 function mountAssistantComposer(id) {

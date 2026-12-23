@@ -1176,3 +1176,4 @@ html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-
 .bart-thread-address { min-width: 0; }
 .bart-thread-address-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--dim); font-size: 12.5px; }
 .bart-thread-source-back { color: var(--dim); font: inherit; }
+.bart-thread-address-error{color:var(--amber);font-size:12.5px;padding:4px 8px}

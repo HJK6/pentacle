@@ -68,7 +68,7 @@ function createThreadPopover(cc) {
     const handle = { destroy, moveTo(destination) {
       host = destination;
       host.replaceChildren(root);
-    }, invalidateFiling(id) { control?.invalidateFiling(id); }, getNamespace: () => boundary.current().scope };
+    }, cancelRecording() { return control?.cancelRecording?.(); }, invalidateFiling(id) { control?.invalidateFiling(id); }, getNamespace: () => boundary.current().scope };
     const boundary = createThreadShellBoundary({ readScope: () => readScope(current) });
     function message(text) {
       const line = doc.createElement('p');
@@ -100,7 +100,8 @@ function createThreadPopover(cc) {
     function unavailable() {
       if (!current()) return;
       destroy();
-      if (host === popover) popover.replaceChildren(message('Threads unavailable.'));
+      if (options.onScopeLost) options.onScopeLost();
+      else if (host === popover) popover.replaceChildren(message('Threads unavailable.'));
       else onClose?.();
     }
     // Reopen waits for the authenticated scope, but never displays a second

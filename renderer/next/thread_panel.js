@@ -42,10 +42,11 @@ function exactThreadQuestion(reply, requestId, threadId, candidate) {
 async function mountThreadPanel(host, { cc, boundary, questionController, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
   icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor, browseStateFor,
-  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice, cacheFor, ownsCache, readList } = {}) {
+  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice, addressedScope, cacheFor, ownsCache, readList } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
-  if (!namespace) throw new Error('Threads unavailable');
+  if (!namespace || (addressedScope && (namespace !== addressedScope.namespace
+    || initial.connectionGeneration !== addressedScope.connectionGeneration))) throw new Error('Threads unavailable');
   const store = await openStore({ indexedDB: env.indexedDB, name: 'pentacle-thread-drafts-v1' });
   if (boundary.current().scope !== namespace || boundary.current().connectionGeneration !== initial.connectionGeneration) {
     store.close(); throw new Error('Threads unavailable');
@@ -651,6 +652,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
   }
   if (addressedRoute) {
+    host.replaceChildren();
     view = { destroy() { return activeComposer?.dispose(); } };
     selectThread(initialThreadId);
     const thread = { id: initialThreadId, title: '' };
