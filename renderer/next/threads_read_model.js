@@ -9,6 +9,7 @@ const {
 const { groupThreadsByLane } = require('../../pentacle-chat-core/src/services/threadLaneGroups.ts');
 const { threadListStatusFacts, threadDetailStatusFacts } = require('../../pentacle-chat-core/src/services/threadStatusFacts.ts');
 const { readFiling, filingHue } = require('./thread_filing');
+const { parseDashboardLinkEvent } = require('../../pentacle-chat-core/src/services/dashboardLinks.ts');
 
 function lanePresentation(filing, group) {
   if (!filing) return { lane: 'Lane unavailable', laneState: 'unknown', homeLaneId: null };
@@ -65,12 +66,16 @@ function presentTimelinePage(page, threadMedia = false) {
   return {
     entries: page.entries.map(row => {
       const body = threadEntryBody(row), presentation = threadEntryPresentation(row);
+      const dashboardLink = presentation === 'reply' && body.full && !body.sourceMissing
+        ? parseDashboardLinkEvent({ raw: { dashboard_link: row.dashboard_link } }) : null;
       return {
         identity: [row.subject_kind, row.subject_stream, row.subject_id],
         kind: presentation === 'activity' ? 'event' : presentation,
         ...(threadMedia && presentation === 'input' && body.full && !body.sourceMissing && {
           ...(row.attachments && { attachments: row.attachments }), ...(row.voice && { voice: row.voice }),
         }),
+        ...(dashboardLink && { dashboardLink, attachments: Array.isArray(row.attachments)
+          ? row.attachments.filter(item => item?.mime === 'image/png' && /^[0-9a-f]{64}$/.test(item.key)) : undefined }),
         text: body.text, fullText: body.full, preview: presentation !== 'activity' && !body.full,
         sourceMissing: body.sourceMissing, happenedAt: row.happened_at, detail: row.detail,
         author: row.author, pointer: row.pointer, requestId: row.request_id,

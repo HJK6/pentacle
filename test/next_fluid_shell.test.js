@@ -2435,3 +2435,60 @@ test('Threads popover immediately reprojects lane titles from authorized shell i
   assert.deepEqual(headings(), ['Lane unavailable', 'Lane unavailable']);
   assert.deepEqual(reads, ['open_attention']);
 });
+
+for (const closed of [false, true]) {
+  test(`thread Design preview opens the exact screen ${closed ? 'from a finished thread link' : 'after a live history refresh'}`, async t => {
+    const wire = threadWire, id = wire.show.thread_id, sha = 'b'.repeat(64), revision = 'a'.repeat(64);
+    const row = { ...wire.timeline.entries[0], text: 'Review the phone screen', opening_words: 'Review the phone screen',
+      dashboard_link: { dashboard: 'design', target: { project_id: 'example', design_id: 'orders', view_id: 'phone' },
+        title: 'Phone screen', subtitle: 'Orders', revision_id: revision }, attachments: [{ key: sha, mime: 'image/png' }] };
+    let entries = closed ? [row] : [], poll;
+    const fetches = [];
+    const s = openShell(t, 1440, null, false, window => {
+      useRealChatView(window);
+      Object.assign(window.PentacleChatCore, require('../pentacle-chat-core/src/services/dashboardLinks.ts'));
+      window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+      if (closed) {
+        window.history.replaceState(null, '', '/next/?thread=' + id);
+        window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true };
+      }
+      const set = window.setTimeout.bind(window);
+      window.setTimeout = (fn, ms) => { if (ms === 5000) { poll = fn; return 0; } return set(fn, ms); };
+      window.fetch = async url => {
+        if (url !== '/api/designs') throw new Error('Fixture catalog only');
+        return Response.json({ schema: 'design-catalog.v1', projects: [{ id: 'example', title: 'Example', revision_id: revision,
+          manifest: { views: ['home', 'phone'].map(view => ({ id: view, title: view, screenshots: [{ path: `screenshots/${view}.png` }] })) },
+          designs: [{ id: 'orders', title: 'Orders', nodes: ['home', 'phone'].map((view, i) => ({ type: 'screen', view,
+            title: view, x: i * 500, y: 0, w: 400, h: 800 })) }] }] });
+      };
+      Object.assign(window.cc, {
+        async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+        async threadHomeResolve() { throw new Error('thread_not_found'); },
+        async threadList(scope, view) { return closed ? { ...wire.list, view, threads: [] } : wire.list; },
+        async threadShow() { return closed ? { ...wire.show, state: 'finished' } : wire.show; },
+        async threadTimeline(_scope, _id, after) {
+          const rows = after ? [] : entries, last = rows.at(-1);
+          return { ...wire.timeline, entries: rows, next_key: last ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+        },
+        async chatFetchBlob(key) { fetches.push(key); return { ok: true, content_b64: 'fixture' }; },
+      });
+    });
+    if (!closed) {
+      s.$('[aria-label=Threads]').click();
+      (await eventually(() => s.$('.popover .threads-row'))).click();
+      await eventually(() => poll);
+      entries = [row];
+      await poll();
+    }
+    const button = await eventually(() => s.$('.thread-card [data-next-design-link]'));
+    const image = button.querySelector('img');
+    image.dispatchEvent(new s.window.Event('error'));
+    await eventually(() => image.getAttribute('src')?.startsWith('data:image/png;base64,'));
+    image.dispatchEvent(new s.window.Event('load'));
+    assert.equal(image.parentElement.hidden, false);
+    assert.deepEqual(fetches, [sha]);
+    button.click();
+    await eventually(() => s.window.location.pathname === '/next/design/example/orders/phone');
+    assert.equal(s.$('.design-card').hidden, false);
+  });
+}

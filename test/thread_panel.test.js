@@ -1973,3 +1973,40 @@ test('mounted ledger refresh expires details while retaining draft, cursor and s
   assert.equal(page.calls('thread_ledger.timeline').length, 2);
   assert.equal(page.frames.filter(f => /thread\.append\.v[12]$/.test(f.type)).length, 0);
 });
+
+test('published thread Design renders the shared button, exact screen and PNG fallback on reopen', async () => {
+  const { readTimelinePage } = require('../renderer/next/threads_read_model');
+  const { renderThreadHistory } = require('../renderer/next/thread_history');
+  const { hydrateDesignPreviews } = require('../renderer/next/design_links');
+  const dom = new JSDOM('<main></main>', { runScripts: 'outside-only' });
+  const env = dom.window, host = env.document.querySelector('main');
+  env.eval(chatView);
+  const sha = 'b'.repeat(64), dashboard_link = { dashboard: 'design', target: {
+    project_id: 'example', design_id: 'orders', view_id: 'phone',
+  }, title: 'Phone screen', subtitle: 'Orders', revision_id: 'a'.repeat(64) };
+  const row = { ...wire.timeline.entries[0], dashboard_link, attachments: [{ key: sha, mime: 'image/png' }] };
+  const page = { ...wire.timeline, entries: [row], next_key: [row.happened_at, row.subject_id, row.subject_kind, row.subject_stream] };
+  try {
+    for (const chat of [true, false]) {
+      const projected = readTimelinePage(page).entries;
+      renderThreadHistory(host, projected, env.chatView, { chat });
+      const button = host.querySelector('[data-next-design-link]');
+      assert.ok(button, 'Design preview button is missing');
+      assert.equal(button.dataset.nextDesignLink, '/next/design/example/orders/phone');
+      assert.match(button.textContent, /Phone screen/);
+      const img = button.querySelector('img');
+      assert.equal(img.dataset.png, sha);
+      const requests = [];
+      hydrateDesignPreviews(host, async key => { requests.push(key); return { ok:true, content_b64:'fixture' }; });
+      img.dispatchEvent(new env.Event('error'));
+      await flush();
+      assert.deepEqual(requests, [sha]);
+      img.dispatchEvent(new env.Event('load'));
+      assert.equal(img.parentElement.hidden, false);
+    }
+    for (const patch of [{ full_text:false }, { source_missing:true }]) {
+      renderThreadHistory(host, readTimelinePage({...page, entries:[{...row, ...patch}]}).entries, env.chatView);
+      assert.equal(host.querySelector('[data-next-design-link]'), null);
+    }
+  } finally { dom.window.close(); }
+});

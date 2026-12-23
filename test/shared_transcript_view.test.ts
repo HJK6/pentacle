@@ -1702,6 +1702,30 @@ test('Next uses typed Design previews while legacy and malformed links keep thei
   }
 });
 
+test('registered thread Design publication is a single native Chat preview live and after history replay', () => {
+  const png = { key: 'a'.repeat(64), mime: 'image/png', size: 67 };
+  const link = { dashboard: 'design', target: { project_id: 'sample', design_id: 'orders', view_id: 'phone' },
+    title: 'Phone screen', subtitle: 'Orders', revision_id: 'b'.repeat(64) };
+  const event = makeEvent({ daemon_seq: 7, kind: 'ASSIST_TEXT', text: '',
+    message_id: 'publication:thread-post:fixture:design', publish_kind: 'prose', attachments: [png], raw: {
+      assistant_composite: true, publish_kind: 'prose', dispatch_id: '', actor_stream_id: STREAM,
+      published_by: { stream_id: STREAM, generation: 'fixture-generation' }, thread: { id: 'fixture-thread', title: 'Fixture' },
+      dashboard_link: link,
+    } });
+  const { dom, container } = newDom();
+  try {
+    for (const ingress of ['live', 'snapshot', 'stream_events']) {
+      const controller = controllerWithEvents(ingress === 'live' ? [event, event] : []);
+      if (ingress !== 'live') controller.applyFrame({ type: ingress, stream_id: STREAM, sessions: [makeSession()], events: [event] });
+      container.innerHTML = renderTranscriptTimelineHtml(controller.selectSessionDetail(STREAM), CHROME, { showDashboardLinks: true });
+      const buttons = container.querySelectorAll('[data-next-design-link]');
+      assert.equal(buttons.length, 1, ingress);
+      assert.equal(buttons[0].getAttribute('data-next-design-link'), '/next/design/sample/orders/phone');
+      assert.equal(buttons[0].querySelector('img')?.getAttribute('data-png'), png.key);
+    }
+  } finally { dom.window.close(); }
+});
+
 test('handoff notes stay visible with either duration setting and operator copies stay user messages', () => {
   const text = 'Continue the work.\n<fixture> ' + 'x'.repeat(300);
   const controller = controllerWithEvents([

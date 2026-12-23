@@ -476,4 +476,4 @@ When showing a design in chat, use `agent-orch send-design-link` from the
 library host. It attaches the selected revision's recorded PNG and links to
 the current board or screen. Board links use the first screen's recorded PNG.
 See [Send a Design link](../services/agent-orch/README.md#send-a-design-link)
-for the request ID and front-desk form.
+for the request ID, front-desk form and explicit `--thread` destination.

@@ -2114,3 +2114,18 @@ same post. If an ID is omitted, the command generates one for that invocation.
 
 A regular seat posts to its own chat. The bound front desk uses the assistant
 publication path and supplies `--note-type` and `--ref` as for `send-image`.
+
+To share a preview in an open thread, the current lead or bound desk specifies
+the exact thread ID from `thread-ledger thread show`:
+
+```sh
+agent-orch send-design-link sample orders phone \
+  --thread thr-0123456789abcdef0123456789abcdef \
+  --caption "Review the phone screen" --request-id review-orders-phone
+```
+
+The preview appears in the registered Chat and its thread history, or in the
+thread's own conversation when it has no registered Chat. Reusing the request
+ID in the same thread keeps one post. The daemon verifies the lead generation
+and the managed PNG receipt on publication. The exact screen opens through the
+same Design viewer as an ordinary chat preview.

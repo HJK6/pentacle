@@ -315,6 +315,8 @@ function threadStream() {
 const seatElement = key => state.layout[key] === THREAD_PANE && !cards[key].id ? threadCard : cards[key].element;
 for (const event of ['focusin', 'pointerdown']) threadCard.addEventListener(event, () => usePane(threadSeat()));
 threadCard.addEventListener('click', event => {
+  const designLink = event.target.closest('[data-next-design-link]');
+  if (designLink && threadSeat()) { followDesignLink(threadSeat(), designLink.dataset.nextDesignLink); return; }
   const button = event.target.closest(pictures.selector);
   if (button?.dataset.viewerSrc && threadSeat()) openPicture(threadCard, button, threadSeat());
 });
@@ -1251,6 +1253,7 @@ function syncLayout(admitted = null) {
 function syncDesignLinkMarks() {
   const path = designCard.hidden ? null : currentDesignPath;
   markDesignLinks(assistantInner, path);
+  markDesignLinks(threadCard, path);
   for (const card of Object.values(cards)) markDesignLinks(card.transcript, path);
 }
 
@@ -1419,6 +1422,11 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
     if (stamp === rendered) return;
     rendered = stamp;
     renderThreadHistory(transcript, rows.reverse(), view);
+    hydrateDesignPreviews(transcript, async key => {
+      if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return null;
+      const result = await cc.chatFetchBlob(key);
+      return dialog.open && matchesScope(await cc.threadScopeGet()) ? result : null;
+    });
     markers.showHistory(transcript, 'home', streamId, rows);
     if (!rows.length && cursor === null) transcript.textContent = 'Earlier history unavailable';
   }
@@ -1432,6 +1440,15 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
     if (place && assistantSession()?.stream_id === streamId) assistantThread.scrollTop = restoreTranscriptPlace(assistantInner, place);
   }, { once: true });
   closeButton.onclick = reader.close;
+  transcript.addEventListener('click', async event => {
+    const link = event.target.closest('[data-next-design-link]');
+    if (!link) return;
+    try {
+      if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return;
+      reader.close();
+      followDesignLink('assistant', link.dataset.nextDesignLink);
+    } catch { reader.close(); }
+  });
   async function load() {
     if (!dialog.open || loading || cursor === null || anchorKey === null) return;
     loading = true;
