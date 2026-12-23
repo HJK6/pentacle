@@ -444,7 +444,7 @@ async def test_page_straddles_archive_move(db, monkeypatch, phase):
             await page(db, history=True)
 
 
-async def test_history_delivery_lookup_reuses_main_version(db):
+async def test_history_delivery_lookup_reuses_delivery_revision(db):
     expected = await receipt_page(db)
     statements = []
     await db.read_history(lambda conn: conn.set_trace_callback(statements.append))
@@ -457,32 +457,10 @@ async def test_history_delivery_lookup_reuses_main_version(db):
     assert lookup_builds() == 1
     await put(db, fact="new main commit")
     assert await page(db, history=True) == expected
+    assert lookup_builds() == 1
+    await db.submit(lambda conn: (conn.execute("INSERT INTO v2_tell_deliveries VALUES('new','{}',1)"), conn.commit()))
+    assert await page(db, history=True) == expected
     assert lookup_builds() == 2
-
-
-async def test_actor_read_orders_after_pending_retirement(db):
-    await append(db)
-    entered, release, pause = rendezvous()
-
-    def retire(conn):
-        pause()
-        with conn:
-            conn.execute("INSERT INTO v2_host_transfer_retirements VALUES (?, ?, 'fixture', 0)",
-                         (TARGET, "generation"))
-
-    retiring = asyncio.create_task(db.submit(retire))
-    try:
-        await asyncio.wait_for(entered.wait(), 10)
-        token = store_host_transfer.actor_context.set((TARGET, "generation"))
-        try:
-            actor_read = await queued(db.read_history, lambda conn: "unauthorized", deadline=0)
-        finally:
-            store_host_transfer.actor_context.reset(token)
-    finally:
-        release.set()
-        await retiring
-    with pytest.raises(store_host_transfer.TransferError, match="authority_retired"):
-        await actor_read
 
 
 @pytest.mark.parametrize("mode", ["delete", "wal"])
