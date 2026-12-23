@@ -1338,14 +1338,21 @@ module.exports.assistantCarry = isolated(async ctx => {
   await mouse(s,'mouseReleased',box.left+150,box.top+200);
   cancelled=await fluidRead(s); fluidCheck(ctx,'lost capture cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
   await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200);
-  await s.send('Emulation.setDeviceMetricsOverride',{width:1300,height:900,deviceScaleFactor:1,mobile:false});
-  await s.waitFor('window.innerWidth===1300',{timeoutMs:ctx.timeoutMs});
+  // The width changes before its resize event runs, and a resize that lands after a later
+  // press cancels that carry. Wait for the event that reports the requested width.
+  const resizeTo=async width=>{
+    await s.eval(`(() => {window.__resizedTo=0; const seen=()=>{if(window.innerWidth!==${width})return; window.__resizedTo=${width}; window.removeEventListener('resize',seen);}; window.addEventListener('resize',seen);})()`);
+    await s.send('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
+    await s.waitFor(`window.__resizedTo===${width}`,{timeoutMs:ctx.timeoutMs});
+  };
+  await resizeTo(1300);
   await mouse(s,'mouseReleased',box.left+150,box.top+200);
   cancelled=await fluidRead(s); fluidCheck(ctx,'resize cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
-  await s.send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+  await resizeTo(1440);
   await s.eval(`(() => {const b=document.querySelector('.rail .brand');b.dispatchEvent(new PointerEvent('pointerdown',{pointerId:7,pointerType:'touch',button:0,bubbles:true,clientX:80,clientY:80}));b.dispatchEvent(new PointerEvent('pointermove',{pointerId:7,pointerType:'touch',bubbles:true,clientX:400,clientY:300}));b.dispatchEvent(new PointerEvent('pointerup',{pointerId:7,pointerType:'touch',bubbles:true,clientX:400,clientY:300}));})()`);
   fluidCheck(ctx,'touch never carries',!(await fluidRead(s)).zone && !(await s.eval("!!document.querySelector('.assistant-carry-tag:not([hidden])')")));
   await railClick(s,'Threads');
+  fluidCheck(ctx,'the list is open before the press',await s.eval("!document.querySelector('.popover').hidden"));
   await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+160,box.top+200);
   fluidCheck(ctx,'starting carry closes the open list',await s.eval("document.querySelector('.popover').hidden"));
   await esc(s); await mouse(s,'mouseReleased',box.left+160,box.top+200);
