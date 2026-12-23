@@ -856,6 +856,126 @@ def _home_thread_tags(conn, stream, members):
         (stream, json.dumps(list(members))))}
 
 
+def initialize_about_links(conn):
+    """Set the one-time admission boundary before any post-launch association."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_thread_link_start (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), event_id INTEGER NOT NULL)""")
+    conn.execute("""INSERT OR IGNORE INTO v2_assistant_thread_link_start
+        SELECT 1, coalesce((SELECT seq FROM sqlite_sequence WHERE name='session_event_tail'),0)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_thread_links (
+        stream_id TEXT NOT NULL, message_id TEXT NOT NULL, event_id INTEGER NOT NULL,
+        thread_ids_json TEXT NOT NULL, revision INTEGER NOT NULL,
+        PRIMARY KEY(stream_id,message_id))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_assistant_thread_link_updates (
+        stream_id TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
+        response_json TEXT NOT NULL, PRIMARY KEY(stream_id,request_id))""")
+
+
+def about_ids(value, *, answer=False):
+    from thread_tags import THREAD_ID
+
+    if (not isinstance(value, list) or (answer and len(value) > 1)
+            or any(not isinstance(item, str) or not THREAD_ID.fullmatch(item) for item in value)
+            or len(set(value)) != len(value)):
+        raise ValueError("assistant_about_invalid")
+    return value
+
+
+def require_about_desk(conn, ledger, actor, generation):
+    if ledger is None:
+        raise ValueError("assistant_about_unauthorized")
+    binding = ledger.composite.owed.binding(conn)
+    if (binding.get("stream_id"), binding.get("generation")) != (actor, generation):
+        raise ValueError("assistant_about_unauthorized")
+    _assistant_actor_conn(conn, actor, generation)
+
+
+def _about_source(conn, stream, message):
+    from assistant_thread_origins import home_event
+    from retention import RetentionError
+
+    try:
+        sequence = home_event(conn, stream, message)
+        boundary = conn.execute("SELECT event_id FROM v2_assistant_thread_link_start WHERE singleton=1").fetchone()
+    except (ValueError, TypeError, KeyError, AttributeError, sqlite3.Error, RetentionError) as exc:
+        raise ValueError("assistant_about_source_unavailable") from exc
+    if type(sequence) is not int or boundary is None or type(boundary[0]) is not int or sequence <= boundary[0]:
+        raise ValueError("assistant_about_source_unavailable")
+    return sequence
+
+
+def _about_revision(conn, stream, message, sequence):
+    row = conn.execute("""SELECT event_id,revision,thread_ids_json FROM v2_assistant_thread_links
+        WHERE stream_id=? AND message_id=?""", (stream, message)).fetchone()
+    if row and row["event_id"] != sequence:
+        raise ValueError("assistant_about_source_unavailable")
+    return (row["revision"], json.loads(row["thread_ids_json"])) if row else (0, [])
+
+
+def _save_about(conn, stream, message, sequence, ids, revision):
+    from assistant_thread_origins import _accessible
+
+    for identity in ids:
+        if not _accessible(conn, stream, identity):
+            raise ValueError("assistant_about_target_unavailable")
+    conn.execute("""INSERT INTO v2_assistant_thread_links VALUES (?,?,?,?,?)
+        ON CONFLICT(stream_id,message_id) DO UPDATE SET
+        thread_ids_json=excluded.thread_ids_json,revision=excluded.revision""",
+                 (stream, message, sequence, json.dumps(ids), revision))
+
+
+def initial_about(conn, stream, message, ids):
+    sequence = _about_source(conn, stream, message)
+    revision, _ = _about_revision(conn, stream, message, sequence)
+    if revision:
+        raise ValueError("assistant_about_revision_conflict")
+    _save_about(conn, stream, message, sequence, ids, 1)
+
+
+def about_readback(conn, ledger, stream, message, actor, generation):
+    from assistant_thread_origins import _accessible
+
+    require_about_desk(conn, ledger, actor, generation)
+    if not isinstance(message, str) or not message:
+        raise ValueError("assistant_about_invalid")
+    sequence = _about_source(conn, stream, message)
+    revision, ids = _about_revision(conn, stream, message, sequence)
+    return {"message_id": message, "daemon_seq": sequence, "revision": revision,
+            "about_thread_ids": [identity for identity in ids if _accessible(conn, stream, identity)]}
+
+
+def correct_about(conn, ledger, stream, request, inputs, expected, actor, generation):
+    require_about_desk(conn, ledger, actor, generation)
+    if type(expected) is not int or expected < 0 or len(inputs) != 1:
+        raise ValueError("assistant_about_invalid")
+    message, spec = next(iter(inputs.items()))
+    if not isinstance(message, str) or not message or not isinstance(spec, dict) or set(spec) != {"about_thread_ids"}:
+        raise ValueError("assistant_about_invalid")
+    ids = about_ids(spec["about_thread_ids"], answer=message.startswith("publication:"))
+    digest = hashlib.sha256(json.dumps([message, ids, expected], separators=(",", ":")).encode()).hexdigest()
+    prior = conn.execute("""SELECT digest,response_json FROM v2_assistant_thread_link_updates
+        WHERE stream_id=? AND request_id=?""", (stream, request)).fetchone()
+    if prior:
+        if prior["digest"] != digest:
+            raise ValueError("assistant_about_conflict")
+        return json.loads(prior["response_json"])
+    sequence = _about_source(conn, stream, message)
+    revision, _ = _about_revision(conn, stream, message, sequence)
+    if expected != revision:
+        raise ValueError("assistant_about_revision_conflict")
+    _save_about(conn, stream, message, sequence, ids, revision + 1)
+    response = {"status": "corrected", "message_id": message, "daemon_seq": sequence,
+                "revision": revision + 1, "about_thread_ids": ids}
+    conn.execute("INSERT INTO v2_assistant_thread_link_updates VALUES (?,?,?,?)",
+                 (stream, request, digest, json.dumps(response)))
+    return response
+
+
+def _without_about(classification):
+    return {key: {field: value for field, value in spec.items() if field != "about_thread_ids"}
+            for key, spec in classification.items()}
+
+
 def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, unavailable=False, replay=False,
                                     stream=None, correction=False, ledger=None) -> dict[str, dict]:
     """Normalize each input's exact tags, optional status hints and none reason, reusing the
@@ -864,6 +984,8 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     import thread_tags
     from thread_status_enforcement import enabled
     fields = {"tags", "none_reason"}
+    if not correction:
+        fields.add("about_thread_ids")
     if replay or enabled(conn):
         fields.add("status_by_thread")
     kinds = thread_tags.routing_kinds(conn, unavailable=unavailable)
@@ -917,6 +1039,8 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
                                       or not ordinary_scope(conn, ledger, thread) for thread in hints)):
                 raise ValueError("assistant_classify_tags_invalid")
             entry["status_by_thread"] = hints
+        if "about_thread_ids" in spec:
+            entry["about_thread_ids"] = about_ids(spec["about_thread_ids"])
         classification[input_id] = entry
     return classification
 
@@ -933,6 +1057,7 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
         return {"status": "coverage_mismatch", "pending": sorted(pending_ids),
                 "missing": sorted(pending_ids - submitted_ids),
                 "stale": sorted(submitted_ids - pending_ids)}
+    classification = _without_about(classification)
     if deferred is None:
         file_tags(classification)
     delegated = thread_reply_duty.delegated(conn, stream_id, members)
@@ -957,6 +1082,8 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
 def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str, request_id: str,
                    inputs: dict, actor_stream_id: str, actor_generation: str, file_tags, unavailable=False, ledger=None) -> dict[str, Any]:
     """Verify the owner and recover earlier decisions before checking new arrivals."""
+    if any(isinstance(spec, dict) and "about_thread_ids" in spec for spec in inputs.values()):
+        require_about_desk(conn, ledger, actor_stream_id, actor_generation)
     owner_stream_id, owner_generation = _classification_owner_conn(
         conn, stream_id, dispatch_id, actor_stream_id, actor_generation)
     prior = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
@@ -972,13 +1099,18 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
         delegated = thread_reply_duty.delegated(conn, stream_id, sorted(inputs))
         return {"status": "replayed", **({"delegated": delegated} if delegated else {}),
                 "receipt": {"request_id": request_id, "revision": 1,
-                "members": sorted(inputs), "classification": normalized}, "pass": _pass_view(conn, stream_id, prior)}
+                "members": sorted(inputs), "classification": _without_about(normalized)},
+                "pass": _pass_view(conn, stream_id, prior)}
     competing = _unfinished_pass_for_owner_conn(conn, stream_id, owner_stream_id, owner_generation)
     if competing is not None:
         return {"status": "superseded", "pass": _pass_view(conn, stream_id, competing)}
     classification = _validate_classification_inputs(conn, inputs, unavailable=unavailable, stream=stream_id, ledger=ledger)
     pending_ids = {row["input_identity"]
                    for row in _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation)}
+    if set(inputs) == pending_ids:
+        for message, spec in classification.items():
+            if "about_thread_ids" in spec:
+                initial_about(conn, stream_id, message, spec["about_thread_ids"])
     return _record_classification_pass_conn(
         conn, stream_id=stream_id, owner_stream_id=owner_stream_id, owner_generation=owner_generation,
         request_id=request_id, member_ids=list(inputs), classification=classification,
@@ -3031,6 +3163,8 @@ class _RoutingStoreMixin:
             try:
                 thread_reply_duty.check_publish(conn, stream_id, dispatch_id,
                                                reply_to_message_ids or canonical_payload.get("reply_subset"))
+                if "about_thread_id" in canonical_payload:
+                    require_about_desk(conn, publication_ledger, actor_stream_id, actor_generation)
                 strict = self._strict_publication_state_conn(conn, stream_id)["enabled"]
                 saved_payload, saved_event = canonical_payload, event
                 prior = conn.execute("SELECT canonical_payload_json FROM v2_assistant_composite_publications "
@@ -3119,6 +3253,9 @@ class _RoutingStoreMixin:
                 )
                 if home_owner and not stored["duplicate"]:
                     thread_home.record_publication(conn, stream_id, publication_key, target)
+                if "about_thread_id" in canonical_payload and not stored["duplicate"]:
+                    initial_about(conn, stream_id, "publication:" + publication_key,
+                                  about_ids([canonical_payload["about_thread_id"]], answer=True))
                 if not stored["duplicate"] and (publish_kind == "result"
                         or saved_payload.get("response_state") in ("acknowledged", "final")):
                     _end_return_notices_conn(conn, stream_id, stored["event_id"], stored["created_at"])
