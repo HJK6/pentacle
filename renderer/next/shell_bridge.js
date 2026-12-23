@@ -1,7 +1,7 @@
 'use strict';
 
 const VERSION = 1;
-const VIEWS = new Set(['assistant', 'lanes', 'dashboards', 'chats', 'questions']);
+const VIEWS = new Set(['assistant', 'lanes', 'dashboards', 'questions']);
 
 function createShellBridge(transport, { navigate, repaint, nextFrame }) {
   if (transport?.version !== VERSION) return null;
@@ -46,8 +46,8 @@ function createShellBridge(transport, { navigate, repaint, nextFrame }) {
         transport.setAttention(counts);
       }
     },
-    canMarkSeen(hidden, popover) {
-      return ready && showing && !hidden && popover !== 'chats';
+    canMarkSeen(hidden) {
+      return ready && showing && !hidden;
     },
   };
 }

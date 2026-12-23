@@ -202,12 +202,12 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
     map:!!document.querySelector('[data-testid="next-lanes-map"]'),
     mapWidth:document.querySelector('[data-testid="next-lanes-map"]')?.getBoundingClientRect().width||0,
     cardWidth:document.querySelector('.lanes-card')?.getBoundingClientRect().width||0})`);
-  check(ctx, 'eight icon rail controls and desktop lanes default', rail.lanesVisible
+  check(ctx, 'seven icon rail controls and desktop lanes default', rail.lanesVisible
     && rail.labels[0] === rail.assistantName
-    && rail.labels[1] === 'Lanes' && rail.labels[2] === 'Dashboards' && rail.labels[3] === 'Chats'
-    && rail.labels[4] === 'Threads' && rail.labels[5]?.startsWith('Questions')
-    && rail.labels[6] === 'Limits and machines' && rail.labels[7] === 'Settings'
-    && rail.labels.length === 8 && !rail.cardTitle && !rail.fullScreen, rail);
+    && rail.labels[1] === 'Lanes' && rail.labels[2] === 'Dashboards' && rail.labels[3] === 'Threads'
+    && rail.labels[4]?.startsWith('Questions')
+    && rail.labels[5] === 'Limits and machines' && rail.labels[6] === 'Settings'
+    && rail.labels.length === 7 && !rail.cardTitle && !rail.fullScreen, rail);
   check(ctx, 'E1 question rail data-count equals one', rail.questionsCount === '1', { questionsCount: rail.questionsCount });
   check(ctx, 'other rail controls have no question count badges', rail.otherRailBadges.length === 0, { otherRailBadges: rail.otherRailBadges });
   check(ctx, 'quiet lane is present while parked lane stays folded', rail.quiet && !rail.parkedBefore, rail);
@@ -252,7 +252,7 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
   await H.cleanupHook(ctx, hooks.pop());
   const narrowHook = await H.enterNext(ctx, 900); hooks.push(narrowHook);
   await H.installLaneBridge(ctx, { frame, versions: H.laneDetailVersions(lanes) });
-  await wait(ctx, `window.innerWidth === 900 && document.querySelectorAll('.rail-button').length === 8
+  await wait(ctx, `window.innerWidth === 900 && document.querySelectorAll('.rail-button').length === 7
     && document.querySelectorAll('.rail-button[aria-label="Threads"]').length === 1`, 'narrow desktop layout');
   const narrow = await ctx.session.eval(`({hidden:document.querySelector('.lanes-card').hidden,width:document.documentElement.clientWidth,
     overflow:document.documentElement.scrollWidth>document.documentElement.clientWidth})`);

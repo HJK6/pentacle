@@ -1,4 +1,5 @@
 'use strict';
+const { openLinkedChat } = require('./next_linked_chat');
 
 const assert = require('node:assert/strict');
 
@@ -52,7 +53,6 @@ async function nextShellBridge({ session, report, url, fixture, timeoutMs }) {
     const destinations = {
       lanes: "document.querySelector('.lanes-card').hidden === false",
       dashboards: "document.querySelector('.rail-button[aria-label=Dashboards]').getAttribute('aria-pressed') === 'true'",
-      chats: "document.querySelector('.chats-button').getAttribute('aria-expanded') === 'true'",
       questions: "document.querySelector('.questions-face')?.hidden === false && document.querySelector('.lanes-card').hidden === false",
     };
     for (const [view, condition] of Object.entries(destinations)) {
@@ -72,13 +72,13 @@ async function nextShellBridge({ session, report, url, fixture, timeoutMs }) {
     await reply(fixture.streamId, 290000002);
     await wait(counts + '.chats === 1', 'hidden unread chat');
     await go('chats');
-    await wait(destinations.chats, 'messages list opened');
+    await wait("!document.querySelector('.chats-button') && document.querySelector('.popover').hidden", 'retired Chats destination does not open a list');
     assert.equal(await session.eval(counts + '.chats'), 1);
-    const row = '.popover .next-chat-pick[data-stream-id="' + fixture.streamId + '"]';
-    await wait('!!document.querySelector(' + JSON.stringify(row) + ')', 'seeded unread chat row');
-    await session.click(row);
+    await go('questions');
+    await wait(destinations.questions, 'Questions opened');
+    await openLinkedChat(session, fixture.streamId, true);
     await wait(counts + '.chats === 0', 'opening the unread chat clears its count');
-    report.ok('opening the Assistant or a chat from Messages republishes counts with no new traffic', true);
+    report.ok('opening the Assistant or a chat from Questions republishes counts with no new traffic', true);
   } finally {
     await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
     await session.send('Emulation.clearDeviceMetricsOverride');

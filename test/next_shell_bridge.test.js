@@ -61,8 +61,8 @@ test('only the exposed chat is marked seen after the ordered showing signal pain
   const seen = createSeenMarks();
   const assistant = { stream_id: 'assistant', last_kind: 'ASSIST_TEXT', last_text: 'old Assistant reply' };
   const chat = { stream_id: 'chat', last_kind: 'ASSIST_TEXT', last_text: 'old chat reply' };
-  const marks = (active, hidden = false, popover = null) =>
-    seen.update([assistant, chat], new Set([active]), bridge.canMarkSeen(hidden, popover), true);
+  const marks = (active, hidden = false) =>
+    seen.update([assistant, chat], new Set([active]), bridge.canMarkSeen(hidden), true);
 
   marks('assistant', true);
   bridge.publish({ chats: 0, assistant: 0 });
@@ -73,11 +73,10 @@ test('only the exposed chat is marked seen after the ordered showing signal pain
   assert.equal(seen.unread(chat), true);
 
   callbacks.navigate('chats');
+  assert.deepEqual(views, [], 'the retired Chats destination cannot open a pop-up');
+  callbacks.navigate('questions');
   callbacks.showing(true);
   assert.equal(paint(), 1);
-  marks('assistant', false, 'chats');
-  assert.equal(seen.unread(assistant), true);
-  assert.equal(seen.unread(chat), true);
   marks('chat');
   assert.equal(seen.unread(assistant), true);
   assert.equal(seen.unread(chat), false);
@@ -85,13 +84,13 @@ test('only the exposed chat is marked seen after the ordered showing signal pain
   callbacks.showing(false);
   callbacks.navigate('assistant');
   callbacks.showing(true);
-  assert.equal(bridge.canMarkSeen(false, null), false);
+  assert.equal(bridge.canMarkSeen(false), false);
   assert.equal(paint(), 2);
   marks('assistant', true);
   assert.equal(seen.unread(assistant), true);
   marks('assistant');
   assert.equal(seen.unread(assistant), false);
-  assert.deepEqual(views, ['chats', 'assistant']);
+  assert.deepEqual(views, ['questions', 'assistant']);
 });
 
 test('a hide or newer navigation invalidates a pending presentation before it paints', () => {
@@ -102,9 +101,9 @@ test('a hide or newer navigation invalidates a pending presentation before it pa
   callbacks.showing(true);
   callbacks.showing(false);
   assert.equal(paint(), 0);
-  assert.equal(bridge.canMarkSeen(false, null), false);
+  assert.equal(bridge.canMarkSeen(false), false);
   callbacks.showing(true);
   callbacks.navigate('questions');
   assert.equal(paint(), 0);
-  assert.equal(bridge.canMarkSeen(false, null), false);
+  assert.equal(bridge.canMarkSeen(false), false);
 });

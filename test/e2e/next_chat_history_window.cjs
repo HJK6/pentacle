@@ -5,6 +5,7 @@ const root = path.resolve(process.env.PRODUCT_ROOT || path.join(__dirname,'../..
 const out = path.resolve(process.argv[2] || require('os').tmpdir());
 const {chromium} = require(path.join(root,'node_modules/playwright'));
 const {startDaemon, targetId} = require(path.join(root,'test/e2e/scenarios/assistant_direct'));
+const { installLinkedChatFixture } = require('./lib/next_linked_chat');
 async function run(){
   const dir = fs.mkdtempSync(require('os').tmpdir()+'/history-red-');
   const daemon=await startDaemon({artifactsDir:dir});
@@ -45,6 +46,7 @@ async function run(){
     browser=await chromium.launch({ ...(process.env.PENTACLE_TEST_BROWSER ? {executablePath:process.env.PENTACLE_TEST_BROWSER} : {channel:'chrome'}), args:headlessChromeArgs(['--no-sandbox'],{playwright:true}) });
     const width=Number(process.env.HISTORY_TEST_WIDTH || 1440);
     const page=await browser.newPage({viewport:{width,height:width===390?844:900},hasTouch:width===390});
+    await page.addInitScript(installLinkedChatFixture);
     const order=process.env.HISTORY_ORDER, spare=process.env.HISTORY_SPARE==='1';
     if (order) await page.addInitScript(({order,spare,id})=>{
       window.historySamples=[]; window.historyPhase='initial';
@@ -69,8 +71,8 @@ async function run(){
       };
     },{order,spare,id:targetId});
     await page.goto(host.url);
-    await page.locator('.chats-button').click();
-    await page.locator('.popover [data-stream-id="'+targetId+'"]').click();
+    await page.waitForFunction(id => window.__fixtureOpenLinkedChat && window.PentacleChatStore?.getState().sessions.some(row => row.stream_id === id), targetId);
+    await page.evaluate(id => window.__fixtureOpenLinkedChat(id), targetId);
     const inner=page.locator('.card .thread-inner[data-stream-id="'+targetId+'"]');
     await inner.getByText('Run finished',{exact:true}).first().waitFor();
     if (sparse || evict) {
