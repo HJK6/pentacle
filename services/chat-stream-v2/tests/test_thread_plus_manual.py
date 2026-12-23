@@ -659,10 +659,15 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
             page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             for key in keys:
                 full_native(page, sid, key, FIRST)
-            row = next((r for r in page["entries"] if r["subject_id"] == str(answer)), None)
+            # A thread rename can have the same sequence number as the native answer.
+            replies = [r for r in page["entries"] if r["subject_kind"] == "direct_reply"
+                       and r["subject_stream"] == sid and r["subject_id"] == str(answer)]
             if unlinked:
-                assert row is None and "END-ANSWER" not in json.dumps(page)
-            elif blocked:
+                assert not replies and "END-ANSWER" not in json.dumps(page)
+                return
+            row, = replies
+            assert row["entry_kind"] == "direct_reply"
+            if blocked:
                 assert not row.get("full_text") and "END-ANSWER" not in json.dumps(page)
             else:
                 full_native(page, sid, str(answer), REPLY)
