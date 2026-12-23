@@ -72,7 +72,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
       do {
         if (!currentOrigin(id, ticket)) return;
         const reply = await cc.requestStreamEvents({ streamId: id, limit: lazy.HISTORY_PAGE_EVENTS,
-          ...(Number.isSafeInteger(before) && { beforeDaemonSeq: before }), includeThreadOrigins: true });
+          ...(Number.isSafeInteger(before) && { beforeDaemonSeq: before }), includeThreadOrigins: true, originsOnly: true });
         if (!currentOrigin(id, ticket)) return;
         if (!reply?.ok || reply.complete !== true || !Array.isArray(reply.originEvents) || reply.stream_id !== id) { clearOrigins(id); return; }
         evidence.push(...reply.originEvents);

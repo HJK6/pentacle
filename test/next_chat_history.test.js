@@ -333,10 +333,10 @@ test('Assistant reads opt in only on the unique primary and replace loaded evide
   retained = Array.from({length:100}, (_, index) => ({daemon_seq:index + 1}));
   history.invalidateOrigins(stream);
   assert.deepEqual(updates.at(-1), [stream,null]);
-  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, includeThreadOrigins:true});
+  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, includeThreadOrigins:true, originsOnly:true});
   requests[2]({ ok:true, complete:true, stream_id:stream, nextBeforeDaemonSeq:37, originEvents:evidence });
   await flush();
-  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, beforeDaemonSeq:37, includeThreadOrigins:true});
+  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, beforeDaemonSeq:37, includeThreadOrigins:true, originsOnly:true});
   const older = [{daemon_seq:1}];
   requests[3]({ ok:true, complete:true, stream_id:stream, exhausted:true, originEvents:older });
   await flush();

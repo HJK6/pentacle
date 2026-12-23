@@ -1091,7 +1091,7 @@ try {
   }
 
   // `deliver` receives the page for the renderer that asked; without it every renderer gets the page.
-  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins } = {}, deliver = undefined) {
+  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins, originsOnly } = {}, deliver = undefined) {
     const stream_id = String(streamId || '');
     const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
     const origins = includeThreadOrigins === true && !generation && this._primaryHistoryStream() === stream_id;
@@ -1120,7 +1120,8 @@ try {
         }));
       }
       const merged = this._mergeStreamEvents(events);
-      if (events.length > 0) this._forwardFrame({ type: 'stream_events', stream_id, events }, deliver);
+      // An origin refresh walks pages the renderer already holds; it needs only their origins.
+      if (events.length > 0 && originsOnly !== true) this._forwardFrame({ type: 'stream_events', stream_id, events }, deliver);
       const exhausted = events.length < effectiveLimit;
       return { ok: true, stream_id, count: merged, received: events.length, complete, exhausted,
         nextBeforeDaemonSeq: events.length ? Math.min(...events.map(event => Number(event?.daemon_seq)).filter(Number.isFinite)) : null,
