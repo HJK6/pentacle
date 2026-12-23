@@ -585,10 +585,10 @@ def _prior_question(conn, identity, row, event, generation):
             GROUP BY e.subject_id ORDER BY MAX({anchor}) DESC""",
             (stream, identity, event_id), receipt_stream=stream).fetchall():
         rows = tags.receipt_rows(conn, message["subject_id"], stream).fetchall()
-        # The proof can be recorded on a later copy, but only a copy of the same claim and run counts.
+        # The proof can be recorded on a later copy, but only a copy of the same claim, sender and run counts.
         claim = winning_claim(conn, rows)
-        rows = [r for r in rows if claim and r["receipt_id"] == claim["receipt_id"]
-                and bound_input_proof(r, birth, generation)]
+        rows = [r for r in rows if claim and r["receipt_id"] == claim["receipt_id"] and r["actor_trusted"] == 1
+                and r["actor_stream_id"] == claim["actor_stream_id"] and bound_input_proof(r, birth, generation)]
         if not any(r["submission_confirmed"] for r in rows):
             continue
         source = filing._proven_input(conn, rows, stream, archived, strict=False)
@@ -629,7 +629,7 @@ def _plus_body(conn, identity, row):
         plan = thread_native.legacy_singleton(conn, identity, event, read_only=True)
         if not plan:
             key = _prior_question(conn, identity, row, event, chat["generation"])
-            return entry.text if key and _plus_input(conn, chat, key) is not None else None
+            return entry.text if key and _plus_input(conn, chat, key, answered_in=event["session_created_at"]) is not None else None
         links = [dict(request_id=k, source_event=v[1], source_hash=v[2]) for k, v in plan[3].items()]
     scope = event["session_created_at"], chat["generation"]
     for link in links:
@@ -645,7 +645,8 @@ def _plus_body(conn, identity, row):
     return entry.text
 
 
-def _plus_input(conn, chat, key):
+def _plus_input(conn, chat, key, *, answered_in=None):
+    """Read a filed claim. For a reply without links it must be confirmed in the session that answered."""
     from store import _send_lifecycle_marker, _send_metadata
     from store_work_lanes import _is_composite, _protected
 
@@ -665,7 +666,7 @@ def _plus_input(conn, chat, key):
             or not str(claim["actor_stream_id"]).startswith("operator:") or not claim["receipt_id"]):
         return None
     birth, generation = _send_lifecycle_marker(_send_metadata(claim) or {}) or (None, None)
-    if (generation != chat["generation"] or not birth
+    if (generation != chat["generation"] or not birth or answered_in not in (None, birth)
             or not (source := _plus_history_source(conn, chat, birth))
             or _protected(dict(source)) or _is_composite(dict(source))):
         return None
@@ -680,6 +681,8 @@ def _plus_input(conn, chat, key):
         proof = json.loads(receipt["meta_json"])["_input_proof"]
         if (proof["proof_generation"], proof["proof_session_created_at"]) != (generation, birth):
             return None
+    if answered_in and not receipt["submission_confirmed"]:
+        return None
     return receipt["display_text"]
 
 

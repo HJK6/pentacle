@@ -554,12 +554,14 @@ def file_before_links(conn, sid, tid, answer, keys, block, *, floor):
 @pytest.mark.parametrize("prior", ["", "floor", "no-floor"])
 @pytest.mark.parametrize("case", ["other-input", "two-questions", "later-proof", "unrelated", "foreign-proof",
                                   "early-reply", "same-second", "busy-second",
-                                  "other-final", "orphan-member", "declared"])
+                                  "other-final", "orphan-member", "declared",
+                                  "other-birth", "other-sender", "unconfirmed"])
 def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior):
     """A filed reply is read in full. One filed before native links needs the filer's own rule."""
-    blocked = case in {"other-final", "orphan-member", "declared"}
-    if blocked and not prior:
-        pytest.skip("only a reply without its own link is blocked")
+    copied = case in {"other-birth", "other-sender", "unconfirmed"}
+    blocked = copied or case in {"other-final", "orphan-member", "declared"}
+    if blocked and not prior or copied and prior == "floor":
+        pytest.skip("only a reply without its own link or strict proof is blocked")
 
     async def journey(h):
         _, filing = await prepare(h)
@@ -607,13 +609,26 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
             if prior:
                 await h.store.submit(lambda c: file_before_links(c, sid, tid, answer, keys, case,
                                                            floor=prior == "floor"))
-            if case == "later-proof":
+            if case == "later-proof" or copied:
                 def split_proof(conn):
                     # The first landed copy can precede ingest's proof. A later copy carries it.
                     row, = conn.execute("SELECT rowid,* FROM v2_send_receipts WHERE request_id='first' AND state='landed'"
                                         " ORDER BY rowid LIMIT 1").fetchall()
                     copy = {k: row[k] for k in row.keys() if k != "rowid"}
                     with conn:
+                        if case == "other-birth":
+                            meta = json.loads(copy["meta_json"])
+                            meta["_input_proof"]["proof_session_created_at"] = foreign = "2025-11-15T02:00:00Z"
+                            copy["meta_json"] = json.dumps(meta)
+                            conn.execute("UPDATE session_event_tail SET session_created_at=? WHERE event_id IN (?,?)",
+                                         (foreign, meta["_input_proof"]["proof_event_id"], answer))
+                            conn.execute("UPDATE v2_thread_entries SET pointer_json=json_set(pointer_json,"
+                                         "'$.session_created_at',?) WHERE subject_kind='direct_reply' AND subject_id=?",
+                                         (foreign, str(answer)))
+                        if case == "other-sender":
+                            copy["actor_stream_id"] = "operator:another"
+                        if case == "unconfirmed":
+                            conn.execute("UPDATE v2_send_receipts SET submission_confirmed=0 WHERE rowid=?", (row["rowid"],))
                         conn.execute(f"INSERT INTO v2_send_receipts({','.join(copy)}) VALUES({','.join('?' * len(copy))})",
                                      tuple(copy.values()))
                         conn.execute("UPDATE v2_send_receipts SET meta_json=json_set(meta_json,"
