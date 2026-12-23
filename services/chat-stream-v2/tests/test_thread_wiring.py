@@ -42,15 +42,15 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
     async def body(h):
         filing = thread_filing.ThreadLedgerFiling(h.ledger)
         store = h.store
-        writer, feature, history = store.call_diag, store.feature_read_diag, store.history_read_diag
+        writer, feature, slow = store.call_diag, store.feature_read_diag, store.slow_read_diag
         await h.ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         initial = _ledger_ops(writer)
         assert await filing.tick() == (dict.fromkeys(thread_filing.SOURCES, 0) | {"answers": 0, "replies": 0, "public_receipts": 0})
         assert _ledger_ops(writer) == initial
         assert _ledger_ops(feature)["ThreadLedgerFiling._ask_source.locals.question"] == len(thread_filing.SOURCES) - 1
         assert _ledger_ops(feature)["ThreadLedgerFiling._ask_answers.locals.question"] == 1
-        assert _ledger_ops(history)["ThreadLedgerFiling._ask_source.locals.question"] == 1
-        assert _ledger_ops(history)["ThreadLedgerFiling._ask_replies.locals.question"] == 1
+        assert _ledger_ops(slow)["ThreadLedgerFiling._ask_source.locals.question"] == 1
+        assert _ledger_ops(slow)["ThreadLedgerFiling._ask_replies.locals.question"] == 1
 
         def seed(conn):
             with conn:
@@ -75,14 +75,14 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
         await h.ledger.request("tags", {"subject": "spec_completion:ledger-event"}, OPERATOR)
         assert _ledger_ops(writer)["ThreadLedger.request.locals.mutate"] == 2
         assert _ledger_ops(feature)["ThreadLedger.request.locals.operation"] == 1
-        assert _ledger_ops(history)["ThreadLedger.request.locals.operation"] == 1
+        assert _ledger_ops(slow)["ThreadLedger.request.locals.operation"] == 1
 
         def counts():
             return {item["worker"]: item["feature_groups"]["thread_ledger"]["calls"]
                     for message in caplog.messages if (prefix := message.partition(" ")[0])
                     in {"store_call_top", "store_read_top"} and (item := json.loads(message[len(prefix) + 1:]))}
 
-        expected = {diag.worker: sum(_ledger_ops(diag).values()) for diag in (writer, feature, history)}
+        expected = {diag.worker: sum(_ledger_ops(diag).values()) for diag in (writer, feature, slow)}
         original = store_call_diag.FEATURE_GROUPS
         with monkeypatch.context() as patch:
             misspelled = tuple((group, ("ThreadLedgr",) if group == "thread_ledger" else names)
@@ -95,7 +95,7 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
             clone._totals = dict(writer._totals)
             clone._summarize(time.monotonic())
             assert counts()[writer.worker] == 0 and expected[writer.worker] > 0
-        for diag in (writer, feature, history):
+        for diag in (writer, feature, slow):
             diag._summarize(time.monotonic())
         assert counts() == expected
 

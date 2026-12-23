@@ -655,8 +655,43 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
     return SendUserOccurrence(chosen, min(members), frozenset(members), owned[chosen])
 
 
-def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=False, direct_dispatch_id=None):
-    """Find the unique durable provider occurrence for a physical send."""
+# Only inputs can be an occurrence. A row SQLite cannot read as an object stays for Python to refuse.
+_INPUT_EVENT = ("CASE WHEN json_valid(event_json) AND json_type(event_json)='object' "
+                "THEN json_extract(event_json,'$.kind') IN ('USER','TELL') ELSE 1 END")
+
+
+def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests, generation):
+    """Identities of every input after the watermark that carries this wire, or None if one is ambiguous."""
+    identities = set()
+    where = "WHERE stream_id=? AND session_created_at=? AND event_id>?"
+    for table, limit in tables:
+        after = (target, birth, watermark)
+        # The bound counts every event, not only inputs.
+        if conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM {table} {where} LIMIT ?)",
+                        (*after, limit + 1)).fetchone()[0] > limit:
+            return None
+        for row in conn.execute(
+                f"SELECT event_json,identity FROM {table} {where} AND {_INPUT_EVENT} ORDER BY event_id",
+                after).fetchall():
+            event = json.loads(row["event_json"])
+            if event.get("kind") not in {"USER", "TELL"}:
+                continue
+            candidate_wire = delivery_wire(event)
+            if _send_user_candidate(event, wire, digests):
+                if event.get("kind") != "USER" or not row["identity"]:
+                    return None
+                identities.add(row["identity"])
+            elif (isinstance(candidate_wire, str) and wire in candidate_wire
+                  and not operator_dispatch(conn, target, candidate_wire, generation)):
+                return None  # Preserve the unsplit ambiguous-span barrier.
+    return identities
+
+
+def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=False, direct_dispatch_id=None,
+                         scan=None):
+    """Find the unique durable provider occurrence for a physical send.
+
+    `scan` is an empty dict that calls for the same delivery in one read share, so the tail is read once."""
     from receipt_proof import ARCHIVE_USER_LIMIT, HOT_ROW_LIMIT, epoch, has_retained_event_tail
 
     target = delivery.get("to_stream_id")
@@ -693,26 +728,13 @@ def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=Fa
                 return None
             identities.add(copies[0]["identity"])
         else:
-            for table, limit in tables:
-                tail = conn.execute(
-                    f"SELECT event_json,identity FROM {table} "
-                    "WHERE stream_id=? AND session_created_at=? AND event_id>? ORDER BY event_id LIMIT ?",
-                    (target, birth, watermark, limit + 1),
-                ).fetchall()
-                if len(tail) > limit:
-                    return None
-                for row in tail:
-                    event = json.loads(row["event_json"])
-                    if event.get("kind") not in {"USER", "TELL"}:
-                        continue
-                    candidate_wire = delivery_wire(event)
-                    if _send_user_candidate(event, wire, digests):
-                        if event.get("kind") != "USER" or not row["identity"]:
-                            return None
-                        identities.add(row["identity"])
-                    elif (isinstance(candidate_wire, str) and wire in candidate_wire
-                          and not operator_dispatch(conn, target, candidate_wire, generation)):
-                        return None  # Preserve the unsplit ambiguous-span barrier.
+            scan = {} if scan is None else scan
+            if "identities" not in scan:
+                scan["identities"] = _unanchored_identities(
+                    conn, tables, target, birth, watermark, wire, digests, generation)
+            identities = scan["identities"]
+            if identities is None:
+                return None
         winner = None
         for identity in identities:
             members = _send_occurrence_group(conn, tables, target, birth, identity)
@@ -841,11 +863,25 @@ def retained_proof(conn, payload, *, deliveries=None):
                       event_ts=str(timestamp) if timestamp else None).audit_fields()
 
 
+def _rival_rows(conn, target):
+    """Every delivery that can rival one for `target`: its own, and each row SQLite cannot give a target."""
+    fields = "SELECT tell_id,reply FROM v2_tell_deliveries WHERE"
+    rows = [row for match, args in ((f"{DELIVERY_PROOF_TARGET}=?", (target,)), (f"{DELIVERY_PROOF_TARGET} IS NULL", ()))
+            for row in conn.execute(f"{fields} {DELIVERY_PROOF_VALID} AND {match}", args)]
+    # The partial index holds only valid rows, so equal counts prove there is no other row to check.
+    total, valid = conn.execute(
+        "SELECT (SELECT count(*) FROM v2_tell_deliveries),"
+        f"(SELECT count(*) FROM v2_tell_deliveries WHERE {DELIVERY_PROOF_VALID})").fetchone()
+    if total != valid:
+        rows += conn.execute(f"{fields} NOT {DELIVERY_PROOF_VALID}").fetchall()
+    return rows
+
+
 def _has_rival_tell(conn, delivery, event_id, digest, *, deliveries):
     target, text = delivery['to_stream_id'], delivery['text']
     generation, watermark = delivery['proof_generation'], delivery['proof_watermark']
     rows = deliveries.rows_for(conn, target, text) if deliveries is not None else None
-    for row in (rows if rows is not None else conn.execute("SELECT tell_id,reply FROM v2_tell_deliveries")):
+    for row in (rows if rows is not None else _rival_rows(conn, target)):
         if row["tell_id"] == delivery.get("tell_id"):
             continue
         try:

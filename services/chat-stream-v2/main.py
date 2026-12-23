@@ -745,6 +745,7 @@ async def run(args: argparse.Namespace) -> int:
     alerts = Alerts(store)
     store.call_diag.on_slow_call = store.read_diag.on_slow_call = store.history_read_diag.on_slow_call = (
         slow_call_reaction(alerts.error))
+    store.slow_read_diag.on_slow_call = store.history_read_diag.on_slow_call
     watchdog = LoopWatchdog.from_env(store, loop_stall_reaction(alerts))
     # Peers come from `machines.json` (lifted v1 config: PENTACLE_MACHINES_JSON /
     # PENTACLE_MACHINES_FILE / ~/.config/pentacle-stream/machines.json). Every
