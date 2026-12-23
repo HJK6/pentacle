@@ -23,7 +23,7 @@ function createThreadPopover(cc) {
     const handle = { destroy, moveTo(destination) {
       host = destination;
       host.replaceChildren(root);
-    }, invalidateFiling(id) { control?.invalidateFiling(id); } };
+    }, invalidateFiling(id) { control?.invalidateFiling(id); }, getNamespace: () => boundary.current().scope };
     const boundary = createThreadShellBoundary({ async readScope() {
       const scope = await cc.threadScopeGet?.();
       if (!current() || !scope || (namespace && namespace !== scope.namespace)) return null;
@@ -73,6 +73,7 @@ function createThreadPopover(cc) {
       onNavigate: (id, picker) => { if (current()) options.onNavigate?.(handle, id, picker); },
       onRevoke: id => { if (current()) options.onRevoke?.(handle, id); },
       onBinding: (id, chat, receipts) => { if (current()) options.onBinding?.(handle, id, chat, receipts); },
+      onSummary: (id, model, actions) => { if (current()) options.onSummary?.(handle, id, model, actions); },
       onFiling: (id, hue) => current() ? options.onFiling?.(handle, id, hue) : 'neutral',
     }).then(panel => {
       if (!current()) { panel.destroy(); return; }

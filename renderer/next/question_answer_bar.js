@@ -13,7 +13,7 @@ const voice = require('./question_voice');
 // latest listing (`changedAt`).
 const BUSY = { sending: 'Sending answer…', checking: 'Checking answer status…' };
 
-function mountAnswerBar(api, host, item, { source = () => '', origin = 'address', changedAt, latest = () => item, openQuestion, done } = {}) {
+function mountAnswerBar(api, host, item, { source = () => '', origin = 'address', changedAt, approvalReady = () => true, latest = () => item, openQuestion, done } = {}) {
   const { doc } = api;
   // The approval is the question's first option, as the card offers it.
   const approval = () => model.rawOptions(latest().shown)[0];
@@ -35,7 +35,7 @@ function mountAnswerBar(api, host, item, { source = () => '', origin = 'address'
   // The approval is checked against the facts at the click: a board that has changed since the question was
   // asked refuses it, and the bar shows Open question instead; a feedback draft stays as it is.
   const approve = button(rest, '', 'design-answer-button is-primary design-answer-approve', () => {
-    if (boardChanged()) { paint(); return; }
+    if (!approvalReady() || boardChanged()) { paint(); return; }
     const shown = latest().shown;
     answer('approved', model.optionAnswer(shown, model.rawOptions(shown)[0].value));
   });
@@ -190,6 +190,7 @@ function mountAnswerBar(api, host, item, { source = () => '', origin = 'address'
     receiptTold.textContent = source() ? `${source()} has been told.` : '';
     receiptTold.hidden = !source();
     approve.hidden = changed;
+    approve.disabled = !approvalReady();
     reopen.hidden = !changed;
     const recording = voice.live(rec);
     if (box.value !== (rec?.text ?? '')) box.value = rec?.text ?? '';

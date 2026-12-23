@@ -41,7 +41,7 @@ function catalog(boards = { big: board() }, revision = 1) {
   return {
     schema: 'design-catalog.v1',
     projects: [{
-      id: 'delivery', title: 'Delivery', revision_id: String(revision), manifest: { views },
+      id: 'delivery', title: 'Delivery', revision_id: revision === 1 ? SHA('c') : SHA(revision), manifest: { views },
       designs: Object.entries(boards).map(([id, item]) => ({ id, title: id === 'big' ? 'Big board' : 'Board ' + id, changed_at: item.changed_at, nodes: item.nodes })),
     }],
   };
@@ -62,7 +62,12 @@ function dom(width = 1440) {
 function viewer(t, { width = 1440, embedded = false, reviews = null, window = dom(width), onNavigate } = {}) {
   const root = window.document.getElementById('app');
   const queue = [], handled = [];
+  let retained;
   const fetch = async url => {
+    if (url === '/api/designs/delivery/' + SHA('c') && retained) {
+      return Response.json({ project_id: retained.id, title: retained.title, revision_id: SHA('c'), complete: true,
+        views: retained.manifest.views, designs: retained.designs });
+    }
     if (url !== '/api/designs') return Response.json({ document: '<p>Live</p>' });
     return queue.shift() ?? new Response(null, { status: 304 });
   };
@@ -72,7 +77,10 @@ function viewer(t, { width = 1440, embedded = false, reviews = null, window = do
   const $$ = selector => [...root.querySelectorAll(selector)];
   return {
     window, root, view, handled, $, $$,
-    respond: (body, etag = '1') => queue.push(Response.json(body, { headers: { ETag: '"' + etag + '"' } })),
+    respond: (body, etag = '1') => {
+      retained ??= body.projects?.find(project => project.id === 'delivery');
+      queue.push(Response.json(body, { headers: { ETag: '"' + etag + '"' } }));
+    },
     // A response as the server sends it, such as a failure.
     raw: response => queue.push(response),
     async open(target, context) { await view.open(target, context); await flush(); },
@@ -377,7 +385,7 @@ test('sections: one row per section in board order with its pictures and count, 
   assert.deepEqual(rows.map(row => row.querySelector('b').textContent), ['Part 1', 'Part 2', 'Part 3', 'Whole board']);
   assert.deepEqual(rows.map(row => row.querySelector('small').textContent), ['10 screens', '10 screens', '10 screens', '32 screens']);
   assert.equal(rows[0].querySelectorAll('img').length, 1);
-  assert.equal(rows[0].querySelector('img').getAttribute('src'), '/design-media/delivery/1/screenshots/s0.png');
+  assert.equal(rows[0].querySelector('img').getAttribute('src'), '/design-media/delivery/' + SHA('c') + '/screenshots/s0.png');
   assert.equal(rows[3].querySelectorAll('img').length, 0);
   assert.equal(ui.$('.design-board-title').textContent, 'Big board');
   assert.deepEqual(ui.handled.at(-1), big);
@@ -512,6 +520,7 @@ test('the bar shows for a set opened from the card, from a tile, and from an add
   tile.respond();
   await tile.ui.open();
   tile.ui.$('.design-review-tile').click();
+  await flush(12);
   assert.equal(tile.ui.$('.design-answer').hidden, false);
   assert.equal(tile.card('.nq-review'), null, 'no question card is opened');
 
@@ -520,6 +529,41 @@ test('the bar shows for a set opened from the card, from a tile, and from an add
   await address.ui.open({ ...big, view_ids: ['s1', 's2'] });
   assert.equal(address.ui.$('.design-answer').hidden, false);
   assert.equal(address.ui.$('.design-project-crumb').textContent, 'In review');
+});
+
+test('a saved review cannot approve while its current catalog read is outstanding', async t => {
+  const w = workspace(t, [reviewNotice('q-test', ['s1', 's2'])]);
+  w.respond();
+  await w.ui.open();
+  let release;
+  w.ui.raw(new Promise(resolve => { release = resolve; }));
+  const pinned = { ...big, revision_id: SHA('c'), view_id: 's2', view_ids: ['s1', 's2'] };
+  const opening = w.ui.view.open(pinned);
+  await flush(12);
+  const approve = w.bar('.design-answer-approve');
+  assert.ok(approve, 'the saved review is already shown');
+  const disabled = approve.disabled;
+  approve.click();
+  approve.dispatchEvent(new w.window.MouseEvent('click', { bubbles: true }));
+  await flush();
+  const earlyCalls = w.calls.length;
+  release(Response.json(catalog({ big: board({ changed_at: '2026-12-17T10:00:00Z' }) }, 2)));
+  await opening;
+  assert.equal(earlyCalls, 0, 'no approval while the newer listing is still outstanding');
+  assert.equal(disabled, true);
+  assert.equal(w.bar('.design-answer-approve').hidden, true);
+  assert.equal(w.bar('.design-answer-open').hidden, false);
+});
+
+test('an old review tile offers Show when the known current catalog returns 304', async t => {
+  const w = workspace(t, [reviewNotice('q-test', ['s1', 's2'])]);
+  w.ui.respond(catalog({ big: board() }, 2), '2');
+  await w.ui.open();
+  w.ui.raw(new Response(null, { status: 304 }));
+  w.ui.$('.design-review-tile').click();
+  await flush(12);
+  assert.equal(w.ui.handled.at(-1).revision_id, SHA('c'));
+  assert.equal(w.ui.$('.design-update').hidden, false);
 });
 
 test('no bar for two matching reviews, a set off by one id or in order, no open review, Whole board, a section or a board', async t => {
@@ -613,6 +657,7 @@ test('a set opened from a tile or an address: the receipt, then Home without the
   w.respond();
   await w.ui.open();
   w.ui.$('.design-review-tile').click();
+  await flush(12);
   w.bar('.design-answer-approve').click();
   await flush();
   assert.equal(w.bar('.design-answer-bar').dataset.view, 'receipt');
@@ -755,7 +800,10 @@ test('a card step never rebinds another review\'s set: card A, Back, tile B on t
   await flush(12);
   assert.deepEqual(w.ui.shown(), ['s1', 's2']);
   w.ui.$('.design-board-bar [aria-label="Back"]').click();
+  assert.equal(w.ui.handled.at(-1).revision_id, SHA('c'));
+  w.ui.$('.design-board-bar [aria-label="Back"]').click();
   w.ui.$('.design-review-tile[data-question="b"]').click();
+  await flush(12);
   assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'b');
   w.respond();
   w.card('.nq-nav-button[aria-label="Next screen"]').click();
@@ -787,6 +835,7 @@ test('a Design opened from the card closes with its question after Whole board, 
   home.card('.nq-shot').click();
   await flush(12);
   home.ui.$('.design-board-bar [aria-label="Back"]').click();
+  home.ui.$('.design-board-bar [aria-label="Back"]').click();
   home.card('.nq-approve').click();
   await flush();
   assert.equal(home.closed.length, 0);
@@ -800,7 +849,9 @@ test('identical screens: tile B stays B\'s when card A steps, and B leaving neve
   w.card('.nq-shot').click();
   await flush(12);
   w.ui.$('.design-board-bar [aria-label="Back"]').click();
+  w.ui.$('.design-board-bar [aria-label="Back"]').click();
   w.ui.$('.design-review-tile[data-question="b"]').click();
+  await flush(12);
   assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'b');
   const opened = w.ui.handled.length;
   w.respond();
@@ -838,7 +889,7 @@ test('the card that owns Design steps it and keeps owning it', async t => {
   w.card('.nq-nav-button[aria-label="Next screen"]').click();
   await flush(12);
   assert.deepEqual(w.ui.handled.at(-1), {
-    ...big, view_id: 's2', view_ids: ['s1', 's2'], owner: { id: 'a', origin: 'card', ...big, ids: ['s1', 's2'] },
+    ...big, revision_id: SHA('c'), view_id: 's2', view_ids: ['s1', 's2'], owner: { id: 'a', origin: 'card', ...big, ids: ['s1', 's2'] },
   });
   assert.equal(w.bar('.design-answer-bar').dataset.questionId, 'a');
 });
@@ -884,6 +935,7 @@ test('Back while the bar records: the recording is cancelled and the typed words
   w.respond();
   await w.ui.open();
   w.ui.$('.design-review-tile').click();
+  await flush(12);
   w.bar('.design-answer-rest .design-answer-button').click();
   w.type(w.bar('.design-answer-text'), 'Typed first');
   w.bar('.design-answer-mic').click();
@@ -894,6 +946,7 @@ test('Back while the bar records: the recording is cancelled and the typed words
   assert.equal(w.ui.$('.design-home').hidden, false);
   assert.deepEqual(log, ['start', 'cancel']);
   w.ui.$('.design-review-tile').click();
+  await flush(12);
   w.bar('.design-answer-rest .design-answer-button').click();
   assert.equal(w.bar('.design-answer-text').value, 'Typed first');
   assert.equal(w.bar('.nq-voice-panel').hidden, true);
@@ -1000,14 +1053,19 @@ for (const origin of ORIGINS) {
           w.respond();
           await w.ui.open();
           w.ui.$('.design-review-tile[data-question="a"]').click();
+          await flush(12);
         } else {
           w.respond();
           await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
         }
         assert.equal(w.bar('.design-answer-bar')?.dataset.questionId, 'a', label + ': opened');
         if (exit === 'whole') w.ui.$('.design-whole').click();
-        if (['home', 'other tile', 'other board'].includes(exit)) w.ui.$('.design-board-bar [aria-label="Back"]').click();
+        if (['home', 'other tile', 'other board'].includes(exit)) {
+          w.ui.$('.design-board-bar [aria-label="Back"]').click();
+          if (origin === 'card') w.ui.$('.design-board-bar [aria-label="Back"]').click();
+        }
         if (exit === 'other tile') w.ui.$('.design-review-tile[data-question="b"]').click();
+        await flush(12);
         if (exit === 'other board') w.ui.$('.design-tile[aria-label="Board other"]').click();
         if (exit === 'show') {
           w.ui.respond(catalog({ big: board({ changed_at: '2026-12-17T08:30:00Z' }), ...others }, 2), '2');
@@ -1140,6 +1198,7 @@ test('a listing that arrives after the bar draws stops the approval, from an add
       w.respond();
       await w.ui.open();
       w.ui.$('.design-review-tile').click();
+      await flush(12);
     } else {
       w.respond();
       await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
@@ -1227,6 +1286,7 @@ async function bench(t, origin, { first = [], prompted = null, board: boardAt = 
         respond();
         await w.ui.open();
         w.ui.$('.design-review-tile[data-question="a"]').click();
+        await flush(12);
       } else {
         respond();
         await w.ui.open({ ...big, view_ids: ['s1', 's2'] });
@@ -1248,7 +1308,7 @@ async function bench(t, origin, { first = [], prompted = null, board: boardAt = 
 
 const MATRIX = [
   // created_at: authoritative with the listing's date when both are readable.
-  { input: 'created_at', order: 'readable at draw, board older, flag false', origins: ORIGINS, expect: { card: 'no bar', other: 'sent' },
+  { input: 'created_at', order: 'readable at draw, board older, flag false', origins: ORIGINS, expect: 'sent',
     run: async b => { await b.open(); } , setup: { first: [asked('a', { current: false })] } },
   { input: 'created_at', order: 'readable at draw, board newer', origins: ORIGINS, expect: 'refused',
     setup: { first: [asked('a', { current: true })], board: LATER }, run: async b => { await b.open(); } },
@@ -1261,16 +1321,16 @@ const MATRIX = [
       b.stream.ingest([asked('a', { current: true })], version);
       await flush();
     } },
-  { input: 'created_at', order: 'arrives after draw, board older, flag false', origins: ORIGINS, expect: { card: 'no bar', other: 'sent' },
+  { input: 'created_at', order: 'arrives after draw, board older, flag false', origins: ORIGINS, expect: 'sent',
     setup: { first: [asked('a', { current: false, at: null })] },
     run: async b => { await b.open(); await b.deliver(asked('a', { current: false })); } },
   // current: decides only when a date is unreadable; the newest observation wins, by arrival.
-  { input: 'current', order: 'false at draw, no date', origins: ORIGINS, expect: { card: 'no bar', other: 'refused' },
+  { input: 'current', order: 'false at draw, no date', origins: ORIGINS, expect: 'refused',
     setup: { first: [asked('a', { current: false, at: null })] }, run: async b => { await b.open(); } },
   { input: 'current', order: 'true at draw, later delivery false, no date', origins: ORIGINS, expect: 'refused',
     setup: { first: [asked('a', { current: true, at: null })] },
     run: async b => { await b.open(); await b.deliver(asked('a', { current: false, at: null })); } },
-  { input: 'current', order: 'false at draw, later delivery true, no date', origins: ORIGINS, expect: { card: 'no bar', other: 'sent' },
+  { input: 'current', order: 'false at draw, later delivery true, no date', origins: ORIGINS, expect: 'sent',
     setup: { first: [asked('a', { current: false, at: null })] },
     run: async b => { await b.open(); await b.deliver(asked('a', { current: true, at: null })); } },
   { input: 'current', order: 'click re-read true, later delivery false, no date', origins: ['card'], expect: 'refused',
@@ -1279,7 +1339,7 @@ const MATRIX = [
   { input: 'current', order: 'delivery false, click re-read true (newest), no date', origins: ['card'], expect: 'sent',
     setup: { first: [asked('a', { current: false, at: null })], reread: () => asked('a', { current: true, at: null }) },
     run: async b => { await b.open(); } },
-  { input: 'current', order: 'click re-read false, later delivery true, no date', origins: ['card'], expect: 'no bar',
+  { input: 'current', order: 'click re-read false, later delivery true, no date', origins: ['card'], expect: 'sent',
     setup: { first: [asked('a', { current: true, at: null })], reread: () => asked('a', { current: false, at: null }) },
     run: async b => { await b.open(); await b.deliver(asked('a', { current: true, at: null })); } },
   { input: 'current', order: 'readable dates win over a later false flag', origins: ORIGINS, expect: 'sent',
@@ -1288,11 +1348,11 @@ const MATRIX = [
   // The listing's changed_at and its availability.
   { input: 'listing changed_at', order: 'newer listing arrives after draw', origins: ORIGINS, expect: 'refused',
     setup: { first: [asked('a', { current: true })] }, run: async b => { await b.open(); await b.listing(LATER); } },
-  { input: 'listing changed_at', order: 'missing at draw, flag false', origins: ORIGINS, expect: { card: 'no bar', other: 'refused' },
+  { input: 'listing changed_at', order: 'missing at draw, flag false', origins: ORIGINS, expect: 'refused',
     setup: { first: [asked('a', { current: false })], board: null }, run: async b => { await b.open(); } },
   { input: 'listing changed_at', order: 'missing at draw, flag true', origins: ORIGINS, expect: 'sent',
     setup: { first: [asked('a', { current: true })], board: null }, run: async b => { await b.open(); } },
-  { input: 'listing changed_at', order: 'missing in a later listing, flag false', origins: ORIGINS, expect: { card: 'no bar', other: 'refused' },
+  { input: 'listing changed_at', order: 'missing in a later listing, flag false', origins: ORIGINS, expect: 'refused',
     setup: { first: [asked('a', { current: false })] }, run: async b => { await b.open(); await b.listing(null); } },
   { input: 'listing changed_at', order: 'missing in a later listing, a later delivery turns the flag false', origins: ORIGINS, expect: 'refused',
     setup: { first: [asked('a', { current: true })] },

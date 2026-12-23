@@ -369,3 +369,24 @@ test('a session generation change while submission is pending cannot redirect th
   assert.equal(u.calls.filter(row => row.type === 'sendTurn').length, 0);
   assert.equal(u.input.value, 'keep here');
 });
+
+for (const committed of [false, true]) test(`ordinary Chat discards a failed voice take when leaving (${committed ? 'server mandate' : 'client upload'})`, async t => {
+  const u = fixture(t, { upload: async () => ({ ok: false }), sessions: [{ stream_id: 'fixture:chat', session_kind: 'ordinary', session_generation: 'fixture-generation' }] });
+  if (committed) {
+    u.env.crypto.randomUUID = () => 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    u.cc.chatOutboundCommit = async () => { u.calls.push({ type: 'committed-voice' }); return { ok: true, server_send: true }; };
+    u.cc.chatOutboundCancel = async () => { u.calls.push({ type: 'cancel-voice' }); return { ok: true }; };
+  }
+  await startRecording(u); u.setSample(.5, 2000);
+  u.document.querySelector('[data-next-voice-send]').click();
+  await waitFor(() => u.thread.querySelector('[data-next-voice-retry]'), 'failed recording Retry');
+  assert.equal(u.thread.querySelector('[data-next-voice-status]').textContent, 'Failed to send');
+  await u.controller.dispose(); await flush();
+  if (committed) assert.ok(u.calls.some(call => call.type === 'cancel-voice'));
+  const returned = mountComposer({ host: u.document.querySelector('#host'), transcript: u.thread,
+    streamId: 'fixture:chat', drafts: u.drafts, cc: u.cc, chatStore: u.chatStore, env: u.env, recorder: u.recorder });
+  t.after(() => returned.dispose());
+  assert.equal(u.thread.querySelector('[data-next-voice-pending]'), null);
+  assert.equal(returned.snapshot().voicePhase, 'idle');
+  assert.equal(u.calls.filter(call => call.type === 'sendTurn').length, 0);
+});

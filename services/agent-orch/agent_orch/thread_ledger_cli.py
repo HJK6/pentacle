@@ -9,7 +9,7 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "request", "rows.list", "rows.set", "rows.remove",
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list", "thread.file",
     "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply",
-    "thread.read.v2", "thread.answer.v2",
+    "thread.read.v2", "thread.answer.v2", "thread.update", "thread.status",
     "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
@@ -17,7 +17,7 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags",
-          "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane")
+          "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions")
 
 
 def _filing_sequence(value):
@@ -112,6 +112,13 @@ def register(subparsers, handler):
         if name == "undo":
             change.add_argument("--work-tags", required=True, type=json.loads,
                                 help="Complete JSON work_tags array from undo-preview with chosen thread IDs")
+    update = verb(threads, "update", "Record changed status facts from a JSON array on stdin", "thread.update")
+    update.add_argument("thread_id")
+    update.add_argument("--key", required=True, help="Reuse this key to retry the same batch")
+    status = verb(threads, "status", "Read current status and paged change history", "thread.status")
+    status.add_argument("thread_id")
+    status.add_argument("--decisions", action="store_true", default=None)
+    status.add_argument("--before", type=int, help="Exclusive sequence cursor from next_before")
     read = verb(threads, "read", "Read a pending request and its thread history", "thread.read.v2")
     answer = verb(threads, "answer", "Publish a final answer to a saved thread request", "thread.answer.v2")
     for command in (read, answer):

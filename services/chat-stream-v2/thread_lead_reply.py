@@ -73,4 +73,9 @@ def reply(conn, ledger, args, auth):
     if not stored["duplicate"]:
         entry = tags.publication_entry(conn, stored, event=stored["event"])
         tags.add_tags(conn, entry, targets, origin="publish", actor=writer["stream_id"], generation=writer["generation"])
+        if not ack:
+            from thread_status_reminders import explicit_final
+
+            explicit_final(conn, ledger, thread_id, writer["stream_id"], writer["generation"],
+                           ("operator_message", stream, message_id), stored["event_id"])
     return stored

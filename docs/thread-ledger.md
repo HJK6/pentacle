@@ -1007,6 +1007,139 @@ include `--none-reason TEXT` with `tag remove`. A correction to an unanswered
 input in the assistant's pass invalidates its pending reply commands. Refresh them with
 [`pending-replies`](assistant.md#dispatch-batching).
 
+## Thread status and event history
+
+The exact current lead of an open ordinary thread can save changed authored
+facts without sending a chat message or changing Recent, attention or the
+thread's lifecycle revision. Use the current status read before saving and at
+handoff. A save requires the same lead generation, ordinary public provenance
+and standing-source checks as home-lane filing, and a singleton thread.
+The desk and operator may read status but cannot write lead-authored facts.
+
+```sh
+agent-orch thread-ledger thread status THREAD_ID --json
+agent-orch thread-ledger thread status THREAD_ID --decisions --json
+agent-orch thread-ledger thread status THREAD_ID --before 26 --json
+agent-orch thread-ledger thread update THREAD_ID --key initial --json < changes.json
+```
+
+The update takes a nonempty JSON array on stdin, at most 16 KiB. Each change
+has a `kind` and the fields below. Text fields have at most 500 characters.
+The first save must contain an objective. Include only facts that changed.
+
+| Kind | Fields |
+| --- | --- |
+| `objective` | `text`, `source` |
+| `check` | stable `check_id`, `text`, `state` of `open` or `met`, `source` |
+| `decision` | `choice`, optional `reason`, optional `supersedes` sequence, `source` |
+| `progress` | `result`, `next`, `owner`, or `outcome`. Optional `source`. |
+
+A source has the exact `subject_kind`, `subject_stream` and `subject_id`
+of an occurrence in the thread's authorized timeline. The daemon resolves
+its time and verifies live membership and original provenance, including
+operator admission for routed operator messages. A status fact cannot create
+an approval or stand in for checking a source. A check marked met needs its
+own evidence. Progress from tool work can omit its source. Keep the text
+public-safe. Each decision in a batch uses a distinct source. A reversal
+supersedes one live decision by sequence. The original decision stays in
+history.
+
+The daemon writes the batch and the key's receipt atomically, using the
+transport-verified writer and generation. Retry an uncertain delivery with
+the exact key and original array. Reauthorization comes first. Reusing a key
+with a different writer, generation or array fails. An unchanged save's
+receipt has `changed: 0` and null `first_sequence` and `last_sequence`. Changed
+facts have contiguous thread-local sequences and one server save time.
+
+The authenticated wire operations are `thread_ledger.thread.update` with
+`thread_id`, `key` and `changes`, and `thread_ledger.thread.status` with
+`thread_id`, optional `decisions: true` and optional positive integer `before`.
+The latter returns `current` (objective, checks, the two latest active
+decisions and progress), `freshness`, and at most 25 newest visible `events`
+in descending sequence, bounded by the frame size. Each record carries
+`sequence`, `kind`, `saved_at` and a source object including the resolved
+`happened_at`, or null for unsourced progress. Decision records also have
+the derived `active` flag. Pass `next_before` back as the exclusive sequence
+cursor. Current facts and freshness always use the full authorized history
+independently of the log page and decision filter. Source loss hides the
+affected records and links without restoring superseded facts.
+
+Freshness contains `objective_present`, `last_visible_save_at`,
+`progress_at` and `operator_messages_since_save`. The count uses durable
+operator occurrence positions at save time and excludes physical mirrors
+and retries. If the filing or retention coverage is unproven, or count
+proof is lost, the count is null. Freshness describes the read snapshot and may
+be a moment old while source text authority is rechecked. A never-saved thread has no timestamps or
+count. A lost current objective source gives null objective presence.
+Status reads do not wake a lead. Clients join lifecycle, lane, questions
+and verified review results from their existing authorized reads.
+
+A current authenticated operator may read the exact full source row using
+`thread_ledger.timeline` with `thread`, `full: true`, `limit: 1` and
+`anchor_key: [happened_at, subject_id, subject_kind, subject_stream]`.
+Omit `after_key` and `before`. The successful response has one exact match
+with `full_text: true` and the usual timeline fields. A missing, inaccessible
+or compact-only source produces `thread_ledger_source_unavailable`. Clients
+check the exact tuple and full-text flag even on older servers. Registered
+native Chat input occurrences are filed after the landed receipt and can
+be referenced before a final reply, once the source is visible. The exact
+read preserves the existing full-text audience checks.
+
+### Message coverage and reminders
+
+The operator setting `thread.status.enforcement.enabled` defaults to `off`.
+When enabled, coverage begins at the original input admission boundary, so
+filing an older message later creates no obligation. Coverage applies to
+open ordinary singleton threads with verified public sources. It includes
+operator inputs, verified approved Designs and linked completed reports.
+
+Each source has one effective classification for its thread. A sourced
+`decision`, `objective` or `check` save records coverage automatically. For
+an unchanged question, acknowledgment or correction use a mark in the same
+update command:
+
+```json
+[{"kind":"mark","classification":"query","source":{"subject_kind":"direct_message","subject_stream":"host:seat","subject_id":"request-id"}}]
+```
+
+A mark may be `query`, `decision` or `objective`. A decision or objective
+mark still needs its corresponding sourced fact. A lead can correct the desk's
+classification without removing a saved fact. A mark-only batch has no
+initial-objective requirement and returns a null-sequence receipt. It
+changes no visible status history or freshness. Progress alone provides no
+classification. Existing fact saves retain their objective requirement.
+
+The first status read for the exact lead or desk includes `pending`, up to
+ten newest visible source references with `classification` (null when
+missing) and `missing_action` (`classify`, `save_decision` or
+`save_objective`). Resolved references disappear. Operator reads and later
+history pages omit this field.
+
+A verified finished provider turn checks the already available sources.
+An assigned or lead-delegated input requires its own committed final reply.
+The daemon uses exact input, transcript and generation evidence and declines
+ambiguous, interrupted or late arrivals. One combined internal reminder can
+claim each source once. The delivery fence rechecks source access, current
+lead, the engagement window, newer input admissions or status saves, and
+missing work. A retry recovers existing delivery evidence. Uncertain sends are never
+repeated. A source remains readable when its reminder is suppressed. For
+threads without a live lead, the desk receives authorized references in an
+otherwise-due existing desk digest. The references are captured inside the
+digest's JSON when they fit its existing byte budget and may be momentarily
+old. The old session status-card reminder is
+exempt for eligible leads, including before their first fact save. Ordinary
+title, context and compaction behavior continues.
+
+The operator can disable enforcement with
+`agent-orch thread-ledger setting set thread.status.enforcement.enabled off`.
+Definitely unsent coverage reminders are retired in the same transaction.
+Existing uncertain sends settle from their retained proof. The ordinary card
+policy resumes, and new classification hints are refused while disabled.
+Before rolling back to a daemon that predates the optional classification
+field, stop emitting that field and drain passes using it. A later enable
+establishes a new admission boundary. Previously claimed sources keep their
+claim.
+
 ## Read the ledger
 
 ```sh
@@ -1719,3 +1852,34 @@ asks the front desk to tag publications. Wait for both lists in the audit to
 empty before restoring a release that does not accept the `tags` field. A
 dispatch stays open until its final publication. A classified first response cancels any queued no-reply notice for each covered dispatch.
 The old daemon leaves the additive tables and all source records intact.
+
+### Ordinary thread detail on Web
+
+The registered Chat and ledger transcript detail share Thread, Status and
+Event log tabs. The conversation and its draft stay mounted when reading the
+other tabs. Status reads use `thread_ledger.thread.status` with a correlated
+request and the selected ordinary thread ID. The current objective, checks,
+result and freshness are independent of the descending authored event page.
+The decisions filter and authored event log have independent exclusive
+`before` cursors; the ordinary timeline still uses its own `after_key`.
+Unknown freshness and denied optional reads have explicit display states.
+Neither opening a tab nor reading a source initiates a turn.
+
+A source link matches the original rendered occurrence by its verified
+identity. A missing or unpositionable row requests a single full ordinary
+`thread_ledger.timeline` entry with `anchor_key` and `limit: 1`. The response
+must echo the correlation and exact tuple with a visible full body. Back
+returns to the preceding tab, filter and reading position. For registered
+Chat, original saved USER request identities and daemon reply sequences bind
+the rendered rows within their verified stream and generation.
+
+Open questions require both a current contextual `waiting_for_operator` ID
+and an authorized open prompt row; tapping rechecks that question. Accepted
+designs require matching `design_review` and approved `design_result`
+milestones, and a unique verified catalog project retaining the revision.
+On tap, the original `prompt.status` review must identify the selected thread,
+project and revision. `GET /api/designs/<project>/<revision>` now includes
+that specific retained revision's board IDs, titles and screen view IDs in
+`designs`; the reader checks every reviewed screen before loading its exact
+revision PNG. Missing or withdrawn evidence removes the link. The review is
+read-only and uses the accepted revision's original screens.

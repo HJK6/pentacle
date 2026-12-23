@@ -1,10 +1,10 @@
 """A published Design preview through the real CLI and an isolated thread daemon."""
 import asyncio
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -23,23 +23,21 @@ ROOT = Path(__file__).resolve().parents[3]
 
 @pytest.fixture
 def design_library(tmp_path):
-    node = shutil.which("node")
-    if node is None or not (ROOT / "node_modules" / "esbuild").is_dir():
-        # Python-only gate profiles do not install the Design bundler.
-        pytest.skip("node or node_modules/esbuild is not available")
+    # Recorded with the repository's Design revision fixture and real preparer.
+    # The daemon-only gate needs to verify and publish the recorded bytes, so it
+    # does not need to bundle or prepare the already-recorded screen again.
+    fixture = json.loads((Path(__file__).parent / "fixtures/thread_design_revision.json").read_text())
+    revision = tmp_path / "revision"
     library = tmp_path / "library"
-    subprocess.run([node, "-e", '''
-      const fixture = require('./test/fixtures/design_library.cjs');
+    for name, contents in fixture["files"].items():
+        dest = revision / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(base64.b64decode(contents, validate=True))
+    subprocess.run(["node", "-e", '''
       const library = require('./lib/design_library.cjs');
-      (async () => {
-        const record = await fixture.revision(process.argv[1], { stills: view => view.id, configure(descriptor) {
-          descriptor.views.push({ ...descriptor.views[0], id: 'phone', title: 'Phone' });
-          descriptor.designs = [{ id: 'orders', title: 'Orders', nodes: [
-            { type: 'screen', view: 'home' }, { type: 'screen', view: 'phone' }] }];
-        }});
-        library.publishRevision({ dir: record.dir, library: process.argv[2] });
-      })().catch(error => { console.error(error); process.exitCode = 1; });
-    ''', str(tmp_path / "design"), str(library)], cwd=ROOT, check=True, timeout=30)
+      library.verifyRevision(process.argv[1], process.argv[3]);
+      library.publishRevision({ dir: process.argv[1], library: process.argv[2] });
+    ''', str(revision), str(library), fixture["revision_id"]], cwd=ROOT, check=True, timeout=30)
     return library
 
 

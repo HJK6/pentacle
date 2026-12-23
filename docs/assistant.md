@@ -516,6 +516,22 @@ before answering. An acknowledgment removes the silence deadline.
    `--from-receipt` to reuse its upload. Preserve the original key and payload
    on a retry. New arrivals wait for their own pass.
 
+When thread status enforcement is enabled, the front desk also classifies each
+ordinary thread tag on the existing classify member. Use the optional
+`status_by_thread` map on the input, for example:
+
+```json
+{"one":{"tags":["thread:thr-0123456789abcdef0123456789abcdef"],"status_by_thread":{"thr-0123456789abcdef0123456789abcdef":"decision"}}}
+```
+
+Allowed labels are `decision`, `objective` and `query` (questions,
+acknowledgments and messages with no fact change). Keys match the member's
+ordinary thread tags. The exact current desk can supply or correct these
+hints, while the thread's current lead can override them. A decision or
+objective still needs an accepted sourced lead fact. An absent hint remains
+pending. Existing tag grouping and reply duty continue, and replay the same
+classification array verbatim. See [thread message coverage](thread-ledger.md#message-coverage-and-reminders).
+
 The daemon verifies landed operator messages for the original seat and
 generation. Question answers, voice answers, context messages, explicit
 replies and desk relays keep their own paths. A committed transfer authorizes

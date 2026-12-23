@@ -385,7 +385,7 @@ both. Deploying the chat daemon does not activate a new web build.
 ## HTTP and checks
 
 `GET /api/designs` returns the catalog; `GET /api/designs/<project>/<revision>`
-returns retained revision metadata; `GET /api/designs/<project>/<revision>/<item>`
+returns verified retained revision metadata including resolved board geometry in `designs`; `GET /api/designs/<project>/<revision>/<item>`
 returns item metadata and its prepared document when available. `GET`/`HEAD`
 `/design-media/<project>/<revision>/<asset>` serves only manifest-allowlisted
 PNG/JPEG/WebP/MP4 bytes with Range support. Authentication precedes all routes;

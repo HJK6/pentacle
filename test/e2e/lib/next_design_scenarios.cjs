@@ -32,7 +32,8 @@ function wait(ctx, expression, label, timeoutMs = ctx.timeoutMs) {
 }
 
 function atPath(ctx, pathname) {
-  return wait(ctx, 'location.pathname === ' + JSON.stringify(pathname), pathname);
+  const location = pathname.includes('?') ? 'location.pathname + location.search' : 'location.pathname';
+  return wait(ctx, location + ' === ' + JSON.stringify(pathname), pathname);
 }
 
 async function open(ctx, address, width = 1440, origin = new URL(ctx.url).origin) {
@@ -684,8 +685,8 @@ async function standalone(ctx) {
 const linkAssistant = 'link-fixture:assistant';
 const linkChat = 'link-fixture:review';
 const linkSelector = path => `[data-next-design-link="${path}"]`;
-const pinnedPhone = design + '/' + project + '/phone-orders/' + phone;
-const pinnedScreen = design + route + '/' + prototype;
+const pin = (pathname, revision) => `${pathname}?rev=${revision}`;
+const pinnedPhone = pin(design + '/' + project + '/phone-orders/' + phone, 'f'.repeat(64));
 
 async function seedDesignLinks(ctx, { includePicture = false, holdAttachments = false } = {}) {
   if (ctx.fixture) {
@@ -741,6 +742,8 @@ async function seedDesignLinks(ctx, { includePicture = false, holdAttachments = 
 }
 
 async function pictureDesignSwitch(ctx) {
+  const { revision } = await ctx.runtime.nextDesignFixture;
+  const pinnedScreen = pin(design + route + '/' + prototype, revision);
   const preview = '.pane ' + linkSelector(pinnedScreen);
   const thumbnail = '.pane .slot-chat-media-button[data-next-picture][aria-label="slot-switch-fixture.png"]';
   const picture = '.picture-card:not([hidden])';
@@ -772,6 +775,8 @@ async function pictureDesignSwitch(ctx) {
 }
 
 async function designLinkJourney(ctx) {
+  const { revision } = await ctx.runtime.nextDesignFixture;
+  const pinnedScreen = pin(design + route + '/' + prototype, revision);
   const preview = linkSelector(pinnedScreen);
   for (const width of [1440, 1010, 702]) {
     await open(ctx, '/', width);
@@ -796,7 +801,7 @@ async function designLinkJourney(ctx) {
       document.querySelector('${preview}').getAttribute('aria-pressed') === 'true' &&
       !!document.querySelector('.design-screen.is-current[data-view="${prototype}"]')`);
   await click(ctx, '.design-step [aria-label="Previous screen"]');
-  await atPath(ctx, design + route + '/home');
+  await atPath(ctx, pin(design + route + '/home', revision));
   await check(ctx, 'stepping clears the outline', `document.querySelector('${preview}').getAttribute('aria-pressed') === 'false'`);
   await click(ctx, preview);
   await atPath(ctx, pinnedScreen);
@@ -804,14 +809,21 @@ async function designLinkJourney(ctx) {
   await atPath(ctx, '/');
   await check(ctx, 'second click closes the exact target', 'document.querySelector(".design-card").hidden');
 
-  await click(ctx, linkSelector(design + route + '/missing-screen'));
+  const missingScreen = pin(design + route + '/missing-screen', revision);
+  await click(ctx, linkSelector(missingScreen));
+  await atPath(ctx, missingScreen);
+  await wait(ctx, 'document.querySelector(".design-home").textContent.includes("requested board or screen is unavailable")', 'missing saved screen');
+  await check(ctx, 'current fallback names the board', 'document.querySelector(".design-current-board").textContent === "Open current board: Delivery board"');
+  await click(ctx, '.design-current-board');
   await atPath(ctx, design + route);
   await boardReady(ctx);
-  await check(ctx, 'a missing screen opens its board', '!document.querySelector(".design-screen.is-current")');
-  await click(ctx, linkSelector(design + '/' + project + '/missing-board'));
-  await atPath(ctx, design);
-  await check(ctx, 'a missing board opens Home with its notice',
-    'document.querySelector(".design-home").textContent.includes("This design is no longer available.")');
+  await check(ctx, 'the explicitly chosen current board has no screen or revision', '!document.querySelector(".design-screen.is-current") && location.search === ""');
+  const missingBoard = pin(design + '/' + project + '/missing-board', revision);
+  await click(ctx, linkSelector(missingBoard));
+  await atPath(ctx, missingBoard);
+  await wait(ctx, 'document.querySelector(".design-home").textContent.includes("requested board or screen is unavailable")', 'missing saved board');
+  await check(ctx, 'a missing saved board retains its unavailable address',
+    'document.querySelector(".design-home").textContent.includes("requested board or screen is unavailable") && !document.querySelector(".design-grid")');
   await click(ctx, '.design-card [aria-label="Close"]');
   await click(ctx, linkSelector(design));
   await atPath(ctx, design);
@@ -826,6 +838,9 @@ async function designLinkJourney(ctx) {
     document.querySelector('${phonePreview} img').naturalWidth > 0`, 'attached PNG fallback');
   await click(ctx, phonePreview);
   await atPath(ctx, pinnedPhone);
+  await wait(ctx, 'document.querySelector(".design-home").textContent.includes("revision is no longer available")', 'missing saved phone revision');
+  await check(ctx, 'the unavailable phone revision names its current board', 'document.querySelector(".design-current-board").textContent === "Open current board: Phone orders"');
+  await click(ctx, '.design-current-board');
   await boardReady(ctx);
   await check(ctx, 'Design follows the other chat while Assistant steps aside',
     `document.querySelector('.pane').hidden && !document.querySelector('.card:not(.design-card):not(.lanes-card)').hidden`);
@@ -844,6 +859,8 @@ async function designLinkJourney(ctx) {
 }
 
 async function designLinkPhone(ctx) {
+  const { revision } = await ctx.runtime.nextDesignFixture;
+  const pinnedScreen = pin(design + route + '/' + prototype, revision);
   await open(ctx, '/', 440);
   await seedDesignLinks(ctx, { holdAttachments: true });
   const selector = linkSelector(pinnedScreen);
@@ -1132,15 +1149,15 @@ async function reviewSetJourney(ctx) {
     await wait(ctx, setShown(first.views), 'only the review screens in Design');
     await check(ctx, 'E1 the set shows its answer bar and how much of the board it is',
       `!document.querySelector('.design-answer').hidden && document.querySelector('.design-set-count').textContent === '3 of 30 screens' &&
-        document.querySelector('.design-board-title').textContent === 'Review the intake screens' && location.search === '?set=s12,s3,s25'`);
+        document.querySelector('.design-board-title').textContent === 'Review the intake screens' && location.search === '?rev=${manifest.revision_id}&set=s12,s3,s25'`);
     await session.screenshot(path.join(ctx.report.dir, 'next-design-review-set-1440.png'));
     await click(ctx, '.design-card ' + nextButton);
-    await wait(ctx, `location.pathname.endsWith('/s3') && location.search === '?set=s12,s3,s25'`, 'a step keeps the set');
+    await wait(ctx, `location.pathname.endsWith('/s3') && location.search === '?rev=${manifest.revision_id}&set=s12,s3,s25'`, 'a step keeps the set and revision');
     ctx.report.ok('E1 after a step the address query still holds the set', true, await session.eval('location.pathname + location.search'));
     await click(ctx, '.design-whole');
     await wait(ctx, `document.querySelectorAll('.design-card .design-screen').length === 30`, 'the whole board');
-    await check(ctx, 'E1 Whole board opens the board on the same screen and the query is empty',
-      `!!document.querySelector('.design-screen.is-current[data-view="s3"]') && location.search === '' && location.pathname === ${JSON.stringify(design + reviewsRoute + '/s3')}`);
+    await check(ctx, 'E1 Whole board opens the board on the same screen and keeps the saved revision',
+      `!!document.querySelector('.design-screen.is-current[data-view="s3"]') && location.search === '?rev=${manifest.revision_id}' && location.pathname === ${JSON.stringify(design + reviewsRoute + '/s3')}`);
     await session.send('Page.reload');
     await wait(ctx, 'performance.getEntriesByType("navigation")[0]?.type === "reload"', 'reload');
     await boardReady(ctx);

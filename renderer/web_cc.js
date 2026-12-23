@@ -444,7 +444,10 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     promiseCheckins: (namespace, kind, id) => threadCall('thread-ledger:checkins', namespace, kind, id),
     threadShow: (namespace, threadId, protocol, mode) => threadCall('thread-ledger:show', namespace, threadId,
       ...(protocol === 'composite_v2' ? [protocol, ...(mode === 'refresh' ? [mode] : [])] : [])),
-    threadTimeline: (namespace, threadId, afterKey) => threadCall('thread-ledger:timeline', namespace, threadId, afterKey),
+    threadTimeline: (namespace, threadId, afterKey, ...milestones) => threadCall('thread-ledger:timeline', namespace, threadId, afterKey, ...milestones),
+    threadSummary: (namespace, threadId, requestId, before, decisions) => threadCall('thread-ledger:threadSummary', namespace, threadId, requestId, before, decisions),
+    threadSource: (namespace, threadId, requestId, key) => threadCall('thread-ledger:threadSource', namespace, threadId, requestId, key),
+    threadQuestion: (namespace, questionId, requestId) => threadCall('thread-ledger:threadQuestion', namespace, questionId, requestId),
     threadHomeResolve: (namespace, threadId, messageId, ...anchor) => threadCall('thread-ledger:homeResolve', namespace, threadId, messageId, ...anchor),
     threadHomeHistory: (namespace, threadId, afterKey, ...anchor) => threadCall('thread-ledger:homeHistory', namespace, threadId, afterKey, ...anchor),
     threadStatus: (namespace, threadId, originalRequestId, requestId) =>

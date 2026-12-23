@@ -1672,7 +1672,7 @@ test('Next uses typed Design previews while legacy and malformed links keep thei
     container.innerHTML = renderTranscriptTimelineHtml(detail, CHROME, { showDashboardLinks: true });
     const buttons = [...container.querySelectorAll('[data-next-design-link]')];
     assert.equal(buttons.length, 3);
-    assert.equal(buttons[0].getAttribute('data-next-design-link'), '/next/design/sample/orders/phone');
+    assert.equal(buttons[0].getAttribute('data-next-design-link'), '/next/design/sample/orders/phone?rev=' + meta.revision_id);
     assert.equal(buttons[0].querySelector('strong')?.textContent, 'Phone & detail');
     assert.equal(buttons[0].querySelector('img')?.getAttribute('data-media'),
       '/design-media/sample/' + meta.revision_id + '/design-preview/orders/phone');
@@ -1720,7 +1720,7 @@ test('registered thread Design publication is a single native Chat preview live 
       container.innerHTML = renderTranscriptTimelineHtml(controller.selectSessionDetail(STREAM), CHROME, { showDashboardLinks: true });
       const buttons = container.querySelectorAll('[data-next-design-link]');
       assert.equal(buttons.length, 1, ingress);
-      assert.equal(buttons[0].getAttribute('data-next-design-link'), '/next/design/sample/orders/phone');
+      assert.equal(buttons[0].getAttribute('data-next-design-link'), '/next/design/sample/orders/phone?rev=' + link.revision_id);
       assert.equal(buttons[0].querySelector('img')?.getAttribute('data-png'), png.key);
     }
   } finally { dom.window.close(); }

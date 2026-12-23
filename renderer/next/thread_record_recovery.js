@@ -5,7 +5,7 @@ const { threadRecordPresentation } = require('../../pentacle-chat-core/src/servi
 // Local delivery and remote work are independent. Pending pages include
 // requests made on other devices and can be older than the visible transcript.
 function createThreadRecordRecovery({ host, threadId, records, actions, readable, writable,
-  retry, resume, onSends, onWorking, onReply, getShow }) {
+  retry, resume, onSends, onWorking, onReply, getShow, confirmationReads = new Map(), latestRead = () => 0 }) {
   const doc = host.ownerDocument;
   let local = [], revision = 0, reading = false;
   let pending = new Map(), collecting = new Map(), cursor, lookupOffset = 0;
@@ -16,7 +16,7 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
     const sends = new Map();
     host.replaceChildren();
     const working = new Set();
-    for (const { intent, state, destinationThreadId } of local) {
+    for (const { intent, state, destinationThreadId, happenedAt } of local) {
       const id = intent.request_id;
       const presentation = threadRecordPresentation(state);
       if (presentation.state === 'draft') {
@@ -30,9 +30,11 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
       if (presentation.working) working.add(id);
       else if (presentation.state === 'sent') resolved.add(id);
       if (destinationThreadId && destinationThreadId !== threadId) continue;
-      // Do not append old saved messages from outside the loaded history.
+      // A cold confirmed record uses the initial read fence (zero). It
+      // stays projected until a successful newest read or its exact echo.
       if (presentation.state !== 'sent') visible.add(id);
-      sends.set(id, { local: visible.has(id), text: intent.input, attachments: intent.attachments, voice: intent.voice,
+      else if (visible.has(id) && !confirmationReads.has(id)) confirmationReads.set(id, latestRead());
+      sends.set(id, { local: true, happenedAt, confirmedAfter: confirmationReads.get(id), text: intent.input, attachments: intent.attachments, voice: intent.voice,
         ...(presentation.state === 'sent' ? { receiptCaption: 'sent' } : { sendState: presentation.state }),
         ...(presentation.retry && writable() && { optimisticId: id }) });
     }
@@ -66,15 +68,18 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
       if (!readable()) return;
       for (const row of page.pending) {
         if (collecting.has(row.request_id)) throw new Error('Duplicate pending thread request');
-        collecting.set(row.request_id, row.dispatch_id);
+        collecting.set(row.request_id, { dispatchId: row.dispatch_id, receiptRead: page.receiptRead });
       }
       if (page.next_key === null) {
         const matches = local.filter(item => item.state === 'unknown' && collecting.has(item.intent.request_id))
-          .map(({ intent }) => [intent.request_id, collecting.get(intent.request_id)]);
-        if (matches.length) await records.confirmPending(threadId, matches);
+          .map(({ intent }) => [intent.request_id, collecting.get(intent.request_id).dispatchId]);
+        if (matches.length) {
+          await records.confirmPending(threadId, matches);
+          for (const [id] of matches) if (!confirmationReads.has(id)) confirmationReads.set(id, collecting.get(id).receiptRead);
+        }
         if (!readable()) return;
         for (const id of pending.keys()) if (!collecting.has(id)) resolved.add(id);
-        pending = collecting; collecting = new Map(); cursor = undefined;
+        pending = new Map([...collecting].map(([id, item]) => [id, item.dispatchId])); collecting = new Map(); cursor = undefined;
         if (matches.length) await reload();
         else render();
         return;

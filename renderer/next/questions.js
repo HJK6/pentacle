@@ -915,11 +915,11 @@ function createQuestions(options = {}) {
 
   // Stepping the screens on the card moves Design to the same screen only while this question owns it,
   // keeping its set and its owner; Design owned by another review, or by none, is left as it is.
-  function designStep(item, board, viewId, stale) {
-    if (stale || !options.design?.open) return;
+  function designStep(item, board, viewId) {
+    if (!options.design?.open) return;
     const shown = options.design.showing?.();
     const owner = shown?.owner;
-    if (owner?.id !== item.id || !sameBoard(shown, board)) return;
+    if (owner?.id !== item.id || !sameBoard(shown, board) || shown.revision_id !== board.revision_id) return;
     options.design.open({ ...board, view_id: viewId, ...(shown.view_ids ? { view_ids: shown.view_ids } : {}) },
       { review: item.id, origin: owner.origin, view_ids: owner.ids });
   }
@@ -1067,7 +1067,8 @@ function createQuestions(options = {}) {
     return getSnapshot().list.filter(item => isWaiting(item) && item.card?.kind === 'review' && item.card.design && item.card.subkind !== 'report')
       .map(item => ({
         id: item.id, title: item.title, created_at: item.notification?.created_at,
-        project_id: item.card.design.project_id, design_id: item.card.design.design_id, screens: item.card.design.screens,
+        project_id: item.card.design.project_id, design_id: item.card.design.design_id,
+        revision_id: item.card.design.revision_id, screens: item.card.design.screens,
       }));
   }
 

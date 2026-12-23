@@ -12,6 +12,7 @@ import type {
   OptimisticSendStatus,
 } from '../types/pentacle';
 import { getHostOrder, getHostTheme } from './hostConfig';
+import { compareTranscriptTimes } from './transcriptTime';
 import { logTelemetry } from '../utils/telemetry';
 import { TELEMETRY_EVENTS } from '../utils/telemetryEvents';
 import { normalizePentacleHost } from './pentacleHosts';
@@ -153,6 +154,8 @@ export type PentacleTranscriptItem = {
   eventKey?: string;
   /** Immutable sequence assigned by the daemon to this transcript event. */
   daemonSeq?: number;
+  /** Proven request identity carried by a saved USER occurrence. */
+  threadSourceRequestId?: string;
   optimisticId?: string;
   correlatedDaemonSeq?: number | null;
   messageId?: string;
@@ -479,8 +482,8 @@ function buildTranscriptEventSortKeys(events: readonly PentacleEvent[]): Map<Pen
 }
 
 function compareTranscriptEventSortKeys(left: TranscriptEventSortKey, right: TranscriptEventSortKey): number {
-  if (left.hasTime && right.hasTime && left.time !== right.time) return left.time - right.time;
-  if (left.hasTime !== right.hasTime) return left.hasTime ? -1 : 1;
+  const chronological = compareTranscriptTimes(left.time, right.time);
+  if (chronological) return chronological;
   if (left.hasSeq && right.hasSeq && left.seq !== right.seq) return left.seq - right.seq;
   if (left.hasSeq !== right.hasSeq) return left.hasSeq ? -1 : 1;
   return left.deterministicTie.localeCompare(right.deterministicTie);
@@ -783,6 +786,8 @@ function sameTranscriptItem(a: PentacleTranscriptItem, b: PentacleTranscriptItem
     a.kind === b.kind &&
     a.isUser === b.isUser &&
     a.eventKey === b.eventKey &&
+    a.daemonSeq === b.daemonSeq &&
+    a.threadSourceRequestId === b.threadSourceRequestId &&
     a.optimisticId === b.optimisticId &&
     a.correlatedDaemonSeq === b.correlatedDaemonSeq &&
     a.messageId === b.messageId &&
@@ -1836,6 +1841,10 @@ function buildSessionTranscriptRows(
     const dashboardLink = parseDashboardLinkEvent(event);
     const assistantPublication = isPentacleAssistantCompositeSession(session)
       && session.capabilities?.shared_home_history_v1 === true ? assistantHistoryPublication(event) : undefined;
+    const rawRequest = event.raw?.request_id;
+    const request = typeof rawRequest === 'string' && rawRequest ? rawRequest : event.request_id;
+    const sourceRequest = event.kind === 'USER' && Number.isSafeInteger(authoritativeSeq) && authoritativeSeq > 0
+      && typeof request === 'string' && request && (!event.request_id || event.request_id === request) ? request : undefined;
     const nextItem: PentacleTranscriptItem = {
       id: event.optimistic_id || (Number.isFinite(authoritativeSeq) ? String(authoritativeSeq) : String(event.daemon_seq)),
       timestampLabel,
@@ -1852,6 +1861,7 @@ function buildSessionTranscriptRows(
       ...(item.disclosure ? { disclosure: item.disclosure } : {}),
       eventKey: renderEventKey(event.stream_id, authoritativeSeq, event.optimistic_id),
       ...(Number.isSafeInteger(event.daemon_seq) && event.daemon_seq > 0 ? { daemonSeq: event.daemon_seq } : {}),
+      ...(sourceRequest ? { threadSourceRequestId: sourceRequest } : {}),
       optimisticId: event.optimistic_id,
       correlatedDaemonSeq: event.correlatedDaemonSeq,
       ...(event.event_id || event.message_id

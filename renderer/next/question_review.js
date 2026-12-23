@@ -13,7 +13,7 @@ function mountReview(api, form, item, card, current) {
   const draft = current.draft;
   const design = card.design;
   const screens = design.screens;
-  const board = { project_id: design.project_id, design_id: design.design_id };
+  const board = { project_id: design.project_id, design_id: design.design_id, revision_id: design.revision_id };
 
   const area = make(doc, 'div', 'nq-review', form);
   const stale = make(doc, 'p', 'nq-stale', area);
@@ -50,7 +50,7 @@ function mountReview(api, form, item, card, current) {
 
   function go(index) {
     draft.screen = (index + screens.length) % screens.length;
-    api.designStep(item, board, screens[draft.screen].view_id, isStale());
+    api.designStep(item, board, screens[draft.screen].view_id);
     api.syncForms(item.id);
   }
 
@@ -58,12 +58,11 @@ function mountReview(api, form, item, card, current) {
     // The flag on the card can be missing or old: read it again from the daemon at the click. The question
     // can be answered, closed, sent to Later or left meanwhile, or clicked again: then this click opens nothing.
     const pick = api.pickDesign(item);
-    const read = await api.rereadDesign(item);
+    await api.rereadDesign(item);
     if (!api.pickStands(pick)) return;
     api.syncForms(item.id);
-    // A current review opens as its own screens, with the chosen one current; a stale one opens its board.
-    if (read === undefined ? isStale() : read === false) api.designOpen(item, board);
-    else api.designOpen(item, { ...board, view_ids: screens.map(screen => screen.view_id) }, screens[at()].view_id);
+    // The reviewed pictures still name their saved revision when a newer one exists.
+    api.designOpen(item, { ...board, view_ids: screens.map(screen => screen.view_id) }, screens[at()].view_id);
   });
 
   let shownScreen = -1;
@@ -76,8 +75,8 @@ function mountReview(api, form, item, card, current) {
     const old = isStale();
     stale.hidden = !old;
     stale.textContent = old ? `A newer version has been published. These pictures are ${latestDesign().label}.` : '';
-    chip.replaceChildren(icon(doc, 'expand', 12), old ? 'Open the newer version' : 'Open in Design');
-    shot.setAttribute('aria-label', old ? 'Open the newer version' : 'Open in Design');
+    chip.replaceChildren(icon(doc, 'expand', 12), old ? 'Open reviewed version' : 'Open in Design');
+    shot.setAttribute('aria-label', old ? 'Open reviewed version' : 'Open in Design');
     where.replaceChildren();
     make(doc, 'b', '', where, screens[index].title);
     where.append(` · ${index + 1} / ${screens.length}`);

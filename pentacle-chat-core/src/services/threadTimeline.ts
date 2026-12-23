@@ -30,6 +30,9 @@ export interface ThreadList {
   readonly type: 'thread_ledger.thread.list.ok';
   readonly threads: readonly ThreadOverview[];
 }
+export type ThreadMilestone = { kind: 'goal_linked'; goal_id: string }
+  | { kind: 'design_review'; question_id: string; revision_id: string }
+  | { kind: 'design_result'; question_id: string; revision_id: string; outcome: 'approved' | 'feedback' | 'answered' };
 export interface ThreadTimelineEntry {
   readonly subject_kind: string;
   readonly subject_stream: string;
@@ -144,6 +147,17 @@ export function decodeThreadTimeline(value: unknown): ThreadTimelinePage | null 
   if (!Array.isArray(next) || next.length !== 4
     || !expected.every((part, index) => next[index] === part)) return null;
   return value as unknown as ThreadTimelinePage;
+}
+
+/** Older daemons omit these optional proofs; malformed metadata grants no milestone. */
+export function decodeThreadMilestone(value: unknown): ThreadMilestone | null {
+  if (!record(value)) return null;
+  if (value.kind === 'goal_linked' && nonempty(value.goal_id)) return { kind: value.kind, goal_id: value.goal_id };
+  if (!nonempty(value.question_id) || !nonempty(value.revision_id) || !/^[a-f0-9]{64}$/.test(value.revision_id)) return null;
+  if (value.kind === 'design_review') return { kind: value.kind, question_id: value.question_id, revision_id: value.revision_id };
+  if (value.kind === 'design_result' && (value.outcome === 'approved' || value.outcome === 'feedback' || value.outcome === 'answered'))
+    return { kind: value.kind, question_id: value.question_id, revision_id: value.revision_id, outcome: value.outcome };
+  return null;
 }
 
 export function decodeThreadTimelineKey(value: unknown): ThreadTimelineKey | null {

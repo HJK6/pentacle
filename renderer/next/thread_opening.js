@@ -2,7 +2,7 @@
 const { mountComposer } = require('./composer');
 const { createThreadOpening, validThreadOpening } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 
-function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, refresh, onNew }) {
+function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, refresh, onNew, recorderOptions }) {
   const key = JSON.stringify(['public-opening-v2', namespace]);
   const service = createThreadOpening({
     nextId: () => env.crypto.randomUUID(), online: () => enabled && !disposed && env.navigator?.onLine !== false,
@@ -27,7 +27,7 @@ function threadOpeningView({ doc, env, cc, media, namespace, store, checkScope, 
   let editor, canMedia = false, box = { value: '' }, savedImages;
   function editFirst() {
     if (editor) return;
-    editor = mountComposer({ host, cc: media, env, streamId: 'thread:opening',
+    editor = mountComposer({ host, cc: media, env, recorderOptions, streamId: 'thread:opening',
       submitText: text => run(true, text),
       submitMedia: canMedia ? (text, media, id, consume) => run(true, text, media, consume) : undefined,
       onImagesChanged() { void service.edit(box.value, editor.savedImages()).catch(failed); render(); },

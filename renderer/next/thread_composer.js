@@ -8,15 +8,19 @@ const { mountComposer } = require('./composer');
 
 async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, makeIntent, getShow, isCurrent, isCurrentRead = isCurrent,
   leadChange, closedRevision, destinations = [],
-  cc, mediaEnabled = false, recordEnabled = false, pendingEnabled = false, onSends = () => {}, onSaved = () => {}, onReply = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView }) {
+  cc, mediaEnabled = false, recordEnabled = false, pendingEnabled = false, onSends = () => {}, onSaved = () => {}, onReply = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView, recorderOptions, confirmationReads, latestRead }) {
   if (!thread?.id || !outbox || !draftQueue || !actions || typeof makeIntent !== 'function' || typeof getShow !== 'function'
       || typeof isCurrent !== 'function' || typeof isCurrentRead !== 'function' || typeof acquirePreparation !== 'function') throw new TypeError('Thread composer dependencies required');
   const draft = await draftQueue.load(thread.id, outbox);
   const restored = await actions.restore(thread.id);
   if (isCurrentRead() !== true) throw new Error('Thread scope unavailable');
   const drafts = new Map([[`thread:${thread.id}`, { text: draft.text ?? '', attachments: [], version: 0 }]]);
-  const composer = mountComposer({ host, cc, streamId: mediaEnabled ? `thread:${thread.id}` : '', draftKey: `thread:${thread.id}`, drafts,
-    placeholder: `Message ${thread.title}`, env, submitText: submit,
+  const transcript = host.parentElement?.querySelector('.threads-history');
+  const voice = host.ownerDocument.createElement('div');
+  voice.className = 'voice-host';
+  transcript?.append(voice);
+  const composer = mountComposer({ host, transcript: transcript ? voice : undefined, cc, streamId: mediaEnabled ? `thread:${thread.id}` : '', draftKey: `thread:${thread.id}`, drafts,
+    placeholder: `Message ${thread.title}`, env, recorderOptions, submitText: submit,
     submitMedia: mediaEnabled ? submit : undefined, onImagesChanged: () => changed() });
   const input = host.querySelector('[data-next-message]');
   const send = host.querySelector('[data-next-send]');
@@ -43,7 +47,6 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   }
   status.className = 'next-working';
   host.append(status, saveAgain, recovery);
-  const transcript = host.parentElement?.querySelector('.threads-history');
   const sendAction = async event => {
     const button = event.target.closest('.slot-chat-send-retry,.slot-chat-send-discard');
     if (!button || button.disabled || !records) return;
@@ -76,6 +79,7 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   }
   composer.setSavedImages(draft.attachments ?? resumedIntent?.attachments);
   let submittingVersion;
+  let voiceHandoff;
   const turnStates = new Map(restored.map(item => [item.intent.request_id, item.state]));
   let statusChecks = new Map(), recoveryRevision = 0;
   function announce() {
@@ -203,7 +207,7 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
     host.append(recordHost);
     // Allow status checks after a manual reassignment, never background replay.
     records = createThreadRecordRecovery({ host: recordHost, threadId: thread.id, records: outbox.records, actions,
-      getShow: leadChange ? undefined : getShow,
+      getShow: leadChange ? undefined : getShow, confirmationReads, latestRead,
       readable, writable: () => recordEnabled && usable() && !sending, retry: retryRecord, onSends, onWorking, onReply,
       resume: intent => {
         if (!usable() || sending || input.value || composer.snapshot().attachmentCount) return;
@@ -269,6 +273,7 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
     if (!usable() || sending || storageFailed || (!recordingId && attemptedVersion === draftVersion)
       || (!text.trim() && !media?.attachments && !resumedIntent?.attachments)) return false;
     sending = true; intentError = ''; announce(); update();
+    if (recordingId && recordEnabled) voiceHandoff = { id: recordingId, complete: consumeImages };
     const version = draftVersion, generation = ++sendGeneration;
     submittingVersion = version;
     const prior = resumedIntent?.input === text && !recordingId ? resumedIntent : null;
@@ -289,7 +294,8 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
       const callbacks = {
         onBeforePersist() { persisting = true; },
         onCommitted() {
-          committed = true; consumeImages?.();
+          committed = true;
+          if (!recordingId || !record) consumeImages?.();
           if (!recordingId) { attemptedVersion = version; resumedIntent = null; }
           if (route) route.value = '';
           if (record) records.track(intent.request_id);
@@ -325,6 +331,7 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
     }
     finally {
       release();
+      if (!committed && voiceHandoff?.id === recordingId) voiceHandoff = null;
       if (committed && readable()) {
         try {
           if (record) await records.reload();
@@ -338,12 +345,20 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   }
   input.addEventListener('input', changed);
   saveAgain.addEventListener('click', saveCurrent); update();
-  return { async dispose() { disposed = true;
+  return { historyRendered(node, latestAccepted) {
+    if (!voiceHandoff) return;
+    const { id, complete } = voiceHandoff;
+    const row = [...node.querySelectorAll('.slot-chat-row.is-user[data-thread-request-id]')].find(item => item.dataset.threadRequestId === id);
+    const confirmedAfter = confirmationReads?.get(id);
+    if (row || (confirmedAfter !== undefined && latestAccepted > confirmedAfter)) {
+      voiceHandoff = null; complete?.();
+    }
+  }, async dispose() { disposed = true; voiceHandoff = null;
     env.clearInterval(timer); showWorking.dispose();
     transcript?.removeEventListener('click', sendAction);
     input.removeEventListener('input', changed);
     saveAgain.removeEventListener('click', saveCurrent);
-    await composer.dispose(); await pending.catch(() => {});
+    await composer.dispose(); voice.remove(); await pending.catch(() => {});
     notice?.remove(); status.remove(); saveAgain.remove(); recovery.remove(); recordHost.remove(); }, flush: () => pending,
   async refreshStatuses() {
     if (leadChange && readable()) {

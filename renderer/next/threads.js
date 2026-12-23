@@ -1,5 +1,7 @@
 'use strict';
 
+const { ledgerSourceId, renderedSourceRow, paintSourceMarkers } = require('./thread_sources');
+const { mountThreadSummary } = require('./thread_summary_view');
 const createFrame = typeof module !== 'undefined' ? require('./chat_frame').mountChatFrame : window.mountChatFrame;
 const chatEntryKey = typeof module !== 'undefined' ? require('./thread_history').threadChatEntryKey
   : entry => JSON.stringify(entry.identity);
@@ -8,7 +10,7 @@ const setLaneHue = typeof module !== 'undefined' ? require('./thread_filing').se
 
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
-function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOrder, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink } = {}) {
+function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOrder, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink, summaryActions = {} } = {}) {
   const doc = root.ownerDocument;
   const hostClass = root.className || '';
   const rowIds = new WeakMap();
@@ -17,7 +19,8 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
   let threads = [], selected = null, order = switchFrom ? 'recent' : 'lane', maximized = false;
   let composer = null, composerHost = null, historyHost = null, historyContent = null, historyStatus = null;
   let olderControl = null, pendingHistory = null, paintedHistory = [], scrollControl;
-  let detailTitle = null, detailSubtitle = null;
+  let currentSummary = null;
+  let detailTitle = null, detailSubtitle = null, summaryView = null;
   const el = (tag, cls, text) => {
     const n = doc.createElement(tag);
     n.className = cls;
@@ -107,6 +110,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
   }
   function paintHistory(thread, preservePlace = false) {
     if (!historyHost) return;
+    if (historyHost.hidden && !thread.historyRevoked) { pendingHistory = thread; return; }
     const selection = doc.defaultView?.getSelection?.();
     if (!thread.historyRevoked && selection && !selection.isCollapsed
       && (historyHost.contains(selection.anchorNode) || historyHost.contains(selection.focusNode))) {
@@ -150,6 +154,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     }
     historyStatus.hidden = !thread.historyError;
     paintedHistory = history;
+    paintSourceMarkers(historyContent, currentSummary, ledgerRow);
     if (preservePlace) {
       const retainedKey = anchorEntry ? JSON.stringify(['', chatEntryKey(anchorEntry)]) : anchorKey;
       const replacement = retainedKey && [...historyContent.querySelectorAll('[data-transcript-key]')]
@@ -180,6 +185,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     if (pendingHistory && selected === pendingHistory.id) paintHistory(pendingHistory, true);
   };
   doc.addEventListener?.('selectionchange', selectionChanged);
+  function ledgerRow(source) { return historyContent && renderedSourceRow(historyContent, '', ledgerSourceId(paintedHistory, source)); }
   let links;
   function showLinks(thread) {
     links.replaceChildren();
@@ -222,8 +228,16 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     historyStatus.setAttribute('role', 'status');
     historyHost.append(historyStatus);
     scrollControl = attachTranscriptScroll?.(historyContent, undefined, { counted: true });
+    currentSummary = thread.summary;
     paintHistory(thread);
     const compose = composerHost = frame.composerMount; compose.className += ' threads-compose';
+    summaryView = mountThreadSummary(root, { body: historyHost, composer: compose, ...summaryActions, onTab(tab, filter) {
+      if (tab === 'thread' && pendingHistory) paintHistory(pendingHistory, true);
+      summaryActions.onTab?.(tab, filter);
+    }, onOlder: () => onOlder(thread.id) });
+    summaryView.update(thread);
+    setLaneHue(summaryView.panel, thread.canvasHue, true);
+    summaryView.setEnabled(!thread.historyRevoked);
     if (thread.historyRevoked) { compose.hidden = true; return; }
     if (typeof mountDraftComposer === 'function') {
       composer = mountDraftComposer(compose, thread, composerDrafts);
@@ -240,7 +254,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     void composer?.dispose?.(); composer = null; composerHost = null; historyHost = null; historyContent = null;
     historyStatus = null; olderControl = null; pendingHistory = null; paintedHistory = [];
     scrollControl?.dispose(); scrollControl = null;
-    detailTitle = null; detailSubtitle = null;
+    detailTitle = null; detailSubtitle = null; summaryView?.destroy(); summaryView = null;
     root.replaceChildren();
     const thread = threads.find(item => item.id === selected);
     root.className = `${hostClass} threads-view ${thread ? 'threads-detail' : switchFrom ? 'threads-switch' : 'threads-list'}${thread && maximized ? ' threads-maximized' : ''}`.trim();
@@ -248,6 +262,8 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     if (thread) paintThread(thread); else { selected = null; maximized = false; paintList(); }
   }
   return {
+    updateSummary(model) { currentSummary = model.summary; summaryView?.update(model); if (historyContent) paintSourceMarkers(historyContent, currentSummary, ledgerRow); },
+    jumpSource(source, control, valid) { const id = selected; return control.jump(() => ledgerRow(source), () => !!id && selected === id && valid()); },
     open(id) {
       if (threads.some(row => row.id === id)) select(id);
     },
@@ -257,12 +273,16 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
       if (current && historyHost) {
         setLaneHue(root, current.hue);
         setLaneHue(historyHost, current.canvasHue, true);
+        if (summaryView) setLaneHue(summaryView.panel, current.canvasHue, true);
         if (detailTitle) detailTitle.textContent = current.title || '';
         if (detailSubtitle) {
           detailSubtitle.textContent = current.subtitle || current.lane || '';
           detailSubtitle.hidden = !detailSubtitle.textContent;
         }
         if (filingOnly) return;
+        currentSummary = current.summary;
+        summaryView?.setEnabled(!current.historyRevoked);
+        summaryView?.update(current);
         showLinks(current);
         if (current.historyRevoked && composerHost) {
           void composer?.dispose?.(); composer = null;
@@ -279,6 +299,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
       else paint();
     },
     destroy() {
+      summaryView?.destroy();
       scrollControl?.dispose();
       const cleanup = composer?.dispose?.(); doc.removeEventListener?.('selectionchange', selectionChanged);
       drafts.clear(); composerDrafts.clear(); threads = []; selected = null; root.replaceChildren();

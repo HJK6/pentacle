@@ -164,4 +164,8 @@ def answer(conn, ledger, args, auth):
         raise ValueError("thread_reply_conflict")
     record.settle_wake(conn, source.identity, saved["event_id"], assignment["stream_id"],
                        assignment["generation"], stay_active_reason=reason)
+    from thread_status_reminders import explicit_final
+
+    explicit_final(conn, ledger, effective, assignment["stream_id"], assignment["generation"],
+                   ("operator_message", source.stream, source.key), stored["event_id"])
     return dict(result, state="answered", **publish.receipt(stored))

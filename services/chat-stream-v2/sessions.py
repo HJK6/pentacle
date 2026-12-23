@@ -337,6 +337,7 @@ class Sessions:
         self.hooks = SessionsHooks()
         #: Called with the stream ID when an observer publishes working -> idle.
         self.on_turn_end: Callable[[str], None] | None = None
+        self._status_turn_starts: dict[str, tuple[str, float]] = {}
         #: The probe pool + transport seam. When present, `close` of a peer row
         #: runs the kill ladder over that peer's ssh-scoped tmux; None keeps
         #: close localhost-only (a foreign host is refused by `assert_local`).
@@ -679,6 +680,7 @@ class Sessions:
             return None
         self._inv_epoch += 1
         self._popped_at_epoch[stream_id] = self._inv_epoch
+        self._status_turn_starts.pop(stream_id, None)
         return self._inv.pop(stream_id, None)
 
     def _set_inventory_row_locked(self, stream_id: str, row: dict[str, Any]) -> None:
@@ -701,6 +703,7 @@ class Sessions:
             current = self._inv.get(stream_id)
             if current is None or self._inventory_generation(current) != self._inventory_generation(row):
                 self._inv_epoch += 1
+        self._status_turn_starts.clear()
         self._inv = {stream_id: {"working": False, **row} for stream_id, row in rebuilt.items()}
 
     def set_inventory_emitter(self, emitter: Any) -> None:
@@ -790,6 +793,11 @@ class Sessions:
             self.on_turn_end(stream_id)
         return row
 
+    def consume_status_turn_start(self, stream_id: str, generation: str) -> float | None:
+        with self._inventory_context():
+            observed = self._status_turn_starts.pop(stream_id, None)
+            return observed[1] if observed and observed[0] == generation else None
+
     def _apply_live(self, stream_id: str, overlay: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
         """Merge mirror-observed live fields (preview/working/working_label/
         online/last_activity/pane_*) onto the in-memory summary so every read
@@ -806,9 +814,12 @@ class Sessions:
             row = self._inv.get(stream_id)
             if row is None:
                 return None, False
-            if overlay.get("working") is True:
-                row["watch_working_at"] = time.time()
             was_working = row.get("working") is True
+            if overlay.get("working") is True:
+                now = time.time()
+                row["watch_working_at"] = now
+                if not was_working:
+                    self._status_turn_starts[stream_id] = (str(row.get("session_generation") or ""), now)
             row.update({
                 field: value for field, value in overlay.items()
                 if field in LIVE_OVERLAY_FIELDS

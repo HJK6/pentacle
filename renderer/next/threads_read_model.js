@@ -4,7 +4,7 @@
 // view adapter keeps the original subject and destination metadata intact.
 const {
   decodeThreadList, decodeThreadShow, decodeThreadTimeline, decodeAssistantHomeHistory, decodeThreadTimelineKey,
-  hasThreadAppendTarget, threadEntryBody, threadEntryPresentation,
+  hasThreadAppendTarget, threadEntryBody, threadEntryPresentation, decodeThreadMilestone,
 } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { groupThreadsByLane } = require('../../pentacle-chat-core/src/services/threadLaneGroups.ts');
 const { threadListStatusFacts, threadDetailStatusFacts } = require('../../pentacle-chat-core/src/services/threadStatusFacts.ts');
@@ -66,6 +66,7 @@ function presentTimelinePage(page, threadMedia = false) {
   return {
     entries: page.entries.map(row => {
       const body = threadEntryBody(row), presentation = threadEntryPresentation(row);
+      const milestone = threadMedia && !body.sourceMissing ? decodeThreadMilestone(row.milestone) : null;
       const dashboardLink = presentation === 'reply' && body.full && !body.sourceMissing
         ? parseDashboardLinkEvent({ raw: { dashboard_link: row.dashboard_link } }) : null;
       return {
@@ -80,6 +81,7 @@ function presentTimelinePage(page, threadMedia = false) {
         sourceMissing: body.sourceMissing, happenedAt: row.happened_at, detail: row.detail,
         author: row.author, pointer: row.pointer, requestId: row.request_id,
         subjectKind: row.subject_kind, subjectStream: row.subject_stream, subjectId: row.subject_id,
+        ...(milestone && { milestone }),
       };
     }),
     nextKey: page.next_key && page.next_key.slice(),

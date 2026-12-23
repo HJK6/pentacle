@@ -1157,7 +1157,8 @@ class Server:
         self.watch_wake: Any = None
         if self.sessions is not None:
             self.sessions.retry_self_close_intent = self._retry_self_close_intent
-            self.sessions.on_turn_end = self._self_close_turn_ended
+            self.sessions.on_turn_end = self._on_proven_turn_trigger
+        self._thread_status_turns: dict[str, asyncio.Task] = {}
         self._turn_end_closes: dict[str, asyncio.Task] = {}
         self._turn_end_closing = False
         self.runtime_sha = ""
@@ -1362,7 +1363,7 @@ class Server:
 
         # A cancelled turn-end close leaves its intent for the sweep after restart.
         self._turn_end_closing = True
-        turn_end = tuple(getattr(self, '_turn_end_closes', {}).values())
+        turn_end = (*getattr(self, "_turn_end_closes", {}).values(), *getattr(self, "_thread_status_turns", {}).values())
         for task in turn_end:
             task.cancel()
         await settle(turn_end, cap=1.0)
@@ -6902,6 +6903,25 @@ class Server:
             "warnings": result.get("warnings", []),
             **_claim_wire_fields(claim_verified, claim_mismatch),
         }
+
+    def _on_proven_turn_trigger(self, stream_id: str) -> None:
+        self._self_close_turn_ended(stream_id)
+        if self._turn_end_closing or stream_id in self._thread_status_turns:
+            return
+        ledger = getattr(self, "thread_ledger", None)
+        seat = self.sessions.get(stream_id)
+        if not ledger or not ledger.available or not seat or not seat.get("session_generation"):
+            return
+        observed_start = self.sessions.consume_status_turn_start(stream_id, seat["session_generation"])
+        if observed_start is None:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(ledger.proven_turn_ended(stream_id, seat["session_generation"],
+                observed_start, time.time()))
+        except RuntimeError:
+            return
+        self._thread_status_turns[stream_id] = task
+        task.add_done_callback(lambda _task: self._thread_status_turns.pop(stream_id, None))
 
     def _self_close_turn_ended(self, stream_id: str) -> None:
         """Run a stream's saved self-close as its turn ends; the sweep stays the backup."""

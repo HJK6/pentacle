@@ -2455,11 +2455,14 @@ for (const closed of [false, true]) {
       const set = window.setTimeout.bind(window);
       window.setTimeout = (fn, ms) => { if (ms === 5000) { poll = fn; return 0; } return set(fn, ms); };
       window.fetch = async url => {
-        if (url !== '/api/designs') throw new Error('Fixture catalog only');
-        return Response.json({ schema: 'design-catalog.v1', projects: [{ id: 'example', title: 'Example', revision_id: revision,
+        const project = { id: 'example', title: 'Example', revision_id: revision,
           manifest: { views: ['home', 'phone'].map(view => ({ id: view, title: view, screenshots: [{ path: `screenshots/${view}.png` }] })) },
           designs: [{ id: 'orders', title: 'Orders', nodes: ['home', 'phone'].map((view, i) => ({ type: 'screen', view,
-            title: view, x: i * 500, y: 0, w: 400, h: 800 })) }] }] });
+            title: view, x: i * 500, y: 0, w: 400, h: 800 })) }] };
+        if (url === '/api/designs/example/' + revision) return Response.json({ project_id: project.id, title: project.title,
+          revision_id: revision, complete: true, views: project.manifest.views, designs: project.designs });
+        if (url !== '/api/designs') throw new Error('Fixture catalog only');
+        return Response.json({ schema: 'design-catalog.v1', projects: [project] });
       };
       Object.assign(window.cc, {
         async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
@@ -2488,7 +2491,8 @@ for (const closed of [false, true]) {
     assert.equal(image.parentElement.hidden, false);
     assert.deepEqual(fetches, [sha]);
     button.click();
-    await eventually(() => s.window.location.pathname === '/next/design/example/orders/phone');
+    await eventually(() => s.window.location.pathname + s.window.location.search === '/next/design/example/orders/phone?rev=' + revision);
+    await eventually(() => s.$('.design-screen.is-current[data-view="phone"]'));
     assert.equal(s.$('.design-card').hidden, false);
   });
 }

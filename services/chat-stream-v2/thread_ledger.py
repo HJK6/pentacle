@@ -49,21 +49,24 @@ import thread_source_events as source_events
 import thread_source_audit
 import thread_tags as tags
 import thread_work
+import thread_status
+import thread_status_enforcement
+import thread_status_reminders
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
-           | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS
+           | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS | thread_status.ACTIONS
            | {thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.ANSWER,
                "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
-          | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES
+          | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {thread_status.UPDATE}
           | {thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.ANSWER,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "thread.append.status", "subscription.get",
                              "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS,
-                             thread_start.STATUS, thread_answer.READ, *thread_home.READS))
+                             thread_start.STATUS, thread_answer.READ, thread_status.READ, *thread_home.READS))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 #: kv key holding the episode of an announced initialize failure until a later boot recovers it.
@@ -242,7 +245,7 @@ def timeline_key(row):
 
 
 def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None,
-                  actor=None, work=False, home_stream=None, anchor_key=None):
+                  actor=None, work=False, home_stream=None, anchor_key=None, subjects=None):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
@@ -312,6 +315,11 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
             WHERE e.subject_kind='operator_message' AND r.stream_id=e.subject_stream
             AND r.input_identity=e.subject_id AND r.error_code=?)""")
         params.append(thread_answer.STOP)
+    if subjects is not None:
+        where.append("""(e.subject_kind,e.subject_stream,e.subject_id) IN (
+            SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
+            FROM json_each(?))""")
+        params.append(json.dumps(subjects))
     if before is not None:
         where.append("e.happened_at<?")
         params.append(_date(before))
@@ -763,6 +771,9 @@ class ThreadLedger:
         async with writer(self.store):
             return await self.store.submit(fn, settle_on_cancel=settle_on_cancel)
 
+    async def proven_turn_ended(self, stream_id, generation, observed_start, observed_end):
+        await thread_status_reminders.turn_ended(self, stream_id, generation, observed_start, observed_end)
+
     async def verify_home_history_operator(self, auth):
         await asyncio.to_thread(thread_record.operator, self, auth)
 
@@ -806,14 +817,15 @@ class ThreadLedger:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                thread_status_enforcement.require_desk(conn, self, inputs, actor_stream_id, actor_generation)
                 def file_tags(decisions):
                     with thread_lead_delivery.first_tags(conn, stream_id, classified=True, store=self.store):
-                        tags.file_classification(conn, stream_id, decisions, actor_stream_id, actor_generation)
+                        tags.file_classification(conn, stream_id, decisions, actor_stream_id, actor_generation, ledger=self)
 
                 result = _classify_conn(
                     conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
                     inputs=inputs, actor_stream_id=actor_stream_id, actor_generation=actor_generation,
-                    unavailable=defer_tag_filing, file_tags=file_tags)
+                    unavailable=defer_tag_filing, file_tags=file_tags, ledger=self)
                 result.update(_filing_status_conn(conn, stream_id, unavailable=defer_tag_filing,
                                                   desk_binding=desk_binding))
                 conn.commit()
@@ -830,10 +842,11 @@ class ThreadLedger:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                thread_status_enforcement.require_desk(conn, self, corrections, actor_stream_id, actor_generation)
                 result = _correct_classification_conn(
                     conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
                     corrections=corrections, expected_revision=expected_revision, actor_stream_id=actor_stream_id,
-                    actor_generation=actor_generation, now=_routing_iso_now())
+                    actor_generation=actor_generation, now=_routing_iso_now(), ledger=self)
                 result.update(_filing_status_conn(conn, stream_id))
                 conn.commit()
                 return result
@@ -849,7 +862,7 @@ class ThreadLedger:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 with thread_lead_delivery.first_tags(conn, stream_id):
-                    result = _reconcile_deferred_tag_filing_conn(conn, stream_id)
+                    result = _reconcile_deferred_tag_filing_conn(conn, stream_id, ledger=self)
                 conn.commit()
                 return result
             except BaseException:
@@ -876,6 +889,8 @@ class ThreadLedger:
                 thread_chat.initialize(conn)
                 thread_public_append.initialize(conn)
                 organization.initialize(conn)
+                thread_status.initialize(conn)
+                thread_status_enforcement.initialize(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
                 thread_reply_duty.initialize(conn)
@@ -981,7 +996,7 @@ class ThreadLedger:
     def wire_handlers(self):
         handlers = {"thread_ledger." + action: self.handle for action in ACTIONS}
         for action in ("thread.list", "thread.show", thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_record.APPEND, *thread_record.READS,
-                       *thread_home.READS):
+                       *thread_home.READS, thread_status.READ):
             handlers["thread_ledger." + action] = self._handle_operator_record
         handlers["thread_ledger.timeline"] = self._handle_milestone_timeline
         return handlers
@@ -990,7 +1005,10 @@ class ThreadLedger:
         # Supplementary facts use the original socket without changing the
         # history read's existing authorization.
         auth = dict(msg.get("_auth_context") or {})
-        auth["milestone_operator"] = admit_operator() if admit_operator and msg.get("include_milestones") is True else None
+        auth["milestone_operator"] = admit_operator() if admit_operator and (
+            msg.get("include_milestones") is True or "anchor_key" in msg) else None
+        if "anchor_key" in msg:
+            auth["current_operator"] = auth["milestone_operator"]
         return await self.handle(dict(msg, _auth_context=auth))
 
     _handle_milestone_timeline.takes_operator_admission = True
@@ -1032,7 +1050,7 @@ class ThreadLedger:
         role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
         if action in thread_subscription.ACTIONS and role not in {"operator", "desk"}:
             raise ValueError(UNAUTHORIZED)
-        if action in thread_request.ACTIONS:
+        if action in thread_request.ACTIONS or action in thread_status.ACTIONS:
             return role, actor, generation
         if (role == "advisor" and (action in WRITES or action == "rebuild")
                 or role == "seat" and action not in {"tags", "timeline", "tag.add", "tag.remove", "thread.show"}):
@@ -1167,6 +1185,10 @@ class ThreadLedger:
                 role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
                 return organization.file_home_lane(conn, self, args, actor, generation, role=role)
             role, actor, generation = self._authorize(conn, action, auth)
+            if action == thread_status.READ:
+                return thread_status.read(conn, self, args, role, actor, generation, auth)
+            if action == thread_status.UPDATE:
+                return thread_status.update(conn, self, args, role, actor, generation)
             if action.startswith("thread."):
                 thread_home.require_ordinary(conn, identity, args.get("survivor_id"))
             if action == thread_work.PREVIEW:
@@ -1361,7 +1383,8 @@ class ThreadLedger:
             if action == "setting.set":
                 name = args.get("name")
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
-                                     tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY)
+                                     tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
+                                     tags.STATUS_ENFORCEMENT)
                 if name in (*operator_settings, tags.EVOLUTION) and role != "operator":
                     raise ValueError(UNAUTHORIZED)
                 if name in operator_settings:
@@ -1371,7 +1394,13 @@ class ThreadLedger:
                     value = thread_home.configure(conn, self, tags.setting_value(name, value), args, actor, external)
                 if name == tags.SHARED_HOME_HISTORY and value == "on" and tags.setting(conn, tags.PROTECTED_HOME) == "off":
                     raise ValueError("assistant_home_unavailable")
+                activating_status = (name == tags.STATUS_ENFORCEMENT and value == "on"
+                                     and not thread_status_enforcement.enabled(conn))
                 value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
+                if activating_status:
+                    thread_status_enforcement.activate(conn)
+                elif name == tags.STATUS_ENFORCEMENT and value == "off":
+                    thread_status_reminders.retire_unsent(conn)
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
                     text += (" — classify pending inputs before first reply" if value == "on" else
@@ -1400,13 +1429,27 @@ class ThreadLedger:
                 full = args.get("full", False)
                 if not isinstance(full, bool) or (full and target[0] != "thread"):
                     raise ValueError("thread_target_invalid")
+                anchor = None
+                subject = None
+                if "anchor_key" in args:
+                    if role != "operator":
+                        raise ValueError(UNAUTHORIZED)
+                    if (target[0] != "thread" or not full or type(args.get("limit")) is not int
+                            or args["limit"] != 1 or "before" in args or "after_key" in args):
+                        raise ValueError("thread_after_key_invalid")
+                    anchor = _after_key(args["anchor_key"])
+                    subject = (anchor[2], anchor[3], anchor[1])
+                    thread_status.authorize_read(conn, self, target[1], role, actor, generation, auth)
+                    source = thread_status.resolve_source(conn, self, target[1], actor, subject)
+                    if source is None or source["happened_at"] != anchor[0]:
+                        raise ValueError("thread_ledger_source_unavailable")
                 entry_kind = args.get("kind")
                 if entry_kind is not None and (not isinstance(entry_kind, str)
                                                or entry_kind not in tags.SUBJECT_KINDS | {
                                                    "lane_update", "delivery", "failure", "thread_event"}):
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
-                                     after_key=args.get("after_key"),
+                                     after_key=args.get("after_key"), anchor_key=anchor, subjects=[subject] if subject else None,
                                      kinds=(entry_kind,) if entry_kind else None, actor=actor,
                                      work=role == "seat" and target[0] == "thread")
                 public_operator = None
@@ -1417,6 +1460,9 @@ class ThreadLedger:
                     except SOURCE_READ_ERRORS:
                         pass  # Unverified public origin or audience keeps the compact projection.
                 enrich_timeline(conn, self, rows, target[1], role, auth, full, public_operator)
+                if anchor is not None and (len(rows) != 1 or tuple(timeline_key(rows[0])) != anchor
+                                           or rows[0].get("full_text") is not True):
+                    raise ValueError("thread_ledger_source_unavailable")
                 result["entries"] = rows
                 result["next_key"] = timeline_key(rows[-1]) if rows else None
                 lines = [entry_line(row) for row in rows]
@@ -1561,13 +1607,22 @@ class ThreadLedger:
             return result
         try:
             history = (action in {"tags", "audit", "thread.append.status", thread_record.STATUS,
-                                  thread_start.STATUS, thread_answer.READ}
+                                  thread_start.STATUS, thread_answer.READ, thread_status.READ}
                        or action == thread_home.HISTORY
                        or (action == "timeline" and args.get("full") is True))
             result = await self.store.read_feature(operation, slow=history)
             if action == thread_answer.READ:
                 # Recheck after the history snapshot in case the assignment changed during paging.
                 await self.store.read_feature(lambda c: thread_answer.confirm(c, self, args, auth, result["entries"]))
+            if action == thread_status.READ:
+                def confirm(conn):
+                    role, actor, generation = self._authorize(conn, action, auth)
+                    thread_status.confirm(conn, self, identity, role, actor, generation, auth, result)
+                await self.store.read_feature(confirm, slow=True)
+            if action == "timeline" and "anchor_key" in args:
+                # Re-run the same exact full read on a fresh snapshot. A still
+                # visible compact source does not retain full-body authority.
+                result = await self.store.read_feature(operation, slow=True)
             if action == "audit" and not args.get("outbox"):
                 unread = await asyncio.to_thread(unread_spec_changes, self.memory_root, result.pop("memory_cursor"))
                 result["commits_not_yet_read"] = unread

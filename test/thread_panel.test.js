@@ -240,7 +240,7 @@ const chatView = require('esbuild').buildSync({
 
 async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(64), show = () => noLead,
   reply = () => ({}), list = wire.list, select = true, onRevoke, onNavigate, onScopeCheck, media = {}, timeline = () => wire.timeline,
-  mount = mountThreadPanel } = {}) {
+  mount = mountThreadPanel, recorderOptions } = {}) {
   const dom = new JSDOM('<div id="host"></div>', { runScripts: 'outside-only' }), env = dom.window, doc = env.document;
   env.eval(chatView);
   const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
@@ -264,7 +264,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
     } }, {});
   const panel = await mount(doc.querySelector('#host'), { cc: {...cc, ...media}, env, onRevoke, onNavigate,
     boundary: createThreadShellBoundary({ readScope: cc.threadScopeGet }),
-    openStore: async () => store, transcriptView: env.chatView,
+    openStore: async () => store, transcriptView: env.chatView, recorderOptions,
     icons: { threads: '<svg data-test-thread></svg>' } });
   async function close() { await panel.destroy(); env.close(); }
   t.after(close);
@@ -854,6 +854,9 @@ test('a pending page proves a lost write was saved even if status is unavailable
   assert.ok(page.doc.querySelector('.next-working:not([hidden]) .next-working-time'));
   assert.doesNotMatch(page.doc.body.textContent, /Sending/);
   assert.equal((await page.box.records.list(threadId))[0].dispatchId, 'proof');
+  assert.match(page.doc.querySelector('.thread-inner').textContent, /persisted/, 'the history read before pending confirmation is not coverage');
+  await page.refresh();
+  assert.doesNotMatch(page.doc.querySelector('.thread-inner').textContent, /persisted/, 'a later newest read retires the confirmed projection');
 });
 
 test('a scope change during handoff cannot apply a late V2 receipt to a new account', async t => {
@@ -1137,15 +1140,10 @@ test('media withdrawal at fresh show never sends the caption alone or loses the 
   assert.match(page.doc.body.textContent, /unavailable|could not save/i);
 });
 
-test('voice is transcribed into a single saved thread request and leaves subsequent typing alone', async t => {
-  let finish;
-  const page = await recordPanel(t, { show: withMedia, reply: savedMedia, media: {
-    chatUploadBlob: async () => uploaded,
-    chatTranscribeBlob: () => new Promise(resolve => { finish = resolve; }),
-  }});
+function installVoiceCapture(page, onCapture = () => {}) {
   const env = page.doc.defaultView;
   env.isSecureContext = true;
-  env.navigator.mediaDevices = {getUserMedia: async () => ({getTracks: () => []})};
+  env.navigator.mediaDevices = {getUserMedia: async constraints => { onCapture(constraints); return {getTracks: () => []}; }};
   env.AudioContext = class {
     async resume() {} async close() {}
     createMediaStreamSource() { return {connect() {}, disconnect() {}}; }
@@ -1156,19 +1154,78 @@ test('voice is transcribed into a single saved thread request and leaves subsequ
     start() {}
     stop() { this.ondataavailable({data: new Blob(['audio'])}); this.onstop(); }
   };
+  return env;
+}
+
+test('voice is transcribed into a single saved thread request and leaves subsequent typing alone', async t => {
+  let finish, completeAppend;
+  const page = await recordPanel(t, { show: withMedia, reply: frame => frame.type === appendV2
+    ? new Promise(resolve => { completeAppend = resolve; }) : savedMedia(), media: {
+    chatUploadBlob: async () => uploaded,
+    chatTranscribeBlob: () => new Promise(resolve => { finish = resolve; }),
+  }});
+  const env = installVoiceCapture(page);
   page.input.dispatchEvent(new env.Event('input')); await flush();
   page.doc.querySelector('[data-next-mic]').click(); await flush();
   page.doc.querySelector('[data-next-voice-send]').click(); await flush();
   assert.equal(typeof finish, 'function', page.doc.body.textContent);
+  const voicePending = page.doc.querySelector('.threads-history [data-next-voice-pending]');
+  assert.ok(voicePending, 'A scoped thread voice recording must appear in the conversation like ordinary Chat');
+  assert.equal(voicePending.querySelector('[data-next-voice-status]').textContent, 'Sending');
+  assert.match(voicePending.querySelector('[data-next-voice-duration]').textContent, /^0:\d{2}$/);
   page.input.value = 'Keep this'; page.input.dispatchEvent(new env.Event('input'));
   finish({ ok: true, text: 'Spoken words' }); await flush();
+  assert.equal(typeof completeAppend, 'function');
+  assert.equal(page.doc.querySelector('[data-next-voice-pending]'), null, 'The saved optimistic row replaces voice preparation feedback');
+  const voiceRows = [...page.doc.querySelectorAll('.threads-history .slot-chat-row.is-user')].filter(row => row.textContent.includes('Spoken words'));
+  assert.equal(voiceRows.length, 1);
+  assert.match(voiceRows[0].querySelector('.slot-chat-voice-caption').textContent, /^0:\d{2}$/);
+  assert.match(voiceRows[0].textContent, /Sending/i);
   const calls = page.calls(appendV2);
   assert.equal(calls.length, 1, page.doc.body.textContent);
   assert.equal(calls[0].input, 'Spoken words');
   assert.ok(calls[0].voice.duration_s >= 1);
-  const [saved] = await page.box.records.list(threadId);
-  assert.equal(saved.intent.request_id, calls[0].request_id);
   assert.equal(page.input.value, 'Keep this');
+  await page.close();
+  let echoed = false;
+  const restored = await recordPanel(t, { store: page.store, show: withMedia,
+    reply: frame => frame.type === lookupV2 ? { original_request_id: calls[0].request_id, state: 'unknown' } : {},
+    timeline: () => echoed ? timelinePage([{ ...wire.timeline.entries[1], subject_id: calls[0].request_id,
+      request_id: calls[0].request_id, text: calls[0].input, voice: calls[0].voice }]) : wire.timeline });
+  const restoredRows = () => [...restored.doc.querySelectorAll('.threads-history .slot-chat-row.is-user')].filter(row => row.textContent.includes('Spoken words'));
+  assert.equal(restoredRows().length, 1);
+  assert.match(restoredRows()[0].textContent, /Sending/i);
+  assert.ok(restoredRows()[0].querySelector('.slot-chat-voice-caption'));
+  assert.equal(restored.input.value, 'Keep this');
+  completeAppend(savedMedia()); await flush();
+  echoed = true; await restored.refresh();
+  assert.equal(restoredRows().length, 1);
+  assert.ok(restoredRows()[0].querySelector('.slot-chat-voice-caption'));
+  assert.equal(restored.calls(appendV2).length, 0);
+});
+
+test('scoped thread voice upload retry stays in the conversation and produces one transcript', async t => {
+  let uploads = 0, transcriptions = 0, sent;
+  const page = await recordPanel(t, { show: withMedia, reply: frame => { if (frame.type === appendV2) sent = frame; return savedMedia(); },
+    timeline: () => sent ? timelinePage([voiceOrderEcho(sent, '2026-12-23T00:38:00Z')]) : wire.timeline, media: {
+    chatUploadBlob: async () => ++uploads === 1 ? { ok: false } : uploaded,
+    chatTranscribeBlob: async () => { transcriptions++; return { ok: true, text: 'Retried voice' }; },
+  }});
+  const env = installVoiceCapture(page);
+  page.input.dispatchEvent(new env.Event('input')); await flush();
+  page.doc.querySelector('[data-next-mic]').click(); await flush();
+  page.doc.querySelector('[data-next-voice-send]').click(); await flush();
+  const pending = page.doc.querySelector('.threads-history [data-next-voice-pending]');
+  assert.equal(pending.querySelector('[data-next-voice-status]').textContent, 'Failed to send');
+  assert.equal(page.calls(appendV2).length, 0);
+  pending.querySelector('[data-next-voice-retry]').click(); await flush();
+  assert.equal(uploads, 2);
+  assert.equal(transcriptions, 1);
+  assert.equal(page.calls(appendV2).length, 1);
+  assert.equal(page.doc.querySelector('[data-next-voice-pending]'), null);
+  const rows = [...page.doc.querySelectorAll('.threads-history .slot-chat-row.is-user')].filter(row => row.textContent.includes('Retried voice'));
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].querySelector('.slot-chat-voice-caption'));
 });
 
 test('a stale connection cannot upload the selected image using a replacement account', async t => {
@@ -1992,7 +2049,7 @@ test('published thread Design renders the shared button, exact screen and PNG fa
       renderThreadHistory(host, projected, env.chatView, { chat });
       const button = host.querySelector('[data-next-design-link]');
       assert.ok(button, 'Design preview button is missing');
-      assert.equal(button.dataset.nextDesignLink, '/next/design/example/orders/phone');
+      assert.equal(button.dataset.nextDesignLink, '/next/design/example/orders/phone?rev=' + dashboard_link.revision_id);
       assert.match(button.textContent, /Phone screen/);
       const img = button.querySelector('img');
       assert.equal(img.dataset.png, sha);
@@ -2009,4 +2066,308 @@ test('published thread Design renders the shared button, exact screen and PNG fa
       assert.equal(host.querySelector('[data-next-design-link]'), null);
     }
   } finally { dom.window.close(); }
+});
+
+test('selected detail reads supplemental status, revalidates the linked question and opens only an exact source', async t => {
+  const dom = new JSDOM('<div id="host"></div>'), namespace = 'a'.repeat(64), store = storeFixture(), sourceCalls = [], opened = [];
+  const threadId = wire.show.thread_id, date = '2026-12-22T17:30:00Z';
+  const source = { happened_at: date, subject_id: 'older-request', subject_kind: 'direct_message', subject_stream: 'example:chat' };
+  const objective = { sequence: 1, kind: 'objective', text: 'Review the result', saved_at: date, source };
+  let waiting = ['question-one'], returnNeighbor = false, denied = false, timelines = 0;
+  const boundary = createThreadShellBoundary({ readScope: async () => ({ namespace, connectionGeneration: '1' }) });
+  const cc = { async threadScopeGet() { return { namespace, connectionGeneration: '1' }; },
+    async threadList() { return { ...wire.list, threads: wire.list.threads.map(row => ({ ...row, waiting: true })) }; },
+    async threadShow() { return { ...wire.show, waiting_for_operator: waiting }; },
+    async threadTimeline() { timelines++; return wire.timeline; },
+    async threadSummary(scope, id, requestId) {
+      assert.equal(scope, namespace); assert.equal(id, threadId);
+      if (denied) throw Object.assign(new Error('Unavailable'), { code: 'thread_unavailable' });
+      return { type: 'thread_ledger.thread.status.ok', thread_id: id, request_id: requestId,
+        current: { objective, checks: [], decisions: [], progress: null },
+        freshness: { objective_present: true, last_visible_save_at: date, progress_at: null, operator_messages_since_save: 3 }, events: [objective], next_before: null };
+    },
+    async promptList() { return { type: 'prompt.list.ok', questions: waiting.map(question_id => ({ question_id, state: 'open', envelope: { title: question_id } })) }; },
+    async threadSource(scope, id, requestId, key) {
+      sourceCalls.push({ scope, id, key });
+      const row = { ...source, subject_id: returnNeighbor ? 'neighbor' : source.subject_id, entry_kind: 'message', author: 'Operator', opening_words: '', detail: '', pointer: {}, source_missing: false, full_text: true, text: returnNeighbor ? 'Neighbor body' : 'Exact source body' };
+      return { type: 'thread_ledger.timeline.ok', request_id: requestId, entries: [row], next_key: [row.happened_at, row.subject_id, row.subject_kind, row.subject_stream] };
+    },
+  };
+  const panel = await mountThreadPanel(dom.window.document.querySelector('#host'), { cc, boundary, env: dom.window, openStore: async () => store,
+    transcriptView: { renderTranscriptTimelineHtml: () => '' }, onQuestion: id => opened.push(id) });
+  t.after(() => { panel.destroy(); dom.window.close(); });
+  const doc = dom.window.document, button = label => [...doc.querySelectorAll('button')].find(b => b.textContent === label);
+  doc.querySelector('.threads-row').click(); await flush(); await flush(); await flush();
+  const draft = doc.querySelector('[data-next-message]'); draft.value = 'Keep my draft'; draft.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  button('Status').click(); await flush(); await flush();
+  const content = doc.querySelector('.thread-summary-content'); assert.match(content.textContent, /Review the result/); assert.match(content.textContent, /May be behind/);
+  button('question-one').click(); await flush(); await flush(); assert.deepEqual(opened, ['question-one']);
+  waiting = ['question-two']; button('question-one').click(); await flush(); await flush(); assert.deepEqual(opened, ['question-one']);
+  assert.equal(button('question-one'), undefined); assert.ok(button('question-two'));
+  button('Open source ↗').click(); await flush(); await flush(); assert.match(content.textContent, /Exact source body/);
+  assert.equal(sourceCalls.length, 1); assert.equal(timelines, 1); assert.deepEqual(sourceCalls[0].key, [date, 'older-request', 'direct_message', 'example:chat']);
+  button('‹ Back').click(); returnNeighbor = true;
+  button('Open source ↗').click(); await flush(); await flush(); assert.match(content.textContent, /Source unavailable/); assert.doesNotMatch(content.textContent, /Neighbor body/);
+  button('‹ Back').click(); button('Thread').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
+  denied = true; button('Status').click(); await flush(); await flush(); assert.match(content.textContent, /Status unavailable/);
+  button('Thread').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
+});
+
+test('ledger conversation prepends an older photo page around a lead change without duplicating recent messages', async t => {
+  const newer = { ...wire.timeline.entries[0], subject_id: 'new-reply', happened_at: '2026-12-23T00:41:00Z', text: 'Newer reply' };
+  const photo = { ...wire.timeline.entries[1], subject_id: 'early-photo', request_id: 'early-photo', happened_at: '2026-12-22T18:30:00Z', text: 'Older photo', attachments: [{ key: 'a'.repeat(64), mime: 'image/png' }] };
+  const oldReply = { ...wire.timeline.entries[0], subject_id: 'early-reply', request_id: 'early-photo', happened_at: '2026-12-22T18:30:10Z', text: 'Older reply' };
+  const lead = threadEvent('lead_set', 20, 'fixture:new @ new-generation replaces fixture:old @ old-generation', '2026-12-22T19:00:00Z');
+  const page = await recordPanel(t, { timeline: ({ after_key: after }) => after ? timelinePage([lead, oldReply, photo]) : timelinePage([newer]) });
+  const history = page.doc.querySelector('.thread-inner');
+  assert.match(history.textContent, /Newer reply/);
+  page.button('Show earlier messages').click(); await flush();
+  const texts = [...history.querySelectorAll('[data-transcript-key]')].map(row => row.textContent);
+  const index = text => texts.findIndex(row => row.includes(text));
+  assert.ok(index('Older photo') >= 0 && index('Older photo') < index('Older reply'));
+  assert.ok(index('Older reply') < index('Thread lead changed') && index('Thread lead changed') < index('Newer reply'));
+  assert.equal(texts.filter(text => text.includes('Newer reply')).length, 1);
+  assert.ok(history.querySelector('[data-attachment-key]') || history.querySelector('img'), 'photo is still rendered');
+});
+
+for (const mode of ['opening', 'existing']) test(`${mode} thread editor uses the selected Chat microphone`, async t => {
+  const captures = [], recorderOptions = { getDeviceId: () => 'preferred-mic' };
+  const options = { list: mediaList, show: withMedia, recorderOptions };
+  const page = mode === 'opening' ? await openFirstMessage(t, options) : await recordPanel(t, { ...options, list: wire.list });
+  const env = installVoiceCapture(page, constraints => captures.push(constraints));
+  const input = page.doc.querySelector('[data-next-message]');
+  input.dispatchEvent(new env.Event('input')); await flush();
+  page.doc.querySelector('[data-next-mic]').click(); await flush();
+  assert.deepEqual(captures, [{ audio: { deviceId: { exact: 'preferred-mic' } } }]);
+  page.doc.querySelector('[data-next-voice-cancel]').click(); await flush();
+});
+
+test('a retained photo send keeps its original time across reopen and joins an exact older echo', async t => {
+  const originalTime = '2026-12-22T18:30:00.000Z';
+  const clock = t.mock.method(Date, 'now', () => Date.parse(originalTime));
+  const first = await recordPanel(t, { show: withMedia, timeline: () => timelinePage([]),
+    reply: frame => { if (frame.type === appendV2) throw new Error('fixture connection lost'); return {}; },
+    media: { chatUploadBlob: async () => uploaded } });
+  await pickPhoto(first);
+  first.input.value = 'Old photo'; first.input.dispatchEvent(new first.doc.defaultView.Event('input')); await flush();
+  first.button('Send').click(); await flush();
+  const [sent] = first.calls(appendV2);
+  assert.equal(sent.input, 'Old photo'); assert.equal(sent.attachments.length, 1);
+  const [stored] = await first.box.records.list(threadId);
+  assert.equal(stored.happenedAt, originalTime);
+  assert.equal(Object.hasOwn(sent, 'happenedAt'), false, 'outbox time is local metadata');
+  await first.close(); clock.mock.restore();
+  const recent = { ...wire.timeline.entries[0], subject_id: 'recent', happened_at: '2026-12-23T00:41:22Z', text: 'Recent reply' };
+  const echo = { ...wire.timeline.entries[1], subject_id: 'old-photo-echo', request_id: sent.request_id, happened_at: originalTime,
+    text: sent.input, attachments: sent.attachments };
+  const reopened = await recordPanel(t, { store: first.store, show: withMedia,
+    timeline: ({ after_key: after }) => after ? timelinePage([echo]) : timelinePage([recent]),
+    reply: frame => frame.type === lookupV2 ? { original_request_id: sent.request_id, state: 'unknown' } : {} });
+  const rows = () => [...reopened.doc.querySelectorAll('.threads-history [data-transcript-key]')];
+  assert.match(rows()[0].textContent, /Old photo/); assert.match(rows()[1].textContent, /Recent reply/);
+  const pending = rows()[0], key = pending.dataset.transcriptKey;
+  reopened.button('Show earlier messages').click(); await flush();
+  assert.equal(rows()[0], pending); assert.equal(rows()[0].dataset.transcriptKey, key);
+  assert.equal(rows().filter(row => row.textContent.includes('Old photo')).length, 1);
+  assert.match(rows()[0].textContent, /Sent/); assert.equal(reopened.calls(appendV2).length, 0);
+});
+
+
+const voiceOrderRows = page => [...page.doc.querySelectorAll('.threads-history [data-transcript-key]')];
+const voiceOrderTexts = page => voiceOrderRows(page).map(row => row.textContent);
+const voiceOrderReply = (at, text) => ({ ...wire.timeline.entries[0], happened_at: at, subject_id: text, text, opening_words: text });
+const voiceOrderEcho = (sent, at) => ({ ...wire.timeline.entries[1], happened_at: at, subject_id: sent.request_id,
+  request_id: sent.request_id, text: sent.input, opening_words: sent.input, ...(sent.voice && { voice: sent.voice }), ...(sent.attachments && { attachments: sent.attachments }) });
+
+for (const skew of ['ahead', 'behind']) test(`confirmed ${skew} clock ignores device time and only a post-receipt latest page retires the row`, async t => {
+  const localTime = skew === 'ahead' ? '2026-12-23T00:43:00Z' : '2026-12-22T18:30:00Z';
+  t.mock.method(Date, 'now', () => Date.parse(localTime));
+  const neighbor = voiceOrderReply('2026-12-23T00:41:00Z', 'Neighbor reply');
+  const old = voiceOrderReply('2026-12-22T18:00:00Z', 'Earlier reply');
+  let finish, sent, phase = 'initial'; const latest = [];
+  const page = await recordPanel(t, { reply(frame) {
+    if (frame.type === appendV2) return new Promise(resolve => { finish = resolve; });
+    if (frame.type === lookupV2) return { state: 'unknown', original_request_id: frame.original_request_id };
+  }, timeline: ({ after_key }) => {
+    if (after_key) return timelinePage([phase === 'echo' ? voiceOrderEcho(sent, '2026-12-22T17:30:00Z') : old]);
+    if (phase === 'initial') return timelinePage([neighbor]);
+    return new Promise((resolve, reject) => latest.push({ resolve, reject }));
+  } });
+  await page.send('Confirmed input'); [sent] = page.calls(appendV2);
+  phase = 'held'; const earlierRead = page.refresh(); await flush();
+  assert.equal(latest.length, 1, 'a newest read is already in flight before the receipt');
+  finish({ state: 'saved', dispatch_id: 'route' }); await flush();
+  assert.equal(latest.length, 2, 'the receipt initiates a separate newest read');
+  const projected = () => voiceOrderRows(page).filter(row => row.textContent.includes(sent.input));
+  assert.equal(projected().length, 1);
+  assert.equal(voiceOrderRows(page).at(-1), projected()[0], 'confirmed projection always stays last');
+  assert.doesNotMatch(projected()[0].textContent, /00:43|18:30/);
+  latest[0].resolve(timelinePage([neighbor])); await earlierRead;
+  assert.equal(projected().length, 1, 'earlier-issued newest response cannot retire it');
+  page.button('Show earlier messages').click(); await flush();
+  assert.equal(projected().length, 1, 'older-only response cannot retire it');
+  latest[1].reject(new Error('fixture latest read failed')); await flush();
+  assert.equal(projected().length, 1, 'failed latest read proves nothing');
+  const afterReceipt = page.refresh(); await flush();
+  assert.equal(latest.length, 3);
+  latest[2].resolve(timelinePage([neighbor])); await afterReceipt;
+  assert.equal(projected().length, 0, 'a successful newest page issued after receipt retires off-page projection');
+  phase = 'echo'; page.button('Show earlier messages').click(); await flush();
+  assert.equal(projected().length, 1, 'the exact older row appears only on its page');
+  assert.match(voiceOrderRows(page)[0].textContent, /Confirmed input/);
+});
+
+test('a confirmed send is absent on reopening until its exact older page is loaded', async t => {
+  const neighbor = voiceOrderReply('2026-12-23T00:41:00Z', 'Recent reply');
+  let pendingLatest, phase = 'initial';
+  const first = await recordPanel(t, { reply: savedMedia, timeline: () => phase === 'initial' ? timelinePage([neighbor])
+    : new Promise(resolve => { pendingLatest = resolve; }) });
+  phase = 'hold'; await first.send('Recently confirmed');
+  assert.equal(voiceOrderTexts(first).filter(row => row.includes('Recently confirmed')).length, 1);
+  assert.equal((await first.box.records.list(threadId))[0].state, 'saved');
+  const [sent] = first.calls(appendV2);
+  await first.close(); pendingLatest?.(timelinePage([neighbor])); await flush();
+  const resumed = await recordPanel(t, { store: first.store, timeline: ({ after_key }) => after_key
+    ? timelinePage([voiceOrderEcho(sent, '2026-12-22T18:30:00Z')]) : timelinePage([neighbor]) });
+  assert.equal(voiceOrderTexts(resumed).filter(row => row.includes(sent.input)).length, 0);
+  resumed.button('Show earlier messages').click(); await flush();
+  assert.equal(voiceOrderTexts(resumed).filter(row => row.includes(sent.input)).length, 1);
+  assert.match(voiceOrderTexts(resumed)[0], /Recently confirmed/);
+});
+
+test('an offline retry confirmed later uses a temporary tail until its exact echo', async t => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-22T18:30:00Z'));
+  const neighbor = voiceOrderReply('2026-12-23T00:35:00Z', 'Earlier reply');
+  let phase = 'initial', finish, sent, later;
+  const page = await recordPanel(t, { reply: frame => frame.type === appendV2 ? new Promise(resolve => { finish = resolve; }) : {},
+    timeline: () => phase === 'initial' ? timelinePage([neighbor]) : new Promise(resolve => { later = resolve; }) });
+  Object.defineProperty(page.doc.defaultView.navigator, 'onLine', { value: false, configurable: true });
+  await page.send('Late retry'); assert.equal(page.calls(appendV2).length, 0);
+  assert.match(voiceOrderTexts(page)[0], /Late retry/, 'unconfirmed row retains its provisional time');
+  Object.defineProperty(page.doc.defaultView.navigator, 'onLine', { value: true });
+  page.button('Retry').click(); await flush(); [sent] = page.calls(appendV2);
+  phase = 'hold'; finish(savedMedia()); await flush();
+  assert.match(voiceOrderTexts(page).at(-1), /Late retry/);
+  later(timelinePage([voiceOrderEcho(sent, '2026-12-23T00:38:00Z'), neighbor])); await flush();
+  assert.match(voiceOrderTexts(page)[0], /Earlier reply/); assert.match(voiceOrderTexts(page)[1], /Late retry/);
+  assert.equal(voiceOrderTexts(page).filter(row => row.includes(sent.input)).length, 1);
+});
+
+for (const failStart of [false, true]) test(`voice handoff has one visible bubble during ${failStart ? 'failed' : 'held'} durable start`, async t => {
+  let unblock, entered, blocked = false; const enteredStart = new Promise(resolve => { entered = resolve; });
+  const store = storeFixture(async (next, old) => {
+    if (blocked) return;
+    if ([...next.entries()].some(([key, row]) => row?.intent?.voice && row.state === 'unknown' && old.get(key)?.state === 'not_submitted')) {
+      blocked = true; entered(); await new Promise(resolve => { unblock = resolve; });
+      if (failStart) throw new Error('synthetic start failure');
+    }
+  });
+  let sent;
+  const page = await recordPanel(t, { show: withMedia, store,
+    reply: frame => { if (frame.type === appendV2) sent = frame; return savedMedia(); },
+    timeline: () => sent ? timelinePage([voiceOrderEcho(sent, '2026-12-23T00:38:00Z')]) : wire.timeline,
+    media: { chatUploadBlob: async () => uploaded, chatTranscribeBlob: async () => ({ ok: true, text: 'Handoff voice' }) } });
+  const env = installVoiceCapture(page); page.input.dispatchEvent(new env.Event('input')); await flush();
+  page.doc.querySelector('[data-next-mic]').click(); await flush();
+  page.doc.querySelector('[data-next-voice-send]').click();
+  await Promise.race([enteredStart, new Promise((_, reject) => { const timer = setTimeout(() => reject(Error('start transaction did not occur')), 1000); timer.unref(); })]);
+  const count = () => page.doc.querySelectorAll('.threads-history [data-next-voice-pending]').length + voiceOrderTexts(page).filter(row => row.includes('Handoff voice')).length;
+  const during = count();
+  unblock(); await flush(); await flush();
+  assert.equal(during, 1, 'preparation remains until the actual transcript row renders');
+  assert.equal(count(), 1); assert.equal(page.doc.querySelector('[data-next-voice-pending]'), null);
+  if (failStart) assert.match(voiceOrderTexts(page).find(row => row.includes('Handoff voice')), /Failed/i);
+  else assert.equal(page.calls(appendV2).length, 1);
+});
+
+test('a cold answered message appears only with its authorized older page', async t => {
+  const store = storeFixture(), box = createThreadOutbox({ store, scope: 'a'.repeat(64), clientId: 'web-profile' });
+  const intent = { type: appendV2, thread_id: threadId, request_id: 'old-answered', input: 'Old answered text' };
+  const version = await box.saveDraft(threadId, intent.input);
+  await box.records.persist(intent, version); await box.records.start(intent);
+  await box.records.accept(intent, { type: appendV2 + '.ok', thread_id: threadId, request_id: intent.request_id, state: 'answered', dispatch_id: 'settled' });
+  const neighbor = voiceOrderReply('2026-12-23T00:41:00Z', 'Newer reply');
+  const page = await recordPanel(t, { store, timeline: ({after_key}) => timelinePage(after_key
+    ? [voiceOrderEcho(intent, '2026-12-22T18:30:00Z')] : [neighbor]) });
+  assert.equal(voiceOrderTexts(page).filter(row => row.includes(intent.input)).length, 0);
+  page.button('Show earlier messages').click(); await flush();
+  assert.equal(voiceOrderTexts(page).filter(row => row.includes(intent.input)).length, 1);
+  assert.match(voiceOrderTexts(page)[0], /Old answered text/);
+});
+
+test('leaving a failed scoped voice take matches ordinary Chat disposal', async t => {
+  let uploads = 0;
+  const media = { chatUploadBlob: async () => { uploads++; return { ok: false }; },
+    chatTranscribeBlob: async () => ({ ok: true, text: 'Voice to recover' }) };
+  const first = await recordPanel(t, { show: withMedia, media });
+  const env = installVoiceCapture(first); first.input.dispatchEvent(new env.Event('input')); await flush();
+  first.doc.querySelector('[data-next-mic]').click(); await flush();
+  first.doc.querySelector('[data-next-voice-send]').click(); await flush();
+  assert.equal(first.doc.querySelector('.threads-history [data-next-voice-status]').textContent, 'Failed to send');
+  assert.equal(uploads, 1); assert.equal(first.calls(appendV2).length, 0);
+  await first.close();
+  const returned = await recordPanel(t, { store: first.store, show: withMedia, media });
+  assert.equal(returned.doc.querySelector('.threads-history [data-next-voice-pending]'), null);
+  assert.deepEqual(await returned.box.records.list(threadId), []);
+  assert.equal(returned.calls(appendV2).length, 0);
+});
+
+test('voice handoff waits for the actual row while conversation painting is held by selection', async t => {
+  let finish, sent;
+  const page = await recordPanel(t, { show: withMedia,
+    reply: frame => { if (frame.type === appendV2) sent = frame; return savedMedia(); },
+    timeline: () => sent ? timelinePage([voiceOrderEcho(sent, '2026-12-23T00:38:00Z'), ...wire.timeline.entries]) : wire.timeline,
+    media: { chatUploadBlob: async () => uploaded, chatTranscribeBlob: () => new Promise(resolve => { finish = resolve; }) } });
+  const env = installVoiceCapture(page); page.input.dispatchEvent(new env.Event('input')); await flush();
+  page.doc.querySelector('[data-next-mic]').click(); await flush();
+  page.doc.querySelector('[data-next-voice-send]').click(); await flush();
+  const selection = page.doc.getSelection(), range = page.doc.createRange();
+  range.selectNodeContents(page.doc.querySelector('.thread-inner [data-transcript-key]'));
+  selection.removeAllRanges(); selection.addRange(range); assert.equal(selection.isCollapsed, false);
+  finish({ ok: true, text: 'Selection held voice' }); await flush(); await flush();
+  assert.equal((await page.box.records.list(threadId))[0].state, 'saved');
+  assert.ok(page.doc.querySelector('.threads-history [data-next-voice-pending]'));
+  assert.equal(voiceOrderTexts(page).filter(row => row.includes('Selection held voice')).length, 0);
+  selection.removeAllRanges(); page.doc.dispatchEvent(new env.Event('selectionchange')); await flush();
+  assert.equal(page.doc.querySelector('.threads-history [data-next-voice-pending]'), null);
+  assert.equal(voiceOrderTexts(page).filter(row => row.includes('Selection held voice')).length, 1);
+});
+
+test('receipt-before-reload remains visible through failed latest pages, then exact echo', async t => {
+  let sent, phase = 'initial', attempted = 0;
+  const neighbor = voiceOrderReply('2026-12-23T00:37:00Z', 'Previous reply');
+  // The service has saved the input before returning saved. No successful
+  // post-receipt history response can omit it in this short ledger.
+  const first = await recordPanel(t, {reply(frame) {
+    if (frame.type === appendV2) { sent = frame; return savedMedia(); }
+    if (frame.type === lookupV2) return {original_request_id: frame.original_request_id, ...savedMedia()};
+  }, timeline() {
+    if (phase === 'initial') return timelinePage([neighbor]);
+    attempted++;
+    throw new Error('temporary timeline transport failure');
+  }});
+  phase = 'offline';
+  await first.send('Confirmed before failed reload');
+  assert.equal(attempted, 1);
+  assert.equal((await first.box.records.list(threadId))[0].state, 'saved');
+  assert.equal(voiceOrderTexts(first).filter(row => row.includes(sent.input)).length, 1,
+    'mounted confirmed row survives failure');
+  await first.close();
+
+  let onlineHistory = false, failedReads = 0;
+  const reopened = await recordPanel(t, {store: first.store, reply(frame) {
+    if (frame.type === lookupV2) return {original_request_id: frame.original_request_id, ...savedMedia()};
+  }, timeline() {
+    if (!onlineHistory) { failedReads++; throw new Error('temporary timeline transport failure after reload'); }
+    return timelinePage([voiceOrderEcho(sent, '2026-12-23T00:38:00Z'), neighbor]);
+  }});
+  assert.equal(failedReads, 1);
+  assert.equal((await reopened.box.records.list(threadId))[0].state, 'saved');
+  const afterFailedReload = voiceOrderTexts(reopened).filter(row => row.includes(sent.input)).length;
+  onlineHistory = true;
+  await reopened.refresh();
+  const afterSuccess = voiceOrderTexts(reopened).filter(row => row.includes(sent.input)).length;
+  assert.equal(afterSuccess, 1);
+  assert.equal(reopened.calls(appendV2).length, 0);
+  assert.equal(afterFailedReload, 1, 'a failed later page does not retire a confirmed send');
 });

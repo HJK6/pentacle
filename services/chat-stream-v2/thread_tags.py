@@ -30,6 +30,7 @@ PLANNER = "thread.new_idea.planner"
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
 LEAD_PUBLISH_MODE = "thread.lead.publish.mode"
+STATUS_ENFORCEMENT = "thread.status.enforcement.enabled"
 # Turning this off drains frozen passes and restores compatibility for new input.
 ENFORCE = "thread.first_reply_enforcement"
 FILING = "thread.filing.enabled"
@@ -64,6 +65,7 @@ DEFAULTS = {
     LANE_OWNERSHIP: "off",
     PLANNER: "claude/claude-fable-5-2/high",
     LEAD_PUBLISH_MODE: "off",
+    STATUS_ENFORCEMENT: "off",
     REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
@@ -1015,7 +1017,7 @@ def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=
     return None
 
 
-def file_classification(conn, stream_id, inputs, actor, generation, *, correction=False, since=None):
+def file_classification(conn, stream_id, inputs, actor, generation, *, correction=False, since=None, ledger=None):
     """Project exact decisions, keeping per-input reasons and retirement history."""
     for identity, decision in inputs.items():
         route = conn.execute(f"SELECT * FROM {ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
@@ -1034,6 +1036,9 @@ def file_classification(conn, stream_id, inputs, actor, generation, *, correctio
         for target in live_tags(conn, entry.subject):
             if target not in targets:
                 apply_tag(conn, entry, target, "remove", origin="correction", actor=actor, generation=generation)
+        if ledger is not None and decision.get("status_by_thread"):
+            from thread_status_enforcement import file_desk_labels
+            file_desk_labels(conn, ledger, entry.subject, decision["status_by_thread"], actor, generation)
 
 
 def validate_publication_tags(conn, tags, *, tags_present, none_reason, none_reason_present, required,

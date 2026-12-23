@@ -214,6 +214,7 @@ function mountComposer({
   let pendingTake = null;
   let pendingBubble = null;
   let pendingVoiceGeneration = 0;
+  let awaitingVoiceRow = false;
   let attachmentGeneration = 0, preparing = 0;
   let fileGeneration = 0;
 
@@ -604,12 +605,15 @@ function mountComposer({
 
   function onVoiceState(state, generation, interrupted) {
     if (generation !== pendingVoiceGeneration || disposed) return;
+    if (state.status === 'sent' && awaitingVoiceRow) return;
     if (state.status === 'sent' || state.status === 'discarded') {
+      awaitingVoiceRow = false;
       pendingTake = null;
       clearPendingBubble();
       restoreComposer();
       return;
     }
+    if (state.status === 'failed') awaitingVoiceRow = false;
     voicePhase = 'sending';
     micButton.disabled = true;
     renderPendingBubble(state, interrupted);
@@ -709,7 +713,15 @@ function mountComposer({
       }, {
         upload: blob => uploadVoiceBlob(cc, blob),
         transcribe: payload => cc.chatTranscribeBlob(payload),
-        send: scoped ? ({ text, meta }) => submitMedia(text, meta, takeId)
+        send: scoped ? ({ text, meta }) => {
+          awaitingVoiceRow = true;
+          return submitMedia(text, meta, takeId, () => {
+            if (disposed || generation !== voiceGeneration) return;
+            awaitingVoiceRow = false;
+            clearPendingBubble();
+            if (pendingTake?.snapshot()?.status === 'sent') { pendingTake = null; restoreComposer(); }
+          });
+        }
           : ({ streamId: target, text, meta, identity }) => chatStore.sendTurn(target, text, [], { meta, identity }),
         telemetry: (event, tags) => env.PentacleChatCore?.logTelemetry?.(event, tags),
         commit: scoped ? undefined : unit => cc.chatOutboundCommit?.(unit),
@@ -748,6 +760,7 @@ function mountComposer({
     clearInterruptions();
     voicePhase = 'cancelling';
     const take = pendingTake;
+    awaitingVoiceRow = false;
     pendingTake = null;
     take?.discard();
     clearPendingBubble();

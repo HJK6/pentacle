@@ -7,6 +7,7 @@ const { statusRollup, nextMode } = require('./status_card');
 const { createTerminalView, disposeTerminalView } = require('../terminal_view');
 const { createTerminalPaste } = require('../terminal_paste');
 const { mountWorkingRow, modelAndEffort } = require('./chat_status');
+const { mountThreadSummary } = require('./thread_summary_view');
 const { setLaneHue } = require('./thread_filing');
 let machineSigil;
 try { ({ machineSigil } = require('./machine_sigil.ts')); } catch (_) { /* jsdom can provide the already bundled component */ }
@@ -64,6 +65,12 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   for (const el of [terminalMount, statusMount, newChatMount]) el.hidden = true;
 
   let selected = null, admitted = null, mode = 'thread', composer = null;
+  let summaryModel = {}, summaryActions = {};
+  const summaryView = mountThreadSummary(card, { body, composer: composerMount,
+    onTab: (...args) => { if (args[0] === 'thread') render(); summaryActions.onTab?.(...args); }, onMore: (...args) => summaryActions.onMore?.(...args),
+    onBack: () => summaryActions.onBack?.(), onOlder: () => summaryActions.onOlder?.(), onSource: (...args) => summaryActions.onSource?.(...args),
+    onQuestion: (...args) => summaryActions.onQuestion?.(...args), onDesign: (...args) => summaryActions.onDesign?.(...args) });
+  summaryView.setEnabled(false);
   let thread = null, newChatControl = null, selection = 0, restoredScroll = null;
   let terminal = null, terminalGeneration = 0, terminalQueue = Promise.resolve();
   const session = () => sessions().find(s => s.stream_id === selected) ??
@@ -164,18 +171,18 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
       machine.replaceChildren(...(sigil ? [sigil] : []));
     }
     if (mode !== 'new' && s) {
-      titleName.textContent = getSessionName(s);
+      titleName.textContent = thread?.id && summaryModel.title ? summaryModel.title : getSessionName(s);
       title.setAttribute('aria-label', getSessionName(s));
       title.title = getSessionName(s);
-      model.textContent = modelAndEffort(s);
+      model.textContent = thread?.id && summaryModel.lane ? summaryModel.lane : modelAndEffort(s);
       model.hidden = !model.textContent;
       if (!asking) {
-        statusButton.hidden = !s.status_card;
+        statusButton.hidden = !!thread?.id || !s.status_card;
         renameButton.hidden = deleteButton.hidden = !editable();
         renameButton.disabled = deleteButton.disabled = isPending(s.stream_id);
       }
       const place = !card.hidden && mode === 'thread' ? restoredScroll : null;
-      if (paintTranscript(inner, s.stream_id, place)) restoredScroll = null;
+      if (!thread?.id || summaryView.tab === 'thread') { if (paintTranscript(inner, s.stream_id, place)) restoredScroll = null; }
       if (mode === 'status') renderStatus(s);
     } else if (mode !== 'new' && !asking) {
       // A chat whose row is gone offers nothing the list would refuse.
@@ -255,9 +262,10 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     terminalButton.hidden = form;
     fullButton.hidden = closeButton.hidden = false;
     renameButton.hidden = deleteButton.hidden = !edit;
-    statusButton.hidden = form || !session()?.status_card;
-    body.hidden = mode !== 'thread';
-    composerMount.hidden = mode === 'terminal' || form;
+    statusButton.hidden = form || !!thread?.id || !session()?.status_card;
+    summaryView.setEnabled(!!thread?.id && mode === 'thread');
+    body.hidden = mode !== 'thread' || (!!thread?.id && summaryView.tab !== 'thread');
+    composerMount.hidden = mode === 'terminal' || form || (!!thread?.id && summaryView.tab !== 'thread');
     terminalMount.hidden = mode !== 'terminal';
     statusMount.hidden = mode !== 'status';
     newChatMount.hidden = !form;
@@ -317,6 +325,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
 
   function setStream(id, seed, context = null) {
     if (id === selected && thread === context) return;
+    summaryView.setEnabled(false); summaryModel = context?.summaryModel || {}; summaryActions = context?.summaryActions || {}; summaryView.update(summaryModel);
     thread = context;
     setLaneHue(body, null, true);
     ++selection;
@@ -384,7 +393,9 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   });
 
   return { element: card, transcript: inner, title, render, setStream, setVisible, showWorking, session, saveHistory,
-    setFilingHue(hue) { setLaneHue(body, thread && selected !== NEW_CHAT ? hue : null, true); },
+    setFilingHue(hue) { setLaneHue(body, thread && selected !== NEW_CHAT ? hue : null, true); setLaneHue(summaryView.panel, thread && selected !== NEW_CHAT ? hue : null, true); },
+    updateThreadSummary(model, actions) { if (!thread?.id) return; summaryModel = model; summaryActions = actions; summaryView.update(model); render(); },
+    get summaryView() { return summaryView; },
     // The working row is on screen only in a visible card whose composer shows.
     workingShown: () => !card.hidden && !composerMount.hidden,
     // After a layout pass: take a saved place that was waiting for final widths.
