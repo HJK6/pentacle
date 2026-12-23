@@ -170,7 +170,7 @@ async function revealChatRow(body, findRow, current) {
 const chatMounts = new WeakMap();
 function mountChat(host, conversation = {}) {
   if (chatMounts.has(host)) throw new Error('Chat is already mounted in this pane');
-  let current = conversation, pending = null, paintedHistory = [], paintedSummary = null;
+  let current = conversation, pending = null, paintedHistory = [], paintedSummary = null, pendingPosition = null, restoredPosition = false;
   let scroll = null, destroyed = false, questionHost = null, questionUnmount = null, questionContext = null, questionController = null, questionKey = null;
   const doc = host.ownerDocument, scroller = host.parentElement;
   const view = () => sharedView(host);
@@ -192,6 +192,8 @@ function mountChat(host, conversation = {}) {
     if (destroyed) return;
     if (!thread.historyRevoked && (!reveal && scroller.hidden || selecting(host))) { pending = thread; return; }
     pending = null;
+    const savedPosition = thread.historyRevoked ? null : pendingPosition;
+    pendingPosition = null;
     const previousTop = scroller.scrollTop, previousHeight = scroller.scrollHeight;
     const pinned = scroll?.atLatest() ?? previousHeight - scroller.clientHeight - previousTop <= 2;
     const history = thread.historyRevoked ? [] : withThreadSends(threadChatEntries(thread.history || []), thread.sends || new Map(), thread.latestAccepted);
@@ -210,7 +212,11 @@ function mountChat(host, conversation = {}) {
     paintSourceMarkers(host, paintedSummary, ledgerRow);
     current.actions?.historyRendered?.(host, history);
     current.extras?.paintMedia?.(host, history);
-    if (preservePlace) {
+    if (savedPosition) {
+      restoredPosition = true;
+      scroller.scrollTop = savedPosition.pinned ? Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+        : restoreTranscriptPlace(host, savedPosition);
+    } else if (preservePlace) {
       const retainedKey = anchorEntry ? JSON.stringify(['', threadChatEntryKey(anchorEntry)]) : anchorKey;
       const replacement = retainedKey && [...host.querySelectorAll('[data-transcript-key]')].find(row => row.getAttribute('data-transcript-key') === retainedKey);
       if (pinned) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
@@ -226,7 +232,7 @@ function mountChat(host, conversation = {}) {
       const added = pinned ? 0 : history.filter((entry, index) => entry.arrived && !entry.sourceMissing
         && (entry.kind === 'input' || entry.kind === 'reply') && !existing.has(newIds[index])
         && !shown.has(threadChatEntryKey(entry))).length;
-      scroll.sync(pinned, added, thread.historyRevoked);
+      scroll.sync(savedPosition?.pinned ?? pinned, savedPosition ? 0 : added, thread.historyRevoked);
     }
   }
   const resume = () => { if (pending && !scroller.hidden && !selecting(host)) paintLedger(pending, true); };
@@ -276,7 +282,16 @@ function mountChat(host, conversation = {}) {
       host.textContent = message;
     },
     setScroll(control) { scroll = control; },
-    ledger(thread, preservePlace = true) { paintLedger(thread, preservePlace); },
+    ledger(thread, preservePlace = true, position = null) {
+      if (position && !restoredPosition) pendingPosition = position;
+      paintLedger(thread, preservePlace);
+    },
+    position() {
+      const top = scroller.getBoundingClientRect().top;
+      const anchor = [...host.querySelectorAll('[data-transcript-key]')].find(row => row.getBoundingClientRect().bottom > top);
+      return { top: scroller.scrollTop, pinned: scroll?.atLatest() ?? (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2),
+        key: anchor?.getAttribute('data-transcript-key'), offset: anchor && anchor.getBoundingClientRect().top - top };
+    },
     resume,
     prepare() { if (pending && !selecting(host)) paintLedger(pending, false, true); },
     updateSummary(summary) { paintedSummary = summary; paintSourceMarkers(host, paintedSummary, ledgerRow); },

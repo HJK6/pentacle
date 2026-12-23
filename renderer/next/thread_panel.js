@@ -528,12 +528,13 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       canLink: state.context && selectionRecord && opening.canLink(),
       history: state.history, sends, latestAccepted: state.latestAccepted,
       historyError: !!state.error,
-      historyRevoked: state.denied, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
+      historyRevoked: state.denied, historyPosition: state.cachedPosition, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }), { filingOnly });
     if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, summaryModel(state), summaryActions);
   }
   session = createFixtureReadAdapter({ request, onChange: refresh, getInventory, filings: filingsFor?.(initial),
     cache: cacheFor?.(initial), ownsCache,
+    onScopeLost: loseScope, onSelectionLost(id) { if (boundary.current().threadId === id) revokeHistory(id); },
     requestList: readList && ((ticket, passive) => request({ type: 'thread_ledger.thread.list', view: 'open_attention' }, passive, false, ticket)),
     factsCurrent(reply, threadId) {
     const current = boundary.current();
@@ -649,7 +650,13 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       boundary.select(id); lastShow = null; clearSummary(id);
       if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }
       const epoch = refreshEpoch;
-      selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
+      const cached = session.hasCachedPage(id);
+      let showReady;
+      if (cached) selectedReady = new Promise(resolve => { showReady = resolve; });
+      const complete = Promise.resolve().then(() => session.select(id, showReady)).finally(() => {
+        showReady?.(); scheduleRefresh(id, epoch);
+      });
+      if (!cached) selectedReady = complete;
   }
   if (addressedRoute) {
     host.replaceChildren();
@@ -678,6 +685,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         markers.showHistory(node, 'thread', boundary.current().threadId, entries);
       } },
     },
+    onHistoryPosition: (id, position) => session.rememberPosition(id, position),
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
     onOrder: scheduleBrowse,
     onSelect: selectThread });
@@ -722,8 +730,8 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   }
   if (!switchFrom && !initialThreadId) scheduleBrowse();
   void opening.restore().then(() => { if (boundary.current().threadId) refresh(session.snapshot()); });
-  return { invalidateFiling: id => session.invalidateFiling(id), destroy() {
-    if (disposed) return; disposed = true; unsubscribeQuestions(); unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
+  return { invalidateFiling: id => session.invalidateFiling(id), rememberPosition: () => view.rememberHistoryPosition(), destroy() {
+    if (disposed) return; view.rememberHistoryPosition(); disposed = true; unsubscribeQuestions(); unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
     host.ownerDocument.removeEventListener('visibilitychange', refreshOnFocus);
     host.ownerDocument.defaultView?.removeEventListener('focus', refreshOnFocus);
     session.destroy();
