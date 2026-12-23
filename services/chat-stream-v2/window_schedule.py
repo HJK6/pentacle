@@ -1755,13 +1755,6 @@ class WindowSchedule:
             ) -> tuple[bool, str | None]:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    claim_receipt = _row(conn.execute(
-                        "SELECT * FROM v2_operation_receipts WHERE target_id=? "
-                        "AND phase='dispatch_claimed' ORDER BY measured_at DESC LIMIT 1",
-                        (sid,),
-                    ).fetchone())
-                    if claim_receipt is None:
-                        raise RuntimeError("claimed dispatch is missing its operation receipt")
                     final_phase = "spawn_delivered" if terminal == "fired" else "terminal"
                     dispatch_phase = "spawn_delivered" if terminal == "fired" else terminal
                     held = conn.execute(
@@ -1771,9 +1764,16 @@ class WindowSchedule:
                         (dispatch_phase, ts, child_id, dispatch["spawn_request_id"],
                          terminal_error_code, _compact(measured), sid, generation, *scanned_claim),
                     ).rowcount
-                    if held != 1:  # The live run settled this claim first.
+                    if held != 1:  # The live run settled this claim or gave it back first.
                         conn.rollback()
                         return False, None
+                    claim_receipt = _row(conn.execute(
+                        "SELECT * FROM v2_operation_receipts WHERE target_id=? "
+                        "AND phase='dispatch_claimed' ORDER BY measured_at DESC LIMIT 1",
+                        (sid,),
+                    ).fetchone())
+                    if claim_receipt is None:
+                        raise RuntimeError("claimed dispatch is missing its operation receipt")
                     conn.execute(
                         "UPDATE v2_schedules SET state=?,terminal_at=?,updated_at=?,last_error_code=? "
                         "WHERE schedule_id=?",

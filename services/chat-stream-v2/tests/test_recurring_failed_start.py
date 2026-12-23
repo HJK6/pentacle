@@ -276,7 +276,7 @@ def test_settling_and_alerting_commit_together(tmp_path, monkeypatch, recovered)
         store.stop()
 
 
-@pytest.mark.parametrize("winner", ["recovery", "live"])
+@pytest.mark.parametrize("winner", ["recovery", "live", "live_gives_back"])
 def test_the_side_that_settles_second_writes_nothing(tmp_path, monkeypatch, winner) -> None:
     store, _sessions, _comms, _spawn, surface = harness(tmp_path)
 
@@ -324,8 +324,11 @@ def test_the_side_that_settles_second_writes_nothing(tmp_path, monkeypatch, winn
             await reached.wait()
             monkeypatch.setattr(surface, "_prove_start", prove)
             live_resume.set()
-            with pytest.raises(VerbError, match="dispatch failed"):
-                await live
+            if winner == "live_gives_back":
+                assert (await live)["type"] == "schedule.run.deferred"
+            else:
+                with pytest.raises(VerbError, match="dispatch failed"):
+                    await live
         settled = await store.submit(rows)
         resume.set()
         if winner == "recovery":
@@ -336,11 +339,14 @@ def test_the_side_that_settles_second_writes_nothing(tmp_path, monkeypatch, winn
             await late
         assert await store.submit(rows) == settled
 
-    surface.spawnctl = StoredOutcome(store)
+    given_back = winner == "live_gives_back"
+    surface.spawnctl = (FakeSpawn({"type": "spawn.error", "error_code": "work_lane_closed"}) if given_back
+                        else StoredOutcome(store))
     try:
         _, sid = due_occurrence(surface, store)
         run(journey(sid))
-        assert listed(surface)["last_schedule_state"] == "failed" and len(alerts(store)) == 1
+        assert listed(surface)["last_schedule_state"] == ("pending" if given_back else "failed")
+        assert len(alerts(store)) == (0 if given_back else 1)
     finally:
         store.stop()
 
