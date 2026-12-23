@@ -1172,3 +1172,65 @@ test('an incomplete flow that still names media is verified like a recorded one'
     assert.throws(() => L.finalize(broken.dir), /flow capture missing/, key);
   }
 });
+
+test('reader rollout restores a private recording and still publishes plain pages with the legacy input identity', async t => {
+  const x = lab(t);
+  const { dir, raw, manifest } = await fixture.compactRevision(path.join(x.root, 'source'), { flow: false });
+  const original = L.publishRevision({ dir, library: x.library }).revision_id;
+  const seen = [];
+  const recorded = await run(['record', '--library', x.library, '--project', 'example', '--revision', original, '--out', path.join(x.root, 'copy')], {
+    ...x.fake.hooks, capture: args => { seen.push(L.sha256(args.html)); return x.fake.hooks.capture(args); },
+  });
+  const copy = L.verifyRevision(recorded.dir);
+  assert.deepEqual(seen, [L.sha256(raw)]);
+  assert.equal(copy.schema, 'design-library.v1');
+  assert.equal(copy.profile.storage, undefined);
+  assert.equal(copy.documents, undefined);
+  assert.ok(raw.equals(fs.readFileSync(path.join(recorded.dir, copy.views[0].prepared))));
+  assert.deepEqual(x.revision(original).manifest, manifest);
+
+  await x.cli('export', '--out', x.drop);
+  const plain = await x.publish(), current = x.revision(plain.revision_id).manifest;
+  assert.equal(current.schema, 'design-library.v1');
+  assert.equal(current.profile.storage, undefined);
+  assert.equal(current.documents, undefined);
+  const expected = L.toolProfile();
+  expected.capture = x.fake.profile;
+  expected.thumbnail = require('../lib/design_thumbnail.cjs').thumbnailProfile();
+  assert.equal(current.input_id, L.inputIdentity(current.provenance, expected));
+  assert.equal(current.files.find(f => f.path === current.views[0].prepared).sha256, L.sha256(raw));
+  const again = await x.publish();
+  assert.equal(again.reused, true);
+  assert.equal(again.revision_id, plain.revision_id);
+});
+
+test('plain publish cannot reselect a retained compact revision missing its storage marker', async t => {
+  const x = lab(t);
+  x.fake.hooks.thumbnailProfile = () => null;
+  const plain = await fixture.revision(path.join(x.root, 'plain'));
+  const previous = L.publishRevision({ dir: plain.dir, library: x.library }).revision_id;
+  const source = path.join(x.root, 'source');
+  const { dir, manifest } = await fixture.compactRevision(source, { flow: false });
+  const compact = L.publishRevision({ dir, library: x.library }).revision_id;
+  L.rollback({ library: x.library, project: 'example', revision: previous });
+
+  // Simulate a retained transfer with a valid inventory and the same
+  // source and capture profile as the incoming plain publish.
+  delete manifest.profile.storage;
+  manifest.profile.capture = x.fake.profile;
+  manifest.input_id = L.inputIdentity(manifest.provenance, manifest.profile);
+  manifest.revision_id = L.revisionIdentity(manifest);
+  L.atomicJson(path.join(dir, 'manifest.json'), manifest);
+  fs.cpSync(dir, path.join(x.library, 'projects/example/revisions', manifest.revision_id), { recursive: true });
+  const drop = path.join(source, 'drop-example');
+  const result = await x.publishDrop(drop);
+  const selected = x.reader().selected('example').manifest;
+  assert.equal(selected.input_id, manifest.input_id);
+  assert.equal(selected.schema, 'design-library.v1');
+  assert.notEqual(result.revision_id, manifest.revision_id);
+  assert.throws(() => x.revision(manifest.revision_id), /storage/);
+  assert.equal(x.revision(compact).manifest.schema, 'design-library.v2');
+  const repeat = await x.publishDrop(drop);
+  assert.equal(repeat.reused, true);
+  assert.equal(repeat.revision_id, result.revision_id);
+});

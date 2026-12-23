@@ -61,7 +61,20 @@ async function run(argv, hooks = {}) {
       const output = need('out'); fs.mkdirSync(output, { recursive: true });
       dir = fs.mkdtempSync(path.join(output, 'record-'));
       fs.cpSync(revision.dir, dir, { recursive: true });
-      const manifest = revision.manifest; delete manifest.revision_id; delete manifest.files;
+      const manifest = library.verifyRevision(dir, o.revision);
+      if (manifest.documents) {
+        const { readDocument } = require('../lib/design_documents.cjs');
+        for (const rel of Object.keys(manifest.documents)) {
+          const html = readDocument(manifest, rel, file => fs.readFileSync(library.contained(dir, file)));
+          fs.writeFileSync(library.contained(dir, rel), html);
+        }
+        fs.rmSync(library.contained(dir, 'prepared/shared'), { recursive: true });
+        delete manifest.documents;
+        manifest.schema = 'design-library.v1';
+      }
+      // This release only writes plain pages, including retained derivatives.
+      delete manifest.profile.storage;
+      delete manifest.revision_id; delete manifest.files;
       manifest.state = 'prepared'; library.atomicJson(path.join(dir, 'manifest.json'), manifest);
     }
     const settings = hooks.thumbnailProfile ? hooks.thumbnailProfile() : require('../lib/design_thumbnail.cjs').thumbnailProfile();
@@ -137,7 +150,7 @@ async function run(argv, hooks = {}) {
     const reader = library.createLibraryReader(root), catalog = reader.catalog(), retained = [], selected = reader.selected(project);
     for (const r of catalog.projects.find(p => p.id === project)?.revisions || []) {
       const existing = reader.revision(project, r.revision_id);
-      if (existing.manifest.input_id === imported.input_id) {
+      if (existing.manifest.schema === 'design-library.v1' && existing.manifest.input_id === imported.input_id) {
         if (!existing.manifest.complete) return { revision_id: r.revision_id, current: false, incomplete: true, reused: true };
         library.refuseIncomplete(existing.manifest);
         if (selected.manifest?.revision_id !== r.revision_id) {

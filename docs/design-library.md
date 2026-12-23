@@ -274,12 +274,42 @@ projects/<project>/current.json
 projects/<project>/history/<pointer-preimage>.json
 ```
 
-`manifest.json` uses `design-library.v1`. `input_id` identifies normalized source
+The writer still produces plain `design-library.v1` pages. The reader also
+accepts compact `design-library.v2` revisions. In either manifest, `input_id`
+identifies normalized source
 inventory, view/flow definitions and preparation profile. `revision_id` hashes
 the final canonical source/prepared/generated inventory and metadata, excluding
 its own identity/import timestamps and generated self-references. Generated
 bindings identify their containing revision. Files and outputs are hash-checked
 before exposure; raw HTML/JS and arbitrary paths have no public file route.
+
+Compact revisions require `profile.storage` to be `shared-data.v1`. This field
+contributes to the input identity. Plain publication reuses only verified plain
+revisions, so reuse cannot undo a rollback to plain pages.
+
+In a compact revision, a page can refer to repeated inline base64 payloads
+stored in `prepared/shared/<sha256>.b64`. The physical inventory covers
+the files on disk. The manifest's `documents` entry for each compact page
+contains its complete HTML digest and ordered pairs of byte offset in the
+stored page and payload digest. The verifier checks the complete expansion
+budget before restoring the first page. Each page is limited to 32 MiB and
+all prepared HTML to 512 MiB. The complete revision still has a separate
+512 MiB on-disk limit.
+
+The web worker and command-line verifier use the same checks. Both document
+routes restore the full bytes and check all components on every read. Capture
+keys and public hash URLs refer to complete HTML. Recording a retained revision
+restores pages in a private copy before running the recorder. Allow temporary
+space for that expansion.
+
+Before enabling any compact output, verify both formats on every reader,
+including the web server, preview and review-card tools and nightly maintenance.
+Check the nightly decision with `prune --all-projects` in preview mode. Verify
+the actual retained plain predecessor just before switching. Recheck it before
+using it for rollback. Stop if any required reader, recovery build or selection
+is unavailable. While compact revisions remain, use a compatible recovery
+build even after rolling the selection back to plain. Historical links still
+point at the compact revisions. Retention continues to follow the same rules.
 
 Keep one project writer. On each execution host, export the selected revision
 into an unsynced task workspace, edit that writable copy, refresh its file list

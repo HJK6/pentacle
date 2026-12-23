@@ -80,4 +80,33 @@ function browser(profile = PROFILE) {
     thumbnail: async ({ png, width, height, settings, file }) => { thumbnails.push(path.basename(file, '.webp')); fs.writeFileSync(file, Buffer.concat([WEBP, Buffer.from(L.sha256(L.canonical({ png: L.sha256(png), width, height, settings })))])); },
   } };
 }
-module.exports = { PNG, HTML, drop, revision, pages, page, browser, PROFILE };
+// Construct a compact successor independently of the writer. Keep one flow
+// bound to the view, and place multibyte text before both byte offsets.
+async function compactRevision(root, { flow = true } = {}) {
+  const blob = Buffer.from('a'.repeat(8192));
+  const image = '<img src="data:image/png;base64,' + blob + '">';
+  const html = HTML.replace('Fixture design', 'Café 東京 ' + image + image);
+  const { dir, manifest: m } = await revision(root, { html, mediaBytes: flow ? 64 : 0 });
+  const rel = m.views[0].prepared, file = path.join(dir, rel), raw = fs.readFileSync(file);
+  const digest = L.sha256(blob), component = 'prepared/shared/' + digest + '.b64';
+  const i = raw.indexOf(blob), j = raw.indexOf(blob, i + blob.length);
+  if (!(i > 0 && j > i + blob.length)) throw new Error('missing fixture data');
+  fs.mkdirSync(path.join(dir, 'prepared/shared'));
+  fs.writeFileSync(path.join(dir, component), blob);
+  fs.writeFileSync(file, Buffer.concat([raw.subarray(0, i), raw.subarray(i + blob.length, j), raw.subarray(j + blob.length)]));
+  m.profile.storage = 'shared-data.v1';
+  m.input_id = L.inputIdentity(m.provenance, m.profile);
+  for (const item of m.flows) {
+    item.generated.input_id = m.input_id;
+    item.generated.preparation_hash = L.sha256(L.canonical(L.profileIdentity(m.profile)));
+  }
+  m.schema = 'design-library.v2';
+  m.documents = { [rel]: { sha256: L.sha256(raw), parts: [[i, digest], [j - blob.length, digest]] } };
+  m.files = L.inventory(dir).filter(f => f.path !== 'manifest.json');
+  m.revision_id = L.revisionIdentity(m);
+  for (const item of m.flows) item.generated.revision_id = m.revision_id;
+  L.atomicJson(path.join(dir, 'manifest.json'), m);
+  return { dir, manifest: m, component, raw };
+}
+
+module.exports = { PNG, HTML, drop, revision, compactRevision, pages, page, browser, PROFILE };
