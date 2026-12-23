@@ -1,62 +1,108 @@
 # Cursor CLI
 
 Cursor seats use Pentacle's plain terminal REPL over Cursor's print-mode API.
-The existing New Chat picker advertises **Cursor** / **Cursor Auto**, or launch
-one with:
+New chat on Web lists **Cursor**; its model chip reads **Cursor Auto** for
+`auto` and the raw id for any other model. The phone lists Cursor when its
+catalog request names it in `accept_providers`. From the command line:
 
 ```sh
 agent-orch spawn --provider cursor --model auto --effort default
 ```
 
-Only local seats, the default signed-in Cursor account, and `auto/default` are
-supported. Remote launches return `cursor_remote_unsupported`; named accounts
-return `cursor_named_accounts_unsupported`. Public `--resume` remains Claude-only.
-An unknown model returns the shared `spawn_model_unsupported` code; unsupported
-effort returns `spawn_effort_unsupported`. Legacy mobile catalogs omit Cursor.
-No Settings sign-in control is provided.
+Only local seats and the one Cursor account signed in on the machine are
+supported. Cursor is not offered in New thread: threads need a provable final
+answer that only Claude and Codex transcripts give today. No Settings sign-in
+control is provided.
 
-## Install, sign in, and pin
+## Set up on another machine
 
-Install Cursor CLI using Cursor's installer, then run `agent login` and verify
-`agent status --format json` reports `isAuthenticated: true`. With
-`NO_OPEN_BROWSER=1 agent login`, the CLI prints a `cursor.com/loginDeepControl`
-URL for browser approval. Treat that challenge URL as temporary authorization
-material. A Google browser challenge needs the account owner's normal approval;
-never put passwords, cookies, tokens, or authorization URLs in diagnostics.
+The machine must run its own Pentacle daemon; a Cursor chat starts only on the
+machine whose daemon starts it. On a machine with a paid Cursor plan:
 
-Pentacle supports release `2026.10.22-27dcf5f`. Copy the **complete** installer
-release directory (launcher, bundled Node, JavaScript chunks, workers and native
-libraries), preserving its layout, to:
+1. Install the Cursor command line with Cursor's installer.
+2. The machine's owner signs in there: `agent login` (with `NO_OPEN_BROWSER=1`
+   it prints a sign-in link to open in a browser). Check with
+   `agent status --format json`, which must show `"isAuthenticated": true`.
+3. Copy the complete installed release folder to
+   `~/.local/share/pentacle/cursor/releases/<release>/` and record a tree digest.
+4. In that machine's entry in `~/.config/pentacle-stream/machines.json`, set
+   `cursor_agent_bin` to the absolute `cursor-agent` launcher inside the copy.
+5. Set `cursor_version` in the same entry to the copy's `--version` output.
+6. Optional: list the plan's models in `spawn_defaults.local.json` (see
+   [Models](#models)).
+7. Restart the daemon.
+8. Start one Cursor chat from New chat. The chat shows the plan notice; a
+   refusal shows one of the sentences below.
 
-```text
-~/.local/share/pentacle/cursor/releases/2026.10.22-27dcf5f/
+Sign-in links are temporary authorization material: never paste them, cookies
+or tokens into chat, logs or diagnostics.
+
+## Release pin
+
+Pentacle supports release `2026.10.22-27dcf5f` by default; another pinned
+release is named by `cursor_version`. The daemon also accepts
+`--cursor-agent-bin`, `--cursor-version` and `--cursor-repl` overrides, and
+`cursor_repl` defaults to the shipped `cursor_repl.py`. All admission probes and
+every turn use the same resolved launcher. The installer updater writes to its
+own tree and does not select the copied release; turns also pass Cursor's
+auto-update off switch. Admission refuses a different `--version`. Upgrade by
+copying and verifying a new complete tree, updating both values and restarting;
+roll back by restoring the previous values and restarting. Do not patch vendor
+code in a release pin.
+
+## Models
+
+The shipped catalog offers `auto` only, with effort `default`. A machine may
+list more Cursor model ids in `spawn_defaults.local.json` under `models`, each
+with effort `default`. A local list replaces the shipped Cursor map, so it must
+repeat `auto`:
+
+```json
+{"schema_version": 1, "models": {"cursor": {
+  "auto": {"aliases": ["auto", "cursor-auto"], "efforts": ["default"]},
+  "<model id>": {"aliases": ["<model id>"], "efforts": ["default"]}}}}
 ```
 
-Record a tree digest before activation. Configure the local machine entry in
-`machines.json` with `cursor_agent_bin` pointing to the absolute `cursor-agent`
-launcher inside that copy, and `cursor_version` set to `2026.10.22-27dcf5f`.
-`cursor_repl` defaults to the shipped `cursor_repl.py` beside the daemon modules.
-The daemon also accepts `--cursor-agent-bin`, `--cursor-version`, and
-`--cursor-repl` overrides. All admission probes and every turn use that same
-resolved launcher.
+The launch passes the resolved model to every turn: an explicit request, else
+the host's or profile's default, else `auto`. The model is recorded in the
+launch binding. An unknown model returns `spawn_model_unsupported`; another
+effort returns `spawn_effort_unsupported`.
 
-The original `agent` symlink remains the compatibility default when no explicit
-pin is configured. That default carries a deferred update risk: deploy a copied
-release and configure its absolute path before relying on release isolation.
-The installer updater writes to its own `~/.local/share/cursor-agent/versions`
-tree and replaces `~/.local/bin` symlinks. It does not select the copied release.
-Turns additionally pass the CLI's `--disable-auto-update` switch. Admission
-compares `--version` to the configured pin and refuses `cursor_version_mismatch`
-when they differ. Manual upgrades copy and verify a new complete tree, update
-both configuration values and restart the daemon. Roll back by restoring the
-previous values and restarting. Do not patch vendor code in a release pin.
+## Admission
 
-Admission runs off the daemon event loop. Version and JSON status probes each
-have a 15-second bound; chat creation runs in a pseudo-TTY with a 20-second bound.
-Missing executables return `provider_executable_missing`; unreadable or timed-out
-status returns `cursor_status_unreadable`; a signed-out account returns
-`cursor_not_authenticated`; failed, timed-out or non-UUID chat creation returns
-`cursor_chat_create_failed`. No model request is made during admission.
+Admission runs off the daemon event loop under one 25-second deadline. Each
+step gets what remains, capped at its own bound: `--version` (15 s),
+`status --format json` (15 s), the plan read `about --format json` (4 s), and
+`create-chat` in a pseudo-terminal (20 s). A step that runs out refuses with its
+code below. The plan read makes no model request and never refuses. No model
+request is made during admission.
+
+Every refusal frame carries the code in `error_code` and the sentence in
+`error`. Web treats these codes as definite refusals: the form stays editable
+and the next start is a fresh attempt, even with a changed selection.
+
+| Code | Sentence |
+|---|---|
+| `cursor_not_authenticated` | Cursor is signed out on this machine. Sign in with the Cursor command line, then start again. |
+| `provider_executable_missing` | Cursor is not installed or not set up on this machine. (Other providers keep their existing text.) |
+| `cursor_version_mismatch` | The Cursor release on this machine is not the one Pentacle is set to use. |
+| `cursor_status_unreadable` | Cursor did not answer the sign-in check. Try again in a minute. |
+| `cursor_chat_create_failed` | Cursor could not create a chat. Try again in a minute. |
+| `cursor_cwd_invalid` | Cursor cannot use that folder. |
+| `cursor_remote_unsupported` | Cursor chats can only start on the machine that runs Pentacle. |
+| `cursor_named_accounts_unsupported` | Cursor uses the one account signed in on this machine. |
+
+Immediate starts, a peer's machine profile and scheduled starts all use this
+table.
+
+## Plan notice
+
+At each seat start, including a resume, the chat shows exactly one notice from
+the plan read: `Cursor plan: <plan>. Cursor does not report how much allowance
+is left.` The plan is Cursor's `subscriptionTier` when it is 1 to 40 letters,
+digits or spaces; otherwise, or when the read fails or times out, it reads
+`unknown`. The REPL writes the notice into the seat transcript, so a daemon
+restart replays it without showing it twice.
 
 ## Terminal and submission contract
 
@@ -77,55 +123,100 @@ Input received while busy is queued and receives its receipt immediately.
 `▶ #n` marks a queued turn starting; it is never a new admission. Submission
 proof requires a receipt number greater than the pre-paste high-water mark and
 a matching key: the trimmed message's first nonempty line, whitespace normalized,
-limited to 120 characters, with trailing display whitespace removed. This handles
-repeated messages, long lines and leading blank lines. Provider output and drafts
-are framed separately so they cannot forge admission receipts.
+limited to 120 characters, with trailing display whitespace removed. Provider
+output and drafts are framed separately so they cannot forge admission receipts.
 
-Ctrl-C interrupts the running child's process group (TERM, then KILL after five
-seconds), records an interruption notice, and continues queued turns. Ctrl-C
-at idle keeps the seat open. `/exit` and EOF stop the child and close the REPL;
-other slash-prefixed text is an ordinary prompt. Each turn has a 20-minute bound.
-The fixed turn command includes `--trust --force --workspace`, the existing chat's
-`--resume`, stream JSON, partial output, `--model auto`, and disabled auto-update.
-An option terminator (`--`) keeps every prompt, including leading hyphens, as data.
-Cursor's sandbox default is unchanged. The native Cursor TUI is separate; open
+Stop on Web and phone (`send.interrupt`) sends Ctrl-C to a Cursor seat; other
+providers still get Escape, which the Cursor REPL would read as the start of a
+paste. The provider comes from the live session registry, or from the stored
+row while boot adoption is still rebuilding the registry. Ctrl-C ends the
+running child's process group (TERM, then KILL after five seconds), records one
+interruption notice, and continues queued turns in order. Ctrl-C at idle keeps
+the seat open. `/exit` and EOF stop the child and close the REPL; other
+slash-prefixed text is an ordinary prompt. Each turn has a 20-minute bound. The
+fixed turn command includes `--trust --force --workspace`, the chat's
+`--resume`, stream JSON, partial output, the launch model, and disabled
+auto-update. An option terminator (`--`) keeps every prompt, including leading
+hyphens, as data. The native Cursor TUI is separate; open
 `agent --resume=<chat_id>` outside the seat if needed.
+
+## Turn refusals
+
+A turn that Cursor refuses for plan or allowance (its `ActionRequiredError`
+class) shows exactly one notice: `Cursor refused this turn. The plan does not
+cover it or its allowance is used up.` The class is matched across split reads
+of Cursor's error output, and an accompanying error `result` record adds no
+second notice. Any other failed turn shows `Cursor turn failed`. Cursor's own
+error text is never copied. The next turn works.
+
+## Resume
+
+```sh
+agent-orch spawn --provider cursor --resume <session id> --top-level
+```
+
+`<session id>` is the seat's current native session id as `agent-orch inspect`
+shows it. Resume reopens the closed seat on its original stream and the same
+Cursor chat; the stored launch binding supplies the chat id and folder, and no
+new chat is created. The reopened seat gets a new session id and transcript,
+which replace the stored ones, so an older id of the same stream is no longer
+accepted. The model is `--model` when given, else the stored one, else `auto`.
+Admission checks run as for a fresh start. The spawn key includes the resume
+id, so two different resumes never share a key and a retry of the same one
+returns the same seat while it is open. At most one live pane runs a given chat.
+Resume refusals, on the command line:
+
+| Code | Sentence |
+|---|---|
+| `cursor_resume_not_found` | No closed Cursor chat with that id is known here. (Unknown id, older id, or a missing or unreadable stored binding.) |
+| `cursor_resume_still_open` | That Cursor chat is still open. Close it before resuming. |
+| `cursor_resume_cwd_mismatch` | A resumed Cursor chat keeps its original folder. Leave the folder option out. |
 
 ## Identity and ingest
 
-Admission creates a native chat UUID before launching the pane. A different
-Pentacle session UUID names the transcript. The launch records both identities,
-the canonical seat cwd, the Python executable, the shipped REPL script and the
-exact transcript path. The REPL exclusively creates
-`<seat cwd>/.cursor/sessions/<session UUID>.jsonl`, mode 0600, writes its identity
-header first, and fsyncs every appended JSON line. It never rewrites a file.
-Ingest requires the recorded Python/REPL pair at the pane PID, the expected
-header session/chat UUIDs, and the exact launch-bound regular file owned by the
-daemon user with mode 0600 and no symlink component below the seat cwd. The seat
-cwd may differ from the machine's default cwd.
+Admission creates a native chat UUID before launching the pane (a resume reuses
+the stored one). A different Pentacle session UUID names the transcript. The
+launch records both identities, the canonical seat folder, the model, the
+Python executable, the shipped REPL script and the exact transcript path. The
+REPL exclusively creates `<seat cwd>/.cursor/sessions/<session UUID>.jsonl`,
+mode 0600, writes its identity header and the plan record first, and fsyncs
+every appended JSON line. It never rewrites a file. Ingest requires the
+recorded Python/REPL pair at the pane PID, the expected header session/chat
+UUIDs, and the exact launch-bound regular file owned by the daemon user with
+mode 0600 and no symlink component below the seat folder.
 
-Every turn resumes the pre-created chat. An unexpected `system/init.session_id`
+Every turn resumes the bound chat. An unexpected `system/init.session_id`
 produces one identity-mismatch notice, stops the child, and refuses further
 prompts; close the seat rather than rebinding its chat.
 
 The normalizer emits user text, each assistant model flush, the final assistant
-segment unless it repeats the last flush, tool calls/results and bounded notices.
-Token deltas render in the pane; thinking records remain transcript-only.
-Tool inputs contain bounded paths/commands; tool results contain at most 20 lines
-of summary. Event identities use the session UUID and absolute source line
-number, allowing restart replay without duplicate events. Unknown or malformed
-records are skipped. Plan refusal uses a bounded class notice and never copies
-provider stderr into telemetry. Result usage stays in the raw transcript;
-Cursor usage accounting is not implemented.
+segment unless it repeats the last flush, tool calls/results (linked by call id)
+and bounded notices. Token deltas render in the pane; thinking records remain
+transcript-only. Event identities use the session UUID and absolute source line
+number, so a daemon restart replays without duplicate events, usage or notices,
+and the seat stays live under the same identity. Usage is described in
+[per-stream token accounting](usage_accounting.md).
 
 ## Verification
 
-`tests/test_cursor_provider.py` uses fake executables and real owned tmux panes
-for framing, queued receipts, interrupts, child cleanup, identity and ingest
-replay. Its sanitized `cursor_auto.ndjson` and `cursor_tool.ndjson` fixtures retain
-the observed stream shapes. No model requests are needed for these tests.
-Real acceptance uses an explicitly budgeted sequence: first-turn continuity,
-read-tool events, a multiline interrupted turn and recovery, at most four prompts.
-Stop immediately on plan or quota errors. Google sign-in and the complete copied
-release's updater isolation are separate deployment readbacks, never inferred
-from source tests.
+`services/chat-stream-v2/tests/fixtures/cursor_stub_agent.py` is the one fake
+Cursor command line used by the tests and the phone proof. It answers
+`--version`, `status`, `about` and `create-chat` (a new id each time) and replays
+the recorded `cursor_auto.ndjson` and `cursor_tool.ndjson` streams with the chat
+id and prompt substituted. A prompt marker picks the turn: `[stub:tool]`,
+`[stub:slow]`, `[stub:plan]`, `[stub:plan-result]`, `[stub:error]`,
+`[stub:mismatch]`; any other prompt gets `OK <last word>`. Its state file and
+call log are in `$CURSOR_STUB_DIR`, else `<invoked path>.d`; copy the stub to its
+own folder, because admission resolves symlinks. Point a dev daemon at the copy
+with `--cursor-agent-bin` and `--cursor-version`.
+
+`tests/test_cursor_provider.py` and `tests/test_cursor_provider_service.py` cover
+framing, receipts, interrupts, admission, refusals, plan and usage.
+`tests/test_cursor_daemon_journey.py` runs a real dev daemon, real tmux and the
+stub: turns, tool use, Stop with a queued message, both refusal shapes, usage
+through `agent-orch inspect`, a daemon restart, and resume through
+`agent-orch`. No model requests are needed for these tests.
+
+Live acceptance on a free plan is a few tiny prompts: start (no prompt), one
+reply, a restart, close and resume with one prompt, and one phone start. Stop
+on the first plan or allowance refusal.
