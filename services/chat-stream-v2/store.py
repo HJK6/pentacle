@@ -10694,6 +10694,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         exclude_sidechain: bool = False,
         recorded_before: float | None = None,
         operator_only: bool = False,
+        operator_after: float | None = None,
     ) -> int:
         """Count matching normalized events without crossing lifecycle bounds.
 
@@ -10704,6 +10705,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         provider and sidechain filters are applied to the normalized JSON.
         When ``recorded_before`` is supplied, only rows durably recorded at or
         before that wall-clock cutoff are considered.
+        For operator-only counts, ``operator_after`` bounds the normalized
+        human turn timestamp, so replayed older input cannot rearm a reminder.
         When ``minimum`` is supplied, stop after reaching that threshold while
         iterating the cursor rather than materializing the complete tail.
         """
@@ -10754,7 +10757,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         continue
                 if operator_only:
                     from sessions import operator_user_epoch
-                    if operator_user_epoch(event, lifecycle) is None:
+                    epoch = operator_user_epoch(event, lifecycle)
+                    if epoch is None or (operator_after is not None and epoch <= operator_after):
                         continue
                 count += 1
                 if threshold is not None and count >= threshold:

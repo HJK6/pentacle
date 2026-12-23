@@ -12,7 +12,7 @@ import time
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
 import prockill
@@ -1425,7 +1425,10 @@ class Sessions:
 
         sid = f"{host}:{session_name}"
         current = (self._inv.get(sid) or {}).get("status_card")
-        card = apply_status_card_update(current if isinstance(current, dict) else None, fields, now_iso=iso_now())
+        # The reminder grace compares normalized turns with this durable write.
+        # Keep subsecond precision so a turn before the write cannot rearm it.
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        card = apply_status_card_update(current if isinstance(current, dict) else None, fields, now_iso=now_iso)
         row = await self.store.update_session(host, session_name, status_card=card)
         if row is None:
             # The card contract promises restart survival; never ack a write

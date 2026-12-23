@@ -1528,6 +1528,8 @@ class AwaiterResolutionJob:
 # two admitted current-generation operator USER turns. Trusted local mirror or
 # remote capture must prove an idle, visible, live top-level session. Only USER
 # engagement rearms reminders; tool/assistant/reminder feedback cannot do so.
+# Status reminders count those turns after the most recent card write or
+# reminder, while title reminders keep the session-lifetime grace.
 
 NUDGE_KIND_TITLE = "title"
 NUDGE_KIND_CARD = "status_card"
@@ -1867,7 +1869,7 @@ class NudgeJob:
                 return False
         return True
 
-    async def _passes_user_turn_grace(self, row: dict[str, Any]) -> bool:
+    async def _passes_user_turn_grace(self, row: dict[str, Any], *, after: float | None = None) -> bool:
         """Both providers get two admitted operator turns before a reminder."""
         stream_id = str(row.get("stream_id") or "")
         session_created_at = str(row.get("created_at") or "").strip()
@@ -1883,6 +1885,7 @@ class NudgeJob:
             provider=str(row.get("provider") or ""),
             exclude_sidechain=True,
             operator_only=True,
+            operator_after=after,
         )
         return count >= NUDGE_MIN_USER_EVENTS
 
@@ -2388,7 +2391,17 @@ class NudgeJob:
             card_state = states.get((sid, NUDGE_KIND_CARD))
             if self._needs_card(row, now=now) and self._status_engaged(row, card_state, now=now):
                 if not self._within_cooldown(row, NUDGE_KIND_CARD, card_state, now=now):
-                    due.append(NUDGE_KIND_CARD)
+                    # A status update or reminder starts its own two-turn grace.
+                    # The session-lifetime check above still governs title nudges.
+                    card_updated = _nudge_epoch(self._card_basis(row))
+                    if card_updated is not None and card_updated.is_integer():
+                        # Older card writes recorded only whole seconds. Turns
+                        # inside that second cannot prove which side they land on.
+                        card_updated = math.nextafter(card_updated + 1, -math.inf)
+                    last_nudge = _finite_epoch(card_state.get("last_nudged_at")) if card_state else None
+                    after = max((stamp for stamp in (card_updated, last_nudge) if stamp is not None), default=None)
+                    if after is None or await self._passes_user_turn_grace(row, after=after):
+                        due.append(NUDGE_KIND_CARD)
             if due:
                 candidates.append((sid, tuple(due), row))
 
