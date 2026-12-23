@@ -15,6 +15,8 @@
 // The clipboard is the one that matters: routing it over the socket would read
 // the SERVER's clipboard, not the viewer's.
 
+const { createSessionListDecoder } = require('../main/session_list_changes');
+
 const RECONNECT_MIN_MS = 250;
 const RECONNECT_MAX_MS = 5000;
 const THREAD_RPC_TIMEOUT_MS = 12000;
@@ -75,7 +77,7 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
 
   function connect() {
     if (closed) return;
-    const current = new WebSocket(url);
+    const current = new WebSocket(url), decodeSessionList = createSessionListDecoder();
     socket = current;
     epoch += 1;
     current.addEventListener('open', () => {
@@ -97,6 +99,12 @@ function createTransport({ url, logger = console, setTimer = setTimeout, clearTi
       if (socket !== current || closed) return;
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
+      if (message && message.event === 'chat-stream:frame') {
+        const frame = decodeSessionList(message.args?.[0]);
+        // A change without its base cannot be repaired; a new socket starts with a complete list.
+        if (frame === null) { current.close(); return; }
+        message.args = [frame, ...(message.args || []).slice(1)];
+      }
       if (message && message.event) {
         const handler = listeners.get(message.event);
         if (handler) {
@@ -551,7 +559,7 @@ function installWebCc({
   const config = window.__PENTACLE_CONFIG__;
   if (!config) throw new Error('window.__PENTACLE_CONFIG__ is missing — the page was not served by the Pentacle web host');
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const transport = createTransport({ url: `${scheme}//${location.host}/cc`, logger });
+  const transport = createTransport({ url: `${scheme}//${location.host}/cc?lists=changes`, logger });
   const chatPopoutContext = browserPopouts && chatPopoutContextFromSearch(location.search);
   const assetPopoutContext = browserPopouts?.parseAssetContext(location.search);
   const popouts = browserPopouts?.createBrowserPopouts({ win: window, location, chatPopoutContext,

@@ -707,7 +707,8 @@ async function main(argv = process.argv.slice(2), snapshot) {
   wss.on('connection', (socket, req) => {
     const viewer = viewers.viewerFor(req, auth);
     upgradedViewers.set(socket, viewer);
-    const sender = bridge.addSocket(socket, { micStartAllowed: micStartSameOrigin(req) });
+    const sender = bridge.addSocket(socket, { micStartAllowed: micStartSameOrigin(req),
+      sessionListChanges: new URL(req.url, 'http://localhost').searchParams.get('lists') === 'changes' });
     if (viewer) senderViewers.set(sender, viewer);
     socket.on('message', (raw) => { bridge.handleMessage(socket, raw.toString()); });
     socket.on('close', () => { threadRpc.invalidate(sender); threadScope.invalidate(sender); bridge.removeSocket(socket); });

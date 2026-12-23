@@ -22,6 +22,7 @@
 
 const { isCurrentCommandTimeout } = require('../main/command_timeout');
 const { WEB_LOCAL, WEB_UNSUPPORTED } = require('../main/cc_handlers');
+const { createSessionListEncoder } = require('../main/session_list_changes');
 
 function errorPayload(id, code, message) {
   return { id, ok: false, error: { code, message } };
@@ -39,6 +40,7 @@ function publicSessionUsageFrame(frame) {
 function createWsBridge({ table, logger = console, authorizeScopedResponse, authorizeThreadOrigins } = {}) {
   const connections = new Map();
   const authorizedSenders = new WeakSet();
+  const encodeSessionList = createSessionListEncoder();
   let nextSenderId = 1;
 
   function rawSend(socket, payload) {
@@ -76,10 +78,10 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
   const bridge = {
     connections,
 
-    addSocket(socket, { micStartAllowed = false } = {}) {
+    addSocket(socket, { micStartAllowed = false, sessionListChanges = false } = {}) {
       const sender = createSender(socket);
       authorizedSenders.add(sender);
-      connections.set(socket, { sender, event: { sender }, micStartAllowed });
+      connections.set(socket, { sender, event: { sender }, micStartAllowed, sessionListChanges, listVersion: null });
       return sender;
     },
 
@@ -181,7 +183,15 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
     broadcast(event, ...args) {
       const outward = event === 'chat-stream:frame' && ['snapshot', 'session.inventory'].includes(args[0]?.type)
         ? [publicSessionUsageFrame(args[0]), ...args.slice(1)] : args;
+      const list = event === 'chat-stream:frame' && args[0]?.type === 'session.inventory'
+        && [...connections.values()].some(connection => connection.sessionListChanges) ? encodeSessionList(outward[0]) : null;
       for (const [socket, connection] of connections) {
+        if (list && connection.sessionListChanges) {
+          const known = list.base !== null && connection.listVersion === list.base;
+          connection.listVersion = list.version;
+          rawSend(socket, { event, args: [known ? list.changes : list.full] });
+          continue;
+        }
         if (event === 'chat-stream:frame' && args[0]?.type === 'assistant.thread_origins.changed') {
           const current = authorizeThreadOrigins?.(connection.event);
           if (typeof current !== 'function' || current() !== true) continue;
