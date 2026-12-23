@@ -504,6 +504,12 @@ os.execv({real_git!r},[{real_git!r},*args])
             actual = {item["id"]: item["status"] for item in value["checks"]}
             cases.append({"fault": name, "expected": want, "actual": actual})
             atomic_json(self.evidence / "fault-status-table.json", cases)
+            if actual.get("deps.node") != want.get("deps.node"):
+                # Package names only: the npm error lines that explain the dependency verdict.
+                listing = subprocess.run(["npm", "ls", "--all", "--json"], cwd=self.checkout, env=env or self.env,
+                                         capture_output=True, text=True, timeout=300)
+                (self.evidence / "deps-node-diagnosis.log").write_text(
+                    f"returncode {listing.returncode}\n" + "\n".join(line for line in listing.stderr.splitlines() if line.startswith("npm error"))[:20000])
             assert actual == want, name + ": " + str({key: (want.get(key), actual.get(key)) for key in want.keys() | actual.keys() if want.get(key) != actual.get(key)})
             return value
 
