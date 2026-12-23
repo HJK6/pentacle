@@ -67,9 +67,9 @@ async function openList(ctx, count) {
   await wait(ctx, `document.querySelectorAll('.questions-face .nq-row').length === ${count}`, `question list with ${count} entries`);
 }
 
-// The seat's Lanes face keeps its place while Questions shows; the Lanes button returns to it.
+// The seat's Lanes face keeps its place while Questions shows; the Atlas button returns to it.
 async function backToLanes(ctx) {
-  await ctx.session.click('[aria-label="Lanes"]');
+  await ctx.session.click('[aria-label="Atlas"]');
   await wait(ctx, "!document.querySelector('.lanes-face').hidden && !document.querySelector('.lanes-card').hidden", 'the Lanes face returns');
 }
 
@@ -204,7 +204,7 @@ async function nextLanesRootRun(ctx, ownedIds, hooks) {
     cardWidth:document.querySelector('.lanes-card')?.getBoundingClientRect().width||0})`);
   check(ctx, 'seven icon rail controls and desktop lanes default', rail.lanesVisible
     && rail.labels[0] === rail.assistantName
-    && rail.labels[1] === 'Lanes' && rail.labels[2] === 'Dashboards' && rail.labels[3] === 'Threads'
+    && rail.labels[1] === 'Threads' && rail.labels[2] === 'Atlas' && rail.labels[3] === 'Dashboards'
     && rail.labels[4]?.startsWith('Questions')
     && rail.labels[5] === 'Limits and machines' && rail.labels[6] === 'Settings'
     && rail.labels.length === 7 && !rail.cardTitle && !rail.fullScreen, rail);
@@ -844,7 +844,7 @@ async function nextQuestionAnswerRun(ctx, ownedIds, hooks) {
   await backToLanes(ctx);
   await ctx.session.click('.next-lanes-close');
   await wait(ctx, `document.querySelector('.lanes-card')?.hidden === true`, 'lanes card closes with the typed answer draft');
-  await ctx.session.click('[aria-label="Lanes"]');
+  await ctx.session.click('[aria-label="Atlas"]');
   await wait(ctx, `document.querySelector('.lanes-card')?.hidden === false`, 'lanes card reopens after preserving the typed draft');
   await ctx.session.click(rowSelector(lane.inventory.lane_id));
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane'`, 'answer lane reopens');
@@ -1138,7 +1138,7 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
     width: 654, height: 573, deviceScaleFactor: 1, mobile: false,
   });
   if (await ctx.session.eval("document.querySelector('.lanes-card').hidden")) {
-    await ctx.session.click('.rail [aria-label="Lanes"]');
+    await ctx.session.click('.rail [aria-label="Atlas"]');
   }
   await ctx.session.eval(`(() => {
     const trace = window.__stopLayoutTrace = {intendedTarget: null, pointers: [], clicks: [], fullReads: []};

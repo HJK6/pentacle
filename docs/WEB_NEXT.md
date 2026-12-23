@@ -209,7 +209,7 @@ tight the picture is in front and the chat waits behind it. The full-screen
 control is available only at 600 CSS pixels and above; Escape leaves full
 screen. Lanes retain their own state.
 
-The Lanes seat has two faces, Lanes and Questions. The question mark opens it on Questions and the Lanes button opens it on Lanes; each replaces the other in place, and pressing the button of the face that is showing closes the seat. Each face keeps its place while the other shows or the seat is closed. The seat takes no extra width and the layout module has no extra seat. After a reload the seat shows Lanes.
+The Lanes seat has two faces, Lanes and Questions. The question mark opens it on Questions and the Atlas button opens it on Lanes; each replaces the other in place, and pressing the button of the face that is showing closes the seat. Each face keeps its place while the other shows or the seat is closed. The seat takes no extra width and the layout module has no extra seat. After a reload the seat shows Lanes.
 
 Ordinary images use the existing attachment read and stay separate from typed
 Design previews, which take over the same slot. Ordinary Markdown links,

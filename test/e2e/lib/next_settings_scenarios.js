@@ -95,7 +95,7 @@ async function split(ctx,wide,narrow) {
 async function width(ctx) {
   const {session:s}=ctx;
   await withNext(ctx,1440,async () => {
-    if (await s.eval("!document.querySelector('[data-pane=lanes]').hidden")) await s.click('button[aria-label=Lanes]');
+    if (await s.eval("!document.querySelector('[data-pane=lanes]').hidden")) await s.click('button[aria-label=Atlas]');
     await openChat(ctx);
     await s.eval(`(() => {
       const store=window.PentacleChatStore;

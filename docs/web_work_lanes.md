@@ -38,7 +38,7 @@ The Lanes card at `/` draws the same view as the phone's lanes screen, from the 
 
 ## Opening a lane
 
-Open **Lanes**, choose a project if needed, then choose a lane. Select
+Open **Atlas**, choose a project if needed, then choose a lane. Select
 a goal to inspect its work items. The daemon can also group goals in
 [slices](../services/chat-stream-v2/docs/work-lanes.md#lane-slices).
 Use **Questions** for pending decisions.
