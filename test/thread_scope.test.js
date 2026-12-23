@@ -152,3 +152,39 @@ test('a bridge with no thread authority never forwards or returns association me
   assert.notEqual(calls[0].includeThreadOrigins,true);
   assert.deepEqual(socket.frames[0].result,{ok:true});
 });
+
+test('private origin read must be denied to the nonoperator Web sender, while ordinary history remains available', async t => {
+  const { createCcHandlers, createCollector } = require('../main/cc_handlers');
+  const client = require('../main/chat_stream_client');
+  const frame = require('./fixtures/assistant-thread-origin-wire.json')[6];
+  const before = { sessions: client._sessions, events: client._events, send: client.sendCommand, forward: client._forwardFrame };
+  const sent = [];
+  client._sessions = [{ stream_id: frame.stream_id, session_kind:'assistant_composite', session_generation:frame.session_generation }];
+  client.sendCommand = async payload => { sent.push(payload); return structuredClone(frame); };
+  client._forwardFrame = () => {};
+  t.after(() => { client._sessions = before.sessions; client._events = before.events; client.sendCommand = before.send; client._forwardFrame = before.forward; });
+  const collector = createCollector();
+  createCcHandlers({CONFIG:{chatStream:{}},chatStreamClient:client,harness:true}).register(collector);
+  const viewers = new WeakMap();
+  let authority;
+  const bridge = createWsBridge({table:collector.table,authorizeScopedResponse:(sender,method,args,result)=>authority.isCurrent(sender,method==='thread-scope:get'?result?.namespace:args[0]),
+    authorizeThreadOrigins(event){const scope=authority.get(event);return scope?.namespace?()=>authority.isCurrent(event.sender,scope.namespace):null;}});
+  authority = createThreadScopeAuthority({identityAuth:true,viewerForSender:s=>viewers.get(s),isOperator:v=>v==='operator',isAuthorizedSender:s=>bridge.isAuthorizedSender(s),readScope:()=> 'a'.repeat(64)});
+  collector.handle('thread-scope:get',authority.get);
+  const socket = () => ({frames:[],send(input){this.frames.push(JSON.parse(input));}});
+  const operator=socket(), visitor=socket();
+  viewers.set(bridge.addSocket(operator),'operator');
+  viewers.set(bridge.addSocket(visitor),'visitor');
+  const request=async (sock,method,args=[])=>{await bridge.handleMessage(sock,JSON.stringify({id:1,method,args}));return sock.frames.at(-1);};
+  assert.equal((await request(visitor,'thread-scope:get')).result,null);
+  assert.equal((await request(operator,'thread-scope:get')).result.namespace,'a'.repeat(64));
+  const args={streamId:frame.stream_id,includeThreadOrigins:true};
+  const allowed=await request(operator,'chat-stream:request-stream-events',[args]);
+  assert.ok(allowed.result.originEvents.some(e=>e.raw.thread_origin),'positive control');
+  const plain=await request(visitor,'chat-stream:request-stream-events',[{streamId:frame.stream_id}]);
+  assert.equal(plain.result.ok,true);
+  assert.equal(plain.result.originEvents,undefined);
+  const forbidden=await request(visitor,'chat-stream:request-stream-events',[args]);
+  assert.notEqual(sent.at(-1).include_thread_origins,true);
+  assert.equal(forbidden.result?.originEvents,undefined,'nonoperator cannot receive private origin evidence');
+});

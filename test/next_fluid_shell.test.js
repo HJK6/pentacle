@@ -2818,7 +2818,7 @@ for (const heldReader of [false,true]) test(heldReader ? 'QA held reader revocat
   assert.equal(s.$('[data-pane=assistant] .thread-inner').dataset.rendered.includes('Music composer'),false);
 });
 
-test('Assistant saved-thread reply preserves its draft through Cancel and writes once using the existing scoped editor', async t => {
+for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed saved input keeps its unknown delivery row across Cancel and reopen' : 'Assistant saved-thread reply preserves its draft through Cancel and writes once using the existing scoped editor', async t => {
   const wire = threadWire, id = wire.show.thread_id, scope = {namespace:'a'.repeat(64),connectionGeneration:'1'};
   const stream = 'fixture:assistant', answer = { id:'assistant-answer', messageId:'publication:synthetic', daemonSeq:12,
     timestamp:'2026-12-23T07:00:00Z', kind:'ASSIST_TEXT', text:'Answer for this thread', displayRule:'bubble:assistant',
@@ -2843,8 +2843,9 @@ test('Assistant saved-thread reply preserves its draft through Cancel and writes
         return mode==='refresh' ? {...shown,append_protocol:undefined,read_reply_route:{kind:'record'}} : shown;
       },
       threadTimeline:async()=>wire.timeline,
-      threadPending:async(_,requested,requestId)=>({type:'thread_ledger.thread.pending.v2.ok',thread_id:requested,request_id:requestId,records:[],next_key:null}),
-      threadAppend:async(_,payload)=>{writes.push(payload);return{type:'thread_ledger.thread.append.v2.ok',thread_id:payload.thread_id,request_id:payload.request_id,state:'saved',dispatch_id:'fixture-dispatch'};},
+      threadPending:async(_,requested,requestId)=>({type:'thread_ledger.thread.pending.v2.ok',thread_id:requested,request_id:requestId,pending:[],next_key:null}),
+      threadStatusV2:async(_,requested,original,requestId)=>({type:'thread_ledger.thread.append.status.v2.ok',thread_id:requested,request_id:requestId,original_request_id:original,state:'unknown'}),
+      threadAppend:async(_,payload)=>{writes.push(payload);if(unknownDelivery)throw new Error('synthetic receipt lost');return{type:'thread_ledger.thread.append.v2.ok',thread_id:payload.thread_id,request_id:payload.request_id,state:'saved',dispatch_id:'fixture-dispatch'};},
       requestStreamEvents:async args=>({ok:true,complete:true,stream_id:args.streamId,received:1,exhausted:true,originEvents:authorized?[answer]:[]}),
     });
   });
@@ -2865,6 +2866,21 @@ test('Assistant saved-thread reply preserves its draft through Cancel and writes
   assert.equal(writes.length,1);assert.equal(writes[0].thread_id,id);assert.equal(writes[0].input,'Saved thread draft');
   assert.equal(writes[0].type,'thread_ledger.thread.append.v2');
   assert.equal(s.calls.some(([action])=>action==='send'),false);
+  if (unknownDelivery) {
+    const row = await eventually(()=>s.$('.assistant-thread-delivery .slot-chat-row[data-thread-request-id]'));
+    assert.equal(row.dataset.threadRequestId,writes[0].request_id);
+    assert.match(row.textContent,/Saved thread draft/);
+    assert.ok(row.querySelector('.slot-chat-send-status.is-sending'));
+    assert.equal(row.querySelector('.slot-chat-send-retry'),null,'unknown receipt is not a retry grant');
+    s.$('[aria-label="Cancel thread reply"]').click();
+    assert.equal(s.$('.assistant-thread-delivery'),null);
+    s.$('[data-assistant-thread-reply]').click();
+    const restored=await eventually(()=>s.$('.assistant-thread-delivery .slot-chat-row[data-thread-request-id]'));
+    assert.equal(restored.dataset.threadRequestId,writes[0].request_id);
+    assert.ok(restored.querySelector('.slot-chat-send-status.is-sending'));
+    assert.equal(writes.length,1,'reopen cannot resend a previous unknown input');
+    return;
+  }
   await eventually(()=>!second.value);
   second.value='Keep after denial';second.dispatchEvent(new s.window.Event('input',{bubbles:true}));
   for(let i=0;i<10;i++)await flush();

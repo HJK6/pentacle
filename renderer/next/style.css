@@ -1177,3 +1177,5 @@ html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-
 .assistant-thread-address-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--dim); font-size: 12.5px; }
 .assistant-thread-source-back { color: var(--dim); font: inherit; }
 .assistant-thread-address-error{color:var(--amber);font-size:12.5px;padding:4px 8px}
+
+.assistant-thread-delivery:not([hidden]){display:flex;flex-direction:column;gap:22px;padding-bottom:14px}
