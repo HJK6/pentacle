@@ -505,6 +505,7 @@ RECENT_LIMIT = int(os.environ.get("PENTACLE_RECENT_LIMIT", "500"))
 # This is deliberately not environment-overridable: it is an implementation
 # bound, not an operational knob.
 STREAM_EVENTS_PAGE_MAX = 8
+MOBILE_OLDER_PAGES_PER_MINUTE = 6  # Zero disables the temporary mobile walk limit.
 # Mobile and desktop clients accept websocket messages below 1 MiB. Each
 # resumable frame is assembled to this fixed wire budget; unlike the retired
 # whole-reply cap, no oversized history is fetched and then trimmed.
@@ -687,6 +688,7 @@ def _assemble_event_frames(
     stream_id: str,
     force_chunks: bool,
     session_generation: str | None = None,
+    complete: bool = True,
 ) -> list[_EncodedFrame]:
     """Encode one bounded page in one pass and return wire-ready frames.
 
@@ -701,7 +703,7 @@ def _assemble_event_frames(
         frame_type=direct_type,
         request_id=request_id,
         stream_id=stream_id,
-        complete=True,
+        complete=complete,
         session_generation=session_generation,
     )
     direct_size = len(direct_prefix) + len(direct_suffix)
@@ -958,6 +960,7 @@ class Server:
         self._client_opened_by_host_ids: dict[Any, frozenset[str] | None] = {}
         self._client_exclude_event_types: dict[Any, frozenset[str]] = {}
         self._client_events_mode: dict[Any, str] = {}
+        self._mobile_older_pages: dict[Any, dict[str, list[float]]] = {}
         self._client_snapshot_requested: dict[Any, bool] = {}
         self._client_assistant_composite_v1: dict[Any, bool] = {}
         self._client_work_lanes_v1: dict[Any, bool] = {}
@@ -2294,6 +2297,7 @@ class Server:
         self._client_opened_by_host_ids.pop(websocket, None)
         self._client_exclude_event_types.pop(websocket, None)
         self._client_events_mode.pop(websocket, None)
+        self._mobile_older_pages.pop(websocket, None)
         self._client_snapshot_requested.pop(websocket, None)
         self._client_assistant_composite_v1.pop(websocket, None)
         self._client_work_lanes_v1.pop(websocket, None)
@@ -6529,13 +6533,33 @@ class Server:
         if requested_chunk_limit:
             page_size = min(page_size, requested_chunk_limit)
 
-        connection = self._connection_diagnostics.get(msg.get("_client_websocket"))
+        websocket = msg.get("_client_websocket")
+        connection = self._connection_diagnostics.get(websocket)
         origin_auth = None
         if msg.get("include_thread_origins") is True and admit_operator and not recovered_history:
             origin_auth = dict(auth, current_operator=admit_operator())
+        request_id = msg.get("request_id")
+        complete = True
+        trust = self._connection_trust.get(websocket)
+        if (trust is not None and trust.client_kind == "pentacle-mobile"
+                and before_daemon_seq is not None and effective_limit > 0 and MOBILE_OLDER_PAGES_PER_MINUTE > 0):
+            pages = self._mobile_older_pages.setdefault(websocket, {})
+            now = _monotonic()
+            recent = [t for t in pages.get(stream_id, ()) if t > now - 60]
+            if len(recent) >= MOBILE_OLDER_PAGES_PER_MINUTE:
+                # A short success stops ordinary paging. Origin refreshes keep
+                # walking even on an empty page unless explicitly incomplete.
+                effective_limit = 0
+                complete = not (isinstance(request_id, str) and request_id.startswith("assistant-origins-"))
+                log.info("mobile_history_walk_limited conn_id=%s origin_refresh=%s",
+                         connection.conn_id if connection else None, not complete)
+            else:
+                recent.append(now)
+                pages[stream_id] = recent
         return self._stream_request_stream_events(
             stream_id=stream_id,
-            request_id=msg.get("request_id"),
+            request_id=request_id,
+            complete=complete,
             limit=effective_limit,
             before_daemon_seq=before_daemon_seq,
             page_size=page_size,
@@ -6574,6 +6598,7 @@ class Server:
         generation: str | None = None,
         client_kind: str = "unknown",
         origin_auth: dict[str, Any] | None = None,
+        complete: bool = True,
     ) -> Any:
         """Walk a bounded cursor page at a time, yielding wire-ready frames."""
         remaining = limit
@@ -6610,7 +6635,7 @@ class Server:
             started = _monotonic()
             try:
                 return await asyncio.to_thread(_assemble_event_frames, page, request_id=request_id,
-                                               stream_id=stream_id, force_chunks=force_chunks,
+                                               stream_id=stream_id, force_chunks=force_chunks, complete=complete,
                                                session_generation=lifecycle[1] if lifecycle else None)
             finally:
                 frame_s += _monotonic() - started
