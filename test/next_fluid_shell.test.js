@@ -2958,6 +2958,8 @@ function catalogLinkShell(t, { items = [], thread = null } = {}) {
       for (let i = 0; i < 5; i++) await flush();
       assert.equal(s.window.document.querySelector('.dashboard-choice'), null, 'the Dashboards menu was never opened');
     },
+    // A change the page hears no frame for, as while the Web host is away.
+    away(next) { catalog = next && { boards: next }; },
     links: () => [...s.window.document.querySelectorAll('[data-pane=assistant] [data-next-dashboard-link]')],
     pressed: () => [...s.window.document.querySelectorAll('[data-pane=assistant] [data-next-dashboard-link][aria-pressed=true]')].map(link => link.dataset.nextDashboardLink) };
 }
@@ -3013,6 +3015,23 @@ test('catalog board links in the chat draw once the catalog arrives and follow, 
   await s.publish(null);
   assert.equal(s.links().length, 0, 'a removed catalog turns every link back into an ordinary message');
   assert.match(s.$('[data-pane=assistant]').textContent, /Dashboard: fixture-other/);
+});
+
+test('a Web host reconnect reads the catalog again, though no frame comes with it', async t => {
+  let reconnect;
+  const s = catalogLinkShell(t, { items: [linkItem('l1', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' })],
+    thread: window => { window.cc.onReconnect = fn => { reconnect = fn; }; } });
+  await s.publish([s.boards.adapter]);
+  assert.equal(s.links().length, 1);
+  s.away([]);
+  reconnect({ epoch: 2 });
+  for (let i = 0; i < 5; i++) await flush();
+  assert.equal(s.links().length, 0, 'a board that left the catalog while the host was away is an ordinary message');
+  s.away([{ ...s.boards.adapter, name: 'Fixture Renamed' }]);
+  reconnect({ epoch: 3 });
+  for (let i = 0; i < 5; i++) await flush();
+  assert.match(s.links()[0]?.textContent || '', /Fixture Renamed/, 'and one that came back draws with its new name');
+  assert.equal(s.window.document.querySelector('.dashboard-choice'), null, 'the Dashboards menu was never opened');
 });
 
 test('at phone width a catalog link opens its board full screen and closing returns to the chat', async t => {
