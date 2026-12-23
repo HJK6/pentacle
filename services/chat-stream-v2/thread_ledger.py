@@ -369,7 +369,7 @@ def _read_full_text(conn, row, identity, public_operator):
         elif row["entry_kind"] == "publication" and kind == "publication":
             text = tags.publication_text(conn, stream, key)
         elif public_operator and kind in {"direct_message", "direct_reply"}:
-            text = thread_public_append.timeline_body(conn, identity, public_operator, row)
+            text = thread_public_append.timeline_body(conn, identity, row)
             if text is None:
                 return
         else:

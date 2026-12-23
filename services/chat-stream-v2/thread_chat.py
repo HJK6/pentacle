@@ -58,15 +58,21 @@ def _plus(conn, identity):
           AND l.lead_stream_id=c.stream_id AND l.lead_generation=c.generation""", (identity,)).fetchone()
 
 
+def session_row(conn, stream):
+    """The stream's session and whether it was read from the archive. A live row always wins."""
+    row = _seat_conn(conn, stream)
+    if row is not None or not tags.archived_event_table(conn) or not conn.execute(
+            "SELECT 1 FROM receipt_archive.sqlite_schema WHERE name='sessions'").fetchone():
+        return row, False
+    # Retention moves the closed session but leaves the generation index on the writer.
+    return conn.execute("""SELECT s.*,g.generation AS session_generation
+        FROM receipt_archive.sessions s JOIN main.v2_session_generations g USING(host,session_name)
+        WHERE g.host=? AND g.session_name=?""", stream.split(":", 1)).fetchone(), True
+
+
 def _closed(conn, chat):
     from store import DEATH_EVIDENCE
-    old = _seat_conn(conn, chat["stream_id"])
-    if old is None and tags.archived_event_table(conn) and conn.execute(
-            "SELECT 1 FROM receipt_archive.sqlite_schema WHERE name='sessions'").fetchone():
-        # Retention moves the closed session but leaves the generation index on the writer.
-        old = conn.execute("""SELECT s.*,g.generation AS session_generation
-            FROM receipt_archive.sessions s JOIN main.v2_session_generations g USING(host,session_name)
-            WHERE g.host=? AND g.session_name=?""", chat["stream_id"].split(":", 1)).fetchone()
+    old, _ = session_row(conn, chat["stream_id"])
     if (not old or old["session_generation"] != chat["generation"] or old["status"] != "closed"
             or not old["closed_at"] or old["visibility"] not in {"default", "visible"}):
         return
@@ -75,6 +81,12 @@ def _closed(conn, chat):
     if (old["presumed_dead_fired_at"] == old["closed_at"] == old["dead_open_closed_at"]
             or history and history[0] in DEATH_EVIDENCE):
         return old
+
+
+def closed_source(conn, identity):
+    """A confirmed close ends the Chat view. Its history stays readable without a successor."""
+    chat = _plus(conn, identity)
+    return bool(chat and not thread_direct.membership(conn, chat["stream_id"]) and _closed(conn, chat))
 
 
 def _live_lead(conn, parent, identity, binding):
