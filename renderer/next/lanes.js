@@ -32,6 +32,7 @@ const { createStackMotion } = require('./lanes_motion');
 const { createGoalHolds, createUpdatesVisit, drawGoalHolds, drawUpdatesList, drawUpdatesTile, markShown } = require('./lanes_updates');
 const { cardLeadGoals, finishedFacts, goalDay, goalFacts, goalHours, goalMeta, goalSegments, laneCounts, laneHours, laneSegments } = require('./lanes_values');
 const { readableItemStage, readableLaneRowStatus } = require('../../pentacle-chat-core/src/services/webLaneStatus.ts');
+const { laneSliceCount, laneSliceGroups, laneSliceStateLine } = require('../../pentacle-chat-core/src/services/laneSlices.ts');
 
 const SECTION_ORDER = [
   { kind: 'working', label: 'Working now', limit: 6 },
@@ -373,10 +374,55 @@ function goalRowModel(stop, now) {
   };
 }
 
-function laneDetailView(lane, reads, questions, now, expanded, inventory, current = true, feed = false) {
+/** The lane's slices read, or none when the reads cannot read slices. */
+function slicesRead(reads, laneId) {
+  if (!reads || typeof reads.getSlices !== 'function') return { status: 'idle', slices: null, waiting: false };
+  try { return reads.getSlices(laneId) || { status: 'idle', slices: null, waiting: false }; } catch (_) { return { status: 'idle', slices: null, waiting: false }; }
+}
+
+/** Open goals in state order without state headings, then the Parked and Finished folds, each in the road's order. */
+function goalSections(stops, now) {
+  const openStops = stops.filter(stop => stop.goalClass !== 'done' && !stop.goal.parked_at);
+  return {
+    groups: GOAL_GROUPS.map(([goalClass, name]) => ({ goalClass, name, rows: openStops.filter(stop => stop.goalClass === goalClass).map(stop => goalRowModel(stop, now)) }))
+      .filter(group => group.rows.length),
+    parkedGoals: stops.filter(stop => stop.goalClass !== 'done' && stop.goal.parked_at).map(stop => ({ ...goalRowModel(stop, now), word: `parked ${stop.goal.parked_at}` })),
+    finishedGoals: stops.filter(stop => stop.goalClass === 'done').map(stop => { const day = readableDay(stop.goal.progress_at); return { ...goalRowModel(stop, now), word: day ? `done ${day}` : 'done' }; }),
+  };
+}
+
+/** Remembered slices without the links of goals that are not among the lane's goals now. */
+function forgetDeparted(slices, stops) {
+  const present = new Set(stops.filter(stop => !stop.isDefault).map(stop => stop.goal.goal_id));
+  return { slices: slices.slices, links: new Map([...slices.links].filter(([goalId]) => present.has(goalId))) };
+}
+
+/** A slice heading and, when opened, its goals: the count is every goal in it, the state line its open goals' states. */
+function sliceModel({ slice, goals }, now) {
+  const sections = goalSections(goals, now);
+  return {
+    sliceId: slice.slice_id,
+    name: slice.name,
+    count: laneSliceCount(goals.length),
+    stateLine: laneSliceStateLine(goals.map(stop => stop.goalClass !== 'done' && stop.goal.parked_at ? 'parked' : stop.goalClass)),
+    rows: sections.groups.flatMap(group => group.rows),
+    parkedGoals: sections.parkedGoals,
+    finishedGoals: sections.finishedGoals,
+  };
+}
+
+function laneDetailView(lane, reads, questions, now, expanded, inventory, current = true, feed = false, screen = null) {
   const membersRead = readForLane(reads, lane, 'members');
   const detail = fullMembersFor(lane, reads);
   const detailHeld = !!detail.reply;
+  // Slices answered for the lane's current pair; while a new read is out, or the connection is lost until the next one, a
+  // page already drawn keeps the slices it showed.
+  // Its first draw waits for the read, at most two seconds after the detail is ready, and a drawn page never waits again.
+  const sliceRead = slicesRead(reads, lane.lane_id);
+  const drawn = !!(screen && screen.drawn);
+  const remembered = (sliceRead.status === 'loading' || sliceRead.status === 'stale') && drawn;
+  const laneSlices = sliceRead.status === 'held' ? sliceRead.slices : remembered ? screen.slices : null;
+  const slicesWait = detailHeld && !drawn && !!sliceRead.waiting;
   const membersComplete = detailHeld || previewMembersComplete(lane);
   // A goals-only reply can drive the root attention row, but the open lane view
   // waits for its members read before replacing the inventory preview.
@@ -426,19 +472,25 @@ function laneDetailView(lane, reads, questions, now, expanded, inventory, curren
   const leadIds = new Set(readableLeadGoals(input.lane, stops).map(stop => stop.goal.goal_id));
   const items = new Map(stops.map(stop => [stop, readableItemOrder(stop.members)]));
   const failed = readFailure(membersRead);
-  const openStops = stops.filter(stop => stop.goalClass !== 'done' && !stop.goal.parked_at);
+  // What the page remembers forgets the links of goals no longer on the road, so a goal that leaves and comes back while
+  // a read is out is drawn in no slice until the answer decides.
+  const shownSlices = remembered && laneSlices ? forgetDeparted(laneSlices, stops) : laneSlices;
+  const sliced = laneSliceGroups(stops, shownSlices, stop => stop.isDefault ? null : stop.goal.goal_id);
+  const loose = goalSections(sliced.loose, now);
   return {
     // As the phone's lane screen: the page waits for its members read, then shows the lead, the bar and the goals by state.
-    state: detailHeld ? 'ready' : !current ? 'waiting' : failed ? 'error' : 'loading',
+    state: detailHeld ? (slicesWait ? 'loading' : 'ready') : !current ? 'waiting' : failed ? 'error' : 'loading',
     error: failed ? readErrorText(membersRead) : null,
     leadText: lane.parked && lane.parked.reason || lane.latest_update && lane.latest_update.text || lifecycle,
     segments: laneSegments(lane),
     hours: laneHours(lane),
     countsLine: membersComplete ? laneCounts(stops) : '',
-    groups: GOAL_GROUPS.map(([goalClass, name]) => ({ goalClass, name, rows: openStops.filter(stop => stop.goalClass === goalClass).map(stop => goalRowModel(stop, now)) }))
-      .filter(group => group.rows.length),
-    parkedGoals: stops.filter(stop => stop.goalClass !== 'done' && stop.goal.parked_at).map(stop => ({ ...goalRowModel(stop, now), word: `parked ${stop.goal.parked_at}` })),
-    finishedGoals: stops.filter(stop => stop.goalClass === 'done').map(stop => { const day = readableDay(stop.goal.progress_at); return { ...goalRowModel(stop, now), word: day ? `done ${day}` : 'done' }; }),
+    // Slice headings in the order the service sent them, then the goals in no slice as today.
+    slices: sliced.groups.map(group => sliceModel(group, now)),
+    shownSlices,
+    groups: loose.groups,
+    parkedGoals: loose.parkedGoals,
+    finishedGoals: loose.finishedGoals,
     tile: feed ? { id: `updates-tile-${lane.lane_id}`, laneId: lane.lane_id, count: Number(lane.updates_new) || 0, row: lane.latest_update || null } : null,
     head: {
       kind: 'lane', title: lane.title, crumb: project ? project.title : null,
@@ -758,7 +810,7 @@ function buildHome({ inventory, lanes, questions, now, current, held, feed }) {
   };
 }
 
-function buildLanesViewModel({ inventory, reads, questions = {}, route = { level: 'all' }, now = Date.now(), expanded = new Set(), current = true, held, feed = false } = {}) {
+function buildLanesViewModel({ inventory, reads, questions = {}, route = { level: 'all' }, now = Date.now(), expanded = new Set(), current = true, held, feed = false, screen = null } = {}) {
   const lanes = inventoryLanes(inventory);
   const currentRoute = route && route.level ? route : { level: 'all' };
   if (currentRoute.level === 'updates') return updatesView(lanes, currentRoute);
@@ -767,7 +819,7 @@ function buildLanesViewModel({ inventory, reads, questions = {}, route = { level
   }
   const lane = lanes.find(item => item.lane_id === currentRoute.laneId);
   if (!lane) return buildHome({ inventory, lanes, questions, now, current, held, feed });
-  if (currentRoute.level === 'lane') return { ...laneDetailView(lane, reads, questions, now, expanded, inventory, current, feed), current };
+  if (currentRoute.level === 'lane') return { ...laneDetailView(lane, reads, questions, now, expanded, inventory, current, feed, screen), current };
   if (currentRoute.level === 'goal') return goalDetailView(lane, currentRoute, reads, questions, expanded, now, current, feed);
   if (currentRoute.level === 'spec') return specDetailView(lane, currentRoute, reads, questions, now);
   return buildHome({ inventory, lanes, questions, now, current, held, feed });
@@ -1219,6 +1271,12 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     } catch (_) { /* The controller reports failures through getRead. */ }
   }
 
+  /** A lane page's slices are asked with its detail; the reads ask nothing twice for one pair. */
+  function ensureSlices(laneId) {
+    if (!laneId || !reads || typeof reads.requestSlices !== 'function') return;
+    try { reads.requestSlices(laneId); } catch (_) { /* Without slices the page is drawn as today. */ }
+  }
+
   function requiredRead(view) {
     if (view.level === 'lane') ensureRead(view.lane, 'members');
     if (view.level === 'goal') ensureRead(view.lane, view.goalId ? 'goal' : 'members', view.goalId);
@@ -1242,6 +1300,12 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     else if (action === 'toggle-fold') {
       const key = target.dataset.foldKey;
       if (ui.folds.has(key)) ui.folds.delete(key); else ui.folds.add(key);
+      render();
+    } else if (action === 'toggle-slice') {
+      // Closing a slice closes its own folds too: opened again, both are closed.
+      const key = target.dataset.foldKey;
+      if (ui.folds.has(key)) for (const fold of [key, `${key}:parked`, `${key}:finished`]) ui.folds.delete(fold);
+      else ui.folds.add(key);
       render();
     } else if (action === 'toggle-section') {
       const key = target.dataset.sectionKey;
@@ -1312,7 +1376,10 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     const settled = settledStack(inventory, current);
     if (settled) { navigate(settled); return null; }
     const expanded = ui.expandedSections;
-    const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: nowMs(), expanded, current, held: ui.held || undefined, feed: !!currentFeed() });
+    const top = stack[stack.length - 1];
+    // The slices read starts with the lane page's detail read, before the page decides whether its first draw waits.
+    if (ui.route.level === 'lane' && current) ensureSlices(ui.route.laneId);
+    const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: nowMs(), expanded, current, held: ui.held || undefined, feed: !!currentFeed(), screen: top.laneSlices || null });
     lastHome = model.level === 'all' ? model : null;
     if (model.level === 'all') { ui.held = model.held; map.update(model.entries, ui.room || Math.min(MAP_WIDTH, root.clientWidth || (view && view.innerWidth) || MAP_WIDTH)); }
     const route = readRoute(model);
@@ -1323,7 +1390,6 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     const questionFocus = questions?.captureFocus?.();
     const kept = navigating || questionFocus ? null : focusMark();
     unmountQuestionHosts();
-    const top = stack[stack.length - 1];
     feedViews(top, model);
     if (model.level === 'updates' && top.visit && top.visit.opened) model.head.sub = `${top.visit.opened} new`;
     top.title = model.head ? model.head.title : 'All lanes';
@@ -1337,6 +1403,8 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
       goalHolds: top.holds ? parent => drawGoalHolds(doc, parent, top.holds.rows, { now: nowMs() }) : null,
     };
     currentBody = drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount, deps: pageDeps });
+    // The lane screen remembers that its page was drawn, and the slices it showed, for as long as it is on the stack.
+    if (model.level === 'lane' && model.state === 'ready' && !model.error) top.laneSlices = { drawn: true, slices: model.shownSlices };
     top.shown = onScreen() ? shownFor(model, top) : null;
     if (top.visit && onScreen()) top.visit.show();
     bodyKey = routeKey(ui.route);

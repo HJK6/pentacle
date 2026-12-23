@@ -310,11 +310,14 @@ function createCcHandlers({
       const entries = laneShows;
       const conditional = page.changedAfter !== undefined && page.changedAfter !== null;
       const conditionalRefresh = conditional && !(page.changedAfter === '' && page.eventsAfter == null && page.membersAfter == null);
+      // A slices answer may join a read in flight but is never served again once complete: a slice link can go and the
+      // lane's revision and version come back to the same pair, which the cache cannot see.
+      const slices = page.withSlices === true;
       const key = JSON.stringify([laneId, page.goalId ?? null, page.membersAfter ?? null, page.membersLimit ?? 32,
-        page.changedAfter ?? null, page.eventsAfter ?? null]);
+        page.changedAfter ?? null, page.eventsAfter ?? null, slices]);
       const previous = entries.get(key);
       if (previous?.revision === revision && previous.version === version && (previous.pending
-        || (!conditionalRefresh && revision !== null && monotonicNow() - previous.completedAt < 1800000))) {
+        || (!conditionalRefresh && !slices && revision !== null && monotonicNow() - previous.completedAt < 1800000))) {
         laneShowSummary[previous.pending ? 'joins' : 'reuse']++;
         if (previous.senderRef?.deref() !== sender) laneShowSummary.shared_hits++;
         entries.delete(key); entries.set(key, previous);
@@ -343,7 +346,8 @@ function createCcHandlers({
         // reply only when its own identity is that same pair.
         const sameIdentity = validDetail && reply.detail_revision === revision && (reply.lane.version ?? null) === version;
         if (entries.get(key) === entry) {
-          if (conditionalRefresh || revision === null || !sameIdentity) entries.delete(key);
+          // A completed slices read is never served again, so it leaves the cache and evicts no reusable page.
+          if (conditionalRefresh || slices || revision === null || !sameIdentity) entries.delete(key);
           else { entries.delete(key); entries.set(key, entry); trimLaneShows(entries); }
         }
         return reply;

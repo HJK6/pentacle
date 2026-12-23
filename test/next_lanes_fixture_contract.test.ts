@@ -340,3 +340,23 @@ test('L65 omits inline road positions and keeps its preview question tied to the
   assert.equal(normalized.progress?.members.find(member => member.spec_id === lane.questionSpecId)?.open_questions?.first_question_id,
     questionId);
 });
+
+test('the sliced fixture lane answers slices as the daemon does: in creation order, only on a full read, refused with a cursor', () => {
+  assert.equal(typeof (F as Record<string, unknown>).makeSlicedLane, 'function', 'the fixture has a lane with slices');
+  const lane = F.makeSlicedLane();
+  const reply = F.pageLaneDetail(lane, { membersLimit: 1, withSlices: true });
+  assert.equal(reply.type, 'work_lanes.show.ok');
+  assert.deepEqual(reply.slices.map((slice: { name: string }) => slice.name), ['Seedlings', 'Greenhouse', 'Tools and paths, with the long wall by the lower meadow, its gates, hinges and every loose stone'], 'creation order, not name order');
+  assert.ok(reply.slices[2].name.length > 80 && reply.slices[2].name.length <= 120, 'one long name, within the service limit');
+  assert.ok(reply.slices.every((slice: { lane_id: string }) => slice.lane_id === F.SLICED_ID));
+  const goals = reply.projection.goals as Array<{ goal_id: string; title: string }>;
+  const loose = goals.filter(goal => !reply.slice_links[goal.goal_id]).map(goal => goal.title);
+  assert.deepEqual(loose, ['Water the lawn'], 'one goal in no slice');
+  assert.equal(Object.keys(reply.slice_links).length, goals.length - 1);
+  assert.equal(Object.hasOwn(F.pageLaneDetail(lane, { membersLimit: 32 }), 'slices'), false, 'no slices without the option');
+  for (const key of ['goalId', 'membersAfter', 'changedAfter', 'eventsAfter']) {
+    assert.equal(F.pageLaneDetail(lane, { membersLimit: 1, withSlices: true, [key]: key === 'changedAfter' ? '' : 'x' }).error_code, 'work_lane_slice_read_invalid', key);
+  }
+  const plain = F.pageLaneDetail(F.makeOrdinaryLane({ laneId: F.ORDINARY_B_ID }), { membersLimit: 1, withSlices: true });
+  assert.deepEqual([plain.slices, plain.slice_links], [[], {}], 'a lane without slices answers empty');
+});

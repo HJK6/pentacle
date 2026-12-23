@@ -418,9 +418,9 @@ function goalRow(doc, parent, row, laneId) {
 }
 
 /** A folded list of goals: one line each with its word on the right. */
-function foldedGoals(doc, parent, { id, label, rows, open, laneId }) {
+function foldedGoals(doc, parent, { id, key = id, label, rows, open, laneId }) {
   if (!rows.length) return;
-  fold(doc, parent, { id, text: label, count: rows.length, expanded: open, action: 'toggle-fold', key: id });
+  fold(doc, parent, { id, text: label, count: rows.length, expanded: open, action: 'toggle-fold', key });
   if (!open) return;
   const list = el(doc, 'div', 'next-lanes-fold-rows', parent);
   list.dataset.testid = `${id}-rows`;
@@ -438,7 +438,39 @@ function foldedGoals(doc, parent, { id, label, rows, open, laneId }) {
   }
 }
 
-/** A lane's page: the lead, ownership, bar and counts, its questions and updates, then its open goals by state and the folds. */
+/**
+ * A slice of the lane: one button with its name, its state line under it, and its count and chevron on the right, spoken
+ * as name, count and state line. Opened, it shows its open goals as the lane's goal rows in state order without state
+ * headings, then its own Parked and Finished folds, beside one accent line from the heading to its last row.
+ */
+function sliceSection(doc, parent, slice, ui, laneId) {
+  const key = `slice:${slice.sliceId}`;
+  const open = ui.folds.has(key);
+  const wrap = el(doc, 'section', `next-lanes-slice${open ? ' open' : ''}`, parent);
+  wrap.dataset.testid = `next-lanes-slice-${slice.sliceId}`;
+  const head = actionButton(doc, [slice.name, slice.count, slice.stateLine].filter(Boolean).join(', '), null, 'next-lanes-slice-head', wrap, 'toggle-slice');
+  head.dataset.testid = `next-lanes-slice-head-${slice.sliceId}`;
+  head.dataset.foldKey = key;
+  head.setAttribute('aria-expanded', String(open));
+  const copy = el(doc, 'span', 'next-lanes-slice-copy', head);
+  el(doc, 'span', 'next-lanes-slice-name', copy).textContent = slice.name;
+  if (slice.stateLine) { const line = el(doc, 'span', 'next-lanes-slice-states', copy); line.dataset.testid = `next-lanes-slice-states-${slice.sliceId}`; line.textContent = slice.stateLine; }
+  const count = el(doc, 'span', 'next-lanes-slice-count', head);
+  count.dataset.testid = `next-lanes-slice-count-${slice.sliceId}`;
+  count.textContent = slice.count;
+  const chevron = svgBox(doc, '0 0 24 24', 'next-lanes-chevron');
+  svgNode(doc, 'path', { d: CHEVRON, fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, chevron);
+  head.appendChild(chevron);
+  if (!open) return;
+  const body = el(doc, 'div', 'next-lanes-slice-rows', wrap);
+  body.dataset.testid = `next-lanes-slice-rows-${slice.sliceId}`;
+  for (const row of slice.rows) goalRow(doc, body, row, laneId);
+  for (const [part, label, rows] of [['parked', 'Parked', slice.parkedGoals], ['finished', 'Finished', slice.finishedGoals]]) {
+    foldedGoals(doc, body, { id: `next-lanes-slice-${slice.sliceId}-${part}`, key: `${key}:${part}`, label, rows, open: ui.folds.has(`${key}:${part}`), laneId });
+  }
+}
+
+/** A lane's page: the lead, ownership, bar and counts, its questions and updates, its slices, then its other open goals by state and the folds. */
 function drawLanePage(doc, body, model, ui, deps) {
   const laneId = model.lane.lane_id;
   if (model.state === 'waiting') { const wait = el(doc, 'p', 'next-lanes-wait', body); wait.dataset.testid = 'next-lanes-connection-wait'; wait.textContent = 'Waiting for connection'; return; }
@@ -457,6 +489,7 @@ function drawLanePage(doc, body, model, ui, deps) {
   if (!model.complete) loading(doc, page, 'next-lanes-members-paging', 'Loading more specs');
   if (deps.questions) deps.questions(page);
   if (model.tile && deps.updatesTile) deps.updatesTile(page, model.tile);
+  for (const slice of model.slices || []) sliceSection(doc, page, slice, ui, laneId);
   for (const group of model.groups) {
     const wrap = el(doc, 'section', 'next-lanes-goal-group', page);
     wrap.dataset.testid = `next-lanes-lane-group-${group.goalClass}`;

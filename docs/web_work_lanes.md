@@ -36,7 +36,8 @@ The Lanes card at `/` draws the same view as the phone's lanes screen, from the 
 
 **Sizes.** The card is drawn 480 wide in the 492 px it is allotted; the map is 440 wide, or as wide as the room the list has when a window or a scrollbar leaves less, and at 375 or 440 px the card fills the screen. Marks are 36 on a lane card, 26 on a folded lane and 20 on a project's heading.
 
-**Tests.** `test/next_lanes_input.test.js`, `next_lanes_map.test.js`, `next_lanes_projects.test.js`, `next_lanes_motion.test.js` and `next_lanes_icons.test.js` in the unit run; the registered browser scenarios `next-lanes-root`, `next-lanes-drill`, `next-lanes-phone`, `next-lanes-fixed-width`, `next-lanes-stop-layout`, `next-lanes-questions`, `next-lanes-projects` (two projects, in dark, light and cosmic) and `next-lanes-side-by-side` (the fleet in `test/e2e/lib/next_lanes_side_by_side.js`, which the phone's screenshot harness also loads, pictured in dark and light; `test/next_lanes_side_by_side_offline.test.js` walks the same journey without Chrome).
+**Tests.** `test/next_lanes_input.test.js`, `next_lanes_map.test.js`, `next_lanes_projects.test.js`, `next_lanes_motion.test.js`, `next_lanes_icons.test.js`, `next_lanes_slices.test.js` and `next_lane_reads_slices.test.js` in the unit run; the registered browser scenarios `next-lanes-root`, `next-lanes-drill`, `next-lanes-phone`, `next-lanes-fixed-width`, `next-lanes-stop-layout`, `next-lanes-questions`, `next-lanes-projects` (two projects, in dark, light and cosmic), `next-lanes-slices` (a lane with slices, closed, one
+opened and the end of an opened slice, and a lane without slices, in dark and light) and `next-lanes-side-by-side` (the fleet in `test/e2e/lib/next_lanes_side_by_side.js`, which the phone's screenshot harness also loads, pictured in dark and light; `test/next_lanes_side_by_side_offline.test.js` walks the same journey without Chrome).
 
 ## Opening a lane
 
@@ -61,12 +62,39 @@ Needs you, Working now, Blocked, Waiting, In progress, Not started and Done, sho
 `Loading lane` and the goal page's `Loading more specs` are still words, where the phone shows an indicator. On a
 blocked item, once the person's stored answer loads, its `You said` line takes the place of the Reason fact.
 
+**Slices.** A lane with slices shows, where its goal sections start, one heading per slice that has goals, in the order
+the daemon sends them; the card never orders or names a slice itself. A heading is one button
+(`next-lanes-slice-head-<slice id>`): the slice's name (two lines at most), under it the state line ("2 working · 2 in
+progress · 1 blocked · 1 waiting", non-zero parts only, none when the slice has no such goal), and at the right its count
+of every goal in it ("N goals", "1 goal") and a chevron; it is spoken as name, count and state line and carries
+`aria-expanded`. Every heading is closed when the lane page opens. Opened, a slice shows its open goals as the lane's
+goal rows in state order and road order, without state headings, then its own Parked and Finished folds, beside one
+accent line from the heading to its last row. Goals in no slice, or in a slice the reply does not have, keep the state
+sections and the lane's Parked and Finished folds below the headings, and Finished earlier stays last at lane level.
+Open slices are keys on the lane screen's folds (`slice:<id>`, `slice:<id>:parked`, `slice:<id>:finished`): they last
+over a goal and back and over a refresh and are forgotten when the page is left; closing a slice closes its folds. The
+rules (`parseLaneSlices`, `laneSliceGroups`, `laneSliceStateLine`, `laneSliceCount`) are the shared
+`pentacle-chat-core/src/services/laneSlices.ts`, byte-identical with the phone.
+
+**Reading slices.** The daemon sends slices only on a full first read, so `lane_reads.js` asks for them in a read of its
+own (`with_slices`, one member, no cursor or filter key), started together with the lane-level detail read wherever
+that starts (the lane page, a spec page without a goal, question placement), once per pair, and never merged into it. The answer is held under the inventory's pair of `version` and `detail_revision` when it was asked; a different pair,
+and the first inventory after a disconnect, read it again, and an older answer is never used again, also when the pair
+comes back. The first draw of a lane page waits for the answer, at most two seconds after its detail is ready; after
+that the page draws as before and a late answer for the current pair is applied when it comes. A drawn page keeps the
+slices it showed until a new answer replaces them. A refused or failed read, or a reply without slices from an older
+daemon, draws the page as before and is not asked again until the next pair. The host shares a slices read only while
+it is in flight, never once complete.
+
 **Lane updates.** The feed is one line per change on a lane: an item done or unblocked, blocked or waiting, a milestone,
 a lane started, completed, blocked or unblocked, or a decision. Questions are never updates. The hello asks for
 `work_lane_updates_v1`; only after the snapshot confirms it does `window.cc` send `workLanesUpdates` (a page of
 `work_lanes.updates`) and `workLanesUpdatesSeen` (`work_lanes.updates.seen`), and only then do the inventory's
 `updates_new` and `latest_update` fields arrive. `renderer/next/lanes_updates.js` keeps one feed per confirmed connection:
-a reconnect gives a new one, and a reply to the old one changes nothing.
+a reconnect gives a new one, and a reply to the old one changes nothing. Web reads every reply through the same
+`parseWorkLaneUpdatesReply` as the phone, so one row of an unknown kind turns the whole page into an `invalid_reply`
+error (the list says it is unavailable, a next page or a goal's holds draw nothing), an inventory `latest_update` of an
+unknown kind counts as none, and an added field on a row passes through unused.
 
 - **Tile.** Home and a lane page show one Updates tile: the heading `Updates` or `Updates · N new`, the newest line and an
   arrow. Its line opens nothing of its own; the whole tile opens the list. An empty feed reads `No updates yet.`
@@ -87,7 +115,10 @@ a reconnect gives a new one, and a reply to the old one changes nothing.
 `test/work_lanes_updates_transport.test.js` in the unit run. The browser scenario `next-lanes-updates` seeds two synthetic
 lanes into the gate's stopped daemon (`test/e2e/lib/lane_updates_gate_fixture.py`, which refuses any other folder), checks
 the feed and seen rules through the real bridge and restores the daemon. `test/e2e/next_lanes_updates_wire.test.js` runs
-the seed and the wire steps without a browser.
+the seed and the wire steps without a browser. Beside it, `test/e2e/next_lanes_slices_wire.test.js` seeds a lane with slices
+(`test/e2e/lib/lane_slices_wire_fixture.py`) and reads them from the real daemon on loopback through the real client, bridge
+and `lane_reads.js`. Both are outside `npm test`; run each with `node --import tsx --test <file>`, and set `PENTACLE_PYTHON`
+when the default Python lacks the daemon's modules.
 
 ## Structured spec facts
 
