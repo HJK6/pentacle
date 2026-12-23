@@ -92,9 +92,10 @@ function householdErrorCode(error) {
   return 'unknown_outcome';
 }
 
-async function command(action) {
+async function command(action, passThrough = []) {
   try { return { ok: true, ...await action() }; }
   catch (error) {
+    const kept = Object.fromEntries(passThrough.filter(key => error?.[key] !== undefined).map(key => [key, error[key]]));
     const code = error?.code || error?.error_code;
     if (code === 'server_overloaded') {
       console.warn('[chat-stream.command-rejected]', {
@@ -103,7 +104,7 @@ async function command(action) {
         code: 'server_overloaded',
       });
     }
-    return { ...resultError(error), code, remediation: error?.remediation };
+    return { ...resultError(error), code, remediation: error?.remediation, ...kept };
   }
 }
 
@@ -271,7 +272,7 @@ function createCcHandlers({
         return { ...response, session, streamId: response.stream_id || session?.stream_id,
           requested: session?.requested_launch_tuple, resolved: session?.resolved_launch_tuple,
           actualLaunch: session?.actual_launch_tuple };
-      });
+      }, ['action_committed']); // a committed start keeps its key, whatever the code
     }
     target.handle('chat-stream:send', (_event, host, sessionName, text, requestId, optimisticId, attachments, reply = {}) =>
       command(async () => {
