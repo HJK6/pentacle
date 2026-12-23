@@ -2533,3 +2533,63 @@ test('ordinary thread picker dismisses with trigger focus, restores browse state
   await flush();
   assert.equal(s.$('[data-pane=chat] [data-next-message]').value, 'Draft for the other chat');
 });
+
+test('QA probe: same-account reconnect preserves Lanes expansion and scroll', async t => {
+  let epoch = 1, open = true, disconnect, reconnect;
+  const source = require('../pentacle-chat-core/tests/fixtures/thread-list-preview-v1.json');
+  const s = openShell(t, 390, null, false, window => {
+    useRealChatView(window);
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    Object.assign(window.cc, {
+      webConnectionState: () => ({open, epoch}),
+      onDisconnect(fn) { disconnect = fn; },
+      onReconnect(fn) { reconnect = fn; },
+      async threadScopeGet() { return open ? { namespace: 'a'.repeat(64), connectionGeneration: String(epoch) } : null; },
+      async threadList() { return source.list; }
+    });
+  });
+  const trigger = s.$('[aria-label=Threads]');
+  trigger.click();
+  await eventually(() => s.$('.threads-row'));
+  s.$('.threads-tabs button:last-child').click();
+  const headings = () => [...s.window.document.querySelectorAll('.threads-group')];
+  headings()[0].click();
+  headings()[1].click();
+  s.$('.threads-list').scrollTop = 73;
+  open = false; disconnect({epoch});
+  assert.equal(s.$('.popover').hidden, true);
+  epoch++; open = true; reconnect({epoch});
+  await flush(); await flush();
+  trigger.click();
+  await eventually(() => s.$('.threads-tabs'));
+  await eventually(() => s.$('.threads-row'));
+  const current = s.$('.threads-tabs button[aria-pressed=true]').textContent;
+  assert.equal(current, 'Lanes');
+  assert.equal(headings()[0].getAttribute('aria-expanded'), 'false');
+  assert.equal(headings()[1].getAttribute('aria-expanded'), 'true');
+  assert.equal(s.$('.threads-list').scrollTop, 73);
+});
+
+test('QA probe: delayed picker list cannot restore a thread denied in currently selected pane', async t => {
+  const s = filingShell(t, false);
+  await s.select();
+  await eventually(() => s.$('.threads-detail [data-next-message]'));
+  const cc = s.window.cc;
+  const originalList = cc.threadList;
+  let deliver;
+  cc.threadList = async (...args) => {
+    const reply = await originalList(...args);
+    reply.threads[0] = {...reply.threads[0], waiting:true, status_preview:'Previously authorized progress'};
+    return new Promise(resolve => { deliver = () => resolve(reply); });
+  };
+  s.$('[aria-label=Threads]').click();
+  await eventually(() => deliver);
+  cc.threadShow = async () => { throw Object.assign(new Error('Thread unavailable'), {code:'thread_not_found'}); };
+  await s.refresh();
+  assert.equal(s.$('.threads-detail [data-next-message]'), null, 'selected pane received denial');
+  deliver();
+  await flush(); await flush();
+  await eventually(() => s.$('.popover .threads-row'));
+  const popup = s.$('.popover');
+  assert.equal(popup.querySelector('[data-thread-id="' + s.id + '"]'), null);
+});

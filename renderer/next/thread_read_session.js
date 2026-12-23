@@ -11,7 +11,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   // after that receipt. Older continuation pages never advance this fence.
   let latestRequested = 0, latestAccepted = 0;
   let list = [], selected = null, context = null, entries = [], nextKey = null;
-  let listSource = null, contextSource = null, factsShow = null, factsEpoch = 0;
+  let listSource = null, listTicket = 0, contextSource = null, factsShow = null, factsEpoch = 0;
   let listFilings = new Map(), filingShow = null;
   let initialPage = null;
   let loading = false, error = '', started = false, denied = false;
@@ -43,7 +43,23 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       nextKey: nextKey && nextKey.slice(), latestRequested, latestAccepted, loading, error: denied ? 'Thread unavailable' : error, started, denied };
   }
   const notify = (filingOnly = false) => onChange(state(), { filingOnly });
-  const unsubscribe = filings.subscribe(() => notify(true));
+  function allowedList(reply, ticket) {
+    if (!Array.isArray(reply?.threads)) return reply;
+    const threads = reply.threads.filter(row => filings.allowsBrowse(row?.thread_id, ticket));
+    return threads.length === reply.threads.length ? reply : { ...reply, threads };
+  }
+  function retireDeniedRows() {
+    if (!listSource) return false;
+    const remaining = allowedList(listSource, listTicket);
+    if (remaining === listSource) return false;
+    const ids = new Set(remaining.threads.map(row => row.thread_id));
+    for (const id of listFilings.keys()) if (!ids.has(id)) listFilings.delete(id);
+    if (selected && !ids.has(selected)) clearFacts();
+    listSource = remaining;
+    list = readThreadList(listSource, getInventory());
+    return true;
+  }
+  const unsubscribe = filings.subscribe(() => notify(!retireDeniedRows()));
   function clearFacts() {
     factsShow = null;
     if (context) context = { ...context, detailFacts: null };
@@ -76,7 +92,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     if (listSource || context) notify(!!context && !invalidateFacts);
   }
   function clear() {
-    clearFacts(); listSource = null; contextSource = null;
+    clearFacts(); listSource = null; listTicket = 0; contextSource = null;
     listFilings.clear(); filingShow = null;
     listEpoch++; selectionEpoch++; list = []; selected = null; context = null;
     entries = []; nextKey = null; initialPage = null; latestAccepted = 0; loading = false; error = ''; started = false; denied = false;
@@ -130,11 +146,12 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   async function loadList({ isCurrent, onAccepted, passive = false } = {}) {
     const epoch = ++listEpoch, ticket = filings.begin();
     try {
-      const reply = await request({ type: 'thread_ledger.thread.list', overview: true, view: 'open_attention' }, passive);
+      const response = await request({ type: 'thread_ledger.thread.list', overview: true, view: 'open_attention' }, passive);
       if (epoch !== listEpoch || (isCurrent && !isCurrent())) return;
-      const decoded = readThreadList(reply, getInventory());
+      const reply = allowedList(response, ticket);
+      const rows = readThreadList(reply, getInventory());
       const readings = new Map();
-      for (const row of decoded) readings.set(row.id, filings.observe(row.id, row.filing, ticket, listFilings.get(row.id)));
+      for (const row of rows) readings.set(row.id, filings.observe(row.id, row.filing, ticket, listFilings.get(row.id)));
       for (const id of listFilings.keys()) if (!readings.has(id)) filings.observe(id, null, ticket);
       listFilings = readings;
       filings.publish();
@@ -142,15 +159,12 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       const previousRow = listSource?.threads.find(row => row.thread_id === selected);
       const currentRow = reply.threads.find(row => row.thread_id === selected);
       if (selected && JSON.stringify(previousRow) !== JSON.stringify(currentRow)) clearFacts();
-      listSource = reply;
-      const rows = decoded.map((row, index) => ({ ...row,
-        canonicalThreadId: reply.threads[index].canonical_thread_id ?? null,
-        mergedInto: reply.threads[index].merged_into ?? null }));
+      listSource = reply; listTicket = ticket;
       // Suppress idle repaints only for polling. Even an empty initial list mounts the composer.
       if (isCurrent && !selected && !error && JSON.stringify(rows) === JSON.stringify(list)) return;
       list = rows;
       let selectedRow = selected && list.find(row => row.id === selected);
-      if (selected && !selectedRow && reply.view === 'open_attention') {
+      if (selected && !denied && !selectedRow && reply.view === 'open_attention') {
         // A filtered list is not an access decision. Require a current,
         // exact show and preserve the existing draft and timeline window.
         filingShow = null; notify(true);
@@ -164,7 +178,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
           acceptFacts(shown.reply, factsTicket);
         }
       }
-      const invalid = selected && (!selectedRow || selectedRow.mergedInto
+      const invalid = selected && !denied && (!selectedRow || selectedRow.mergedInto
         || (selectedRow.canonicalThreadId && selectedRow.canonicalThreadId !== selected)
         || selectedRow.threadState === 'unregistered');
       if (invalid) invalidateSelection(); else error = '';
@@ -173,7 +187,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       if (epoch === listEpoch && (!isCurrent || isCurrent())) {
         for (const id of listFilings.keys()) filings.observe(id, null, ticket);
         listFilings.clear(); filings.publish();
-        list = []; listSource = null;
+        list = []; listSource = null; listTicket = 0;
         if (selected) invalidateSelection();
         error = 'List unavailable'; notify();
       }
@@ -272,6 +286,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   }
   function denySelection(threadId) {
     if (selected !== threadId) return;
+    filings.denyBrowse(threadId);
     invalidateSelection(true);
     notify();
   }

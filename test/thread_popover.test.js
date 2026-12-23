@@ -105,6 +105,8 @@ test('browse tab, lane identity and list scroll survive closing and reopening wi
   second.destroy();
   cc.threadScopeGet = async () => ({ namespace: 'a'.repeat(64), connectionGeneration: '2' });
   await open(options); calls[2](source.list); await flush();
-  assert.equal(tabs()[0].getAttribute('aria-pressed'), 'true');
-  assert.equal(host.querySelector('.threads-list').scrollTop, 0);
+  assert.equal(tabs()[1].getAttribute('aria-pressed'), 'true');
+  assert.equal(groups()[0].getAttribute('aria-expanded'), 'false');
+  assert.equal(groups()[1].getAttribute('aria-expanded'), 'true');
+  assert.equal(host.querySelector('.threads-list').scrollTop, 73);
 });

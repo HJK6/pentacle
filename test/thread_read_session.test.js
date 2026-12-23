@@ -275,3 +275,35 @@ test('a newer list without a progress preview retires its old preview and a dela
   await adapter.loadList(); assert.deepEqual(adapter.snapshot().list, []);
   adapter.destroy();
 });
+
+test('one scoped denial retires mounted rows, fences delayed rows, and permits a fresh authorized list', async () => {
+  const { createFilingFreshness } = require('../renderer/next/thread_filing');
+  const filings = createFilingFreshness();
+  const attention = { ...row, waiting: true, status_preview: 'Old progress' };
+  const other = { ...row, thread_id: 'b', canonical_thread_id: 'b', waiting: false, title: 'Other' };
+  let release;
+  const detail = createFixtureReadAdapter({ filings, request: async payload => {
+    if (payload.type === 'thread_ledger.thread.list') return list([attention, other]);
+    if (payload.type === 'thread_ledger.thread.show') return { ...row, type: 'thread_ledger.thread.show.ok' };
+    return page;
+  } });
+  let newList = list([attention, other]);
+  const browser = createFixtureReadAdapter({ filings, request: async () => newList });
+  const pending = createFixtureReadAdapter({ filings, request: async () => new Promise(resolve => { release = resolve; }) });
+  await detail.loadList(); await detail.select('a'); await browser.loadList();
+  const stale = pending.loadList(); await flush();
+  assert.equal(browser.snapshot().list[0].preview, 'Old progress');
+  detail.denySelection('a');
+  assert.deepEqual(detail.snapshot().list.map(row => row.id), ['b']);
+  assert.deepEqual(browser.snapshot().list.map(row => row.id), ['b']);
+  browser.refreshInventory();
+  assert.deepEqual(browser.snapshot().list.map(row => row.id), ['b']);
+  detail.deselect(); assert.deepEqual(detail.snapshot().list.map(row => row.id), ['b']);
+  newList = list([{ ...attention, status_preview: 'Newly authorized progress' }, other]);
+  await browser.loadList();
+  assert.equal(browser.snapshot().list[0].preview, 'Newly authorized progress');
+  release(list([attention, other])); await stale;
+  assert.deepEqual(pending.snapshot().list.map(row => row.id), ['b']);
+  assert.deepEqual(detail.snapshot().list.map(row => row.id), ['b']);
+  detail.destroy(); browser.destroy(); pending.destroy();
+});

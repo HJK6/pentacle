@@ -91,18 +91,24 @@ function validStatusPreview(value: unknown): value is string {
     && value === value.replace(/[\p{White_Space}\u001c-\u001f]+/gu, ' ').trim();
 }
 
-/** Keep projected order and identifiers; malformed optional attention or preview is unknown. */
+function validListTime(value: unknown): value is string | null {
+  return value === null || (typeof value === 'string' && Number.isFinite(Date.parse(value)));
+}
+
+/** Keep projected order and identifiers; malformed optional facts are unknown. */
 export function decodeThreadList(value: unknown): ThreadList | null {
   if (!record(value) || value.type !== 'thread_ledger.thread.list.ok' || !Array.isArray(value.threads)) return null;
   const threads: ThreadOverview[] = [];
   for (const raw of value.threads) {
     if (!record(raw)) return null;
-    const { waiting, status_preview, ...fields } = raw;
+    const { waiting, status_preview, last_visible_at, ...fields } = raw;
     const row = (waiting === undefined || typeof waiting === 'boolean')
-      && (status_preview === undefined || validStatusPreview(status_preview)) ? raw : {
+      && (status_preview === undefined || validStatusPreview(status_preview))
+      && (last_visible_at === undefined || validListTime(last_visible_at)) ? raw : {
         ...fields,
         ...(typeof waiting === 'boolean' ? { waiting } : {}),
         ...(validStatusPreview(status_preview) ? { status_preview } : {}),
+        ...(validListTime(last_visible_at) ? { last_visible_at } : {}),
       };
     if (!validOverview(row)) return null;
     threads.push(row);

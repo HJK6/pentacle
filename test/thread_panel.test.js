@@ -2376,3 +2376,72 @@ test('receipt-before-reload remains visible through failed latest pages, then ex
   assert.equal(reopened.calls(appendV2).length, 0);
   assert.equal(afterFailedReload, 1, 'a failed later page does not retire a confirmed send');
 });
+
+test('QA probe: denied detail retires its browse title, preview and count on Back', async t => {
+  let denied = false;
+  const revoked = [];
+  const page = await recordPanel(t, {
+    select: false, onRevoke: id => revoked.push(id),
+    list: { ...wire.list, threads: [{ ...wire.list.threads[0], waiting: true, status_preview: 'Previously authorized progress' }] },
+    show: () => noLead,
+    timeline: () => {
+      if (denied) throw Object.assign(new Error('Thread unavailable'), { code: 'thread_unavailable' });
+      return wire.timeline;
+    }
+  });
+  const doc = page.doc;
+  assert.equal(doc.querySelector('.threads-needs-you').textContent, 'Needs you · 1');
+  assert.equal(doc.querySelector('.threads-preview').textContent, 'Previously authorized progress');
+  doc.querySelector('[data-thread-id]').click();
+  await flush();
+  assert.ok(doc.querySelector('[data-next-message]'));
+  denied = true;
+  await page.refresh();
+  assert.deepEqual(revoked, [threadId]);
+  assert.equal(doc.querySelector('[data-next-message]'), null);
+  doc.querySelector('.threads-back').click();
+  await flush();
+  const row = doc.querySelector('[data-thread-id]');
+  assert.equal(row, null, 'denied row must be retired from browse immediately');
+});
+
+test('QA wire: malformed optional timestamp must preserve all browse rows', async t => {
+  const source = require('../pentacle-chat-core/tests/fixtures/thread-list-preview-v1.json');
+  const page = await recordPanel(t, { select: false, list: {...source.list,
+    threads: source.list.threads.map((row, i) => i === 0 ? {...row, last_visible_at: 17} : row)
+  }});
+  const rows = [...page.doc.querySelectorAll('.threads-row')];
+  assert.equal(rows.length, source.list.threads.length);
+});
+
+test('QA wire: malformed optional waiting/preview are omitted; legacy rows survive', async t => {
+  const rows = wire.list.threads.map(({ waiting, status_preview, last_visible_at, filing, ...row }, index) =>
+    index === 0 ? {...row, waiting: 'true', status_preview: {bogus: 'text'}} : row);
+  const page = await recordPanel(t, { select: false, list: {...wire.list, threads: rows} });
+  assert.equal(page.doc.querySelectorAll('.threads-row').length, rows.length);
+  assert.equal(page.doc.querySelector('.threads-needs-you'), null);
+  assert.equal(page.doc.querySelector('.threads-preview'), null);
+});
+
+test('QA control: ordinary refresh keeps confirmed rows while pending, then clears removed row and count', async t => {
+  let reads = 0, deliver;
+  const waiting = {...wire.list.threads[0], waiting: true, status_preview: 'Previously authorized progress'};
+  const keep = {...wire.list.threads[1], waiting: false};
+  const page = await recordPanel(t, { select:false, list: () => {
+    if (++reads === 1) return {...wire.list, threads:[waiting, keep]};
+    return new Promise(resolve => {deliver = resolve;});
+  }});
+  const doc = page.doc;
+  Object.defineProperty(doc,'hidden',{value:false});
+  assert.equal(doc.querySelector('.threads-needs-you').textContent,'Needs you · 1');
+  await page.refresh();
+  assert.equal(typeof deliver,'function');
+  assert.equal(doc.querySelector('.threads-needs-you').textContent,'Needs you · 1');
+  assert.equal(doc.querySelector('.threads-preview').textContent,'Previously authorized progress');
+  deliver({...wire.list, threads:[keep]});
+  await flush(); await flush();
+  assert.equal(doc.querySelector('[data-thread-id="'+threadId+'"]'),null);
+  assert.equal(doc.querySelector('.threads-needs-you'), null);
+  assert.equal(doc.querySelector('.threads-preview'), null);
+  assert.equal(doc.querySelectorAll('.threads-row').length, 1);
+});

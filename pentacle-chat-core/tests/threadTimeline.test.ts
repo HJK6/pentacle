@@ -173,3 +173,20 @@ test('malformed or oversized preview alone is omitted and Unicode codepoint limi
   }
   assert.equal(decodeThreadList({ ...fixture.list, threads: [{ ...row, status_preview: valid }] })?.threads[0].status_preview, valid);
 });
+
+
+test('malformed optional visible time is omitted independently from the browse row', () => {
+  const row = { ...fixture.list.threads[0], waiting: true, status_preview: 'Proven progress' };
+  for (const last_visible_at of [17, false, {}, [], '', 'not a timestamp']) {
+    const list = decodeThreadList({ ...fixture.list, threads: [{ ...row, last_visible_at }, fixture.list.threads[1]] });
+    assert.ok(list);
+    assert.equal(list.threads.length, 2);
+    assert.equal(list.threads[0].thread_id, row.thread_id);
+    assert.equal(list.threads[0].last_visible_at, undefined);
+    assert.equal(list.threads[0].waiting, true);
+    assert.equal(list.threads[0].status_preview, 'Proven progress');
+  }
+  for (const last_visible_at of [null, '2026-12-20T03:00:06Z']) {
+    assert.equal(decodeThreadList({ ...fixture.list, threads: [{ ...row, last_visible_at }] })?.threads[0].last_visible_at, last_visible_at);
+  }
+});

@@ -7,10 +7,10 @@ const { createFilingFreshness } = require('./thread_filing');
 // Keep the first accepted namespace pinned for the shell lifetime. Selection,
 // scope invalidation and DOM teardown belong only to the current opening.
 function createThreadPopover(cc) {
-  let namespace, filingScope, filings, browseState;
+  let namespace, filingScope, filings, browseState = {};
   function filingsFor({ scope, connectionGeneration }) {
     const key = JSON.stringify([scope, connectionGeneration]);
-    if (key !== filingScope) { filingScope = key; filings = createFilingFreshness(); browseState = {}; }
+    if (key !== filingScope) { filingScope = key; filings = createFilingFreshness(); }
     return filings;
   }
   return function mount(popover, options) {

@@ -311,7 +311,11 @@ accepts its normalized text of at most 160 Unicode code points. A missing or
 malformed preview has no substitute. `threadMarks` resolves symbol collisions
 over the whole authorized browse population, independent of activity order,
 name or lane. The transient Web picker retains tab, expanded lane identities and
-scroll only within its authorized connection scope. Selecting a browse row
+scroll across verified reconnects within the same namespace, while every list
+read must establish current connection authority. An explicit thread read denial
+retires that row from all mounted browse surfaces and fences earlier requests
+in the shared scoped filing ticket sequence. A fresh authorized browse read may
+restore the row. Selecting a browse row
 opens the existing Chat face full width; Escape and outside dismissal restore
 trigger focus without changing the selected conversation or draft. Both tabs
 use the existing passive list refresh, with no separate per-row Status read.
