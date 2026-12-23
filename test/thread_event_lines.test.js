@@ -79,15 +79,16 @@ test('a tap shows the full words of the source message and a second tap hides th
   assert.equal(line.open, false);
 });
 
-test('a check keeps its marker and makes no line', t => {
+test('checks keep their marker, in the order held, and make no line', t => {
   const view = mounted(t);
+  const open = { ...check(3, 1), state: 'open', reason: 'Not yet proven' };
   view.chat.ledger({ history: history(message(1)),
-    summary: held({ checks: [check(3, 1)], events: [decision(4, 1), check(3, 1)] }) });
+    summary: held({ checks: [check(5, 1), open], events: [decision(4, 1), check(5, 1), open] }) });
   assert.equal(view.lines().length, 1);
   const markers = [...view.host.querySelectorAll('.thread-source-marker')];
   assert.equal(markers.length, 1);
-  assert.equal(markers[0].querySelector('summary').textContent, 'Check met');
-  assert.doesNotMatch(markers[0].textContent, /Choice/);
+  assert.equal(markers[0].querySelector('summary').textContent, 'Check met · Check recorded');
+  assert.deepEqual([...markers[0].querySelectorAll('div')].map(node => node.textContent), ['Check 5', 'Check 3', 'Not yet proven']);
 });
 
 test('a fact whose source message is not loaded makes no line', t => {
@@ -102,7 +103,8 @@ test('only held facts make lines, and loading earlier messages asks for no statu
   view.env.cc = { threadSummary: (...args) => requests.push(args), threadStatus: (...args) => requests.push(args) };
   let olderAsked = 0;
   view.chat.markup({ source: {}, actions: { older: () => olderAsked++ } });
-  // Thirty facts: the first page holds 6 to 30. Decision 3 is one of the two newest active ones; 4 was replaced.
+  // Thirty facts: the first page holds 6 to 30. Decision 3 is one of the two newest active ones, so `current`
+  // carries it. A decision that old and not among those two is in nothing the client holds.
   const page = Array.from({ length: 25 }, (_, index) => fact('progress', 30 - index, 9, { result: 'Step' }));
   page[2] = decision(28, 2);
   const first = held({ recent: [decision(28, 2), decision(3, 1)], events: page });
@@ -190,4 +192,35 @@ test('an open state does not carry to another message that has the same fact num
   view.lines()[0].querySelector('summary').click();
   view.chat.updateSummary(held({ events: [decision(2, 2)] }));
   assert.equal(view.lines()[0].open, false);
+});
+
+test('a source message inside a collapsed group gets its line after the group, where it is seen', t => {
+  const view = mounted(t);
+  const answers = [1, 2].map(number => message(number, { text: `Operator answered: choice ${number}` }));
+  view.chat.ledger({ history: history(...answers), summary: held({ events: [decision(9, 1), decision(4, 2)] }) });
+  const group = view.host.querySelector('details.slot-chat-v3-answers');
+  assert.equal(group.querySelector('.thread-event-line'), null);
+  assert.deepEqual(view.lines().map(line => view.read(line).number), ['P4', 'P9']);
+  assert.equal(view.lines()[0].previousElementSibling, group);
+  assert.equal(view.lines()[1].querySelector('.thread-event-words').textContent, 'Operator answered: choice 1');
+});
+
+test('on a summarized message the line follows the bubble and opens to the sent words', t => {
+  const view = mounted(t);
+  view.chat.ledger({ history: history(message(1, { summary: { text: 'one short point', revision: 1 } })),
+    summary: held({ events: [decision(2, 1)] }) });
+  const [line] = view.lines();
+  assert.ok(line.previousElementSibling.classList.contains('is-summarized'));
+  assert.equal(line.querySelector('.thread-event-words').textContent, 'The whole of message 1, in his words.');
+});
+
+test('markup in a title or in the source words is shown as text', t => {
+  const view = mounted(t);
+  const markup = '<img src=x onerror=alert(1)>';
+  view.chat.ledger({ history: history(message(1, { text: markup })),
+    summary: held({ events: [decision(2, 1, { choice: markup })] }) });
+  const [line] = view.lines();
+  assert.equal(line.querySelector('b').textContent, markup);
+  assert.equal(line.querySelector('.thread-event-words').textContent, markup);
+  assert.equal(line.querySelector('img'), null);
 });
