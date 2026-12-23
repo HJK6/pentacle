@@ -147,7 +147,11 @@ def unfiled(conn):
     # An uncertain attempt remains work until the receiver outcome is known.
     if not conn.execute("SELECT 1 FROM v2_thread_chats LIMIT 1").fetchone():
         return
-    rows = tags.history_query(conn, f"""SELECT DISTINCT c.thread_id, r.to_stream_id, r.request_id
+    # The ordinary feature reader has no archive binding. It can inspect
+    # live claims while filing catches up. Writers and history snapshots
+    # must prove the full receipt chain, even after a generation is retired.
+    live_only = not getattr(conn, "history_reader", False) and conn.execute("PRAGMA query_only").fetchone()[0]
+    sql = f"""SELECT DISTINCT c.thread_id, r.to_stream_id, r.request_id
         FROM v2_thread_chats c JOIN v2_thread_filing_state f
         ON f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
         AND f.source IN ('desk_chat_started','plus_started')
@@ -160,9 +164,14 @@ def unfiled(conn):
         AND NOT EXISTS (SELECT 1 FROM v2_thread_filing_state p WHERE p.source='reply'
             AND p.subject_stream=c.stream_id AND p.subject_id=r.request_id)
         AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a
-            WHERE a.lead_stream_id=c.stream_id AND a.request_id=r.request_id)""")
+            WHERE a.lead_stream_id=c.stream_id AND a.request_id=r.request_id)"""
+    rows = conn.execute(sql) if live_only else tags.history_query(conn, sql)
     for thread, stream, request in rows:
-        history = tags.receipt_rows(conn, request, stream).fetchall()
+        if live_only:
+            history = conn.execute(f"""SELECT rowid AS receipt_rowid,* FROM {tags.RECEIPT_TABLE}
+                WHERE request_id=? AND to_stream_id=? ORDER BY rowid""", (request, stream)).fetchall()
+        else:
+            history = tags.receipt_rows(conn, request, stream).fetchall()
         chat = registration(conn, stream, history)
         if not chat or chat["thread_id"] != thread or not _at_admission(conn, chat, history[0]):
             continue

@@ -1673,7 +1673,9 @@ class ThreadLedger:
         try:
             history = (action in {"tags", "audit", "thread.append.status", thread_record.STATUS,
                                   thread_start.STATUS, thread_answer.READ, thread_status.READ}
-                       or action == thread_home.HISTORY
+                       or action in (thread_home.HISTORY, "thread.review")
+                       or (action == "thread.list" and args.get("view") == "open_attention"
+                           and args.get("overview") is True and args.get("include_context") is True)
                        or (action == "timeline" and args.get("full") is True))
             result = await self.store.read_feature(operation, slow=history)
             if action == thread_answer.READ:

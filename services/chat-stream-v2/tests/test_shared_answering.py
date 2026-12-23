@@ -432,6 +432,10 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
     from test_thread_spawn import clients, operator
     import queued_send_now
 
+    if case == "prefile":
+        import test_send_semantics
+        from store import Store
+        monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "prefile.db")))
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
@@ -513,7 +517,14 @@ def test_same_generation_delivery(tmp_path, monkeypatch, case):
             if case == "prefile":
                 assert (await send("prefile"))["submission_confirmed"]
                 from test_thread_wake import decide
+                import thread_organization
                 await rpc(h, "setting.set", name="thread.evolution.writes", value="on")
+                for paired in (False, True):
+                    assert await h.store.read_feature(lambda c: identity in thread_organization.unanswered(
+                        c, ledger.composite_stream, "operator:fixture"), slow=paired)
+                view = await rpc(h, "thread.list", view="open_attention", overview=True, include_context=True)
+                assert identity in {row["thread_id"] for row in view["threads"]}
+                assert not (await rpc(h, "thread.review"))["settled"]
                 with pytest.raises(VerbError, match="thread_pending_reply"):
                     await decide(h, identity, "finish", "close", evidence="receipt")
                 return
