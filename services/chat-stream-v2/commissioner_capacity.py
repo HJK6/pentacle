@@ -59,7 +59,10 @@ class CommissionerCapacity:
     def __init__(self, server):
         self.server = server
 
-    def home_launch(self, conn, msg):
+    async def home_launch(self, msg):
+        return await self.server.thread_ledger.write(lambda conn: self._check_home_launch(conn, msg))
+
+    def _check_home_launch(self, conn, msg):
         import home_discussion
         return home_discussion.check_launch(conn, self.server, msg)
 
@@ -76,7 +79,7 @@ class CommissionerCapacity:
 
         def check(conn, now):
             if auth.get("service_authenticated") and auth.get("service_actor") == "daemon:home-discussion":
-                self.home_launch(conn, msg)
+                self._check_home_launch(conn, msg)
             runtime = getattr(self.server, "account_runtime", None)
             if restore_generation or (predecessor and self._protected_handoff(
                 conn, runtime, predecessor, commissioner, generation, direct_operator, target_role

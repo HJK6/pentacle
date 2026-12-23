@@ -3880,7 +3880,7 @@ class SpawnCtl:
             # The boot permit can be queued long after the initial capacity claim.
             if self.home_launch is None:
                 raise VerbError("home_discussion_unavailable", "Home admission is unavailable")
-            await self.store.submit(lambda c: self.home_launch(c, msg))
+            await self.home_launch(msg)
         creation_succeeded = False
         try:
             # Inject the creation nonce into the pane's environment (spec §D1) so
