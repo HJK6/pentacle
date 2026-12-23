@@ -14,7 +14,7 @@ function fixture(t) {
   const calls = [];
   const cc = {
     async threadScopeGet() { return {namespace:'a'.repeat(64),connectionGeneration:'1'}; },
-    threadList() { return new Promise(resolve => calls.push(resolve)); },
+    threadList(_scope, _view, mode) { return new Promise(resolve => { resolve.mode = mode; calls.push(resolve); }); },
     async threadShow() { return wire.show; },
     async threadTimeline() { return wire.timeline; },
   };
@@ -31,7 +31,7 @@ function fixture(t) {
     return current;
   }
   t.after(() => { current?.destroy(); env.close(); });
-  return {host, calls, open, clipboard, cc};
+  return {host, calls, open, clipboard, cc, readBrowse: makeHost.readBrowse, subscribeBrowse: makeHost.subscribeBrowse};
 }
 
 test('late list completion cannot replace Settings', async t => {
@@ -109,4 +109,114 @@ test('browse tab, lane identity and list scroll survive closing and reopening wi
   assert.equal(groups()[0].getAttribute('aria-expanded'), 'false');
   assert.equal(groups()[1].getAttribute('aria-expanded'), 'true');
   assert.equal(host.querySelector('.threads-list').scrollTop, 73);
+});
+
+test('reopening a confirmed list paints it before the next list reply, then refreshes', async t => {
+  const {host, calls, open, cc} = fixture(t);
+  const first = await open(); calls[0](wire.list); await flush();
+  assert.ok(host.querySelector('[aria-label="Open Existing"]'));
+  first.destroy();
+  const second = await open();
+  assert.equal(calls.length, 2, 'the next list request is pending');
+  assert.ok(host.querySelector('[aria-label="Open Existing"]'), 'confirmed rows are visible before refresh finishes');
+  assert.doesNotMatch(host.textContent, /Loading threads/);
+  calls[1]({ ...wire.list, threads: [{ ...wire.list.threads[0], title: 'Refreshed' }] }); await flush();
+  assert.ok(host.querySelector('[aria-label="Open Refreshed"]'));
+  second.destroy();
+  cc.threadScopeGet = async () => ({ namespace: 'a'.repeat(64), connectionGeneration: '2' });
+  await open();
+  assert.equal(host.querySelector('[aria-label="Open Refreshed"]'), null, 'a new connection must verify its own list');
+  calls[2](wire.list); await flush();
+});
+
+test('reopening a confirmed conversation paints its page before show and timeline refresh, and a refusal retires it', async t => {
+  const {host, calls, open, cc} = fixture(t);
+  const transcriptView = { renderTranscriptTimelineHtml: ({ transcriptItems }) => transcriptItems.map(row => `<p>${row.text}</p>`).join('') };
+  const first = await open({transcriptView}); calls[0](wire.list); await flush();
+  host.querySelector('[aria-label="Open Existing"]').click(); await flush(); await flush();
+  assert.match(host.textContent, /Both checks passed/);
+  first.destroy();
+  let showReply, pageReply;
+  cc.threadShow = () => new Promise(resolve => { showReply = resolve; });
+  cc.threadTimeline = () => new Promise(resolve => { pageReply = resolve; });
+  const second = await open({transcriptView, initialThreadId: wire.show.thread_id});
+  assert.match(host.textContent, /Both checks passed/, 'cached page is visible while list and show are pending');
+  assert.equal(host.querySelector('[data-next-message]'), null, 'cached history grants no write capability');
+  assert.equal(typeof showReply, 'function');
+  calls[1](wire.list); showReply(wire.show); await flush(); await flush();
+  assert.match(host.textContent, /Both checks passed/, 'fresh show does not blank the cached page');
+  assert.equal(typeof pageReply, 'function');
+  const updated = { ...wire.timeline, entries: wire.timeline.entries.map((entry, index) => index ? entry
+    : { ...entry, text: 'Refreshed answer' }) };
+  pageReply(updated); await flush(); await flush();
+  assert.match(host.textContent, /Refreshed answer/);
+  second.destroy();
+  const third = await open({transcriptView, initialThreadId: wire.show.thread_id});
+  assert.match(host.textContent, /Refreshed answer/);
+  showReply({ code: 'thread_unavailable' }); await flush(); await flush();
+  assert.doesNotMatch(host.textContent, /Refreshed answer/);
+  calls[2](wire.list); await flush();
+  third.destroy();
+  await open({transcriptView});
+  assert.equal(host.querySelector('[aria-label="Open Existing"]'), null, 'a pre-denial list cannot restore the refused row');
+  assert.doesNotMatch(host.textContent, /Refreshed answer/);
+  calls[3](wire.list); await flush();
+});
+
+test('Assistant browse and the mounted picker share one scoped passive list and the refusal fence', async t => {
+  const {host, calls, open, cc, readBrowse, subscribeBrowse} = fixture(t);
+  const notices = [];
+  const unsubscribe = subscribeBrowse(() => notices.push('changed'));
+  t.after(unsubscribe);
+  const first = readBrowse(), joined = readBrowse({ refresh: true }); await flush();
+  assert.equal(calls.length, 1); assert.equal(calls[0].mode, 'refresh');
+  calls[0](wire.list);
+  const [a, b] = await Promise.all([first, joined]);
+  assert.deepEqual(a, b); assert.equal(a[0].id, wire.show.thread_id);
+  assert.equal((await readBrowse())[0].mark, a[0].mark);
+  assert.equal(calls.length, 1, 'an accepted overview is reused without another RPC');
+
+  const mounted = await open();
+  assert.ok(host.querySelector('[aria-label="Open Existing"]'));
+  assert.equal(calls[1].mode, undefined, 'opening still performs its own foreground read');
+  const beforeDenial = readBrowse({ refresh: true }); await flush();
+  assert.equal(calls.length, 2, 'a passive reader joins the foreground request');
+  cc.threadShow = async () => ({ code: 'thread_unavailable' });
+  host.querySelector('[aria-label="Open Existing"]').click(); await flush(); await flush();
+  const remaining = a.filter(row => row.id !== wire.show.thread_id).map(row => row.id);
+  assert.deepEqual((await readBrowse()).map(row => row.id), remaining, 'explicit denial immediately retires the refused row');
+  const afterDenialJoin = readBrowse({ refresh: true }); await flush();
+  assert.equal(calls.length, 2, 'joining a pending read does not issue another RPC');
+  calls[1](wire.list); assert.deepEqual((await beforeDenial).map(row => row.id), remaining, 'a joined pre-denial RPC retains its original issue ticket');
+  assert.deepEqual((await afterDenialJoin).map(row => row.id), remaining, 'joining after denial cannot reauthorize the old response');
+  await flush(); mounted.destroy();
+  const fresh = readBrowse({ refresh: true }); await flush(); calls[2](wire.list);
+  assert.equal((await fresh)[0].id, wire.show.thread_id, 'a genuinely newer authorized overview can return the row');
+  cc.threadScopeGet = async () => ({ namespace: 'b'.repeat(64), connectionGeneration: '2' });
+  assert.equal(await readBrowse(), null);
+  assert.ok(notices.length > 0, 'browse consumers are notified of changes and refusal');
+});
+
+test('cached direct link verifies by ID while the attention list filters it, and late reads respect Back', async t => {
+  const {host, calls, open, cc} = fixture(t);
+  const transcriptView = { renderTranscriptTimelineHtml: ({ transcriptItems }) => transcriptItems.map(row => `<p>${row.text}</p>`).join('') };
+  const first = await open({transcriptView}); calls[0](wire.list); await flush();
+  host.querySelector('[aria-label="Open Existing"]').click(); await flush(); await flush();
+  assert.match(host.textContent, /Both checks passed/); first.destroy();
+  let showReply, showCount = 0;
+  cc.threadShow = () => { showCount++; return new Promise(resolve => { showReply = resolve; }); };
+  const second = await open({transcriptView, initialThreadId: wire.show.thread_id});
+  assert.match(host.textContent, /Both checks passed/);
+  calls[1]({ ...wire.list, view: 'open_attention', threads: [] }); await flush();
+  assert.equal(showCount, 1, 'the pending exact show owns the filtered selection');
+  assert.match(host.textContent, /Both checks passed/);
+  showReply(wire.show); await flush(); await flush();
+  assert.match(host.textContent, /Both checks passed/); second.destroy();
+
+  await open({transcriptView, initialThreadId: wire.show.thread_id});
+  assert.match(host.textContent, /Both checks passed/);
+  host.querySelector('.threads-back').click();
+  calls[2](wire.list); showReply(wire.show); await flush(); await flush();
+  assert.equal(host.querySelector('.threads-history'), null, 'a late refresh does not reopen a thread after Back');
+  assert.ok(host.querySelector('[aria-label="Open Existing"]'));
 });
