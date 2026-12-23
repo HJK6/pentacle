@@ -4528,6 +4528,7 @@ class Server:
         _inspect_composite = self._composite_for(stream_id)
         if _inspect_composite is not None:
             recent_events = await _inspect_composite.enrich_events(recent_events)
+        recent_events = [_strip_thread_origin_facts(event) for event in recent_events]
         bootstrap_event = bool(recent_events) or bool(session.get("_bootstrap_event_seen"))
         if not bootstrap_event:
             bootstrap_event = bool(

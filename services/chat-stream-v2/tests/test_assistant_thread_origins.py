@@ -220,6 +220,11 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                     assert before.get("error_code") == after.get("error_code")
                     assert origins.strip_origins(after.get("events", [])) == before.get("events", [])
                     assert direction(after.get("events", [])) == {}
+                    inspected = await unauthorized("inspect_stream", stream_id=COMPOSITE_CHAT, event_tail=20)
+                    assert inspected["type"] == "inspect_stream.ok", inspected
+                    assert any(event.get("message_id") == pub for event in inspected["recent_events"])
+                    assert all("thread" not in event.get("raw", {}) and "thread_origin" not in event.get("raw", {})
+                               for event in inspected["recent_events"])
                 await assert_optional_failure(h, client, publication, expected, monkeypatch)
                 await assert_ordinary_audience(h, client, phone, credential, first, other, pub, expected)
 
