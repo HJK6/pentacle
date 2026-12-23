@@ -20,6 +20,7 @@ import math
 import shlex
 import sqlite3
 import time
+import unicodedata
 from typing import Any, Callable
 
 from message_envelopes import build_notice_body
@@ -1762,6 +1763,24 @@ def _assistant_actor_conn(conn, actor, generation):
     return dict(row)
 
 
+def _typed_dispatch_wire(physical, wire):
+    """The recorded input of a direct dispatch: its envelope, after a picture's staged paths
+    and before any held context."""
+    from store import _send_metadata
+    from tell_proof import trigger_wire
+
+    for row in reversed(physical):
+        proof = (_send_metadata(row) or {}).get("_input_proof")
+        if isinstance(proof, dict) and isinstance(proof.get("wire_text"), str):
+            trigger = trigger_wire({**proof, "text": proof["wire_text"]}) or ""
+            # The paths' caption is trimmed and composed before it is typed.
+            caption = unicodedata.normalize("NFC", wire.strip())
+            if trigger == wire or row["attachments_json"] != "[]" and trigger.endswith(": " + caption):
+                return proof["wire_text"]
+            return None
+    return None
+
+
 def direct_dispatch_user_proof(conn, route):
     """Prove consumption of the exact direct operator dispatch in its current seat.
 
@@ -1769,8 +1788,9 @@ def direct_dispatch_user_proof(conn, route):
     excludes these wires; only this route may opt in to the structured USER check.
     """
     from store import (_effective_send_receipt_row, _history_lifecycle_conn,
-                       _physical_send_rows, _proved_send_user_conn, _send_attempt_lifecycle)
-    from tell_proof import send_proofs
+                       _physical_send_rows, _proved_send_user_conn, _retained_send_events,
+                       _send_attempt_lifecycle)
+    from tell_proof import is_primary_claude_input, send_proofs
 
     if (route["routing_state"] != "resolved" or route["delivery_state"] not in {"committed_pending", "uncertain"}
             or not str(route["actor_stream_id"] or "").startswith("operator:")):
@@ -1792,8 +1812,15 @@ def direct_dispatch_user_proof(conn, route):
     scope = _history_lifecycle_conn(conn, target, None)
     if scope[1] != generation:
         return None
-    deliveries = [data["delivery"] for data, _ in send_proofs(conn, target, wire, scope=scope)]
-    owned = [d for d in deliveries if d["_send_request_id"] == dispatch and d["text"] == wire
+    latest = _effective_send_receipt_row(conn, target, dispatch)
+    typed = latest and _typed_dispatch_wire(
+        _physical_send_rows(conn, target, (dispatch, latest["receipt_id"])), wire)
+    if not typed:
+        return None
+    # Only the bare envelope belongs to its route. Any longer input needs its send's own stamp.
+    direct = dispatch if typed == wire else None
+    deliveries = [data["delivery"] for data, _ in send_proofs(conn, target, typed, scope=scope)]
+    owned = [d for d in deliveries if d["_send_request_id"] == dispatch and d["text"] == typed
              and d.get("from_stream_id") == route["stream_id"]]
     if len(owned) != 1:
         return None
@@ -1802,18 +1829,21 @@ def direct_dispatch_user_proof(conn, route):
     physical = _physical_send_rows(conn, target, (dispatch, receipt_id))
     if not physical or _send_attempt_lifecycle(conn, physical) != scope:
         return None
-    latest = _effective_send_receipt_row(conn, target, dispatch)
-    if (latest is None or latest["receipt_id"] != receipt_id or latest["from_stream_id"] != route["stream_id"]
+    if (latest["receipt_id"] != receipt_id or latest["from_stream_id"] != route["stream_id"]
             or latest["state"] not in {"accepted", "landed"} or latest["reason"] == "front_desk_held"):
         return None
     occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True,
-                                        direct_dispatch_id=dispatch)
+                                        direct_dispatch_id=direct)
     if occurrence is not None:
         return occurrence, latest, True
-    occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, direct_dispatch_id=dispatch)
-    if occurrence is not None:
-        return occurrence, latest, False
-    return None
+    occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, direct_dispatch_id=direct)
+    if occurrence is None:
+        return None
+    if direct is None:
+        members = [_retained_send_events(conn, member) for member in occurrence.member_ids]
+        if not all(row and is_primary_claude_input(json.loads(row["event_json"])) for row in members):
+            return None
+    return occurrence, latest, False
 
 
 def _closed_bound_target_conn(conn, target, generation):
