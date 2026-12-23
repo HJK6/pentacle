@@ -407,7 +407,11 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 assert await h.store.read_feature(lambda c: tid in thread_organization.unanswered(
                     c, ledger.composite_stream, "operator:fixture"))
             if case == "denied":
-                previews(await rpc(h, "timeline", thread=tid, full=True))  # Different authenticated principal.
+                # Another of the operator's devices reads the same text. A scoped credential does not.
+                other = await rpc(h, "timeline", thread=tid, full=True)
+                full_native(other, sid, "first", FIRST)
+                full_native(other, sid, str(answer), REPLY)
+                previews(await rpc(h, "timeline", thread=tid))
                 previews(await client.rpc("thread_ledger.timeline", thread=tid))
                 ledger.public_append_standing_checker = lambda conn, source: True
                 for kind in ("direct_message", "direct_reply"):
@@ -498,7 +502,7 @@ def test_manual_plus(tmp_path, monkeypatch, case):
             history = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             assert sum(r.get("text") == "Second response" for r in history["entries"]) == 1, history
             if case.startswith("resume"):
-                previews(await rpc(h, "timeline", thread=tid, full=True))
+                assert (await rpc(h, "timeline", thread=tid, full=True))["entries"] == history["entries"]
                 if case == "resume-claim":
                     full_native(history, sid, "unanswered", OUTSTANDING)
                     assert await h.store.read_feature(lambda c: [
@@ -510,5 +514,60 @@ def test_manual_plus(tmp_path, monkeypatch, case):
                 full_native(history, sid, "first", FIRST)
                 full_native(history, sid, str(answer), REPLY)
             assert h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("case", ["other-input", "two-questions", "later-proof", "unrelated"])
+def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case):
+    """A reply is read in full when, and only when, the filer links it to a filed question."""
+    async def journey(h):
+        _, filing = await prepare(h)
+        pane = Pane()
+        monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=pane,
+                                                         machine=_native_machine(tmp_path)))
+        async with clients(h, tmp_path) as (_, (_, phone)), operator(h, phone) as client:
+            await enable(h)
+            opened_chat = await client.rpc(SPAWN, request_id="plus", **choice())
+            tid, chat = opened_chat["thread_id"], opened_chat["chat"]
+            sid = chat["stream_id"]
+            install_transcript(h, monkeypatch)
+            keys = ["first", "second"] if case == "two-questions" else ["first"]
+            for key in keys:
+                assert (await client.rpc("send", to_stream_id=sid, request_id=key, optimistic_id=key,
+                                         text=FIRST))["submission_confirmed"]
+            if case == "other-input":
+                await native_event(h, sid, "Unlinked input before the answer", "user", "peer")
+            answer = await native_event(h, sid, REPLY, "assistant", "response")
+            await filing.tick()
+            if case == "later-proof":
+                def split_proof(conn):
+                    # The first landed copy can precede ingest's proof. A later copy carries it.
+                    row, = conn.execute("SELECT rowid,* FROM v2_send_receipts WHERE request_id='first' AND state='landed'"
+                                        " ORDER BY rowid LIMIT 1").fetchall()
+                    copy = {k: row[k] for k in row.keys() if k != "rowid"}
+                    with conn:
+                        conn.execute(f"INSERT INTO v2_send_receipts({','.join(copy)}) VALUES({','.join('?' * len(copy))})",
+                                     tuple(copy.values()))
+                        conn.execute("UPDATE v2_send_receipts SET meta_json=json_set(meta_json,"
+                                     "'$._input_proof.proof_state','pending','$._input_proof.proof_event_id',NULL)"
+                                     " WHERE rowid=?", (row["rowid"],))
+                await h.store.submit(split_proof)
+            await h.store.mark_closed(*sid.split(":"), closed_at=iso_now(), pane_status="pane_dead",
+                                      expected_generation=chat["generation"], close_kind="session_close",
+                                      death_evidence="terminated")
+            await h.sessions.refresh()
+            if case == "unrelated":
+                await native_event(h, sid, "Input from elsewhere", "user", "elsewhere")
+                private = await native_event(h, sid, "An answer to someone else. " * 12 + "END-ELSEWHERE",
+                                             "assistant", "elsewhere-answer")
+                await rpc(h, "tag.add", subject="direct_reply:" + str(private), stream=sid, tag="thread:" + tid)
+            page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+            for key in keys:
+                full_native(page, sid, key, FIRST)
+            full_native(page, sid, str(answer), REPLY)
+            if case == "unrelated":
+                row, = [r for r in page["entries"] if r["subject_id"] == str(private)]
+                assert not row.get("full_text") and "END-ELSEWHERE" not in json.dumps(page)
 
     _run(tmp_path, journey, front_desk=True)

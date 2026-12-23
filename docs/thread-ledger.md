@@ -260,6 +260,18 @@ also after a resumed session closes and moves to the archive. The archived
 session counts only if it closed within the latest run. Otherwise those
 entries show their opening words.
 
+A Plus Chat whose original session has confirmed death evidence keeps its
+history readable in full, with or without a successor lead. This grants no
+send. A reply is returned in full when the rule that filed it links it to a
+question filed on the same thread.
+
+Each of the operator's devices has its own credential. A full timeline read
+returns the same text of an ordinary thread to every unscoped operator
+credential, whichever device opened the thread or sent the message. Scoped
+credentials, seats, protected and private sources keep their own limits.
+Sending, retrying and reconciling a request still require the credential
+that sent it.
+
 For existing threads without a native binding, the scoped transcript
 uses Chat's message display, upload indicator and Working row. Opening
 metadata stays in the ledger, and the conversation shows lead changes in

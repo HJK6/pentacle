@@ -83,6 +83,12 @@ def _closed(conn, chat):
         return old
 
 
+def closed_source(conn, identity):
+    """A confirmed close ends the Chat view. Its history stays readable without a successor."""
+    chat = _plus(conn, identity)
+    return bool(chat and not thread_direct.membership(conn, chat["stream_id"]) and _closed(conn, chat))
+
+
 def _live_lead(conn, parent, identity, binding):
     row = _seat_conn(conn, binding["stream_id"])
     return (row and row["provider"] in {"claude", "codex"} and row["pane_status"] == "pane_alive"
