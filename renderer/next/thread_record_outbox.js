@@ -23,8 +23,9 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
       || (sent ? typeof row.dispatchId !== 'string' || !row.dispatchId.trim() : row.dispatchId !== null)) {
       throw new Error('Invalid stored thread record');
     }
+    const happenedAt = typeof row.happenedAt === 'string' && Number.isFinite(Date.parse(row.happenedAt)) ? row.happenedAt : null;
     return { intent: Object.freeze(intent), state: row.state, dispatchId: row.dispatchId,
-      ...(row.destinationThreadId && {destinationThreadId: row.destinationThreadId}) };
+      ...(happenedAt && { happenedAt }), ...(row.destinationThreadId && {destinationThreadId: row.destinationThreadId}) };
   }
   async function index(tx, thread) {
     const ids = await tx.get(indexKey(thread)) ?? [];
@@ -46,6 +47,7 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
   }
   function persist(source, draftVersion) {
     const intent = Object.freeze(threadRecordAppend(source));
+    const happenedAt = new Date(Date.now()).toISOString();
     return transaction(async tx => {
       const ids = await index(tx, intent.thread_id);
       if (ids.includes(intent.request_id)) {
@@ -53,14 +55,14 @@ function createThreadRecordOutbox({ key, check, store, consumeDraft }) {
         if (prior?.state !== 'draft' || prior.intent.input !== intent.input
             || JSON.stringify(threadMedia(prior.intent)) !== JSON.stringify(threadMedia(intent))) throw new Error('Draft changed');
         await consumeDraft(tx, intent, draftVersion);
-        await tx.put(rowKey(intent.request_id), {intent, state: 'not_submitted', dispatchId: null});
+        await tx.put(rowKey(intent.request_id), {intent, state: 'not_submitted', dispatchId: null, happenedAt: prior.happenedAt || happenedAt});
         return intent;
       }
       if (await tx.get(rowKey(intent.request_id)) != null
         || await tx.get(key('request', intent.request_id)) != null) throw new Error('Thread record already exists');
       // A recording has its own identity and never consumes a newer typed draft.
       if (!intent.voice || draftVersion !== undefined) await consumeDraft(tx, intent, draftVersion);
-      await tx.put(rowKey(intent.request_id), { intent, state: 'not_submitted', dispatchId: null });
+      await tx.put(rowKey(intent.request_id), { intent, state: 'not_submitted', dispatchId: null, happenedAt });
       await tx.put(indexKey(intent.thread_id), [...ids, intent.request_id]);
       return intent;
     });

@@ -16,7 +16,7 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
     const sends = new Map();
     host.replaceChildren();
     const working = new Set();
-    for (const { intent, state, destinationThreadId } of local) {
+    for (const { intent, state, destinationThreadId, happenedAt } of local) {
       const id = intent.request_id;
       const presentation = threadRecordPresentation(state);
       if (presentation.state === 'draft') {
@@ -32,7 +32,7 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
       if (destinationThreadId && destinationThreadId !== threadId) continue;
       // Do not append old saved messages from outside the loaded history.
       if (presentation.state !== 'sent') visible.add(id);
-      sends.set(id, { local: visible.has(id), text: intent.input, attachments: intent.attachments, voice: intent.voice,
+      sends.set(id, { local: visible.has(id), happenedAt, text: intent.input, attachments: intent.attachments, voice: intent.voice,
         ...(presentation.state === 'sent' ? { receiptCaption: 'sent' } : { sendState: presentation.state }),
         ...(presentation.retry && writable() && { optimisticId: id }) });
     }

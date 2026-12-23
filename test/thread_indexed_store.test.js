@@ -48,6 +48,8 @@ test('V2 consumes its draft atomically and preserves the scoped ID, input and te
   assert.deepEqual(await first.records.list('t'), []);
   assert.equal(await first.readDraft('t'), intent.input);
   await first.records.persist(intent, version);
+  const [{ happenedAt }] = await first.records.list('t');
+  assert.ok(Number.isFinite(Date.parse(happenedAt)));
   assert.equal(await first.readDraft('t'), '');
   await first.saveDraft('t', 'newer text');
   await assert.rejects(first.records.start({ ...intent, input: 'changed' }), /unavailable/);
@@ -58,7 +60,7 @@ test('V2 consumes its draft atomically and preserves the scoped ID, input and te
   const next = box('a');
   assert.deepEqual(await box('b').records.list('t'), []);
   assert.deepEqual(await next.records.list('other'), []);
-  assert.deepEqual(await next.records.list('t'), [{ intent, state: 'unknown', dispatchId: null }]);
+  assert.deepEqual(await next.records.list('t'), [{ intent, state: 'unknown', dispatchId: null, happenedAt }]);
   assert.deepEqual(await next.listIntents('t'), []);
   assert.equal(await next.readDraft('t'), 'newer text');
   await assert.rejects(next.records.start(intent), /unavailable/);
@@ -71,6 +73,22 @@ test('V2 consumes its draft atomically and preserves the scoped ID, input and te
   await assert.rejects(next.records.start(intent), /unavailable/);
   store.close();
   store = await openThreadIndexedStore({ indexedDB, name: 'records' });
-  assert.deepEqual(await box('a').records.list('t'), [{ intent, state: 'answered', dispatchId: 'route' }]);
+  assert.deepEqual(await box('a').records.list('t'), [{ intent, state: 'answered', dispatchId: 'route', happenedAt }]);
+  store.close();
+});
+
+
+test('an older V2 record with no time retains its exact identity and can reconcile', async () => {
+  const store = await openThreadIndexedStore({ indexedDB: fakeIndexedDB(), name: 'legacy' });
+  const intent = { type: 'thread_ledger.thread.append.v2', thread_id: 't', request_id: 'legacy', input: 'Earlier input' };
+  const key = (...parts) => JSON.stringify(['thread-outbox-v1', 'a', 'profile', ...parts]);
+  await store.transact(async tx => {
+    await tx.put(key('v2-request', 'legacy'), { intent, state: 'unknown', dispatchId: null });
+    await tx.put(key('v2-requests', 't'), ['legacy']);
+  });
+  const records = createThreadOutbox({ store, scope: 'a', clientId: 'profile' }).records;
+  assert.deepEqual(await records.list('t'), [{ intent, state: 'unknown', dispatchId: null }]);
+  await records.accept(intent, { type: intent.type + '.ok', thread_id: 't', request_id: 'legacy', state: 'saved', dispatch_id: 'route' });
+  assert.deepEqual(await records.list('t'), [{ intent, state: 'saved', dispatchId: 'route' }]);
   store.close();
 });

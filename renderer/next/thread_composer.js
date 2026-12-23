@@ -8,7 +8,7 @@ const { mountComposer } = require('./composer');
 
 async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, makeIntent, getShow, isCurrent, isCurrentRead = isCurrent,
   leadChange, closedRevision, destinations = [],
-  cc, mediaEnabled = false, recordEnabled = false, pendingEnabled = false, onSends = () => {}, onSaved = () => {}, onReply = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView }) {
+  cc, mediaEnabled = false, recordEnabled = false, pendingEnabled = false, onSends = () => {}, onSaved = () => {}, onReply = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView, recorderOptions }) {
   if (!thread?.id || !outbox || !draftQueue || !actions || typeof makeIntent !== 'function' || typeof getShow !== 'function'
       || typeof isCurrent !== 'function' || typeof isCurrentRead !== 'function' || typeof acquirePreparation !== 'function') throw new TypeError('Thread composer dependencies required');
   const draft = await draftQueue.load(thread.id, outbox);
@@ -20,7 +20,7 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   voice.className = 'voice-host';
   transcript?.append(voice);
   const composer = mountComposer({ host, transcript: transcript ? voice : undefined, cc, streamId: mediaEnabled ? `thread:${thread.id}` : '', draftKey: `thread:${thread.id}`, drafts,
-    placeholder: `Message ${thread.title}`, env, submitText: submit,
+    placeholder: `Message ${thread.title}`, env, recorderOptions, submitText: submit,
     submitMedia: mediaEnabled ? submit : undefined, onImagesChanged: () => changed() });
   const input = host.querySelector('[data-next-message]');
   const send = host.querySelector('[data-next-send]');

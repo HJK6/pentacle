@@ -240,7 +240,7 @@ const chatView = require('esbuild').buildSync({
 
 async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(64), show = () => noLead,
   reply = () => ({}), list = wire.list, select = true, onRevoke, onNavigate, onScopeCheck, media = {}, timeline = () => wire.timeline,
-  mount = mountThreadPanel } = {}) {
+  mount = mountThreadPanel, recorderOptions } = {}) {
   const dom = new JSDOM('<div id="host"></div>', { runScripts: 'outside-only' }), env = dom.window, doc = env.document;
   env.eval(chatView);
   const timers = [], frames = [], sender = {}, connectionState = { open: true, epoch: 1 };
@@ -264,7 +264,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
     } }, {});
   const panel = await mount(doc.querySelector('#host'), { cc: {...cc, ...media}, env, onRevoke, onNavigate,
     boundary: createThreadShellBoundary({ readScope: cc.threadScopeGet }),
-    openStore: async () => store, transcriptView: env.chatView,
+    openStore: async () => store, transcriptView: env.chatView, recorderOptions,
     icons: { threads: '<svg data-test-thread></svg>' } });
   async function close() { await panel.destroy(); env.close(); }
   t.after(close);
@@ -1137,10 +1137,10 @@ test('media withdrawal at fresh show never sends the caption alone or loses the 
   assert.match(page.doc.body.textContent, /unavailable|could not save/i);
 });
 
-function installVoiceCapture(page) {
+function installVoiceCapture(page, onCapture = () => {}) {
   const env = page.doc.defaultView;
   env.isSecureContext = true;
-  env.navigator.mediaDevices = {getUserMedia: async () => ({getTracks: () => []})};
+  env.navigator.mediaDevices = {getUserMedia: async constraints => { onCapture(constraints); return {getTracks: () => []}; }};
   env.AudioContext = class {
     async resume() {} async close() {}
     createMediaStreamSource() { return {connect() {}, disconnect() {}}; }
@@ -2124,4 +2124,46 @@ test('ledger conversation prepends an older photo page around a lead change with
   assert.ok(index('Older reply') < index('Thread lead changed') && index('Thread lead changed') < index('Newer reply'));
   assert.equal(texts.filter(text => text.includes('Newer reply')).length, 1);
   assert.ok(history.querySelector('[data-attachment-key]') || history.querySelector('img'), 'photo is still rendered');
+});
+
+for (const mode of ['opening', 'existing']) test(`${mode} thread editor uses the selected Chat microphone`, async t => {
+  const captures = [], recorderOptions = { getDeviceId: () => 'preferred-mic' };
+  const options = { list: mediaList, show: withMedia, recorderOptions };
+  const page = mode === 'opening' ? await openFirstMessage(t, options) : await recordPanel(t, { ...options, list: wire.list });
+  const env = installVoiceCapture(page, constraints => captures.push(constraints));
+  const input = page.doc.querySelector('[data-next-message]');
+  input.dispatchEvent(new env.Event('input')); await flush();
+  page.doc.querySelector('[data-next-mic]').click(); await flush();
+  assert.deepEqual(captures, [{ audio: { deviceId: { exact: 'preferred-mic' } } }]);
+  page.doc.querySelector('[data-next-voice-cancel]').click(); await flush();
+});
+
+test('a retained photo send keeps its original time across reopen and joins an exact older echo', async t => {
+  const originalTime = '2026-12-22T18:30:00.000Z';
+  const clock = t.mock.method(Date, 'now', () => Date.parse(originalTime));
+  const first = await recordPanel(t, { show: withMedia, timeline: () => timelinePage([]),
+    reply: frame => { if (frame.type === appendV2) throw new Error('fixture connection lost'); return {}; },
+    media: { chatUploadBlob: async () => uploaded } });
+  await pickPhoto(first);
+  first.input.value = 'Old photo'; first.input.dispatchEvent(new first.doc.defaultView.Event('input')); await flush();
+  first.button('Send').click(); await flush();
+  const [sent] = first.calls(appendV2);
+  assert.equal(sent.input, 'Old photo'); assert.equal(sent.attachments.length, 1);
+  const [stored] = await first.box.records.list(threadId);
+  assert.equal(stored.happenedAt, originalTime);
+  assert.equal(Object.hasOwn(sent, 'happenedAt'), false, 'outbox time is local metadata');
+  await first.close(); clock.mock.restore();
+  const recent = { ...wire.timeline.entries[0], subject_id: 'recent', happened_at: '2026-12-23T00:41:22Z', text: 'Recent reply' };
+  const echo = { ...wire.timeline.entries[1], subject_id: 'old-photo-echo', request_id: sent.request_id, happened_at: originalTime,
+    text: sent.input, attachments: sent.attachments };
+  const reopened = await recordPanel(t, { store: first.store, show: withMedia,
+    timeline: ({ after_key: after }) => after ? timelinePage([echo]) : timelinePage([recent]),
+    reply: frame => frame.type === lookupV2 ? { original_request_id: sent.request_id, state: 'unknown' } : {} });
+  const rows = () => [...reopened.doc.querySelectorAll('.threads-history [data-transcript-key]')];
+  assert.match(rows()[0].textContent, /Old photo/); assert.match(rows()[1].textContent, /Recent reply/);
+  const pending = rows()[0], key = pending.dataset.transcriptKey;
+  reopened.button('Show earlier messages').click(); await flush();
+  assert.equal(rows()[0], pending); assert.equal(rows()[0].dataset.transcriptKey, key);
+  assert.equal(rows().filter(row => row.textContent.includes('Old photo')).length, 1);
+  assert.match(rows()[0].textContent, /Sent/); assert.equal(reopened.calls(appendV2).length, 0);
 });

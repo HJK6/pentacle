@@ -1,6 +1,7 @@
 'use strict';
 
 const { decorateSendLines } = require('./chat_status');
+const { compareTranscriptTimes } = require('../../pentacle-chat-core/src/services/transcriptTime.ts');
 
 // Project registry facts in the Chat face only. Keep the ledger identities and
 // raw source rows for paging and audit, including rows with no visible bubble.
@@ -55,6 +56,9 @@ function withThreadSends(history, sends) {
   for (const [requestId, turn] of remaining) {
     if (turn.local) rows.push({ ...turn, kind: 'input', requestId, identity: ['outgoing', requestId] });
   }
+  // Ledger rows already have an exact cursor order. A stable chronological
+  // merge places retained sends by their original time and keeps ledger ties.
+  if (rows.length > history.length) rows.sort((a, b) => compareTranscriptTimes(Date.parse(a.happenedAt), Date.parse(b.happenedAt)));
   return rows;
 }
 

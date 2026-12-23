@@ -12,6 +12,7 @@ import type {
   OptimisticSendStatus,
 } from '../types/pentacle';
 import { getHostOrder, getHostTheme } from './hostConfig';
+import { compareTranscriptTimes } from './transcriptTime';
 import { logTelemetry } from '../utils/telemetry';
 import { TELEMETRY_EVENTS } from '../utils/telemetryEvents';
 import { normalizePentacleHost } from './pentacleHosts';
@@ -481,8 +482,8 @@ function buildTranscriptEventSortKeys(events: readonly PentacleEvent[]): Map<Pen
 }
 
 function compareTranscriptEventSortKeys(left: TranscriptEventSortKey, right: TranscriptEventSortKey): number {
-  if (left.hasTime && right.hasTime && left.time !== right.time) return left.time - right.time;
-  if (left.hasTime !== right.hasTime) return left.hasTime ? -1 : 1;
+  const chronological = compareTranscriptTimes(left.time, right.time);
+  if (chronological) return chronological;
   if (left.hasSeq && right.hasSeq && left.seq !== right.seq) return left.seq - right.seq;
   if (left.hasSeq !== right.hasSeq) return left.hasSeq ? -1 : 1;
   return left.deterministicTie.localeCompare(right.deterministicTie);

@@ -30,7 +30,7 @@ const filingBindingKey = show => show && JSON.stringify([show.state, bindingPair
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
   icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor,
-  getInventory = () => ({}), subscribeInventory = () => () => {} } = {}) {
+  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace) throw new Error('Threads unavailable');
@@ -299,7 +299,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       return { ok: false, error: 'Thread start unconfirmed. Retry with the same selection.' };
     }
   }
-  const opening = threadOpeningView({ doc: host.ownerDocument, env, cc, media, namespace,
+  const opening = threadOpeningView({ doc: host.ownerDocument, env, cc, media, namespace, recorderOptions,
     store: scopedStore, checkScope, onNew: () => onNavigate?.(null, startChat), async refresh(openId) {
       await loadList();
       if (!disposed && openId && !boundary.current().threadId) view.open(openId);
@@ -484,7 +484,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         } });
       const selectedState = session.snapshot();
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
-      const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env,
+      const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env, recorderOptions,
         leadChange: change ? currentChange : null,
         recordEnabled: selectionRecord, cc: media, mediaEnabled: selectionRecord && lastShow?.media_protocol === 'thread_media_v1',
         closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
@@ -493,7 +493,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           if (closed || disposed || !readCurrent()) return;
           if (sends.size === next.size && [...next].every(([id, turn]) => {
             const prior = sends.get(id);
-            return prior && prior.local === turn.local && prior.sendState === turn.sendState
+            return prior && prior.local === turn.local && prior.happenedAt === turn.happenedAt && prior.sendState === turn.sendState
               && prior.receiptCaption === turn.receiptCaption && prior.optimisticId === turn.optimisticId;
           })) return;
           sends = next;
