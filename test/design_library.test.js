@@ -1039,3 +1039,38 @@ test('a browser that cannot start stops at the first screen after one attempt', 
   assert.equal(starts, 1, 'no second start');
   assert.equal(error.message, 'a: capture browser did not start: Browser closed during startup');
 });
+
+const closedDuringStartup = async () => { throw new Error('Browser closed during startup'); };
+const goneBrowser = async () => ({ version: () => 'fake-1', isConnected: () => false, close: async () => {} });
+for (const [when, profiled, launched] of [
+  ['cannot start before the first screen', false, closedDuringStartup],
+  ['cannot start at the first screen', true, closedDuringStartup],
+  ['goes away at the first screen', true, goneBrowser],
+]) {
+  test(`a re-record whose browser ${when} cannot be published`, async t => {
+    const x = lab(t); fixture.pages(x.drop, twoScreens());
+    const first = await x.publish(), out = path.join(x.root, 'derived'), before = png(x, first.revision_id, 'a');
+    t.mock.method(require('playwright').chromium, 'launch', launched);
+    if (!profiled) x.fake.hooks.captureProfile = undefined;
+    x.fake.hooks.capture = async ({ launch }) => { await launch(); throw new Error('Target closed'); };
+    await assert.rejects(x.cli('record', '--revision', first.revision_id, '--out', out), /^Error: a: capture browser (did not start|stopped): /);
+    const dir = path.join(out, fs.readdirSync(out)[0]);
+    L.finalize(dir);
+    assert.throws(() => L.publishRevision({ dir, library: path.join(x.root, 'other') }), /view a is incomplete/);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'screenshots/a.png')), before);
+  });
+}
+
+test('a prepared page that cannot be written still publishes the named source picture', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: fixture.page('A') }, files: { 'still.png': 'picture' } });
+  x.edit(d => { d.views[0].fallback = 'still.png'; });
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+    if (String(file).endsWith(path.join('prepared', 'a.html'))) throw new Error('disk full');
+    return write(file, ...rest);
+  });
+  const published = await x.publish();
+  assert.equal(published.current, true);
+  const [view] = x.revision(published.revision_id).manifest.views;
+  assert.deepEqual([view.compatibility.status, view.screenshots[0].path, view.prepared], ['screenshot/video-only', 'source/still.png', undefined]);
+});
