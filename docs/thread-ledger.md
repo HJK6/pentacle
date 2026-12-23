@@ -563,9 +563,18 @@ an operator decision on a previously filed ordinary thread through
 nonempty `reason` and `ruling_message_id`. For a park include `due_at`
 in UTC. Use the input ID of a composite operator message or a trusted
 landed operator send filed to an open ordinary thread of the same home.
-The ledger verifies provenance. The desk must check the decision covers
+For finish or park, the original operator message admitted directly to
+that exact thread through V2 also qualifies. The ledger verifies provenance. The desk must check the decision covers
 the chosen target and action. A publication, seat tell or caller-supplied
-message body cannot substitute for the input.
+message body cannot substitute for the input. For example:
+
+```sh
+agent-orch thread-ledger thread finish THREAD --request-id KEY \
+  --expected-revision REVISION --reason "Operator requested cleanup" \
+  --ruling-message-id INPUT_ID
+```
+
+Use `thread park` with the same flags and `--due-at UTC_TIME` to park.
 
 This path refuses protected, private and unfiled destinations, pending
 replies and active questions. It does not modify promises. Reconcile the

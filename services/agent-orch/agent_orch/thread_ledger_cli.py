@@ -16,7 +16,7 @@ FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "be
           "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
           "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
-          "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags",
+          "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags", "ruling_message_id", "due_at",
           "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions")
 
 
@@ -87,6 +87,13 @@ def register(subparsers, handler):
         command.add_argument("thread_id")
         if action == "rename":
             command.add_argument("--title", required=True, help="One plain line")
+        if action in {"park", "finish"}:
+            command.add_argument("--request-id", help="Reuse this ID to retry the same cleanup")
+            command.add_argument("--expected-revision", help="Current revision from thread show")
+            command.add_argument("--reason", help="Operator's cleanup reason")
+            command.add_argument("--ruling-message-id", help="Original operator message authorizing desk cleanup")
+        if action == "park":
+            command.add_argument("--due-at", help="UTC return time for desk cleanup")
         if action == "show":
             command.add_argument("--include-context", action="store_true", default=None,
                                  help="Include authorized filing and thread context")

@@ -335,7 +335,7 @@ def _record_filing(conn, identity, actor, generation, lanes, goal):
     return filing(conn, identity)
 
 
-def _operator_reference(conn, ledger, reference):
+def _operator_reference(conn, ledger, reference, *, thread_id=None):
     """The caller supplies an ID, never the message, author or its ownership."""
     import assistant_owed
     import thread_public_append
@@ -343,6 +343,17 @@ def _operator_reference(conn, ledger, reference):
     stream = ledger.composite_stream
     if assistant_owed.operator_route(conn, stream, reference):
         return True
+    if thread_id is not None:
+        from _shared.advisor_rule import OPERATOR_ORIGIN
+        import thread_record
+
+        route = thread_record.lookup(conn, reference)
+        if (route and route["operator_origin"] == OPERATOR_ORIGIN
+                and route["stream_id"] == "thread:" + thread_id
+                and route["input_identity"] == reference
+                and str(route["actor_stream_id"] or "").removeprefix("operator:")
+                and tags.operator_entry(route)):
+            return True
     entry = tags.resolve(conn, "direct_message", reference)
     if not entry or entry.author != "operator" or not entry.pointer.get("receipt_rowid"):
         return False
@@ -381,7 +392,8 @@ def desk_cleanup(conn, ledger, action, args, role, actor, generation):
     # The first transition can close the ruling's own thread. Only a stored
     # match for this actor, generation and exact request can reuse its proof.
     if not lifecycle.replay(conn, identity, action, args, actor, generation):
-        if not _operator_reference(conn, ledger, reference):
+        ruling_thread = identity if action in {"thread.finish", "thread.park"} else None
+        if not _operator_reference(conn, ledger, reference, thread_id=ruling_thread):
             raise ValueError("thread_cleanup_unauthorized")
     # Publication-only promises have no input IDs. Preserve both forms in
     # place and return identifiers only, never private labels or content.

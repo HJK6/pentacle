@@ -371,3 +371,69 @@ def test_cleanup_checks_every_linked_source(tmp_path, linked_to, guard, error):
             assert (await command(h, "show", tid))["revision"] == args["expected_revision"]
 
     run(tmp_path, body)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("action", ["finish", "park"])
+def test_desk_cleanup_accepts_exact_same_thread_operator_ruling(tmp_path, action):
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+    from test_thread_answer import ANSWER, answer, bind, rpc, save, seat
+    from test_thread_direct import prepare
+    from test_thread_record import enable as append_enabled, opened
+
+    async def journey(h):
+        await prepare(h)
+
+        def scope_lane(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_lanes SET stream_id=? WHERE lane_id=?",
+                             (h.composite.config.stream_id, LANE))
+
+        await h.store.submit(scope_lane)
+        tid = await opened(h, "Cleanup target")
+        other = await opened(h, "Different thread")
+        desk = seat(h, SEAT_A)
+        for identity in (tid, other):
+            await command(h, "file", identity, caller=desk, home_lane=LANE, expected_filing=0)
+        await append_enabled(h)
+        await h.ledger.request("setting.set", {"name": tags.EVOLUTION, "value": "off"}, OPERATOR)
+        sequence = await bind(h, tid)
+        saved = await save(h, tid, "local-ruling", "Finish or park this thread")
+        args = dict(await request(h, tid), ruling_message_id="local-ruling")
+        if action == "park":
+            args["due_at"] = "2099-01-01T00:00:00Z"
+        with pytest.raises(ValueError, match="thread_pending_reply"):
+            await command(h, action, tid, caller=desk, **args)
+        await rpc(h, ANSWER, seat(h), request_id="ruling-answer", **answer(saved, sequence))
+        args = dict(await request(h, tid), **{k: v for k, v in args.items()
+                                             if k in ("ruling_message_id", "due_at")})
+        wrong = dict(args, expected_revision=(await command(h, "show", other))["revision"])
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await command(h, action, other, caller=desk, **wrong)
+        with pytest.raises(ValueError):
+            await command(h, action, tid, caller=seat(h, SEAT_B), **args)
+        with pytest.raises(ValueError):
+            await command(h, action, tid, caller=OPERATOR, **args)
+        before = await timeline(h, tid)
+        # A forged operator-looking row must not gain authority.
+        def set_origin(conn, origin):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_routes SET operator_origin=? WHERE input_identity='local-ruling'",
+                             (origin,))
+
+        await h.store.submit(lambda conn: set_origin(conn, None))
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await command(h, action, tid, caller=desk, **args)
+        assert await timeline(h, tid) == before
+        from _shared.advisor_rule import OPERATOR_ORIGIN
+        await h.store.submit(lambda conn: set_origin(conn, OPERATOR_ORIGIN))
+        result = await command(h, action, tid, caller=desk, **args)
+        assert result["state"] == ("finished" if action == "finish" else "parked")
+        assert (await command(h, action, tid, caller=desk, **args))["revision"] == result["revision"]
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await command(h, "reopen", tid, caller=desk,
+                          **dict(await request(h, tid, "reopen-with-old-ruling"), ruling_message_id="local-ruling"))
+        assert (await command(h, "show", other))["state"] == "open"
+        assert (await h.ledger.request("setting.get", {"name": tags.EVOLUTION}, OPERATOR))["value"] == "off"
+
+    _run(tmp_path, journey, front_desk=True)
