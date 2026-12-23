@@ -55,6 +55,43 @@ class DiscoveryTest(unittest.TestCase):
             self.assertIsNotNone(found)
             self.assertEqual(d.Process(0, found["argv"], Path(found["cwd"])).checkout("daemon"), other.resolve())
 
+    def test_daemon_unit_with_absolute_script_and_no_working_directory(self):
+        from pentacle.doctor import service_fact
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            local, other = home / "install", home / "other"
+            script = "services/chat-stream-v2/main.py"
+            proc = d.Process(123456789, [sys.executable, str(local / script)], local)
+            launchd = home / "Library/LaunchAgents/com.pentacle.chat-streamd-v2.plist"
+            systemd = home / ".config/systemd/user/pentacle-chat-streamd-v2.service"
+            def plist(argv, **extra):
+                return plistlib.dumps({"Label": "com.pentacle.chat-streamd-v2", "ProgramArguments": argv, **extra})
+            def unit(argv, **extra):
+                return ("[Service]\n" + "".join(f"{k}={v}\n" for k, v in extra.items()) + "ExecStart=" + " ".join(argv) + "\n").encode()
+            cases = [
+                ("launchd absolute", "darwin", launchd, plist([sys.executable, str(local / script)]), "ok"),
+                ("systemd absolute", "linux", systemd, unit([sys.executable, str(local / script)]), "ok"),
+                ("launchd other checkout", "darwin", launchd, plist([sys.executable, str(other / script)]), "fail"),
+                ("systemd other checkout", "linux", systemd, unit([sys.executable, str(other / script)]), "fail"),
+                ("launchd relative", "darwin", launchd, plist([sys.executable, script]), "fail"),
+                ("systemd relative", "linux", systemd, unit([sys.executable, script]), "fail"),
+                ("launchd malformed", "darwin", launchd, b"<plist>not a property list", "fail"),
+                ("systemd malformed", "linux", systemd, b"[Service]\nWorkingDirectory=" + str(local).encode() + b"\n", "fail"),
+                ("launchd relative with directory", "darwin", launchd, plist([sys.executable, script], WorkingDirectory=str(local)), "ok"),
+            ]
+            for name, platform, path, data, expected in cases:
+                with self.subTest(name), patch.object(Path, "home", return_value=home), patch.object(sys, "platform", platform):
+                    for stale in (launchd, systemd):
+                        stale.unlink(missing_ok=True)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                    self.assertEqual(service_fact(d.unit_for(proc, "daemon"), local), expected)
+            with patch.object(Path, "home", return_value=home), patch.object(sys, "platform", "linux"), \
+                    patch.object(d, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
+                for stale in (launchd, systemd):
+                    stale.unlink(missing_ok=True)
+                self.assertEqual(service_fact(d.unit_for(proc, "daemon"), local), "ok")  # hand-started, no unit
+
     def test_framework_reexec_retains_the_virtual_environment_invocation(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
@@ -103,6 +140,33 @@ print(server.server_port,flush=True);server.serve_forever()
             finally:
                 child.terminate()
                 child.communicate(timeout=10)
+
+    def test_web_health_distinguishes_sign_in_other_status_and_no_answer(self):
+        import http.server
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                code = int(self.server.code)
+                body = b'{"ok":true,"build_commit":"' + b"a" * 40 + b'"}' if code == 200 else b"authentication required"
+                self.send_response(code); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            for code, state in ((200, "ok"), (401, "challenge"), (403, "challenge"), (500, "status")):
+                with self.subTest(code=code):
+                    server.code = code
+                    found, value = d.web_health(url, timeout=5)
+                    self.assertEqual(found, state)
+                    self.assertEqual(d.health(url, timeout=5) is not None, code == 200)
+                    self.assertEqual(value is not None, code == 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(d.web_health(url, timeout=5), ("none", None))
+        self.assertIsNone(d.health(url, timeout=5))
 
     def test_real_websocket_welcome_validates_upgrade_and_parses_frame(self):
         with socket.socket() as server:

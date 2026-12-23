@@ -38,6 +38,61 @@ class DoctorTest(unittest.TestCase):
                     if blocked:
                         self.assertEqual(actual[check_id]["status"], "skip")
 
+    def test_web_sign_in_is_a_warning_and_other_answers_are_distinct_failures(self):
+        from pentacle.doctor import report
+        for state, status, exit_code in (("ok", "ok", 0), ("challenge", "warn", 0), ("status", "fail", 1), ("none", "fail", 1)):
+            with self.subTest(state=state):
+                snapshot = object.__new__(Snapshot)
+                facts = self.facts()
+                facts["web.reachable"] = state
+                snapshot.identity = {}
+                with patch.object(Snapshot, "facts", return_value=facts, create=True):
+                    value = report(snapshot, live=True)
+                checks = {c["id"]: c for c in value["checks"]}
+                self.assertEqual(checks["web.reachable"]["status"], status)
+                self.assertEqual(checks["web.commit"]["status"], "ok" if state == "ok" else "skip")
+                self.assertEqual(1 if value["summary"]["fail"] else 0, exit_code)
+                findings = {s: {c["id"]: c for c in evaluate({**self.facts(), "web.reachable": s}, live=True)}["web.reachable"]["finding"]
+                            for s in ("challenge", "status", "none")}
+        self.assertIn("unverified", findings["challenge"])
+        self.assertIn("sign-in", findings["challenge"])
+        self.assertEqual(len(set(findings.values())), 3)
+
+    def test_web_state_comes_from_the_health_answer_and_prepare_needs_a_healthy_payload(self):
+        args = argparse.Namespace(install="/nonexistent", config="/nonexistent/config.js", daemon_url="ws://127.0.0.1:1",
+                                  web_url="http://127.0.0.1:2", release_remote="https://example.invalid/r.git")
+        for state, payload in (("challenge", None), ("status", None), ("none", None), ("ok", {"ok": True})):
+            with self.subTest(state=state), patch.object(d, "web_health", return_value=(state, payload)), \
+                    patch.object(d, "config", return_value=None), patch.object(d, "welcome", return_value=None), \
+                    patch.object(d, "listener", return_value=None), patch("pentacle.doctor.release_manifest", return_value={"source": "none", "data": None}), \
+                    patch("pentacle.doctor.identity", return_value={}):
+                snapshot = Snapshot(args)
+                self.assertEqual(snapshot.web_state, state)
+                self.assertEqual(snapshot.web, payload)
+
+    def test_python_requirements_check_works_without_pip(self):
+        import subprocess
+        from pentacle.doctor import PYTHON_DEPS
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            venv = root / "venv"
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
+            python = str(venv / "bin/python")
+            self.assertNotEqual(subprocess.run([python, "-c", "import pip"], capture_output=True).returncode, 0)
+            site = next((venv / "lib").glob("python*/site-packages"))
+            for name, version in (("Demo_Pkg", "1.2.0"), ("other", "2.10.1")):
+                info = site / f"{name}-{version}.dist-info"
+                info.mkdir()
+                (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+            requirements = root / "requirements.txt"
+            def check(text):
+                requirements.write_text(text)
+                return subprocess.run([python, "-c", PYTHON_DEPS, str(requirements)], capture_output=True, text=True).returncode
+            self.assertEqual(check("# fixture\ndemo-pkg==1.2.0\nother>=2.9,<3\n\n"), 0)
+            self.assertNotEqual(check("demo-pkg==1.2.0\nmissing-pkg==1.0\n"), 0)
+            self.assertNotEqual(check("demo-pkg==1.3.0\n"), 0)
+            self.assertNotEqual(check("other>=2.11\n"), 0)
+
     def test_live_is_opt_in(self):
         facts = self.facts()
         facts["live.reply"] = "fail"
@@ -67,6 +122,7 @@ class DoctorTest(unittest.TestCase):
                              "daemon": {"commit": None}, "web": {"build_commit": None}}
             snap.manifest = {"source": "none"}
             snap.daemon = snap.web = snap.daemon_process = snap.daemon_unit = snap.config = None
+            snap.web_state = "none"
             snap.daemon_url = "ws://127.0.0.1:1"
             snap.config_path = root / "config.js"
             with patch.dict(os.environ, {"PATH": str(venv / "bin") + os.pathsep + os.environ["PATH"]}):
