@@ -83,6 +83,9 @@ def _atomic_stage_local(path: Path, data: bytes) -> None:
 
 
 INPUT_GUARD_FDS: ContextVar[tuple[int, ...]] = ContextVar("thread_public_transport_fds", default=())
+# The local child (including ssh) keeps a registered Chat's dispatch lock.
+# Public append locks still prohibit remote commands, even in a nested guard.
+CHAT_GUARD_FDS: ContextVar[tuple[int, ...]] = ContextVar("thread_chat_transport_fds", default=())
 _ACTIVE_LAUNCH_TMUX: ContextVar[Any] = ContextVar(
     "active_launch_tmux", default=None
 )
@@ -243,12 +246,13 @@ class Tmux:
             argv = self._argv(args)
             public_fds = INPUT_GUARD_FDS.get()
             options = spawn_options(argv)
-            if public_fds:
-                if self.ssh_target is not None:
-                    raise VerbError("thread_public_append_remote_deferred", "Public thread input is local only")
+            if public_fds and self.ssh_target is not None:
+                raise VerbError("thread_public_append_remote_deferred", "Public thread input is local only")
+            guard_fds = public_fds + CHAT_GUARD_FDS.get()
+            if guard_fds:
                 guard = str(Path(__file__).with_name("thread_public_send_guard.py"))
-                argv = [sys.executable, guard, ",".join(map(str, public_fds)), str(max(0.1, timeout - 1.0)), *argv]
-                options = {**spawn_options(argv), "close_fds": True, "pass_fds": public_fds}
+                argv = [sys.executable, guard, ",".join(map(str, guard_fds)), str(max(0.1, timeout - 1.0)), *argv]
+                options = {**spawn_options(argv), "close_fds": True, "pass_fds": guard_fds}
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,

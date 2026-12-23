@@ -231,3 +231,139 @@ def test_registered_existing_chat_on_both_clients_keeps_history_without_a_spawn(
                         {question, answer, "later" + question, "later" + answer} if timing == "returned-lead" else set())
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("host,case", [
+    (host, case) for host in (HOST, "peer") for case in ("idle", "busy", "lost-reply")
+] + [("peer", case) for case in ("retry", "reassigned", "paste-error")])
+def test_plus_chat_transport(tmp_path, monkeypatch, host, case):
+    """Real operator sockets and Tmux transport, with executable ssh and tmux stand-ins."""
+    import asyncio
+    from websockets.exceptions import ConnectionClosed
+    import test_send_semantics as sends
+    from hosts import Hosts
+    from machines import MachineConfig
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B
+    from test_thread_answer import seat
+    from test_thread_record import rpc
+    from tmux_transport import Tmux
+
+    monkeypatch.chdir(tmp_path)
+    remote = host != HOST
+    text = "Synthetic Plus delivery check"
+    (tmp_path / "screen").write_text((sends._claude_queued if case == "busy" else sends._submitted)(text))
+
+    def executable(name, script):
+        path = tmp_path / name
+        path.write_text("#!/bin/sh\nset -eu\n" + script)
+        path.chmod(0o700)
+        return str(path)
+
+    ssh = executable("ssh", """
+        for arg do :; done
+        echo ssh >> calls
+        case "$arg" in trap*) test ! -f refuse-stage || exit 1 ;; esac
+        exec /bin/sh -c "$arg"
+    """)
+    tmux = executable("tmux", """
+        echo "$1" >> calls
+        case "$1" in
+          capture-pane) if test -f entered; then cat screen; else echo '❯ '; fi ;;
+          load-buffer) cp "$4" staged ;;
+          paste-buffer) cp staged pasted; test ! -f refuse-paste ;;
+          send-keys) test "$4" = Enter; touch entered ;;
+        esac
+    """)
+    hosts = Hosts(HOST, {"peer": MachineConfig("peer", "fixture", tmux)}, tmux_bin=tmux, ssh_bin=ssh)
+    hosts.breakers["peer"].online = True
+
+    async def journey(h):
+        await prepare(h)
+        await enable(h)
+
+        async def spawn(msg):
+            row = await h.sessions.open(msg["host"], "fixture", provider="claude", pane_status="pane_alive",
+                                        role="lead", visibility="default")
+            return dict(type="spawn.ok", state="ready", session=row, stream_id=row["stream_id"])
+
+        monkeypatch.setattr(h.server, "_on_spawn", spawn)
+        monkeypatch.setattr(h.comms, "hosts", hosts)
+        async with clients(h, tmp_path) as (_, (_, phone)):
+            async with operator(h, phone) as client:
+                chat = await client.rpc(SPAWN, request_id="plus", **dict(choice(), host=host))
+                assert "chat" in chat, chat
+                sid = chat["chat"]["stream_id"]
+                msg = dict(to_stream_id=sid, text=text, request_id="same-key", optimistic_id="same-key")
+                if case in {"retry", "reassigned"}:
+                    block = tmp_path / "refuse-stage"
+                    block.touch()
+                    refused = await client.rpc("send", **msg)
+                    assert refused.get("delivery") == "not_landed", refused
+                    assert refused["reason"] == "prompt_stage_failed" and refused["phase"] == "not_started"
+                    assert not refused.get("do_not_resubmit")
+                    assert (await h.store.get_send_receipt(sid, "same-key"))["delivery"] == "not_landed"
+                    assert not (tmp_path / "pasted").exists()
+                    block.unlink()
+                    if case == "reassigned":
+                        desk = seat(h, SEAT_A)
+                        await rpc(h, "thread.lead.clear", desk, thread_id=chat["thread_id"])
+                        await rpc(h, "thread.lead.set", desk, thread_id=chat["thread_id"], stream=SEAT_B)
+                elif case == "lost-reply":
+                    # The phone disconnects after load-buffer but before paste-buffer.
+                    run = Tmux.run
+
+                    async def disconnect(self, *args, **kwargs):
+                        done = await run(self, *args, **kwargs)
+                        if args[0] == "load-buffer":
+                            await client.ws.close()
+                        return done
+
+                    monkeypatch.setattr(Tmux, "run", disconnect)
+                    with pytest.raises(ConnectionClosed):
+                        await client.rpc("send", **msg)
+                else:
+                    if case == "paste-error":
+                        (tmp_path / "refuse-paste").touch()
+                    result = await client.rpc("send", **msg)
+                    assert result.get("delivery") == ("committed_pending_proof" if case == "paste-error"
+                                                       else "landed"), result
+                    assert bool(result.get("provider_queued")) == (case == "busy")
+
+            async with operator(h, phone) as reconnected:
+                replay = await reconnected.rpc("send", **msg)
+                if case == "reassigned":
+                    assert replay.get("error_code") == "thread_chat_stale", replay
+                    assert not (tmp_path / "pasted").exists()
+                    return
+                if case == "lost-reply":
+                    assert replay.get("coalesced") and replay["do_not_resubmit"], replay
+                    async with asyncio.timeout(5):
+                        while (row := await h.store.get_send_receipt(sid, "same-key"))["delivery"] == "accepted":
+                            await asyncio.sleep(0.02)
+                    assert row["submission_confirmed"] and row["receipt_id"] == replay["receipt_id"]
+                elif case == "retry":
+                    assert replay.get("submission_confirmed") and not replay.get("coalesced"), replay
+                else:
+                    assert replay["receipt_id"] == result["receipt_id"] and replay["coalesced"]
+                    if case == "paste-error":
+                        assert result["do_not_resubmit"] and replay["do_not_resubmit"]
+            assert (tmp_path / "calls").exists(), "no transport invocation"
+            calls = (tmp_path / "calls").read_text().splitlines()
+            assert ("ssh" in calls) == remote
+            assert calls.count("paste-buffer") == 1
+            assert calls.count("send-keys") == (0 if case == "paste-error" else 1)
+            assert (tmp_path / "pasted").read_text() == text
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_public_guard_still_refuses_remote_tmux(tmp_path):
+    import asyncio
+    from sessions import VerbError
+    from thread_public_transport import dispatch_barrier
+    from tmux_transport import Tmux
+
+    with dispatch_barrier(tmp_path / "store.db"):
+        with pytest.raises(VerbError) as error:
+            asyncio.run(Tmux(ssh_target="fixture", ssh_bin="/usr/bin/false").capture("fixture"))
+        assert error.value.code == "thread_public_append_remote_deferred"

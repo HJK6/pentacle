@@ -9,11 +9,11 @@ from pathlib import Path
 import stat
 import time
 
-from tmux_transport import INPUT_GUARD_FDS as ACTIVE_FDS
+from tmux_transport import CHAT_GUARD_FDS, INPUT_GUARD_FDS as ACTIVE_FDS
 
 
 @contextmanager
-def dispatch_barrier(store_path, *, exclusive=False):
+def dispatch_barrier(store_path, *, exclusive=False, chat=False):
     """Independent witness for global settings, even if a request file is lost.
 
     Every active local sender shares the store directory lock with its child.
@@ -24,11 +24,12 @@ def dispatch_barrier(store_path, *, exclusive=False):
     try:
         fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
         info = os.fstat(fd)
-        token = ACTIVE_FDS.set((*ACTIVE_FDS.get(), fd))
+        guards = CHAT_GUARD_FDS if chat else ACTIVE_FDS
+        token = guards.set((*guards.get(), fd))
         try:
             yield info.st_dev, info.st_ino
         finally:
-            ACTIVE_FDS.reset(token)
+            guards.reset(token)
     finally:
         os.close(fd)
 

@@ -617,7 +617,7 @@ async def input_guard(comms, stream, request, actor, original=None, *, queued=Fa
         with conn:
             conn.execute("DELETE FROM v2_chat_send_fences WHERE request_id=?", (key,))
 
-    with dispatch_barrier(ledger.store.path):
+    with dispatch_barrier(ledger.store.path, chat=True):
         try:
             try:
                 await ledger.write(acquire, settle_on_cancel=True)
