@@ -59,6 +59,7 @@ def cell(tmp_path):
     with rm.cell_env(tmp_path / 'cell', evidence) as cell:
         cell.stub = Stub(cell.root)
         cell.daemon.extra_args = ['--cursor-agent-bin', str(cell.stub.agent), '--cursor-version', VERSION]
+        cell.daemon.bind_timeout_s = 60.0  # a loaded test host can take longer than 15 s to import
         cell.daemon.start()
         yield cell
 
@@ -208,3 +209,99 @@ def test_refusals_reach_the_spawn_frame(cell):
         reply = spawn(cell, f'cj-refused-{code[7:15]}')
         assert (reply['type'], reply['error_code'], reply['error']) == ('spawn.error', code, sentence), reply
     assert not stub.calls('turn')
+
+
+def orch(cell, *args, timeout=150, as_name=None):
+    result = subprocess.run([sys.executable, '-m', 'agent_orch.cli', *args], env=rm.cli_env(cell, as_name),
+                            cwd=cell.root, capture_output=True, text=True, timeout=timeout)
+    return result.returncode, result.stdout, result.stderr
+
+
+def close(cell, name):
+    rc, out, err = orch(cell, 'close', '--operator-confirm', '--expected-generation',
+                        row(cell, name)['session_generation'], '--timeout', '60', f'{rm.LOCAL_HOST}:{name}',
+                        as_name=name)
+    assert rc == 0, (out, err)
+    wait(lambda: not cell.panes(name), what=f'{name} pane gone')
+
+
+def resume(cell, session_id, *extra):
+    return orch(cell, 'spawn', '--provider', 'cursor', '--resume', session_id, '--top-level', *extra)
+
+
+def live_panes_on(cell, chat):
+    rows = cell.sql("SELECT session_name, observer_binding FROM sessions WHERE status='open' AND provider='cursor'")
+    return [r['session_name'] for r in rows
+            if (json.loads(r['observer_binding'] or '{}').get('cursor') or {}).get('chat_id') == chat
+            and cell.panes(r['session_name'])]
+
+
+def test_resume_reopens_the_original_stream_and_chat(cell):
+    stub = cell.stub
+    for name in ('cj-a', 'cj-b'):
+        assert spawn(cell, name)['type'] == 'spawn.ok'
+    a = row(cell, 'cj-a')
+    chat = a['observer_binding']['cursor']['chat_id']
+    first_transcript = a['observer_binding']['cursor']['jsonl_path']
+    send(cell, 'cj-a', 'remember epsilon')
+    wait(lambda: 'OK epsilon' in texts(cell, 'cj-a', 'ASSIST_TEXT'), what='first turn')
+
+    rc, out, err = resume(cell, a['claude_session_id'])
+    assert rc != 0 and 'That Cursor chat is still open. Close it before resuming.' in out + err, (out, err)
+    close(cell, 'cj-a')
+    close(cell, 'cj-b')
+    rc, out, err = resume(cell, a['claude_session_id'], '--cwd', str(cell.root))
+    assert rc != 0 and 'A resumed Cursor chat keeps its original folder. Leave the folder option out.' in out + err
+    rc, out, err = resume(cell, str(uuid.uuid4()))
+    assert rc != 0 and 'No closed Cursor chat with that id is known here.' in out + err
+
+    creates = len(stub.calls('create-chat'))
+    rc, out, err = resume(cell, a['claude_session_id'])
+    assert rc == 0, (out, err)
+    key_a = next(line for line in err.splitlines() if line.startswith('spawn key:'))
+    reopened = row(cell, 'cj-a')
+    assert reopened['status'] == 'open' and json.loads(out)['stream_id'] == f'{rm.LOCAL_HOST}:cj-a'
+    binding = reopened['observer_binding']['cursor']
+    assert binding['chat_id'] == chat and binding['jsonl_path'] != first_transcript
+    assert reopened['claude_session_id'] != a['claude_session_id']
+    assert len(stub.calls('create-chat')) == creates, 'no new chat on resume'
+    wait(lambda: texts(cell, 'cj-a').count(PLAN) == 2, what='one plan notice per start')
+    send(cell, 'cj-a', 'continue zeta')
+    wait(lambda: 'OK zeta' in texts(cell, 'cj-a', 'ASSIST_TEXT'), what='turn after resume')
+    assert stub.calls('turn')[-1]['options']['--resume'] == chat
+    assert live_panes_on(cell, chat) == ['cj-a']
+
+    # A retry of the same resume returns the same seat under the same key.
+    rc, out, err = resume(cell, a['claude_session_id'])
+    assert rc == 0 and json.loads(out)['stream_id'] == f'{rm.LOCAL_HOST}:cj-a', (out, err)
+    assert next(line for line in err.splitlines() if line.startswith('spawn key:')) == key_a
+    assert live_panes_on(cell, chat) == ['cj-a']
+
+    # Seat B's resume has its own key.
+    b = row(cell, 'cj-b')
+    rc, out, err = resume(cell, b['claude_session_id'])
+    assert rc == 0, (out, err)
+    assert next(line for line in err.splitlines() if line.startswith('spawn key:')) != key_a
+
+    # Close and resume A again: the newest id works, the older one is no longer accepted.
+    close(cell, 'cj-a')
+    rc, out, err = resume(cell, a['claude_session_id'])
+    assert rc != 0 and 'No closed Cursor chat with that id is known here.' in out + err
+    rc, out, err = resume(cell, reopened['claude_session_id'])
+    assert rc == 0, (out, err)
+    assert row(cell, 'cj-a')['observer_binding']['cursor']['chat_id'] == chat
+    assert live_panes_on(cell, chat) == ['cj-a']
+    assert len(stub.calls('create-chat')) == creates
+
+    # A broken stored binding is refused as unknown.
+    close(cell, 'cj-b')
+    b = row(cell, 'cj-b')
+    broken = {**b['observer_binding'], 'cursor': {**b['observer_binding']['cursor'], 'chat_id': 'not-a-uuid'}}
+    import sqlite3
+    conn = sqlite3.connect(cell.daemon.db, timeout=10)
+    with conn:
+        conn.execute('UPDATE sessions SET observer_binding=? WHERE host=? AND session_name=?',
+                     (json.dumps(broken), rm.LOCAL_HOST, 'cj-b'))
+    conn.close()
+    rc, out, err = resume(cell, b['claude_session_id'])
+    assert rc != 0 and 'No closed Cursor chat with that id is known here.' in out + err

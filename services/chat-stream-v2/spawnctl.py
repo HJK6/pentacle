@@ -1299,9 +1299,12 @@ class SpawnCtl:
         key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
         if key:
             recorded = await self.store.spawn_record_for_key(host, key)
-            if recorded and recorded["row"].get("request_payload_hash") == self._spawn_payload_hash(msg):
-                # A retry of the same resume returns the seat it opened.
-                row = recorded["row"]
+            row = (recorded or {}).get("row") or {}
+            opened = (await self.store.fetch_session(host, str(row.get("session_name") or ""))
+                      if row.get("request_payload_hash") == self._spawn_payload_hash(msg) else None)
+            if opened and opened.get("status") == "open":
+                # A retry of the same resume returns the seat it opened while
+                # that seat is open; once closed again, this id is an older one.
                 raise _DeliveredCodexResume(await self._reply_from_replay(
                     host, str(row.get("request_id") or key), recorded["kind"], row, key))
         if host != self.sessions.local_host:
