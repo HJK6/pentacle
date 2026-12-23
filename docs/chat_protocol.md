@@ -748,3 +748,9 @@ an older daemon's thread history, show the message text, and the picture where
 they kept it. An older daemon refuses the send with `dashboard_link_invalid`.
 `agent-orch send-dashboard-link` sends these links
 ([services/agent-orch/README.md](../services/agent-orch/README.md)).
+
+The hosted-dashboard policy the daemon sends on the connection carries
+`dashboardEmbed: true` when this release's Web serves the app embed page; a
+host with no policy sends `null`, and older readers ignore the key. The app
+offers adapter boards only while it is exactly `true`. The policy's other
+fields and rules are in [Dashboards view](dashboards_view.md#hosted-url-and-web-admission).
