@@ -21,6 +21,7 @@ import pytest
 SERVICE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVICE_DIR))
 
+import event_push  # noqa: E402
 import push_keys  # noqa: E402
 from event_push import EventPush  # noqa: E402
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION  # noqa: E402
@@ -72,6 +73,11 @@ def _db_bytes(tmp_path: Path) -> bytes:
     return b"".join(p.read_bytes() for p in tmp_path.glob("sessions.db*"))
 
 
+@pytest.fixture(autouse=True)
+def _no_key_state_reuse(monkeypatch):
+    monkeypatch.setattr(event_push, "KEY_STATE_TTL_S", 0.0)
+
+
 # -- coordinator -------------------------------------------------------------
 
 
@@ -79,10 +85,13 @@ def test_literal_kv_rows_are_refused_not_used(tmp_path, monkeypatch, caplog):
     monkeypatch.delenv("PENTACLE_EVENT_PUSH_SECRET", raising=False)
     bearer, host_key = _made_up(), _made_up()
 
+    ref = _key_file(tmp_path / "k", "b", _made_up())
+
     async def body(store):
         await store.put("event_push.secret", bearer)
         await store.put("event_push.host_secret.worker-one", host_key)
-        ep = EventPush(store, None, None, recent_limit=20)
+        await store.put("event_push.key_refs", _refs(ref, {"worker-one": _key_file(tmp_path / "k", "h", _made_up())}))
+        ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
         reply = await ep.handle_host_stats(_stats(bearer))
         assert reply["error"] == "event_push_unconfigured"
         assert await ep._authenticate_source_host(_proof("worker-one", host_key)) is None
@@ -98,7 +107,7 @@ def test_value_variables_in_coordinator_env_are_refused(tmp_path, monkeypatch, c
     monkeypatch.setenv("PENTACLE_EVENT_PUSH_SECRET", bearer)
 
     async def body(store):
-        ep = EventPush(store, None, None, recent_limit=20)
+        ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
         assert (await ep.handle_host_stats(_stats(bearer)))["error"] == "event_push_unconfigured"
 
     with caplog.at_level(logging.ERROR):
@@ -118,7 +127,7 @@ def test_one_reference_row_switches_all_three_and_retires_the_old(tmp_path, monk
                                                        "worker-two": _key_file(keys, "m2", new["m"])})
 
     async def body(store):
-        ep = EventPush(store, None, None, recent_limit=20)
+        ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
         await store.put("event_push.key_refs", old_row)
         assert (await ep.handle_host_stats(_stats(old["b"])))["error"] == "bad_stats"  # past auth
         assert await ep._authenticate_source_host(_proof("worker-two", old["m"])) == "worker-two"
@@ -133,6 +142,25 @@ def test_one_reference_row_switches_all_three_and_retires_the_old(tmp_path, monk
     asyncio.run(_with_store(tmp_path, body))
 
 
+def test_without_a_wired_key_loader_every_push_is_refused(tmp_path, monkeypatch):
+    monkeypatch.delenv("PENTACLE_EVENT_PUSH_SECRET", raising=False)
+    bearer = _made_up()
+
+    async def body(store):
+        await store.put("event_push.key_refs", _refs(_key_file(tmp_path / "k", "b", bearer), {}))
+        ep = EventPush(store, None, None, recent_limit=20)
+        assert (await ep.handle_host_stats(_stats(bearer)))["error"] == "event_push_unconfigured"
+
+    asyncio.run(_with_store(tmp_path, body))
+
+
+def test_daemon_wires_the_key_loader():
+    import ast
+    tree = ast.parse((SERVICE_DIR / "main.py").read_text())
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "EventPush"]
+    assert any(k.arg == "keys" and getattr(k.value, "id", "") == "push_keys" for c in calls for k in c.keywords)
+
+
 def test_reference_row_must_name_three_distinct_well_formed_keys(tmp_path, monkeypatch):
     monkeypatch.delenv("PENTACLE_EVENT_PUSH_SECRET", raising=False)
     ref = _key_file(tmp_path / "k", "b", _made_up())
@@ -144,7 +172,7 @@ def test_reference_row_must_name_three_distinct_well_formed_keys(tmp_path, monke
     ]
 
     async def body(store):
-        ep = EventPush(store, None, None, recent_limit=20)
+        ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
         for row in bad_rows:
             await store.put("event_push.key_refs", row)
             assert await ep._secret() is None, row
@@ -283,8 +311,9 @@ def test_switch_tool_checks_switches_and_proves_old_keys_refused(tmp_path, monke
 
     async def readback(store):
         assert await store.get("unrelated.setting") == "kept"
-        return await store.event_push_key_state()
+        return await store.get("event_push.key_refs"), await store.submit(event_push_keys._retired_names)
 
+    from tools import event_push_keys
     row, literals = asyncio.run(_with_store(tmp_path, readback))
     assert literals == [] and json.loads(row) == json.loads(refs_path.read_text())
 
@@ -382,7 +411,7 @@ def test_census_real_satellite_and_coordinator_leave_no_value_outside_memory(tmp
 
     async def coordinator(store):
         await store.put("event_push.key_refs", _refs(bearer_ref, {"census-host": host_ref}))
-        ep = EventPush(store, None, None, recent_limit=20)
+        ep = EventPush(store, None, None, recent_limit=20, keys=push_keys)
         assert (await ep.handle_host_stats(_stats(bearer)))["error"] == "bad_stats"
         assert (await ep.handle_host_stats(_stats(_made_up())))["error"] == "unauthorized"
         assert await ep._authenticate_source_host(_proof("census-host", host_key)) == "census-host"

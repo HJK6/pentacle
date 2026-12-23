@@ -4452,39 +4452,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
-    async def event_push_key_state(self) -> tuple[str | None, list[str]]:
-        """The event-push key reference row and the names (never values) of retired literal rows."""
-        def _op(conn: sqlite3.Connection) -> tuple[str | None, list[str]]:
-            row = conn.execute("SELECT v FROM kv WHERE k = ?", (EVENT_PUSH_KEY_REFS_KEY,)).fetchone()
-            literals = [r[0] for r in conn.execute(
-                "SELECT k FROM kv WHERE k = ? OR k GLOB ? ORDER BY k",
-                (EVENT_PUSH_LITERAL_SECRET_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX + "*"),
-            )]
-            return (None if row is None else row[0]), literals
-
-        return await self.submit(_op)
-
-    async def switch_event_push_key_refs(self, row: str) -> tuple[dict[str, str], bool]:
-        """Write the key reference row and delete the retired literal rows in one transaction.
-
-        Returns the retired values (held in memory only, for the caller's refusal
-        probe) and whether the WAL was checkpointed and truncated. `secure_delete`
-        zeroes the deleted cells in place, so the live file keeps no freed copy.
-        """
-        def _op(conn: sqlite3.Connection) -> tuple[dict[str, str], bool]:
-            conn.execute("PRAGMA secure_delete = ON")
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                where = "k = ? OR k GLOB ?"
-                args = (EVENT_PUSH_LITERAL_SECRET_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX + "*")
-                retired = {k: v for k, v in conn.execute(f"SELECT k, v FROM kv WHERE {where}", args)}
-                conn.execute("DELETE FROM kv WHERE " + where, args)
-                conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (EVENT_PUSH_KEY_REFS_KEY, row))
-            busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            return retired, bool(busy) and busy[0] == 0
-
-        return await self.submit(_op)
-
     async def self_close_intents(self) -> list[tuple[str, str]]:
         return await self.submit(lambda conn: [tuple(row) for row in conn.execute(
             "SELECT k, v FROM kv WHERE k GLOB ?", (SELF_CLOSE_INTENT_PREFIX + "*",),

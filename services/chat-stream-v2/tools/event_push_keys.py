@@ -37,9 +37,37 @@ if str(SERVICE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVICE_DIR))
 
 import push_keys  # noqa: E402
-from event_push import EventPush, _parse_key_refs  # noqa: E402
+from event_push import EventPush  # noqa: E402
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION  # noqa: E402
-from store import EVENT_PUSH_LITERAL_HOST_PREFIX, EVENT_PUSH_LITERAL_SECRET_KEY, Store  # noqa: E402
+from store import (EVENT_PUSH_KEY_REFS_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX,  # noqa: E402
+                   EVENT_PUSH_LITERAL_SECRET_KEY, Store)
+
+_RETIRED_WHERE = "k = ? OR k GLOB ?"
+_RETIRED_ARGS = (EVENT_PUSH_LITERAL_SECRET_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX + "*")
+
+
+def _retired_names(conn) -> list[str]:
+    """Names (never values) of the retired literal rows."""
+    return [r[0] for r in conn.execute(f"SELECT k FROM kv WHERE {_RETIRED_WHERE} ORDER BY k", _RETIRED_ARGS)]
+
+
+def _switch(row: str):
+    """One transaction: write the reference row, delete the retired literal rows.
+
+    Returns the retired values (memory only, for the probe) and whether the WAL was
+    checkpointed and truncated. `secure_delete` zeroes the deleted cells in place, so
+    the live file keeps no freed copy.
+    """
+    def op(conn):
+        conn.execute("PRAGMA secure_delete = ON")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            retired = {k: v for k, v in conn.execute(f"SELECT k, v FROM kv WHERE {_RETIRED_WHERE}", _RETIRED_ARGS)}
+            conn.execute(f"DELETE FROM kv WHERE {_RETIRED_WHERE}", _RETIRED_ARGS)
+            conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (EVENT_PUSH_KEY_REFS_KEY, row))
+        busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return retired, bool(busy) and busy[0] == 0
+    return op
 
 SSM_ROOT = "/pentacle/event_push"
 _PROBE_SHA = "0" * 40
@@ -67,7 +95,7 @@ def _retired_role(key: str) -> str:
 
 async def _probe(store: Store, new: dict[str, str], old: dict[str, str]) -> dict[str, bool]:
     """Admission as the repaired coordinator decides it from the stored row; nothing is written."""
-    ep = EventPush(store, None, None, recent_limit=1, host_stats_handler=None)
+    ep = EventPush(store, None, None, recent_limit=1, host_stats_handler=None, keys=push_keys)
 
     async def bearer(value: str) -> str:
         reply = await ep.handle_host_stats({"request_id": "probe", "push_secret": value, "host": "probe",
@@ -122,7 +150,7 @@ def stage(hosts: list[str], refs_path: str, *, ssm=None) -> tuple[int, dict]:
 
 async def run(command: str, db: str, refs_path: str, *, ssm=None) -> tuple[int, dict]:
     row = Path(refs_path).read_text(encoding="utf-8").strip()
-    refs = _parse_key_refs(row)
+    refs = push_keys.parse_refs_row(row)
     report: dict = {"command": command, "refs_well_formed": refs is not None}
     if refs is None:
         return 2, report
@@ -133,7 +161,7 @@ async def run(command: str, db: str, refs_path: str, *, ssm=None) -> tuple[int, 
     store = Store(db)
     store.start()
     try:
-        _, literal_names = await store.event_push_key_state()
+        literal_names = await store.submit(_retired_names)
         report["retired_rows"] = literal_names
         retired = {name: await store.get(name) for name in literal_names}
         report["new_differs_from_retired"] = not (set(new.values()) & {v for v in retired.values() if v})
@@ -142,7 +170,7 @@ async def run(command: str, db: str, refs_path: str, *, ssm=None) -> tuple[int, 
         report["ready"] = ready and not report["env_retired_names"]
         if command == "check" or not report["ready"]:
             return (0 if report["ready"] else 1), report
-        old_rows, truncated = await store.switch_event_push_key_refs(row)
+        old_rows, truncated = await store.submit(_switch(row))
         old = {_retired_role(k): v for k, v in old_rows.items() if v}
         old_rows.clear()
         report["switched"] = True

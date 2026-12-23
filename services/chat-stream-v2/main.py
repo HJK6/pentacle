@@ -73,6 +73,7 @@ from outbound_notices import (
 from presence import PresenceConfig, RemotePresence
 from reconciler import ReconcileConfig, SessionReconciler
 from event_push import EventPush
+import push_keys
 from usage_history import HISTORY_FILENAME, HistoryLog
 from usage_provenance import ProvenanceSink
 from retention import RetentionConfig, RetentionJob
@@ -1289,6 +1290,7 @@ async def run(args: argparse.Namespace) -> int:
         inventory_emitter=inventory_emitter,
         host_stats_handler=server.merge_host_stats,
         provenance=provenance_sink,
+        keys=push_keys,
     )
     attach_event_push_reactions(event_push)
     from usage_child_remote import RemoteChildUsage

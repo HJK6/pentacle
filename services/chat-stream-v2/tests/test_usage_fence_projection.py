@@ -9,6 +9,8 @@ import time
 
 import pytest
 
+import push_keys
+
 from event_push import EventPush
 from store import Store
 from usage_fence_legacy import LegacyFences
@@ -285,7 +287,7 @@ def test_real_host_stats_preserves_auth_empty_and_projection_failure(tmp_path, m
                 {"secret": f"file:{keys / 'secret'}", "host_secret": {}}))
             await store.put("event_push.target_sha", "a" * 40)
             await _add_session(store, "seat")
-            sink = EventPush(store, None, None, recent_limit=20, host_stats_handler=stats)
+            sink = EventPush(store, None, None, recent_limit=20, host_stats_handler=stats, keys=push_keys)
             msg = {"request_id": "stats", "push_secret": "fixture-secret", "host": HOST,
                    "wire_version": WIRE_VERSION, "satellite_sha": "a" * 40,
                    "stats": {"host": HOST, "cpu_load_1m": 1.0, "memory_used_bytes": 20,

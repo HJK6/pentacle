@@ -15,6 +15,7 @@ that finds one of them set refuses to use any key until it is removed.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -45,6 +46,23 @@ def is_reference(ref: Any) -> bool:
     if ref.startswith("file:"):
         return os.path.isabs(os.path.expanduser(ref[5:]))
     return False
+
+
+def parse_refs_row(row: Any) -> dict[str, Any] | None:
+    """The kv reference row `{"secret": ref, "host_secret": {host: ref}}`, every ref well formed
+    and each key stored on its own; else None."""
+    try:
+        refs = json.loads(row) if row else None
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(refs, dict) or set(refs) != {"secret", "host_secret"}:
+        return None
+    hosts = refs["host_secret"]
+    if (not is_reference(refs["secret"]) or not isinstance(hosts, dict)
+            or not all(isinstance(h, str) and h and is_reference(r) for h, r in hosts.items())
+            or len({refs["secret"], *hosts.values()}) != 1 + len(hosts)):
+        return None
+    return refs
 
 
 def load(ref: Any, *, role: str, ssm: Any = None) -> str:

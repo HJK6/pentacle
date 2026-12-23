@@ -58,8 +58,8 @@ from ingest import (_identity_key, broadcast_assistant_mirror, codex_source_pane
                     report_broadcast_failure, validate_event_payload)
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION, validate_machine_stats
 from message_envelopes import annotate_message_envelope
-from store import ENTRY_DROPPED, EVENT_PUSH_KEY_REFS_KEY
-import push_keys
+from store import (ENTRY_DROPPED, EVENT_PUSH_KEY_REFS_KEY, EVENT_PUSH_LITERAL_HOST_PREFIX,
+                   EVENT_PUSH_LITERAL_SECRET_KEY)
 from tell_proof import is_native_input_event
 
 log = logging.getLogger("chat_streamd_v2.event_push")
@@ -80,22 +80,8 @@ MAX_BATCH = 2000
 _FULL_GIT_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 #: After a key fails to load, wait this long before asking its store again.
 KEY_RETRY_S = 30.0
-
-
-def _parse_key_refs(row: str | None) -> dict[str, Any] | None:
-    """`{"secret": ref, "host_secret": {host: ref}}` with every ref well formed, else None."""
-    try:
-        refs = json.loads(row) if row else None
-    except ValueError:
-        return None
-    if not isinstance(refs, dict) or set(refs) != {"secret", "host_secret"}:
-        return None
-    hosts = refs["host_secret"]
-    if (not push_keys.is_reference(refs["secret"]) or not isinstance(hosts, dict)
-            or not all(isinstance(h, str) and h and push_keys.is_reference(r) for h, r in hosts.items())
-            or len({refs["secret"], *hosts.values()}) != 1 + len(hosts)):
-        return None  # each of the keys is stored on its own
-    return refs
+#: How long a checked reference row (and the absence of retired sources) is reused.
+KEY_STATE_TTL_S = 5.0
 
 
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -152,6 +138,7 @@ class EventPush:
         host_stats_handler: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
         host_secrets: Mapping[str, str] | None = None,
         provenance: Any = None,
+        keys: Any = None,
     ) -> None:
         self.store = store
         self.broadcast = broadcast
@@ -169,6 +156,9 @@ class EventPush:
             str(host): str(secret) for host, secret in (host_secrets or {}).items()
             if str(host) and str(secret)
         }
+        #: The key loader, wired by main (`push_keys`); without it every push is refused.
+        self.keys = keys
+        self._key_state: tuple[float, dict[str, Any] | None] | None = None
         self._key_refs_row: str | None = None
         self._resolved_keys: dict[str, str] = {}
         self._key_failures: dict[str, float] = {}
@@ -266,15 +256,29 @@ class EventPush:
         Retired sources are refused, never used: a value variable in this process's
         environment or a literal kv row. The message names the source, never a value.
         """
-        row, literals = await self.store.event_push_key_state()
-        env = push_keys.literal_env_names()
+        now = time.monotonic()
+        if self._key_state is not None and now - self._key_state[0] < KEY_STATE_TTL_S:
+            return self._key_state[1]
+        refs = await self._check_key_state()
+        self._key_state = (now, refs)
+        return refs
+
+    async def _check_key_state(self) -> dict[str, Any] | None:
+        if self.keys is None:
+            self._key_problem("event.push refused: no key loader wired")
+            return None
+        row = await self.store.get(EVENT_PUSH_KEY_REFS_KEY)
+        refs = self.keys.parse_refs_row(row)
+        names = [EVENT_PUSH_LITERAL_SECRET_KEY,
+                 *(EVENT_PUSH_LITERAL_HOST_PREFIX + h for h in sorted((refs or {}).get("host_secret", {})))]
+        literals = [k for k in names if await self.store.get(k) is not None]
+        env = self.keys.literal_env_names()
         if env or literals:
             self._key_problem(
                 "event.push refused: retired key source present (%s); remove it and name the keys "
                 "in kv %s" % (", ".join([f"env {n}" for n in env] + [f"kv {k}" for k in literals]),
                               EVENT_PUSH_KEY_REFS_KEY))
             return None
-        refs = _parse_key_refs(row)
         if refs is None:
             self._key_problem(
                 "event.push refused: no valid key reference row (kv %s)" % EVENT_PUSH_KEY_REFS_KEY)
@@ -296,8 +300,8 @@ class EventPush:
         if failed_at is not None and time.monotonic() - failed_at < KEY_RETRY_S:
             return None
         try:
-            value = await asyncio.to_thread(push_keys.load, ref, role=role)
-        except push_keys.PushKeyError as exc:
+            value = await asyncio.to_thread(self.keys.load, ref, role=role)
+        except self.keys.PushKeyError as exc:
             self._key_failures[ref] = time.monotonic()
             log.error("event.push refused: %s", exc)
             return None
