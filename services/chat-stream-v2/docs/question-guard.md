@@ -11,6 +11,7 @@ One open question can hold one dependent start: a one-shot schedule or a direct 
   - A schedule's binding is written in the same transaction as the schedule row. The guard fields are part of the request payload, so they are covered by its idempotency.
   - A binding holds the question, the logical action and its digest, owner, generation and epoch, the permit value, the optional token, the requested terms, the option snapshot and the decision.
   - The logical action (`logical_action`, schema `question_guard_v2`) is every request field the spawn path acts on (`ACTION_FIELDS`: host, provider, model, effort and their requested forms, profile and catalog, command, session name, folder, account, resume session, role, phase, objective, lineage and handoff flags, spec and lane, visibility, watch and self-close, provisioning, QA, target SHA and pool override), each under its own name, plus a SHA-256 of each inline brief field and the brief blob SHA. Identity, auth, provenance and the guard terms are left out; `test_question_guard_bindings.py` lists each exclusion and fails when the spawn path reads a field that is neither bound nor excluded.
+  - A direct start's binding also keeps `request_sha256`, the digest of the same fields of the request before model routing. Only the early check on another machine reads it (below); what an approval covers is still `action_sha256`, the routed action.
   - A direct start is admitted only when the request matches its binding exactly: the same question, action digest and requested permit value and token, from the binding's current owner seat and, when recorded, its generation. Anything else is `question_guard_conflict`. A blank question ID, or a permit value or token without a question, is `question_guard_invalid` in the CLI, the spawn path and the schedule insert; it never starts unguarded.
   - A `question_guard_v1` binding predates the full digest. A direct start bound by one is refused (`question_guard_conflict`) and it cannot be succeeded; the seat asks a new question. A v1 schedule binding keeps working, because its row and binding were committed together and the fire is built only from the row.
 
@@ -30,6 +31,21 @@ A deny on a schedule cancels the row in the same transaction. Nothing ever overw
 - `SpawnCtl._lane_admission` checks again at pre-check and at final admission, for both direct and scheduled starts.
 
 Lane eligibility and the question are separate predicates (`lane_deferral`, `QuestionGuard.hold_tx`) evaluated together on the same claim. When both refuse, the reasons are reported lane first, question second (`schedule.run.deferred` `reasons`, `spawn.error` `reasons`), and `last_error_code` stores them comma-joined. The owner hears once per change of reasons. A guarded schedule is stored already held on `question_pending`, so an unanswered question costs no poll write. A question-held pending row is not an execution claim, so it never blocks lane close or park.
+
+## Starts on another machine
+
+A guarded start for another machine is refused from local records, before that machine is contacted, whenever the guard can already tell. `SpawnCtl._spawn_impl` calls `QuestionGuard.early_refusal` just before `ensure_reachable`. It never binds.
+
+- The first request for a key still checks the machine, its folder and its launch first, and binds only after those pass, so a correctable failure keeps the question. Before that, the early check refuses a question that cannot be bound: unknown, another seat's, closed while unbound, already guarding another action, a used confirmation token, or a blank question. The successor exception after a prose deny compares routed actions, so it is left to the full path.
+- A retry whose request before routing, terms and owner equal the binding's (`request_sha256`) gets `question_pending` or `question_denied` without contact. This holds even if the routing policy, a grant or the predecessor changed meanwhile; nothing can start in that state. After a permit the full path runs, and a changed route is reported as before.
+- A bound key retried without its question, or a start the daemon cannot guard, is refused the same way.
+- Anything else takes the full path with its usual answer: a changed request, other terms, another seat, a binding without `request_sha256` (bound before this check), the scheduler's own dispatch, and a key with a record that can still be replayed.
+- When the lane refuses too, the lane reason comes first, as at admission. An unknown host is still `unsupported_host` first.
+- A resume (`resume_session_id`) keeps the old order: its lane decision needs the old seat's record, which is confirmed on the other machine.
+
+A schedule insert for another machine contacts the target only after its local checks, right after the lane check. A used or closed question is refused before admission; if an identical insert committed meanwhile, its receipt is returned instead. A parked or closed lane does not refuse an insert: the start is stored and held when it is due, lane reason first.
+
+With several errors at once, a local one is now reported before `host_offline` or `host_degraded`.
 
 Answer identity is a hash of the question ID, `answered_at` and the `answer` column. Consuming the answer leaves all three unchanged.
 
@@ -57,6 +73,8 @@ The resulting parent and handoff source must match the bound action, even if app
 No configuration or schema change is needed. Before reverting the binary, pause new transfers. Test the previous reader on an isolated copy of the sessions and notifications databases, including the session journal and its paired history archive. Preserve the archive path inside the isolated environment. Verify the committed mapping, guard owner, decision and launch receipt. An older reader that cannot transfer bindings must keep transfers paused while guarded starts are pending. See [reversing a committed transfer](../../../docs/assistant_transfer.md#commit-failure-and-restart).
 
 ## Rollout and rollback
+
+Reverting the early check needs no data step: older readers ignore `request_sha256`.
 
 Deploy this reader before anyone submits guarded requests. A daemon without the guard refuses guarded requests (`question_guard_unsupported`). The due filter and the prepare check do not depend on the guard being wired, so a stored binding is always enforced.
 
