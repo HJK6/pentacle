@@ -778,6 +778,11 @@ class ThreadLedger:
     async def verify_home_history_operator(self, auth):
         await asyncio.to_thread(thread_record.operator, self, auth)
 
+    def assistant_thread_origins_authorized(self, stream, auth):
+        from assistant_thread_origins import _authorized
+
+        return _authorized(self, stream, auth)
+
     async def read_assistant_thread_origins(self, stream, page, auth):
         from assistant_thread_origins import strip_origins, _authorized, _annotate
 
@@ -884,7 +889,6 @@ class ThreadLedger:
             return about_readback(conn, self, stream_id, message_id, actor, generation)
 
         try:
-            await self.store.read_feature(load, slow=True)
             return await self.store.read_feature(load, slow=True)
         except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
             raise ValueError("assistant_about_source_unavailable") from exc

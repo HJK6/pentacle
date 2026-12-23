@@ -1213,7 +1213,7 @@ Home history stays plain and an omitted association never implies a label.
 
 The desk can read the exact saved input or `publication:KEY` including after
 final using `agent-orch assistant pending-replies --composite-stream-id STREAM
---about-id MESSAGE`. It returns `about_thread_ids` and the independent link
+--about-message-id MESSAGE`. It returns `about_thread_ids` and the independent link
 `revision` even when the list is empty. Use `assistant classify --correct-about
 --composite-stream-id STREAM --request-id KEY --expected-revision REVISION
 --inputs-json '{"MESSAGE":{"about_thread_ids":["THREAD"]}}'` to replace one

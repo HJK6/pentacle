@@ -2272,7 +2272,7 @@ def assistant_pending_replies(args: argparse.Namespace) -> int:
     about = getattr(args, "about_id", None)
     if about is not None:
         if not args.composite_stream_id:
-            print("agent-orch assistant pending-replies: --about-id requires --composite-stream-id", file=sys.stderr)
+            print("agent-orch assistant pending-replies: --about-message-id requires --composite-stream-id", file=sys.stderr)
             return 2
         payload["about_id"] = about
     else:
@@ -7143,7 +7143,8 @@ def build_parser() -> argparse.ArgumentParser:
     pending_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
     pending_target = pending_parser.add_mutually_exclusive_group(required=True)
     pending_target.add_argument("--dispatch-id")
-    pending_target.add_argument("--about-id", help="Read a saved Home input or publication:KEY association and revision")
+    pending_target.add_argument("--about-message-id", "--about-id", dest="about_id",
+                                help="Read a saved Home input or publication:KEY association and revision")
     pending_parser.add_argument("--timeout", type=float, default=30.0)
     pending_parser.set_defaults(func=assistant_pending_replies)
     priorities_parser = assistant_sub.add_parser("priorities", help="read and manage ranked priorities")

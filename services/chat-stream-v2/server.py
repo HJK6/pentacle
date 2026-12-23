@@ -42,7 +42,7 @@ import socket
 import ssl
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -532,6 +532,21 @@ class _EncodedFrame:
     payload: str
     event_count: int = 0
     wire_bytes: int = 0
+    origin_guard: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+
+
+def _check_frame_origins(frame: _EncodedFrame) -> _EncodedFrame:
+    if frame.origin_guard is None or frame.origin_guard():
+        return frame
+    # Preserve the encoded frame's events, order and cursor. Withdrawing only
+    # optional metadata also keeps the original event/frame byte budget valid.
+    value = json.loads(frame.payload)
+    for event in value["events"]:
+        raw = event.get("raw")
+        if isinstance(raw, dict):
+            raw.pop("thread_origin", None)
+    payload = _json_bytes(value)
+    return _EncodedFrame(frame.frame_type, payload.decode("utf-8"), frame.event_count, len(payload))
 
 
 def _encode_frame(payload: Any) -> str:
@@ -2523,6 +2538,8 @@ class Server:
             suppressed = False
             if websocket in self._operator_rejected:
                 frame, suppressed = self._rejected_direct_frame(frame, request_type, request_id)
+            if isinstance(frame, _EncodedFrame):
+                frame = _check_frame_origins(frame)
             payload = frame.payload if isinstance(frame, _EncodedFrame) else frame if isinstance(frame, str) else _encode_frame(frame)
             with self._diag_send(websocket, payload, self._diag_frame_type(frame)):
                 await websocket.send(payload)
@@ -6547,9 +6564,12 @@ class Server:
                     if isinstance(event.get("raw"), dict) and "thread_origin" in event["raw"] else event
                     for event in page
                 ]
-                read_origins = getattr(getattr(self, "thread_ledger", None), "read_assistant_thread_origins", None)
+                ledger = getattr(self, "thread_ledger", None)
+                read_origins = getattr(ledger, "read_assistant_thread_origins", None)
+                check_origins = getattr(ledger, "assistant_thread_origins_authorized", None)
                 if (origin_auth is not None and _page_composite is not None
-                        and _page_composite is self.assistant_composite and callable(read_origins)):
+                        and _page_composite is self.assistant_composite and callable(read_origins)
+                        and callable(check_origins)):
                     annotated = await read_origins(stream_id, page, origin_auth)
                     prefix, suffix = _event_frame_parts(
                         frame_type="request_stream_events.chunk", request_id=request_id,
@@ -6560,7 +6580,17 @@ class Server:
                     page = [candidate if candidate is original or len(_json_bytes(candidate)) <= budget
                             else original for original, candidate in zip(page, annotated)]
                 frames = await assemble(page, force_chunks=sent_chunks or has_more)
+                # The assembler emits the newest chunk first, preserving order
+                # within each frame. Check after encoding every decorated frame.
+                unconsumed = len(page)
                 for frame in frames:
+                    start = unconsumed - frame.event_count
+                    if callable(check_origins) and any(
+                            isinstance(event.get("raw"), dict) and "thread_origin" in event["raw"]
+                            for event in page[start:unconsumed]):
+                        frame = _check_frame_origins(replace(
+                            frame, origin_guard=lambda: check_origins(stream_id, origin_auth)))
+                    unconsumed = start
                     sent_frame = True
                     if frame.frame_type == "request_stream_events.chunk":
                         sent_chunks = True
