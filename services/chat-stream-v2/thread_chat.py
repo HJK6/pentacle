@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import json
 import hashlib
 
+import desk_stamp
 from store_assistant_binding import _seat_conn
 from store_lifecycle_authority import front_desk_spec
 from store_work_lanes import _validate_chat_pointer_conn
@@ -60,11 +61,15 @@ def _plus(conn, identity):
           AND l.lead_stream_id=c.stream_id AND l.lead_generation=c.generation""", (identity,)).fetchone()
 
 
+def _human_operator(actor):
+    return (isinstance(actor, str) and actor.startswith("operator:") and len(actor) > len("operator:")
+            and desk_stamp.principal_label(actor) == (None, True))
+
+
 def plus_operator(conn, identity, actor):
     # The opener and sender may be different credentials of the same operator.
     # Authentication and receipt ownership stay bound to the sending device.
-    return (isinstance(actor, str) and actor.startswith("operator:") and len(actor) > len("operator:")
-            and _plus(conn, identity) is not None)
+    return _human_operator(actor) and _plus(conn, identity) is not None
 
 
 def history_chat(conn, identity):
@@ -400,7 +405,7 @@ async def input_guard(comms, stream, request, actor, original=None, *, queued=Fa
             raise
 
 
-def check_operator(comms, auth):
+def check_operator(comms, auth, chat):
     """The transport can outlive its credential. Call inside the physical input guard."""
     from sessions import VerbError
 
@@ -417,6 +422,8 @@ def check_operator(comms, auth):
             if not record or record.get("revoked_at") or record.get("scope") or actor != "operator:" + credential:
                 raise ValueError("credential_revoked")
         else:
-            thread_record.operator(ledger, auth)
+            actor = thread_record.operator(ledger, auth)
+        if not chat["registration"].startswith(DESK_CHAT) and not _human_operator(actor):
+            raise ValueError("thread_chat_unauthorized")
     except (OSError, ValueError) as exc:
         raise VerbError("thread_chat_unauthorized", "Chat credential unavailable", phase="not_started") from exc

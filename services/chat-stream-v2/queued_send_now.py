@@ -331,14 +331,14 @@ class QueuedSendNow:
                     try:
                         async with account_runtime.input_guard(row,message={'_auth_context':auth,'request_id':request},claim=True):
                             if chat:
-                                check_operator(self.comms, auth)
+                                check_operator(self.comms, auth, chat)
                             result = await tmux.run("send-keys", "-t", f"={name}:", *keys)
                     except AccountError as exc:
                         await self._record(key, expected={"dispatch_claimed"},update={"state":"cancelled","reason":str(exc)})
                         raise VerbError(str(exc),str(exc),phase="not_started",**exc.context) from None
                 else:
                     if chat:
-                        check_operator(self.comms, auth)
+                        check_operator(self.comms, auth, chat)
                     result = await tmux.run("send-keys", "-t", f"={name}:", *keys)
                 if result and result[0] != 0:
                     raise VerbError("queued_send_now_key_uncertain", "Native control dispatch is unconfirmed")

@@ -3,6 +3,7 @@
 import hashlib
 import json
 
+import desk_stamp
 import store_routing as routing
 import thread_answer
 import thread_chat
@@ -186,6 +187,13 @@ def unfiled(conn):
             history = tags.receipt_rows(conn, request, stream).fetchall()
         chat = registration(conn, stream, history)
         if not chat or chat["thread_id"] != thread or not _at_admission(conn, chat, history[0]):
+            continue
+        # An old desk relay never created a human reply duty. Unknown authority,
+        # ambiguous attempts and stamped admissions still block close.
+        if (not chat["spawn_key"].startswith(thread_chat.DESK_CHAT)
+                and history[0]["actor_trusted"] and "_registered_chat" not in json.loads(history[0]["meta_json"])
+                and desk_stamp.principal_label(history[0]["actor_stream_id"] or "")[0]
+                and winning_claim(conn, history)):
             continue
         attempts = {}
         for row in history:
