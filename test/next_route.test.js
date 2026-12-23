@@ -121,7 +121,7 @@ test('production dist contains no old shell or test fixture', () => {
 
 // The app's page for one catalog board. Boards are made up; the daemon's catalog read is stubbed.
 test('the dashboard embed page and its entry route answer only the operator, for a visible adapter with no actions', async t => {
-  const { operator, general, tailnetArgs, proxy, temp, writeProfile, request, withProfileHost } = require('./fixtures/identity_host.cjs');
+  const { operator, general, origin, tailnetArgs, proxy, temp, writeProfile, request, withProfileHost } = require('./fixtures/identity_host.cjs');
   const cases = require('./fixtures/dashboard_catalog/catalog_cases.json');
   const client = require('../main/chat_stream_client');
   const web = { script: 'web/fixture-adapter.js', sha256: 'a'.repeat(64), css: 'web/fixture-adapter.css', css_sha256: 'b'.repeat(64) };
@@ -175,6 +175,12 @@ test('the dashboard embed page and its entry route answer only the operator, for
     assert.equal((await get(pages[0])).status, 404);
     assert.equal((await get('/api/dashboard-embed/fixture-adapter')).status, 404);
     boards.unshift({ id: 'fixture-adapter', name: 'Fixture Adapter', kind: 'web-adapter', web });
+    // No signed-in viewer: the host's sign-in answer comes first on every path, as for private files.
+    for (const url of [pages[0], '/api/dashboard-embed/fixture-adapter']) {
+      const denied = await request(host.port, url, { headers: { 'x-forwarded-proto': 'https', origin } });
+      assert.equal(denied.status, 401, 'anonymous ' + url);
+      assert.doesNotMatch(denied.body.toString(), /fixture|dashboard-embed/, 'and it says nothing about the route');
+    }
   });
   // A signed-in viewer who is not the operator.
   await withProfileHost(profile, tailnetArgs(general), async host => {
