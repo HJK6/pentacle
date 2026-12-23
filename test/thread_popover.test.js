@@ -3,12 +3,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const { createThreadPopover } = require('../renderer/next/thread_popover');
+const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture(t) {
   const dom = new JSDOM('<div class="popover threads-popover"></div>');
   const env = dom.window, host = env.document.querySelector('.popover');
+  installSharedChatView(env);
   const clipboard = [];
   Object.defineProperty(env.navigator, 'clipboard', {value: {async writeText(text) { clipboard.push(text); }}});
   const calls = [];
@@ -16,15 +18,12 @@ function fixture(t) {
     async threadScopeGet() { return {namespace:'a'.repeat(64),connectionGeneration:'1'}; },
     threadList() { return new Promise(resolve => calls.push(resolve)); },
     async threadShow() { return wire.show; },
-    async threadTimeline() { return wire.timeline; },
+    async threadTimeline() { return {...wire.timeline,entries:wire.timeline.entries.map((row,index)=>index===0?{...row,text:'exact\nreply',opening_words:'exact reply',full_text:true}:row)}; },
   };
-  const transcriptView = { renderTranscriptTimelineHtml() {
-    return '<button class="slot-chat-copy-btn" data-copy-text="exact&#10;reply"><span>Copy</span></button>';
-  } };
   const makeHost = createThreadPopover(cc);
   let current;
   async function open(options = {}) {
-    current = makeHost(host, {env,transcriptView,openStore:async () => ({
+    current = makeHost(host, {env,openStore:async () => ({
       close() {}, async transact(work) { return work({get: async () => undefined}); },
     }), ...options});
     await flush();
@@ -66,7 +65,9 @@ test('copy from a nested transcript button uses the exact message', async t => {
   await flush();
   host.querySelector('[aria-label="Open Existing"]').click();
   await flush();
-  host.querySelector('.slot-chat-copy-btn span').click();
+  const button=[...host.querySelectorAll('.slot-chat-copy-btn')].find(node=>node.dataset.copyText==='exact\nreply');
+  assert.ok(button,'shared renderer produced the exact copy payload');
+  const nested=button.ownerDocument.createElement('span'); nested.textContent='Copy'; button.replaceChildren(nested); nested.click();
   await flush();
   assert.deepEqual(clipboard, ['exact\nreply']);
 });
