@@ -36,6 +36,42 @@ def initialize(conn):
         reminder_claim TEXT,
         PRIMARY KEY(thread_id,subject_kind,subject_stream,subject_id)
     )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_status_setting_audit (
+        audit_id INTEGER PRIMARY KEY, actor TEXT NOT NULL, actor_generation TEXT,
+        old_value TEXT NOT NULL, new_value TEXT NOT NULL, ruling_message_id TEXT UNIQUE,
+        reason TEXT NOT NULL, created_at TEXT NOT NULL)""")
+
+
+def record_setting(conn, actor, generation, value, reference=None, reason="Direct operator setting"):
+    conn.execute("""INSERT INTO v2_thread_status_setting_audit
+        (actor,actor_generation,old_value,new_value,ruling_message_id,reason,created_at)
+        VALUES (?,?,?,?,?,?,?)""", (actor, generation, tags.setting(conn, tags.STATUS_ENFORCEMENT),
+                                    value, reference, reason, tags.timestamp()))
+
+
+def authorize_desk_setting(conn, ledger, args, actor, generation):
+    """Record a new ruling, or recognize its exact current retry without mutation."""
+    reference, reason = args.get("ruling_message_id"), args.get("reason")
+    if not isinstance(reference, str) or not reference.strip() or not isinstance(reason, str) or not reason.strip():
+        raise ValueError("thread_ledger_unauthorized")
+    try:
+        approved = organization._operator_reference(conn, ledger, reference, actor, registered=True)
+    except (AttributeError, *SOURCE_ERRORS):
+        approved = False
+    if not approved:
+        raise ValueError("thread_ledger_unauthorized")
+    value = tags.setting_value(tags.STATUS_ENFORCEMENT, args.get("value"))
+    reason = reason.strip()
+    prior = conn.execute("""SELECT * FROM v2_thread_status_setting_audit WHERE ruling_message_id=?""",
+                         (reference,)).fetchone()
+    if prior:
+        latest = conn.execute("SELECT max(audit_id) FROM v2_thread_status_setting_audit").fetchone()[0]
+        if (prior["audit_id"] != latest or (prior["actor"], prior["actor_generation"], prior["new_value"], prior["reason"])
+                != (actor, generation, value, reason) or tags.setting(conn, tags.STATUS_ENFORCEMENT) != value):
+            raise ValueError("thread_status_setting_conflict")
+        return False
+    record_setting(conn, actor, generation, value, reference, reason)
+    return True
 
 
 def enabled(conn):
