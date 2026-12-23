@@ -824,7 +824,7 @@ def test_origin_insert_failure_rolls_back_thread_creation(tmp_path):
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_thread_without_origin_row_reads_like_one_with_it(tmp_path):
+def test_thread_without_origin_row_reads_without_operator_append_target(tmp_path):
     import thread_public_append
 
     async def journey(h):
@@ -832,17 +832,19 @@ def test_thread_without_origin_row_reads_like_one_with_it(tmp_path):
         desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
         older = (await command(h, "open", caller=desk, title="Opened before origins"))["thread_id"]
         legacy = await opened(h, "Operator opened")
+        lead = (await command(h, "lead.set", older, stream=SEAT_B))["lead"]
 
         async def reads(identity):
             shown = await command(h, "show", identity, include_context=True)
             listed, = [row for row in (await command(h, "list"))["threads"] if row["thread_id"] == identity]
-            return shown, listed, await timeline(h, identity)
+            return shown, listed, await timeline(h, identity), await timeline(h, identity, full=True)
 
         before = await reads(older)
+        assert before[0]["append_target"] == lead
         assert await h.store.read_feature(lambda c: thread_public_append.ordinary_sources(c, ledger, older)) == [older]
 
         def drop_origin(conn):
-            # The 12 older live threads were opened before v2_thread_public_origins existed.
+            # Live threads opened before v2_thread_public_origins existed have no row.
             with conn:
                 conn.execute("DROP TRIGGER v2_thread_public_origins_no_delete")
                 conn.execute("DELETE FROM v2_thread_public_origins WHERE thread_id=?", (older,))
@@ -850,11 +852,17 @@ def test_thread_without_origin_row_reads_like_one_with_it(tmp_path):
         await h.store.submit(drop_origin)
         assert await h.store.read_feature(lambda c: c.execute(
             "SELECT count(*) FROM v2_thread_public_origins WHERE thread_id IN (?,?)", (older, legacy)).fetchone()[0]) == 0
-        assert await reads(older) == before
-        shown, listed, entries = await reads(legacy)
+        # The operator's append target is the one read that needs the row. The rest of the record is unchanged.
+        after = await reads(older)
+        assert after[0]["append_target"] is None
+        assert {**after[0], "append_target": lead} == before[0] and after[1:] == before[1:]
+        await command(h, "lead.clear", older)
+        lead = (await command(h, "lead.set", legacy, stream=SEAT_B))["lead"]
+        shown, listed, entries, full = await reads(legacy)
+        assert shown["append_target"] is None and shown["lead"] == lead
         assert (shown["title"], listed["title"]) == ("Operator opened", "Operator opened")
-        event, = [row for row in entries if row["entry_kind"] == "thread_event"]
-        assert event["detail"] == "opened" and event["pointer"]["thread_id"] == legacy
+        event, = [row for row in entries if row["entry_kind"] == "thread_event" and row["detail"] == "opened"]
+        assert event["pointer"]["thread_id"] == legacy and full == entries
         for identity in (older, legacy):
             with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
                 await h.store.read_feature(lambda c: thread_public_append.ordinary_sources(c, ledger, identity))
