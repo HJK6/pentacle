@@ -3577,7 +3577,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # which was never admitted through the progress bookkeeping.
             if metrics:
                 self.progress.discard()
-            loop.call_soon_threadsafe(_set_exception, fut, RuntimeError(why))
+            with suppress(RuntimeError):  # its caller's loop may be closed
+                loop.call_soon_threadsafe(_set_exception, fut, RuntimeError(why))
 
     # -- worker thread -----------------------------------------------------
 
@@ -4040,7 +4041,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     self.call_diag.expired += 1
                 elif timing is not None:
                     if timing.owner is None:
-                        loop.call_soon_threadsafe(timing.add, queued, started, finished)
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(timing.add, queued, started, finished)
                     else:
                         # Carry the stamps with this result until its caller resumes.
                         fut.store_timestamps = (queued, started, finished)
@@ -4051,7 +4053,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         self.call_diag.record(name, quiet, loop, queued, started, finished, caller)
                     else:
                         self.call_diag.record(name, quiet, loop, queued, started, finished, caller, phases)
-                loop.call_soon_threadsafe(_set_exception if failed else _set_result, fut, outcome)
+                # A caller can cancel its future and close its loop mid-write, as
+                # for the reader; the write stands and the worker serves on.
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_exception if failed else _set_result, fut, outcome)
                 # A stop that found the queue full queued no sentinel; once
                 # closing, exit when the queue drains. Checked under the lock so
                 # a concurrent stop's sentinel is either queued or not needed.
