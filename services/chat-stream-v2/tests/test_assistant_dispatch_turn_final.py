@@ -628,3 +628,115 @@ def test_direct_delivery_periodic_sweep_survives_proof_timeout_and_unrelated_wak
             with pytest.raises(asyncio.CancelledError):
                 await worker
     run(body)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["route_json_array", "envelope_array", "missing_scope", "missing_birth"],
+)
+def test_direct_dispatch_user_proof_returns_none_for_wrong_shapes(monkeypatch, shape):
+    import store
+    import store_routing
+
+    dispatch = "assistant-direct-shape"
+    target = ROOT
+    generation = "fixture-generation"
+    payload = {
+        "admission_mode": "direct_primary",
+        "direct_envelope": {
+            "wire_body": "fixture wire",
+            "dispatch_id": dispatch,
+            "target_stream_id": target,
+            "target_generation": generation,
+            "origin": ASSISTANT,
+        },
+    }
+    lifecycle = ("fixture-birth", generation)
+    if shape == "route_json_array":
+        encoded = "[]"
+    else:
+        if shape == "envelope_array":
+            payload["direct_envelope"] = ["not", "an", "object"]
+        encoded = json.dumps(payload)
+        if shape == "missing_scope":
+            lifecycle = None
+        elif shape == "missing_birth":
+            lifecycle = (None, generation)
+
+    monkeypatch.setattr(store_routing, "_assistant_actor_conn", lambda *_args: None)
+    monkeypatch.setattr(store, "_history_lifecycle_conn", lambda *_args: lifecycle)
+    route = {
+        "routing_state": "resolved",
+        "delivery_state": "committed_pending",
+        "actor_stream_id": "operator:fixture",
+        "route_json": encoded,
+        "dispatch_id": dispatch,
+        "route_target": target,
+        "route_target_generation": generation,
+        "stream_id": ASSISTANT,
+    }
+
+    assert store_routing.direct_dispatch_user_proof(object(), route) is None
+
+
+@pytest.mark.parametrize("error_type", [AttributeError, TypeError], ids=["attribute", "type"])
+def test_direct_delivery_reconciliation_skips_unexpected_row_errors(error_type, caplog):
+    async def body(h):
+        caplog.set_level("WARNING", logger="chat_streamd_v2.assistant_composite")
+        failed = await _queue_direct_route_proof(h, "shape-error-first")
+        later = await _queue_direct_route_proof(h, "shape-error-later")
+        real_read = h.store.read_feature
+        failed_once = {"value": False}
+
+        async def fail_one_proof_read(fn, *args, **kwargs):
+            if kwargs.get("slow") and not failed_once["value"]:
+                failed_once["value"] = True
+                raise error_type("injected malformed proof row")
+            return await real_read(fn, *args, **kwargs)
+
+        h.store.read_feature = fail_one_proof_read
+        await h.composite.reconcile_direct_delivery(limit=10)
+
+        failed_route = await h.store.find_assistant_composite_route_by_dispatch(failed["dispatch_id"])
+        later_route = await h.store.find_assistant_composite_route_by_dispatch(later["dispatch_id"])
+        assert failed_route["delivery_state"] == "committed_pending"
+        assert later_route["delivery_state"] == "landed"
+        assert any("Direct delivery row unavailable" in record.getMessage() for record in caplog.records)
+
+    run(body)
+
+
+def test_direct_delivery_worker_survives_unexpected_batch_error(caplog):
+    async def body(h):
+        caplog.set_level("WARNING", logger="chat_streamd_v2.assistant_composite")
+        route = await _queue_direct_route_proof(h, "shape-error-worker")
+        h.composite._direct_delivery_sweep_interval_s = 0.05
+        real_reconcile = h.composite.reconcile_direct_delivery
+        failed_once = {"value": False}
+
+        async def fail_first_batch(ids=None, **kwargs):
+            if ids and not failed_once["value"]:
+                failed_once["value"] = True
+                raise TypeError("injected malformed batch shape")
+            return await real_reconcile(ids, **kwargs)
+
+        h.composite.reconcile_direct_delivery = fail_first_batch
+        worker = asyncio.create_task(h.composite.run_direct_delivery_reconciliation())
+        h.composite.observe_direct_delivery({
+            "stream_id": ROOT, "kind": "USER", "request_id": route["dispatch_id"],
+        })
+        try:
+            deadline = asyncio.get_running_loop().time() + 0.5
+            current = await h.store.find_assistant_composite_route_by_dispatch(route["dispatch_id"])
+            while current["delivery_state"] != "landed" and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.005)
+                current = await h.store.find_assistant_composite_route_by_dispatch(route["dispatch_id"])
+            assert current["delivery_state"] == "landed"
+            assert not worker.done()
+            assert any("Direct delivery batch unavailable" in record.getMessage() for record in caplog.records)
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+
+    run(body)

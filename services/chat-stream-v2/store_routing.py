@@ -1775,11 +1775,18 @@ def direct_dispatch_user_proof(conn, route):
     if (route["routing_state"] != "resolved" or route["delivery_state"] not in {"committed_pending", "uncertain"}
             or not str(route["actor_stream_id"] or "").startswith("operator:")):
         return None
-    payload = json.loads(route["route_json"] or "{}")
+    try:
+        payload = json.loads(route["route_json"] or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
     if payload.get("admission_mode") != "direct_primary" or payload.get("desk_dispatch"):
         return None
     dispatch, target, generation = route["dispatch_id"], route["route_target"], route["route_target_generation"]
-    envelope = payload.get("direct_envelope") or {}
+    envelope = payload.get("direct_envelope")
+    if not isinstance(envelope, dict):
+        return None
     wire = envelope.get("wire_body")
     if (not isinstance(wire, str) or not wire or envelope.get("dispatch_id") != dispatch
             or envelope.get("target_stream_id") != target or envelope.get("target_generation") != generation
@@ -1790,7 +1797,9 @@ def direct_dispatch_user_proof(conn, route):
     except ValueError:
         return None
     scope = _history_lifecycle_conn(conn, target, None)
-    if scope[1] != generation:
+    if (not isinstance(scope, tuple) or len(scope) != 2
+            or not isinstance(scope[0], str) or not scope[0]
+            or not isinstance(scope[1], str) or scope[1] != generation):
         return None
     deliveries = [data["delivery"] for data, _ in send_proofs(conn, target, wire, scope=scope)]
     owned = [d for d in deliveries if d["_send_request_id"] == dispatch and d["text"] == wire
