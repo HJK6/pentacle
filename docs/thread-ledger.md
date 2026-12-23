@@ -291,8 +291,11 @@ The following actions use the `thread_ledger.` prefix. Check for
 also makes a server downgrade refuse a new Send before writing anything.
 
 Use `thread.list` with `include_context: true` and `overview: true` for
-an unpaged list. Each authorized row includes `filing.home_lane`,
-`last_visible_at` and `waiting`. Open `thread.show` for the revision.
+an unpaged list. Each authorized ordinary row includes `filing.home_lane`
+and `last_visible_at`. The optional `waiting` flag is true for a proven
+open operator question and false when the question store proves none.
+If the store is unavailable, omit the flag and preserve the selectable list.
+Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
 
 The shared chat core's `groupThreadsByLane` groups the received list by
@@ -301,7 +304,26 @@ their titles match. A null lane, an absent filing and an unresolved lane ID
 have separate group identities. Resolve titles only from the current
 authorized lane inventory. Counts and attention totals cover received rows
 only, and a lane refresh reprojects the accepted list without a list fetch.
-Recent retains its own waiting-first order.
+Recent retains its own waiting-first order. The operator overview may include
+a plain optional `status_preview` from the newest visible authored progress.
+Use its result or outcome only, collapse whitespace and truncate to 160
+Unicode codepoints including any ellipsis. No objective, next action, owner
+or earlier-progress fallback is returned. The service checks at most 64 rows
+and 12 recent changed batches per eligible row. It selects the newest batch
+first, checking older batches only when needed. One batched scope check and
+one exact-subject membership read prove candidate visibility. Question and
+operator sources use batched source reads with the same Status proof; up to
+four other local source proofs use the exact resolver. The list omits Git
+sources. A fresh history read confirms the result. Timeouts, uncertain or
+inaccessible facts, private or merged-away IDs and response-budget exhaustion
+omit the preview without dropping the row or changing its activity time.
+Older services may omit the field entirely.
+
+All overview views prove waiting from both open linked questions and open
+question origins, including before their tagging pass. An unavailable origin
+store leaves absence unknown. The operator credential is checked again before
+returning an overview, including attention-only rows; a revoked credential
+receives the existing unauthorized response.
 
 The Web thread list and header marks use the canonical
 `pentacle-chat-core/lane_hues.json` palette bundled with the renderer. A current

@@ -24,12 +24,17 @@ ACTIONS = frozenset({READ, UPDATE})
 MAX_BATCH_BYTES = 16 * 1024
 MAX_TEXT = 500
 PAGE_SIZE = 25
+PREVIEW_ROW_LIMIT = 64
+PREVIEW_BATCH_LIMIT = 12
+# Complex optional sources use the unchanged exact resolver on a small fixed window.
+PREVIEW_COMPLEX_SOURCE_LIMIT = 4
+PREVIEW_CHARS = 160
 SOURCE_FIELDS = ("subject_kind", "subject_stream", "subject_id")
 TRANSPORT_FIELDS = {"type", "request_id", "msg_id", "client", "from_stream_id", "stream_token",
                     "_auth_context", "_client_websocket"}
 UNAUTHORIZED = "thread_ledger_unauthorized"
 INVALID = "thread_status_invalid"
-SOURCE_ERRORS = (RetentionError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, OverflowError)
+SOURCE_ERRORS = (RetentionError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError)
 
 
 def initialize(conn):
@@ -148,12 +153,16 @@ def authorize_read(conn, ledger, identity, role, actor, generation, auth):
         _require_current_lead(conn, identity, actor, generation)
     elif role != "desk":
         raise ValueError(UNAUTHORIZED)
+    _authorize_read_scope(conn, identity)
+    registry._show(conn, ledger.composite_stream, identity)
+
+
+def _authorize_read_scope(conn, identity):
     if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
         raise ValueError("thread_id_invalid")
     thread_home.require_ordinary(conn, identity)
     if thread_direct.audience(conn, identity) is not None:
         raise ValueError(UNAUTHORIZED)
-    registry._show(conn, ledger.composite_stream, identity)
 
 
 def authorize_write(conn, ledger, identity, role, actor, generation):
@@ -189,6 +198,10 @@ def _resolve_row(conn, ledger, actor, row):
 
     if not _visible(conn, row, actor):
         return None
+    return _resolve_visible_row(conn, ledger, row)
+
+
+def _resolve_visible_row(conn, ledger, row):
     subject = tuple(row[field] for field in SOURCE_FIELDS)
     kind, stream, key = subject
     try:
@@ -203,14 +216,20 @@ def _resolve_row(conn, ledger, actor, row):
                 entry = peer.resolve_operator_tell(conn, key, stream, receipt_source=row["pointer"]["receipt_source"])
             else:
                 entry = tags.resolve(conn, kind, key, stream, question_db=question_db, memory_root=ledger.memory_root)
-        if (entry is None or entry.missing or entry.subject != subject or entry.kind != row["entry_kind"]
-                or entry.author != row["author"]
-                or tags.timestamp(tags.instant(entry.happened_at)) != row["happened_at"]
-                or any(row["pointer"].get(field) != value for field, value in entry.pointer.items())):
-            return None
-        return dict(zip(SOURCE_FIELDS, subject), happened_at=row["happened_at"])
+        return _matched_source(row, entry)
     except SOURCE_ERRORS:
         return None
+
+
+def _matched_source(row, entry):
+    subject = tuple(row[field] for field in SOURCE_FIELDS)
+    if (entry is None or entry.missing or entry.subject != subject or entry.kind != row["entry_kind"]
+            or entry.author != row["author"]
+            or tags.timestamp(tags.instant(entry.happened_at)) != row["happened_at"]
+            or not isinstance(row["pointer"], dict)
+            or any(row["pointer"].get(field) != value for field, value in entry.pointer.items())):
+        return None
+    return dict(zip(SOURCE_FIELDS, subject), happened_at=row["happened_at"])
 
 
 def _history(conn, identity):
@@ -247,6 +266,247 @@ def _fold(records):
 
 def _fact(record):
     return {key: value for key, value in record.items() if key not in {"sequence", "saved_at", "active"}}
+
+
+def _preview_text(record):
+    # Validate the stored progress fields through the authored update contract.
+    if "active" in record:
+        raise ValueError(INVALID)
+    fact = _fact(record)
+    source = record["source"]
+    if source is not None:
+        fact["source"] = {field: source[field] for field in SOURCE_FIELDS}
+    _validate([fact])
+    text = " ".join(fact.get("result", fact.get("outcome")).split())
+    return text if len(text) <= PREVIEW_CHARS else text[:PREVIEW_CHARS - 1] + "…"
+
+
+def _recent_progress(conn, identities):
+    """Probe the newest batch, then a bounded older window only when needed."""
+    if not identities:
+        return {}
+
+    def batches(selected, limit, offset):
+        return conn.execute("""SELECT b.thread_id,b.first_sequence,b.last_sequence,b.saved_at,
+            CASE WHEN length(CAST(b.changes_json AS BLOB))<=? THEN b.changes_json END AS changes_json
+            FROM json_each(?) ids CROSS JOIN v2_thread_status_batches b
+            WHERE b.rowid IN (SELECT rowid FROM v2_thread_status_batches
+                WHERE thread_id=ids.value AND last_sequence IS NOT NULL
+                ORDER BY last_sequence DESC LIMIT ? OFFSET ?)
+            ORDER BY b.thread_id,b.last_sequence DESC""",
+            (MAX_BATCH_BYTES * 2, _json(selected), limit, offset))
+
+    progress, next_last, finished = {}, {}, set()
+
+    def consume(rows):
+        for row in rows:
+            identity = row["thread_id"]
+            if identity in finished:
+                continue
+            try:
+                records = json.loads(row["changes_json"])
+                first, last, saved = row["first_sequence"], row["last_sequence"], row["saved_at"]
+                tags.instant(saved)
+                if (type(first) is not int or type(last) is not int or first < 1
+                        or not isinstance(records, list) or not records or len(records) != last - first + 1
+                        or identity in next_last and last != next_last[identity]
+                        or any(not isinstance(record, dict) or type(record.get("sequence")) is not int
+                               or record["sequence"] != first + index
+                               or record.get("saved_at") != saved
+                               or record.get("kind") not in {"objective", "check", "decision", "progress"}
+                               for index, record in enumerate(records))):
+                    raise ValueError(INVALID)
+                next_last[identity] = first - 1
+                latest = next((record for record in reversed(records) if record["kind"] == "progress"), None)
+                if latest is not None:
+                    finished.add(identity)
+                    if _preview_text(latest):
+                        progress[identity] = latest
+            except (*SOURCE_ERRORS, RecursionError):
+                # Invalid or incomplete newer data cannot justify older progress.
+                finished.add(identity)
+
+    consume(batches(identities, 1, 0))
+    older = [identity for identity, last in next_last.items() if last and identity not in finished]
+    if older:
+        consume(batches(older, PREVIEW_BATCH_LIMIT - 1, 1))
+    return progress
+
+
+def _preview_scope(conn, ledger, identities):
+    # The base inventory already supplied titles. Recheck only current state,
+    # canonical membership, composite and the ordinary audience in one statement.
+    return {row[0] for row in conn.execute(f"""WITH membership AS (
+        SELECT e.thread_id,e.operation,max(e.sequence)
+        FROM v2_thread_lifecycle_events l CROSS JOIN v2_thread_events e USING(sequence)
+        WHERE e.operation IN ('merged','merge_undo_open','merge_undo_finished') GROUP BY e.thread_id
+      )
+      SELECT t.thread_id FROM json_each(?) ids CROSS JOIN v2_threads t ON t.thread_id=ids.value
+      WHERE t.stream_id=? AND {thread_home.VISIBLE_THREAD}
+        AND EXISTS (SELECT 1 FROM v2_thread_events e WHERE e.thread_id=t.thread_id AND e.operation='opened')
+        AND NOT EXISTS (SELECT 1 FROM v2_thread_direct_starts d WHERE d.thread_id=t.thread_id)
+        AND NOT EXISTS (SELECT 1 FROM membership m WHERE m.thread_id=t.thread_id AND m.operation='merged')""",
+        (_json(identities), ledger.composite_stream))}
+
+
+def _preview_members(conn, actor, requested):
+    """Check only the requested source subjects, using the timeline membership rules."""
+    from thread_answer import STOP
+    from thread_ledger import _entry_out
+
+    if not requested:
+        return {}
+    # Lifecycle events are sparse; the latest merge/undo for a physical source
+    # supplies the same canonical membership used by the ordinary timeline.
+    rows = conn.execute(f"""WITH wanted AS (
+        SELECT json_extract(value,'$[0]') AS thread_id,
+               json_extract(value,'$[1]') AS subject_kind,
+               json_extract(value,'$[2]') AS subject_stream,
+               json_extract(value,'$[3]') AS subject_id FROM json_each(?)
+      ), merged AS (
+        SELECT e.thread_id,e.operation,l.survivor_id,max(e.sequence)
+        FROM v2_thread_lifecycle_events l CROSS JOIN v2_thread_events e USING(sequence)
+        WHERE e.operation IN ('merged','merge_undo_open','merge_undo_finished') GROUP BY e.thread_id
+      ), owned AS (
+        SELECT thread_id,survivor_id FROM merged WHERE operation='merged'
+      )
+      SELECT w.thread_id AS preview_thread,e.* FROM wanted w
+      CROSS JOIN v2_thread_entries e USING(subject_kind,subject_stream,subject_id)
+      WHERE e.source_missing=0 AND e.opening_words!='Private thread source'
+        AND CASE WHEN json_valid(e.pointer_json) THEN json_type(e.pointer_json)='object' ELSE 0 END
+        AND {organization.VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}
+        AND NOT EXISTS (SELECT 1 FROM v2_thread_direct_attempts a
+            WHERE a.stream_id IN (e.subject_stream,e.author,
+                json_extract(CASE WHEN json_valid(e.pointer_json) THEN e.pointer_json END,'$.asker')))
+        AND NOT EXISTS (SELECT 1 FROM {tags.ROUTE_TABLE} denied
+            WHERE e.subject_kind='operator_message' AND denied.stream_id=e.subject_stream
+              AND denied.input_identity=e.subject_id AND denied.error_code=?)
+        AND (
+          (e.subject_kind!='thread_event' AND EXISTS (SELECT 1 FROM v2_thread_tags t
+            WHERE t.subject_kind=e.subject_kind AND t.subject_stream=e.subject_stream AND t.subject_id=e.subject_id
+              AND t.target_kind='thread' AND t.retired_at IS NULL
+              AND (t.target_id=w.thread_id OR t.target_id IN (SELECT thread_id FROM owned WHERE survivor_id=w.thread_id))))
+          OR (e.subject_kind='thread_event' AND e.subject_stream='' AND EXISTS (SELECT 1 FROM v2_thread_events x
+            WHERE x.sequence=CAST(e.subject_id AS INTEGER) AND CAST(x.sequence AS TEXT)=e.subject_id
+              AND (x.thread_id=w.thread_id OR x.thread_id IN (SELECT thread_id FROM owned WHERE survivor_id=w.thread_id))))
+          OR (e.subject_kind='operator_message' AND EXISTS (SELECT 1 FROM {tags.ROUTE_TABLE} r
+            WHERE r.stream_id=e.subject_stream AND r.input_identity=e.subject_id AND r.route_id GLOB 'thread-route-*'
+              AND (r.routing_state='queued' OR json_extract(CASE WHEN json_valid(r.route_json) THEN r.route_json END,'$.admission_mode')='thread_v2')
+              AND (r.stream_id='thread:'||w.thread_id OR r.stream_id IN
+                   (SELECT 'thread:'||thread_id FROM owned WHERE survivor_id=w.thread_id))))
+        )""", (_json(requested), actor, STOP))
+    result = {}
+    for raw in rows:
+        try:
+            row = _entry_out(raw)
+            if any(thread_direct.reserved_name(stream) for stream in
+                   (row["subject_stream"], row["author"], row["pointer"].get("asker"))):
+                continue
+            result[row.pop("preview_thread")] = row
+        except SOURCE_ERRORS:
+            continue
+    return result
+
+
+def _preview_source_proofs(conn, ledger, rows):
+    """Batch remote question and operator receipt reads; never call Git here."""
+    questions = {row["subject_id"] for row in rows.values() if row["subject_kind"] in tags.QUESTION_KINDS}
+    operators = {(row["subject_stream"], row["subject_id"]) for row in rows.values()
+                 if row["subject_kind"] == "operator_message"}
+    question_rows = {}
+    if questions:
+        try:
+            with tags.open_questions(ledger.questions_path) as db:
+                question_rows = {row["question_id"]: row for row in db.execute(f"""SELECT * FROM {tags.QUESTION_TABLE}
+                    WHERE question_id IN (SELECT value FROM json_each(?))""", (_json(sorted(questions)),))}
+        except SOURCE_ERRORS:
+            pass
+    routes = {}
+    if operators:
+        try:
+            for route in tags.history_query(conn, f"""SELECT r.* FROM json_each(?) ids CROSS JOIN {tags.ROUTE_TABLE} r
+                ON r.stream_id=json_extract(ids.value,'$[0]') AND r.input_identity=json_extract(ids.value,'$[1]')""",
+                (_json(sorted(operators)),)):
+                key = route["stream_id"], route["input_identity"]
+                routes.setdefault(key, []).append(route)
+        except SOURCE_ERRORS:
+            pass
+    proven = {}
+    complex_count = 0
+    for identity, row in rows.items():
+        try:
+            kind, stream, key = (row[field] for field in SOURCE_FIELDS)
+            if kind in tags.QUESTION_KINDS:
+                question = question_rows.get(key)
+                entry = tags.private_entry(tags.question_entry(question) if kind == "question" else tags.answer_entry(question))
+                proof = _matched_source(row, entry)
+            elif kind == "operator_message":
+                matches = routes.get((stream, key), [])
+                if len(matches) != 1:
+                    continue
+                route = matches[0]
+                if (route["route_id"] != row["pointer"].get("route_id") or route["operator_origin"] != OPERATOR_ORIGIN
+                        or not str(route["actor_stream_id"] or "").removeprefix("operator:")):
+                    continue
+                proof = _matched_source(row, tags.operator_entry(route))
+            elif kind == "spec_change" or complex_count >= PREVIEW_COMPLEX_SOURCE_LIMIT:
+                continue
+            else:
+                complex_count += 1
+                proof = _resolve_visible_row(conn, ledger, row)
+            if proof is not None:
+                proven[identity] = proof
+        except SOURCE_ERRORS:
+            continue
+    return proven
+
+
+def list_previews(conn, ledger, rows, role, actor, auth):
+    """Optional projection for the exact current operator and ordinary list rows."""
+    if role != "operator":
+        return {}
+    try:
+        registry.require_enabled(conn)
+        thread_record.operator(ledger, auth)
+        identities = [row["thread_id"] for row in rows[:PREVIEW_ROW_LIMIT]
+                      if row["canonical_thread_id"] == row["thread_id"]
+                      and row["state"] in ("open", "parked", "finished")]
+        recent = _recent_progress(conn, list(dict.fromkeys(identities)))
+        if not recent:
+            return {}
+        scoped = _preview_scope(conn, ledger, list(recent))
+        requested = [[identity, *(record["source"][field] for field in SOURCE_FIELDS)]
+                     for identity, record in recent.items() if identity in scoped and record["source"] is not None
+                     and record["source"]["subject_kind"] != "spec_change"]
+        members = _preview_members(conn, actor, requested)
+        proven = _preview_source_proofs(conn, ledger, members)
+        return {identity: record for identity, record in recent.items() if identity in scoped
+                and (record["source"] is None or proven.get(identity) == record["source"])}
+    except SOURCE_ERRORS:
+        return {}
+
+
+def confirm_list_previews(conn, ledger, rows, candidates, role, actor, auth):
+    selected = [row for row in rows if row["thread_id"] in candidates]
+    fresh = list_previews(conn, ledger, selected, role, actor, auth)
+    return {identity: _preview_text(record) for identity, record in fresh.items()
+            if record == candidates[identity]}
+
+
+def attach_list_previews(result, previews, args):
+    from server import WS_MAX_SIZE
+
+    envelope = {"type": "thread_ledger.thread.list.ok", **result}
+    if args.get("request_id") is not None:
+        envelope["request_id"] = args["request_id"]
+    remaining = WS_MAX_SIZE - len(json.dumps(envelope).encode())
+    for row in result["threads"]:
+        text = previews.get(row["thread_id"])
+        if text:
+            cost = len(json.dumps({"status_preview": text}).encode())
+            if cost <= remaining:
+                row["status_preview"] = text
+                remaining -= cost
 
 
 def _frontier(conn):

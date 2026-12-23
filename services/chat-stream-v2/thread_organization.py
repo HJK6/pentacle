@@ -1,6 +1,7 @@
 """Lane placement and review derived from existing thread events and live tags."""
 
 import json
+import sqlite3
 
 from _shared.lane_hues import resolve_hue
 from store_routing import _member_finalized_conn
@@ -15,8 +16,8 @@ VISIBLE_SOURCE = """NOT EXISTS (
     JOIN v2_thread_direct_turns d USING(turn_id)
     JOIN v2_thread_direct_starts s USING(thread_id)
     WHERE s.operator IS NOT ? AND a.stream_id IN
-        (e.subject_stream, e.author, json_extract(e.pointer_json,'$.asker'),
-         json_extract(e.pointer_json,'$.recipient_stream_id')))"""
+        (e.subject_stream, e.author, json_extract(CASE WHEN json_valid(e.pointer_json) THEN e.pointer_json END,'$.asker'),
+         json_extract(CASE WHEN json_valid(e.pointer_json) THEN e.pointer_json END,'$.recipient_stream_id')))"""
 
 
 def unanswered(conn, stream, actor):
@@ -69,13 +70,16 @@ def overview(conn, stream, state, actor, path, *, browse=False):
     direct = dict(conn.execute("SELECT thread_id,operator FROM v2_thread_direct_starts"))
     private = {key for key, owner in direct.items() if owner != actor}
     items, activity, placements, linked = [], {}, {}, {}
+    visible_sources = set()
     for row in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.rowid DESC", (stream,)):
-        if state is not None and state != row["state"]:
-            continue
         key = row["thread_id"]
         survivor = canonical.get(key, key)
         if not survivor:
             raise ValueError("thread_merge_record_incomplete")
+        if key not in private and survivor not in private:
+            visible_sources.add(key)
+        if state is not None and state != row["state"]:
+            continue
         item = dict(row, canonical_thread_id=survivor, merged_into=survivor if survivor != key else None)
         items.append(registry.shared_view(item) if key in private or survivor in private else item)
 
@@ -132,31 +136,36 @@ def overview(conn, stream, state, actor, path, *, browse=False):
             linked.setdefault(question, set()).add(key)
     waiting = set()
     browsing = browse and state is None
-    if path is not None and (linked or browsing):
-        with tags.open_questions(path) as db:
-            # Origin is recorded before the tagging pass. Respect the
-            # current work assignment if a merge has since been undone.
-            if browsing and any(r[1] == "origin_thread_id" for r in db.execute("PRAGMA table_info(agent_questions)")):
-                moved = {k.removeprefix("question:"): dest for k, dest in conn.execute(
-                    "SELECT work_id,thread_id FROM v2_thread_work_tags WHERE work_id GLOB 'question:*'")}
-                for qid, origin in db.execute("""SELECT question_id,origin_thread_id FROM agent_questions
-                        WHERE state='open' AND origin_thread_id IS NOT NULL"""):
-                    key = moved.get(qid, origin)
-                    if origin not in private and key not in private:
-                        waiting.add(canonical.get(key, key))
-            for row in db.execute(
-                f"""SELECT question_id FROM {tags.QUESTION_TABLE}
-                    WHERE question_id IN (SELECT value FROM json_each(?)) AND state='open'""",
-                (json.dumps(list(linked)),),
-            ):
-                waiting.update(linked[row[0]])
+    waiting_known = False
+    if path is not None:
+        try:
+            with tags.open_questions(path) as db:
+                # Origin is recorded before the tagging pass. Respect the
+                # current work assignment if a merge has since been undone.
+                origin_available = any(r[1] == "origin_thread_id" for r in db.execute("PRAGMA table_info(agent_questions)"))
+                if origin_available:
+                    moved = {k.removeprefix("question:"): dest for k, dest in conn.execute(
+                        "SELECT work_id,thread_id FROM v2_thread_work_tags WHERE work_id GLOB 'question:*'")}
+                    for qid, origin in db.execute("""SELECT question_id,origin_thread_id FROM agent_questions
+                            WHERE state='open' AND origin_thread_id IS NOT NULL"""):
+                        key = moved.get(qid, origin)
+                        if origin in visible_sources and key in visible_sources:
+                            waiting.add(canonical.get(key, key))
+                for row in db.execute(
+                    f"""SELECT question_id FROM {tags.QUESTION_TABLE}
+                        WHERE question_id IN (SELECT value FROM json_each(?)) AND state='open'""",
+                    (json.dumps(list(linked)),),
+                ):
+                    waiting.update(linked[row[0]])
+            waiting_known = origin_available
+        except (sqlite3.Error, OSError, ValueError):
+            waiting.clear()
     for item in items:
         identity, key = item["thread_id"], item["canonical_thread_id"]
         if key in private or identity in private:
             continue
         item.update(
             last_visible_at=activity.get(key),
-            waiting=key in waiting,
             filing=placements.get(identity)
             or dict(
                 sequence=0,
@@ -168,6 +177,8 @@ def overview(conn, stream, state, actor, path, *, browse=False):
                 mark=identity,
             ),
         )
+        if key in waiting or waiting_known:
+            item["waiting"] = key in waiting
     extras = {}
     if browsing:
         extras["view"] = "open_attention"

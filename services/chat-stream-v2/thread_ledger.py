@@ -1619,6 +1619,31 @@ class ThreadLedger:
                     role, actor, generation = self._authorize(conn, action, auth)
                     thread_status.confirm(conn, self, identity, role, actor, generation, auth, result)
                 await self.store.read_feature(confirm, slow=True)
+            if (action == "thread.list" and args.get("overview") is True
+                    and args.get("include_context") is True and auth.get("operator_authenticated") is True):
+                def read_previews(conn):
+                    role, actor, _ = self._authorize(conn, action, auth)
+                    return thread_status.list_previews(conn, self, result["threads"], role, actor, auth)
+
+                def confirm_previews(conn):
+                    role, actor, _ = self._authorize(conn, action, auth)
+                    return thread_status.confirm_list_previews(conn, self, result["threads"], candidates,
+                                                               role, actor, auth)
+
+                try:
+                    candidates = await self.store.read_feature(read_previews, slow=True, deadline_s=1.0)
+                    if candidates:
+                        previews = await self.store.read_feature(confirm_previews, slow=True, deadline_s=1.0)
+                        thread_status.attach_list_previews(result, previews, args)
+                except (FeatureReadTimeout, RuntimeError, *thread_status.SOURCE_ERRORS):
+                    # Optional historical proof must never discard the ordinary list.
+                    pass
+                # Even an attention-only row can reveal an open question.
+                # Confirm the current operator after every optional read, before returning.
+                try:
+                    thread_record.operator(self, auth)
+                except ValueError as exc:
+                    raise ValueError(UNAUTHORIZED) from exc
             if action == "timeline" and "anchor_key" in args:
                 # Re-run the same exact full read on a fresh snapshot. A still
                 # visible compact source does not retain full-body authority.
