@@ -2111,6 +2111,19 @@ def thread_ledger(args):
     payload.update({key: getattr(args, key) for key in FIELDS if getattr(args, key, None) is not None})
     if args.ledger_action == "thread.file":
         payload["home_lane"] = args.home_lane  # Explicit null distinguishes a clear from omission.
+    if args.ledger_action == "thread.update":
+        try:
+            raw = sys.stdin.buffer.read(16 * 1024 + 1)
+            if len(raw) > 16 * 1024:
+                raise ValueError("batch too large")
+            changes = json.loads(raw)
+            if not isinstance(changes, list) or not changes:
+                raise ValueError("expected a nonempty list")
+        except (OSError, ValueError, UnicodeError):
+            print("agent-orch thread-ledger thread update: expected a nonempty JSON array (at most 16 KiB) on stdin",
+                  file=sys.stderr)
+            return 2
+        payload["changes"] = changes
     if args.ledger_action == "thread.post":
         from .file_delivery import owed_targets
         payload.update(owed_targets(args))

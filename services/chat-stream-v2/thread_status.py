@@ -1,0 +1,396 @@
+"""Authored thread facts and their source-checked history."""
+
+from contextlib import nullcontext
+import hashlib
+import json
+import re
+import sqlite3
+
+from retention import RetentionError
+import thread_direct
+import thread_home
+import thread_leads
+import thread_organization as organization
+import thread_peer_ingress as peer
+import thread_record
+import thread_registry as registry
+import thread_tags as tags
+
+READ = "thread.status"
+UPDATE = "thread.update"
+ACTIONS = frozenset({READ, UPDATE})
+MAX_BATCH_BYTES = 16 * 1024
+MAX_TEXT = 500
+PAGE_SIZE = 25
+SOURCE_FIELDS = ("subject_kind", "subject_stream", "subject_id")
+TRANSPORT_FIELDS = {"type", "request_id", "msg_id", "client", "from_stream_id", "stream_token",
+                    "_auth_context", "_client_websocket"}
+UNAUTHORIZED = "thread_ledger_unauthorized"
+INVALID = "thread_status_invalid"
+SOURCE_ERRORS = (RetentionError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, OverflowError)
+
+
+def initialize(conn):
+    # An atomic batch preserves its original receipt even if it changed no facts.
+    # Its changed records have contiguous per-thread sequences; empty batches have
+    # no sequence, timestamp or freshness in the user-visible history.
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_status_batches (
+        thread_id TEXT NOT NULL, retry_key TEXT NOT NULL, writer TEXT NOT NULL,
+        generation TEXT NOT NULL, digest TEXT NOT NULL,
+        first_sequence INTEGER, last_sequence INTEGER, saved_at TEXT NOT NULL,
+        frontier_json TEXT NOT NULL, changes_json TEXT NOT NULL,
+        PRIMARY KEY(thread_id, retry_key), UNIQUE(thread_id, last_sequence)
+    )""")
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _text(value):
+    if (not isinstance(value, str) or not value.strip() or len(value) > MAX_TEXT
+            or tags.REASON_CONTROL.search(value)):
+        raise ValueError(INVALID)
+    return value
+
+
+def _source_identity(source):
+    if (not isinstance(source, dict) or set(source) != set(SOURCE_FIELDS)
+            or not all(isinstance(source[field], str) and len(source[field]) <= 500
+                       and not tags.REASON_CONTROL.search(source[field]) for field in SOURCE_FIELDS)
+            or source["subject_kind"] not in tags.SUBJECT_KINDS or not source["subject_id"]):
+        raise ValueError(INVALID)
+    return tuple(source[field] for field in SOURCE_FIELDS)
+
+
+def _validate(changes):
+    try:
+        encoded = _json(changes).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+        raise ValueError(INVALID) from exc
+    if not isinstance(changes, list) or not changes or len(encoded) > MAX_BATCH_BYTES:
+        raise ValueError(INVALID)
+    singleton = set()
+    decision_sources = set()
+    for change in changes:
+        if not isinstance(change, dict):
+            raise ValueError(INVALID)
+        kind = change.get("kind")
+        fields = set(change) - {"kind", "source"}
+        if kind == "objective" and fields == {"text"}:
+            key = ("objective",)
+            texts = fields
+        elif kind == "check" and fields == {"check_id", "text", "state"}:
+            if (not isinstance(change["check_id"], str) or not tags.GENERIC_ID.fullmatch(change["check_id"])
+                    or change["state"] not in ("open", "met")):
+                raise ValueError(INVALID)
+            key = ("check", change["check_id"])
+            texts = {"text"}
+        elif kind == "decision" and {"choice"} <= fields <= {"choice", "reason", "supersedes"}:
+            if "supersedes" in fields and (type(change["supersedes"]) is not int
+                                           or not 0 < change["supersedes"] < 2**63):
+                raise ValueError(INVALID)
+            key = None
+            texts = fields - {"supersedes"}
+        elif kind == "progress" and fields in ({"result", "next", "owner"}, {"outcome"}):
+            key = ("progress",)
+            texts = fields
+        else:
+            raise ValueError(INVALID)
+        for field in texts:
+            _text(change[field])
+        if key is not None:
+            if key in singleton:
+                raise ValueError(INVALID)
+            singleton.add(key)
+        source = change.get("source")
+        if kind != "progress" or source is not None:
+            identity = _source_identity(source)
+            if kind == "decision":
+                if identity in decision_sources:
+                    raise ValueError(INVALID)
+                decision_sources.add(identity)
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def authorize_read(conn, ledger, identity, role, actor, generation, auth):
+    registry.require_enabled(conn)
+    if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
+        raise ValueError("thread_id_invalid")
+    thread_home.require_ordinary(conn, identity)
+    if thread_direct.audience(conn, identity) is not None:
+        raise ValueError(UNAUTHORIZED)
+    current = registry._show(conn, ledger.composite_stream, identity)
+    if role == "operator":
+        thread_record.operator(ledger, auth)
+    elif role == "seat":
+        if (thread_leads.current_lead(conn, identity) != {"stream_id": actor, "generation": generation}
+                or not thread_leads.seat_active(conn, actor, generation)
+                or not thread_leads.lead_may_read(conn, actor, generation, identity)):
+            raise ValueError(UNAUTHORIZED)
+    elif role != "desk":
+        raise ValueError(UNAUTHORIZED)
+    return current
+
+
+def authorize_write(conn, ledger, identity, role, actor, generation, auth):
+    current = authorize_read(conn, ledger, identity, role, actor, generation, auth)
+    if role != "seat":
+        raise ValueError(UNAUTHORIZED)
+    if tags.setting(conn, tags.APPEND_V2) != "on" or tags.setting(conn, tags.EVOLUTION) != "off":
+        raise ValueError("thread_evolution_disabled")
+    if (current["state"] != "open" or current["canonical_thread_id"] != identity
+            or current["merged_into"] is not None):
+        raise ValueError("thread_not_open")
+    # This is the same provenance and standing check as the narrow filing write.
+    if organization._home_filing_sources(conn, ledger, identity) != [identity]:
+        raise ValueError(UNAUTHORIZED)
+
+
+def _rows(conn, identity, actor, *, subject=None, kinds=None):
+    from thread_ledger import timeline_rows
+
+    return timeline_rows(conn, ("thread", identity), actor=actor, subject=subject,
+                         kinds=kinds, limit=1 if subject else 2**63 - 1)
+
+
+def _resolve(conn, ledger, identity, actor, subject):
+    from thread_milestones import _visible
+
+    rows = _rows(conn, identity, actor, subject=subject)
+    if not rows or not _visible(conn, rows[0], actor):
+        return None
+    row = rows[0]
+    kind, stream, key = subject
+    try:
+        questions = tags.open_questions(ledger.questions_path) if kind in tags.QUESTION_KINDS else nullcontext(None)
+        with questions as question_db:
+            entry = tags.resolve(conn, kind, key, stream, question_db=question_db, memory_root=ledger.memory_root)
+        if (entry is None or entry.missing or entry.subject != subject or entry.kind != row["entry_kind"]
+                or entry.author != row["author"]
+                or tags.timestamp(tags.instant(entry.happened_at)) != row["happened_at"]
+                or any(row["pointer"].get(field) != value for field, value in entry.pointer.items())):
+            return None
+        return dict(zip(SOURCE_FIELDS, subject), happened_at=row["happened_at"])
+    except SOURCE_ERRORS:
+        return None
+
+
+def _history(conn, identity):
+    records = []
+    frontiers = {}
+    for batch in conn.execute("""SELECT changes_json,frontier_json FROM v2_thread_status_batches
+            WHERE thread_id=? AND last_sequence IS NOT NULL ORDER BY last_sequence""", (identity,)):
+        changes = json.loads(batch["changes_json"])
+        records.extend(changes)
+        frontier = json.loads(batch["frontier_json"])
+        frontiers.update((record["sequence"], frontier) for record in changes)
+    return records, frontiers
+
+
+def _fold(records):
+    objective = progress = None
+    checks = {}
+    decisions = {}
+    superseded = set()
+    for record in records:
+        kind = record["kind"]
+        if kind == "objective":
+            objective = record
+        elif kind == "check":
+            checks[record["check_id"]] = record
+        elif kind == "progress":
+            progress = record
+        else:
+            decisions[record["sequence"]] = record
+            if "supersedes" in record:
+                superseded.add(record["supersedes"])
+    return objective, checks, decisions, superseded, progress
+
+
+def _fact(record):
+    return {key: value for key, value in record.items() if key not in {"sequence", "saved_at", "active"}}
+
+
+def _frontier(conn):
+    """Physical admission order is independent of filing time and clock precision."""
+    try:
+        route = tags.history_query(conn, f"SELECT coalesce(max(event_id),0) FROM {tags.ROUTE_TABLE}").fetchone()[0]
+        tell = conn.execute(f"SELECT coalesce(max(rowid),0) FROM {peer.TELL_TABLE}").fetchone()[0]
+        positions = dict(conn.execute("""SELECT source,position FROM v2_thread_filing_state
+            WHERE subject_stream='' AND subject_id=''"""))
+        return {"routes": max(route, positions.get("routes", 0)),
+                "receipts": tags.send_receipt_high_water(conn),
+                peer.TELL_CURSOR: max(tell, positions.get(peer.TELL_CURSOR, 0))}
+    except SOURCE_ERRORS:
+        return None
+
+
+def _receipt(identity, row):
+    first, last = row["first_sequence"], row["last_sequence"]
+    return {"thread_id": identity, "first_sequence": first, "last_sequence": last,
+            "changed": last - first + 1 if first is not None else 0}
+
+
+def update(conn, ledger, args, role, actor, generation, auth):
+    if set(args) - TRANSPORT_FIELDS != {"thread_id", "key", "changes"}:
+        raise ValueError(INVALID)
+    identity, key = args["thread_id"], args["key"]
+    authorize_write(conn, ledger, identity, role, actor, generation, auth)
+    if not isinstance(key, str) or not re.fullmatch(r"[^\s\x00-\x1f\x7f]{1,120}", key):
+        raise ValueError(INVALID)
+    digest = _validate(args["changes"])
+    prior = conn.execute("""SELECT * FROM v2_thread_status_batches
+        WHERE thread_id=? AND retry_key=?""", (identity, key)).fetchone()
+    if prior:
+        if (prior["writer"], prior["generation"], prior["digest"]) != (actor, generation, digest):
+            raise ValueError("thread_status_key_conflict")
+        return _receipt(identity, prior)
+    records, _ = _history(conn, identity)
+    objective, checks, decisions, superseded, progress = _fold(records)
+    if objective is None and not any(change["kind"] == "objective" for change in args["changes"]):
+        raise ValueError("thread_status_objective_required")
+    saved_at = tags.timestamp()
+    frontier = _frontier(conn)
+    previous = records[-1]["sequence"] if records else 0
+    changes = []
+    for change in args["changes"]:
+        fact = dict(change)
+        source = fact.get("source")
+        if source is not None:
+            fact["source"] = _resolve(conn, ledger, identity, actor, _source_identity(source))
+            if fact["source"] is None:
+                raise ValueError("thread_status_source_unavailable")
+        else:
+            fact["source"] = None
+        kind = fact["kind"]
+        if kind == "decision":
+            if any(_fact(record) == fact for record in decisions.values()):
+                continue
+            if "supersedes" in fact:
+                target = fact["supersedes"]
+                if target not in decisions or target in superseded:
+                    raise ValueError("thread_status_decision_invalid")
+                replaced = decisions[target]["source"]
+                subject = tuple(replaced[field] for field in SOURCE_FIELDS)
+                if _resolve(conn, ledger, identity, actor, subject) != replaced:
+                    raise ValueError("thread_status_source_unavailable")
+                superseded.add(target)
+        else:
+            current = (objective if kind == "objective" else progress if kind == "progress"
+                       else checks.get(fact["check_id"]))
+            if current is not None and _fact(current) == fact:
+                continue
+        changes.append(dict(fact, sequence=previous + len(changes) + 1, saved_at=saved_at))
+    authorize_write(conn, ledger, identity, role, actor, generation, auth)
+    first = previous + 1 if changes else None
+    last = previous + len(changes) if changes else None
+    conn.execute("""INSERT INTO v2_thread_status_batches VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                 (identity, key, actor, generation, digest, first, last, saved_at,
+                  _json(frontier), _json(changes)))
+    return _receipt(identity, {"first_sequence": first, "last_sequence": last})
+
+
+def _input_position(conn, row):
+    if row["subject_kind"] == "operator_message":
+        route = tags.history_query(conn, f"""SELECT event_id FROM {tags.ROUTE_TABLE}
+            WHERE stream_id=? AND input_identity=? AND route_id=?""",
+            (row["subject_stream"], row["subject_id"], row["pointer"]["route_id"])).fetchone()
+        return ("routes", route[0]) if route else None
+    pointer = row["pointer"]
+    if type(pointer.get("tell_rowid")) is int:
+        return peer.TELL_CURSOR, pointer["tell_rowid"]
+    if type(pointer.get("receipt_rowid")) is int:
+        return "receipts", pointer["receipt_rowid"]
+    return None
+
+
+def _message_count(conn, ledger, identity, actor, frontier):
+    if frontier is None or tags.setting(conn, tags.FILING) != "on":
+        return None
+    try:
+        current = _frontier(conn)
+        positions = dict(conn.execute("""SELECT source,position FROM v2_thread_filing_state
+            WHERE subject_stream='' AND subject_id=''"""))
+        if current is None or any(positions.get(source, 0) < position for source, position in current.items()):
+            return None
+        seen = set()
+        for row in _rows(conn, identity, actor, kinds=("operator_message", "direct_message")):
+            subject = tuple(row[field] for field in SOURCE_FIELDS)
+            if row["author"] != "operator":
+                continue
+            position = _input_position(conn, row)
+            if position is None:
+                return None
+            source, sequence = position
+            if sequence > frontier[source]:
+                if _resolve(conn, ledger, identity, actor, subject) is None:
+                    return None
+                seen.add(row["subject_id"])
+        return len(seen)
+    except SOURCE_ERRORS:
+        return None
+
+
+def read(conn, ledger, args, role, actor, generation, auth):
+    from server import WS_MAX_SIZE
+
+    if not {"thread_id"} <= set(args) - TRANSPORT_FIELDS <= {"thread_id", "before", "decisions"}:
+        raise ValueError(INVALID)
+    identity = args["thread_id"]
+    authorize_read(conn, ledger, identity, role, actor, generation, auth)
+    before = args.get("before")
+    if ("before" in args and (type(before) is not int or not 0 < before < 2**63)
+            or "decisions" in args and type(args["decisions"]) is not bool):
+        raise ValueError(INVALID)
+    records, frontiers = _history(conn, identity)
+    objective, checks, decisions, superseded, progress = _fold(records)
+    resolved = {}
+    visible = {}
+    for record in records:
+        source = record["source"]
+        if source is not None:
+            subject = tuple(source[field] for field in SOURCE_FIELDS)
+            if subject not in resolved:
+                resolved[subject] = _resolve(conn, ledger, identity, actor, subject)
+            if resolved[subject] != source:
+                continue
+        item = dict(record)
+        if item["kind"] == "decision":
+            item["active"] = item["sequence"] not in superseded
+        visible[item["sequence"]] = item
+
+    def present(record):
+        return visible.get(record["sequence"]) if record else None
+
+    current = {"objective": present(objective),
+               "checks": [visible[item["sequence"]] for item in checks.values() if present(item)],
+               "decisions": [visible[sequence] for sequence in reversed(decisions)
+                             if sequence not in superseded and sequence in visible][:2],
+               "progress": present(progress)}
+    last = next(reversed(visible.values()), None)
+    count = (_message_count(conn, ledger, identity, actor, frontiers[last["sequence"]])
+             if last and len(visible) == len(records) else None)
+    freshness = {"objective_present": None if objective and not current["objective"] else objective is not None,
+                 "last_visible_save_at": last["saved_at"] if last else None,
+                 "progress_at": current["progress"]["saved_at"] if current["progress"] else None,
+                 "operator_messages_since_save": count}
+    candidates = [item for seq, item in reversed(visible.items())
+                  if (before is None or seq < before) and (not args.get("decisions") or item["kind"] == "decision")]
+    result = {"thread_id": identity, "current": current, "freshness": freshness,
+              "events": [], "next_before": None}
+    # Leave room for the transport envelope; never split a record or return a
+    # cursor that skips it.
+    for item in candidates[:PAGE_SIZE]:
+        result["events"].append(item)
+        if len(json.dumps(result).encode()) > WS_MAX_SIZE - 1024:
+            result["events"].pop()
+            break
+    if len(result["events"]) < len(candidates):
+        if not result["events"]:
+            raise ValueError("thread_status_frame_limit")
+        result["next_before"] = result["events"][-1]["sequence"]
+    if len(json.dumps(result).encode()) > WS_MAX_SIZE - 1024:
+        raise ValueError("thread_status_frame_limit")
+    authorize_read(conn, ledger, identity, role, actor, generation, auth)
+    return result
