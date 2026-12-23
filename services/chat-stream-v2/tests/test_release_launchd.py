@@ -1,13 +1,20 @@
 """The shared launchd stop gate orders web apply and rollback."""
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import importlib
+import importlib.util
+import itertools
+from pathlib import Path
 from subprocess import CompletedProcess
+import sys
 from threading import Thread
 from urllib.request import urlopen
 
 import pytest
 
 from deploy import release_launchd
+
+DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 
 
 def test_web_apply_and_restore_wait_for_disappearance(monkeypatch):
@@ -85,3 +92,109 @@ def test_web_label_that_never_disappears_fails_at_bound(monkeypatch):
         release_launchd.stop("gui/501/com.pentacle.web")
     assert now == 15
     assert calls == ["print", "bootout"] + ["print"] * 60
+
+
+def _installer(name):
+    spec = importlib.util.spec_from_file_location(name, DEPLOY / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _SlowLaunchd:
+    """One loaded job whose label, then process, linger after bootout."""
+
+    def __init__(self, unloads):
+        self.unloads, self.label_polls, self.alive_polls = unloads, None, 2
+        self.loaded, self.alive, self.started = True, True, False
+
+    def run(self, argv, **_):
+        argv = list(argv)
+        if argv[0] == "ps":
+            if not self.loaded and self.alive:
+                self.alive_polls -= 1
+                self.alive = self.alive_polls >= 0
+            return CompletedProcess(argv, 0 if self.alive else 1, "", "")
+        verb = argv[1]
+        if verb == "bootout" and self.unloads:
+            self.label_polls = 3
+        if verb == "bootstrap":
+            if self.loaded or self.alive:
+                return CompletedProcess(argv, 5, "", "Bootstrap failed: 5: Input/output error")
+            self.started = True
+        if verb == "print":
+            if self.label_polls is not None:
+                self.label_polls -= 1
+                self.loaded = self.label_polls > 0
+            if not self.loaded:
+                unit = argv[2].rsplit("/", 1)[-1]
+                return CompletedProcess(argv, 113, "", f'Could not find service "{unit}" in domain for user gui')
+            return CompletedProcess(argv, 0, "\tpid = 4242\n", "")
+        return CompletedProcess(argv, 0, "", "")
+
+
+def _restart_daemon(home, monkeypatch):
+    installer = _installer("install_daemon_service")
+    monkeypatch.setattr(installer, "_systemd", lambda: False)
+    plist = installer.unit_dir(home) / f"{installer.LABEL}.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(b"unit")
+    installer.enable(home)
+
+
+def _restart_usage_collector(home, monkeypatch):
+    installer = _installer("install_usage_collector")
+    monkeypatch.setattr(installer, "_systemd", lambda: False)
+    installer.enable(installer.Params("host", home, home, home, home, home, home, home))
+
+
+def _restart_desk_heartbeat(home, _):
+    installer = _installer("install_desk_heartbeat")
+    plist = home / "heartbeat.plist"
+    plist.write_bytes(b"old")
+    installer.switch_job(plist, b"new")
+
+
+def _restart_orphan_reaper(home, monkeypatch):
+    installer = _installer("install_orphan_reaper")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    installer.main(["--release-checkout", str(home)])
+
+
+INSTALLER_RESTARTS = [_restart_daemon, _restart_usage_collector, _restart_desk_heartbeat, _restart_orphan_reaper]
+
+
+@pytest.fixture
+def launchd(monkeypatch):
+    # The installers import the stop as a sibling module, so fake its clock there.
+    monkeypatch.syspath_prepend(str(DEPLOY))
+    stop_module = importlib.import_module("release_launchd")
+    ticks = itertools.count()
+    monkeypatch.setattr(stop_module, "monotonic", lambda: next(ticks) * 0.5)
+    monkeypatch.setattr(stop_module, "sleep", lambda _: None)
+
+    def install(*, unloads=True):
+        fake = _SlowLaunchd(unloads)
+        monkeypatch.setattr(release_launchd.subprocess, "run", fake.run)
+        return fake
+    return install
+
+
+@pytest.mark.parametrize("restart", INSTALLER_RESTARTS)
+def test_installer_starts_only_after_the_old_job_and_process_are_gone(restart, launchd, tmp_path, monkeypatch):
+    fake = launchd()
+    restart(tmp_path, monkeypatch)
+    assert fake.started and not fake.loaded and not fake.alive
+
+
+@pytest.mark.parametrize("restart", INSTALLER_RESTARTS)
+def test_installer_does_not_start_when_the_old_job_stays(restart, launchd, tmp_path, monkeypatch):
+    fake = launchd(unloads=False)
+    verbs = []
+    run = fake.run
+    fake.run = lambda argv, **kwargs: verbs.append(list(argv)[1]) or run(argv, **kwargs)
+    monkeypatch.setattr(release_launchd.subprocess, "run", fake.run)
+    with pytest.raises((Exception, SystemExit), match="still loaded"):
+        restart(tmp_path, monkeypatch)
+    assert "bootstrap" not in verbs

@@ -10,7 +10,11 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import sys
 import tempfile
+
+sys.path.append(str(Path(__file__).resolve().parent))
+import release_launchd  # noqa: E402  (sibling module, also when this file is run as a script)
 
 
 LABEL = "com.pentacle.desk-heartbeat"
@@ -60,9 +64,7 @@ def switch_job(plist, rendered):
     old = plist.read_bytes() if plist.exists() else None
     was_loaded = launchctl("print", f"{domain}/{LABEL}").returncode == 0
     if was_loaded:
-        stopped = launchctl("bootout", f"{domain}/{LABEL}")
-        if stopped.returncode:
-            raise RuntimeError((stopped.stderr or stopped.stdout).strip())
+        release_launchd.stop(f"{domain}/{LABEL}")
     try:
         if rendered is None:
             plist.unlink(missing_ok=True)

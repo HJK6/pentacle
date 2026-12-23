@@ -19,8 +19,8 @@ class RestartError(RuntimeError):
     pass
 
 
-def job(label, timeout=2):
-    result = subprocess.run(("launchctl", "print", label), capture_output=True, text=True, timeout=timeout)
+def job(label, timeout=2, run=None):
+    result = (run or subprocess.run)(("launchctl", "print", label), capture_output=True, text=True, timeout=timeout)
     if result.returncode == 0:
         return result.stdout
     unit = label.rsplit("/", 1)[-1]
@@ -38,27 +38,29 @@ def job_pid(text):
     return int(matches[0]) if matches else None
 
 
-def process_alive(pid, timeout):
-    result = subprocess.run(("ps", "-p", str(pid)), capture_output=True, timeout=timeout)
+def process_alive(pid, timeout, run=None):
+    result = (run or subprocess.run)(("ps", "-p", str(pid)), capture_output=True, timeout=timeout)
     if result.returncode not in (0, 1) or result.stderr:
         raise RestartError(f"indeterminate process status for PID {pid}")
     return result.returncode == 0
 
 
-def stop(label, expected_pid=None):
-    """Stop one owned job, then require both its label and known PID to exit."""
-    state = job(label)
+def stop(label, expected_pid=None, *, run=None):
+    """Stop one owned job, then require both its label and known PID to exit.
+
+    `run` stands in for `subprocess.run` when a caller supplies its own command runner."""
+    state = job(label, run=run)
     current = job_pid(state)
     if expected_pid is not None and current not in (expected_pid, None):
         raise RestartError(f"{label} PID changed before stop")
     pid = expected_pid or current
     if state is not None:
-        subprocess.run(("launchctl", "bootout", label), capture_output=True, timeout=45)
+        (run or subprocess.run)(("launchctl", "bootout", label), capture_output=True, timeout=45)
     deadline = monotonic() + STOP_SECONDS
     while (remaining := deadline - monotonic()) > 0:
-        state = job(label, min(2, remaining))
+        state = job(label, min(2, remaining), run)
         remaining = deadline - monotonic()
-        if state is None and remaining > 0 and (pid is None or not process_alive(pid, min(2, remaining))):
+        if state is None and remaining > 0 and (pid is None or not process_alive(pid, min(2, remaining), run)):
             return
         sleep(min(POLL_SECONDS, max(0, deadline - monotonic())))
     if pid is not None and state is None:
