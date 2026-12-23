@@ -528,12 +528,13 @@ def test_manual_plus(tmp_path, monkeypatch, case):
     _run(tmp_path, journey, front_desk=True)
 
 
-def file_before_links(conn, sid, tid, answer, keys, block):
-    """Leave the rows of a release without native links: a default filing and no registration floor."""
+def file_before_links(conn, sid, tid, answer, keys, block, *, floor):
+    """Leave the rows of a release without native links. The oldest Chats have no registration floor."""
     with conn:
         conn.execute("DELETE FROM v2_thread_native_members")
         conn.execute("DELETE FROM v2_thread_native_finals")
-        conn.execute("DELETE FROM v2_thread_filing_state WHERE source='plus_started'")
+        if not floor:
+            conn.execute("DELETE FROM v2_thread_filing_state WHERE source='plus_started'")
         event = tags.bound_event(conn, answer)
         if not tags.live_tags(conn, ("direct_reply", sid, str(answer))):
             tags.add_tags(conn, tags.direct_reply_entry(event), [("thread", tid)], origin="default")
@@ -550,7 +551,7 @@ def file_before_links(conn, sid, tid, answer, keys, block):
                          (sid, event["session_created_at"]))
 
 
-@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("prior", ["", "floor", "no-floor"])
 @pytest.mark.parametrize("case", ["other-input", "two-questions", "later-proof", "unrelated", "foreign-proof",
                                   "early-reply", "same-second", "busy-second",
                                   "other-final", "orphan-member", "declared"])
@@ -604,7 +605,8 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case, prior
             await filing.tick()
             unlinked = case in {"other-input", "two-questions"} and not prior
             if prior:
-                await h.store.submit(lambda c: file_before_links(c, sid, tid, answer, keys, case))
+                await h.store.submit(lambda c: file_before_links(c, sid, tid, answer, keys, case,
+                                                           floor=prior == "floor"))
             if case == "later-proof":
                 def split_proof(conn):
                     # The first landed copy can precede ingest's proof. A later copy carries it.

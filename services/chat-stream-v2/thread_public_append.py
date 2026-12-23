@@ -555,19 +555,17 @@ def _prior_question(conn, identity, row, event, generation):
     """Find the filed question behind a reply filed before native links existed.
 
     For display only. It returns no link and settles nothing, so it can follow the rule that
-    filed the reply where several inputs came before the final. A linked or declared turn is
-    left to its own proof."""
+    filed the reply where several inputs came before the final. A declared turn is left to its
+    own proof."""
     import thread_filing as filing
     from receipt_proof import bound_input_proof
 
     from thread_native import winning_claim
 
     stream, birth, event_id = row["subject_stream"], event["session_created_at"], event["event_id"]
-    if (conn.execute("""SELECT 1 FROM v2_thread_native_finals WHERE event_id=?1
-            UNION ALL SELECT 1 FROM v2_thread_native_members WHERE event_id=?1""", (event_id,)).fetchone()
-            or not conn.execute(f"""SELECT 1 FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} AND target_kind='thread'
-                AND target_id=? AND origin='default' AND retired_at IS NULL""",
-                (row["subject_kind"], stream, row["subject_id"], identity)).fetchone()):
+    if not conn.execute(f"""SELECT 1 FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} AND target_kind='thread'
+            AND target_id=? AND origin='default' AND retired_at IS NULL""",
+            (row["subject_kind"], stream, row["subject_id"], identity)).fetchone():
         return None
     archived = tags.archived_event_table(conn)
     declared = conn.execute("""SELECT MAX(previous) FROM v2_thread_native_declarations
@@ -624,7 +622,11 @@ def _plus_body(conn, identity, row):
         WHERE m.event_id=? AND f.stream=? AND f.thread_id=? AND f.generation=? AND f.event_hash=?
         ORDER BY m.request_id""", (event_id, stream, identity, chat["generation"], thread_native.body_hash(event))).fetchall()
     if not links:
-        plan = thread_native.legacy_singleton(conn, identity, event, history=True)
+        # A native row that does not match this read is a conflict. Never read around it.
+        if conn.execute("""SELECT 1 FROM v2_thread_native_finals WHERE event_id=?1
+                UNION ALL SELECT 1 FROM v2_thread_native_members WHERE event_id=?1""", (event_id,)).fetchone():
+            return None
+        plan = thread_native.legacy_singleton(conn, identity, event, read_only=True)
         if not plan:
             key = _prior_question(conn, identity, row, event, chat["generation"])
             return entry.text if key and _plus_input(conn, chat, key) is not None else None

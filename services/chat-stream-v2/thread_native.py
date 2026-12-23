@@ -138,7 +138,7 @@ def _at_admission(conn, chat, claim):
                 registration=chat["spawn_key"], parent=chat["parent"], assignment_sequence=active["sequence"])
 
 
-def admission(conn, stream, rows, *, claim=None, history=False):
+def admission(conn, stream, rows, *, claim=None, read_only=False):
     chat = registration(conn, stream, rows)
     if not chat:
         return None
@@ -147,7 +147,7 @@ def admission(conn, stream, rows, *, claim=None, history=False):
     if not original or not winner or (winner is not rows[0] and _at_admission(conn, chat, winner) != original):
         return None
     # Each operator device has its own credential. A history read accepts what any of them sent.
-    if not history and not chat["spawn_key"].startswith(thread_chat.DESK_CHAT):
+    if not read_only and not chat["spawn_key"].startswith(thread_chat.DESK_CHAT):
         plus = thread_chat._plus(conn, chat["thread_id"])
         if not plus or plus["actor"] != winner["actor_stream_id"]:
             return None
@@ -202,12 +202,12 @@ def _binding(conn, stream, generation=None):
         return None
 
 
-def _revision(conn, assignment, request, source, receipts, *, historical=False, history=False):
+def _revision(conn, assignment, request, source, receipts, *, historical=False, read_only=False):
     stream, thread = assignment["stream_id"], assignment["thread_id"]
     event = json.loads(source["event_json"])
     receipt = next((r for r in receipts if tags.direct_receipt(r) and r["submission_confirmed"]), None)
     claim = winning_claim(conn, receipts)
-    original = admission(conn, stream, receipts, claim=claim, history=history)
+    original = admission(conn, stream, receipts, claim=claim, read_only=read_only)
     if not claim or not original or not receipt or receipt["receipt_id"] != claim["receipt_id"]:
         return None
     meta = json.loads(receipt["meta_json"])
@@ -274,7 +274,7 @@ def _complete(conn, assignment, birth, previous, final, revisions):
     return True
 
 
-def window(conn, assignment, *, final=None, legacy=False, interval=None, history=False):
+def window(conn, assignment, *, final=None, legacy=False, interval=None, read_only=False):
     stream = assignment["stream_id"]
     if legacy:
         birth = final["session_created_at"]
@@ -299,10 +299,10 @@ def window(conn, assignment, *, final=None, legacy=False, interval=None, history
         if not conn.execute(f"""SELECT 1 FROM v2_thread_filing_state f WHERE source='reply'
                 AND subject_stream=? AND subject_id=? AND {state}""", (stream, request)).fetchone():
             return None
-        rows, source = _proof(conn, stream, request, scope=(birth, assignment["generation"]) if history else None)
+        rows, source = _proof(conn, stream, request, scope=(birth, assignment["generation"]) if read_only else None)
         if source is None or source["event_id"] != user["event_id"]:
             return None
-        revision = _revision(conn, assignment, request, user, rows, history=history)
+        revision = _revision(conn, assignment, request, user, rows, read_only=read_only)
         if not revision:
             return None
         revisions[request] = revision
@@ -376,12 +376,12 @@ def decision(conn, row, archived):
     return "native", (assignment, final, selector, {k: revisions[k] for k in members})
 
 
-def legacy_singleton(conn, thread, final, *, history=False):
+def legacy_singleton(conn, thread, final, *, read_only=False):
     """Authorize a pre-link read and a silent backfill from the same singleton proof.
 
     A history read also covers a Chat the desk registered and every operator device."""
     stream = final["stream_id"]
-    chat = (thread_chat.history_chat if history else thread_chat._plus)(conn, thread)
+    chat = (thread_chat.history_chat if read_only else thread_chat._plus)(conn, thread)
     if not chat or conn.execute(
             "SELECT 1 FROM v2_thread_native_finals WHERE event_id=?", (final["event_id"],)).fetchone():
         return None
@@ -391,17 +391,18 @@ def legacy_singleton(conn, thread, final, *, history=False):
     key = json.loads(interval[0][0]["event_json"]).get("request_id")
     if not key:
         return None
-    rows, source = _proof(conn, stream, key, scope=(final["session_created_at"], chat["generation"]) if history else None)
-    original = admission(conn, stream, rows, history=history)
+    scope = (final["session_created_at"], chat["generation"]) if read_only else None
+    rows, source = _proof(conn, stream, key, scope=scope)
+    original = admission(conn, stream, rows, read_only=read_only)
     if not source or not original or original["thread_id"] != thread:
         return None
-    turn = window(conn, original, final=final, legacy=True, interval=interval, history=history)
+    turn = window(conn, original, final=final, legacy=True, interval=interval, read_only=read_only)
     if not turn or conn.execute("""SELECT 1 FROM v2_thread_native_declarations
             WHERE stream=? AND birth=? AND previous=?""", turn[0]).fetchone():
         return None
     from thread_reconciliation import _check_projection
     try:
-        _check_projection(conn, original, final, {key})
+        _check_projection(conn, original, final, {key}, scope=scope)
     except ValueError:
         return None
     return original, final, "legacy-singleton", turn[1], {key}
