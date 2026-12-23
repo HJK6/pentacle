@@ -518,7 +518,8 @@ def test_manual_plus(tmp_path, monkeypatch, case):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("case", ["other-input", "two-questions", "later-proof", "unrelated"])
+@pytest.mark.parametrize("case", ["other-input", "two-questions", "later-proof", "unrelated", "foreign-proof",
+                                  "early-reply", "same-second", "busy-second"])
 def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case):
     """A reply is read in full when, and only when, the filer links it to a filed question."""
     async def journey(h):
@@ -533,12 +534,35 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case):
             sid = chat["stream_id"]
             install_transcript(h, monkeypatch)
             keys = ["first", "second"] if case == "two-questions" else ["first"]
-            for key in keys:
+
+            async def send(key):
                 assert (await client.rpc("send", to_stream_id=sid, request_id=key, optimistic_id=key,
                                          text=FIRST))["submission_confirmed"]
+
+            answer = None
+            if case == "early-reply":
+                reconcile = h.store._reconcile_ingested_tell
+
+                async def reply_before_landing(event):
+                    nonlocal answer
+                    if answer is None and event.get("kind") == "USER" and event.get("stream_id") == sid:
+                        answer = await native_event(h, sid, REPLY, "assistant", "response")
+                        time.sleep(1.05)  # The receipt lands in a later second than the reply.
+                    return await reconcile(event)
+                monkeypatch.setattr(h.store, "_reconcile_ingested_tell", reply_before_landing)
+            if case in {"same-second", "busy-second"}:
+                time.sleep(1.02 - time.time() % 1)
+            if case == "same-second":
+                await send("zz")
+                await native_event(h, sid, "An earlier answer.", "assistant", "earlier")
+            for key in keys:
+                await send(key)
             if case == "other-input":
                 await native_event(h, sid, "Unlinked input before the answer", "user", "peer")
-            answer = await native_event(h, sid, REPLY, "assistant", "response")
+            answer = answer or await native_event(h, sid, REPLY, "assistant", "response")
+            if case == "busy-second":
+                for n in range(20):
+                    await send(f"z{n:02}")
             await filing.tick()
             if case == "later-proof":
                 def split_proof(conn):
@@ -557,16 +581,28 @@ def test_closed_plus_reply_follows_its_filing(tmp_path, monkeypatch, case):
                                       expected_generation=chat["generation"], close_kind="session_close",
                                       death_evidence="terminated")
             await h.sessions.refresh()
-            if case == "unrelated":
-                await native_event(h, sid, "Input from elsewhere", "user", "elsewhere")
+            if case in {"unrelated", "foreign-proof"}:
+                peer = await native_event(h, sid, "Input from elsewhere", "user", "elsewhere")
                 private = await native_event(h, sid, "An answer to someone else. " * 12 + "END-ELSEWHERE",
                                              "assistant", "elsewhere-answer")
                 await rpc(h, "tag.add", subject="direct_reply:" + str(private), stream=sid, tag="thread:" + tid)
+            if case == "foreign-proof":
+                def add_copy(conn):
+                    # A copy that names another run and a later input proves nothing about this question.
+                    row = dict(conn.execute("SELECT * FROM v2_send_receipts WHERE request_id='first' AND state='landed'"
+                                            " ORDER BY rowid DESC LIMIT 1").fetchone())
+                    meta = json.loads(row["meta_json"])
+                    meta["_input_proof"].update(proof_event_id=peer, proof_generation="another-run")
+                    row["meta_json"] = json.dumps(meta)
+                    with conn:
+                        conn.execute(f"INSERT INTO v2_send_receipts({','.join(row)}) VALUES({','.join('?' * len(row))})",
+                                     tuple(row.values()))
+                await h.store.submit(add_copy)
             page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
             for key in keys:
                 full_native(page, sid, key, FIRST)
             full_native(page, sid, str(answer), REPLY)
-            if case == "unrelated":
+            if case in {"unrelated", "foreign-proof"}:
                 row, = [r for r in page["entries"] if r["subject_id"] == str(private)]
                 assert not row.get("full_text") and "END-ELSEWHERE" not in json.dumps(page)
 

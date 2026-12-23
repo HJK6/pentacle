@@ -532,29 +532,37 @@ def _plus_history_source(conn, chat, birth):
     return current if proved else None
 
 
-def _plus_question(conn, identity, row):
-    """Find the filed question a reply answers, by the rule that filed the reply."""
+def _plus_question(conn, identity, row, birth, generation):
+    """Find the filed question a reply answers, by the rule that filed the reply.
+
+    The transcript position of each proven input decides the order. Receipt times cannot:
+    a reply may precede its landed receipt and several inputs may share a second."""
+    from receipt_proof import bound_input_proof
     from thread_filing import find_reply
 
-    stream = row["subject_stream"]
+    stream, event_id = row["subject_stream"], row["pointer"]["event_id"]
     archived = tags.archived_event_table(conn)
-    for message in conn.execute("""SELECT e.subject_id,e.happened_at FROM v2_thread_entries e
+    anchor = "json_extract(r.meta_json,'$._input_proof.proof_event_id')"
+    for message in tags.history_query(conn, f"""SELECT e.subject_id,e.happened_at FROM v2_thread_entries e
             JOIN v2_thread_tags t USING(subject_kind,subject_stream,subject_id)
+            JOIN v2_send_receipts r ON r.to_stream_id=e.subject_stream AND r.request_id=e.subject_id
             WHERE e.subject_kind='direct_message' AND e.subject_stream=? AND t.target_kind='thread' AND t.target_id=?
-            AND t.retired_at IS NULL AND julianday(e.happened_at)<=julianday(?)
-            ORDER BY e.happened_at DESC,e.subject_id DESC LIMIT 20""", (stream, identity, row["happened_at"])).fetchall():
+            AND t.retired_at IS NULL AND {anchor}<?
+            GROUP BY e.subject_id ORDER BY MAX({anchor}) DESC""",
+            (stream, identity, event_id), receipt_stream=stream).fetchall():
         rows = tags.receipt_rows(conn, message["subject_id"], stream).fetchall()
+        # The proof can be recorded on a later copy, but only a copy of the same claim and run counts.
+        rows = [r for r in rows if r["receipt_id"] == rows[0]["receipt_id"] and bound_input_proof(r, birth, generation)]
         answer = find_reply(conn, stream, rows, message["happened_at"], archived=archived)
         if answer and answer.pointer == row["pointer"]:
             return message["subject_id"], answer.text
-        if answer and answer.pointer["event_id"] < row["pointer"]["event_id"]:
+        if answer and answer.pointer["event_id"] < event_id:
             break  # Older questions belong to older replies.
     return None
 
 
 def _plus_body(conn, identity, row):
     """Read only an operator's filed claim on a Plus thread or its proven native turn."""
-    from receipt_proof import bound_input_proof
     from store import _send_lifecycle_marker, _send_metadata
     from store_work_lanes import _binding_streams_conn, _is_composite, _protected
     from thread_chat import _plus
@@ -568,7 +576,7 @@ def _plus_body(conn, identity, row):
         event = tags.bound_event(conn, row["pointer"]["event_id"])
         if not event or event["stream_id"] != stream:
             return None
-        question = _plus_question(conn, identity, row)
+        question = _plus_question(conn, identity, row, event["session_created_at"], chat["generation"])
         if not question:
             return None
         key, answer = question
@@ -605,11 +613,7 @@ def _plus_body(conn, identity, row):
             return None
     if not reply:
         return receipt["display_text"]
-    # The proof can be recorded on a later copy of the first landing.
-    if not receipt["submission_confirmed"] or not any(
-            r["receipt_id"] == receipt["receipt_id"] and bound_input_proof(r, birth, generation) for r in rows):
-        return None
-    return answer
+    return answer if receipt["submission_confirmed"] else None
 
 
 def timeline_body(conn, identity, row):
