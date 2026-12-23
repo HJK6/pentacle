@@ -45,6 +45,7 @@ const { createShellBridge } = require('./shell_bridge');
 const { promiseMarkers, withPromiseReceipts } = require('./promise_markers');
 const { createThreadPopover } = require('./thread_popover');
 const { decodeThreadTimelineKey, readAssistantHistoryPage } = require('./threads_read_model');
+const { nativeSourceId, renderedSourceRow, paintSourceMarkers } = require('./thread_sources');
 const { renderThreadHistory } = require('./thread_history');
 const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, createChatHistory } = require('./chat_history');
 const store = window.PentacleChatStore;
@@ -303,7 +304,20 @@ let threadsProtection = false;
 const THREAD_PANE = Symbol('thread');
 const threadCard = node('section', 'card chat-card thread-card', stage);
 threadCard.hidden = true;
-let threadsControl = null, activeThread = null, threadContext = null;
+let threadsControl = null, activeThread = null, threadContext = null, reconnectThread = null;
+const nativeSourceItems = new WeakMap();
+function nativeRow(host, stream, source) {
+  return renderedSourceRow(host, stream, nativeSourceId(nativeSourceItems.get(host) || [], stream, source));
+}
+async function jumpNativeSource(id, source, control, valid) {
+  const seat = threadSeat(), stream = threadStream(), context = threadContext;
+  if (!seat || context?.id !== id || !stream || cards[seat].id !== stream) return false;
+  const host = cards[seat].transcript;
+  if (!nativeRow(host, stream, source)) return false;
+  const pane = paneFor(host);
+  pane.fillDone = true; pane.pinned = false; pane.touched = Date.now();
+  return control.jump(() => nativeRow(host, stream, source), () => valid() && threadContext === context && threadStream() === stream && cards[seat].id === stream);
+}
 const threadSeat = () => Object.keys(cards).find(key => state.layout[key] === THREAD_PANE);
 function threadStream() {
   if (threadContext?.picker) return NEW_CHAT;
@@ -357,6 +371,16 @@ function bindThread(control, id, chat, receipts) {
   if (seat && cards[seat].id !== threadStream()) syncLayout();
   else if (seat && chat && (prior || receipts)) paintRows(cards[seat].transcript, chat.stream_id);
 }
+function updateThreadSummary(control, id, model, actions) {
+  if (control !== activeThread || id !== threadContext?.id) return;
+  threadContext.summaryModel = model;
+  threadContext.summaryActions = actions;
+  const seat = threadSeat(), stream = threadStream();
+  if (seat && stream && cards[seat].id === stream) {
+    const card = cards[seat]; card.updateThreadSummary(model, actions);
+    paintSourceMarkers(card.transcript, model.summary, source => nativeRow(card.transcript, stream, source));
+  }
+}
 function tintThread(control, id, hue) {
   if (control !== activeThread || id !== threadContext?.id) return 'neutral';
   const seat = threadSeat(), stream = threadStream();
@@ -389,6 +413,7 @@ function navigateThread(control, id, picker) {
   }
 }
 function openThreads() {
+  reconnectThread = null;
   showPopover('threads');
   threadsButton.setAttribute('aria-expanded', 'true');
 }
@@ -736,8 +761,11 @@ function paintTranscript(element, id, place = null) {
 const homeMarkers = promiseMarkers(cc, window);
 const boundMarkers = promiseMarkers(cc, window);
 function paintRows(element, id) {
+  const activeSeat = threadSeat();
+  if (activeSeat && element === cards[activeSeat].transcript && threadStream() === id && cards[activeSeat].summaryView.tab !== 'thread') return;
   const pane = paneFor(element);
   if (element.dataset.streamId !== (id || '')) {
+    nativeSourceItems.delete(element);
     delete element.dataset.rendered;
     Object.assign(pane, { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
   }
@@ -769,7 +797,13 @@ function paintRows(element, id) {
   pane.tail = detail?.transcriptItems?.at(-1)?.id ?? null;
   const seat = threadSeat();
   const bound = seat && element === cards[seat].transcript && threadContext?.id && threadStream() === id;
-  if (bound) detail = withPromiseReceipts(detail, threadContext.id, threadContext.receipts);
+  if (bound) {
+    detail = withPromiseReceipts(detail, threadContext.id, threadContext.receipts);
+    nativeSourceItems.set(element, detail?.transcriptItems || []);
+  } else nativeSourceItems.delete(element);
+  const paintThreadMarkers = () => {
+    if (bound) paintSourceMarkers(element, threadContext.summaryModel?.summary, source => nativeRow(element, id, source));
+  };
   const markers = element === assistantInner ? homeMarkers : bound ? boundMarkers : null;
   if (markers) {
     const publications = (detail?.transcriptItems || []).filter(item => item.messageId?.startsWith('publication:'));
@@ -783,7 +817,7 @@ function paintRows(element, id) {
   const targets = element === assistantInner ? laneNameTargets() : [];
   const linkVersion = JSON.stringify(targets);
   if (element.dataset.rendered === html && element.dataset.linkVersion === linkVersion) {
-    decorateSendLines(element, store);
+    decorateSendLines(element, store); paintThreadMarkers();
     pane.anchor = null;
     updateBottom(element);
     scheduleFill(element, id);
@@ -797,6 +831,7 @@ function paintRows(element, id) {
   element.dataset.rendered = html;
   element.dataset.linkVersion = linkVersion;
   markers?.paint();
+  paintThreadMarkers();
   if (element === assistantInner) {
     linkAssistantNames(element, targets);
     for (const update of element.querySelectorAll('.slot-chat-lane-update[data-lane-id]')) {
@@ -1001,7 +1036,13 @@ function renderPopover() {
     popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
       initialThreadId: ordinaryThreadLink, transcriptView: view, env: window, onClose: closeThread, onReady: anchorPopover,
-      onNavigate: navigateThread, onBinding: bindThread, onFiling: tintThread, leadChange, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
+      onNavigate: navigateThread, onBinding: bindThread, onSummary: updateThreadSummary, jumpNativeSource,
+      onQuestion: async id => {
+        const context = threadContext;
+        await questionNotifications.refreshIdentities();
+        if (threadContext !== context || !questionNotifications.values().some(row => row.question?.question_id === id && row.question.state === 'open')) return;
+        setLanesVisible(true, 'questions'); questionsControl?.showQuestion(id);
+      }, onFiling: tintThread, leadChange, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
       subscribeInventory: listener => { laneListeners.add(listener); return () => laneListeners.delete(listener); },
     });
@@ -1776,7 +1817,17 @@ async function loadSnapshot() {
     if (snapshot?.connected && recoveryEpoch !== null && current?.epoch === recoveryEpoch) {
       const unresolved = Object.values(store.getState().optimisticSends || {}).filter(send => ['queued','dispatched','indeterminate'].includes(send.status));
       for (const id of new Set(unresolved.map(send => send.stream_id))) { const result = await cc.requestStreamEvents({ streamId:id, limit:1 }); if (!result?.ok) return; }
-      if (cc.webConnectionState?.()?.epoch === recoveryEpoch) { store.webHostReady?.(recoveryEpoch); recoveryEpoch = null; }
+      if (cc.webConnectionState?.()?.epoch === recoveryEpoch) {
+        store.webHostReady?.(recoveryEpoch); recoveryEpoch = null;
+        const restore = reconnectThread; reconnectThread = null;
+        if (restore && !activeThread && !state.popover && state.layout === restore.layout) {
+          const scope = await cc.threadScopeGet?.();
+          if (scope?.namespace === restore.namespace && scope.connectionGeneration === String(current.epoch) && !activeThread && !state.popover && state.layout === restore.layout) {
+            ordinaryThreadLink = restore.id;
+            try { openThreads(); } finally { ordinaryThreadLink = null; }
+          }
+        }
+      }
     }
     render();
   } finally { recoveryPending = false; if (recoveryEpoch !== null && readySignals !== signal && cc.webConnectionState?.()?.open) void loadSnapshot().catch(() => {}); }
@@ -1786,7 +1837,9 @@ cc.onDisconnect?.(({ epoch }) => {
   boundMarkers.clear();
   earlierAssistantReader?.close();
   if (state.popover === 'threads') closePopover();
+  const id = threadContext?.id, namespace = activeThread?.getNamespace?.();
   closeThread();
+  reconnectThread = id && namespace ? { id, namespace, layout: state.layout } : null;
   recoveryEpoch = null;
   inventoryIds = null;
   invalidateLaneInventory();

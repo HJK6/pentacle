@@ -333,3 +333,25 @@ test('passive contextual show cannot extend media, closed revisions or a reconne
   const closedInput = { ...frame, closed_decision: { route: 'reopen', expected_revision: 'original' } };
   await assert.rejects(rpc.append({ sender }, scope, closedInput), /authority/);
 });
+
+test('supplemental status, exact source and question reads are scoped, bounded and leave append lookups separate', async () => {
+  const sender = {}, other = {}, scope = 'a'.repeat(64), frames = [];
+  const client = { sendCommand(payload, prefix, options) { options.beforeSend(); frames.push({ payload, prefix, requestId: options.requestId }); return Promise.resolve({}); } };
+  const rpc = createThreadRpc({ client, authority: { isCurrent: (candidate, namespace) => candidate === sender && namespace === scope } });
+  const key = ['2026-01-01T00:00:00Z', 'request', 'direct_message', 'example:chat'];
+  await rpc.threadSummary({ sender }, scope, 'thread', 'summary', 6, true);
+  await rpc.threadSource({ sender }, scope, 'thread', 'source', key);
+  await rpc.threadQuestion({ sender }, scope, 'question', 'review');
+  await rpc.timeline({ sender }, scope, 'thread', null, true);
+  assert.deepEqual(frames.map(frame => frame.payload), [
+    { type: 'thread_ledger.thread.status', thread_id: 'thread', request_id: 'summary', before: 6, decisions: true },
+    { type: 'thread_ledger.timeline', thread: 'thread', full: true, anchor_key: key, limit: 1, request_id: 'source' },
+    { type: 'prompt.status', question_id: 'question', request_id: 'review' },
+    { type: 'thread_ledger.timeline', thread: 'thread', full: true, include_milestones: true },
+  ]);
+  assert.deepEqual(frames.slice(0, 3).map(frame => frame.requestId), ['summary', 'source', 'review']);
+  assert.throws(() => rpc.threadSummary({ sender }, scope, 'thread', 'req', -1), /unavailable/);
+  assert.throws(() => rpc.threadSource({ sender }, scope, 'thread', 'req', ['bad']), /unavailable/);
+  await assert.rejects(rpc.threadQuestion({ sender: other }, scope, 'question', 'req'), /scope/);
+  assert.equal(frames.length, 4);
+});

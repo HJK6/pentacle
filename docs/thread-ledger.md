@@ -1797,3 +1797,34 @@ asks the front desk to tag publications. Wait for both lists in the audit to
 empty before restoring a release that does not accept the `tags` field. A
 dispatch stays open until its final publication. A classified first response cancels any queued no-reply notice for each covered dispatch.
 The old daemon leaves the additive tables and all source records intact.
+
+### Ordinary thread detail on Web
+
+The registered Chat and ledger transcript detail share Thread, Status and
+Event log tabs. The conversation and its draft stay mounted when reading the
+other tabs. Status reads use `thread_ledger.thread.status` with a correlated
+request and the selected ordinary thread ID. The current objective, checks,
+result and freshness are independent of the descending authored event page.
+The decisions filter and authored event log have independent exclusive
+`before` cursors; the ordinary timeline still uses its own `after_key`.
+Unknown freshness and denied optional reads have explicit display states.
+Neither opening a tab nor reading a source initiates a turn.
+
+A source link matches the original rendered occurrence by its verified
+identity. A missing or unpositionable row requests a single full ordinary
+`thread_ledger.timeline` entry with `anchor_key` and `limit: 1`. The response
+must echo the correlation and exact tuple with a visible full body. Back
+returns to the preceding tab, filter and reading position. For registered
+Chat, original saved USER request identities and daemon reply sequences bind
+the rendered rows within their verified stream and generation.
+
+Open questions require both a current contextual `waiting_for_operator` ID
+and an authorized open prompt row; tapping rechecks that question. Accepted
+designs require matching `design_review` and approved `design_result`
+milestones, and a unique verified catalog project retaining the revision.
+On tap, the original `prompt.status` review must identify the selected thread,
+project and revision. `GET /api/designs/<project>/<revision>` now includes
+that specific retained revision's board IDs, titles and screen view IDs in
+`designs`; the reader checks every reviewed screen before loading its exact
+revision PNG. Missing or withdrawn evidence removes the link. The review is
+read-only and uses the accepted revision's original screens.

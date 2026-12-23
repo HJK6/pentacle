@@ -91,3 +91,16 @@ test('By lane keeps equal labels separate by identity and keeps Recent independe
   assert.deepEqual(root.children.filter(n => n.className === 'threads-row').map(n => n.attributes['aria-label']),
     ['Open Second thread', 'Open First thread', 'Open Unknown B', 'Open Unknown A']);
 });
+
+test('ordinary detail exposes the three tabs without remounting the conversation', () => {
+  const { root, view } = setup(); view.update(fixtures);
+  view.open('one');
+  const draft = find(root, n => n.tagName === 'textarea');
+  draft.value = 'Keep this draft';
+  assert.ok(text(root, 'First reply'));
+  text(root, 'Status').fire('click');
+  assert.ok(text(root, 'Event log'));
+  text(root, 'Thread').fire('click');
+  assert.equal(find(root, n => n.tagName === 'textarea'), draft);
+  assert.equal(draft.value, 'Keep this draft');
+});

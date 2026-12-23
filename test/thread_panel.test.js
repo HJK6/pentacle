@@ -2010,3 +2010,48 @@ test('published thread Design renders the shared button, exact screen and PNG fa
     }
   } finally { dom.window.close(); }
 });
+
+test('selected detail reads supplemental status, revalidates the linked question and opens only an exact source', async t => {
+  const dom = new JSDOM('<div id="host"></div>'), namespace = 'a'.repeat(64), store = storeFixture(), sourceCalls = [], opened = [];
+  const threadId = wire.show.thread_id, date = '2026-12-22T17:30:00Z';
+  const source = { happened_at: date, subject_id: 'older-request', subject_kind: 'direct_message', subject_stream: 'example:chat' };
+  const objective = { sequence: 1, kind: 'objective', text: 'Review the result', saved_at: date, source };
+  let waiting = ['question-one'], returnNeighbor = false, denied = false, timelines = 0;
+  const boundary = createThreadShellBoundary({ readScope: async () => ({ namespace, connectionGeneration: '1' }) });
+  const cc = { async threadScopeGet() { return { namespace, connectionGeneration: '1' }; },
+    async threadList() { return { ...wire.list, threads: wire.list.threads.map(row => ({ ...row, waiting: true })) }; },
+    async threadShow() { return { ...wire.show, waiting_for_operator: waiting }; },
+    async threadTimeline() { timelines++; return wire.timeline; },
+    async threadSummary(scope, id, requestId) {
+      assert.equal(scope, namespace); assert.equal(id, threadId);
+      if (denied) throw Object.assign(new Error('Unavailable'), { code: 'thread_unavailable' });
+      return { type: 'thread_ledger.thread.status.ok', thread_id: id, request_id: requestId,
+        current: { objective, checks: [], decisions: [], progress: null },
+        freshness: { objective_present: true, last_visible_save_at: date, progress_at: null, operator_messages_since_save: 3 }, events: [objective], next_before: null };
+    },
+    async promptList() { return { type: 'prompt.list.ok', questions: waiting.map(question_id => ({ question_id, state: 'open', envelope: { title: question_id } })) }; },
+    async threadSource(scope, id, requestId, key) {
+      sourceCalls.push({ scope, id, key });
+      const row = { ...source, subject_id: returnNeighbor ? 'neighbor' : source.subject_id, entry_kind: 'message', author: 'Operator', opening_words: '', detail: '', pointer: {}, source_missing: false, full_text: true, text: returnNeighbor ? 'Neighbor body' : 'Exact source body' };
+      return { type: 'thread_ledger.timeline.ok', request_id: requestId, entries: [row], next_key: [row.happened_at, row.subject_id, row.subject_kind, row.subject_stream] };
+    },
+  };
+  const panel = await mountThreadPanel(dom.window.document.querySelector('#host'), { cc, boundary, env: dom.window, openStore: async () => store,
+    transcriptView: { renderTranscriptTimelineHtml: () => '' }, onQuestion: id => opened.push(id) });
+  t.after(() => { panel.destroy(); dom.window.close(); });
+  const doc = dom.window.document, button = label => [...doc.querySelectorAll('button')].find(b => b.textContent === label);
+  doc.querySelector('.threads-row').click(); await flush(); await flush(); await flush();
+  const draft = doc.querySelector('[data-next-message]'); draft.value = 'Keep my draft'; draft.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  button('Status').click(); await flush(); await flush();
+  const content = doc.querySelector('.thread-summary-content'); assert.match(content.textContent, /Review the result/); assert.match(content.textContent, /May be behind/);
+  button('question-one').click(); await flush(); await flush(); assert.deepEqual(opened, ['question-one']);
+  waiting = ['question-two']; button('question-one').click(); await flush(); await flush(); assert.deepEqual(opened, ['question-one']);
+  assert.equal(button('question-one'), undefined); assert.ok(button('question-two'));
+  button('Open source ↗').click(); await flush(); await flush(); assert.match(content.textContent, /Exact source body/);
+  assert.equal(sourceCalls.length, 1); assert.equal(timelines, 1); assert.deepEqual(sourceCalls[0].key, [date, 'older-request', 'direct_message', 'example:chat']);
+  button('‹ Back').click(); returnNeighbor = true;
+  button('Open source ↗').click(); await flush(); await flush(); assert.match(content.textContent, /Source unavailable/); assert.doesNotMatch(content.textContent, /Neighbor body/);
+  button('‹ Back').click(); button('Thread').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
+  denied = true; button('Status').click(); await flush(); await flush(); assert.match(content.textContent, /Status unavailable/);
+  button('Thread').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
+});

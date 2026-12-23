@@ -240,3 +240,16 @@ for (const surface of ['state', 'inventory']) test(`browser ${surface} omits nes
   assert.equal(socket.frames[2].result.accountBinding.alias, 'fixture');
   assert.equal(row.usage.account_binding.alias, 'fixture');
 });
+
+test('supplemental thread reads recheck the originating sender namespace on response', async () => {
+  for (const method of ['threadSummary', 'threadSource', 'threadQuestion']) {
+    const rpc = `thread-ledger:${method}`; let release, current = true;
+    const bridge = createWsBridge({ table: { [rpc]: { mode: 'invoke', handler: () => new Promise(resolve => { release = resolve; }) } },
+      logger: { warn() {} }, authorizeScopedResponse: (_sender, name, args) => current && name === rpc && args[0] === 'scope' });
+    const a = fakeSocket('a'), b = fakeSocket('b'); bridge.addSocket(a); bridge.addSocket(b);
+    const pending = bridge.handleMessage(a, JSON.stringify({ id: 1, method: rpc, args: ['scope'] }));
+    current = false; release({ body: 'private source' }); await pending;
+    assert.equal(a.frames[0].ok, false); assert.equal(a.frames[0].error.code, 'thread_unavailable'); assert.deepEqual(b.frames, []);
+    assert.equal(JSON.stringify(a.frames).includes('private source'), false);
+  }
+});

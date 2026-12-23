@@ -162,11 +162,28 @@ function createThreadRpc({ client, authority } = {}) {
     const target = kind === 'home' ? { home_stream_id: id } : { thread_id: id };
     return read(event.sender, scope, { type: 'assistant.owed.checkins', ...target }, 'assistant.owed.checkins');
   }
-  function timeline(event, scope, threadId, afterKey) {
+  function timeline(event, scope, threadId, afterKey, includeMilestones) {
     if (!present(threadId) || (afterKey != null && (!Array.isArray(afterKey) || afterKey.length !== 4
       || afterKey.some(value => typeof value !== 'string')))) throw new TypeError('Thread unavailable');
     return read(event.sender, scope, { type: 'thread_ledger.timeline', thread: threadId, full: true,
-      ...(afterKey ? { after_key: afterKey.slice() } : {}) }, 'thread_ledger.timeline');
+      ...(afterKey ? { after_key: afterKey.slice() } : {}), ...(includeMilestones === true ? { include_milestones: true } : {}) }, 'thread_ledger.timeline');
+  }
+  function threadSummary(event, scope, threadId, requestId, before, decisions) {
+    if (![threadId, requestId].every(present) || (before != null && (!Number.isSafeInteger(before) || before <= 0))
+      || (decisions != null && typeof decisions !== 'boolean')) throw new TypeError('Thread unavailable');
+    const type = 'thread_ledger.thread.status';
+    return read(event.sender, scope, { type, thread_id: threadId, request_id: requestId,
+      ...(before != null ? { before } : {}), ...(decisions === true ? { decisions: true } : {}) }, type, requestId);
+  }
+  function threadSource(event, scope, threadId, requestId, key) {
+    if (![threadId, requestId].every(present) || !decodeThreadTimelineKey(key)) throw new TypeError('Thread unavailable');
+    const type = 'thread_ledger.timeline';
+    return read(event.sender, scope, { type, thread: threadId, full: true, limit: 1, anchor_key: key.slice(), request_id: requestId }, type, requestId);
+  }
+  function threadQuestion(event, scope, questionId, requestId) {
+    if (![questionId, requestId].every(present)) throw new TypeError('Thread unavailable');
+    const type = 'prompt.status';
+    return read(event.sender, scope, { type, question_id: questionId, request_id: requestId }, type, requestId);
   }
   function validTimelineKey(key) {
     return key == null || decodeThreadTimelineKey(key) !== null;
@@ -233,6 +250,6 @@ function createThreadRpc({ client, authority } = {}) {
     });
   }
   function invalidate(sender) { openings.delete(sender); shows.delete(sender); showEpoch.set(sender, (showEpoch.get(sender) || 0) + 1); }
-  return { list, show, timeline, checkins, homeResolve, homeHistory, status, statusV2, pending, append, spawn, start, startStatus, invalidate };
+  return { list, show, timeline, threadSummary, threadSource, threadQuestion, checkins, homeResolve, homeHistory, status, statusV2, pending, append, spawn, start, startStatus, invalidate };
 }
 module.exports = { createThreadRpc };

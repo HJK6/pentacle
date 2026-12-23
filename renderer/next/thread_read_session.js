@@ -13,7 +13,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   let initialPage = null;
   let loading = false, error = '', started = false, denied = false;
   filings.observeInventory(getInventory());
-  const id = item => JSON.stringify(item.identity);
+  const id = item => JSON.stringify([item.happenedAt, ...item.identity]);
   const compare = (a, b) => {
     if (a.happenedAt !== b.happenedAt) return a.happenedAt > b.happenedAt ? -1 : 1;
     for (const field of ['subjectId', 'subjectKind', 'subjectStream']) {
@@ -274,7 +274,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     filings.publish();
   }
   return { loadList, select, deselect, denySelection, loadOlder: () => loadPage(selectionEpoch), refreshLatest,
-    readShow: async threadId => (await show(threadId)).reply,
+    readShow: async (threadId, filingOnly = false) => (await show(threadId, filingOnly)).reply,
     refreshFiling: () => selected && context && !denied ? show(selected, true) : Promise.resolve(),
     refreshInventory, invalidateDetailFacts, invalidateFiling, clear, snapshot: state,
     destroy() { unsubscribe(); listEpoch++; selectionEpoch++; } };

@@ -151,7 +151,7 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse } = {
       } catch (e) {
         if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
           if (connections.get(socket) !== connection || !authorizedSenders.has(connection.sender)) return undefined;
-          if ((method === 'thread-ledger:show' || method === 'thread-ledger:timeline')
+          if ((['thread-ledger:show', 'thread-ledger:timeline', 'thread-ledger:threadSummary', 'thread-ledger:threadSource', 'thread-ledger:threadQuestion'].includes(method))
             && isCurrentCommandTimeout(e) && authorizeScopedResponse?.(connection.sender, method, args, null) === true)
             return rawSend(socket, errorPayload(id, 'thread_read_timeout', 'Thread read timed out'));
           return rawSend(socket, errorPayload(id, 'thread_unavailable', 'Thread unavailable'));

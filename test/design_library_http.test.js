@@ -151,6 +151,23 @@ test('Design link media resolves a board or screen inside its pinned revision', 
   }
 });
 
+test('retained manifest names only its own boards and screen membership after a newer publication', async t => {
+  const fixture = await start(t, 'token', { configure(descriptor) {
+    descriptor.designs = [{ id: 'original-board', title: 'Original', nodes: [{ type: 'screen', view: 'home' }] }];
+  } });
+  const old = fixture.r.manifest.revision_id;
+  const next = await revision(path.join(fixture.root, 'next'), { configure(descriptor) {
+    descriptor.designs = [{ id: 'new-board', title: 'New', nodes: [{ type: 'screen', view: 'home' }] }];
+  } });
+  L.publishRevision({ dir: next.dir, library: fixture.library });
+  const get = route => fetch(fixture.url + route, { headers: fixture.headers });
+  await until(async () => (await get('/api/designs').then(r => r.json())).projects[0]?.revision_id === next.manifest.revision_id);
+  const manifest = await get(`/api/designs/example/${old}`).then(r => r.json());
+  assert.equal(manifest.complete, true); assert.deepEqual(manifest.designs, [{ id: 'original-board', title: 'Original', nodes: [{ type: 'screen', view: 'home' }] }]);
+  assert.equal((await get(`/design-media/example/${old}/design-preview/original-board/home`)).headers.get('content-type'), 'image/png');
+  assert.equal((await get(`/design-media/example/${old}/design-preview/new-board/home`)).status, 404);
+});
+
 // The design routes alone, on a plain server, with the poll and sweep intervals
 // and the verification worker chosen by the test.
 const http = require('node:http');

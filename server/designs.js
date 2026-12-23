@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { ID, HASH, designLinkPreview } = require('../lib/design_library.cjs');
+const { ID, HASH, designLinkPreview, resolveDesigns } = require('../lib/design_library.cjs');
 const { createLiveLibrary, compressAs, publicItem, publicManifest, MEDIA_TYPES } = require('../lib/design_live_library.cjs');
 
 // Bytes at a revision or hash address never change; server-built JSON can.
@@ -115,7 +115,12 @@ function createDesignRoutes({ libraryRoot, pollMs, sweepMs, watchFiles, workerFi
     if (!loaded) throw new Error('revision not verified');
     const manifest = loaded.manifest;
     if (!isMedia) {
-      if (!parts.length) { json(200, publicManifest(manifest)); return; }
+      if (!parts.length) {
+        const designs = resolveDesigns({ ...manifest, designs: manifest.provenance.designs }).map(({ id, title, nodes }) => ({
+          id, title, nodes: nodes.filter(node => node.type === 'screen').map(({ type, view }) => ({ type, view })),
+        }));
+        json(200, { ...publicManifest(manifest), designs }); return;
+      }
       const id = parts[0]; if (parts.length !== 1 || !ID.test(id)) throw new Error('invalid item');
       const item = [...manifest.views, ...manifest.flows].find(v => v.id === id);
       if (!item) throw new Error('unknown item');

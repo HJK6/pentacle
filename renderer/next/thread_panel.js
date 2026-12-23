@@ -2,6 +2,9 @@
 const { threadRecordAppend, closedRevision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { createImageAttachments } = require('./image_attachments');
+const { acceptedDesign, reviewDesign, retainedScreens } = require('./thread_design');
+const { createThreadSummarySession } = require('./thread_summary_session');
+const { decodeThreadSource, sourceKey } = require('../../pentacle-chat-core/src/services/threadSummary.ts');
 const { mountThreads } = require('./threads');
 const { createFixtureReadAdapter } = require('./thread_read_session');
 const { openThreadIndexedStore } = require('./thread_indexed_store');
@@ -26,7 +29,7 @@ const filingBindingKey = show => show && JSON.stringify([show.state, bindingPair
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
-  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor,
+  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor,
   getInventory = () => ({}), subscribeInventory = () => () => {} } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
@@ -39,6 +42,134 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   let factsShowEpoch = 0, factsAcceptedShow = null, scopeLost = false;
   let filingShowEpoch = 0, filingBindingTicket = 0, filingBinding = null;
   let sends = new Map();
+  let questionRows = [], questionShow = null, questionEpoch = 0, catalog = null, catalogEpoch = 0, hiddenDesigns = new Set();
+  let actionEpoch = 0, summaryGeneration = 0, questionPending = null;
+  let summaryBinding = null;
+  const selectedAuthorized = id => {
+    const selected = boundary.current();
+    const connection = cc.webConnectionState?.();
+    const show = lastShow;
+    return !disposed && selected.threadId === id && selected.scope === namespace
+      && selected.connectionGeneration === initial.connectionGeneration
+      && (!connection || (connection.open && String(connection.epoch) === initial.connectionGeneration))
+      && show?.type === 'thread_ledger.thread.show.ok' && show.thread_id === id && show.canonical_thread_id === id && show.merged_into === null && show.state !== 'unregistered';
+  };
+  const summarySession = createThreadSummarySession({
+    request: async payload => {
+      try {
+        const reply = await cc.threadSummary(namespace, payload.thread_id, payload.request_id, payload.before ?? null, payload.decisions === true);
+        assertConnection(); return reply;
+      } catch (error) { await checkScope(); throw error; }
+    }, nextId: () => env.crypto.randomUUID(), isCurrent: selectedAuthorized,
+    onChange: () => publishSummary(),
+  });
+  function clearSummary(id = null) {
+    questionRows = []; questionShow = null; questionEpoch++; questionPending = null; summaryBinding = null;
+    catalog = null; catalogEpoch++; hiddenDesigns.clear(); actionEpoch++; summaryGeneration++;
+    summarySession.clear(id);
+  }
+  function summaryModel(state) {
+    const overview = state.list.find(row => row.id === state.selected);
+    const ids = (!overview || (overview.canonicalThreadId === state.selected && overview.mergedInto === null))
+      && questionShow?.thread_id === state.selected && questionShow.canonical_thread_id === state.selected && questionShow.merged_into === null
+      && Array.isArray(questionShow.waiting_for_operator) ? questionShow.waiting_for_operator : [];
+    const candidate = acceptedDesign(state.history, catalog);
+    return { generation: summaryGeneration, design: candidate && !hiddenDesigns.has(candidate.questionId) ? candidate : null, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
+      waiting: state.list.find(row => row.id === state.selected)?.waiting === true,
+      questions: questionRows.filter(row => ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1).map(row => ({ id: row.question_id, title: row.envelope?.title || row.title })),
+      canvasHue: state.context?.hue, title: state.context?.title, lane: state.context?.lane, threadState: state.context?.threadState };
+  }
+  function publishSummary() {
+    if (!session || !view || disposed) return;
+    const state = session.snapshot(), model = summaryModel(state);
+    view.updateSummary?.(model);
+    if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, model, summaryActions);
+    else if (state.selected) onSummary?.(state.selected, {}, summaryActions);
+  }
+  async function refreshCatalog() {
+    const id = boundary.current().threadId, ticket = ++catalogEpoch;
+    if (!selectedAuthorized(id) || typeof env.fetch !== 'function') return;
+    try {
+      const response = await env.fetch('/api/designs', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+      const value = response.ok ? await response.json() : null; await checkScope();
+      if (ticket === catalogEpoch && selectedAuthorized(id)) { catalog = value; publishSummary(); }
+    } catch (_) { if (ticket === catalogEpoch) { catalog = null; publishSummary(); } }
+  }
+  function refreshQuestions(refreshShow = false) {
+    if (typeof cc.promptList !== 'function') return Promise.resolve();
+    if (questionPending) return questionPending;
+    const pending = readQuestions(refreshShow).finally(() => { if (questionPending === pending) questionPending = null; });
+    questionPending = pending; return pending;
+  }
+  async function readQuestions(refreshShow) {
+    const id = boundary.current().threadId, ticket = ++questionEpoch;
+    if (!selectedAuthorized(id)) return;
+    try {
+      const [shown, reply] = await Promise.all([refreshShow ? session.readShow(id, true) : lastShow, cc.promptList({ open: true })]); await checkScope();
+      if (ticket !== questionEpoch || !selectedAuthorized(id)) return;
+      questionShow = shown;
+      questionRows = reply?.type === 'prompt.list.ok' && Array.isArray(reply.questions) ? reply.questions.filter(q => q?.state === 'open' && Array.isArray(shown?.waiting_for_operator) && shown.waiting_for_operator.includes(q.question_id)) : [];
+    } catch (_) { if (ticket === questionEpoch) { questionRows = []; questionShow = null; } }
+    if (ticket === questionEpoch) publishSummary();
+  }
+  const summaryActions = {
+    onTab(tab, decisions) {
+      actionEpoch++;
+      if (tab === 'thread') return;
+      if (tab === 'events' && decisions) void summarySession.load({ decisions: true }); else void summarySession.load();
+      void refreshQuestions(true);
+    },
+    onBack: () => { actionEpoch++; },
+    onMore: decisions => summarySession.load({ decisions, more: true }),
+    onOlder: () => session.loadOlder(),
+    async onQuestion(id) {
+      const current = boundary.current().threadId, ticket = ++actionEpoch;
+      try { questionEpoch++; questionPending = null; await refreshQuestions(true); } catch (_) { return; }
+      const freshIds = questionShow?.waiting_for_operator;
+      if (ticket === actionEpoch && selectedAuthorized(current) && Array.isArray(freshIds) && freshIds.includes(id)
+        && questionRows.some(q => q.question_id === id)) onQuestion?.(id);
+    },
+    async onDesign(target, control) {
+      const id = boundary.current().threadId, ticket = ++actionEpoch;
+      const valid = () => ticket === actionEpoch && selectedAuthorized(id);
+      if (!valid()) return;
+      const requestId = env.crypto.randomUUID();
+      try {
+        const reply = await cc.threadQuestion(namespace, target.questionId, requestId); await checkScope();
+        if (!valid()) return;
+        const design = reviewDesign(reply, requestId, target, id);
+        if (!design) throw new Error('Design unavailable');
+        const response = await env.fetch(`/api/designs/${target.projectId}/${target.revisionId}`, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+        const manifest = response.ok ? await response.json() : null; await checkScope();
+        if (!valid()) return;
+        const review = retainedScreens(manifest, design);
+        if (!review) throw new Error('Design unavailable');
+        const images = await Promise.all(review.screens.map(async screen => {
+          const response = await env.fetch(screen.url, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+          if (!response.ok || response.headers.get('content-type')?.split(';')[0] !== 'image/png') throw new Error('Design unavailable');
+          return { title: screen.title, blob: await response.blob() };
+        }));
+        await checkScope(); if (!valid()) return;
+        control.showDesign({ title: review.title, screens: images }, () => { if (valid()) { hiddenDesigns.add(target.questionId); publishSummary(); control.back(); } }, target.questionId);
+      } catch (_) { if (valid()) { hiddenDesigns.add(target.questionId); publishSummary(); } }
+    },
+    async onSource(source, control) {
+      const id = boundary.current().threadId;
+      if (!selectedAuthorized(id)) return;
+      const captured = boundary.captureRead(), ticket = ++actionEpoch;
+      const valid = () => ticket === actionEpoch && captured() && selectedAuthorized(id);
+      const key = sourceKey(source);
+      if (native && await jumpNativeSource?.(id, source, control, valid)) return;
+      if (!valid()) return;
+      if (!native && await view.jumpSource?.(source, control, valid)) return;
+      if (!valid()) return;
+      const requestId = env.crypto.randomUUID();
+      try {
+        const reply = await cc.threadSource(namespace, id, requestId, key); await checkScope();
+        if (valid()) control.showSource(decodeThreadSource(reply, key, requestId));
+      } catch (_) { if (valid()) control.showSource(null); }
+    },
+  };
   let refreshTimer = null, refreshEpoch = 0;
   let selectionLead = null, selectionRecord = false, selectionObserved = false, selectionLocked = false, preparationTail = Promise.resolve();
   function acquirePreparation() {
@@ -91,6 +222,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     }, 5000);
   }
   function revokeHistory(threadId) {
+    clearSummary();
     stopRefresh(); selectionLocked = true; lastShow = null; sends = new Map();
     factsShowEpoch++; factsAcceptedShow = null;
     boundary.select(null);
@@ -101,6 +233,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   function loseScope() {
     if (disposed || scopeLost) return;
     scopeLost = true;
+    clearSummary();
     stopRefresh(); selectionLocked = true; lastShow = null; sends = new Map();
     factsShowEpoch++; factsAcceptedShow = null;
     boundary.invalidate();
@@ -190,7 +323,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         if (selected) {
           if (filingTicket < filingBindingTicket && signature !== filingBinding) throw new Error('Thread binding changed');
           if (filingTicket >= filingBindingTicket) {
-            if (filingBinding !== null && signature !== filingBinding) session.invalidateFiling(payload.thread_id);
+            if (filingBinding !== null && signature !== filingBinding) { session.invalidateFiling(payload.thread_id); clearSummary(payload.thread_id); }
             filingBinding = signature; filingBindingTicket = filingTicket;
           }
         }
@@ -243,7 +376,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         return result;
       }
       if (payload.type === 'thread_ledger.timeline') {
-        const result = await cc.threadTimeline(namespace, payload.thread, payload.after_key || null);
+        const result = await cc.threadTimeline(namespace, payload.thread, payload.after_key || null, true);
+        assertConnection();
         if (readDenied(result)) throw result;
         return result;
       }
@@ -270,7 +404,10 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   };
   function refresh(state, { filingOnly = false } = {}) {
     if (disposed || !view) return;
-    if (!state.selected && boundary.current().threadId) { boundary.select(null); lastShow = null; }
+    if (!state.selected && boundary.current().threadId) { boundary.select(null); lastShow = null; clearSummary(); }
+    if (state.selected && selectedAuthorized(state.selected) && summaryBinding !== filingBinding) {
+      summaryBinding = filingBinding; void summarySession.load(); void refreshQuestions(); void refreshCatalog();
+    }
     const rows = state.list.slice();
     // Only the detail face can use this placeholder. It never enters the
     // browser, destination list or outbox, and show still owns authority.
@@ -280,14 +417,15 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     const hue = state.context?.hue || 'neutral';
     const canvasHue = state.selected ? onFiling?.(state.selected, hue) ?? hue : 'neutral';
     view.update(rows.map(row => row.id !== state.selected ? row : {
-      ...row, ...(state.context || {}), title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
+      ...row, ...(state.context || {}),
       ...(state.error && !state.context ? { subtitle: '', lane: '' } : {}),
-      hue: canvasHue, canvasHue,
+      ...summaryModel(state), hue: canvasHue, canvasHue, title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
       history: withThreadSends(threadChatEntries(state.history), sends), historyError: !!state.error,
       historyRevoked: state.denied, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }), { filingOnly });
+    if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, summaryModel(state), summaryActions);
   }
   session = createFixtureReadAdapter({ request, onChange: refresh, getInventory, filings: filingsFor?.(initial), factsCurrent(reply, threadId) {
     const current = boundary.current();
@@ -384,7 +522,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     activeComposer = control; return control;
   }
   const markers = promiseMarkers(cc, env);
-  view = mountThreads(host, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
+  view = mountThreads(host, { summaryActions, icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
       renderThreadHistory(node, entries, transcriptView, { chat: true });
       hydrateDesignPreviews(node, fetchBlob);
       images.hydrate(node);
@@ -400,7 +538,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
       factsShowEpoch++; factsAcceptedShow = null;
       filingBinding = null; filingBindingTicket = ++filingShowEpoch;
-      boundary.select(id); lastShow = null;
+      boundary.select(id); lastShow = null; clearSummary(id);
       if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }
       const epoch = refreshEpoch;
       selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
@@ -416,7 +554,9 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     session.refreshInventory({ invalidateFacts: !getInventory().inventoryCurrent });
   });
   function refreshOnFocus() {
-    if (!disposed && !host.ownerDocument.hidden && boundary.current().threadId) void session.refreshFiling().catch(() => {});
+    if (!disposed && !host.ownerDocument.hidden && boundary.current().threadId) {
+      void session.refreshFiling().then(() => { void summarySession.load(); void refreshQuestions(); }).catch(() => {});
+    }
   }
   host.ownerDocument.addEventListener('visibilitychange', refreshOnFocus);
   host.ownerDocument.defaultView?.addEventListener('focus', refreshOnFocus);
@@ -431,6 +571,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     host.ownerDocument.removeEventListener('visibilitychange', refreshOnFocus);
     host.ownerDocument.defaultView?.removeEventListener('focus', refreshOnFocus);
     session.destroy();
+    clearSummary();
     const cleanup = view.destroy();
     return Promise.resolve(cleanup).catch(() => {}).then(() => draftQueue.close()).finally(() => store.close());
   } };
