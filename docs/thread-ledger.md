@@ -406,10 +406,9 @@ redirect a missing or merged selection to a different conversation.
 
 ### Closed messages in V2
 
-With V2 writes enabled, a contextual public `thread.show` of a finished,
-unmerged thread that opted into `composite_v2` returns
-`closed_protocol: "composite_v2"` and the source revision. Keep the
-draft on the originating device. A refusal alone grants no routing
+A contextual public `thread.show` does not advertise `closed_protocol` while
+`thread.evolution.writes` is retired at `off`; it still returns the source
+revision. Keep the draft on the originating device. A refusal alone grants no routing
 permission. Refresh the source before presenting the choices.
 
 For an explicit operator Send, use `thread.append.v2` with the source

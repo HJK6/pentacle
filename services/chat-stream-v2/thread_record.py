@@ -194,7 +194,8 @@ def advertise(conn, ledger, current, auth):
         operator(ledger, auth)
         composite._sources(conn, ledger, current["thread_id"])
         current["pending_protocol"] = PROTOCOL
-        if current["state"] == "finished" and not current.get("merged_into") and tags.setting(conn, tags.APPEND_V2) == "on":
+        if (current["state"] == "finished" and not current.get("merged_into")
+                and tags.setting(conn, tags.APPEND_V2) == "on" and tags.setting(conn, tags.EVOLUTION) == "on"):
             current["closed_protocol"] = PROTOCOL
             current["media_protocol"] = MEDIA_PROTOCOL
         _appendable(conn, current)

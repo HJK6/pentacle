@@ -34,10 +34,10 @@ def test_closed_recovery(tmp_path, monkeypatch, route, mobile_first):
                 async def selected():
                     return await writer.rpc("thread_ledger.thread.show", thread_id=source,
                                             include_context=True, append_protocol="composite_v2")
-                assert "closed_protocol" not in await selected()
                 await enable(h)
                 current = await selected()
-                assert current.get("closed_protocol") == "composite_v2", current
+                # The client presents the decision itself; advertising waits for the Web control's removal.
+                assert "closed_protocol" not in current, current
                 decision = dict(route=route, expected_revision=current["revision"])
                 if route == "existing":
                     decision["destination_id"] = target
@@ -185,10 +185,10 @@ def test_message_reopens_finished_thread_with_evolution_retired(tmp_path, monkey
                 async def selected():
                     return await writer.rpc("thread_ledger.thread.show", thread_id=source,
                                             include_context=True, append_protocol="composite_v2")
-                assert "closed_protocol" not in await selected()
                 await enable(h)
                 current = await selected()
-                assert current.get("closed_protocol") == "composite_v2", current
+                # The client presents the decision itself; advertising waits for the Web control's removal.
+                assert "closed_protocol" not in current, current
                 decision = dict(route="reopen", expected_revision=current["revision"])
                 saved = await writer.rpc(APPEND, thread_id=source, input=BODY, request_id=KEY, closed_decision=decision)
                 assert saved.get("destination_thread_id") == source, saved

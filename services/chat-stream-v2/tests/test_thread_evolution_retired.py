@@ -50,6 +50,7 @@ def test_governed_lifecycle_writes_need_no_switch_and_filing_stays_initial(tmp_p
 
 
 def test_private_direct_start_stays_refused(tmp_path, monkeypatch):
+    """Pin of existing behaviour: the start was refused before the key was retired."""
     from sessions import VerbError
     from test_assistant_composite_addressing import _run
     from test_thread_direct import direct, prepare, start_args
@@ -61,5 +62,35 @@ def test_private_direct_start_stays_refused(tmp_path, monkeypatch):
             await direct(h, "start", start_args())
         assert not (await h.ledger.request("thread.list", {}, OPERATOR))["threads"]
         with pytest.raises(ValueError, match="thread_evolution_disabled"):
-            thread_registry.require_evolution(None)
+            await h.store.read_feature(thread_registry.require_evolution)
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_private_lead_relaunch_stays_refused(tmp_path, monkeypatch):
+    """Pin of existing behaviour: a send whose lead is gone needs a relaunch, which stays refused."""
+    from sessions import VerbError
+    from test_assistant_composite_addressing import _run
+    from test_thread_direct import (close_lead, direct, install_fake_launcher, install_transcript,
+                                    native_event, prepare, start_args)
+    import thread_registry
+
+    async def body(h):
+        _, filing = await prepare(h)
+        calls = []
+        install_fake_launcher(h, monkeypatch, calls)
+        install_transcript(h, monkeypatch)
+        with monkeypatch.context() as patch:
+            # Only the setup start is admitted; the relaunch below runs on the real switch.
+            patch.setattr(thread_registry, "evolution_writes", lambda: True)
+            first = await direct(h, "start", start_args())
+        identity, lead = first["thread_id"], first["lead"]
+        await native_event(h, lead["stream_id"], "Private answer marker 3r5t", "assistant", "final")
+        await filing.tick()
+        assert not (await direct(h, "show", {"thread_id": identity}))["pending"]
+        await close_lead(h, lead)
+        with pytest.raises(VerbError, match="thread_evolution_disabled"):
+            await direct(h, "send", {"thread_id": identity, "request_id": "next", "input": "follow up",
+                                     "expected_lead": lead})
+        assert len(calls) == 1 and h.inputs_at(lead["stream_id"]) == 1
+        assert len((await direct(h, "show", {"thread_id": identity}))["turns"]) == 1
     _run(tmp_path, body, front_desk=True)
