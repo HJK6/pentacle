@@ -139,6 +139,7 @@ async function run(argv, hooks = {}) {
       const existing = reader.revision(project, r.revision_id);
       if (existing.manifest.input_id === imported.input_id) {
         if (!existing.manifest.complete) return { revision_id: r.revision_id, current: false, incomplete: true, reused: true };
+        library.refuseIncompleteViews(existing.manifest);
         if (selected.manifest?.revision_id !== r.revision_id) {
           await parity.checkRevision(existing.dir, selected, hooks.checkParity);
           library.rollback({ library: root, project, revision: r.revision_id });
