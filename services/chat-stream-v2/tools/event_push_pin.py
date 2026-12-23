@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -36,6 +37,9 @@ OPTIONAL_SATELLITE_HOSTS = tuple(machine.name for machine in load_machines() if 
 SATELLITE_READBACK_INTERVAL_SECONDS = 2
 SATELLITE_READBACK_DEADLINE_SECONDS = 420
 SATELLITE_ONLINE_SECONDS = 60
+# A daemon that has just started can hold the database's write lock well beyond SQLite's own 5 s wait.
+STORE_BUSY_RETRY_SECONDS = 2
+STORE_BUSY_DEADLINE_SECONDS = 180
 
 
 class DeployError(RuntimeError):
@@ -293,6 +297,24 @@ async def _observe(store, participants, target, since, deadline, *, useful):
         await asyncio.sleep(min(SATELLITE_READBACK_INTERVAL_SECONDS, remaining))
 
 
+async def _open(store) -> None:
+    """Start the store, waiting for a daemon that still holds the database. Nothing about the
+    peers has been read yet, so the checks before the pin move stay fresh."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + STORE_BUSY_DEADLINE_SECONDS
+    while True:
+        try:
+            return await asyncio.to_thread(store.start)
+        except (TimeoutError, sqlite3.OperationalError) as exc:
+            # TimeoutError: its worker is still opening, and the next start waits for that same one.
+            busy = isinstance(exc, TimeoutError) or (getattr(exc, "sqlite_errorcode", None) or 0) & 255 in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            if not busy or deadline - loop.time() <= STORE_BUSY_RETRY_SECONDS:
+                raise
+            print(f"store busy ({exc}); trying again in {STORE_BUSY_RETRY_SECONDS} s", file=sys.stderr)
+            await asyncio.sleep(STORE_BUSY_RETRY_SECONDS)
+
+
 async def _run(
     db: str, *, stage: str | None, rollback: bool, gate_evidence: Path | None = None,
     url: str = 'ws://127.0.0.1:7791', accounts: list[str] | None = None, settings_dir: Path | None = None,
@@ -302,8 +324,8 @@ async def _run(
     profile_directory = tempfile.TemporaryDirectory(prefix="pentacle-satellite-test-profile-")
     profile_path = Path(profile_directory.name) / "test-profile.json"
     store = Store(db)
-    store.start()
     try:
+        await _open(store)
         target = await store.get('event_push.target_sha.previous') if rollback else stage
         if target:
             gate = _require_gate_evidence(gate_evidence, target)
