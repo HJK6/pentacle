@@ -1167,3 +1167,71 @@ def test_desk_home_canonical_replay(tmp_path, monkeypatch, case):
             assert (await ruling())["intent_digest"] == row["intent_digest"]
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_home_publication_lookup_reads_only_the_named_publications(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    async def body(h):
+        await prepare(h)
+        home, plain = await opened(h, "Home"), await opened(h, "Ordinary")
+        event_ids = {}
+
+        def publish(conn, key, thread, *, stream=COMPOSITE_CHAT, merged=None):
+            event_ids[key] = 1000 + len(event_ids)
+            conn.execute("""INSERT INTO v2_assistant_composite_publications
+                (publication_key,stream_id,payload_digest,canonical_payload_json,dispatch_id,event_id,created_at,merged_into_event_id)
+                VALUES (?,?,'digest',?,'dispatch',?,'2026-01-01',?)""",
+                         (key, stream, json.dumps({"thread_id": thread}), event_ids[key], merged))
+
+        def seed(conn):
+            with conn:
+                conn.execute("INSERT INTO v2_assistant_home_threads VALUES (?,?,0,0)", (COMPOSITE_CHAT, home))
+                publish(conn, "home", home)
+                publish(conn, "ordinary", plain)
+                publish(conn, "occurrence", plain)
+                publish(conn, "merged", home, merged=1)
+                publish(conn, "foreign", home, stream=SEAT_A)
+                for stream, key in ((COMPOSITE_CHAT, "occurrence"), (COMPOSITE_CHAT, "unknown"), (SEAT_A, "ordinary")):
+                    conn.execute("INSERT INTO v2_assistant_home_occurrences VALUES ('publication',?,?,?)", (stream, key, plain))
+        await h.store.submit(seed)
+
+        def look(conn, *keys, stream=COMPOSITE_CHAT):
+            return thread_home.history_publications(conn, stream, ["publication:" + key for key in keys])
+
+        def found(*keys):
+            return {"publication:" + key: event_ids[key] for key in keys}
+
+        def results(conn):
+            for key in ("home", "occurrence"):
+                assert look(conn, key) == found(key)
+            for key in ("ordinary", "merged", "foreign", "unknown"):
+                assert look(conn, key) == {}, key
+            assert look(conn, "home", "home", "unknown", "occurrence", "merged") == found("home", "occurrence")
+            assert look(conn) == {} == thread_home.history_publications(conn, COMPOSITE_CHAT, ["home"])
+            assert look(conn, "home", stream=SEAT_A) == {} == look(conn, "home", stream="missing:stream")
+
+        def steps(conn):
+            count = 0
+
+            def step():
+                nonlocal count
+                count += 1
+            conn.set_progress_handler(step, 1)
+            try:
+                assert look(conn, "home") == found("home")
+            finally:
+                conn.set_progress_handler(None, 0)
+            return count
+        await h.store.submit(results)
+        few = await h.store.submit(steps)
+
+        def grow(conn):
+            with conn:
+                for index in range(2000):
+                    publish(conn, f"more-{index}", plain)
+        await h.store.submit(grow)
+        await h.store.submit(results)
+        assert await h.store.submit(steps) <= few + 10
+
+    _run(tmp_path, body, front_desk=True)

@@ -300,9 +300,10 @@ def history_publications(conn, stream, message_ids):
     keys = [key.removeprefix("publication:") for key in message_ids if key.startswith("publication:")]
     if not keys:
         return {}
+    # The join order is fixed: by stream first, SQLite reads every publication for each lookup.
     return dict(conn.execute(f"""SELECT 'publication:' || p.publication_key,p.event_id
-        FROM {tags.PUBLICATION_TABLE} p
-        WHERE p.stream_id=? AND p.publication_key IN (SELECT value FROM json_each(?))
+        FROM (SELECT DISTINCT value FROM json_each(?2)) k CROSS JOIN {tags.PUBLICATION_TABLE} p
+        WHERE p.stream_id=?1 AND p.publication_key=k.value
           AND p.merged_into_event_id IS NULL
           AND (EXISTS (SELECT 1 FROM v2_assistant_home_threads h WHERE h.stream_id=p.stream_id
                        AND h.thread_id=json_extract(p.canonical_payload_json,'$.thread_id'))
