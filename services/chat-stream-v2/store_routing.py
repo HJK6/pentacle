@@ -869,7 +869,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     classification: dict[str, dict] = {}
     required = {} if replay else _home_thread_tags(conn, stream, inputs)
     for input_id, spec in sorted(inputs.items()):
-        if (not isinstance(spec, dict) or set(spec) - {"tags", "none_reason"}
+        if (not isinstance(spec, dict) or set(spec) - {"tags", "none_reason", "status_by_thread"}
                 or not isinstance(spec.get("tags"), list) or not spec["tags"]):
             raise ValueError("assistant_classify_tags_invalid")
         if replay:
@@ -900,6 +900,20 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
         entry: dict[str, Any] = {"tags": sorted(thread_tags.tag_text(t) for t in targets)}
         if reason is not None:
             entry["none_reason"] = reason
+        if "status_by_thread" in spec:
+            from thread_status_enforcement import LABELS
+            hints = spec["status_by_thread"]
+            threads = {key for kind, key in targets if kind == "thread"}
+            if (not isinstance(hints, dict) or not set(hints).issubset(threads)
+                    or any(not isinstance(label, str) or label not in LABELS for label in hints.values())):
+                raise ValueError("assistant_classify_tags_invalid")
+            if not replay and not unavailable:
+                import thread_home
+                import thread_direct
+                for thread in hints:
+                    if thread_home.protected(conn, thread) or thread_direct.audience(conn, thread) is not None:
+                        raise ValueError("assistant_classify_tags_invalid")
+            entry["status_by_thread"] = hints
         classification[input_id] = entry
     return classification
 
@@ -971,7 +985,7 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
 
 def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str,
                                  request_id: str, corrections: dict, expected_revision: int, actor_stream_id: str,
-                                 actor_generation: str, now: str) -> dict[str, Any]:
+                                 actor_generation: str, now: str, ledger=None) -> dict[str, Any]:
     """Revise unanswered decisions while preserving the original request digest."""
     owner_stream_id, owner_generation = _classification_owner_conn(
         conn, stream_id, dispatch_id, actor_stream_id, actor_generation)
@@ -991,7 +1005,7 @@ def _correct_classification_conn(conn: sqlite3.Connection, *, stream_id: str, di
         if _member_answered_conn(conn, stream_id, member):
             raise ValueError("assistant_classify_correction_member_answered")
     import thread_tags
-    thread_tags.file_classification(conn, stream_id, validated, actor_stream_id, actor_generation, correction=True)
+    thread_tags.file_classification(conn, stream_id, validated, actor_stream_id, actor_generation, correction=True, ledger=ledger)
     _revise_pass_conn(conn, pass_row, validated, now)
     updated = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
     return {"status": "corrected", "pass": _pass_view(conn, stream_id, updated)}
@@ -1025,6 +1039,11 @@ def sync_pending_correction_conn(conn, subject, proposed, none_reason):
     decision = {"tags": [thread_tags.tag_text(target) for target in proposed]}
     if none_reason is not None:
         decision["none_reason"] = none_reason
+    previous = json.loads(row["classification_json"])[identity].get("status_by_thread")
+    if previous:
+        hints = {thread: label for thread, label in previous.items() if ("thread", thread) in proposed}
+        if hints:
+            decision["status_by_thread"] = hints
     validated = _validate_classification_inputs(conn, {identity: decision}, stream=stream_id, correction=True)
     _revise_pass_conn(conn, row, validated, _routing_iso_now())
 
@@ -1095,7 +1114,7 @@ def _defer_publication_tags_conn(conn: sqlite3.Connection, stored: dict[str, Any
              None if derived_none else reason, actor_stream_id, actor_generation, now))
 
 
-def _reconcile_deferred_tag_filing_conn(conn: sqlite3.Connection, stream_id: str) -> dict[str, Any]:
+def _reconcile_deferred_tag_filing_conn(conn: sqlite3.Connection, stream_id: str, *, ledger=None) -> dict[str, Any]:
     """Project deferred tags once in the caller's transaction without republishing."""
     import thread_tags
     # File source decisions before their derived publications. The marker and
@@ -1106,7 +1125,7 @@ def _reconcile_deferred_tag_filing_conn(conn: sqlite3.Connection, stream_id: str
             "WHERE stream_id=? AND deferred_json IS NOT NULL ORDER BY created_at,rowid", (stream_id,)).fetchall():
         actor, generation = json.loads(saved["deferred_json"])
         inputs = json.loads(saved["classification_json"])
-        thread_tags.file_classification(conn, stream_id, inputs, actor, generation, since=saved["updated_at"])
+        thread_tags.file_classification(conn, stream_id, inputs, actor, generation, since=saved["updated_at"], ledger=ledger)
         conn.execute("UPDATE v2_assistant_classification_passes SET deferred_json=NULL WHERE rowid=?",
                      (saved["rowid"],))
         decisions += len(inputs)

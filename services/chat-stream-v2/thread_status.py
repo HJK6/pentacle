@@ -16,6 +16,7 @@ import thread_peer_ingress as peer
 import thread_record
 import thread_registry as registry
 import thread_tags as tags
+import thread_status_enforcement as enforcement
 
 READ = "thread.status"
 UPDATE = "thread.update"
@@ -73,6 +74,7 @@ def _validate(changes):
         raise ValueError(INVALID)
     singleton = set()
     decision_sources = set()
+    mark_sources = {}
     for change in changes:
         if not isinstance(change, dict):
             raise ValueError(INVALID)
@@ -93,6 +95,11 @@ def _validate(changes):
                 raise ValueError(INVALID)
             key = None
             texts = fields - {"supersedes"}
+        elif kind == "mark" and fields == {"classification"}:
+            if not isinstance(change["classification"], str) or change["classification"] not in enforcement.LABELS:
+                raise ValueError(INVALID)
+            key = None
+            texts = ()
         elif kind == "progress" and fields in ({"result", "next", "owner"}, {"outcome"}):
             key = ("progress",)
             texts = fields
@@ -111,6 +118,11 @@ def _validate(changes):
                 if identity in decision_sources:
                     raise ValueError(INVALID)
                 decision_sources.add(identity)
+            if kind == "mark":
+                label = change["classification"]
+                if identity in mark_sources and mark_sources[identity] != label:
+                    raise ValueError(INVALID)
+                mark_sources[identity] = label
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -276,13 +288,18 @@ def update(conn, ledger, args, role, actor, generation):
         return _receipt(identity, prior)
     records, _ = _history(conn, identity)
     objective, checks, decisions, superseded, progress = _fold(records)
-    if objective is None and not any(change["kind"] == "objective" for change in args["changes"]):
+    if (objective is None and any(change["kind"] != "mark" for change in args["changes"])
+            and not any(change["kind"] == "objective" for change in args["changes"])):
         raise ValueError("thread_status_objective_required")
     saved_at = tags.timestamp()
     frontier = _frontier(conn)
     previous = records[-1]["sequence"] if records else 0
     changes = []
+    marks = {}
     for change in args["changes"]:
+        if change["kind"] == "mark":
+            marks[_source_identity(change["source"])] = change["classification"]
+            continue
         fact = dict(change)
         source = fact.get("source")
         if source is not None:
@@ -311,6 +328,7 @@ def update(conn, ledger, args, role, actor, generation):
                 continue
         changes.append(dict(fact, sequence=previous + len(changes) + 1, saved_at=saved_at))
     authorize_write(conn, ledger, identity, role, actor, generation)
+    enforcement.record_lead(conn, ledger, identity, actor, generation, marks, changes, records)
     first = previous + 1 if changes else None
     last = previous + len(changes) if changes else None
     conn.execute("""INSERT INTO v2_thread_status_batches VALUES (?,?,?,?,?,?,?,?,?,?)""",
@@ -429,6 +447,9 @@ def read(conn, ledger, args, role, actor, generation, auth):
                   if (before is None or seq < before) and (not args.get("decisions") or item["kind"] == "decision")]
     result = {"thread_id": identity, "current": current, "freshness": freshness,
               "events": [], "next_before": None}
+    if role in {"desk", "seat"} and before is None and enforcement.enabled(conn):
+        result["pending"] = enforcement.pending(conn, ledger, identity, actor, records)
+
     def frame_size():
         envelope = {"type": "thread_ledger.thread.status.ok", **result}
         if args.get("request_id") is not None:
@@ -439,12 +460,16 @@ def read(conn, ledger, args, role, actor, generation, auth):
     for item in candidates[:PAGE_SIZE]:
         result["events"].append(item)
         result["next_before"] = item["sequence"] if len(result["events"]) < len(candidates) else None
+        while result.get("pending") and frame_size() > WS_MAX_SIZE:
+            result["pending"].pop()
         if frame_size() > WS_MAX_SIZE:
             result["events"].pop()
             if not result["events"]:
                 raise ValueError("thread_status_frame_limit")
             result["next_before"] = result["events"][-1]["sequence"]
             break
+    while result.get("pending") and frame_size() > WS_MAX_SIZE:
+        result["pending"].pop()
     if frame_size() > WS_MAX_SIZE:
         raise ValueError("thread_status_frame_limit")
     authorize_read(conn, ledger, identity, role, actor, generation, auth)
@@ -466,4 +491,7 @@ def confirm(conn, ledger, identity, role, actor, generation, auth, result):
     verified = _resolve_sources(conn, ledger, identity, actor, sources)
     if any(verified.get(subject) != saved for subject, saved in sources.items()):
         raise ValueError("thread_status_source_unavailable")
+    if result.get("pending"):
+        fresh = enforcement.pending(conn, ledger, identity, actor, _history(conn, identity)[0])
+        result["pending"] = [item for item in result["pending"] if item in fresh]
     authorize_read(conn, ledger, identity, role, actor, generation, auth)

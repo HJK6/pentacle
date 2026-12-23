@@ -50,6 +50,7 @@ import thread_source_audit
 import thread_tags as tags
 import thread_work
 import thread_status
+import thread_status_enforcement
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
@@ -812,9 +813,10 @@ class ThreadLedger:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                thread_status_enforcement.require_desk(conn, self, inputs, actor_stream_id, actor_generation)
                 def file_tags(decisions):
                     with thread_lead_delivery.first_tags(conn, stream_id, classified=True, store=self.store):
-                        tags.file_classification(conn, stream_id, decisions, actor_stream_id, actor_generation)
+                        tags.file_classification(conn, stream_id, decisions, actor_stream_id, actor_generation, ledger=self)
 
                 result = _classify_conn(
                     conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
@@ -836,10 +838,11 @@ class ThreadLedger:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                thread_status_enforcement.require_desk(conn, self, corrections, actor_stream_id, actor_generation)
                 result = _correct_classification_conn(
                     conn, stream_id=stream_id, dispatch_id=dispatch_id, request_id=request_id,
                     corrections=corrections, expected_revision=expected_revision, actor_stream_id=actor_stream_id,
-                    actor_generation=actor_generation, now=_routing_iso_now())
+                    actor_generation=actor_generation, now=_routing_iso_now(), ledger=self)
                 result.update(_filing_status_conn(conn, stream_id))
                 conn.commit()
                 return result
@@ -855,7 +858,7 @@ class ThreadLedger:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 with thread_lead_delivery.first_tags(conn, stream_id):
-                    result = _reconcile_deferred_tag_filing_conn(conn, stream_id)
+                    result = _reconcile_deferred_tag_filing_conn(conn, stream_id, ledger=self)
                 conn.commit()
                 return result
             except BaseException:
@@ -883,6 +886,7 @@ class ThreadLedger:
                 thread_public_append.initialize(conn)
                 organization.initialize(conn)
                 thread_status.initialize(conn)
+                thread_status_enforcement.initialize(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
                 thread_reply_duty.initialize(conn)
@@ -1375,7 +1379,8 @@ class ThreadLedger:
             if action == "setting.set":
                 name = args.get("name")
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
-                                     tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY)
+                                     tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
+                                     tags.STATUS_ENFORCEMENT)
                 if name in (*operator_settings, tags.EVOLUTION) and role != "operator":
                     raise ValueError(UNAUTHORIZED)
                 if name in operator_settings:
@@ -1385,7 +1390,11 @@ class ThreadLedger:
                     value = thread_home.configure(conn, self, tags.setting_value(name, value), args, actor, external)
                 if name == tags.SHARED_HOME_HISTORY and value == "on" and tags.setting(conn, tags.PROTECTED_HOME) == "off":
                     raise ValueError("assistant_home_unavailable")
+                activating_status = (name == tags.STATUS_ENFORCEMENT and value == "on"
+                                     and not thread_status_enforcement.enabled(conn))
                 value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
+                if activating_status:
+                    thread_status_enforcement.activate(conn)
                 text = f"{name} {value}"
                 if name == tags.ENFORCE:
                     text += (" — classify pending inputs before first reply" if value == "on" else
