@@ -771,6 +771,9 @@ class ThreadLedger:
         async with writer(self.store):
             return await self.store.submit(fn, settle_on_cancel=settle_on_cancel)
 
+    async def proven_turn_ended(self, stream_id, generation, observed_start, observed_end):
+        await thread_status_reminders.turn_ended(self, stream_id, generation, observed_start, observed_end)
+
     async def verify_home_history_operator(self, auth):
         await asyncio.to_thread(thread_record.operator, self, auth)
 

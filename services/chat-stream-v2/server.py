@@ -6915,10 +6915,8 @@ class Server:
         observed_start = self.sessions.consume_status_turn_start(stream_id, seat["session_generation"])
         if observed_start is None:
             return
-        from thread_status_reminders import turn_ended
-
         try:
-            task = asyncio.get_running_loop().create_task(turn_ended(ledger, stream_id, seat["session_generation"],
+            task = asyncio.get_running_loop().create_task(ledger.proven_turn_ended(stream_id, seat["session_generation"],
                 observed_start, time.time()))
         except RuntimeError:
             return
