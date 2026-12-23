@@ -306,3 +306,309 @@ async def test_exact_ordinary_anchor_never_returns_an_adjacent_row(tmp_path):
         await tag(h, "first", h.thread, "remove")
         with pytest.raises(ValueError, match="thread_ledger_source_unavailable"):
             await h.ledger.request("timeline", args, OPERATOR)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_registered_plus_pending_sources_and_live_operator_read(tmp_path, monkeypatch):
+    from pathlib import Path
+    import launch
+    from smoke.test_connection_logging_socket import _connection
+    from test_assistant_composite_addressing import _run
+    from test_thread_direct import install_transcript
+    from test_thread_plus_manual import Pane
+    from test_thread_spawn import SPAWN, SpawnCtl, _native_machine, choice, clients, enable, operator, prepare
+    from thread_ledger import timeline_key
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        machine = _native_machine(tmp_path)
+        monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=Pane(), machine=machine))
+        async with clients(h, tmp_path) as ((_, desktop), (_, phone)), operator(h, phone) as client:
+            await enable(h)
+            await client.rpc("thread_ledger.setting.set", name="thread.evolution.writes", value="off")
+            opened = await client.rpc(SPAWN, request_id="status-plus", **choice())
+            assert opened["type"] == SPAWN + ".ok", opened
+            identity, binding = opened["thread_id"], opened["chat"]
+            sid = binding["stream_id"]
+            install_transcript(h, monkeypatch)
+            for key, words in (("goal", "Create a music composer"), ("decision", "Choose a waveform")):
+                sent = await client.rpc("send", to_stream_id=sid, request_id=key, optimistic_id=key, text=words)
+                assert sent["submission_confirmed"], sent
+            await filing.tick()
+            token = Path(launch.stream_token_file_for(machine, sid.split(":", 1)[1])).read_text()
+            lead_auth = {"from_stream_id": sid, "stream_token": token}
+            async with _connection(h.server) as lead:
+                ready = await lead.hello(client="agent-orch", subscribe={"snapshot": False, "mode": "rpc"}, **lead_auth)
+                assert ready[0]["type"] == "ready"
+                rows = (await lead.rpc("thread_ledger.timeline", thread=identity, **lead_auth))["entries"]
+                sources = {row["subject_id"]: {field: row[field] for field in
+                                               ("subject_kind", "subject_stream", "subject_id")}
+                           for row in rows if row["subject_kind"] == "direct_message"}
+                assert list(sorted(sources)) == ["decision", "goal"]
+                # Both source identities exist before any assistant final reply.
+                assert not any(row["subject_kind"] == "direct_reply" for row in rows)
+                result = await lead.rpc("thread_ledger.thread.update", thread_id=identity,
+                                        key="native-initial", changes=[
+                                            {"kind": "objective", "text": "Music composer", "source": sources["goal"]},
+                                            {"kind": "decision", "choice": "Waveform", "source": sources["decision"]},
+                                        ], **lead_auth)
+                assert result["type"] == "thread_ledger.thread.update.ok", result
+                live = await client.rpc("thread_ledger.thread.status", thread_id=identity)
+                assert live["type"] == "thread_ledger.thread.status.ok", live
+                assert live["current"]["objective"]["source"]["subject_id"] == "goal"
+                assert live["current"]["decisions"][0]["source"]["subject_id"] == "decision"
+                assert live["freshness"]["operator_messages_since_save"] == 0
+                for checker, error in ((lambda c, s: True, "thread_public_append_unauthorized"),
+                                       (lambda c, s: None, "thread_public_append_audience_unavailable")):
+                    ledger.public_append_standing_checker = checker
+                    refused = await lead.rpc("thread_ledger.thread.update", thread_id=identity, key="standing",
+                                             changes=[{"kind": "progress", "outcome": "No"}], **lead_auth)
+                    assert refused["error_code"] == error
+                ledger.public_append_standing_checker = lambda c, s: False
+                denied = await client.rpc("thread_ledger.thread.update", thread_id=identity, key="operator",
+                                          changes=[{"kind": "progress", "outcome": "No"}])
+                assert denied["error_code"] == "thread_ledger_unauthorized"
+                full = await client.rpc("thread_ledger.timeline", thread=identity, full=True)
+                row, = [item for item in full["entries"] if item["subject_id"] == "decision"]
+                anchored = await client.rpc("thread_ledger.timeline", thread=identity, full=True, limit=1,
+                                             anchor_key=timeline_key(row))
+                if row.get("full_text"):
+                    assert anchored["entries"][0]["text"] == "Choose a waveform"
+                    assert timeline_key(anchored["entries"][0]) == timeline_key(row)
+                else:
+                    assert anchored["error_code"] == "thread_ledger_source_unavailable"
+            async with operator(h, desktop) as other_client:
+                result = await other_client.rpc("thread_ledger.thread.status", thread_id=identity)
+                assert result["current"] == live["current"]
+            for key in ("next-1", "next-2", "next-2"):
+                sent = await client.rpc("send", to_stream_id=sid, request_id=key, optimistic_id=key, text=key)
+                assert sent["submission_confirmed"]
+            await filing.tick()
+            counted = await client.rpc("thread_ledger.thread.status", thread_id=identity)
+            assert counted["freshness"]["operator_messages_since_save"] == 2
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_v2_voice_sources_restart_and_exact_operator_tap(tmp_path, monkeypatch):
+    import test_send_semantics
+    import hashlib
+    from store import Store, STREAM_TOKEN_HASH_VERSION
+    from test_advisor_rule_forward import operator
+    from test_thread_wiring import TOKEN
+    from smoke.test_connection_logging_socket import _connection
+    from test_assistant_composite_addressing import SEAT_B, _run
+    from test_thread_answer import READ, bind, reference
+    from test_thread_direct import prepare
+    from test_thread_overlap import restart
+    from test_thread_record import APPEND, enable, opened
+    from test_thread_start import clients
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "status.db")))
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        h.composite.thread_ledger = ledger
+        identity = await opened(h, "Music composer")
+        await enable(h)
+        async with clients(h, tmp_path) as (_, (credential, phone)), operator(h, phone) as client:
+            disabled = await client.rpc("thread_ledger.setting.set", name="thread.evolution.writes", value="off")
+            assert disabled["type"] == "thread_ledger.setting.set.ok"
+            first = await client.rpc("thread_ledger." + APPEND, thread_id=identity, request_id="voice-1",
+                                     input="Build the composer", voice={"duration_s": 4})
+            second = await client.rpc("thread_ledger." + APPEND, thread_id=identity, request_id="second",
+                                      input="Choose a waveform")
+            assert first["state"] == second["state"] == "saved"
+            sequence = await bind(h, identity)
+            assert await h.store.grant_stream_token(*SEAT_B.split(":"),
+                hashlib.sha256(TOKEN.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION) == "ok"
+            async with _connection(h.server) as lead:
+                await lead.hello(client="agent-orch", from_stream_id=SEAT_B, stream_token=TOKEN,
+                                 subscribe={"snapshot": False, "mode": "rpc"})
+                voice = await lead.rpc("thread_ledger." + READ, **reference(first, sequence))
+                other = await lead.rpc("thread_ledger." + READ, **reference(second, sequence))
+                assert voice["type"] == "thread_ledger.thread.read.v2.ok", voice
+                assert other["type"] == "thread_ledger.thread.read.v2.ok", other
+                assert voice["input"] == "Build the composer" and voice["voice"] == {"duration_s": 4.0}
+                assert other["input"] == "Choose a waveform"
+                sources = {item["subject_id"]: {field: item[field] for field in
+                                               ("subject_kind", "subject_stream", "subject_id")}
+                           for item in voice["entries"] if item["subject_kind"] == "operator_message"}
+                assert set(sources) == {"voice-1", "second"}
+                assert not h.tmux.inputs
+                changes = [{"kind": "objective", "text": voice["input"], "source": sources["voice-1"]},
+                           {"kind": "decision", "choice": other["input"], "source": sources["second"]}]
+                saved = await lead.rpc("thread_ledger.thread.update", thread_id=identity, key="voice-batch",
+                                   changes=changes)
+                assert saved["type"] == "thread_ledger.thread.update.ok", saved
+                before = await client.rpc("thread_ledger.thread.status", thread_id=identity)
+                assert before["current"]["objective"]["source"]["subject_id"] == "voice-1"
+            ledger, _ = await restart(h, ledger)
+            h.server.handlers.update(ledger.wire_handlers())
+            after = await client.rpc("thread_ledger.thread.status", thread_id=identity)
+            assert after["current"] == before["current"] and after["events"] == before["events"]
+            objective = after["current"]["objective"]["source"]
+            anchor = [objective["happened_at"], objective["subject_id"],
+                      objective["subject_kind"], objective["subject_stream"]]
+            exact = await client.rpc("thread_ledger.timeline", thread=identity, full=True,
+                                     limit=1, anchor_key=anchor)
+            assert exact["type"] == "thread_ledger.timeline.ok", exact
+            assert len(exact["entries"]) == 1 and exact["entries"][0]["full_text"]
+            assert exact["entries"][0]["text"] == "Build the composer"
+            assert exact["entries"][0]["voice"] == {"duration_s": 4.0}
+            async with _connection(h.server) as lead:
+                await lead.hello(client="agent-orch", from_stream_id=SEAT_B, stream_token=TOKEN,
+                                 subscribe={"snapshot": False, "mode": "rpc"})
+                replay = await lead.rpc("thread_ledger.thread.update", thread_id=identity, key="voice-batch",
+                                    changes=changes)
+                assert replay["first_sequence"] == saved["first_sequence"]
+                assert replay["last_sequence"] == saved["last_sequence"]
+            assert not h.tmux.inputs
+            h.server.operator_credential_registry.revoke(credential)
+            denied = await client.rpc("thread_ledger.thread.status", thread_id=identity)
+            assert denied["type"].endswith(".error") and "current" not in denied
+            denied = await client.rpc("thread_ledger.timeline", thread=identity, full=True, limit=1, anchor_key=anchor)
+            assert denied["type"].endswith(".error") and "entries" not in denied
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.asyncio
+async def test_source_and_lead_rechecked_after_read_snapshot(tmp_path, monkeypatch):
+    import test_thread_lead_moves as moves
+    from test_thread_registry import tag
+
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        source = await input_source(h, "goal")
+        await update(h, "initial", [{"kind": "objective", "text": "Goal", "source": source}])
+        original = h.store.read_feature
+        changed = False
+
+        async def retag(fn, **kwargs):
+            nonlocal changed
+            result = await original(fn, **kwargs)
+            if not changed and isinstance(result, dict) and "freshness" in result:
+                changed = True
+                await tag(h, "goal", h.thread, "remove")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.store, "read_feature", retag)
+            with pytest.raises(ValueError, match="thread_status_source_unavailable"):
+                await read(h)
+        assert changed and (await read(h))["current"]["objective"] is None
+        await tag(h, "goal", h.thread)
+        changed = False
+
+        async def replace(fn, **kwargs):
+            nonlocal changed
+            result = await original(fn, **kwargs)
+            if not changed and isinstance(result, dict) and "freshness" in result:
+                changed = True
+                await command(h, "lead.clear", h.thread)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.store, "read_feature", replace)
+            with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
+                await read(h, caller=moves.auth(h.source))
+        assert changed
+        assert (await read(h))["current"]["objective"]["text"] == "Goal"
+
+
+@pytest.mark.asyncio
+async def test_private_thread_never_reads_or_writes_status(tmp_path):
+    import test_thread_lead_moves as moves
+
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        source = await input_source(h, "goal")
+        await update(h, "initial", [{"kind": "objective", "text": "Goal", "source": source}])
+
+        def mark_private(conn):
+            with conn:
+                conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?,?,?,?,?)",
+                             (h.thread, "private-start", "operator:fixture", "digest", "{}"))
+
+        await h.store.submit(mark_private)
+        for caller in (OPERATOR, desk, moves.auth(h.source)):
+            with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
+                await read(h, caller=caller)
+        with pytest.raises(ValueError, match="thread_public_append_unauthorized"):
+            await update(h, "private", [{"kind": "progress", "outcome": "No"}])
+
+
+@pytest.mark.asyncio
+async def test_batch_and_frame_bounds_do_not_skip_visible_events(tmp_path, monkeypatch):
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        source = await input_source(h, "goal")
+        goal = {"kind": "objective", "text": "Goal", "source": source}
+        oversized = [goal] + [{"kind": "check", "check_id": f"check-{i}", "text": "x" * 500,
+                              "state": "open", "source": source} for i in range(35)]
+        with pytest.raises(ValueError, match="thread_status_invalid"):
+            await update(h, "oversized", oversized)
+        assert (await read(h))["events"] == []
+        await update(h, "initial", [goal])
+        for index in range(10):
+            await update(h, f"progress-{index}", [{"kind": "progress", "outcome": str(index) + "x" * 400}])
+        complete = await read(h)
+        monkeypatch.setattr("server.WS_MAX_SIZE", 1800)
+        observed = []
+        args = {}
+        while True:
+            page = await read(h, **args)
+            assert page["current"] == complete["current"]
+            assert page["freshness"] == complete["freshness"]
+            assert page["events"]
+            assert len(json.dumps({"type": "thread_ledger.thread.status.ok", **page}).encode()) <= 1800
+            observed.extend(record["sequence"] for record in page["events"])
+            if page["next_before"] is None:
+                break
+            args = {"before": page["next_before"]}
+        assert observed == list(range(11, 0, -1))
+
+
+def test_protected_home_is_outside_status_scope(tmp_path, monkeypatch):
+    from sessions import VerbError
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+    from test_thread_assets import protected_home
+    from test_thread_direct import prepare
+    from test_thread_record import rpc
+
+    async def journey(h):
+        await prepare(h)
+        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
+        identity = await protected_home(h, tmp_path, monkeypatch)
+        desk = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+        lead = h.peer(stream_id=SEAT_B, session_generation=h.gen[SEAT_B])
+        for caller in (OPERATOR, desk, lead):
+            with pytest.raises(VerbError, match="thread_not_found"):
+                await rpc(h, "thread.status", caller, thread_id=identity)
+        with pytest.raises(VerbError, match="thread_not_found"):
+            await rpc(h, "thread.update", lead, thread_id=identity, key="home",
+                      changes=[{"kind": "progress", "outcome": "No"}])
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.asyncio
+async def test_merged_survivor_cannot_write_even_with_current_lead(tmp_path):
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        source = await input_source(h, "goal")
+        await update(h, "initial", [{"kind": "objective", "text": "Goal", "source": source}])
+        other = (await command(h, "open", caller=desk, title="Other"))["thread_id"]
+        await h.ledger.request("setting.set", {"name": "thread.evolution.writes", "value": "on"}, OPERATOR)
+        first = await command(h, "show", other)
+        survivor = await command(h, "show", h.thread)
+        await command(h, "merge", other, caller=desk, survivor_id=h.thread, request_id="join",
+                      expected_revision=first["revision"], expected_survivor_revision=survivor["revision"],
+                      reason="Synthetic merge")
+        await h.ledger.request("setting.set", {"name": "thread.evolution.writes", "value": "off"}, OPERATOR)
+        with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
+            await update(h, "merged", [{"kind": "progress", "outcome": "No"}])
+        assert (await read(h))["current"]["progress"] is None

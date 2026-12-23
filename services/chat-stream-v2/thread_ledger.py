@@ -243,7 +243,7 @@ def timeline_key(row):
 
 
 def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None,
-                  actor=None, work=False, home_stream=None, anchor_key=None, subject=None):
+                  actor=None, work=False, home_stream=None, anchor_key=None, subjects=None):
     """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
     entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
@@ -313,9 +313,11 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
             WHERE e.subject_kind='operator_message' AND r.stream_id=e.subject_stream
             AND r.input_identity=e.subject_id AND r.error_code=?)""")
         params.append(thread_answer.STOP)
-    if subject is not None:
-        where.append("(e.subject_kind,e.subject_stream,e.subject_id)=(?,?,?)")
-        params.extend(subject)
+    if subjects is not None:
+        where.append("""(e.subject_kind,e.subject_stream,e.subject_id) IN (
+            SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
+            FROM json_each(?))""")
+        params.append(json.dumps(subjects))
     if before is not None:
         where.append("e.happened_at<?")
         params.append(_date(before))
@@ -1432,7 +1434,7 @@ class ThreadLedger:
                                                    "lane_update", "delivery", "failure", "thread_event"}):
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
-                                     after_key=args.get("after_key"), anchor_key=anchor, subject=subject,
+                                     after_key=args.get("after_key"), anchor_key=anchor, subjects=[subject] if subject else None,
                                      kinds=(entry_kind,) if entry_kind else None, actor=actor,
                                      work=role == "seat" and target[0] == "thread")
                 public_operator = None

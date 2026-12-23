@@ -1007,6 +1007,83 @@ include `--none-reason TEXT` with `tag remove`. A correction to an unanswered
 input in the assistant's pass invalidates its pending reply commands. Refresh them with
 [`pending-replies`](assistant.md#dispatch-batching).
 
+## Thread status and event history
+
+The exact current lead of an open ordinary thread can save changed authored
+facts without sending a chat message or changing Recent, attention or the
+thread's lifecycle revision. Use the current status read before saving and at
+handoff. A save requires the same lead generation, ordinary public provenance
+and standing-source checks as home-lane filing, and a singleton thread.
+The desk and operator may read status but cannot write lead-authored facts.
+
+```sh
+agent-orch thread-ledger thread status THREAD_ID --json
+agent-orch thread-ledger thread status THREAD_ID --decisions --json
+agent-orch thread-ledger thread status THREAD_ID --before 26 --json
+agent-orch thread-ledger thread update THREAD_ID --key initial --json < changes.json
+```
+
+The update takes a nonempty JSON array on stdin, at most 16 KiB. Each change
+has a `kind` and the fields below. Text fields have at most 500 characters.
+The first save must contain an objective. Include only facts that changed.
+
+| Kind | Fields |
+| --- | --- |
+| `objective` | `text`, `source` |
+| `check` | stable `check_id`, `text`, `state` of `open` or `met`, `source` |
+| `decision` | `choice`, optional `reason`, optional `supersedes` sequence, `source` |
+| `progress` | `result`, `next`, `owner`, or `outcome`. Optional `source`. |
+
+A source has the exact `subject_kind`, `subject_stream` and `subject_id`
+of an occurrence in the thread's authorized timeline. The daemon resolves
+its time and verifies live membership and original provenance, including
+operator admission for routed operator messages. A status fact cannot create
+an approval or stand in for checking a source. A check marked met needs its
+own evidence. Progress from tool work can omit its source. Keep the text
+public-safe. Each decision in a batch uses a distinct source. A reversal
+supersedes one live decision by sequence. The original decision stays in
+history.
+
+The daemon writes the batch and the key's receipt atomically, using the
+transport-verified writer and generation. Retry an uncertain delivery with
+the exact key and original array. Reauthorization comes first. Reusing a key
+with a different writer, generation or array fails. An unchanged save's
+receipt has `changed: 0` and null `first_sequence` and `last_sequence`. Changed
+facts have contiguous thread-local sequences and one server save time.
+
+The authenticated wire operations are `thread_ledger.thread.update` with
+`thread_id`, `key` and `changes`, and `thread_ledger.thread.status` with
+`thread_id`, optional `decisions: true` and optional positive integer `before`.
+The latter returns `current` (objective, checks, the two latest active
+decisions and progress), `freshness`, and at most 25 newest visible `events`
+in descending sequence, bounded by the frame size. Each record carries
+`sequence`, `kind`, `saved_at` and a source object including the resolved
+`happened_at`, or null for unsourced progress. Decision records also have
+the derived `active` flag. Pass `next_before` back as the exclusive sequence
+cursor. Current facts and freshness always use the full authorized history
+independently of the log page and decision filter. Source loss hides the
+affected records and links without restoring superseded facts.
+
+Freshness contains `objective_present`, `last_visible_save_at`,
+`progress_at` and `operator_messages_since_save`. The count uses durable
+operator occurrence positions at save time and excludes physical mirrors
+and retries. If the filing or retention coverage is unproven, or count
+proof is lost, the count is null. A never-saved thread has no timestamps or
+count. A lost current objective source gives null objective presence.
+Status reads do not wake a lead. Clients join lifecycle, lane, questions
+and verified review results from their existing authorized reads.
+
+A current authenticated operator may read the exact full source row using
+`thread_ledger.timeline` with `thread`, `full: true`, `limit: 1` and
+`anchor_key: [happened_at, subject_id, subject_kind, subject_stream]`.
+Omit `after_key` and `before`. The successful response has one exact match
+with `full_text: true` and the usual timeline fields. A missing, inaccessible
+or compact-only source produces `thread_ledger_source_unavailable`. Clients
+check the exact tuple and full-text flag even on older servers. Registered
+native Chat input occurrences are filed after the landed receipt and can
+be referenced before a final reply, once the source is visible. The exact
+read preserves the existing full-text audience checks.
+
 ## Read the ledger
 
 ```sh

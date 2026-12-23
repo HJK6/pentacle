@@ -375,11 +375,11 @@ def retained_tell(conn, native, receipt_source=None):
     return row
 
 
-def resolve_operator_tell(conn, identity, stream):
+def resolve_operator_tell(conn, identity, stream, *, receipt_source=None):
     start = activation(conn)
     verb, _, native = identity.partition(":")
     if start is not None and verb == "tell" and native:
-        message, _ = tell_status(retained_tell(conn, native), start, direct_since=direct_input_start(conn))
+        message, _ = tell_status(retained_tell(conn, native, receipt_source), start, direct_since=direct_input_start(conn))
         if message and message.entry.subject[0] == "direct_message" and stream in (None, message.entry.subject[1]):
             return message.entry
     return None

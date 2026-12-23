@@ -142,20 +142,31 @@ def authorize_write(conn, ledger, identity, role, actor, generation):
         raise ValueError(UNAUTHORIZED)
 
 
-def _rows(conn, identity, actor, *, subject=None, kinds=None):
+def _rows(conn, identity, actor, *, subjects=None, kinds=None):
     from thread_ledger import timeline_rows
 
-    return timeline_rows(conn, ("thread", identity), actor=actor, subject=subject, work=True,
-                         kinds=kinds, limit=1 if subject else 2**63 - 1)
+    if subjects is not None and not subjects:
+        return []
+    return timeline_rows(conn, ("thread", identity), actor=actor, subjects=subjects, work=True,
+                         kinds=kinds, limit=len(subjects) if subjects is not None else 2**63 - 1)
 
 
 def resolve_source(conn, ledger, identity, actor, subject):
+    rows = _rows(conn, identity, actor, subjects=[subject])
+    return _resolve_row(conn, ledger, actor, rows[0]) if rows else None
+
+
+def _resolve_sources(conn, ledger, identity, actor, subjects):
+    return {tuple(row[field] for field in SOURCE_FIELDS): _resolve_row(conn, ledger, actor, row)
+            for row in _rows(conn, identity, actor, subjects=list(subjects))}
+
+
+def _resolve_row(conn, ledger, actor, row):
     from thread_milestones import _visible
 
-    rows = _rows(conn, identity, actor, subject=subject)
-    if not rows or not _visible(conn, rows[0], actor):
+    if not _visible(conn, row, actor):
         return None
-    row = rows[0]
+    subject = tuple(row[field] for field in SOURCE_FIELDS)
     kind, stream, key = subject
     try:
         if kind == "operator_message":
@@ -165,7 +176,10 @@ def resolve_source(conn, ledger, identity, actor, subject):
                 return None
         questions = tags.open_questions(ledger.questions_path) if kind in tags.QUESTION_KINDS else nullcontext(None)
         with questions as question_db:
-            entry = tags.resolve(conn, kind, key, stream, question_db=question_db, memory_root=ledger.memory_root)
+            if kind == "direct_message" and row["pointer"].get("receipt_source"):
+                entry = peer.resolve_operator_tell(conn, key, stream, receipt_source=row["pointer"]["receipt_source"])
+            else:
+                entry = tags.resolve(conn, kind, key, stream, question_db=question_db, memory_root=ledger.memory_root)
         if (entry is None or entry.missing or entry.subject != subject or entry.kind != row["entry_kind"]
                 or entry.author != row["author"]
                 or tags.timestamp(tags.instant(entry.happened_at)) != row["happened_at"]
@@ -312,18 +326,32 @@ def _input_position(conn, row):
     return None
 
 
-def _message_count(conn, ledger, identity, actor, frontier):
+def _message_count(conn, ledger, identity, actor, frontier, saved_at):
     if frontier is None or tags.setting(conn, tags.FILING) != "on":
         return None
     try:
         current = _frontier(conn)
         positions = dict(conn.execute("""SELECT source,position FROM v2_thread_filing_state
             WHERE subject_stream='' AND subject_id=''"""))
-        if current is None or any(positions.get(source, 0) < position for source, position in current.items()):
+        if current is None or any(positions.get(source, 0) < position or position < frontier[source]
+                                  for source, position in current.items()):
             return None
-        if conn.execute("SELECT 1 FROM v2_thread_filing_state WHERE source=? LIMIT 1", (peer.TELL_WAIT,)).fetchone():
+        # A committed tell can advance the filing cursor before the input proof
+        # arrives. An unsettled occurrence after the save leaves coverage unknown.
+        if conn.execute(f"""SELECT 1 FROM v2_thread_filing_state f
+                LEFT JOIN {peer.TELL_TABLE} t ON t.tell_id=f.subject_id
+                WHERE f.source=? AND (t.rowid IS NULL OR t.rowid>?) LIMIT 1""",
+                (peer.TELL_WAIT, frontier[peer.TELL_CURSOR])).fetchone():
             return None
-        if conn.execute("SELECT 1 FROM v2_thread_public_filing_wait LIMIT 1").fetchone():
+        if conn.execute("""SELECT 1 FROM v2_thread_public_filing_wait w
+                JOIN v2_thread_public_appends a ON a.request_id=w.request_id
+                WHERE a.thread_id=? LIMIT 1""", (identity,)).fetchone():
+            return None
+        # SQLite may reuse a deleted tell rowid. A later operator delivery
+        # behind the saved frontier cannot prove its place in the read.
+        if conn.execute(f"""SELECT 1 FROM {peer.TELL_TABLE} WHERE rowid<=? AND created_at>?
+                AND json_extract(reply,'$.delivery.sender_kind')='operator' LIMIT 1""",
+                (frontier[peer.TELL_CURSOR], tags.instant(saved_at).timestamp())).fetchone():
             return None
         seen = set()
         for row in _rows(conn, identity, actor, kinds=("operator_message", "direct_message")):
@@ -335,9 +363,9 @@ def _message_count(conn, ledger, identity, actor, frontier):
                 return None
             source, sequence = position
             if sequence > frontier[source]:
-                if resolve_source(conn, ledger, identity, actor, subject) is None:
+                if _resolve_row(conn, ledger, actor, row) is None:
                     return None
-                seen.add(row["subject_id"])
+                seen.add(subject)
         return len(seen)
     except SOURCE_ERRORS:
         return None
@@ -356,15 +384,15 @@ def read(conn, ledger, args, role, actor, generation, auth):
         raise ValueError(INVALID)
     records, frontiers = _history(conn, identity)
     objective, checks, decisions, superseded, progress = _fold(records)
-    resolved = {}
+    subjects = {tuple(record["source"][field] for field in SOURCE_FIELDS)
+                for record in records if record["source"] is not None}
+    resolved = _resolve_sources(conn, ledger, identity, actor, subjects)
     visible = {}
     for record in records:
         source = record["source"]
         if source is not None:
             subject = tuple(source[field] for field in SOURCE_FIELDS)
-            if subject not in resolved:
-                resolved[subject] = resolve_source(conn, ledger, identity, actor, subject)
-            if resolved[subject] != source:
+            if resolved.get(subject) != source:
                 continue
         item = dict(record)
         if item["kind"] == "decision":
@@ -380,7 +408,7 @@ def read(conn, ledger, args, role, actor, generation, auth):
                              if sequence not in superseded and sequence in visible][:2],
                "progress": present(progress)}
     last = next(reversed(visible.values()), None)
-    count = (_message_count(conn, ledger, identity, actor, frontiers[last["sequence"]])
+    count = (_message_count(conn, ledger, identity, actor, frontiers[last["sequence"]], last["saved_at"])
              if last and len(visible) == len(records) else None)
     freshness = {"objective_present": None if objective and not current["objective"] else objective is not None,
                  "last_visible_save_at": last["saved_at"] if last else None,
@@ -390,18 +418,23 @@ def read(conn, ledger, args, role, actor, generation, auth):
                   if (before is None or seq < before) and (not args.get("decisions") or item["kind"] == "decision")]
     result = {"thread_id": identity, "current": current, "freshness": freshness,
               "events": [], "next_before": None}
-    # Leave room for the transport envelope; never split a record or return a
-    # cursor that skips it.
+    def frame_size():
+        envelope = {"type": "thread_ledger.thread.status.ok", **result}
+        if args.get("request_id") is not None:
+            envelope["request_id"] = args["request_id"]
+        return len(json.dumps(envelope).encode())
+
+    # Never split a record or return a continuation that skips it.
     for item in candidates[:PAGE_SIZE]:
         result["events"].append(item)
-        if len(json.dumps(result).encode()) > WS_MAX_SIZE - 1024:
+        result["next_before"] = item["sequence"] if len(result["events"]) < len(candidates) else None
+        if frame_size() > WS_MAX_SIZE:
             result["events"].pop()
+            if not result["events"]:
+                raise ValueError("thread_status_frame_limit")
+            result["next_before"] = result["events"][-1]["sequence"]
             break
-    if len(result["events"]) < len(candidates):
-        if not result["events"]:
-            raise ValueError("thread_status_frame_limit")
-        result["next_before"] = result["events"][-1]["sequence"]
-    if len(json.dumps(result).encode()) > WS_MAX_SIZE - 1024:
+    if frame_size() > WS_MAX_SIZE:
         raise ValueError("thread_status_frame_limit")
     authorize_read(conn, ledger, identity, role, actor, generation, auth)
     return result
@@ -419,7 +452,7 @@ def confirm(conn, ledger, identity, role, actor, generation, auth, result):
             source = record["source"]
             subject = tuple(source[field] for field in SOURCE_FIELDS)
             sources[subject] = source
-    for subject, saved in sources.items():
-        if resolve_source(conn, ledger, identity, actor, subject) != saved:
-            raise ValueError("thread_status_source_unavailable")
+    verified = _resolve_sources(conn, ledger, identity, actor, sources)
+    if any(verified.get(subject) != saved for subject, saved in sources.items()):
+        raise ValueError("thread_status_source_unavailable")
     authorize_read(conn, ledger, identity, role, actor, generation, auth)

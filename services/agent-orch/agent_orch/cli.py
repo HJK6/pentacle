@@ -2119,7 +2119,7 @@ def thread_ledger(args):
             changes = json.loads(raw)
             if not isinstance(changes, list) or not changes:
                 raise ValueError("expected a nonempty list")
-        except (OSError, ValueError, UnicodeError):
+        except (OSError, ValueError, UnicodeError, RecursionError):
             print("agent-orch thread-ledger thread update: expected a nonempty JSON array (at most 16 KiB) on stdin",
                   file=sys.stderr)
             return 2
