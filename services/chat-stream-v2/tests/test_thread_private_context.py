@@ -14,7 +14,7 @@ from test_thread_direct import OPERATOR, close_lead, direct, prepare, start_args
 import thread_organization as organization
 import thread_tags as tags
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = [pytest.mark.usefixtures("virtual_submission_clock"), pytest.mark.retired_evolution_path]
 PRIVATE_QUESTION = "Private question fixture body"
 
 

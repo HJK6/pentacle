@@ -112,12 +112,11 @@ def test_only_fresh_review_keys_require_authorization(tmp_path):
 async def public_review(h):
     from test_recurring_schedule import operator_message
     from test_thread_publish_tags import prepare_ledger
-    from test_thread_registry import configure, enable_evolution, OPERATOR
+    from test_thread_registry import configure, OPERATOR
     import thread_tags
     await h.composite.ensure_projection()
     await prepare_ledger(h)
     await configure(h)
-    await enable_evolution(h)
     h.surface.review_composite = h.composite
     from test_recurring_fd_authority import foreign, REASON
     rid = await foreign(h, parent="assistant", account="first")
@@ -298,17 +297,17 @@ def test_verified_work_link_and_no_repeat_notification(tmp_path):
     asyncio.run(go())
 
 
+@pytest.mark.retired_evolution_path
 def test_housekeeping_fixture_remains_read_only(tmp_path):
     """A proposed review consumer. Seen and protected context belong to its client."""
     from test_thread_filing import run_with_questions, seed_question
     from test_thread_lifecycle import decision
     from test_thread_organization import lanes, LANE
-    from test_thread_registry import command, configure, enable_evolution, opened, tag, OPERATOR
+    from test_thread_registry import command, configure, opened, tag, OPERATOR
     from test_assistant_owed import ROOT, reply, owed
 
     async def go(h, db):
         await configure(h)
-        await enable_evolution(h)
         await h.store.submit(lanes)
         async def answered(i):
             tid = await opened(h, "One-off " + str(i))

@@ -13,7 +13,7 @@ from test_thread_direct import (INPUT, close_lead, direct, install_fake_launcher
 from test_thread_evolution import decide
 from test_thread_registry import command, opened, timeline
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = [pytest.mark.usefixtures("virtual_submission_clock"), pytest.mark.retired_evolution_path]
 
 
 async def begin(h, monkeypatch):
@@ -46,9 +46,6 @@ def test_private_reply_blocks_cleanup_and_generic_reassignment(tmp_path, monkeyp
             await command(h, "retire", tid, caller=dict(OPERATOR, operator_principal="operator:other"),
                           request_id="retire", reason="Closed", expected_revision=before["revision"])
         assert await command(h, "show", tid) == before
-        await h.ledger.request("setting.set", {"name": "thread.evolution.writes", "value": "off"}, OPERATOR)
-        with pytest.raises(VerbError, match="thread_evolution_disabled"):
-            await direct(h, "start", start_args(request_id="another"))
         assert (await direct(h, "start", start_args()))["thread_id"] == tid
         await close_lead(h, start["lead"])
         recovered = await direct(h, "recover", dict(thread_id=tid, request_id="start-one", expected_lead=start["lead"]))

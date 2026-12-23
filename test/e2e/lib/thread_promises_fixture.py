@@ -184,7 +184,7 @@ class PromiseJourney:
         if thread_promises.enabled():
             raise ValueError("fixture requires a fresh database and disabled promise writer")
         for name, value in ((tags.KINDS, "goal,lane,management,idea,issue,general_question,thread"),
-                            (tags.EVOLUTION, "on"), (tags.LEAD_PUBLISH_MODE, "reply"),
+                            (tags.LEAD_PUBLISH_MODE, "reply"),
                             (tags.APPEND_V2, "on"), (tags.LEGACY_CUTOFF, "on"), (tags.PROTECTED_HOME, "on")):
             await self.ledger.request("setting.set", dict(name=name, value=value), OPERATOR)
         await self.composite.accept_input(dict(message="Fixture request", msg_id="promise-request",
@@ -210,7 +210,7 @@ class PromiseJourney:
                     (lane_id,stream_id,phase,title,work_state,created_at,updated_at)
                     VALUES (?,?,'execution','Synthetic work','active','2026-01-01','2026-01-01')""", (LANE, self.stream))
         await self.composite.store.submit(lane)
-        await self.ledger.request("thread.file", dict(thread_id=self.thread, home_lane=LANE, expected_filing=0), OPERATOR)
+        await self.ledger.request("thread.file", dict(thread_id=self.thread, home_lane=LANE, expected_filing=0), self.desk)
         await self.assign("promise-first")
 
     async def publish(self, kind, phase):

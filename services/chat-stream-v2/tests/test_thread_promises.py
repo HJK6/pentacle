@@ -243,8 +243,8 @@ def test_enablement_alone_cannot_start_writers(tmp_path, monkeypatch):
     run(tmp_path, body)
 
 @pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.retired_evolution_path
 def test_deferred_promise_recovers_without_rehoming(tmp_path, monkeypatch, retain):
-    from test_thread_registry import enable_evolution
     from test_thread_lifecycle import decision
     monkeypatch.setenv(SWITCH, "1")
 
@@ -252,7 +252,6 @@ def test_deferred_promise_recovers_without_rehoming(tmp_path, monkeypatch, retai
         clock = await start(h)
         first = await post(h, "check", owes="Link", owes_due="+1h")
         oid = first["owed_id"]
-        await enable_evolution(h)
         if retain:
             from test_thread_registry import OPERATOR
             from test_thread_brief import LANE, GOAL, seed_brief
@@ -430,13 +429,11 @@ def test_real_notice_ingress_and_lost_proof(tmp_path, monkeypatch, change):
     run(tmp_path, body)
 
 def test_survivor_keeps_a_single_promise_through_merge_and_undo(tmp_path, monkeypatch):
-    from test_thread_registry import enable_evolution
     from test_thread_lifecycle import decision
     monkeypatch.setenv(SWITCH, "1")
 
     async def body(h):
         clock = await start(h)
-        await enable_evolution(h)
         source = await opened(h, "Duplicate")
         first = await post(h, "plan", owes="Link", owes_due="+1h")
         with pytest.raises(ValueError, match="thread_promise_pending"):
@@ -498,9 +495,10 @@ def test_verified_desk_replacement_keeps_author_and_due_marker(tmp_path, monkeyp
         assert final["closed_owed_ids"] == [oid]
     run(tmp_path, body)
 
+@pytest.mark.retired_evolution_path
 def test_deferred_desk_assignment_shows_only_its_promises_once(tmp_path, monkeypatch):
     from test_assistant_owed import auth
-    from test_thread_registry import enable_evolution, OPERATOR
+    from test_thread_registry import OPERATOR
     from test_thread_lifecycle import decision
     from test_thread_brief import LANE, GOAL, seed_brief
     monkeypatch.setenv(SWITCH, "1")
@@ -510,7 +508,6 @@ def test_deferred_desk_assignment_shows_only_its_promises_once(tmp_path, monkeyp
         first = await post(h, "started", owes="Link", owes_due="+1h")
         oid = first["owed_id"]
         last = await post(h, "later", "Needs a build.", updates=oid, expected_revision=1, owes_due="+2h")
-        await enable_evolution(h)
         await h.store.submit(seed_brief)
         await command(h, "file", h.thread, home_lane=LANE, goal=GOAL, expected_filing=0)
         await h.ledger.request("setting.set", dict(name="thread.append.v2.enabled", value="on"), OPERATOR)

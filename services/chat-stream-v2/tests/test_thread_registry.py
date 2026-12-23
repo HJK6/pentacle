@@ -20,10 +20,6 @@ async def configure(h, kinds=ENABLED):
     await h.ledger.request("setting.set", {"name": tags.KINDS, "value": kinds}, OPERATOR)
 
 
-async def enable_evolution(h):
-    await h.ledger.request("setting.set", {"name": tags.EVOLUTION, "value": "on"}, OPERATOR)
-
-
 async def command(h, action, identity=None, *, caller=OPERATOR, **args):
     if identity:
         args["thread_id"] = identity

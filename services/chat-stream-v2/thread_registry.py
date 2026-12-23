@@ -37,8 +37,14 @@ def initialize(conn):
     thread_home.initialize(conn)
 
 
+def evolution_writes():
+    # thread.evolution.writes is retired at off. General filing and private direct starts and
+    # relaunches were reachable only with it on and stay refused until they are deleted.
+    return False
+
+
 def require_evolution(conn):
-    if tags.setting(conn, tags.EVOLUTION) != "on":
+    if not evolution_writes():
         raise ValueError("thread_evolution_disabled")
 
 

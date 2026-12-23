@@ -198,7 +198,6 @@ def test_owner_and_members_survive_completion_and_restart(tmp_path):
 
     from store import Store
     from test_thread_lifecycle import decision
-    from test_thread_registry import enable_evolution
 
     saved = {}
 
@@ -206,7 +205,6 @@ def test_owner_and_members_survive_completion_and_restart(tmp_path):
         env = Env(h.store, h.composite, h.generation)
         h.store.lane_presence_reader = lambda: []
         await configure(h)
-        await enable_evolution(h)
         thread = await opened(h, "Accountable destination")
         source = await opened(h, "Unrelated source")
         unrelated = await opened(h, "Unrelated destination")

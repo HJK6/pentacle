@@ -8,7 +8,7 @@ from store import Store
 from store_lifecycle_authority import front_desk_spec
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, SENDER, _run
 from test_thread_answer import ANSWER, answer, bind, save, seat
-from test_thread_registry import configure, enable_evolution
+from test_thread_registry import configure
 from thread_tags import FILING
 from test_thread_overlap import restart
 from test_thread_record import enable, opened, rpc
@@ -26,7 +26,6 @@ async def mapped(h):
     h.composite.thread_ledger = h.ledger = h.server.thread_ledger
     await h.ledger.initialize()
     await configure(h)
-    await enable_evolution(h)
     await rpc(h, "setting.set", name=FILING, value="on")
     await enable(h)
     for stream in (SEAT_B, SENDER):

@@ -145,6 +145,7 @@ def test_design_question_and_answer_on_separate_pages(tmp_path, monkeypatch):
     _run(tmp_path, body, front_desk=True)
 
 
+@pytest.mark.retired_evolution_path
 def test_filing_occurrence_retains_its_own_goal(tmp_path, monkeypatch):
     async def body(h):
         await prepare(h)
@@ -363,6 +364,7 @@ def test_no_budget_preserves_base(tmp_path, monkeypatch, boundary):
     _run(tmp_path, body, front_desk=True)
 
 
+@pytest.mark.retired_evolution_path
 def test_private_sources_ordinary_target_and_home_ownership(tmp_path, monkeypatch):
     async def body(h):
         await prepare(h)
@@ -472,6 +474,7 @@ def test_undo_reassigned_review_cannot_annotate_old_occurrence(tmp_path, monkeyp
     _run(tmp_path, body, front_desk=True)
 
 
+@pytest.mark.retired_evolution_path
 def test_noncanonical_lane_cannot_prove_goal_link(tmp_path):
     from store_work_lanes import work_lane_rows_conn
 

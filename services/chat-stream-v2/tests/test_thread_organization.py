@@ -5,7 +5,7 @@ from test_assistant_owed import ASSISTANT, ROOT, auth, owed, reply
 from test_thread_brief import GOAL, LANE, OPERATOR, seed_brief
 from test_thread_filing import run_with_questions, seed_question
 from test_thread_publish_tags import run
-from test_thread_registry import command, configure, enable_evolution, opened, tag, timeline
+from test_thread_registry import command, configure, opened, tag, timeline
 
 SECOND = "wl-secondary"
 
@@ -20,10 +20,10 @@ def lanes(conn):
             VALUES (?,?,'execution','Secondary','active','2026-01-01','2026-01-01')""", (SECOND, ASSISTANT))
 
 
+@pytest.mark.retired_evolution_path
 def test_lane_filing_replay_override_and_history(tmp_path):
     async def body(h):
         await configure(h)
-        await enable_evolution(h)
         await h.store.submit(lanes)
         tid = await opened(h, "Composer")
         initial = await command(h, "show", tid, include_context=True)
@@ -55,7 +55,6 @@ def test_lane_filing_replay_override_and_history(tmp_path):
 def test_cleanup_read_only_and_resolved_duplicate_disappears(tmp_path):
     async def body(h):
         await configure(h)
-        await enable_evolution(h)
         first = await opened(h, "Composer  melody")
         second = await opened(h, "composer melody")
         await opened(h, "Other")
@@ -76,7 +75,6 @@ def test_cleanup_read_only_and_resolved_duplicate_disappears(tmp_path):
 def test_question_links_survive_rebuild_and_waiting_is_not_unread(tmp_path):
     async def body(h, db):
         await configure(h)
-        await enable_evolution(h)
         tid = await opened(h, "Clarification")
         await h.route("message-one")
         await tag(h, "message-one", tid)
@@ -107,7 +105,6 @@ def test_question_links_survive_rebuild_and_waiting_is_not_unread(tmp_path):
 def test_review_requires_final_reply_and_no_outstanding_promise(tmp_path):
     async def body(h):
         await configure(h)
-        await enable_evolution(h)
         tid = await opened(h, "Result")
         route = await h.route("request-a")
         await tag(h, "request-a", tid)
@@ -212,9 +209,11 @@ def test_desk_initial_filing_requires_open_ordinary_sources(tmp_path):
     run(tmp_path, body)
 
 
-def test_initial_filing_retry_cannot_acknowledge_a_later_revision(tmp_path):
+@pytest.mark.retired_evolution_path
+def test_initial_filing_retry_cannot_acknowledge_a_later_revision(tmp_path, monkeypatch):
     from sessions import VerbError
     from test_thread_record import rpc
+    import thread_registry
 
     async def body(h):
         await configure(h)
@@ -224,7 +223,6 @@ def test_initial_filing_retry_cannot_acknowledge_a_later_revision(tmp_path):
         await rpc(h, "setting.set", name="thread.append.v2.enabled", value="on")
         initial = dict(thread_id=tid, home_lane=LANE, expected_filing=0)
         filed = await rpc(h, "thread.file", desk, **initial)
-        await enable_evolution(h)
         moved = await rpc(h, "thread.file", desk, thread_id=tid, home_lane=SECOND,
                           expected_filing=filed["sequence"])
 
@@ -236,7 +234,7 @@ def test_initial_filing_retry_cannot_acknowledge_a_later_revision(tmp_path):
         assert await h.store.submit(history) == sequences
         retry = initial | dict(home_lane=SECOND)
         assert await rpc(h, "thread.file", desk, **retry) == moved
-        await rpc(h, "setting.set", name="thread.evolution.writes", value="off")
+        monkeypatch.setattr(thread_registry, "evolution_writes", lambda: False)
         with pytest.raises(VerbError, match="thread_filing_stale"):
             await rpc(h, "thread.file", desk, **retry)
         assert await h.store.submit(history) == sequences
@@ -299,7 +297,6 @@ def test_desk_chat_registration_refuses_mismatch_and_rolls_back_lane(tmp_path):
         with pytest.raises(VerbError, match="thread_filing_invalid"):
             await rpc(h, "thread.file", desk, register_chat=binding(agent),
                       **(request | {"home_lane": "wl-missing"}))
-        await enable_evolution(h)
         with pytest.raises(VerbError, match="thread_evolution_disabled"):
             await rpc(h, "thread.file", OPERATOR, register_chat=binding(agent), **request)
         with pytest.raises(VerbError, match="thread_ledger_unauthorized"):

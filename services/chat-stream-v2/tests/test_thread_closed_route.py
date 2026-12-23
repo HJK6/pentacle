@@ -169,3 +169,30 @@ def test_admission_interruption_rolls_back_lifecycle(tmp_path, monkeypatch, rout
                 assert (await writer.rpc(APPEND, **args))["state"] == "saved"
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_message_reopens_finished_thread_with_evolution_retired(tmp_path, monkeypatch):
+    from test_thread_record import rpc
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await prepare(h)
+        source = await opened(h)
+        await rpc(h, "thread.finish", thread_id=source)
+        async with clients(h, tmp_path) as ((_, desktop), _):
+            async with operator(h, desktop) as writer:
+                async def selected():
+                    return await writer.rpc("thread_ledger.thread.show", thread_id=source,
+                                            include_context=True, append_protocol="composite_v2")
+                assert "closed_protocol" not in await selected()
+                await enable(h)
+                current = await selected()
+                assert current.get("closed_protocol") == "composite_v2", current
+                decision = dict(route="reopen", expected_revision=current["revision"])
+                saved = await writer.rpc(APPEND, thread_id=source, input=BODY, request_id=KEY, closed_decision=decision)
+                assert saved.get("destination_thread_id") == source, saved
+                assert (await show(h, source))["state"] == "open"
+                assert (await rpc(h, "setting.get", name="thread.evolution.writes"))["retired"] is True
+
+    _run(tmp_path, journey, front_desk=True)

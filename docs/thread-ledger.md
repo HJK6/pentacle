@@ -406,8 +406,8 @@ redirect a missing or merged selection to a different conversation.
 
 ### Closed messages in V2
 
-With V2 writes and lifecycle changes enabled, a contextual public
-`thread.show` that opted into `composite_v2` can return
+With V2 writes enabled, a contextual public `thread.show` of a finished,
+unmerged thread that opted into `composite_v2` returns
 `closed_protocol: "composite_v2"` and the source revision. Keep the
 draft on the originating device. A refusal alone grants no routing
 permission. Refresh the source before presenting the choices.
@@ -512,10 +512,11 @@ Do not rekey the request, clear a pending draft or delete lock files.
 ### Start a private conversation
 
 These authenticated daemon operations use the prefix `thread_ledger.thread.`.
-They require the `thread` tag kind. The operator controls
-`thread.evolution.writes`, which defaults to `off`. Enabling it admits new
-private starts, filing and versioned cleanup. Keep it off during rollout
-until clients support recovery and cleanup.
+They require the `thread` tag kind. `thread.evolution.writes` is retired
+at `off`: it reads as `off` marked retired and refuses `on` with
+`thread_setting_retired`. New private starts and lead relaunches are
+refused with `thread_evolution_disabled`. Existing private threads stay
+readable. The steps below describe the remaining code.
 
 1. On confirmation, save the draft with its unique request ID in the
    original operator's private storage. Send `direct.start` with
@@ -563,8 +564,7 @@ and the current revision. Use `file` with `thread_id`, `expected_filing`
 `linked_lanes` and `goal`. The home lane supplies the color. A null home
 clears filing. An operator override prevents later automatic changes.
 
-With `thread.evolution.writes` off and `thread.append.v2.enabled` on,
-the current desk or the exact current active lead may assign, move or clear
+With `thread.append.v2.enabled` on, the current desk or the exact current active lead may assign, move or clear
 the home lane of an open ordinary thread. Read the current filing first:
 
 ```sh
@@ -583,8 +583,9 @@ The narrow mode excludes protected Home, private/direct or ambiguous
 sources, merged and non-open threads, operator overrides, linked lane or
 goal filings, and unauthenticated or former leads. It accepts a proved
 ordinary Plus Chat without extending that Chat's send or append authority.
-Existing unmarked requests retain their initial-desk-placement and legacy
-evolution rules, including exact initial-placement retry and registration.
+Unmarked requests allow only the desk's initial placement, including exact
+retry and registration. Other filing, linked lanes and goals are refused
+with `thread_evolution_disabled`.
 
 To open an existing visible Chat from an ordinary thread on request, the
 current desk opens the thread and assigns the existing seat with
@@ -610,7 +611,7 @@ the asking lead. The original operator can see the native input reference
 on the corresponding question in `direct.show`. The survivor includes
 linked question history until the merge is undone.
 
-With evolution off and V2 append enabled, the current desk can record
+With V2 append enabled, the current desk can record
 an operator decision on a previously filed ordinary thread through
 `thread.finish`, `thread.park` or `thread.reopen`. Supply the original
 `thread_id`, a fresh `expected_revision`, a stable `request_id`, a
@@ -629,7 +630,8 @@ agent-orch thread-ledger thread finish THREAD --request-id KEY \
   --ruling-message-id INPUT_ID
 ```
 
-Use `thread park` with the same flags and `--due-at UTC_TIME` to park.
+Use `thread park` with the same flags and `--due-at UTC_TIME` to park, or
+`thread reopen` with the same flags to reopen.
 
 This path refuses protected, private and unfiled destinations, pending
 replies and active questions. It does not modify promises. Reconcile the
@@ -638,7 +640,7 @@ promises opened on publications. Finishing or parking releases the
 lead. Reopening restores the thread, without restoring that assignment.
 No other lifecycle or filing permission changes.
 
-For cleanup with evolution enabled, send `thread_id`, `expected_revision`, a unique `request_id`
+For versioned cleanup without a ruling message, send `thread_id`, `expected_revision`, a unique `request_id`
 and a reason. Read again if activity has changed the revision. The
 operator can decide directly. For an ordinary thread the bound desk can
 use `proposal` with the full action name (such as `thread.retire`) and
@@ -676,10 +678,8 @@ that would lose its lead blocks cleanup.
 - `review` lists possible duplicates, settled exchanges, overdue promises
   and due returns. Reading it neither changes state nor schedules work.
 
-To pause new starts and cleanup, set `thread.evolution.writes` to `off`
-and leave the tag kind enabled. Existing histories, outstanding reply
-recovery and scheduled returns remain available. Untouched legacy threads
-retain their original commands when the switch is off.
+These decisions need no setting. Untouched legacy threads retain their
+original commands.
 
 ### Start a new idea with a planner
 

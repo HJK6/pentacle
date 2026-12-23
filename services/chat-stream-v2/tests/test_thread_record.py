@@ -204,6 +204,7 @@ def test_pending_pages_are_independent_of_history_and_terminal_rows(tmp_path, mo
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.retired_evolution_path
 def test_legacy_routes_cannot_consume_a_saved_request(tmp_path, monkeypatch):
     from test_thread_direct import install_fake_launcher, start_args
 
@@ -345,6 +346,7 @@ def test_public_v1_history_audience(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.retired_evolution_path
 def test_private_thread_is_never_a_public_source(tmp_path, monkeypatch):
     from test_thread_direct import install_fake_launcher, start_args
 

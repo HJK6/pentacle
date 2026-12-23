@@ -163,12 +163,11 @@ def test_proactive_updates_use_one_public_thread_and_keep_original_receipts(tmp_
 def test_fresh_proactive_post_rechecks_destination_at_commit(tmp_path, monkeypatch, change):
     from test_assistant_owed import ROOT, auth, note
     from test_thread_lifecycle import decision
-    from test_thread_registry import OPERATOR, command, configure, enable_evolution, run
+    from test_thread_registry import OPERATOR, command, configure, run
     from test_thread_wake import FUTURE
 
     async def body(h):
         await configure(h)
-        await enable_evolution(h)
         await h.route("reference")
         for setting in (CUTOFF, "thread.append.v2.enabled"):
             await h.ledger.request("setting.set", {"name": setting, "value": "on"}, OPERATOR)
