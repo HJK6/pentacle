@@ -386,6 +386,7 @@ class SendPlan:
     queued_proof: bool = False
     qa_commission: dict[str, Any] | None = None
     receiver: PublicReceiver | None = None
+    chat_paste_possible: bool = False
 
 
 @dataclass
@@ -2439,6 +2440,7 @@ class Comms:
                 await plan.receiver.arm()
             if chat := plan.meta.get("_registered_chat"):
                 self.store.registered_chat.check_operator(self, plan.message["_auth_context"], chat)
+                plan.chat_paste_possible = True
 
         # load-buffer can yield after the account guard. Recheck just before paste-buffer.
         staged = {"before_body": before_body} if plan.receiver is not None or plan.meta.get("_registered_chat") else {}
@@ -2628,10 +2630,13 @@ class Comms:
         return result
 
     async def _send_failure(self, plan, request_id, receipt_id, exc):
-        """Use the committed arm for public sends, including cancellation during staging."""
-        phase = "body_maybe_pasted"
+        """Only a refusal before possible input can safely offer Retry."""
+        chat = plan.meta.get("_registered_chat")
+        phase = "not_started" if chat and not plan.chat_paste_possible else "body_maybe_pasted"
         if isinstance(exc, VerbError):
             phase = str(exc.extra.get("phase") or phase)
+        if chat and plan.chat_paste_possible and phase == "not_started":
+            phase = "body_maybe_pasted"
         if plan.message.get("_thread_public_delivery") is not None:
             # Receipt metadata may be missing or describe a later operation.
             # Only this attempt's durable arm determines whether input was possible.
@@ -2653,7 +2658,7 @@ class Comms:
             return await self._send_result(
                 plan, request_id=request_id, receipt_id=receipt_id,
                 state="not_landed", delivery="not_landed", submission_confirmed=False,
-                reason=reason,
+                reason=reason, phase=phase if chat else None,
             )
         return await self._send_result(
             plan, request_id=request_id, receipt_id=receipt_id,
