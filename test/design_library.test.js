@@ -1234,3 +1234,255 @@ test('plain publish cannot reselect a retained compact revision missing its stor
   assert.equal(repeat.reused, true);
   assert.equal(repeat.revision_id, result.revision_id);
 });
+
+const compactStorage = ['--storage', 'shared-data.v1'];
+
+test('compact publish stores one copy of each shared font and image across offline pages', async t => {
+  const x = lab(t);
+  const font = 'A'.repeat(32768), image = 'B'.repeat(8192), unique = 'C'.repeat(8192);
+  const shared = '<style>@font-face{font-family:Example;src:url(data:font/ttf;base64,' + font + ')}</style>' +
+    '<img src="data:image/png;base64,' + image + '">';
+  fixture.pages(x.drop, threeBoards({
+    a: fixture.page('Café ' + shared + shared),
+    b: fixture.page('東京 ' + shared + '<img src="data:image/png;base64,' + unique + '">'),
+    c: fixture.page('Plain'),
+  }));
+  const { dir, manifest } = x.revision((await x.publish(...compactStorage)).revision_id);
+  const stored = manifest.files.filter(f => f.path.startsWith('prepared/'));
+  const bytes = stored.map(f => fs.readFileSync(path.join(dir, f.path), 'latin1'));
+  for (const payload of [font, image, unique]) {
+    assert.equal(bytes.reduce((n, text) => n + text.split(payload).length - 1, 0), 1, 'one prepared copy');
+  }
+  assert.ok(stored.reduce((n, f) => n + f.size, fs.statSync(path.join(dir, 'manifest.json')).size) < 3 * (font.length + image.length));
+});
+
+test('first compact publish changes only storage, then reuses by format and restores a plain recording', async t => {
+  const x = lab(t);
+  const image = '<img src="data:image/png;base64,' + 'F'.repeat(8192) + '">';
+  fixture.pages(x.drop, threeBoards({ a: fixture.page('Café ' + image), b: fixture.page('東京 ' + image), c: fixture.page('Plain') }));
+  const source = L.inventory(x.drop);
+  const plain = x.revision((await x.publish()).revision_id), dates = x.dates();
+  const result = await x.publish(...compactStorage);
+  assert.deepEqual(result.counts, { captured: 0, reused: 3 });
+  assert.deepEqual(result.thumbnails, { made: 0, reused: 3 });
+  assert.deepEqual(x.fake.captured, ['a', 'b', 'c']);
+  assert.deepEqual(x.dates(), dates);
+  const { dir, manifest: m } = x.revision(result.revision_id);
+  assert.equal(m.schema, 'design-library.v2');
+  assert.deepEqual(m.profile, { ...plain.manifest.profile, storage: 'shared-data.v1' });
+  assert.notEqual(m.input_id, plain.manifest.input_id);
+  assert.deepEqual(m.design_changes, plain.manifest.design_changes);
+  assert.deepEqual(Object.keys(m.documents), ['prepared/a.html', 'prepared/b.html']);
+  const media = manifest => manifest.files.filter(f => !f.path.startsWith('prepared/'));
+  assert.deepEqual(media(m), media(plain.manifest));
+  const originals = plain.manifest.views.map(v => fs.readFileSync(path.join(plain.dir, v.prepared)));
+  const documents = require('../lib/design_documents.cjs');
+  for (const [i, view] of m.views.entries()) {
+    const full = L.sha256(originals[i]);
+    assert.equal(documents.digests(m).get(view.prepared), full);
+    assert.notEqual(view.prepared_content_sha256, full);
+    assert.equal(view.prepared_content_sha256, plain.manifest.views[i].prepared_content_sha256);
+    assert.equal(view.generated.capture_key, plain.manifest.views[i].generated.capture_key);
+    assert.equal(view.generated.reused_from, plain.manifest.revision_id);
+    assert.deepEqual(documents.readDocument(m, view.prepared, file => fs.readFileSync(path.join(dir, file))), originals[i]);
+  }
+  const again = await x.publish(...compactStorage);
+  assert.equal(again.reused, true);
+  assert.equal(again.revision_id, m.revision_id);
+
+  const seen = [];
+  const { capture } = x.fake.hooks;
+  x.fake.hooks.capture = args => { seen.push(Buffer.from(args.html)); return capture(args); };
+  const copy = await x.cli('record', '--revision', m.revision_id, '--out', path.join(x.root, 'recording'));
+  assert.deepEqual(seen, originals);
+  const derivative = L.verifyRevision(copy.dir, copy.revision_id);
+  assert.equal(derivative.schema, 'design-library.v1');
+  assert.equal(derivative.profile.storage, undefined);
+  assert.equal(derivative.input_id, plain.manifest.input_id);
+  assert.equal(fs.existsSync(path.join(copy.dir, 'prepared/shared')), false);
+  const out = path.join(x.root, 'export');
+  const exported = await x.cli('export', '--out', out);
+  assert.equal(exported.revision_id, m.revision_id);
+  assert.deepEqual(L.inventory(path.join(out, 'payload')), m.provenance.files);
+  assert.deepEqual(L.inventory(x.drop), source);
+  assert.deepEqual(x.revision(m.revision_id).manifest, m);
+  const reverted = await x.publish();
+  assert.equal(reverted.reused, true);
+  assert.equal(reverted.revision_id, plain.manifest.revision_id);
+  assert.equal(x.reader().selected('example').manifest.revision_id, reverted.revision_id);
+  assert.equal((await x.publish(...compactStorage)).revision_id, m.revision_id);
+});
+
+test('compact storage leaves small and unique data inline, even when another project contains the same bytes', async t => {
+  const x = lab(t), other = path.join(x.root, 'other');
+  const small = '<img src="data:image/gif;base64,' + 'A'.repeat(4092) + '">';
+  const unique = '<img src="data:image/png;base64,' + 'B'.repeat(4096) + '">';
+  const views = { a: fixture.page(small + unique), b: fixture.page(small) };
+  fixture.pages(x.drop, { views });
+  fixture.pages(other, { id: 'other', views });
+  await assert.rejects(x.publish('--storage', 'unknown'), /storage/);
+  await x.publishDrop(other, ...compactStorage);
+  const first = await x.publish(...compactStorage);
+  const { dir, manifest } = x.revision(first.revision_id);
+  assert.equal(manifest.schema, 'design-library.v1');
+  assert.equal(manifest.documents, undefined);
+  assert.equal(manifest.profile.storage, 'shared-data.v1');
+  assert.equal(manifest.files.some(f => f.path.endsWith('.b64')), false);
+  const html = fs.readFileSync(path.join(dir, manifest.views[0].prepared), 'utf8');
+  assert.ok(html.includes(small) && html.includes(unique));
+  assert.deepEqual(first.counts, { captured: 2, reused: 0 });
+  const again = await x.publish(...compactStorage);
+  assert.equal(again.reused, true);
+  assert.equal(again.revision_id, first.revision_id);
+  assert.notEqual((await x.publish()).revision_id, first.revision_id);
+});
+
+test('a storage marker on a plain revision cannot bypass factoring repeated payloads', async t => {
+  const x = lab(t);
+  const image = '<img src="data:image/png;base64,' + 'Q'.repeat(4096) + '">';
+  fixture.pages(x.drop, { views: { a: fixture.page(image + image) } });
+  const { dir, manifest } = x.revision((await x.publish()).revision_id);
+  // Simulate a writer that set the input profile but skipped compaction.
+  manifest.profile.storage = 'shared-data.v1';
+  manifest.input_id = L.inputIdentity(manifest.provenance, manifest.profile);
+  const generated = manifest.views[0].generated;
+  generated.input_id = manifest.input_id;
+  generated.preparation_hash = L.sha256(L.canonical(L.profileIdentity(manifest.profile)));
+  generated.revision_id = manifest.revision_id = L.revisionIdentity(manifest);
+  const marked = path.join(x.root, 'marked');
+  fs.cpSync(dir, marked, { recursive: true });
+  L.atomicJson(path.join(marked, 'manifest.json'), manifest);
+  L.publishRevision({ dir: marked, library: x.library });
+  const result = await x.publish(...compactStorage);
+  const current = x.revision(result.revision_id).manifest;
+  assert.equal(current.input_id, manifest.input_id);
+  assert.equal(current.schema, 'design-library.v2');
+  assert.equal(current.documents['prepared/a.html'].parts.length, 2);
+  assert.deepEqual(result.counts, { captured: 0, reused: 1 });
+});
+
+test('partial sync recovers automatically in both directions and manual rollback requires an intact plain target', async t => {
+  const x = lab(t);
+  fixture.pages(x.drop, { views: { a: fixture.page('Plain') } });
+  const plain = x.revision((await x.publish()).revision_id);
+  const image = '<img src="data:image/png;base64,' + 'Z'.repeat(8192) + '">';
+  await x.write('a.html', fixture.page('Compact ' + image + image));
+  const compact = x.revision((await x.publish(...compactStorage)).revision_id);
+  const component = compact.manifest.files.find(f => f.path.endsWith('.b64'));
+  const shared = path.join(compact.dir, component.path), page = path.join(plain.dir, plain.manifest.views[0].prepared);
+  const pending = path.join(x.root, 'in-flight');
+  const { createLiveLibrary } = require('../lib/design_live_library.cjs');
+  const live = createLiveLibrary(x.library, { watchFiles: false, pollMs: 60000 });
+  t.after(() => live.close());
+  async function expectSelection(record, sync) {
+    await live.poll();
+    await live.sweep();
+    await live.idle();
+    const project = JSON.parse((await live.listing()).body).projects[0];
+    assert.equal(project.sync, sync);
+    assert.equal(project.revision_id, record.manifest.revision_id);
+  }
+  await live.ready;
+  await expectSelection(compact, 'verified');
+  fs.renameSync(shared, pending);
+  await expectSelection(plain, 'pending');
+  assert.equal(live.record('example', compact.manifest.revision_id), null);
+  fs.renameSync(pending, shared);
+  await expectSelection(compact, 'verified');
+  const rollback = () => x.cli('rollback', '--revision', plain.manifest.revision_id);
+  fs.renameSync(page, pending);
+  await assert.rejects(rollback(), /ENOENT/);
+  assert.equal(x.reader().selected('example').manifest.revision_id, compact.manifest.revision_id);
+  fs.renameSync(pending, page);
+  await rollback();
+  await expectSelection(plain, 'verified');
+  fs.renameSync(page, pending);
+  await expectSelection(compact, 'pending');
+  fs.renameSync(pending, page);
+  await expectSelection(plain, 'verified');
+  assert.ok(live.record('example', compact.manifest.revision_id));
+});
+
+// What a revision holding a blank screen or a failed flow is refused with, once
+// it is the only retained match and selected, as an earlier publisher left it.
+async function incompleteRefusals(t, storage, alter) {
+  const x = lab(t);
+  const image = '<img src="data:image/png;base64,' + 'R'.repeat(8192) + '">';
+  fixture.pages(x.drop, threeBoards({ a: fixture.page('A ' + image), b: fixture.page('B'), c: fixture.page('C ' + image) }));
+  const published = x.revision((await x.publish(...storage)).revision_id), dir = path.join(x.root, 'altered');
+  fs.cpSync(published.dir, dir, { recursive: true });
+  const manifest = L.readJson(path.join(dir, 'manifest.json'));
+  alter(manifest, dir);
+  delete manifest.revision_id; L.atomicJson(path.join(dir, 'manifest.json'), manifest);
+  const altered = L.finalize(dir), revisions = path.join(x.library, 'projects/example/revisions');
+  assert.equal(altered.schema, storage.length ? 'design-library.v2' : 'design-library.v1');
+  fs.cpSync(dir, path.join(revisions, altered.revision_id), { recursive: true });
+  L.atomicJson(path.join(x.library, 'projects/example/current.json'), { schema: 'design-current.v1', project_id: 'example', revision_id: altered.revision_id });
+  fs.rmSync(path.join(revisions, published.manifest.revision_id), { recursive: true });
+  assert.equal(x.reader().selected('example').sync, 'verified');
+  const refused = async action => { try { await action(); } catch (error) { return error.message; } assert.fail('not refused'); };
+  const other = path.join(x.root, 'other-library');
+  const result = {
+    publish: await refused(() => x.publish(...storage)),
+    rollback: await refused(() => x.cli('rollback', '--revision', altered.revision_id)),
+    install: await refused(() => L.publishRevision({ dir, library: other })),
+  };
+  assert.equal(fs.existsSync(other), false);
+  assert.deepEqual(x.revisions(), [altered.revision_id]);
+  return result;
+}
+
+test('a compact revision with a blank screen or a failed flow gets the refusals of a plain one', async t => {
+  const blank = (manifest, dir) => {
+    const view = manifest.views.find(v => v.id === 'b');
+    for (const rel of [view.prepared, view.thumbnail.path, ...view.screenshots.map(shot => shot.path)]) fs.rmSync(path.join(dir, rel));
+    for (const key of ['prepared', 'prepared_content_sha256', 'generated', 'thumbnail', 'screenshots']) delete view[key];
+    view.compatibility = { status: 'incomplete', reason: 'it never loaded', fallback: null };
+  };
+  const failedFlow = manifest => {
+    manifest.flows.push({ id: 'tour', title: 'Tour', entry: 'a.html', view_ids: ['a'], viewport: { width: 800, height: 600 }, steps: [{ action: 'assert', name: 'Heading', selector: 'h1' }], compatibility: { status: 'incomplete', reason: 'it never recorded' } });
+  };
+  for (const [alter, reason] of [[blank, 'view b is incomplete: it never loaded'], [failedFlow, 'flow tour is incomplete: it never recorded']]) {
+    const plain = await incompleteRefusals(t, [], alter), compact = await incompleteRefusals(t, compactStorage, alter);
+    assert.deepEqual(plain, { publish: reason, rollback: reason, install: reason });
+    assert.deepEqual(compact, plain);
+  }
+});
+
+test('reselecting a retained compact revision checks the complete changed screen before selection', async t => {
+  const x = lab(t), oldDrop = path.join(x.root, 'old-drop'), checked = [];
+  const image = '<img src="data:image/png;base64,' + 'P'.repeat(8192) + '">';
+  fixture.pages(x.drop, threeBoards({ a: fixture.page('A ' + image), b: fixture.page('B ' + image) }));
+  fs.cpSync(x.drop, oldDrop, { recursive: true });
+  const old = x.revision((await x.publish(...compactStorage)).revision_id);
+  assert.equal(old.manifest.schema, 'design-library.v2');
+  const rel = old.manifest.views[0].prepared;
+  const full = require('../lib/design_documents.cjs').readDocument(old.manifest, rel, file => fs.readFileSync(path.join(old.dir, file))).toString('utf8');
+  assert.ok(full.includes(image) && !fs.readFileSync(path.join(old.dir, rel), 'utf8').includes(image));
+  await x.write('a.html', fixture.page('Changed'));
+  const current = await x.publish(...compactStorage);
+  x.fake.hooks.checkParity = async screens => { checked.push(...screens.map(s => [s.id, s.html])); };
+  assert.equal((await x.publishDrop(oldDrop, ...compactStorage)).revision_id, old.manifest.revision_id);
+  assert.notEqual(current.revision_id, old.manifest.revision_id);
+  assert.deepEqual(checked, [['a', full]]);
+});
+
+test('a compact publish whose screen or flow fails is refused like a plain one and keeps the selection', async t => {
+  const image = '<img src="data:image/png;base64,' + 'U'.repeat(8192) + '">';
+  const refusal = async (storage, fault) => {
+    const x = lab(t); fixture.pages(x.drop, twoScreens({ a: fixture.page('A ' + image), b: fixture.page('B ' + image) }));
+    const first = await x.publish(...storage);
+    await x.write('a.html', fixture.page('Changed ' + image));
+    fault(x);
+    const error = await x.publish(...storage).then(() => null, caught => caught.message);
+    assert.equal(selectedId(x), first.revision_id);
+    assert.deepEqual(x.revisions(), [first.revision_id]);
+    return error;
+  };
+  const screen = x => { x.fake.hooks.capture = async () => { throw new Error('screenshot failed here'); }; };
+  const flow = x => { x.edit(d => { d.flows = [{ id: 'tour', title: 'Tour', entry: 'b.html', view_ids: ['b'], viewport: { width: 801, height: 600 }, steps: [{ action: 'assert', name: 'Heading', selector: 'h1' }] }]; }); };
+  for (const [fault, reason] of [[screen, 'view a is incomplete: screenshot failed here'], [flow, 'tour: H.264 viewport dimensions must be even']]) {
+    assert.equal(await refusal([], fault), reason);
+    assert.equal(await refusal(compactStorage, fault), reason);
+  }
+});
