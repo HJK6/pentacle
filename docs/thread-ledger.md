@@ -1248,16 +1248,51 @@ access or complete proof omit the optional metadata. Questions and answers
 can be on separate pages.
 
 For the primary assistant history, an unscoped registered operator can opt
-into `include_thread_origins: true` on `request_stream_events`. The
-server may add `raw.thread_origin` with `direction: "for"` or `"from"`
-and the exact ordinary `thread_id`. A For label requires the original
-landed operator route and one active thread classification. A From label
-requires a recorded lead publication with matching destination and writer
-proof. Recheck the destination's current registry and audience on each
-page. The existing `raw.thread` remains historical metadata. Protected
-Home handoffs, manual mirrors and ordinary assistant speech have no
-inferred direction. Both additions are read-only, optional, and omitted if
-the original page's byte budget or proof cannot support them.
+into `include_thread_origins: true` on `request_stream_events`. The optional
+`raw.thread_origin` belongs to the exact stream, message ID and daemon event
+sequence. A user input has `direction: "for"` and ordered distinct accessible
+ordinary `thread_ids`. The legacy `thread_id` scalar is present only for a
+genuine sole destination (legacy ordinary single origins may contain just that
+scalar). A publication with `direction: "from"` has one `thread_id`. An exact,
+visible, sole matching parent may additionally include `parent` with
+`stream_id`, `message_id`, `daemon_seq` and `preview`, normalized to one line
+and limited to 160 Unicode codepoints including an ellipsis. Multiple or
+mismatched parents and posts without a matching parent omit the quote.
+
+The original landed operator route, stored event, admission receipt and live
+ordinary classification prove ordinary input origins. Ordinary lead publications
+require the immutable publication and writer proof. The current registry and
+ordinary audience are checked again before returning visible origins. The
+existing `raw.thread` remains historical metadata. The page's byte budget and
+unavailable proof can omit the optional origin without changing the history.
+
+Home labels are explicit associations with the original landed Home event.
+Only the exact live front desk can supply `about_thread_ids` on an existing
+`assistant classify --inputs-json` member or `--about-thread-id` on an
+`assistant publish` Home publication. Inputs accept an ordered distinct array,
+publications accept one ordinary ID. Home's existing sole thread tag, delivery,
+classification pass and reply obligations continue to use their existing
+contracts. Association values participate in request idempotency. Pre-launch
+Home history stays plain and an omitted association never implies a label.
+
+The desk can read the exact saved input or `publication:KEY` including after
+final using `agent-orch assistant pending-replies --composite-stream-id STREAM
+--about-message-id MESSAGE`. It returns `about_thread_ids` and the independent link
+`revision` even when the list is empty. Use `assistant classify --correct-about
+--composite-stream-id STREAM --request-id KEY --expected-revision REVISION
+--inputs-json '{"MESSAGE":{"about_thread_ids":["THREAD"]}}'` to replace one
+link, with an empty array to clear it. No dispatch ID is needed for this mode.
+A stale revision or changed retry payload is refused. A replay returns its
+original receipt without reapplying the association.
+
+The authorized primary operator receives metadata-free
+`assistant.thread_origins.changed` with `stream_id` after a committed
+classification or correction, an explicit publication or a relevant ledger
+change. A publication also arrives through the existing `chat.event`. Clients
+invalidate loaded origins on these signals, access/inventory change and
+reconnect. Re-read exact loaded history windows using the existing exclusive
+`before_daemon_seq` and limit. A fresh accepted event replaces its optional
+origin entirely, including omission after clearance or access loss.
 
 ### Availability
 

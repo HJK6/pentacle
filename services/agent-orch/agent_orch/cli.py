@@ -2222,10 +2222,27 @@ def assistant_publish(args: argparse.Namespace) -> int:
         payload["tags"] = args.tags
     if getattr(args, "none_reason", None) is not None:
         payload["none_reason"] = args.none_reason
+    if getattr(args, "about_thread_id", None) is not None:
+        payload["about_thread_id"] = args.about_thread_id
     return _assistant_call(args, payload)
 
 
 def assistant_classify(args: argparse.Namespace) -> int:
+    revision = getattr(args, "expected_revision", None)
+    about = getattr(args, "correct_about", False)
+    if about:
+        if not args.composite_stream_id or revision is None or revision < 0:
+            print("agent-orch assistant classify: --correct-about requires --composite-stream-id and --expected-revision",
+                  file=sys.stderr)
+            return 2
+    else:
+        if not args.dispatch_id:
+            print("agent-orch assistant classify: --dispatch-id is required", file=sys.stderr)
+            return 2
+        if args.correct != (revision is not None) or revision is not None and revision < 1:
+            print("agent-orch assistant classify: use --correct with --expected-revision from pending-replies",
+                  file=sys.stderr)
+            return 2
     raw = getattr(args, "inputs_json", None)
     if raw in (None, "-"):
         raw = sys.stdin.read()
@@ -2239,24 +2256,28 @@ def assistant_classify(args: argparse.Namespace) -> int:
         return 2
     payload = {
         "type": "assistant.classify", "request_id": args.request_id,
-        "composite_stream_id": args.composite_stream_id, "dispatch_id": args.dispatch_id,
-        "inputs": inputs,
+        "composite_stream_id": args.composite_stream_id, "inputs": inputs,
     }
-    revision = getattr(args, "expected_revision", None)
-    if args.correct != (revision is not None) or revision is not None and revision < 1:
-        print("agent-orch assistant classify: use --correct with --expected-revision from pending-replies",
-              file=sys.stderr)
-        return 2
-    if args.correct:
+    if args.dispatch_id:
+        payload["dispatch_id"] = args.dispatch_id
+    if about:
+        payload.update(correct_about=True, expected_revision=revision)
+    elif args.correct:
         payload.update(correct=True, expected_revision=revision)
     return _assistant_call(args, payload)
 
 
 def assistant_pending_replies(args: argparse.Namespace) -> int:
-    return _assistant_call(args, {
-        "type": "assistant.pending-replies", "composite_stream_id": args.composite_stream_id,
-        "dispatch_id": args.dispatch_id,
-    })
+    payload = {"type": "assistant.pending-replies", "composite_stream_id": args.composite_stream_id}
+    about = getattr(args, "about_id", None)
+    if about is not None:
+        if not args.composite_stream_id:
+            print("agent-orch assistant pending-replies: --about-message-id requires --composite-stream-id", file=sys.stderr)
+            return 2
+        payload["about_id"] = about
+    else:
+        payload["dispatch_id"] = args.dispatch_id
+    return _assistant_call(args, payload)
 
 
 def assistant_brief(args):
@@ -7086,6 +7107,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--publish-kind", choices=("prose", "question", "result", "status"), required=True,
     )
     assistant_publish_parser.add_argument("--response-state", choices=("acknowledged", "final"))
+    assistant_publish_parser.add_argument("--about-thread-id", help="Explicit ordinary thread label on a Home publication")
     assistant_publish_parser.add_argument("--attachment-ids-json")
     assistant_publish_parser.add_argument("--evidence-refs-json")
     assistant_publish_parser.add_argument("--timeout", type=float, default=30.0)
@@ -7101,22 +7123,28 @@ def build_parser() -> argparse.ArgumentParser:
         "classify", help="classify each pending input by its exact tags before replying")
     classify_parser.add_argument("--request-id", required=True)
     classify_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
-    classify_parser.add_argument("--dispatch-id", required=True)
+    classify_parser.add_argument("--dispatch-id", help="Required except for --correct-about")
     classify_parser.add_argument(
         "--inputs-json",
         help='JSON map input_id -> {"tags": ["goal:<id>"|"lane:<id>"|"thread:<id>"|"management"|"idea"|"issue"|"general_question"|"none"], '
-             '"none_reason": "..."}; omit or pass - to read stdin')
-    classify_parser.add_argument(
+             '"none_reason": "...", "about_thread_ids": ["thr-..."]}; with --correct-about use only about_thread_ids; omit or pass - to read stdin')
+    correction_modes = classify_parser.add_mutually_exclusive_group()
+    correction_modes.add_argument(
         "--correct", action="store_true",
         help="correct tags of named, still-unanswered members of an existing pass: bumps the pass revision, invalidates stale --reply-set digests, preserves the member list and accepted replies")
+    correction_modes.add_argument("--correct-about", action="store_true",
+                                  help="Replace or clear one saved Home association by independent link revision")
     classify_parser.add_argument("--expected-revision", type=int,
-                                 help="Required with --correct. Use the current pass revision from pending-replies")
+                                 help="Required with --correct or --correct-about; use current pass or link revision")
     classify_parser.add_argument("--timeout", type=float, default=30.0)
     classify_parser.set_defaults(func=assistant_classify)
     pending_parser = assistant_sub.add_parser(
         "pending-replies", help="list the still-unanswered operator inputs to classify before a first reply")
     pending_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
-    pending_parser.add_argument("--dispatch-id", required=True)
+    pending_target = pending_parser.add_mutually_exclusive_group(required=True)
+    pending_target.add_argument("--dispatch-id")
+    pending_target.add_argument("--about-message-id", "--about-id", dest="about_id",
+                                help="Read a saved Home input or publication:KEY association and revision")
     pending_parser.add_argument("--timeout", type=float, default=30.0)
     pending_parser.set_defaults(func=assistant_pending_replies)
     priorities_parser = assistant_sub.add_parser("priorities", help="read and manage ranked priorities")

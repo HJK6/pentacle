@@ -346,14 +346,31 @@ def _record_filing(conn, identity, actor, generation, lanes, goal):
     return filing(conn, identity)
 
 
-def _operator_reference(conn, ledger, reference, actor, *, thread_id=None):
+def _registered_operator(ledger, principal):
+    if not isinstance(principal, str) or not principal.startswith("operator:"):
+        return False
+    try:
+        record = ledger.server.operator_credential_registry.load().credentials.get(principal.removeprefix("operator:"))
+    except (OSError, ValueError):
+        return False
+    return bool(record and not record.get("scope") and not record.get("revoked_at"))
+
+
+def _registered_route_operator(ledger, route):
+    from _shared.advisor_rule import OPERATOR_ORIGIN
+
+    return (route and route["operator_origin"] == OPERATOR_ORIGIN
+            and _registered_operator(ledger, route["actor_stream_id"]))
+
+
+def _operator_reference(conn, ledger, reference, actor, *, thread_id=None, registered=False):
     """The caller supplies an ID, never the message, author or its ownership."""
     import assistant_owed
     import thread_public_append
 
     stream = ledger.composite_stream
     if assistant_owed.operator_route(conn, stream, reference):
-        return True
+        return not registered or _registered_route_operator(ledger, assistant_owed.route(conn, stream, reference))
     if thread_id is not None:
         import thread_composite
         import thread_status
@@ -365,7 +382,7 @@ def _operator_reference(conn, ledger, reference, actor, *, thread_id=None):
                 source = thread_composite.ThreadSource(ledger, thread_id, reference)
                 if (route and route["stream_id"] == source.stream and route["input_identity"] == reference
                         and thread_composite._admission_proven(conn, route, source)):
-                    return True
+                    return not registered or _registered_route_operator(ledger, route)
         except thread_status.SOURCE_ERRORS:
             pass
     entry = tags.resolve(conn, "direct_message", reference)
@@ -380,6 +397,15 @@ def _operator_reference(conn, ledger, reference, actor, *, thread_id=None):
     if not row or row["state"] != "open":
         return False
     thread_public_append.desk_cleanup_sources(conn, ledger, origin)
+    if registered:
+        receipts = tags.receipt_rows(conn, entry.subject[2], entry.subject[1]).fetchall()
+        receipt = next((r for r in receipts if r["receipt_rowid"] == entry.pointer["receipt_rowid"]), None)
+        if not receipt or not tags.direct_receipt(receipt) or not receipt["submission_confirmed"]:
+            return False
+        metadata = json.loads(receipt["meta_json"])
+        proof = metadata.get("_input_proof") if isinstance(metadata, dict) else None
+        return (isinstance(proof, dict) and proof.get("sender_kind") == "operator"
+                and proof.get("sender_verified") is True and _registered_operator(ledger, receipt["actor_stream_id"]))
     return True
 
 

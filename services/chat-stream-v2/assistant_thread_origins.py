@@ -34,12 +34,14 @@ def _authorized(ledger, stream, auth):
         return False
 
 
-def _destination(conn, stream, identity, subject):
+def _destination(conn, stream, identity, subject=None):
     """Check the same physical registry and ordinary audience used by operator show."""
     if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
         return False
-    thread_home.require_ordinary_subject(conn, subject)
+    if subject is not None:
+        thread_home.require_ordinary_subject(conn, subject)
     thread_home.require_ordinary(conn, identity)
+    thread_registry.require_enabled(conn)
     current = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
     return bool(current and current["state"] in {"open", "parked", "finished"}
                 and thread_registry.canonical_thread_id(conn, identity) == identity
@@ -58,7 +60,7 @@ def _stored_event(conn, stream, message, sequence, kind):
         return event
 
 
-def _input(conn, stream, message, sequence):
+def _proved_input(conn, stream, message, sequence, *, home=False):
     routes = tags.history_query(conn, f"""SELECT * FROM {tags.ROUTE_TABLE}
         WHERE stream_id=? AND input_identity=? AND event_id=?""", (stream, message, sequence)).fetchall()
     if len(routes) != 1:
@@ -66,16 +68,20 @@ def _input(conn, stream, message, sequence):
     route = routes[0]
     actor = route["actor_stream_id"]
     admission = json.loads(route["route_json"] or "{}")
-    if (route["operator_origin"] != OPERATOR_ORIGIN or tags.operator_entry(route) is None
+    allowed_origins = (OPERATOR_ORIGIN, thread_home.MANDATE_ORIGIN) if home else (OPERATOR_ORIGIN,)
+    home_id = admission.get("home_thread_id")
+    if (home and (not isinstance(home_id, str) or not tags.THREAD_ID.fullmatch(home_id))
+            or not home and home_id is not None):
+        return None
+    if (route["operator_origin"] not in allowed_origins or tags.operator_entry(route) is None
             or route["routing_state"] != "resolved" or route["delivery_state"] != "landed"
-            or not route["dispatch_id"] or admission.get("admission_mode") != "direct_primary"
-            or admission.get("home_thread_id") is not None):
+            or not route["dispatch_id"] or admission.get("admission_mode") != "direct_primary"):
         return None
     event = _stored_event(conn, stream, message, sequence, "USER")
     raw = event and event.get("raw")
     if (not isinstance(raw, dict) or raw.get("actor_stream_id") != actor
             or raw.get("assistant_composite") is not True or raw.get("input_identity") != message
-            or raw.get("input_request_id") != route["input_request_id"]):
+            or raw.get("input_request_id") != route["input_request_id"] or event.get("text") != route["body"]):
         return None
     receipts = tags.receipt_rows(conn, route["input_request_id"], stream).fetchall()
     if len(receipts) != 1:
@@ -84,13 +90,64 @@ def _input(conn, stream, message, sequence):
     if (not receipt["receipt_id"] or not tags.direct_receipt(receipt) or receipt["submission_confirmed"] != 1
             or receipt["actor_stream_id"] != actor or receipt["optimistic_id"] != message):
         return None
-    subject = ("operator_message", stream, message)
-    destinations = [identity for kind, identity in tags.live_tags(conn, subject) if kind == "thread"]
-    if len(destinations) == 1 and _destination(conn, stream, destinations[0], subject):
-        return {"direction": "for", "thread_id": destinations[0]}
+    if home:
+        if thread_home._input_source(conn, stream, message) != home_id:
+            return None
+        # The original admission episode is created alongside the accepted USER.
+        # A later tag or a forged route value cannot make an ordinary input Home.
+        if not conn.execute(f"""SELECT 1 FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH}
+            AND target_kind='thread' AND target_id=? AND origin='admission' AND set_by=?""",
+            ("operator_message", stream, message, home_id, actor)).fetchone():
+            return None
+    return event
 
 
-def _publication(conn, stream, message, sequence):
+def _accessible(conn, stream, identity, subject=None):
+    try:
+        return _destination(conn, stream, identity, subject)
+    except ValueError:
+        return False
+
+
+def _input_origin(conn, stream, message, sequence):
+    event = _proved_input(conn, stream, message, sequence)
+    if event is not None:
+        subject = ("operator_message", stream, message)
+        destinations = list(dict.fromkeys(identity for kind, identity in tags.live_tags(conn, subject)
+                                         if kind == "thread"))
+        visible = [identity for identity in destinations if _accessible(conn, stream, identity, subject)]
+        if len(destinations) == 1 and visible:
+            return {"direction": "for", "thread_id": visible[0]}, event
+    else:
+        event = _proved_input(conn, stream, message, sequence, home=True)
+        if event is None:
+            return None, None
+        destinations = linked_ids(conn, stream, message, sequence)
+        visible = [identity for identity in destinations if _accessible(conn, stream, identity)]
+        if len(destinations) == 1 and visible:
+            return {"direction": "for", "thread_ids": visible, "thread_id": visible[0]}, event
+    return ({"direction": "for", "thread_ids": visible} if visible else None), event
+
+
+def _input(conn, stream, message, sequence):
+    return _input_origin(conn, stream, message, sequence)[0]
+
+
+def linked_ids(conn, stream, message, sequence):
+    row = conn.execute("""SELECT l.thread_ids_json FROM v2_assistant_thread_links l
+        CROSS JOIN v2_assistant_thread_link_start s ON s.singleton=1
+        WHERE l.stream_id=? AND l.message_id=? AND l.event_id=? AND l.event_id>s.event_id""",
+        (stream, message, sequence)).fetchone()
+    if row is None:
+        return []
+    ids = json.loads(row[0])
+    if (not isinstance(ids, list) or any(not isinstance(item, str) or not tags.THREAD_ID.fullmatch(item) for item in ids)
+            or len(set(ids)) != len(ids)):
+        return []
+    return ids
+
+
+def _publication_proof(conn, stream, message, sequence):
     if not message.startswith("publication:"):
         return None
     key = message.removeprefix("publication:")
@@ -103,22 +160,112 @@ def _publication(conn, stream, message, sequence):
     if hashlib.sha256(canonical.encode()).hexdigest() != row["payload_digest"]:
         return None
     payload = json.loads(canonical)
-    identity, writer = payload.get("thread_id"), payload.get("published_by")
-    if (payload.get("composite_stream_id") != stream or not isinstance(writer, dict)
-            or set(writer) != {"stream_id", "generation"}
-            or not all(isinstance(value, str) and value for value in writer.values())):
-        return None
     event = _stored_event(conn, stream, message, sequence, "ASSIST_TEXT")
     raw = event and event.get("raw")
-    if (not isinstance(raw, dict) or raw.get("published_by") != writer
+    if (payload.get("composite_stream_id") != stream or not isinstance(raw, dict)
             or raw.get("assistant_composite") is not True
-            or raw.get("actor_stream_id") != writer["stream_id"]
-            or not isinstance(raw.get("thread"), dict) or raw["thread"].get("id") != identity
+            or not isinstance(raw.get("actor_stream_id"), str) or not raw["actor_stream_id"]
             or event.get("publish_kind") != row["publish_kind"]
-            or payload.get("publish_kind") != row["publish_kind"]):
+            or payload.get("publish_kind") != row["publish_kind"]
+            or event.get("text") != payload.get("message")
+            or event.get("reply_to_message_id") != row["reply_to_message_id"]
+            or raw.get("reply_to_message_id") != row["reply_to_message_id"]
+            or payload.get("reply_to_message_id") != row["reply_to_message_id"]
+            or raw.get("dispatch_id") != row["dispatch_id"]):
         return None
-    if _destination(conn, stream, identity, ("publication", stream, key)):
-        return {"direction": "from", "thread_id": identity}
+    return row, payload, event
+
+
+def _home_publication(conn, stream, message, sequence, proof=None):
+    proof = proof or _publication_proof(conn, stream, message, sequence)
+    if proof is None:
+        return None
+    row, payload, event = proof
+    # Protected and migrated Home publications already have a proven membership.
+    # A legacy Home reply retains its original admitted input and physical group.
+    if thread_home.history_publications(conn, stream, [message]).get(message) != sequence:
+        parent = row["reply_to_message_id"]
+        if (not parent or thread_home._input_source(conn, stream, parent) != payload.get("thread_id")
+                or not _home_input_event(conn, stream, parent)):
+            return None
+    writer = payload.get("published_by")
+    if writer is not None:
+        raw = event["raw"]
+        if (not isinstance(writer, dict) or set(writer) != {"stream_id", "generation"}
+                or not all(isinstance(value, str) and value for value in writer.values())
+                or raw.get("published_by") != writer or raw.get("actor_stream_id") != writer["stream_id"]):
+            return None
+    return proof
+
+
+def _home_input_event(conn, stream, message):
+    rows = tags.history_query(conn, f"SELECT event_id FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
+                              (stream, message)).fetchall()
+    if len(rows) == 1 and _proved_input(conn, stream, message, rows[0][0], home=True):
+        return rows[0][0]
+    return None
+
+
+def home_event(conn, stream, message):
+    """Resolve one original saved Home occurrence, including answered inputs."""
+    if message.startswith("publication:"):
+        key = message.removeprefix("publication:")
+        row = conn.execute(f"SELECT event_id FROM {tags.PUBLICATION_TABLE} WHERE stream_id=? AND publication_key=?",
+                           (stream, key)).fetchone()
+        if row and _home_publication(conn, stream, message, row[0]):
+            return row[0]
+    else:
+        return _home_input_event(conn, stream, message)
+    return None
+
+
+def _parent(conn, stream, identity, payload, event):
+    parent = payload.get("reply_to_message_id")
+    if not isinstance(parent, str) or not parent:
+        return None
+    for record in (payload, event, event["raw"]):
+        if "reply_to_message_ids" in record and record["reply_to_message_ids"] != [parent]:
+            return None
+    sources = tags.history_query(conn, f"SELECT event_id FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
+                                 (stream, parent)).fetchall()
+    if len(sources) != 1:
+        return None
+    sequence = sources[0][0]
+    origin, input_event = _input_origin(conn, stream, parent, sequence)
+    if not origin or origin.get("thread_id") != identity or not isinstance(input_event.get("text"), str):
+        return None
+    preview = " ".join(input_event["text"].split())
+    if not preview:
+        return None
+    return {"stream_id": stream, "message_id": parent, "daemon_seq": sequence,
+            "preview": preview if len(preview) <= 160 else preview[:159] + "…"}
+
+
+
+def _publication(conn, stream, message, sequence):
+    proof = _publication_proof(conn, stream, message, sequence)
+    if proof is None:
+        return None
+    row, payload, event = proof
+    identity, writer = payload.get("thread_id"), payload.get("published_by")
+    raw = event["raw"]
+    if _home_publication(conn, stream, message, sequence, proof):
+        ids = linked_ids(conn, stream, message, sequence)
+        if len(ids) != 1 or not _accessible(conn, stream, ids[0]):
+            return None
+        identity = ids[0]
+    else:
+        if (not isinstance(writer, dict) or set(writer) != {"stream_id", "generation"}
+                or not all(isinstance(value, str) and value for value in writer.values())
+                or raw.get("published_by") != writer or raw.get("actor_stream_id") != writer["stream_id"]
+                or not isinstance(raw.get("thread"), dict) or raw["thread"].get("id") != identity
+                or not _accessible(conn, stream, identity, ("publication", stream, row["publication_key"]))):
+            return None
+    result = {"direction": "from", "thread_id": identity}
+    parent = _parent(conn, stream, identity, payload, event)
+    if parent:
+        result["parent"] = parent
+    return result
 
 
 def _annotate(conn, stream, page):

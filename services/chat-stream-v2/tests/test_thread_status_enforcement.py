@@ -1167,3 +1167,188 @@ async def test_off_hint_refusal_matches_base(tmp_path, monkeypatch, tags, disabl
                             error="assistant_classify_tags_invalid")
         assert not await h.store.submit(lambda conn: conn.execute(
             "SELECT 1 FROM v2_assistant_classification_passes").fetchone())
+
+
+@pytest.mark.asyncio
+async def test_desk_setting_requires_operator_ruling_and_audits_both_directions(tmp_path, monkeypatch):
+    from test_assistant_recovery_command import NEW, SPEC
+    from test_thread_lead_moves import seat
+    from websockets.asyncio.client import connect
+    import thread_tags as tags
+
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        from thread_filing import ThreadLedgerFiling
+        from store_lifecycle_authority import front_desk_spec
+        h.store.lifecycle_front_desk = front_desk_spec(h.composite)
+        await h.ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
+        await ThreadLedgerFiling(h.ledger).tick()
+        registry = h.server.operator_credential_registry
+        principal = h.gateway.ceremony.auth["operator_principal"]
+        async def ruling(key, *, author=principal, registered=True):
+            await h.composite.accept_input({"message": "Operator ruling", "msg_id": key, "request_id": key},
+                operator_principal=author, desk_dispatch=False,
+                operator_admission=(lambda: author) if registered else None)
+
+        await ruling("operator-switch-ruling")
+        await ruling("unknown-operator", author="operator:other")
+        await ruling("unverified-origin", registered=False)
+        scoped, _ = registry.issue("pentacle-mobile", scope={"stream": CHAT})
+        await ruling("scoped-operator", author="operator:" + scoped)
+        revoked, _ = registry.issue("pentacle-mobile")
+        await ruling("revoked-operator", author="operator:" + revoked)
+        registry.revoke(revoked)
+        await h.composite.accept_input({"message": "Enable", "msg_id": "desk-dispatch"},
+                                       operator_principal="operator:fixture", desk_dispatch=True)
+        desk_token = await grant(h, (desk["stream_id"], desk["session_generation"]))
+        other = await seat(h, "not-desk")
+        other_token = await grant(h, other)
+        name = tags.STATUS_ENFORCEMENT
+        fields = {"name": name, "value": "on", "ruling_message_id": "operator-switch-ruling",
+                  "reason": "Operator requested enforcement"}
+
+        async def raw(actor, token, **args):
+            async with connect(h.url) as ws, asyncio.timeout(15):
+                await ws.recv()
+                await ws.send(json.dumps({"type": "hello", "client": "fixture-ledger",
+                    "from_stream_id": actor, "stream_token": token,
+                    "subscribe": {"mode": "rpc", "snapshot": False}}))
+                while json.loads(await ws.recv())["type"] != "ready":
+                    pass
+                await ws.send(json.dumps({"type": "thread_ledger.setting.set", "request_id": "check", **args}))
+                while True:
+                    response = json.loads(await ws.recv())
+                    if response.get("request_id") == "check":
+                        return response
+
+        for args in ({"name": name, "value": "on"}, fields | {"ruling_message_id": "missing"},
+                     *(fields | {"ruling_message_id": key} for key in ("desk-dispatch", "unknown-operator",
+                         "unverified-origin", "scoped-operator", "revoked-operator")), fields | {"reason": "  "},
+                     fields | {"name": tags.EVOLUTION},
+                     fields | {"name": tags.APPEND_V2}):
+            response = await raw(OLD, desk_token, **args)
+            assert response["error_code"] == "thread_ledger_unauthorized", response
+        for actor, token in [(other[0], other_token), (h.source[0], h.token)]:
+            response = await raw(actor, token, **fields)
+            assert response["error_code"] == "thread_ledger_unauthorized", response
+        assert (await h.ledger.request("setting.get", {"name": name}, OPERATOR))["value"] == "off"
+        response = await raw(OLD, desk_token, **fields)
+        assert response["type"] == "thread_ledger.setting.set.ok", response
+        assert response["value"] == "on"
+        assert (await raw(OLD, desk_token, **fields))["value"] == "on"
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_status_setting_audit").fetchone()[0]) == 1
+        assert (await raw(OLD, desk_token, **(fields | {"reason": "Different reason"})))["error_code"] == "thread_status_setting_conflict"
+        assert (await raw(OLD, desk_token, **(fields | {"value": "off"})))["error_code"] == "thread_status_setting_conflict"
+        await ruling("operator-switch-off")
+        env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ["PYTHONPATH"],
+               "HOME": os.environ["HOME"], "AGENT_ORCH_STREAM_ID": OLD,
+               "AGENT_ORCH_STREAM_TOKEN": desk_token, "AGENT_ORCH_WS_URL": h.url,
+               "AGENT_ORCH_HOST_ID": "node-a"}
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "agent_orch.cli", "thread-ledger", "setting", "set", name, "off",
+            "--ruling-message-id", "operator-switch-off", "--reason", "Operator requested pause", "--json",
+            env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), 15)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        assert proc.returncode == 0, (out, err)
+        assert json.loads(out)["value"] == "off"
+        rows = await h.store.read_feature(lambda c: [tuple(row) for row in c.execute("""
+            SELECT actor,actor_generation,old_value,new_value,ruling_message_id,reason
+            FROM v2_thread_status_setting_audit ORDER BY audit_id""")])
+        assert rows == [(OLD, desk["session_generation"], "off", "on", "operator-switch-ruling", fields["reason"]),
+                        (OLD, desk["session_generation"], "on", "off", "operator-switch-off", "Operator requested pause")]
+        # A superseded ruling cannot reactivate the switch.
+        assert (await raw(OLD, desk_token, **fields))["error_code"] == "thread_status_setting_conflict"
+        assert (await h.ledger.request("setting.get", {"name": name}, OPERATOR))["value"] == "off"
+        # A failing activation rolls back the setting and its prospective audit.
+        await ruling("new-rollback-ruling")
+        import thread_status
+        with monkeypatch.context() as patch:
+            patch.setattr(thread_status, "_frontier", lambda conn: None)
+            refused = await raw(OLD, desk_token, **(fields | {"ruling_message_id": "new-rollback-ruling"}))
+            assert refused["error_code"] == "thread_status_enforcement_source_unavailable"
+        assert (await h.ledger.request("setting.get", {"name": name}, OPERATOR))["value"] == "off"
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_status_setting_audit").fetchone()[0]) == 2
+        # The original operator path still works without an approval reference.
+        assert (await h.ledger.request("setting.set", {"name": name, "value": "on"}, OPERATOR))["value"] == "on"
+        assert (await h.ledger.request("setting.get", {"name": tags.EVOLUTION}, OPERATOR))["value"] == "off"
+        # A live former desk must lose the grant when the binding changes.
+        replacement = await h.store.fetch_session(*NEW.split(":"))
+        generation = replacement["session_generation"]
+        new_token = h.gateway.token
+        await h.store.rebind_assistant(env_binding=h.composite._env_binding(), actor_stream_id=NEW,
+            actor_generation=generation, target_stream_id=NEW, target_generation=generation,
+            request_id="setting-rotate", expected_revision=0, authorized_spec_ids=frozenset({SPEC}),
+            name=h.composite.config.name)
+        old_off = fields | {"value": "off", "ruling_message_id": "operator-switch-off", "reason": "Operator requested pause"}
+        assert (await raw(NEW, new_token, **old_off))["error_code"] == "thread_status_setting_conflict"
+        await ruling("new-desk-off")
+        off = old_off | {"ruling_message_id": "new-desk-off"}
+        assert (await raw(OLD, desk_token, **off))["error_code"] == "thread_ledger_unauthorized"
+        assert (await raw(NEW, new_token, **off))["type"] == "thread_ledger.setting.set.ok"
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_status_setting_audit").fetchone()[0]) == 4
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_desk_setting_accepts_only_registered_native_receipt_ruling(tmp_path, monkeypatch):
+    from test_advisor_rule_forward import operator
+    from test_assistant_composite_addressing import _run, SEAT_A, SEAT_B
+    from test_thread_answer import seat
+    from test_thread_brief import LANE
+    from test_thread_direct import install_transcript, prepare
+    from test_thread_record import enable as enable_append, opened, rpc
+    from test_thread_start import clients
+    from sessions import VerbError
+    import thread_tags as tags
+
+    async def journey(h):
+        _, filing = await prepare(h)
+        await enable_append(h)
+        await rpc(h, "setting.set", name=tags.EVOLUTION, value="off")
+        def place_lane(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_lanes SET stream_id=? WHERE lane_id=?",
+                             (h.ledger.composite_stream, LANE))
+        await h.store.submit(place_lane)
+        desk = seat(h, SEAT_A)
+        identity = await opened(h)
+        await rpc(h, "thread.lead.set", desk, thread_id=identity, stream=SEAT_B)
+        await rpc(h, "thread.file", desk, thread_id=identity, home_lane=LANE, expected_filing=0,
+                  register_chat=dict(stream_id=SEAT_B, generation=h.gen[SEAT_B]))
+        async with clients(h, tmp_path) as (_, (_, phone)), operator(h, phone) as client:
+            install_transcript(h, monkeypatch)
+            result = await client.rpc("send", to_stream_id=SEAT_B, request_id="native-ruling",
+                                      optimistic_id="native-ruling", text="Enable enforcement")
+            assert result["submission_confirmed"]
+            await filing.tick()
+            fields = dict(name=tags.STATUS_ENFORCEMENT, value="on", ruling_message_id="native-ruling",
+                          reason="Operator approved")
+            def proof(conn):
+                entry = tags.resolve(conn, "direct_message", "native-ruling", SEAT_B)
+                row = conn.execute("SELECT rowid,meta_json FROM v2_send_receipts WHERE rowid=?",
+                                   (entry.pointer["receipt_rowid"],)).fetchone()
+                return tuple(row)
+            rowid, original = await h.store.read_feature(proof)
+            invalid = json.loads(original)
+            invalid["_input_proof"]["sender_verified"] = False
+            async def change(meta):
+                def write(conn):
+                    with conn:
+                        conn.execute("UPDATE v2_send_receipts SET meta_json=? WHERE rowid=?", (meta, rowid))
+                await h.store.submit(write)
+            await change(json.dumps(invalid))
+            with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
+                await rpc(h, "setting.set", desk, **fields)
+            await change(original)
+            assert (await rpc(h, "setting.set", desk, **fields))["value"] == "on"
+            assert await h.store.read_feature(lambda c: c.execute(
+                "SELECT count(*) FROM v2_thread_status_setting_audit").fetchone()[0]) == 1
+
+    _run(tmp_path, journey, front_desk=True)
