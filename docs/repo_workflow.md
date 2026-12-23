@@ -4,6 +4,8 @@ Public `main` is the source of truth for development and runtime releases.
 Start new branches from freshly fetched public `main` and land them here after
 the applicable local gates, independent review and exact-SHA CI checks.
 
+In a fresh checkout with Python 3.11+, Node, uv and filesystem cloning support, run `python3 scripts/setup_worktree.py` for isolated Web and service dependencies.
+
 ## Private-data exceptions
 
 > **Note (2026-10-04):** the former `HJK6/pentacle-private` source repository is
