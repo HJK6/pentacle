@@ -3,7 +3,6 @@ import json
 import shutil
 import subprocess
 import sys
-import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -327,41 +326,54 @@ def _git_failure(monkeypatch, stderr):
     return str(raised.value)
 
 
-@pytest.mark.parametrize("stderr", [
-    "fatal: unable to access 'https://invented-user:invented-secret@example.test/r.git/': 403",
-    "fatal: unable to access 'https://invented-secret@example.test/r.git/': 403",
-    "fatal: unable to access 'HTTP://invented@user:invented-secret@example.test/r.git/': 403",
-    "fatal: unable to access 'https://example.test/r.git?access_token=invented-secret&x=1': 403",
-    "fatal: unable to access 'https://example.test/r.git?x=1&sig=invented-secret': 403",
-    "fatal: unable to access 'https://invented-\x1bsecret@example.test/r.git/': 403",
-])
-def test_git_failure_text_carries_no_credentials(monkeypatch, stderr):
-    message = _git_failure(monkeypatch, stderr)
-    assert "invented" not in message
+_ADDRESSES = [
+    "https://invented-user:invented-secret@example.test/r.git",
+    "https://invented-secret@example.test/r.git",
+    "HTTP://invented@user:invented-secret@example.test/r.git",
+    "https://example.test/r.git?access_token=invented-secret&x=1",
+    "https://example.test/r.git?x=1&sig=invented-secret",
+    "https://invented-\x1bsecret@example.test/r.git",
+    "https://invented-first\ninvented-second@example.test/r",
+    "https://example.test/r?token=invented-first\ninvented-second&next=1",
+    "https://invented-first\n    invented-second@example.test/r",
+    "https://example.test/r?token=invented-first\n    invented-second",
+    "https://invented-first\u00a0invented-second@example.test/r",
+    "https://example.test/r?token=invented-first\u00a0invented-second",
+    "https:/\u200b/invented-secret@example.test/r",
+    "https:/\u034f/invented-secret@example.test/r",
+    "https:/\ufe0f/invented-secret@example.test/r",
+    "https://example.test/r?to\u202eken=invented-first\u2066invented-second",
+    "https%3A%2F%2Finvented-user%3Ainvented-secret%40example.test%2Fr",
+    "https://invented%40user:invented%3Apass@example.test/r",
+    "https://invented-a@one.test/r,https://invented-b@two.test/r",
+    "https://invented-a@one.test/rhttps://invented-b@two.test/r",
+]
+
+
+@pytest.mark.parametrize("quote", ["'", ""], ids=["quoted", "bare"])
+@pytest.mark.parametrize("address", _ADDRESSES)
+def test_git_failure_text_leaves_addresses_out(monkeypatch, address, quote):
+    message = _git_failure(monkeypatch, f"fatal: unable to access {quote}{address}{quote}: 403")
     assert message.startswith("git fetch failed (exit 128): fatal: unable to access ")
-    assert "example.test/r.git" in message and message.endswith("403")
+    assert "invented" not in message and "example" not in message
+    assert all(" " <= c <= "~" for c in message)
+
+
+@pytest.mark.parametrize("stderr, kept", [
+    ("fatal: unable to access 'https://invented-secret@example.test/r.git/': Could not resolve host: example.test\n",
+     "fatal: unable to access '<removed>': Could not resolve host: example.test"),
+    ("fatal: couldn't find remote ref main\n", "fatal: couldn't find remote ref main"),
+])
+def test_real_git_messages_keep_their_reason(monkeypatch, stderr, kept):
+    assert _git_failure(monkeypatch, stderr) == "git fetch failed (exit 128): " + kept
 
 
 def test_git_failure_text_is_one_bounded_line_cleaned_before_the_cut(monkeypatch):
     # A cut made first would leave the start of the token with no '@' left to find it by.
     stderr = "first\r\n\x1b[31m" + "x" * 470 + " https://invented-secret-" + "s" * 200 + "@example.test/r\x00"
     message = _git_failure(monkeypatch, stderr)
-    assert message.startswith("git fetch failed (exit 128): first[31m")
+    assert message.startswith("git fetch failed (exit 128): first [31m")
     assert "invented" not in message
     assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in message)
     assert len(message) <= len("git fetch failed (exit 128): ") + 500
     assert _git_failure(monkeypatch, "") == "git fetch failed (exit 128)"
-
-
-@pytest.mark.parametrize("stderr", [
-    "fatal: unable to access 'https://invented-first\ninvented-second@example.test/r': 403",
-    "fatal: unable to access 'https://example.test/r?token=invented-first\ninvented-second&next=1': 403",
-    "fatal: unable to access 'https:/\u200b/invented-secret@example.test/r': 403",
-    "fatal: unable to access 'https://example.test/r?to\u202eken=invented-first\u2066invented-second': 403",
-    "fatal: \u200fnot found https://invented-a@one.test/r,https://invented-b@two.test/r",
-    "fatal: https://invented%40user:invented%3Apass@example.test/r and ?url=https%3A%2F%2Finvented%40host",
-])
-def test_git_failure_text_stays_clean_when_wrapped_adjacent_encoded_or_marked(monkeypatch, stderr):
-    message = _git_failure(monkeypatch, stderr)
-    assert "invented" not in message
-    assert not any(unicodedata.category(c) in ("Cc", "Cf") for c in message)

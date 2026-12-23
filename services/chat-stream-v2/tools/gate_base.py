@@ -9,7 +9,6 @@ import re
 import subprocess
 import sys
 import time
-import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,12 +41,15 @@ def _provenance(candidate: str | None) -> BasePin:
 
 
 def _clean_stderr(text: str) -> str:
-    """Make git's own words safe to record: no userinfo, query values or control characters."""
-    # Removed, not spaced: a wrapped or marked-up value must be one piece before redaction.
-    text = "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp"))
-    text = re.sub(r"(?i)(https?://)\S*@", r"\1", text)
-    text = re.sub(r"([?&][^=&\s]*=)[^&\s]+", r"\1<removed>", text)
-    return " ".join(text.split())[:STDERR_LIMIT]
+    """Git's reason with no address in it: cleaning addresses is not reliable, so they are left out."""
+    text = "".join(c for c in text if " " <= c <= "~" or c in "\r\n")
+    text = re.sub(r"[\r\n]+", " ", text).strip()
+    # Git quotes addresses and gives its reason after them; the apostrophe in "couldn't" opens nothing.
+    text = re.sub(r"(?<![A-Za-z0-9])(['\"]).*?\1", "'<removed>'", text)
+    mark = re.search(r"[/@%=?&]", text)
+    if mark:
+        text = text[:text.rfind(" ", 0, mark.start()) + 1] + "<rest left out>"
+    return text[:STDERR_LIMIT]
 
 
 def _git(repo: Path, deadline: float, *args: str) -> str:
