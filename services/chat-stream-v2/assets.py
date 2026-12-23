@@ -74,6 +74,8 @@ def _nullable_text(value: object) -> str | None:
 # decisions, deletion, publication, listing and arbitrary edits are excluded.
 _HANDLER_READS = {"asset.get", "asset.review.get", "asset.comments.list"}
 _HANDLER_WRITES = {"asset.comment.add", "asset.comment.resolve"}
+# Why the front desk may answer another seat's report; stored with each write.
+_DESK_REASON = "current_front_desk"
 
 
 class Assets:
@@ -330,19 +332,21 @@ class Assets:
                 msg = await thread_assets.with_desk_home(getattr(self.notify, "thread_ledger", None), msg, auth)
             bound_publish = verb == "asset.publish" and "thread_id" in msg
             sid = auth.get("stream_id")
+            desk_write = handler_write and await self._is_front_desk(msg)
             if handler_write or bound_publish:
                 if (self._sessions is None or auth.get("token_verified") is not True
                         or not self._stream_session_key(sid or "")):
                     raise ValueError("asset_unauthorized")
             for recovered in (False, True):
                 pending_receipts = {}
-                fence = (thread_assets.admission_fence(getattr(self.notify, "thread_ledger", None))
-                         if bound_publish else nullcontext())
+                fence = (thread_assets.admission_fence(getattr(self.notify, "thread_ledger", None)) if bound_publish
+                         # A desk change commits before this write's authority check or after its commit.
+                         else self._sessions.store.front_desk_fence() if desk_write else nullcontext())
                 producer = (self._sessions._lifecycle_lock(*self._sessions.split(sid))
                             if handler_write or bound_publish else nullcontext())
                 async with fence, producer, self._review_lock:
                     result = await self._dispatch_asset(msg, request_id, verb, pending_receipts=pending_receipts,
-                                                        recovered=recovered)
+                                                        recovered=recovered, desk_write=desk_write)
                 # Recover older receipts before retrying a mutation and recheck
                 # the card after taking the locks again. Delivery can take the
                 # composite binding lock, so it always happens here.
@@ -385,7 +389,7 @@ class Assets:
         auth = msg.get("_auth_context") or {}
         return auth.get("operator_authenticated") is True and auth.get("operator_authority_source") != "stream_token"
 
-    async def _dispatch_asset(self, msg, request_id, verb, *, pending_receipts, recovered):
+    async def _dispatch_asset(self, msg, request_id, verb, *, pending_receipts, recovered, desk_write=False):
         handler = getattr(self, "_" + verb.replace(".", "_"), None)
         if handler is None and verb not in {"asset.review.get", "asset.section.accept", "asset.review.submit"}:
             return self._error(request_id, "asset_unknown_command", command=verb)
@@ -420,12 +424,18 @@ class Assets:
                 if prior.get("home_answer_actor"):
                     pending_receipts[prior["result"]["submit_id"]] = prior
                 return {**ok, **await self._submit_result(prior)}
-        record = await self._require_record(msg)
+        desk = None
+        try:
+            record = await self._require_record(msg)
+        except ValueError as exc:
+            if str(exc) != "asset_unauthorized":
+                raise
+            record, desk = await self._front_desk_report(msg, desk_write=desk_write)
         doc = await self._run(review.document, record)
         # Both schemas use the same submitted-comment filter and handler writes.
         bound_comments = (record.get("origin_thread_id") and not operator
                           and verb in _HANDLER_WRITES | {"asset.comments.list"})
-        if not doc and not bound_comments:
+        if not doc and not bound_comments and not (desk and verb in _HANDLER_WRITES):
             if record.get("origin_thread_id"):
                 if verb in {"asset.review.set", "asset.comments.send_to_chat"}:
                     return await self._standalone_review(record, msg, ok, pending_receipts)
@@ -476,7 +486,7 @@ class Assets:
             if failure:
                 return self._error(request_id, failure["error_code"], message=failure.get("message", ""))
         result = await self._call("review_write", record=record, actor=actor, msg=msg, question=question,
-                                  home_answer_actor=home_answer_actor)
+                                  home_answer_actor=home_answer_actor, desk=desk)
         await self._broadcast_update(record)
         if verb == "asset.review.submit":
             pending_receipts[result["result"]["submit_id"]] = result
@@ -793,7 +803,12 @@ class Assets:
         return sorted(scoped)
 
     async def _asset_get(self, msg: dict, request_id: str) -> dict:
-        record = await self._require_record(msg, allow_front_desk_catalog=True)
+        try:
+            record = await self._require_record(msg, allow_front_desk_catalog=True)
+        except ValueError as exc:
+            if str(exc) != "asset_unauthorized":
+                raise
+            record, _ = await self._front_desk_report(msg)
         return {"type": "asset.get.ok", "request_id": request_id,
                 "session_key": self._record_key(record),
                 "asset": {**record, "read": bool(record.get("read_at"))}}
@@ -957,6 +972,44 @@ class Assets:
             if "expected_revision" in msg:
                 review.check_revision(record, msg)
         return record
+
+    async def _is_front_desk(self, msg: dict) -> bool:
+        try:
+            return bool(await self._catalog_front_desk(msg))
+        except ValueError:
+            return False
+
+    async def _front_desk_report(self, msg: dict, *, desk_write: bool = False) -> tuple[dict, dict]:
+        """A report with no thread that ordinary access refused, for the current front desk.
+
+        Only the read, reply and resolve verbs reach this. `_require_record`
+        stays unchanged because it also serves the verbs the desk may not use.
+        A write needs the desk fence held, so the authority proved here still
+        holds when the store commits.
+        """
+        verb = msg.get("type")
+        if verb not in _HANDLER_READS | _HANDLER_WRITES:
+            raise ValueError("asset_unauthorized")
+        desk = {**await self._catalog_front_desk(msg), "reason": _DESK_REASON,
+                "request_id": str(msg.get("request_id") or "")}
+        target = self._target_session_key(msg, required=False)
+        if target == self._stream_session_key(desk["identity"]):
+            target = None  # The CLI names the caller's seat when no target is requested.
+        reports = [record for record in await self._call("find_assets_by_id", asset_id=_asset_id(msg))
+                   if record.get("content_type") == "report" and not record.get("origin_thread_id")
+                   and (target is None or self._record_in_session(record, target))]
+        if not reports:
+            raise ValueError("asset_unauthorized")
+        if len(reports) > 1:
+            raise ValueError("asset_spec_ambiguous")
+        record = reports[0]
+        if verb in _HANDLER_WRITES:
+            if verb == "asset.comment.add" and not msg.get("parent_comment_id"):
+                raise ValueError("asset_unauthorized")
+            review.check_revision(record, msg)
+            if not desk_write:
+                raise ValueError("asset_unauthorized")
+        return record, desk
 
     async def _authorized_record(self, msg: dict, *, allow_front_desk_catalog: bool) -> dict:
         asset_id = _asset_id(msg)

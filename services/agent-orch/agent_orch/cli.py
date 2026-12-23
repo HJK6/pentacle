@@ -3943,6 +3943,8 @@ def asset(args: argparse.Namespace) -> int:
                     args, caller_stream_id=caller_stream_id, require_stream_id=not args.spec_id)
                 payload.update(type="asset.comment.add", asset_id=extra[0], parent_comment_id=extra[1],
                                body=args.text)
+                if getattr(args, "expected_revision", None) is not None:
+                    payload["expected_revision"] = args.expected_revision
                 response = asyncio.run(asset_review_once(config, payload, timeout=timeout))
                 _print_response(response)
                 return 0 if response.get("type") == "asset.comment.add.ok" else 1
@@ -3966,6 +3968,8 @@ def asset(args: argparse.Namespace) -> int:
                 )
                 if getattr(args, "note", None):
                     payload["note"] = str(getattr(args, "note"))
+                if getattr(args, "expected_revision", None) is not None:
+                    payload["expected_revision"] = args.expected_revision
                 response = asyncio.run(
                     asset_comment_resolve_once(config, payload, timeout=timeout)
                 )
@@ -7796,6 +7800,9 @@ def build_parser() -> argparse.ArgumentParser:
     asset_parser.add_argument("--asset-id")
     asset_parser.add_argument("--thread-id", type=_thread_id_arg, help="Source thread ID. The desk uses its protected home after cutoff.")
     asset_parser.add_argument("--unresolved", action="store_true")
+    asset_parser.add_argument("--expected-revision", type=int,
+                              help="Report revision a comment reply or resolution answers. The front desk must pass it "
+                                   "for another seat's report.")
     asset_parser.add_argument("--note")
     asset_parser.add_argument("--text")
     asset_parser.add_argument("--json", action="store_true")
