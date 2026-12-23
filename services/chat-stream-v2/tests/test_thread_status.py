@@ -608,13 +608,11 @@ async def test_merged_survivor_cannot_write_even_with_current_lead(tmp_path):
         source = await input_source(h, "goal")
         await update(h, "initial", [{"kind": "objective", "text": "Goal", "source": source}])
         other = (await command(h, "open", caller=desk, title="Other"))["thread_id"]
-        await h.ledger.request("setting.set", {"name": "thread.evolution.writes", "value": "on"}, OPERATOR)
         first = await command(h, "show", other)
         survivor = await command(h, "show", h.thread)
         await command(h, "merge", other, caller=desk, survivor_id=h.thread, request_id="join",
                       expected_revision=first["revision"], expected_survivor_revision=survivor["revision"],
                       reason="Synthetic merge")
-        await h.ledger.request("setting.set", {"name": "thread.evolution.writes", "value": "off"}, OPERATOR)
         with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
             await update(h, "merged", [{"kind": "progress", "outcome": "No"}])
         assert (await read(h))["current"]["progress"] is None

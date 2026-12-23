@@ -78,6 +78,18 @@ def _legacy_full_replay_contract(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _retired_evolution_paths(request, monkeypatch):
+    """General filing and private direct starts were reachable only with thread.evolution.writes on.
+
+    The daemon now refuses them. Their tests keep the remaining code under test until it is deleted.
+    """
+    if request.node.get_closest_marker("retired_evolution_path"):
+        import thread_registry
+
+        monkeypatch.setattr(thread_registry, "evolution_writes", lambda: True)
+
+
+@pytest.fixture(autouse=True)
 def _direct_handoff_finish_starts_after_claim(request, monkeypatch):
     """A direct `_finish_handoff` call first reserves the successor, as the claim does.
 

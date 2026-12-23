@@ -9,7 +9,7 @@ from test_thread_direct import (OPERATOR, close_lead, direct, install_fake_launc
 from test_thread_evolution import decide
 from test_thread_registry import command
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = [pytest.mark.usefixtures("virtual_submission_clock"), pytest.mark.retired_evolution_path]
 
 
 async def assert_no_reservation(h):

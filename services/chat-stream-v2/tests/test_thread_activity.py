@@ -15,7 +15,7 @@ from test_thread_direct import close_lead, direct, native_event
 from test_thread_evolution import decide
 from test_thread_registry import command
 
-pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+pytestmark = [pytest.mark.usefixtures("virtual_submission_clock"), pytest.mark.retired_evolution_path]
 
 
 @asynccontextmanager

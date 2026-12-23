@@ -257,7 +257,9 @@ def test_real_queue_evidence_and_audit_across_handoff(tmp_path, monkeypatch, pro
             filing = ThreadLedgerFiling(h.ledger)
             provider = Provider(h.store, host="node-a")
             pasted = []
-            async def paste(name, text, **kwargs):
+            async def paste(name, text, *, before_body=None, **kwargs):
+                if before_body is not None:
+                    await before_body()
                 pasted.append((name, text))
                 if proof:
                     stream = "node-a:" + name

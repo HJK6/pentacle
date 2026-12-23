@@ -1085,3 +1085,36 @@ def test_recent_event_window_ends_after_active_ttl():
     clock["ms"] += 2000  # event is ttl + 1 s old and the capture read idle
     asyncio.run(presence.refresh_active_working())
     assert tmux.checked_calls == 2
+
+
+def test_bound_claude_turn_stays_observed_without_a_fresh_transcript_event():
+    """A direct Home turn can begin while the transcript reader is far behind."""
+    sid, other, generation = f"{LOCAL}:v2-bound-desk", f"{LOCAL}:v2-other", "desk-generation"
+    sessions = _sessions_with([
+        {**_row(LOCAL, "v2-bound-desk"), "provider": "claude", "session_generation": generation},
+        {**_row(LOCAL, "v2-other"), "provider": "claude", "session_generation": "other-generation"},
+    ])
+    tmux = _CheckedPreviewTmux((0, "v2-bound-desk\t2473467\nv2-other\t2473468\n"), "ready\n❯\n")
+    hosts = _FakeHosts(LOCAL, {LOCAL: tmux}, online={LOCAL: True})
+    presence = RemotePresence(sessions, hosts, config=PresenceConfig(preview_cache_ttl_s=0))
+    presence.bound_turn_targets = lambda: {(sid, generation), (other, "retired-generation")}
+    clock = {"ms": 1_000_000}
+    presence._now_ms = lambda: clock["ms"]
+    asyncio.run(presence.refresh_active_working())
+    assert not sessions.get(sid).get("working")
+    assert not sessions.get(other).get("working")
+
+    # This is the live shape observed at 11:20Z: the spinner is already 7s
+    # into its turn, while the most recent admitted transcript event is old.
+    clock["ms"] += 60_000
+    tmux.preview = "✻ Whirlpooling… (7s · ↓ 417 tokens)\n────────────\n❯\n────────────\n  esc to interrupt"
+    asyncio.run(presence.refresh_active_working())
+    assert sessions.get(sid)["working"] is True
+    assert presence.current_turn_started_ms(sid, generation) == clock["ms"] - 7000
+    assert not sessions.get(other).get("working")
+
+    tmux.preview = "✻ Churned for 9s · done 11:20 AM\n────────────\n❯\n────────────"
+    clock["ms"] += presence.cfg.working_clear_grace_ms + 1000
+    asyncio.run(presence.refresh_active_working())
+    assert not sessions.get(sid).get("working")
+    assert presence.current_turn_started_ms(sid, generation) is None

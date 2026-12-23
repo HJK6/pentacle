@@ -569,3 +569,48 @@ if __name__ == "__main__":  # pragma: no cover
         if name.startswith("test_") and callable(fn):
             fn()
             print(f"ok {name}")
+
+
+def test_sweep_captures_an_active_hidden_seat_after_a_terminal_report() -> None:
+    """A stale idle overlay must not let the report sweep reap an active turn."""
+
+    class ActiveSpinnerTmux:
+        async def capture_checked(self, _name, **_kwargs):
+            return "✻ Tinkering… (48s · thinking)\n────────────\n  esc to interrupt\n"
+
+        async def has_session(self, _name):
+            return True
+
+        async def kill_session(self, _name):
+            raise AssertionError("the live turn must remain open")
+
+    async def go() -> None:
+        store = Store(":memory:")
+        store.start()
+        try:
+            tmux = ActiveSpinnerTmux()
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
+            reconciler = SessionReconciler(
+                sessions, _NoHosts(), config=ReconcileConfig(interval_s=60, threshold_checks=2)
+            )
+            await store.open_session("hosta", "leader-live", visibility="hidden")
+            await store.open_session(
+                "hosta", "worker-live", parent_stream_id="hosta:leader-live",
+                visibility="hidden", self_close_on_completion=True,
+            )
+            await sessions.refresh()
+            await _seed_terminal_report(sessions, store, "hosta:worker-live")
+
+            # The previous observation can be idle when a new direct message
+            # starts a native turn without a fresh transcript event.
+            sessions.apply_live("hosta:worker-live", working=False, working_label="")
+            counters = await reconciler.reconcile_once()
+
+            assert counters["self_close_swept"] == 0
+            assert (await store.fetch_session("hosta", "worker-live"))["status"] == "open"
+            audit = await store.latest_close_audit("hosta:worker-live")
+            assert audit["disposition"] == "deferred" and audit["reason"] == "defer_if_working: capture_liveness=idle working=True"
+        finally:
+            store.stop()
+
+    asyncio.run(go())

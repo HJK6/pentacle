@@ -9,7 +9,7 @@ from test_thread_brief import OPERATOR
 from test_thread_filing import run_with_questions, seed_question, set_stored_answer
 from test_thread_lead_delivery import setup
 from test_thread_publish_tags import run
-from test_thread_registry import command, configure, enable_evolution, opened, tag, timeline
+from test_thread_registry import command, configure, opened, tag, timeline
 
 
 async def decide(h, action, identity, key, **args):
@@ -21,7 +21,6 @@ async def decide(h, action, identity, key, **args):
 def test_new_question_while_retiring_keeps_its_lead(tmp_path):
     async def body(h, db):
         await setup(h)
-        await enable_evolution(h)
         lock = asyncio.Lock()
         requested = asyncio.Event()
 
@@ -52,7 +51,6 @@ def test_new_question_while_retiring_keeps_its_lead(tmp_path):
 def test_merge_both_links_then_undo_keeps_new_activity(tmp_path):
     async def body(h):
         await configure(h)
-        await enable_evolution(h)
         first = await opened(h, "First")
         second = await opened(h, "Second")
         for name, identity in (("a", first), ("b", second)):
@@ -73,18 +71,14 @@ def test_merge_both_links_then_undo_keeps_new_activity(tmp_path):
     run(tmp_path, body)
 
 
-def test_due_reopens_once_with_new_writes_disabled(tmp_path):
+def test_due_reopens_once(tmp_path):
     from test_thread_publish_tags import prepare_ledger
     from thread_reply_duty import return_due
 
     async def body(h):
         await configure(h)
-        await enable_evolution(h)
         tid = await opened(h, "Deferred work")
         parked = await decide(h, "defer", tid, "date", due_at="2000-01-01T00:00:00Z")
-        await h.ledger.request("setting.set", {"name": "thread.evolution.writes", "value": "off"}, OPERATOR)
-        with pytest.raises(ValueError, match="thread_evolution_disabled"):
-            await decide(h, "retire", tid, "no")
         await prepare_ledger(h)
         review = await command(h, "review")
         assert review == await command(h, "review")
@@ -102,7 +96,6 @@ def test_desk_ruling_binds_the_exact_decision_and_cannot_be_reused(tmp_path):
 
     async def body(h, db):
         await configure(h)
-        await enable_evolution(h)
         tid = await opened(h, "Composer")
         revision = (await command(h, "show", tid))["revision"]
         args = dict(thread_id=tid, reason="Replaced", expected_revision=revision, ruling_id="q-ruling")
@@ -124,20 +117,16 @@ def test_desk_ruling_binds_the_exact_decision_and_cannot_be_reused(tmp_path):
     run_with_questions(tmp_path, body)
 
 
-def test_cleanup_switch_covers_legacy_calls_and_open_promises(tmp_path):
-    from test_assistant_owed import auth, owed
+def test_open_promise_blocks_retire(tmp_path):
+    from test_assistant_owed import owed
     async def body(h):
         await configure(h)
         tid = await opened(h, "Promised work")
-        await enable_evolution(h)
         await h.route("open-input")
         await tag(h, "open-input", tid)
         await owed(h, "open", label="Follow up", message_id="open-input")
         before = await command(h, "show", tid)
         with pytest.raises(ValueError, match="thread_commitment_pending"):
             await decide(h, "retire", tid, "early")
-        for action in ("park", "finish"):
-            with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
-                await command(h, action, tid, caller=auth(h))
         assert await command(h, "show", tid) == before
     run(tmp_path, body)

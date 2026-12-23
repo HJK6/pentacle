@@ -90,10 +90,11 @@ def test_comms_writes_exchange_in_the_same_tell_delivery_row(monkeypatch, prepar
                 calls.append(("exchange", tell_id))
                 return exchange_fields(binding, tell_id, body, enqueued_at)
 
-            async def put_delivery(tell_id, envelope):
+            async def put_delivery(tell_id, envelope, *, thread_work_check=None):
+                assert thread_work_check is None
                 calls.append(("put", tell_id))
                 writes.append((tell_id, deepcopy(envelope["delivery"])))
-                return await put(tell_id, envelope)
+                return await put(tell_id, envelope, thread_work_check=thread_work_check)
 
             async def promote_delivery(tell_id, digest, **kwargs):
                 envelope = kwargs.get("prepared_result")

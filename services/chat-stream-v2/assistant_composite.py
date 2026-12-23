@@ -24,6 +24,7 @@ import uuid
 from typing import Any, Awaitable, Callable, Protocol
 
 from v2_runtime import primary_assistant_name
+from commit_wake import CommitWake
 
 from assistant_router import AssistantRouterProcessError
 import voice_answers as voice_answers_v1
@@ -428,6 +429,10 @@ class AssistantComposite:
         #: assistants with no scoped push subscribers.
         self.reply_push: Callable[..., Awaitable[None]] | None = None
         self._dispatch_tasks: set[asyncio.Task[None]] = set()
+        self._direct_delivery_wake = CommitWake(boot=False)
+        self._direct_delivery_ids: set[str] = set()
+        self._direct_delivery_sweep_interval_s = 120.0
+        self._direct_delivery_batch_size = 32
         self._owner = f"assistant-router-{uuid.uuid4().hex[:12]}"
         self._activity_lock = asyncio.Lock()
         self._activity = {"version": 1, "inputs": {}, "pending_count": 0, "waiting_for_operator_count": 0, "oldest_pending_at": None, "has_more": False}
@@ -775,9 +780,112 @@ class AssistantComposite:
         result = await self.store.recover_assistant_composite_routes(
             stream_id=self.config.stream_id,
         )
+        try:
+            await self.reconcile_direct_delivery()
+        except (TimeoutError, sqlite3.Error, ValueError):
+            log.warning("Direct delivery recovery unavailable stream=%s", self.config.stream_id)
         await self.refresh_activity()
         self._wake_worker()
         return result
+
+    def observe_direct_delivery(self, event):
+        """Wake only for a committed input to this bound native seat."""
+        request = event.get("request_id")
+        if (self.enabled and self.config.direct_primary
+                and event.get("stream_id") == self.config.direct_primary_stream_id
+                and event.get("kind") == "USER"
+                and isinstance(request, str) and request.startswith("assistant-direct-")):
+            self._direct_delivery_ids.add(request)
+            self._direct_delivery_wake.wake()
+
+    async def reconcile_direct_delivery(self, ids=None, *, after_rowid=None, limit=None):
+        """Reconcile a bounded row set; a bad proof row cannot block later rows."""
+        if not self.enabled or not self.config.direct_primary:
+            return after_rowid, False
+        from store_routing import direct_dispatch_user_proof
+
+        target, generation = self.config.direct_primary_stream_id, self.config.direct_primary_generation
+        batch_size = max(1, int(limit or self._direct_delivery_batch_size))
+        dispatch_ids = None if ids is None else sorted({str(value) for value in ids})
+        if dispatch_ids == []:
+            return after_rowid, False
+
+        def pending(conn):
+            query = ("SELECT rowid AS _direct_delivery_rowid, * FROM v2_assistant_composite_routes "
+                     "WHERE stream_id=? AND route_target=? AND route_target_generation=? "
+                     "AND routing_state='resolved' "
+                     "AND delivery_state IN ('committed_pending','uncertain') "
+                     "AND json_extract(route_json,'$.admission_mode')='direct_primary'")
+            args = [self.config.stream_id, target, generation]
+            if dispatch_ids is not None:
+                query += " AND dispatch_id IN (" + ",".join("?" for _ in dispatch_ids) + ")"
+                args.extend(dispatch_ids)
+            elif after_rowid is not None:
+                query += " AND rowid>?"
+                args.append(int(after_rowid))
+            query += " ORDER BY rowid LIMIT ?"
+            args.append(batch_size)
+            return [dict(row) for row in conn.execute(query, args)]
+
+        routes = await self.store.read_feature(pending)
+        changed = False
+        for route in routes:
+            def proved(conn):
+                return direct_dispatch_user_proof(conn, route) is not None
+
+            try:
+                if await self.store.read_feature(proved, slow=True):
+                    applied = await self.store.update_assistant_composite_route(
+                        route["route_id"], routing_state="resolved", delivery_state="landed",
+                        expected_dispatch_id=route["dispatch_id"], expected_routing_state="resolved",
+                        expected_delivery_state=route["delivery_state"], expected_route_target=target,
+                        expected_route_target_generation=generation, require_direct_user_proof=True,
+                    )
+                    changed |= applied is not None
+            except (TimeoutError, sqlite3.Error, ValueError):
+                log.warning("Direct delivery row unavailable stream=%s dispatch=%s",
+                            self.config.stream_id, route["dispatch_id"])
+        if changed:
+            await self.refresh_activity()
+        cursor = int(routes[-1]["_direct_delivery_rowid"]) if routes else after_rowid
+        return cursor, len(routes) == batch_size
+
+    async def run_direct_delivery_reconciliation(self):
+        loop = asyncio.get_running_loop()
+        interval = max(0.01, float(self._direct_delivery_sweep_interval_s))
+        batch_size = max(1, int(self._direct_delivery_batch_size))
+        next_sweep = loop.time() + interval
+        sweep_cursor = None
+        while True:
+            await self._direct_delivery_wake.wait(max(0.0, next_sweep - loop.time()))
+            ids, self._direct_delivery_ids = self._direct_delivery_ids, set()
+            ordered_ids = sorted(ids)
+            selected, remaining = set(ordered_ids[:batch_size]), ordered_ids[batch_size:]
+            if remaining:
+                self._direct_delivery_ids.update(remaining)
+                self._direct_delivery_wake.wake()
+            if selected:
+                try:
+                    await self.reconcile_direct_delivery(selected, limit=batch_size)
+                except (TimeoutError, sqlite3.Error, ValueError):
+                    self._direct_delivery_ids.update(selected)
+                    log.warning("Direct delivery batch unavailable stream=%s", self.config.stream_id)
+
+            now = loop.time()
+            if now < next_sweep:
+                continue
+            try:
+                sweep_cursor, has_more = await self.reconcile_direct_delivery(
+                    after_rowid=sweep_cursor, limit=batch_size)
+            except (TimeoutError, sqlite3.Error, ValueError):
+                log.warning("Direct delivery sweep unavailable stream=%s", self.config.stream_id)
+                next_sweep = loop.time() + interval
+                continue
+            if has_more:
+                next_sweep = loop.time()
+            else:
+                sweep_cursor = None
+                next_sweep = max(next_sweep + interval, loop.time() + interval)
 
     def activity_snapshot(self):
         return deepcopy(self._activity)
@@ -1897,6 +2005,9 @@ class AssistantComposite:
                 str(route["route_id"]), routing_state=str(route["routing_state"]),
                 **fence, delivery_state=state, error_code=error_code,
             )
+            if state in {"committed_pending", "uncertain"} and admission.get("admission_mode") == "direct_primary":
+                self._direct_delivery_ids.add(str(route["dispatch_id"]))
+                self._direct_delivery_wake.wake()
             if applied is None:
                 log.info("assistant dispatch receipt stale custody route=%s dispatch=%s target=%s receipt=%s",
                          route.get("route_id"), route.get("dispatch_id"), route.get("route_target"), state)

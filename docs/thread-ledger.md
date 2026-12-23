@@ -226,6 +226,82 @@ Only the operator can drop a security-stopped request via `thread.answer.v2`
 with `state: "dropped"`, a distinct stable operation ID in `request_id`,
 the original request ID, thread ID, dispatch ID and reason.
 
+### Answer several inputs together
+
+As the current lead, run `agent-orch thread-ledger thread pending-replies THREAD --json`.
+Read the inputs before answering. Each set lists its original thread, kind,
+members, assignment sequence and digest. Choose a member as the anchor.
+Use the matching command for that set.
+
+```sh
+agent-orch thread-ledger thread answer THREAD INPUT --assignment-sequence N --dispatch-id DISPATCH --reply-set DIGEST --message "Both files landed."
+agent-orch thread-ledger thread reply INPUT --reply-set DIGEST --final --message "Both files landed."
+agent-orch thread-ledger thread reply INPUT --reply-set DIGEST --next-final
+```
+
+The first command uses the saved anchor's dispatch. The second answers
+delegated messages. Delegated leads may use `--ack` before the final.
+Acknowledging stops first-response alerts. Work stays open until final.
+Saved requests and native Chats accept finals only. Each input keeps its
+own receipt and any classification, status, decision or promise duties.
+
+Saved and delegated sets cover exactly the listed inputs. Later arrivals
+stay open. If the result includes a non-null `next_cursor`, pass its JSON
+array unchanged, for example `--cursor '[41,null]'`. Continue until null,
+even if a page contains no eligible set. Each page has its own digests.
+The wake text stays compatible with old daemons. Its read result includes
+the `pending_replies` command. A retry uses the same anchor, digest and text. If the assignment or a member changes, read again.
+Existing single-message commands still work without a digest.
+
+The last command reserves the next native Chat final without posting.
+To answer a subset, repeat `--reply-subset INPUT` for each selected input,
+including the anchor. Then answer in the Chat. An uninterrupted singleton
+can settle automatically. Multiple inputs require a declaration. A queue
+receipt needs the corresponding stamped USER in the same generation.
+An intervening input or uncertain turn leaves the work for desk review.
+A retry alias carries the original send's assignment. The daemon can only
+verify the binding from authenticated ingress onward.
+
+An acknowledgment stops the first-response alert and leaves the final
+open. A returned delegation stays with the desk until the final. A status
+classification or saved decision does not answer a request. Finalizing a
+request does not close a promise. Use the existing Promises commands for
+due dates, handoff and closure.
+
+### Reconcile Chat receipts and roll back
+
+Only the bound desk can run `agent-orch thread-ledger thread reconcile-replies --json`.
+Preview is the default. Inspect the proposed events and unresolved IDs.
+Use `--mode apply` to revalidate and record proven singletons without
+sending anything. An already filed Plus singleton with an exact original
+assignment, claim and uninterrupted turn may gain its missing member link.
+Its old projection and receipt stay intact. The `preserved` field lists
+these links. For each mode, start at zero and pass each returned
+`next_cursor` as `--cursor` until null. Keep the applied journal IDs.
+Use `--mode reverse --journal-id N` to undo an unchanged repair.
+
+To resolve ambiguous history, pass the same reviewed JSON file with
+`--manifest FILE` to preview and apply. Supply `stream`, `thread`,
+`generation`, session `birth` and `members`. Each member needs
+`receipt_row`, `receipt_id`, `request_id` and two objects, `user` and
+`final`, each with numeric event `id` and `body_sha256` of the exact
+stored UTF-8 event JSON. List rejected final IDs in `excluded`. Include
+any previously filed members of a shared final in `prior` in the same
+format. Their original projection stays intact. A mismatch rejects the
+manifest as a unit.
+
+Before changing versions, quiesce input, notice delivery and background
+ticks. Drain in-flight deliveries and filing and preserve a database
+snapshot. Reconcile leases and uncertain tells through the original
+receiver proof. Never clear a claim to force delivery.
+On upgrade run restore before resuming delivery. Before downgrade, page through
+`--mode hold` while quiescent and verify a second pass changes nothing.
+This journals waiting registered rows as `no_reply`, preserving attention
+while preventing old filing from guessing a final. Keep completed keys and
+the journal. On re-upgrade, before resuming ticks, page through
+`--mode restore`. Only unchanged rows return to waiting. Review conflicts
+at the desk. The next filing pass rechecks authority and evidence.
+
 ### Follow up in an existing public thread
 
 For V2, opt into `append_protocol: "composite_v2"` on contextual
@@ -255,7 +331,26 @@ names the new lead in `append_target`. Send that exact pair as
 `expected_lead`. With `composite_v2`, the target is null. A fresh request
 is saved to the thread and the lead receives a reference to read and
 answer. Losing the verified assignment or restoring the old session
-revokes the composer. Earlier authorized history remains readable.
+revokes the composer. Earlier authorized history remains readable in full,
+also after a resumed session closes and moves to the archive. The archived
+session counts only if it closed within the latest run. Otherwise those
+entries show their opening words.
+
+A Plus Chat whose original session has confirmed death evidence keeps its
+history readable in full, with or without a successor lead. The same holds
+for a Chat the desk registered, from its registration on. This grants no
+send. A reply is returned in full when the rule that filed it links it to a
+question filed on the same thread. A reply filed before native links existed is
+shown the same way, for display only: the read names no question, writes
+nothing and settles nothing. Any native final, member or declaration for
+that turn leaves the reply to its own proof.
+
+Each of the operator's devices has its own credential. A full timeline read
+returns the same text of an ordinary thread to every unscoped operator
+credential, whichever device opened the thread or sent the message. Scoped
+credentials, seats, protected and private sources keep their own limits.
+Sending, retrying and reconciling a request still require the credential
+that sent it.
 
 For existing threads without a native binding, the scoped transcript
 uses Chat's message display, upload indicator and Working row. Opening
@@ -406,10 +501,9 @@ redirect a missing or merged selection to a different conversation.
 
 ### Closed messages in V2
 
-With V2 writes and lifecycle changes enabled, a contextual public
-`thread.show` that opted into `composite_v2` can return
-`closed_protocol: "composite_v2"` and the source revision. Keep the
-draft on the originating device. A refusal alone grants no routing
+A contextual public `thread.show` does not advertise `closed_protocol` while
+`thread.evolution.writes` is retired at `off`; it still returns the source
+revision. Keep the draft on the originating device. A refusal alone grants no routing
 permission. Refresh the source before presenting the choices.
 
 For an explicit operator Send, use `thread.append.v2` with the source
@@ -512,10 +606,11 @@ Do not rekey the request, clear a pending draft or delete lock files.
 ### Start a private conversation
 
 These authenticated daemon operations use the prefix `thread_ledger.thread.`.
-They require the `thread` tag kind. The operator controls
-`thread.evolution.writes`, which defaults to `off`. Enabling it admits new
-private starts, filing and versioned cleanup. Keep it off during rollout
-until clients support recovery and cleanup.
+They require the `thread` tag kind. `thread.evolution.writes` is retired
+at `off`: it reads as `off` marked retired and refuses `on` with
+`thread_setting_retired`. New private starts and lead relaunches are
+refused with `thread_evolution_disabled`. Existing private threads stay
+readable. The steps below describe the remaining code.
 
 1. On confirmation, save the draft with its unique request ID in the
    original operator's private storage. Send `direct.start` with
@@ -563,8 +658,7 @@ and the current revision. Use `file` with `thread_id`, `expected_filing`
 `linked_lanes` and `goal`. The home lane supplies the color. A null home
 clears filing. An operator override prevents later automatic changes.
 
-With `thread.evolution.writes` off and `thread.append.v2.enabled` on,
-the current desk or the exact current active lead may assign, move or clear
+With `thread.append.v2.enabled` on, the current desk or the exact current active lead may assign, move or clear
 the home lane of an open ordinary thread. Read the current filing first:
 
 ```sh
@@ -583,8 +677,9 @@ The narrow mode excludes protected Home, private/direct or ambiguous
 sources, merged and non-open threads, operator overrides, linked lane or
 goal filings, and unauthenticated or former leads. It accepts a proved
 ordinary Plus Chat without extending that Chat's send or append authority.
-Existing unmarked requests retain their initial-desk-placement and legacy
-evolution rules, including exact initial-placement retry and registration.
+Unmarked requests allow only the desk's initial placement, including exact
+retry and registration. Other filing, linked lanes and goals are refused
+with `thread_evolution_disabled`.
 
 To open an existing visible Chat from an ordinary thread on request, the
 current desk opens the thread and assigns the existing seat with
@@ -610,7 +705,7 @@ the asking lead. The original operator can see the native input reference
 on the corresponding question in `direct.show`. The survivor includes
 linked question history until the merge is undone.
 
-With evolution off and V2 append enabled, the current desk can record
+With V2 append enabled, the current desk can record
 an operator decision on a previously filed ordinary thread through
 `thread.finish`, `thread.park` or `thread.reopen`. Supply the original
 `thread_id`, a fresh `expected_revision`, a stable `request_id`, a
@@ -629,7 +724,8 @@ agent-orch thread-ledger thread finish THREAD --request-id KEY \
   --ruling-message-id INPUT_ID
 ```
 
-Use `thread park` with the same flags and `--due-at UTC_TIME` to park.
+Use `thread park` with the same flags and `--due-at UTC_TIME` to park, or
+`thread reopen` with the same flags to reopen.
 
 This path refuses protected, private and unfiled destinations, pending
 replies and active questions. It does not modify promises. Reconcile the
@@ -638,7 +734,7 @@ promises opened on publications. Finishing or parking releases the
 lead. Reopening restores the thread, without restoring that assignment.
 No other lifecycle or filing permission changes.
 
-For cleanup with evolution enabled, send `thread_id`, `expected_revision`, a unique `request_id`
+For versioned cleanup without a ruling message, send `thread_id`, `expected_revision`, a unique `request_id`
 and a reason. Read again if activity has changed the revision. The
 operator can decide directly. For an ordinary thread the bound desk can
 use `proposal` with the full action name (such as `thread.retire`) and
@@ -676,10 +772,8 @@ that would lose its lead blocks cleanup.
 - `review` lists possible duplicates, settled exchanges, overdue promises
   and due returns. Reading it neither changes state nor schedules work.
 
-To pause new starts and cleanup, set `thread.evolution.writes` to `off`
-and leave the tag kind enabled. Existing histories, outstanding reply
-recovery and scheduled returns remain available. Untouched legacy threads
-retain their original commands when the switch is off.
+These decisions need no setting. Untouched legacy threads retain their
+original commands.
 
 ### Start a new idea with a planner
 
@@ -932,8 +1026,9 @@ and `held` otherwise. A timeline rebuild leaves these records intact.
 
 Read `held` in `thread show` when taking over a thread. It lists messages
 oldest first, even while a copy is queued. Acknowledge or answer within
-60 seconds of **receiving** the message. Run one command per message from
-the current lead seat. An acknowledgement is optional.
+60 seconds of **receiving** the message. Use the current lead seat. An
+acknowledgement is optional. For a group, follow
+[Answer several inputs together](#answer-several-inputs-together).
 
 ```sh
 agent-orch thread-ledger thread reply <message-id> --ack --message "Checking the delivery log."

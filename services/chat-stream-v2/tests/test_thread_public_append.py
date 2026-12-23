@@ -1530,8 +1530,9 @@ def test_full_public_exchange_after_reconnect(tmp_path, monkeypatch):
         rows = {row["subject_kind"]: row for row in page["entries"]}
         assert rows["direct_message"]["subject_id"] == args["request_id"]
         assert rows["direct_reply"]["subject_id"] == str(event)
-        with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
-            await wire("timeline", h.peer(), thread=identity, full=True)
+        for denied in (h.peer(), {**OPERATOR, "scoped_principal": True}):
+            with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
+                await wire("timeline", denied, thread=identity, full=True)
 
         def compact(control):
             encoded = json.dumps(control)
@@ -1541,8 +1542,11 @@ def test_full_public_exchange_after_reconnect(tmp_path, monkeypatch):
         assert not {"direct_message", "direct_reply"} & {row["subject_kind"] for row in separate["entries"]}
         compact(separate)
         compact(await wire("timeline", OPERATOR, thread=identity))
-        for caller in (desk, {**OPERATOR, "operator_principal": "operator:other"}, {**OPERATOR, **h.peer()}):
+        for caller in (desk, {**OPERATOR, **h.peer()}):
             compact(await wire("timeline", caller, thread=identity, full=True))
+        # The operator's other devices have their own credentials.
+        device = {**OPERATOR, "operator_principal": "operator:other"}
+        assert (await wire("timeline", device, thread=identity, full=True))["entries"] == page["entries"]
         for standing in (True, None):
             ledger.public_append_standing_checker = lambda conn, source: standing
             compact(await wire("timeline", OPERATOR, thread=identity, full=True))

@@ -149,13 +149,16 @@ def check_pending(conn, stream, thread_id, *, preserve_owed=False):
         raise ValueError("thread_commitment_pending")
 
 
-def check_close(conn, thread_id, questions_path, report_error):
+def check_close(conn, thread_id, questions_path, report_error, *, return_delegations=False):
     """Additional work that follows the thread through reassignment and deferral."""
-    from thread_record import pending_rows
     from thread_registry import thread_source_ids
 
     sources = thread_source_ids(conn, thread_id)
-    if pending_rows(conn, sources, 0, 1):
+    from thread_organization import unanswered
+    stream = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (thread_id,)).fetchone()
+    # Unmanaged finish returns the composite duty to the desk. Saved and native
+    # inputs have no such return path and still guard closure.
+    if stream and unanswered(conn, None if return_delegations else stream[0], None).intersection(sources):
         raise ValueError("thread_pending_reply")
     if questions_path:
         with tags.open_questions(questions_path) as db:
@@ -168,7 +171,7 @@ def check_close(conn, thread_id, questions_path, report_error):
 
 
 def governed(conn, thread_id, action, args):
-    return tags.setting(conn, tags.EVOLUTION) == "on" or action in ACTIONS or managed(conn, thread_id) or any(
+    return action in ACTIONS or managed(conn, thread_id) or any(
         key in args for key in ("expected_revision", "reason", "evidence", "due_at", "return_event"))
 
 
@@ -315,7 +318,6 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
         args = dict(args, request_id="ruling:" + args["ruling_id"])
     if replay(conn, identity, action, args, actor, generation):
         return _show(conn, stream, identity, questions_path=questions_path)
-    from thread_registry import require_evolution
     if desk_cleanup:
         from thread_organization import unanswered, waiting
         if args.get("expected_revision") != revision(conn, identity, questions_path):
@@ -335,7 +337,6 @@ def request(conn, stream, action, args, actor, generation, current, *, questions
         else:
             check_close(conn, identity, questions_path, report_error)
     else:
-        require_evolution(conn)
         transition_guard(conn, stream, identity, action, args, actor, generation, questions_path, desk_merge=desk_merge)
     _text(args.get("request_id"), "thread_request_id_invalid")
     if canonical_thread_id(conn, identity) != identity and action != "thread.merge.undo":
