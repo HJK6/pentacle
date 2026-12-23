@@ -19,6 +19,7 @@ const { createThreadDraftQueue } = require('./thread_draft_queue');
 const { createThreadChat } = require('./thread_chat');
 const { threadOpeningView } = require('./thread_opening');
 const { replyRoute } = require('./assistant_thread_labels');
+const { renderLedgerDelivery } = require('./chat');
 
 // The web bridge deliberately collapses rejected scoped RPCs to
 // thread_unavailable. This includes denials whose daemon detail is private.
@@ -51,7 +52,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   if (boundary.current().scope !== namespace || boundary.current().connectionGeneration !== initial.connectionGeneration) {
     store.close(); throw new Error('Threads unavailable');
   }
-  let disposed = false, view, session, lastShow = null, selectedReady = Promise.resolve(), activeComposer = null;
+  let disposed = false, view, session, lastShow = null, selectedReady = Promise.resolve(), activeComposer = null, addressedDelivery = null;
   let factsShowEpoch = 0, factsAcceptedShow = null, scopeLost = false;
   let filingShowEpoch = 0, filingBindingTicket = 0, filingBinding = null;
   let sends = new Map();
@@ -504,8 +505,15 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   function refresh(state, { filingOnly = false } = {}) {
     if (disposed || !view) return;
     if (addressedRoute) {
-      if (state.denied) { void activeComposer?.dispose(); host.textContent = 'Thread unavailable. Your draft is saved.'; }
-      else activeComposer?.historyRendered(host);
+      if (state.denied) {
+        if (addressedDelivery) { addressedDelivery.replaceChildren(); addressedDelivery.hidden = true; }
+        void activeComposer?.dispose();
+        host.textContent = 'Thread unavailable. Your draft is saved.';
+      } else if (addressedDelivery) {
+        renderLedgerDelivery(addressedDelivery, state.history, sends, state.latestAccepted);
+        images.hydrate(addressedDelivery);
+        activeComposer?.historyRendered(addressedDelivery);
+      }
       return;
     }
     if (!state.selected && boundary.current().threadId) { boundary.select(null); lastShow = null; clearSummary(); }
@@ -660,7 +668,12 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   }
   if (addressedRoute) {
     host.replaceChildren();
-    view = { destroy() { return activeComposer?.dispose(); } };
+    if (addressedVoice) {
+      addressedDelivery = host.ownerDocument.createElement('div');
+      addressedDelivery.className = 'assistant-thread-delivery';
+      addressedDelivery.hidden = true; addressedVoice.append(addressedDelivery);
+    }
+    view = { destroy() { addressedDelivery?.remove(); return activeComposer?.dispose(); } };
     selectThread(initialThreadId);
     const thread = { id: initialThreadId, title: '' };
     void selectedReady.then(() => {

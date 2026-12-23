@@ -465,6 +465,7 @@ function clearAddress() {
   prior.root.remove(); prior.voice.remove();
   assistantComposerControl = null;
   assistantComposerStream = null;
+  if (currentPicture?.addressed === prior) closeDashboard();
 }
 function cancelAddress() {
   clearAddress(); mountAssistantComposer(assistantSession()?.stream_id);
@@ -478,6 +479,7 @@ function refuseAddress(address) {
   address.editor.replaceChildren();
   address.voice.replaceChildren();
   address.editor.textContent = 'Thread unavailable. Your draft is saved.';
+  if (currentPicture?.addressed === address) closeDashboard();
 }
 async function addressAssistantReply(id) {
   const label = assistantLabels.labels().get(id);
@@ -510,6 +512,16 @@ async function addressAssistantReply(id) {
   const voice = node('div', 'voice-host', assistantThread);
   const address = { id, home, root, editor, voice, scope: start, route };
   addressedThread = address;
+  voice.addEventListener('click', event => {
+    if (addressedThread !== address || address.refused) return;
+    const copy = event.target.closest('.assistant-thread-delivery .slot-chat-copy-btn');
+    if (copy) { copyChatText(copy); return; }
+    const thumbnail = event.target.closest('.assistant-thread-delivery ' + pictures.selector);
+    if (thumbnail?.dataset.viewerSrc) void cc.threadScopeGet().then(current => {
+      if (addressedThread === address && !address.refused && voice.contains(thumbnail) && sameScope(start, current))
+        openPicture(assistantInner, thumbnail, 'assistant', address);
+    }).catch(() => {});
+  });
   assistantComposerControl = { focus: () => editor.querySelector('[data-next-message]')?.focus(),
     cancelRecording: () => address.control?.cancelRecording?.(), dispose: clearAddress };
   if (route.kind === 'native') {
@@ -733,11 +745,11 @@ function paintTranscript(...args) { return chatWindow.paintTranscript(...args); 
 function paintRows(...args) { return chatWindow.paintRows(...args); }
 function showEarlier(...args) { return chatWindow.showEarlier(...args); }
 function attachTranscriptScroll(...args) { return chatWindow.attachTranscriptScroll(...args); }
-function openPicture(transcript, thumbnail, source) {
+function openPicture(transcript, thumbnail, source, addressed) {
   const picture = pictures.pictureFrom(transcript, thumbnail);
   state.layout = layout.follow(state.layout, source, picture.id, innerWidth);
   if (state.layout.dash === picture.id) {
-    currentPicture = { ...picture, thread: transcript === threadCard };
+    currentPicture = { ...picture, thread: transcript === threadCard, addressed };
     void pictureViewer.open(picture, () => imageAttachments.source(thumbnail));
   }
   syncLayout();
@@ -782,6 +794,11 @@ async function jumpAssistantQuote(key) {
   row.scrollIntoView?.({ block: 'center' });
   assistantQuoteBack.textContent = 'Back to reply'; assistantQuoteBack.hidden = false;
 }
+function copyChatText(copy) {
+  void navigator.clipboard.writeText(copy.dataset.copyText || '');
+  copy.textContent = 'Copied';
+  setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
+}
 function attachTranscript(transcript, source) {
   attachTranscriptScroll(transcript, () => paintTranscript(transcript, transcript.dataset.streamId));
   transcript.addEventListener('click', event => {
@@ -817,11 +834,7 @@ function attachTranscript(transcript, source) {
   const laneUpdate = event.target.closest('.slot-chat-lane-update[data-lane-id]');
   if (laneUpdate && transcript === assistantInner) { openLaneTarget(laneUpdate.dataset.laneId); return; }
   const copy = event.target.closest('.slot-chat-copy-btn');
-  if (copy) {
-    void navigator.clipboard.writeText(copy.dataset.copyText || '');
-    copy.textContent = 'Copied';
-    setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
-  }
+  if (copy) copyChatText(copy);
   const retry = event.target.closest('.slot-chat-send-retry');
   if (retry) store.retryOptimisticSend(retry.dataset.optimisticId);
   const discard = event.target.closest('.slot-chat-send-discard');

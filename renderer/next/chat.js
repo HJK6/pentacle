@@ -308,6 +308,17 @@ function mountChat(host, conversation = {}) {
   return api;
 }
 function chatFor(host) { return chatMounts.get(host) || mountChat(host); }
+// An addressed editor in Home uses the same local delivery rows, without
+// opening or copying the destination's conversation into Home.
+function renderLedgerDelivery(host, history, sends, latestAccepted) {
+  const entries = withThreadSends(history, sends, latestAccepted).filter(row => row.local === true);
+  const renderer = sharedView(host);
+  renderer.replaceTranscriptHtml(host, renderer.renderTranscriptTimelineHtml(ledgerDetail(entries), undefined, {
+    showDashboardLinks: true, pictureCards: true, allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true,
+  }));
+  decorateSendLines(host);
+  host.hidden = entries.length === 0;
+}
 function renderLedgerHistory(host, entries, { exactSource = false } = {}) {
   const chat = chatFor(host);
   chat.replace(chat.markup({ source: { detail: ledgerDetail(exactSource ? entries : entries.filter(meaningfulChatEntry)) },
@@ -695,5 +706,5 @@ function createChatWindow({ source, actions, extras, env }) {
   return { paintTranscript, paintRows, showEarlier, attachTranscriptScroll, revealNativeSource, revealNativeOccurrence, revealNativeMessage, updateNativeSummary, clearBoundMarkers() { boundMarkers.clear(); }, clearMarkers() { homeMarkers.clear(); boundMarkers.clear(); } };
 }
 
-module.exports = { createChatWindow, mountChat, chatFor, renderLedgerHistory, revealChatRow, withThreadSends, threadChatEntryKey, threadMarkSvg,
+module.exports = { createChatWindow, mountChat, chatFor, renderLedgerHistory, renderLedgerDelivery, revealChatRow, withThreadSends, threadChatEntryKey, threadMarkSvg,
   paneFor, selecting, atLatest, moveTo, transcriptRows, transcriptPlace, restoreTranscriptPlace };
