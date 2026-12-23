@@ -242,3 +242,30 @@ test('design refusal followed by actual thread-show denial clears hidden supplem
   assert.doesNotMatch(doc.body.textContent,/Authorized goal|Approved choice|Requested review/);
   assert.equal(doc.querySelector('.thread-status-content').childElementCount,0);
 });
+
+for (const selectedText of [false,true]) test('QA: refused Status refresh withdraws saved facts even during text selection = '+selectedText, async t=>{
+  const dom=new JSDOM('<div id="host"></div>',{pretendToBeVisual:true}), namespace='a'.repeat(64);
+  const id=wire.show.thread_id, date='2026-12-22T17:30:00Z';
+  const source={happened_at:date,subject_id:'original',subject_kind:'direct_message',subject_stream:'example:chat'};
+  const objective={sequence:1,kind:'objective',text:'Private saved objective',saved_at:date,source};
+  let denied=false, reads=0;
+  const scope=()=>({namespace,connectionGeneration:'1'});
+  const boundary=createThreadShellBoundary({readScope:async()=>scope()});
+  const cc={threadScopeGet:async()=>scope(),threadList:async()=>wire.list,threadShow:async()=>wire.show,threadTimeline:async()=>wire.timeline,
+    async threadSummary(_scope,thread_id,request_id){reads++; if(denied) throw Object.assign(new Error('Status refused'),{code:'thread_unavailable'});
+      return {type:'thread_ledger.thread.status.ok',thread_id,request_id,current:{objective,checks:[],decisions:[],progress:null},freshness:{objective_present:true,last_visible_save_at:date,progress_at:null,operator_messages_since_save:1},events:[objective],next_before:null};},
+    promptList:async()=>({type:'prompt.list.ok',questions:[]})};
+  const doc=dom.window.document;
+  const panel=await mountThreadPanel(doc.querySelector('#host'),{cc,boundary,env:dom.window,openStore:async()=>storeFixture()});
+  t.after(async()=>{await panel.destroy();dom.window.close();});
+  doc.querySelector('.threads-row').click();await flush();await flush();await flush();
+  doc.querySelector('.thread-status-chip').click();await flush();await flush();
+  assert.match(doc.querySelector('.thread-status-content').textContent,/Private saved objective/);
+  if(selectedText){const range=doc.createRange();const heading=doc.querySelector('.thread-status-objective h2');range.selectNodeContents(heading);dom.window.getSelection().removeAllRanges();dom.window.getSelection().addRange(range);assert.equal(dom.window.getSelection().isCollapsed,false);}
+  const before=reads;denied=true;
+  dom.window.dispatchEvent(new dom.window.Event('focus'));
+  for(let i=0;i<8;i++)await flush();
+  assert.ok(reads>before,'actual refused summary read');
+  console.log('status refresh refusal', {selectedText,reads,body:doc.querySelector('.thread-status-content').textContent});
+  assert.doesNotMatch(doc.querySelector('.thread-status-content').textContent,/Private saved objective/);
+});

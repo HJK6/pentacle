@@ -484,7 +484,7 @@ function createChatWindow({ source, actions, extras, env }) {
         && scroller.scrollTop < pane.lastTop && !atLatest(scroller)) pane.pinned = false;
     const stick = !element.dataset.rendered || pane.pinned;
     if (!flushOrigins && pane.holding && !stick) return;
-    if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; }
+    if (pane.holding && !flushOrigins) { pane.holding = false; pane.rows = FIRST_ROWS; }
     const oldHtml = element.dataset.rendered, oldRows = pane.rows, oldTail = pane.tail;
     const place = !stick && oldHtml !== undefined ? transcriptPlace(element) : null;
     const select = () => store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false });
@@ -537,7 +537,9 @@ function createChatWindow({ source, actions, extras, env }) {
       }
     }
     extras.paintMedia(element);
-    if (!pane.expanded && scroller.clientHeight && scroller.scrollHeight > 8 * scroller.clientHeight + 2) {
+    // Origin changes must repaint the held reading window without restoring
+    // its old HTML, which may contain an unauthorized label or quote.
+    if (!flushOrigins && !pane.expanded && scroller.clientHeight && scroller.scrollHeight > 8 * scroller.clientHeight + 2) {
       const boundary = normalBoundary(element);
       const visible = place?.key && [...element.querySelectorAll('[data-transcript-key]')].find(row => row.dataset.transcriptKey === place.key);
       const first = boundary && transcriptRows(element)[0];
@@ -569,6 +571,7 @@ function createChatWindow({ source, actions, extras, env }) {
       moveTo(scroller, pane, Math.max(0, top));
       pane.anchor = null;
     } else if (stick) moveTo(scroller, pane, scroller.scrollHeight);
+    else if (flushOrigins && place) moveTo(scroller, pane, restoreTranscriptPlace(element, place));
     pane.pinned = pane.expanded ? atLatest(scroller) : stick;
     updateBottom(element);
     scheduleFill(element, id);

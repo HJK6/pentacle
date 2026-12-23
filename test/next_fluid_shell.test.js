@@ -2686,7 +2686,7 @@ test('registered thread Status chip opens the single side panel without replacin
   assert.equal(input.value, 'Draft stays');
 });
 
-test('Assistant mounted reply labels use the real history fixture, exact older source and addressed native composer', async t => {
+for (const heldReader of [false,true]) test(heldReader ? 'QA held reader revocation clears labels' : 'Assistant mounted reply labels use the real history fixture, exact older source and addressed native composer', async t => {
   const bundledCore = require('esbuild').buildSync({ entryPoints:[require.resolve('../pentacle-chat-core/src/index.ts')],
     bundle:true, format:'iife', globalName:'fixtureCore', platform:'node', write:false }).outputFiles[0].text;
   const core = new Function('require', bundledCore + '\nreturn fixtureCore;')(require);
@@ -2748,6 +2748,36 @@ test('Assistant mounted reply labels use the real history fixture, exact older s
   });
   const quote = await eventually(()=>s.$('[data-assistant-thread-source]'));
   assert.equal(listReads,1);
+  if (heldReader) {
+    const scroller=s.$('[data-pane=assistant] .thread'), inner=scroller.querySelector('.thread-inner');
+    const rows=()=>[...inner.querySelectorAll('[data-transcript-key]')];
+    const rowHeight=100, height=400;
+    Object.defineProperty(scroller,'clientHeight',{configurable:true,get:()=>height});
+    Object.defineProperty(scroller,'scrollHeight',{configurable:true,get:()=>rows().length*rowHeight});
+    scroller.getBoundingClientRect=()=>({top:0,bottom:height,left:0,right:500,width:500,height});
+    const oldRect=s.window.Element.prototype.getBoundingClientRect;
+    s.window.Element.prototype.getBoundingClientRect=function(){
+      if(this.hasAttribute('data-transcript-key') && inner.contains(this)){
+        const top=rows().indexOf(this)*rowHeight-scroller.scrollTop;
+        return {top,bottom:top+rowHeight,left:0,right:500,width:500,height:rowHeight};
+      }
+      return oldRect.call(this);
+    };
+    scroller.scrollTop=scroller.scrollHeight-height;scroller.dispatchEvent(new s.window.Event('scroll'));
+    scroller.scrollTop=300;scroller.dispatchEvent(new s.window.Event('scroll'));
+    assert.equal(scroller.scrollTop,300);
+    const old=rows()[3].dataset.transcriptKey;
+    assert.ok(rows().length>32,'more than eight viewports');
+    allowed=false;
+    s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
+    await flush();await flush();await flush();
+    console.log('held reading window', {rows:rows().length,scroll:scroller.scrollTop,source:!!s.$('[data-assistant-thread-source]'),label:!!s.$('.assistant-thread-reply'),oldStillVisible:rows().some(row=>row.dataset.transcriptKey===old)});
+    assert.equal(s.$('[data-assistant-thread-source]'),null,'revocation must purge quote even if the old reading window is held');
+    assert.equal(s.$('.assistant-thread-reply'),null);
+    assert.ok(rows().some(row=>row.dataset.transcriptKey===old),'reading position remains on same occurrence');
+    assert.equal(scroller.scrollTop,300);
+    return;
+  }
   assert.equal(historyCalls[0].includeThreadOrigins,true);
   const scroller=s.$('[data-pane=assistant] .thread');
   reader(s,scroller)(177);

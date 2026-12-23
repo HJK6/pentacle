@@ -125,10 +125,16 @@ function mountThreadStatus(root, { head, body, onOpen = () => {}, onFilter = () 
   const api = {
     update(value) {
       const changed = model.generation !== value?.generation;
+      const prior = model.summary || {}, next = value?.summary || {};
+      const withdrawn = (prior.current && !next.current) || (prior.freshness && !next.freshness)
+        || (next.error && !prior.error) || (next.decisionsError && !prior.decisionsError)
+        || model.questions?.some(question => !value?.questions?.some(row => row.id === question.id))
+        || model.designs?.some(design => !value?.designs?.some(row => row.questionId === design.questionId && row.revisionId === design.revisionId));
       if (changed) { close(false); filter = false; expanded.clear(); }
       model = value || {};
       if (review && !model.designs?.some(item => JSON.stringify([item.questionId, item.revisionId]) === review.key)) back();
-      paint(changed);
+      // A held text selection must never retain withdrawn authorized facts.
+      paint(changed || withdrawn);
     },
     setEnabled(value) {
       if (enabled === value) return;
