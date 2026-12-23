@@ -216,6 +216,7 @@ function mountThreadSummary(root, { body, composer, onTab = () => {}, onMore = (
   function sync(force = false) {
     tabs.hidden = !enabled;
     const showPanel = enabled && (tab !== 'thread' || !!source);
+    if (!showPanel) content.replaceChildren();
     panel.hidden = !showPanel;
     if (showPanel && !hiding) { previousBodyHidden = body.hidden; previousComposerHidden = composer.hidden; bodyTop = body.scrollTop; }
     if (showPanel) { body.hidden = true; composer.hidden = true; }

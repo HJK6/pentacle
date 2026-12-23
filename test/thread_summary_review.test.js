@@ -201,3 +201,36 @@ test('source Back restores the original visible row and offset after a reflow', 
     assert.equal(v.panel.scrollTop,160,'original row returns 20px below the viewport top');
   } finally {dom.window.close();}
 });
+
+test('design refusal followed by actual thread-show denial clears hidden supplemental content', async t => {
+  const dom = new JSDOM('<div id="host"></div>'), namespace = 'a'.repeat(64), date = '2026-12-22T17:30:00Z';
+  const revision = 'a'.repeat(64), id = wire.show.thread_id;
+  const milestone = { question_id: 'review-q', revision_id: revision };
+  const raw = (subject_kind, kind, text, other = {}) => ({ subject_kind, subject_id:'review-q', subject_stream:'', entry_kind:subject_kind,
+    happened_at:date, author:'Operator', opening_words:text, detail:'', source_missing:false, full_text:true, text, pointer:{},
+    milestone:{ ...milestone, kind, ...other } });
+  const entries = [raw('answer','design_result','Approved choice',{outcome:'approved'}), raw('question','design_review','Requested review')];
+  let denyShow = false, revoked = 0, scopeChecks = 0, showReads = 0;
+  const scope = {namespace,connectionGeneration:'1'};
+  const boundary = createThreadShellBoundary({readScope:async()=>scope});
+  dom.window.fetch = async () => ({ok:true,json:async()=>({schema:'design-catalog.v1',projects:[{id:'example',title:'Retained design',sync:'verified',revisions:[{revision_id:revision,complete:true}]}]})});
+  const objective = {sequence:1,kind:'objective',text:'Authorized goal',saved_at:date,source:{happened_at:date,subject_id:'old-request',subject_kind:'direct_message',subject_stream:'example:chat'}};
+  const cc = { async threadScopeGet(){scopeChecks++;return scope;}, async threadList(){return wire.list;},
+    async threadShow(){showReads++;if(denyShow)throw Object.assign(new Error('Thread refused'),{code:'thread_unavailable'});return wire.show;},
+    async threadTimeline(){return {type:'thread_ledger.timeline.ok',entries,next_key:[date,'review-q','question','']};},
+    async threadSummary(_scope,thread,request_id){return {type:'thread_ledger.thread.status.ok',thread_id:thread,request_id,current:{objective,checks:[],decisions:[],progress:null},freshness:{objective_present:true,last_visible_save_at:date,progress_at:null,operator_messages_since_save:0},events:[objective],next_before:null};},
+    async threadQuestion(){denyShow=true;throw Object.assign(new Error('Review refused'),{code:'thread_unavailable'});} };
+  const doc=dom.window.document;
+  const panel=await mountThreadPanel(doc.querySelector('#host'),{cc,boundary,env:dom.window,openStore:async()=>storeFixture(),transcriptView:{renderTranscriptTimelineHtml:()=>''},onRevoke:()=>revoked++});
+  t.after(async()=>{await panel.destroy();dom.window.close();});
+  const button = (label,parent=doc) => [...parent.querySelectorAll('button')].find(b=>b.textContent===label && !b.hidden);
+  doc.querySelector('.threads-row').click();await flush();await flush();await flush();button('Event log').click();await flush();await flush();
+  assert.equal(boundary.current().threadId,id);
+  const row=[...doc.querySelectorAll('.thread-summary-record')].find(r=>r.textContent.includes('Approved choice'));
+  assert.ok(row);assert.ok(doc.querySelector('[data-next-message]'));
+  const beforeScope=scopeChecks,beforeShow=showReads;button('Retained design',row).click();await flush();await flush();await flush();
+  assert.ok(scopeChecks>beforeScope);assert.ok(showReads>beforeShow);assert.equal(revoked,1);assert.equal(boundary.current().threadId,null);
+  assert.equal(doc.querySelector('[data-next-message]'),null);assert.equal(doc.querySelector('.thread-summary-panel').hidden,true);
+  assert.doesNotMatch(doc.body.textContent,/Authorized goal|Approved choice|Requested review/);
+  assert.equal(doc.querySelector('.thread-summary-content').childElementCount,0);
+});
