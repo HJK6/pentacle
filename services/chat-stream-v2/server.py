@@ -2143,9 +2143,24 @@ class Server:
         groups: dict[
             tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool], list[Any],
         ] = {}
+        origin_credentials = None
+        if frame_type == "assistant.thread_origins.changed":
+            try:
+                origin_credentials = (await asyncio.to_thread(self.operator_credential_registry.load)).credentials
+            except (OSError, ValueError):
+                return
         for websocket in tuple(recipients):
             if websocket in self._client_system_producers:
                 continue
+            if origin_credentials is not None:
+                trust = self._connection_trust.get(websocket)
+                if (not self._operator_authenticated(websocket) or websocket in self._client_authenticated_streams
+                        or trust is None or not self._client_assistant_composite_v1.get(websocket, False)):
+                    continue
+                credential = origin_credentials.get(trust.credential_id)
+                if (not credential or credential.get("revoked_at") or credential.get("scope")
+                        or credential.get("client_kind") != trust.client_kind):
+                    continue
             if frame_type == "work_lanes.inventory" and self.work_lanes is not None:
                 if websocket in self._client_dot_connections or websocket in self._client_scoped_connections:
                     continue
@@ -3896,7 +3911,8 @@ class Server:
                 project_visibility=True,
             ):
                 return None
-        if frame_type in {"working.state", "completion.report", "session.died", "send.receipt.get.ok"}:
+        if frame_type in {"working.state", "completion.report", "session.died", "send.receipt.get.ok",
+                          "assistant.thread_origins.changed"}:
             stream_id = str(payload.get("stream_id") or payload.get("from_stream_id") or "")
             if stream_id and not self._stream_is_visible_to_client(
                 stream_id, include_subagents, opened_by_host_ids,

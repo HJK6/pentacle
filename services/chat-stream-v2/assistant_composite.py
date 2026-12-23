@@ -1992,7 +1992,7 @@ class AssistantComposite:
         if self.config.name == primary_assistant_name():
             publish_fields.update(promises.REQUEST_FIELDS)
         if configured_primary:
-            publish_fields.update(("tags", "none_reason"))
+            publish_fields.update(("tags", "none_reason", "about_thread_id"))
         if {str(key) for key in msg if not str(key).startswith("_")} - publish_fields:
             raise ValueError("assistant_publish_payload_invalid")
         if _optional_id(msg.get("composite_stream_id")) != self.config.stream_id:
@@ -2125,6 +2125,13 @@ class AssistantComposite:
         notes = {field: msg[field].strip() if field == "note_reason" and isinstance(msg[field], str) else msg[field]
                  for field in ("note_type", "ref", "note_reason") if field in msg}
         canonical_payload.update(notes)
+        if "about_thread_id" in msg:
+            from store_routing import about_ids
+
+            if not primary:
+                raise ValueError("thread_ledger_unavailable")
+            about_ids([msg["about_thread_id"]], answer=True)
+            canonical_payload["about_thread_id"] = msg["about_thread_id"]
         if response_state is not None:
             canonical_payload["response_state"] = response_state
         if reply_to_message_ids is not None:
@@ -2202,6 +2209,8 @@ class AssistantComposite:
         if self.broadcast is not None and (proactive or not stored.get("duplicate")):
             event, = await self.enrich_events([stored["event"]])
             await self.broadcast({"type": "chat.event", "event": event})
+        if "about_thread_id" in canonical_payload:
+            await self.notify_thread_origins_changed()
         await self.refresh_activity()
         if not stored.get("duplicate"):
             # One push per committed user-facing reply.  The publish-key dedup means
@@ -2225,7 +2234,16 @@ class AssistantComposite:
                if field in stored},
         }
 
-    async def _classification_auth(self, msg, actor_stream_id):
+    async def notify_thread_origins_changed(self):
+        """Invalidate operator history decoration after a committed association change."""
+        if self.config.name != primary_assistant_name() or self.broadcast is None:
+            return
+        try:
+            await self.broadcast({"type": "assistant.thread_origins.changed", "stream_id": self.config.stream_id})
+        except Exception:
+            log.exception("assistant thread origin invalidation failed stream=%s", self.config.stream_id)
+
+    async def _classification_auth(self, msg, actor_stream_id, *, require_dispatch=True):
         """Verify the live caller the same way publication does: a verified
         backend seat token on the strict primary, generation proven current."""
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
@@ -2237,20 +2255,35 @@ class AssistantComposite:
                 or msg.get("composite_stream_id") not in (None, self.config.stream_id)):
             raise ValueError("assistant_classify_not_primary")
         dispatch_id = str(msg.get("dispatch_id") or "")
-        if not dispatch_id:
+        if require_dispatch and not dispatch_id:
             raise ValueError("assistant_classify_required_fields")
+        if not require_dispatch and msg.get("composite_stream_id") != self.config.stream_id:
+            raise ValueError("assistant_classify_not_primary")
         actor = str(actor_stream_id)
         return dispatch_id, actor, await self._authenticated_generation(msg, actor)
 
     async def classify(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
-        dispatch_id, actor, actor_generation = await self._classification_auth(msg, actor_stream_id)
+        about = msg.get("correct_about") is True
+        if "correct_about" in msg and not about:
+            raise ValueError("assistant_about_invalid")
+        dispatch_id, actor, actor_generation = await self._classification_auth(msg, actor_stream_id, require_dispatch=not about)
         request_id = str(msg.get("request_id") or "")
         inputs = msg.get("inputs")
         if not request_id or not isinstance(inputs, dict) or not inputs:
             raise ValueError("assistant_classify_required_fields")
+        if about:
+            if msg.get("correct") or not await self.thread_ledger.wait_ready():
+                raise ValueError("assistant_about_invalid")
+            result = await self.thread_ledger.correct_assistant_about(
+                stream_id=self.config.stream_id, request_id=request_id, inputs=inputs,
+                expected_revision=msg.get("expected_revision"), actor=actor, generation=actor_generation)
+            await self.notify_thread_origins_changed()
+            return {"type": "assistant.classify.ok", **result}
         if msg.get("correct") is not True and "expected_revision" in msg:
             raise ValueError("assistant_classify_revision_invalid")
         ready = await self.thread_ledger.wait_ready()
+        if not ready and any(isinstance(spec, dict) and "about_thread_ids" in spec for spec in inputs.values()):
+            raise ValueError("thread_ledger_unavailable")
         if msg.get("correct") is True:
             if not ready:
                 raise ValueError("thread_ledger_unavailable")
@@ -2263,12 +2296,21 @@ class AssistantComposite:
                 stream_id=self.config.stream_id, dispatch_id=dispatch_id, request_id=request_id,
                 inputs=inputs, actor_stream_id=actor, actor_generation=actor_generation,
                 defer_tag_filing=not ready, desk_binding=self.owed.binding)
+        if result.get("status") in {"committed", "corrected", "replayed"}:
+            await self.notify_thread_origins_changed()
         from store_routing import pending_replies_command
         return {"type": "assistant.classify.ok", **result,
                 "recovery_command": pending_replies_command(self.config.stream_id, dispatch_id)}
 
     async def pending_replies(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
-        dispatch_id, actor, actor_generation = await self._classification_auth(msg, actor_stream_id)
+        point = "about_id" in msg
+        dispatch_id, actor, actor_generation = await self._classification_auth(msg, actor_stream_id, require_dispatch=not point)
+        if point:
+            if dispatch_id or not await self.thread_ledger.wait_ready():
+                raise ValueError("assistant_about_invalid")
+            result = await self.thread_ledger.read_assistant_about(
+                stream_id=self.config.stream_id, message_id=msg["about_id"], actor=actor, generation=actor_generation)
+            return {"type": "assistant.pending-replies.ok", **result}
         result = await self.store.assistant_pending_replies(
             stream_id=self.config.stream_id, dispatch_id=dispatch_id,
             actor_stream_id=actor, actor_generation=actor_generation,

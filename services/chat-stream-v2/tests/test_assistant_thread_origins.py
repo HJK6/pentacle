@@ -149,6 +149,11 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                 assert classified["delivery_state"] == "landed"
                 subject = dict(subject="operator_message:classified", stream=COMPOSITE_CHAT)
                 async with seat(h, SEAT_A) as front_desk:
+                    refused = await front_desk(
+                        "assistant.classify", request_id="ordinary-about", dispatch_id=classified["dispatch_id"],
+                        inputs={"classified": {"tags": ["thread:" + first], "about_thread_ids": [first]},
+                                "unfiled": {"tags": ["general_question"]}})
+                    assert refused.get("error_code") == "assistant_about_source_unavailable", refused
                     classification = await front_desk(
                         "assistant.classify", request_id="classify:" + classified["dispatch_id"],
                         dispatch_id=classified["dispatch_id"],
@@ -261,7 +266,20 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                     assert page["events"] == [target]
 
                 await rpc(h, "tag.add", **subject, tag="thread:" + other)
-                assert direction(await history(client, include_thread_origins=True)) == {pub: expected[pub]}
+                assert direction(await history(client, include_thread_origins=True)) == {
+                    "classified": {"direction": "for", "thread_ids": [first, other]},
+                    pub: expected[pub]}
+                def private_other(conn, private):
+                    with conn:
+                        if private:
+                            conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?,?,?,?,?)",
+                                         (other, "private-multi", "operator:foreign", "fixture", "{}"))
+                        else:
+                            conn.execute("DELETE FROM v2_thread_direct_starts WHERE thread_id=?", (other,))
+                await h.store.submit(lambda conn: private_other(conn, True))
+                assert direction(await history(client, include_thread_origins=True)) == {
+                    "classified": {"direction": "for", "thread_ids": [first]}, pub: expected[pub]}
+                await h.store.submit(lambda conn: private_other(conn, False))
                 await rpc(h, "tag.remove", **subject, tag="thread:" + first)
                 expected["classified"]["thread_id"] = other
                 await rpc(h, "tag.remove", **subject, tag="thread:" + other, none_reason="No thread selected")
@@ -311,5 +329,385 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                         patch.setattr(origins, "_annotate", revoke_during_read)
                         after = await history(remaining, include_thread_origins=True)
                     assert after == before
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_explicit_home_associations_and_correction(tmp_path, monkeypatch):
+    from test_thread_cutover import cutoff
+    from test_thread_record import enable
+    import thread_tags
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        await enable(h)
+        await cutoff(h)
+        await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
+        await rpc(h, "setting.set", name="thread.first_reply_enforcement", value="on")
+        first = await opened(h, "First")
+        second = await opened(h, "Second")
+
+        async def deliver(route):
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = deliver
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        async with clients(h, tmp_path) as devices:
+            async with operator(h, devices[0][1]) as client:
+                saved = await client.rpc("send", stream_id=COMPOSITE_CHAT, msg_id="home-labelled",
+                                         message="  What   comes next? ", thread_home_v2=True,
+                                         protected_home_v1=True)
+                assert saved.get("receipt_id"), saved
+                await h.composite._run_worker()
+                route = await input_row(h, "home-labelled")
+                home = json.loads(route["route_json"])["home_thread_id"]
+                dispatch = route["dispatch_id"]
+                assert direction(await history(client, include_thread_origins=True)) == {}
+                classify = dict(composite_stream_id=COMPOSITE_CHAT, dispatch_id=dispatch,
+                                request_id="first-label", inputs={"home-labelled": {
+                                    "tags": ["thread:" + home], "about_thread_ids": [first]}})
+                async with seat(h, SEAT_A) as desk:
+                    accepted = await desk("assistant.classify", **classify)
+                    assert accepted.get("status") == "committed", accepted
+                    assert direction(await history(client, include_thread_origins=True)) == {
+                        "home-labelled": {"direction": "for", "thread_ids": [first], "thread_id": first}}
+                    answer = dict(request_id="publish:" + dispatch, composite_stream_id=COMPOSITE_CHAT,
+                                  dispatch_id=dispatch, reply_to_message_id="home-labelled",
+                                  publish_kind="prose", response_state="final", message="Answer", owes="none",
+                                  about_thread_id=first)
+                    published = await desk("assistant.publish", **answer)
+                    assert published.get("event_id"), published
+                    key = "publication:" + published["publication_key"]
+                    expected = {"direction": "from", "thread_id": first, "parent": {
+                        "stream_id": COMPOSITE_CHAT, "message_id": "home-labelled",
+                        "daemon_seq": route["event_id"], "preview": "What comes next?"}}
+                    assert direction(await history(client, include_thread_origins=True))[key] == expected
+                    plain = await history(client)
+                    assert direction(plain) == {}
+                    assert all("about_thread_id" not in (event.get("raw") or {}) for event in plain)
+                    read = await desk("assistant.pending-replies", composite_stream_id=COMPOSITE_CHAT,
+                                      about_id="home-labelled")
+                    assert read["revision"] == 1 and read["about_thread_ids"] == [first], read
+                    correction = dict(composite_stream_id=COMPOSITE_CHAT, request_id="replace-label",
+                                      correct_about=True, expected_revision=1,
+                                      inputs={"home-labelled": {"about_thread_ids": [second, first]}})
+                    updated = await desk("assistant.classify", **correction)
+                    assert updated["revision"] == 2, updated
+                    assert direction(await history(client, include_thread_origins=True)) == {
+                        "home-labelled": {"direction": "for", "thread_ids": [second, first]},
+                        key: {"direction": "from", "thread_id": first}}
+                    assert (await desk("assistant.classify", **correction))["revision"] == 2
+                    assert (await desk("assistant.classify", **classify))["status"] == "replayed"
+                    assert direction(await history(client, include_thread_origins=True))["home-labelled"] == {
+                        "direction": "for", "thread_ids": [second, first]}
+                    assert (await desk("assistant.classify", **dict(correction, request_id="stale"))).get("error_code")
+                    clear = dict(correction, request_id="clear", expected_revision=1,
+                                 inputs={key: {"about_thread_ids": []}})
+                    assert (await desk("assistant.classify", **clear))["revision"] == 2
+                    assert key not in direction(await history(client, include_thread_origins=True))
+                    assert (await desk("assistant.publish", **answer))["duplicate"]
+                    assert key not in direction(await history(client, include_thread_origins=True))
+                    read = await desk("assistant.pending-replies", composite_stream_id=COMPOSITE_CHAT, about_id=key)
+                    assert read["revision"] == 2 and read["about_thread_ids"] == [], read
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+async def about_cli(h, stream, command, *args, error=None):
+    import asyncio
+    import os
+    import sys
+    from test_thread_post_wire import grant
+
+    if not hasattr(h, "about_tokens"):
+        h.about_tokens = {}
+    if stream not in h.about_tokens:
+        h.about_tokens[stream] = await grant(h, (stream, h.gen[stream]))
+    token = h.about_tokens[stream]
+    env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ["PYTHONPATH"],
+           "HOME": os.environ["HOME"], "AGENT_ORCH_STREAM_ID": stream,
+           "AGENT_ORCH_STREAM_TOKEN": token, "AGENT_ORCH_TOKEN": "",
+           "AGENT_ORCH_WS_URL": f"ws://127.0.0.1:{h.server.port}", "AGENT_ORCH_HOST_ID": "node-a"}
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "agent_orch.cli", "assistant", command,
+        "--composite-stream-id", COMPOSITE_CHAT, *args, env=env, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), 20)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    assert proc.returncode == (1 if error else 0), (out, err)
+    result = json.loads(out)
+    assert result.get("error_code") == error, result
+    return result
+
+
+def association_unrelated_state(conn):
+    tables = ("v2_thread_tags", "v2_assistant_classification_passes", "v2_assistant_composite_routes",
+              "v2_assistant_composite_publications", "v2_send_receipts", "v2_assistant_owed",
+              "v2_assistant_home_threads", "v2_assistant_home_occurrences", "v2_thread_lead_deliveries",
+              "v2_thread_work_tags", "session_event_tail")
+    return {name: [tuple(row) for row in conn.execute(f"SELECT * FROM {name} ORDER BY rowid")]
+            for name in tables}
+
+
+def test_home_association_cli_migration_rotation_and_exact_retry(tmp_path, monkeypatch):
+    from store import Store
+    from store_routing import initialize_about_links
+    from test_thread_cutover import cutoff
+    from test_thread_overlap import restart
+    from test_thread_record import enable
+    import test_send_semantics
+    import thread_tags
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "about.db")))
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        await enable(h)
+        await cutoff(h)
+        await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
+        await rpc(h, "setting.set", name="thread.first_reply_enforcement", value="on")
+        first = await opened(h, "First")
+        second = await opened(h, "Second")
+        third = await opened(h, "Private")
+        def private(conn):
+            with conn:
+                conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?,?,?,?,?)",
+                             (third, "private-about", "operator:foreign", "fixture", "{}"))
+        await h.store.submit(private)
+
+        async def deliver(route):
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = deliver
+        h.composite.broadcast = h.server.broadcast
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        async with clients(h, tmp_path) as devices:
+            async with operator(h, devices[0][1]) as client:
+                async def save(key, body):
+                    receipt = await client.rpc("send", stream_id=COMPOSITE_CHAT, msg_id=key, message=body,
+                                               thread_home_v2=True, protected_home_v1=True)
+                    assert receipt.get("receipt_id"), receipt
+                    await h.composite._run_worker()
+                    return await input_row(h, key)
+
+                def classify_args(route, key, ids=None):
+                    home = json.loads(route["route_json"])["home_thread_id"]
+                    fields = {"tags": ["thread:" + home]}
+                    if ids is not None:
+                        fields["about_thread_ids"] = ids
+                    return ("--dispatch-id", route["dispatch_id"], "--request-id", key,
+                            "--inputs-json", json.dumps({route["input_identity"]: fields}))
+
+                def publish_args(route, about=None):
+                    flags = ("--about-thread-id", about) if about else ()
+                    return ("--dispatch-id", route["dispatch_id"], "--request-id", "publish:" + route["dispatch_id"],
+                            "--reply-to-message-id", route["input_identity"], "--publish-kind", "prose",
+                            "--response-state", "final", "--message", "Answer", "--owes", "none", *flags)
+
+                def correct_args(key, message, revision, ids):
+                    return ("--correct-about", "--request-id", key, "--expected-revision", str(revision),
+                            "--inputs-json", json.dumps({message: {"about_thread_ids": ids}}))
+
+                old = await save("prelaunch", "Earlier Home input")
+                await about_cli(h, SEAT_A, "classify", *classify_args(old, "old-pass"))
+                old_answer = await about_cli(h, SEAT_A, "publish", *publish_args(old))
+                # Exercise first migration over a pre-existing Home history.
+                def migrate(conn):
+                    with conn:
+                        for table in ("v2_assistant_thread_links", "v2_assistant_thread_link_updates", "v2_assistant_thread_link_start"):
+                            conn.execute("DROP TABLE " + table)
+                        initialize_about_links(conn)
+                    return conn.execute("SELECT event_id FROM v2_assistant_thread_link_start").fetchone()[0]
+                activation = await h.store.submit(migrate)
+                assert activation >= old_answer["event_id"]
+                for old_id in ("prelaunch", "publication:" + old_answer["publication_key"]):
+                    await about_cli(h, SEAT_A, "classify", *correct_args("old-" + old_id, old_id, 0, [first]),
+                                    error="assistant_about_source_unavailable")
+                    await about_cli(h, SEAT_A, "pending-replies", "--about-id", old_id,
+                                    error="assistant_about_source_unavailable")
+                assert direction(await history(client, include_thread_origins=True)) == {}
+
+                body = "  Exact   parent  " + "🎵" * 180
+                row = await save("new-home", body)
+                home = json.loads(row["route_json"])["home_thread_id"]
+                before = await h.store.submit(association_unrelated_state)
+                for target in (third, home, "thr-" + "f" * 32):
+                    await about_cli(h, SEAT_A, "classify", *classify_args(row, "invalid-target", [target]),
+                                    error="assistant_about_target_unavailable")
+                await about_cli(h, SEAT_A, "classify", *classify_args(row, "duplicate-label", [first, first]),
+                                error="assistant_about_invalid")
+                await about_cli(h, SEAT_B, "classify", *classify_args(row, "foreign-desk", [first]),
+                                error="assistant_about_unauthorized")
+                assert await h.store.submit(association_unrelated_state) == before
+                classify = classify_args(row, "new-pass", [first])
+                _, scoped_token = h.server.operator_credential_registry.issue("pentacle-mobile", scope={"stream": COMPOSITE_CHAT})
+                async with operator(h, scoped_token) as scoped:
+                    committed = await about_cli(h, SEAT_A, "classify", *classify)
+                    assert committed["status"] == "committed"
+                    assert committed["receipt"]["classification"] == {"new-home": {"tags": ["thread:" + home]}}
+                    assert direction(await history(scoped, include_thread_origins=True)) == {}
+                    assert not any(json.loads(frame).get("type") == "assistant.thread_origins.changed" for frame in scoped.received)
+                assert direction(await history(client, include_thread_origins=True))["new-home"]["thread_id"] == first
+                assert {"type": "assistant.thread_origins.changed", "stream_id": COMPOSITE_CHAT} in [json.loads(frame) for frame in client.received]
+                again = await about_cli(h, SEAT_A, "classify", *classify)
+                assert again["status"] == "replayed" and again["receipt"] == committed["receipt"]
+                await about_cli(h, SEAT_A, "classify", *classify_args(row, "new-pass", [second]),
+                                error="assistant_classify_conflict")
+
+                before = await h.store.submit(association_unrelated_state)
+                await about_cli(h, SEAT_A, "publish", *publish_args(row, third), error="assistant_about_target_unavailable")
+                assert await h.store.submit(association_unrelated_state) == before
+                answer = publish_args(row, first)
+                published = await about_cli(h, SEAT_A, "publish", *answer)
+                key = "publication:" + published["publication_key"]
+                result = await history(client, include_thread_origins=True, limit=1)
+                assert len(result) == 1 and result[0]["message_id"] == key
+                assert direction(result)[key] == {"direction": "from", "thread_id": first,
+                    "parent": {"stream_id": COMPOSITE_CHAT, "message_id": "new-home", "daemon_seq": row["event_id"],
+                               "preview": " ".join(body.split())[:159] + "…"}}
+                assert (await about_cli(h, SEAT_A, "pending-replies", "--about-id", key))["revision"] == 1
+
+                # Withdraw the parent route in the fixture: answer remains independently labelled.
+                def lost_parent(conn, state):
+                    with conn:
+                        conn.execute("UPDATE v2_assistant_composite_routes SET delivery_state=? WHERE stream_id=? AND input_identity='new-home'",
+                                     (state, COMPOSITE_CHAT))
+                await h.store.submit(lambda conn: lost_parent(conn, "failed"))
+                assert direction(await history(client, include_thread_origins=True)) == {key: {"direction": "from", "thread_id": first}}
+                await h.store.submit(lambda conn: lost_parent(conn, "landed"))
+
+                before = await h.store.submit(association_unrelated_state)
+                clear = correct_args("clear-answer", key, 1, [])
+                assert (await about_cli(h, SEAT_A, "classify", *clear))["revision"] == 2
+                assert key not in direction(await history(client, include_thread_origins=True))
+                assert (await about_cli(h, SEAT_A, "publish", *answer))["duplicate"]
+                assert key not in direction(await history(client, include_thread_origins=True))
+                assert await h.store.submit(association_unrelated_state) == before
+
+                await h.move_to_b()
+                replace = correct_args("replace-input", "new-home", 1, [second, first])
+                await about_cli(h, SEAT_A, "classify", *replace, error="assistant_about_unauthorized")
+                await about_cli(h, SEAT_A, "pending-replies", "--about-id", "new-home", error="assistant_about_unauthorized")
+                before = await h.store.submit(association_unrelated_state)
+                changed = await about_cli(h, SEAT_B, "classify", *replace)
+                assert changed["revision"] == 2
+                assert (await about_cli(h, SEAT_B, "classify", *replace)) == changed
+                await about_cli(h, SEAT_B, "classify", *correct_args("replace-input", "new-home", 1, [first]),
+                                error="assistant_about_conflict")
+                await about_cli(h, SEAT_B, "classify", *correct_args("stale-input", "new-home", 1, []),
+                                error="assistant_about_revision_conflict")
+                assert await h.store.submit(association_unrelated_state) == before
+                assert direction(await history(client, include_thread_origins=True)) == {
+                    "new-home": {"direction": "for", "thread_ids": [second, first]}}
+                wire = [json.loads(frame) for frame in client.received if json.loads(frame).get("type") in {
+                    "request_stream_events.ok", "request_stream_events.chunk", "assistant.thread_origins.changed"}]
+                (tmp_path / "actual-origin-wire.json").write_text(json.dumps(wire, ensure_ascii=False, indent=2) + "\n")
+
+            h.composite.thread_ledger, _ = await restart(h, h.ledger)
+            h.server.handlers.update(h.ledger.wire_handlers())
+            async with operator(h, devices[1][1]) as phone:
+                assert (await about_cli(h, SEAT_B, "pending-replies", "--about-id", "new-home"))["about_thread_ids"] == [second, first]
+                assert (await about_cli(h, SEAT_B, "pending-replies", "--about-id", key))["about_thread_ids"] == []
+                assert await h.store.submit(lambda conn: conn.execute("SELECT event_id FROM v2_assistant_thread_link_start").fetchone()[0]) == activation
+                assert direction(await history(phone, include_thread_origins=True)) == {
+                    "new-home": {"direction": "for", "thread_ids": [second, first]}}
+                assert not direction(await history(phone))
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_home_multi_parent_keeps_independent_answer_label(tmp_path, monkeypatch):
+    from test_thread_cutover import cutoff
+    from test_thread_record import enable
+    import thread_tags
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        h.composite.thread_ledger, _ = await prepare(h)
+        await enable(h)
+        await cutoff(h)
+        await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
+        await rpc(h, "setting.set", name="thread.first_reply_enforcement", value="on")
+        first = await opened(h, "First")
+        second = await opened(h, "Second")
+
+        async def deliver(route):
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = deliver
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        async with clients(h, tmp_path) as devices:
+            async with operator(h, devices[0][1]) as client:
+                for key in ("parent-a", "parent-b"):
+                    saved = await client.rpc("send", stream_id=COMPOSITE_CHAT, msg_id=key,
+                                             message="Same body", thread_home_v2=True, protected_home_v1=True)
+                    assert saved.get("receipt_id"), saved
+                await h.composite._run_worker()
+                route = await input_row(h, "parent-a")
+                home = json.loads(route["route_json"])["home_thread_id"]
+                dispatch = route["dispatch_id"]
+                tags = ["thread:" + home, "idea"]
+                inputs = {"parent-a": {"tags": tags, "about_thread_ids": [second, first]},
+                          "parent-b": {"tags": tags}}
+                async with seat(h, SEAT_A) as desk:
+                    classified = await desk("assistant.classify", composite_stream_id=COMPOSITE_CHAT,
+                                            dispatch_id=dispatch, request_id="combined", inputs=inputs)
+                    assert classified.get("status") == "committed", classified
+                    assert classified["receipt"]["classification"] == {key: {"tags": sorted(tags)} for key in inputs}
+                    old_correction = await desk("assistant.classify", composite_stream_id=COMPOSITE_CHAT,
+                                                dispatch_id=dispatch, request_id="combined", correct=True, expected_revision=1,
+                                                inputs={"parent-a": {"tags": tags, "about_thread_ids": [first]}})
+                    assert old_correction.get("error_code") == "assistant_classify_tags_invalid", old_correction
+                    assert direction(await history(client, include_thread_origins=True)) == {
+                        "parent-a": {"direction": "for", "thread_ids": [second, first]}}
+                    answer = dict(request_id="publish:" + dispatch, composite_stream_id=COMPOSITE_CHAT,
+                                  dispatch_id=dispatch, reply_to_message_id="parent-a",
+                                  reply_to_message_ids=["parent-a", "parent-b"], publish_kind="prose",
+                                  response_state="final", message="Combined", owes="none", about_thread_id=first)
+                    published = await desk("assistant.publish", **answer)
+                    assert published.get("event_id"), published
+                    key = "publication:" + published["publication_key"]
+                    assert direction(await history(client, include_thread_origins=True)) == {
+                        "parent-a": {"direction": "for", "thread_ids": [second, first]},
+                        key: {"direction": "from", "thread_id": first}}
+                    read = await desk("assistant.pending-replies", composite_stream_id=COMPOSITE_CHAT, about_id="parent-b")
+                    assert read["revision"] == 0 and read["about_thread_ids"] == [], read
+                    correction = dict(composite_stream_id=COMPOSITE_CHAT, request_id="post-final-unlinked",
+                                      correct_about=True, expected_revision=0,
+                                      inputs={"parent-b": {"about_thread_ids": [first]}})
+                    added = await desk("assistant.classify", **correction)
+                    assert added["revision"] == 1
+                    assert direction(await history(client, include_thread_origins=True)) == {
+                        "parent-a": {"direction": "for", "thread_ids": [second, first]},
+                        "parent-b": {"direction": "for", "thread_ids": [first], "thread_id": first},
+                        key: {"direction": "from", "thread_id": first}}
+                    # Revoke one destination between candidate and confirm reads.
+                    original = h.store.read_feature
+                    revoked = False
+                    async def change(fn, **kwargs):
+                        nonlocal revoked
+                        result = await original(fn, **kwargs)
+                        if not revoked and isinstance(result, list) and direction(result):
+                            revoked = True
+                            def private(conn):
+                                with conn:
+                                    conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?,?,?,?,?)",
+                                                 (first, "revoke-about", "operator:foreign", "fixture", "{}"))
+                            await h.store.submit(private)
+                        return result
+                    with monkeypatch.context() as patch:
+                        patch.setattr(h.store, "read_feature", change)
+                        assert direction(await history(client, include_thread_origins=True)) == {}
+                    assert revoked
+                    # The still-visible member of the original multi-label has no legacy scalar or quote.
+                    assert direction(await history(client, include_thread_origins=True)) == {
+                        "parent-a": {"direction": "for", "thread_ids": [second]}}
 
     _run(tmp_path, journey, front_desk=True)

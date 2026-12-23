@@ -16,6 +16,7 @@ import store_host_transfer
 from store_routing import (
     _assistant_actor_conn, _classify_conn, _correct_classification_conn, _filing_status_conn,
     _reconcile_deferred_tag_filing_conn, _routing_iso_now, sync_pending_correction_conn,
+    initialize_about_links, correct_about, about_readback,
 )
 from store_work_index import effective_membership_ids_conn
 from thread_filing import (
@@ -780,11 +781,27 @@ class ThreadLedger:
     async def read_assistant_thread_origins(self, stream, page, auth):
         from assistant_thread_origins import strip_origins, _authorized, _annotate
 
+        def origin(event):
+            raw = event.get("raw")
+            return raw.get("thread_origin") if isinstance(raw, dict) else None
+
         page = strip_origins(page)
         if not _authorized(self, stream, auth):
             return page
         try:
-            result = await self.store.read_feature(lambda conn: _annotate(conn, stream, page))
+            result = await self.store.read_feature(lambda conn: _annotate(conn, stream, page), slow=True, deadline_s=1.0)
+            if not _authorized(self, stream, auth):
+                return page
+            # Confirm only occurrences with optional metadata. A scope or link
+            # change during paging withdraws the decoration for that occurrence.
+            candidates = [event for event in result if origin(event)]
+            if not candidates:
+                return page
+            fresh = await self.store.read_feature(lambda conn: _annotate(conn, stream, strip_origins(candidates)),
+                                                  slow=True, deadline_s=1.0)
+            confirmed = {(event["message_id"], event["daemon_seq"]): origin(event) for event in fresh}
+            result = [event if confirmed.get((event.get("message_id"), event.get("daemon_seq"))) == origin(event)
+                      else strip_origins([event])[0] for event in result]
         except (TimeoutError, OSError, ValueError, sqlite3.Error, RetentionError):
             return page
         return result if _authorized(self, stream, auth) else page
@@ -855,6 +872,23 @@ class ThreadLedger:
                 raise
         return await self.write(_op)
 
+    async def correct_assistant_about(self, *, stream_id, request_id, inputs, expected_revision, actor, generation):
+        def _op(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return correct_about(conn, self, stream_id, request_id, inputs, expected_revision, actor, generation)
+        return await self.write(_op)
+
+    async def read_assistant_about(self, *, stream_id, message_id, actor, generation):
+        def load(conn):
+            return about_readback(conn, self, stream_id, message_id, actor, generation)
+
+        try:
+            await self.store.read_feature(load, slow=True)
+            return await self.store.read_feature(load, slow=True)
+        except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
+            raise ValueError("assistant_about_source_unavailable") from exc
+
     async def reconcile_deferred_tag_filing(self, *, stream_id: str) -> dict[str, Any]:
         """Replay tag intents captured during a ledger outage, once the ledger is
         back. Called after a successful ledger initialization."""
@@ -891,6 +925,7 @@ class ThreadLedger:
                 organization.initialize(conn)
                 thread_status.initialize(conn)
                 thread_status_enforcement.initialize(conn)
+                initialize_about_links(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
                 thread_reply_duty.initialize(conn)
@@ -1027,6 +1062,11 @@ class ThreadLedger:
             result = await self.request(action, msg, msg.get("_auth_context") or {})
         except ValueError as exc:
             raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
+        notify_origins = getattr(self.composite, "notify_thread_origins_changed", None)
+        if (notify_origins is not None and
+                (action in {"tag.add", "tag.remove", "thread.merge", "thread.merge.undo", "rebuild"}
+                 or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS})):
+            await notify_origins()
         return {"type": msg["type"] + ".ok", **result}
 
     async def read_brief_facts(self, target, auth, now):
