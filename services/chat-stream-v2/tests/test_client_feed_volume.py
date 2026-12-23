@@ -424,7 +424,7 @@ def test_context_only_update_flushes_to_an_already_connected_client() -> None:
 
 
 @pytest.mark.parametrize("surface", ["hello", "inventory"])
-def test_mobile_hello_and_inventory_hide_usage_binding_without_changing_cli_summary(surface):
+def test_mobile_hello_and_inventory_leave_out_usage_without_changing_cli_summary(surface):
     async def run():
         row = {**_rows()[0], 'usage': {'tokens': {'output': 3}, 'account_binding': {'alias': 'fixture'}}}
         server = assemble_server(sessions=_Rows([row]))
@@ -439,9 +439,8 @@ def test_mobile_hello_and_inventory_hide_usage_binding_without_changing_cli_summ
         cli_row = next(x for x in cli_hello if x['type'] == 'snapshot')['sessions'][0]
         frame = server._frame_for_client(mobile, 'session.inventory', {'type': 'session.inventory', 'sessions': [row]})
         selected = mobile_row if surface == 'hello' else frame['sessions'][0]
-        assert 'account_binding' not in selected['usage']
+        assert 'usage' not in selected
         assert cli_row['usage']['account_binding']['alias'] == 'fixture'
-        assert mobile_row['usage']['tokens']['output'] == 3
         assert row['usage']['account_binding']['alias'] == 'fixture'
     asyncio.run(run())
 
@@ -459,6 +458,6 @@ def test_mobile_and_cli_inventory_broadcasts_keep_distinct_projections():
         server._enqueue = lambda ws, _type, encoded: sent.setdefault(ws, json.loads(encoded)) is not None
         row = {**_rows()[0], 'usage': {'tokens': {'output': 3}, 'account_binding': {'alias': 'fixture'}}}
         await server.broadcast({'type': 'session.inventory', 'sessions': [row]})
-        assert 'account_binding' not in sent[mobile]['sessions'][0]['usage']
+        assert 'usage' not in sent[mobile]['sessions'][0]
         assert sent[cli]['sessions'][0]['usage']['account_binding']['alias'] == 'fixture'
     asyncio.run(run())
