@@ -9,7 +9,14 @@ with no user-visible change carries the single bullet `Internal changes only.`
 This file starts at the release that introduced it; earlier history is not
 backfilled. Changes that land between releases accumulate under `Unreleased`.
 
+Stable versions, newest first, and the dated section each one cut (the manifest
+stays authoritative; see [releasing](docs/releasing.md)):
+
+- None yet.
+
 ## Unreleased
+
+- Install a stable release: the README quick start now selects the latest stable commit from the release list and stops with a message when none is published, and `UPGRADE.md` block 1 stops the same way without touching an earlier helper. `pentacle doctor` reports a web host with sign-in on as a warning that web health and version are unverified, accepts a launchd or systemd daemon unit that names this checkout's daemon by absolute path without a working directory, checks daemon requirements in an interpreter without pip, and gives the Node package listing two minutes before it reports packages unmet. Report install problems with the new issue template and `bin/pentacle doctor --json`. See [releasing](docs/releasing.md).
 
 - Retire classic web and its popout windows. Open Pentacle at `/`. Catalog boards that require additional host actions are unavailable on web. Their adapters and data are preserved. See [Web](docs/WEB_NEXT.md).
 

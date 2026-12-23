@@ -38,7 +38,9 @@ Keep the defaults if the owner has no preference.
    configuration and user files. Do not start a duplicate daemon or replace a
    working credential unnecessarily.
 2. **Prepare the daemon host.** Follow [Quick start](README.md#quick-start):
-   Node.js 22.12+, Python 3.11+, tmux, dependencies and provider paths. Use a
+   clone, select the latest stable release with its block (stop and tell the
+   owner if it reports that none is published), then Node.js 22.12+, Python 3.11+,
+   tmux, dependencies and provider paths. Use a
    private workspace outside this checkout. For mobile-only use, the daemon
    needs the Python dependencies, tmux and provider CLI; the web host is optional.
    For a fresh installation with Zephyr, use the [assistant setup steps](#name-and-bootstrap-your-own-assistant)

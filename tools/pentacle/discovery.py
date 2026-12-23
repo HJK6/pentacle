@@ -13,8 +13,10 @@ import ssl
 import struct
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
+import xml.parsers.expat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,7 +56,7 @@ def endpoint_port(url: str):
 class Process:
     pid: int
     argv: list[str]
-    cwd: Path
+    cwd: Path | None
     env: dict[str, str] = field(default_factory=dict, repr=False)
     start: str = ""
 
@@ -70,6 +72,8 @@ class Process:
         for arg in self.argv[1:]:
             path = Path(arg)
             if not path.is_absolute():
+                if self.cwd is None:
+                    continue  # A unit without a working directory cannot resolve a relative path.
                 path = self.cwd / path
             if unit == "daemon" and path.name == "main.py" and path.parent.name == "chat-stream-v2":
                 return path.resolve().parents[2]
@@ -235,7 +239,8 @@ def config(root: Path, path: Path) -> dict | None:
         return None
 
 
-def health(url: str, timeout=10) -> dict | None:
+def web_health(url: str, timeout=10) -> tuple[str, dict | None]:
+    """Classify the health answer: ok, challenge (sign-in), status (other answer) or none."""
     try:
         parsed = urllib.parse.urlsplit(url)
         endpoint = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/api/health", "", ""))
@@ -246,9 +251,18 @@ def health(url: str, timeout=10) -> dict | None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         with opener.open(endpoint, timeout=timeout) as response:
             value = json.loads(response.read(1024 * 1024))
-        return value if isinstance(value, dict) and value.get("ok") is True else None
-    except (OSError, ValueError):
-        return None
+        return ("ok", value) if isinstance(value, dict) and value.get("ok") is True else ("status", None)
+    except urllib.error.HTTPError as error:
+        error.close()
+        return ("challenge" if error.code in {401, 403} else "status"), None
+    except ValueError:
+        return "status", None
+    except OSError:
+        return "none", None
+
+
+def health(url: str, timeout=10) -> dict | None:
+    return web_health(url, timeout)[1]
 
 
 def welcome(url: str, timeout=10) -> dict | None:
@@ -308,8 +322,14 @@ def read_unit(path: Path) -> dict | None:
             data = plistlib.loads(raw)
             if b"Pentacle managed service" not in raw and data.get("Label") != "com.pentacle.chat-streamd-v2":
                 return None
-            return {"label": data["Label"], "path": str(path), "argv": data["ProgramArguments"],
-                    "cwd": data["WorkingDirectory"], "env": data.get("EnvironmentVariables", {})}
+            unit = {"label": data["Label"], "path": str(path), "argv": data["ProgramArguments"],
+                    "cwd": data.get("WorkingDirectory"), "env": data.get("EnvironmentVariables", {})}
+            # A property list can parse with values of the wrong type; treat that unit as malformed.
+            strings = isinstance(unit["argv"], list) and all(isinstance(v, str) for v in unit["argv"])
+            env = isinstance(unit["env"], dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in unit["env"].items())
+            if not (isinstance(unit["label"], str) and strings and env and isinstance(unit["cwd"], (str, type(None)))):
+                return None
+            return unit
         text = raw.decode()
         if "Pentacle managed service" not in text and path.name != "pentacle-chat-streamd-v2.service":
             return None
@@ -323,12 +343,13 @@ def read_unit(path: Path) -> dict | None:
                 key, value = line.split("=", 1)
                 values[key] = value
         argv = [v.replace("%%", "%").replace("$$", "$") for v in shlex.split(values["ExecStart"])]
-        working = values["WorkingDirectory"]
-        if working.startswith(('"', "'")):
+        working = values.get("WorkingDirectory")
+        if working and working.startswith(('"', "'")):
             working = shlex.split(working)[0]
         return {"label": path.name, "path": str(path), "argv": argv,
-                "cwd": working.replace("%%", "%"), "env": environment}
-    except (OSError, ValueError, KeyError, UnicodeError, plistlib.InvalidFileException):
+                "cwd": working.replace("%%", "%") if working else None, "env": environment}
+    except (OSError, ValueError, KeyError, UnicodeError, AttributeError, TypeError,
+            plistlib.InvalidFileException, xml.parsers.expat.ExpatError):
         return None
 
 

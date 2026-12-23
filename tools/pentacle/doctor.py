@@ -30,8 +30,8 @@ CHECKS = [
     ("daemon.reachable", [], "No daemon welcome arrived within ten seconds.", "Start the daemon and check the configured connection."),
     ("daemon.commit", ["daemon.reachable", "prereq.git"], "The daemon commit differs from the checkout.", "Restart the installed daemon from the matching release."),
     ("daemon.process", ["daemon.reachable"], "The local daemon uses another checkout or interpreter.", "Run the daemon from this checkout and its interpreter."),
-    ("daemon.service", ["daemon.reachable"], "The daemon unit names another checkout.", "Correct the installed daemon unit to use this checkout."),
-    ("web.reachable", [], "Web health did not answer within ten seconds.", "Start the web host and check its connection."),
+    ("daemon.service", ["daemon.reachable"], "The daemon unit is unreadable or does not run this checkout's daemon.", "Correct the installed daemon unit to run this checkout's daemon, preferably by absolute path."),
+    ("web.reachable", [], "Web health did not answer.", "Start the web host and check its connection."),
     ("web.commit", ["web.reachable", "prereq.git"], "The served web commit differs from the checkout.", "Build the web client and restart its host from the matching release."),
     ("config.readable", ["prereq.node"], "The selected config is missing or could not load.", "Create or repair the selected Pentacle config."),
     ("config.warnings", ["config.readable"], "The config has warnings.", "Review the supported config fields in docs/desktop_config.md."),
@@ -41,12 +41,24 @@ CHECKS = [
     ("live.reply", ["daemon.commit", "deps.cli"], "The functional reply or session cleanup failed.", "Check provider authentication and run pentacle doctor --live again."),
 ]
 
+# Further fixed outcomes of one check: fact value -> (status, finding, fix).
+VARIANTS = {
+    "web.reachable": {
+        "challenge": ("warn", "The web host asks for sign-in, so web health and version are unverified.",
+                      "Nothing is required; UPGRADE.md explains preparing a sign-in web host for upgrade."),
+        "status": ("fail", "Web health answered with an unexpected HTTP status or payload.",
+                   "Check that the configured web URL serves this Pentacle web host and restart it."),
+        "none": ("fail", "Web health did not answer.", "Start the web host and check its connection."),
+    },
+}
+
 
 def evaluate(facts, *, live=False):
     checks, by_id = [], {}
     for check_id, dependencies, finding, fix in CHECKS:
         blocked = [key for key in dependencies if by_id[key]["status"] != "ok"]
         status = facts.get(check_id, "fail")
+        status, finding, fix = VARIANTS.get(check_id, {}).get(status, (status, finding, fix))
         if blocked:
             status = "skip"
         if check_id == "live.reply" and not live:
@@ -70,15 +82,84 @@ def private_config(path: Path, token: Path):
         return False
 
 
+def service_fact(unit, root: Path):
+    """No unit passes; otherwise the unit must run this checkout's daemon script."""
+    if unit is None:
+        return "ok"
+    cwd = Path(unit["cwd"]) if unit.get("cwd") else None
+    return "ok" if d.Process(0, unit["argv"], cwd).checkout("daemon") == root else "fail"
+
+
 PYTHON_DEPS = r"""
-import importlib.metadata as m, pathlib, sys
-from pip._vendor.packaging.requirements import Requirement
+import importlib.metadata as m, pathlib, re, sys
+try:
+    from packaging.requirements import Requirement
+except ImportError:
+    try:
+        from pip._vendor.packaging.requirements import Requirement
+    except ImportError:
+        Requirement = None  # An interpreter without pip or packaging, such as a uv environment.
+
+PRE = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2, "pre": 2, "preview": 2}
+
+def release(value):
+    # PEP 440 ordering for release, pre, post and dev parts. Epochs and local versions are refused.
+    found = re.fullmatch(r"v?(\d+(?:\.\d+)*)(?:[-_.]?(a|alpha|b|beta|rc|c|preview|pre)[-_.]?(\d*))?"
+                         r"(?:-(\d+)|[-_.]?(?:post|rev|r)[-_.]?(\d*))?(?:[-_.]?dev[-_.]?(\d*))?", value.strip().lower())
+    if not found:
+        raise ValueError(value)
+    number, phase, pre, implicit_post, post, dev = found.groups()
+    parts = [int(v) for v in number.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    posted = implicit_post is not None or post is not None
+    if phase:
+        pre_key = (PRE[phase], int(pre or 0))
+    else:
+        pre_key = (-1, 0) if dev is not None and not posted else (3, 0)  # A bare dev release sorts first.
+    post_key = int(implicit_post or post or 0) if posted else -1
+    dev_key = (0, int(dev or 0)) if dev is not None else (1, 0)
+    return (tuple(parts), pre_key, post_key, dev_key)
+
+def compatible(version, specifiers):
+    have = release(version)
+    def head(count):
+        return (have[0] + (0,) * count)[:count]
+    for op, want in re.findall(r"(~=|===|==|!=|<=|>=|<|>)\s*([^,\s]+)", specifiers):
+        if want.endswith(".*"):
+            prefix = tuple(int(v) for v in want[:-2].split("."))
+            if (head(len(prefix)) == prefix) != (op == "=="):
+                return False
+            continue
+        need = release(want)
+        pre = lambda key: key[1][0] < 3 or key[3][0] == 0  # A pre-release or dev release.
+        earliest = (need[0], (3, 0) if need[2] >= 0 else (-1, 0), need[2], (0, 0))  # V.dev0
+        if op == "<" and pre(have) and not pre(need) and have >= earliest:
+            return False  # <V refuses pre-releases of V unless V is one.
+        if op == ">" and have[2] >= 0 and need[2] < 0 and need[3] == (1, 0) and have[:2] == need[:2]:
+            return False  # >V refuses post-releases of V unless V is one.
+        upper = tuple(int(v) for v in want.split(".")[:-1]) if op == "~=" else ()
+        ok = {"==": have == need, "===": version == want, "!=": have != need, "<=": have <= need, ">=": have >= need,
+              "<": have < need, ">": have > need, "~=": have >= need and head(len(upper)) == upper}[op]
+        if not ok:
+            return False
+    return True
+
 for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
-    line=line.strip()
+    line = line.split(" #", 1)[0].strip()
     if not line or line.startswith('#'): continue
-    req=Requirement(line)
-    if req.marker and not req.marker.evaluate(): continue
-    if not req.specifier.contains(m.version(req.name), prereleases=True): sys.exit(1)
+    if Requirement is not None:
+        req = Requirement(line)
+        if req.marker and not req.marker.evaluate(): continue
+        name, accepts = req.name, lambda v: req.specifier.contains(v, prereleases=True)
+    else:
+        found = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([^;]*)", line)
+        if not found: sys.exit(1)  # Markers need packaging; fail rather than guess.
+        name, accepts = found.group(1), lambda v, s=found.group(2): compatible(v, s)
+    try:
+        if not accepts(m.version(name)): sys.exit(1)
+    except (m.PackageNotFoundError, ValueError):
+        sys.exit(1)
 """
 CLI_DEPS = r"""
 import pathlib, sys, agent_orch
@@ -111,7 +192,7 @@ class Snapshot:
         self.web_url = args.web_url or "http://127.0.0.1:7795"
         self.remote = args.release_remote
         self.daemon = d.welcome(self.daemon_url)
-        self.web = d.health(self.web_url)
+        self.web_state, self.web = d.web_health(self.web_url)
         self.daemon_process = d.listener(self.daemon_url)
         self.web_process = d.listener(self.web_url)
         self.daemon_unit = d.unit_for(self.daemon_process, "daemon")
@@ -165,7 +246,7 @@ class Snapshot:
         facts["source.latest"] = "ok" if recent and self.identity["latest"]["commit"] == head and head else "warn"
         if facts["prereq.node"] == "ok":
             packages = d.run(["node", "-e", NODE_DEPS, self.root], cwd=self.root)
-            listing = d.run(["npm", "ls", "--all", "--json"], cwd=self.root)
+            listing = d.run(["npm", "ls", "--all", "--json"], cwd=self.root, timeout=120)  # A full tree listing can be slow.
             facts["deps.node"] = "ok" if packages.returncode == listing.returncode == 0 else "fail"
         if facts["prereq.python"] == "ok":
             result = d.run([self.python, "-c", PYTHON_DEPS, self.root / "services/chat-stream-v2/requirements.txt"], cwd=self.root)
@@ -192,16 +273,14 @@ class Snapshot:
             facts["deps.cli"] = "ok" if cli.returncode == 0 and cli_path_ok else "fail"
         facts["daemon.reachable"] = "ok" if self.daemon is not None else "fail"
         facts["daemon.commit"] = "ok" if head and self.identity["daemon"]["commit"] == head else "fail"
-        facts["web.reachable"] = "ok" if self.web is not None else "fail"
+        facts["web.reachable"] = self.web_state
         facts["web.commit"] = "ok" if head and self.identity["web"]["build_commit"] == head else "fail"
         proc = self.daemon_process
         local = d.loopback(self.daemon_url)
         checkout = proc.checkout("daemon") if proc else None
         own_interpreter = Path(self.python).is_relative_to(self.root)
         facts["daemon.process"] = "skip" if not local else "ok" if checkout == self.root and own_interpreter else "fail"
-        unit = self.daemon_unit
-        unit_checkout = d.Process(0, unit["argv"], Path(unit["cwd"])).checkout("daemon") if unit else None
-        facts["daemon.service"] = "skip" if not local else "ok" if unit is None or unit_checkout == self.root else "fail"
+        facts["daemon.service"] = "skip" if not local else service_fact(self.daemon_unit, self.root)
         facts["config.readable"] = "ok" if self.config is not None else "fail"
         facts["config.warnings"] = "warn" if (self.config or {}).get("warnings") else "ok"
         token = Path((self.config or {}).get("token_path") or "~/.config/pentacle-stream/token").expanduser()
