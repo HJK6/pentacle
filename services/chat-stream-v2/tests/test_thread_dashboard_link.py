@@ -91,7 +91,10 @@ async def test_catalog_links_post_to_a_thread_and_read_back(tmp_path):
                           {"dashboard_link": {"dashboard": "fixture-hosted", "target": {"path": ["a"]}}},
                           {"dashboard_link": {"dashboard": "fixture-adapter", "target": {"path": ["a", "b", "c", "d"]}}},
                           {"dashboard_link": {"dashboard": "fixture-adapter", "revision_id": "a" * 64}},
-                          {"message": ""}]:
+                          {"message": ""},
+                          {"attachment_ids": ["fixture-upload-a", "fixture-upload-b"]},
+                          {"message": " ", "attachment_ids": ["fixture-upload-a"]}]:
+                # Text and the upload count answer before the thread's own upload rules.
                 assert (await request(wire | patch))["error_code"] == "dashboard_link_invalid", patch
             assert (await request(wire | {"attachment_ids": []}))["error_code"] == "thread_post_invalid"
         assert await h.store.submit(snapshot) == stored

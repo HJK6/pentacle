@@ -14,6 +14,7 @@ from test_front_desk_digest import _production_dispatcher
 from test_send_dashboard_link import BOARDS
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x01" * 24
+JPEG = b"\xff\xd8\xff\xe0" + b"\x01" * 24
 
 
 def test_front_desk_publishes_catalog_links_and_refuses_the_rest(tmp_path, monkeypatch, capsys):
@@ -94,6 +95,32 @@ def test_front_desk_publishes_catalog_links_and_refuses_the_rest(tmp_path, monke
                              ['fixture-hosted', 'a']):
                     code, out, err = await send(*argv, '--request-id', 'refused-' + argv[0])
                     assert code == 1 and 'dashboard_link_invalid' in err, (argv, out, err)
+                assert len(await links()) == 3
+
+                # The wire refusals the command cannot send: each answers dashboard_link_invalid before the
+                # desk's own required-field and upload checks, and stores nothing.
+                from agent_orch import wsclient
+                config = cli.load_config()
+
+                async def upload(data, name):
+                    reply = await wsclient.upload_blob_once(config, data, purpose='chat_attachment', filename=name)
+                    assert reply.get('type') == 'upload_blob.ok', reply
+                    return reply['upload_id']
+
+                async def publish(request, message, ids, link):
+                    return await wsclient.assistant_once(config, {
+                        'type': 'assistant.publish', 'request_id': request, 'composite_stream_id': chat,
+                        'publish_kind': 'prose', 'message': message, 'attachment_ids': ids, 'evidence_refs': [],
+                        'dashboard_link': link, 'note_type': 'result', 'ref': 'tell:real-tell'})
+                one, two, jpeg = await upload(PNG, 'one.png'), await upload(PNG + b'\x02', 'two.png'), await upload(JPEG, 'three.jpg')
+                adapter = {'dashboard': 'fixture-adapter'}
+                for name, message, ids in [('empty-text', '', []), ('empty-text-with-picture', ' ', [one]),
+                                           ('two-uploads', 'Two', [one, two]), ('jpeg', 'Photo', [jpeg])]:
+                    reply = await publish('wire-' + name, message, ids, adapter)
+                    assert reply.get('error_code') == 'dashboard_link_invalid', (name, reply)
+                design = {'dashboard': 'design', 'target': {'project_id': 'sample-project', 'design_id': 'sample-board'}}
+                reply = await publish('wire-design-empty', '', [], design)
+                assert reply.get('error_code') == 'assistant_publish_required_fields', ('Design keeps its order', reply)
                 assert len(await links()) == 3
             finally:
                 await composite.stop()

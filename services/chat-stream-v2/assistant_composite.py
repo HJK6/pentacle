@@ -2115,6 +2115,11 @@ class AssistantComposite:
         body = msg.get("message")
         body = "" if body is None else str(body)
         attachment_ids = _id_list(msg.get("attachment_ids"), "assistant_publish_attachment_ids_invalid")
+        if "dashboard_link" in msg:
+            from design_links import require_catalog_link_shape
+
+            # A catalog link's text and upload count answer before the ordinary required fields.
+            require_catalog_link_shape(msg["dashboard_link"], body, len(attachment_ids))
         if (not publication_key or (not body and not attachment_ids)
                 or "dispatch_id" in msg and not dispatch_id):
             raise ValueError("assistant_publish_required_fields")

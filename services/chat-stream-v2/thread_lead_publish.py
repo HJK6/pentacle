@@ -4,7 +4,7 @@ import logging
 import re
 from dataclasses import dataclass
 
-from design_links import is_design, require_link_content, validate_dashboard_link
+from design_links import is_design, require_catalog_link_shape, require_link_content, validate_dashboard_link
 from store_routing import _record_publication_conn, _routing_iso_now
 import thread_leads
 import thread_promises as promises
@@ -32,14 +32,17 @@ async def prepare_design(ledger, args, auth):
     link = await validate_dashboard_link(args["dashboard_link"], ledger.server._dashboard_catalog_boards)
     publisher = writer(auth)
     ids = args.get("attachment_ids")
-    if not is_design(link) and "attachment_ids" not in args:
-        # A catalog board link may be text alone.
-        require_link_content(link, args.get("message") if isinstance(args.get("message"), str) else "", [])
-        return link, []
+    text = args.get("message") if isinstance(args.get("message"), str) else ""
+    if not is_design(link):
+        # Text and the upload count answer before the thread's own upload rules.
+        require_catalog_link_shape(link, text, len(ids) if isinstance(ids, list) else 0)
+        if "attachment_ids" not in args:
+            # A catalog board link may be text alone.
+            return link, []
     if not isinstance(ids, list) or len(ids) != 1 or not isinstance(ids[0], str) or not ids[0]:
         raise ValueError("thread_post_invalid:attachment_ids")
     attachments = await ledger.server._assistant_publication_attachments(ids, {"stream_id": ledger.composite_stream})
-    require_link_content(link, args.get("message") if isinstance(args.get("message"), str) else "", attachments)
+    require_link_content(link, text, attachments)
     attachment = attachments[0]
     uploader = attachment["uploader"]
     if (uploader["auth_kind"] != "seat" or uploader["stream_id"] != publisher["stream_id"]

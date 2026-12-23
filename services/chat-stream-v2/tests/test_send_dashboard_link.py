@@ -120,6 +120,57 @@ def test_catalog_link_refusals_store_nothing(change, boards):
     _run(run())
 
 
+@pytest.mark.parametrize("attachments", [{}, False, 0, "", "fixture"])
+def test_only_an_absent_or_empty_upload_list_is_a_bare_link(attachments):
+    comms, store, sessions = _new_comms(FakeTmux(), blob_store=FakeBlobStore({SHA: PNG}))
+    server, frames = _server(comms, store, sessions)
+    server.dashboard_catalog = _catalog()
+
+    async def run():
+        try:
+            await _open(sessions)
+            with pytest.raises(VerbError) as exc:
+                await server._on_send_image({
+                    "request_id": "fixture-malformed", "caption": "Dashboard: fixture-adapter", "attachments": attachments,
+                    "dashboard_link": {"dashboard": "fixture-adapter"},
+                    "_auth_context": {"token_verified": True, "stream_id": STREAM},
+                })
+            assert exc.value.code == "attachment_invalid", attachments
+            assert not [f for f in frames if f.get("type") == "chat.event"]
+        finally:
+            store.stop()
+
+    _run(run())
+
+
+@pytest.mark.parametrize("change", [{}, {"attachments": None}])
+def test_a_text_only_link_needs_no_blob_reader(change):
+    comms, store, sessions = _new_comms(FakeTmux(), blob_store=FakeBlobStore({}))
+    comms.blob_store = None
+    server, frames = _server(comms, store, sessions)
+    server.dashboard_catalog = _catalog()
+    payload = {"request_id": "fixture-no-reader", "caption": "Dashboard: fixture-adapter",
+               "dashboard_link": {"dashboard": "fixture-adapter"},
+               "_auth_context": {"token_verified": True, "stream_id": STREAM}, **change}
+
+    async def run():
+        try:
+            await _open(sessions)
+            result = await server._on_send_image(payload)
+            assert result["duplicate"] is False
+            event, = [f["event"] for f in frames if f.get("type") == "chat.event"]
+            assert event["raw"]["dashboard_link"] == {"dashboard": "fixture-adapter"} and event["attachments"] == []
+            payload["attachments"] = [_att()]
+            payload["request_id"] = "fixture-no-reader-picture"
+            with pytest.raises(VerbError) as exc:
+                await server._on_send_image(payload)
+            assert exc.value.code == "attachment_fetch_failed", "an upload still needs the reader"
+        finally:
+            store.stop()
+
+    _run(run())
+
+
 def test_design_link_keeps_its_rules_with_a_catalog_present():
     comms, store, sessions = _new_comms(FakeTmux())
     server, frames = _server(comms, store, sessions)

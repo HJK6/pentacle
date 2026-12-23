@@ -84,14 +84,27 @@ async def validate_dashboard_link(value, read_boards):
     return validate_catalog_link(value, await read_boards() if read_boards is not None else None)
 
 
+def require_catalog_link_shape(value, text, upload_count):
+    """A link to anything but Design needs text and at most one upload.
+
+    Each path runs this before its ordinary field and upload count checks, so every path refuses such a
+    link as ``dashboard_link_invalid``. It reads no catalog. Design keeps its own checks and their order.
+    """
+    if isinstance(value, dict) and value.get("dashboard") == "design":
+        return
+    if not text.strip():
+        raise VerbError("dashboard_link_invalid", "A dashboard link needs message text")
+    if upload_count > 1:
+        raise VerbError("dashboard_link_invalid", "A dashboard link carries no picture or one PNG")
+
+
 def require_link_content(link, text, attachments):
     """Design needs its one PNG. Any other link has text, and no picture or exactly one PNG."""
     if is_design(link):
         require_design_png(attachments)
         return
-    if not text.strip():
-        raise VerbError("dashboard_link_invalid", "A dashboard link needs message text")
-    if len(attachments) > 1 or attachments and attachments[0].get("mime") != "image/png":
+    require_catalog_link_shape(link, text, len(attachments))
+    if attachments and attachments[0].get("mime") != "image/png":
         raise VerbError("dashboard_link_invalid", "A dashboard link carries no picture or one PNG")
 
 
