@@ -92,7 +92,10 @@ def test_admission_and_launch_identity(tmp_path, fake_agent):
 
 @pytest.mark.parametrize('state,code', [({'signed_in':False},'cursor_not_authenticated'),({'status':'bad'},'cursor_status_unreadable'),
     ({'status':'missing'},'cursor_status_unreadable'),({'status':'exit'},'cursor_status_unreadable'),
-    ({'create':'bad'},'cursor_chat_create_failed'),({'version':'bad'},'cursor_version_mismatch')])
+    ({'create':'bad'},'cursor_chat_create_failed'),({'version':'bad'},'cursor_version_mismatch')],
+    # Case ids stay as they are on main, so the gate's coverage comparison sees the same six cases.
+    ids=['signed_out-cursor_not_authenticated','status_bad-cursor_status_unreadable','status_missing-cursor_status_unreadable',
+         'status_exit-cursor_status_unreadable','create_bad-cursor_chat_create_failed','version-cursor_version_mismatch'])
 def test_admission_failures(tmp_path, fake_agent, stub_dir, state, code):
     stub_state(stub_dir, **state)
     machine = launch.local_machine('local', cwd=str(tmp_path), cursor_agent_bin=str(fake_agent))

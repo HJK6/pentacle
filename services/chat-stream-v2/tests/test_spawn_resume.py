@@ -246,11 +246,12 @@ def test_remote_resume_probe_binds_unique_transcript_and_original_cwd(tmp_path: 
     ("message", "code"),
     [
         ({"provider": "gemini", "resume_session_id": RESUME_ID}, "resume_unsupported_provider"),
-        ({"provider": "cursor", "resume_session_id": RESUME_ID}, "cursor_resume_not_found"),
         ({"provider": "claude", "resume_session_id": RESUME_ID, "parent_stream_id": "h:p"}, "resume_conflicts_with_lineage"),
         ({"provider": "claude", "resume_session_id": RESUME_ID, "handoff": True}, "resume_conflicts_with_lineage"),
         ({"provider": "claude", "resume_session_id": RESUME_ID, "session_name": "chosen"}, "resume_conflicts_with_identity"),
         ({"provider": "claude", "resume_session_id": RESUME_ID, "command": "claude --resume"}, "resume_requires_native_launch"),
+        # New rows go last: the case ids carry the row index and the gate compares them with main.
+        ({"provider": "cursor", "resume_session_id": RESUME_ID}, "cursor_resume_not_found"),
     ],
 )
 def test_resume_rejects_provider_lineage_and_launcher_overrides(
