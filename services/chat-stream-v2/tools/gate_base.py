@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,7 +43,8 @@ def _provenance(candidate: str | None) -> BasePin:
 
 def _clean_stderr(text: str) -> str:
     """Make git's own words safe to record: no userinfo, query values or control characters."""
-    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", lambda run: " " if set(run[0]) & set("\t\r\n") else "", text)
+    # Removed, not spaced: a wrapped or marked-up value must be one piece before redaction.
+    text = "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp"))
     text = re.sub(r"(?i)(https?://)\S*@", r"\1", text)
     text = re.sub(r"([?&][^=&\s]*=)[^&\s]+", r"\1<removed>", text)
     return " ".join(text.split())[:STDERR_LIMIT]

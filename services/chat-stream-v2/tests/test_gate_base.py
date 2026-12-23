@@ -3,6 +3,7 @@ import json
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -345,8 +346,22 @@ def test_git_failure_text_is_one_bounded_line_cleaned_before_the_cut(monkeypatch
     # A cut made first would leave the start of the token with no '@' left to find it by.
     stderr = "first\r\n\x1b[31m" + "x" * 470 + " https://invented-secret-" + "s" * 200 + "@example.test/r\x00"
     message = _git_failure(monkeypatch, stderr)
-    assert message.startswith("git fetch failed (exit 128): first ")
+    assert message.startswith("git fetch failed (exit 128): first[31m")
     assert "invented" not in message
     assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in message)
     assert len(message) <= len("git fetch failed (exit 128): ") + 500
     assert _git_failure(monkeypatch, "") == "git fetch failed (exit 128)"
+
+
+@pytest.mark.parametrize("stderr", [
+    "fatal: unable to access 'https://invented-first\ninvented-second@example.test/r': 403",
+    "fatal: unable to access 'https://example.test/r?token=invented-first\ninvented-second&next=1': 403",
+    "fatal: unable to access 'https:/\u200b/invented-secret@example.test/r': 403",
+    "fatal: unable to access 'https://example.test/r?to\u202eken=invented-first\u2066invented-second': 403",
+    "fatal: \u200fnot found https://invented-a@one.test/r,https://invented-b@two.test/r",
+    "fatal: https://invented%40user:invented%3Apass@example.test/r and ?url=https%3A%2F%2Finvented%40host",
+])
+def test_git_failure_text_stays_clean_when_wrapped_adjacent_encoded_or_marked(monkeypatch, stderr):
+    message = _git_failure(monkeypatch, stderr)
+    assert "invented" not in message
+    assert not any(unicodedata.category(c) in ("Cc", "Cf") for c in message)
