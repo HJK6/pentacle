@@ -9,6 +9,9 @@ FIELDS = {
               'output_tokens': 'output', 'reasoning_output_tokens': 'reasoning'},
     'claude': {'input_tokens': 'uncached_input', 'cache_read_input_tokens': 'cache_read',
                'cache_creation_input_tokens': 'cache_write', 'output_tokens': 'output'},
+    # As Cursor reports them; no arithmetic between the fields.
+    'cursor': {'inputTokens': 'input', 'outputTokens': 'output', 'cacheReadTokens': 'cache_read',
+               'cacheWriteTokens': 'cache_write'},
 }
 
 
@@ -36,6 +39,15 @@ def native_usage(provider: str, record: dict[str, Any], native_session_id: str) 
         usage = message.get('usage')
         key = message.get('id')
         native = record.get('sessionId') or record.get('session_id')
+    elif provider == 'cursor':
+        # One observation per successful result record, keyed by its line in
+        # the transcript named by the Pentacle session id (ingest adds the line).
+        if record.get('type') != 'result' or record.get('subtype') != 'success' or record.get('is_error') is not False:
+            return None, None
+        usage = record.get('usage')
+        line = record.get('_pentacle_line')
+        key = str(line) if type(line) is int and line > 0 else None
+        native = native_session_id
     else:
         return None, None
     if not isinstance(native, str) or not native.strip() or not isinstance(key, str) or not key.strip():

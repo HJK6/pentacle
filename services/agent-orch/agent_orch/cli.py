@@ -1256,6 +1256,9 @@ def _derive_default_idempotency_key(
     if payload.get("provider") == "codex" and payload.get("resume_session_id"):
         canonical["resume_session_id"] = payload["resume_session_id"]
         canonical["account"] = payload.get("account")
+    if payload.get("provider") == "cursor" and payload.get("resume_session_id"):
+        # Two different resumes never share a key; a retry of one does.
+        canonical["resume_session_id"] = payload["resume_session_id"]
     digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()
@@ -1358,8 +1361,8 @@ def spawn(args: argparse.Namespace) -> int:
         # Resume reopens the original session's identity from the daemon's
         # fetched row; it cannot also re-lineage the stream, so --parent /
         # --handoff are rejected client-side.
-        if args.provider not in {"claude", "codex"}:
-            print("agent-orch spawn: validation failed: --resume requires --provider claude or codex", file=sys.stderr)
+        if args.provider not in {"claude", "codex", "cursor"}:
+            print("agent-orch spawn: validation failed: --resume requires --provider claude, codex or cursor", file=sys.stderr)
             return 2
         if handoff or args.parent is not None:
             print("agent-orch spawn: validation failed: --resume is incompatible with --handoff/--parent", file=sys.stderr)

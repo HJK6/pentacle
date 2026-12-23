@@ -23,6 +23,9 @@ import tty
 from cursor_receipts import receipt_key
 
 
+REFUSAL_CLASS = b'ActionRequiredError'
+
+
 def _safe(text: str) -> str:
     return ''.join(c for c in text if c in '\n\t' or c.isprintable()).replace('\x1b', '')
 
@@ -37,7 +40,9 @@ class Repl:
         self.started = 0.0
         self.stdout = b''
         self.stderr_class = 'other'
+        self.stderr_tail = b''
         self.result_seen = False
+        self.result_error = False
         self.failed_identity = False
         self.stopping = False
         self.draft = ''
@@ -85,7 +90,9 @@ class Repl:
                    '--model', args.model, '--', message]
         self.stdout = b''
         self.stderr_class = 'other'
+        self.stderr_tail = b''
         self.result_seen = False
+        self.result_error = False
         self.started = time.monotonic()
         try:
             self.child = subprocess.Popen(command, cwd=args.cwd, stdin=subprocess.DEVNULL,
@@ -135,6 +142,13 @@ class Repl:
         if not self.queue:
             self.idle()
 
+    def classify(self, data: bytes):
+        # The class name may arrive split across reads; stderr is never stored.
+        window = self.stderr_tail + data
+        if REFUSAL_CLASS in window:
+            self.stderr_class = 'ActionRequiredError'
+        self.stderr_tail = window[-len(REFUSAL_CLASS):]
+
     def output(self, data: bytes):
         self.stdout += data or b''
         while b'\n' in self.stdout:
@@ -156,6 +170,7 @@ class Repl:
             kind = record.get('type')
             if kind == 'result':
                 self.result_seen = True
+                self.result_error = self.result_error or bool(record.get('is_error')) or record.get('subtype') != 'success'
             if kind == 'assistant':
                 content = record.get('message', {}).get('content', [])
                 text = ''.join(part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text') if isinstance(content, list) else ''
@@ -208,6 +223,7 @@ class Repl:
         self.record({'type':'pentacle_repl', 'version':1, 'session_id':self.args.session_id,
                      'chat_id':self.args.chat_id, 'cwd':self.args.cwd, 'model':self.args.model,
                      'cli_version':self.args.cli_version})
+        self.record({'type':'pentacle_repl', 'event':'plan', 'plan':self.args.plan})
         old = termios.tcgetattr(0) if os.isatty(0) else None
         prior_signals = {}
         for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -241,19 +257,18 @@ class Repl:
                             data = os.read(pipe.fileno(), 65536)
                             if pipe is child.stdout:
                                 self.output(data)
-                            elif b'ActionRequiredError' in data:
-                                self.stderr_class = 'ActionRequiredError'
+                            else:
+                                self.classify(data)
                     if self.child and child.poll() is not None:
                         # Drain both pipes after exit, before closing the turn.
                         self.output(child.stdout.read())
                         if self.child is not child:
                             continue
-                        error = child.stderr.read() or b''
-                        if b'ActionRequiredError' in error:
-                            self.stderr_class = 'ActionRequiredError'
+                        self.classify(child.stderr.read() or b'')
                         if self.child is None:
                             continue
-                        if child.returncode and not self.result_seen:
+                        # One failure record per turn, also when an error result was seen.
+                        if self.result_error or (child.returncode and not self.result_seen):
                             self.record({'type':'pentacle_repl', 'event':'turn_failed', 'n':self.current,
                                          'exit':child.returncode, 'stderr_class':self.stderr_class})
                             self.line(f'! #{self.current} {self.stderr_class}')
@@ -281,6 +296,7 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ('agent', 'session-id', 'chat-id', 'transcript', 'cwd', 'model', 'cli-version'):
         parser.add_argument('--' + name, required=True)
+    parser.add_argument('--plan', default='unknown')
     return Repl(parser.parse_args()).run()
 
 

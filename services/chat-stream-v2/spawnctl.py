@@ -91,6 +91,7 @@ from submission_events import (
 from v2_runtime import iso_now
 
 import launch
+from cursor_admission import cursor_refusal
 
 
 from _shared.spawn_profiles import (  # noqa: E402
@@ -1284,13 +1285,54 @@ class SpawnCtl:
                 raise VerbError("resume_foreign_target", "Codex rollout conflicts with retained identity")
         raise VerbError("resume_target_probe_failed", "target-host Codex rollout could not be verified")
 
+    async def _cursor_resume_target(
+        self, msg: dict[str, Any], host: str, tmux: "tmux_transport.Tmux", session_id: str,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        """Reopen the one closed stream whose current Cursor session id is ``session_id``.
+
+        The stored launch binding supplies the chat and folder. A stream's older
+        session ids are not accepted, so only the owning stream can run the chat.
+        """
+        def refuse(code: str) -> VerbError:
+            return VerbError(code, cursor_refusal(code))
+
+        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        if key:
+            recorded = await self.store.spawn_record_for_key(host, key)
+            if recorded and recorded["row"].get("request_payload_hash") == self._spawn_payload_hash(msg):
+                # A retry of the same resume returns the seat it opened.
+                row = recorded["row"]
+                raise _DeliveredCodexResume(await self._reply_from_replay(
+                    host, str(row.get("request_id") or key), recorded["kind"], row, key))
+        if host != self.sessions.local_host:
+            raise refuse("cursor_remote_unsupported")
+        matches = [row for row in await self.store.list_sessions(status=None)
+                   if row.get("provider") == "cursor" and row.get("claude_session_id") == session_id]
+        if len(matches) != 1 or matches[0].get("host") != host:
+            raise refuse("cursor_resume_not_found")
+        prior = matches[0]
+        binding = (prior.get("observer_binding") or {}).get("cursor")
+        try:
+            if (not isinstance(binding, dict) or binding.get("session_id") != session_id
+                    or str(uuid.UUID(str(binding.get("chat_id")))) != binding.get("chat_id")
+                    or not os.path.isabs(str(binding.get("cwd") or ""))):
+                raise ValueError()
+        except ValueError:
+            raise refuse("cursor_resume_not_found") from None
+        name = str(prior["session_name"])
+        if prior.get("status") != "closed" or await tmux.session_state(name) != "gone":
+            raise refuse("cursor_resume_still_open")
+        if msg.get("cwd") is not None and os.path.realpath(str(msg["cwd"])) != binding["cwd"]:
+            raise refuse("cursor_resume_cwd_mismatch")
+        return name, "", binding["cwd"], prior
+
     async def _resolve_resume_target(
         self, msg: dict[str, Any], host: str, tmux: "tmux_transport.Tmux",
     ) -> tuple[str, str, str, dict[str, Any] | None]:
         session_id = self._canonical_resume_id(msg.get("resume_session_id"))
         provider = str(msg.get("provider") or "").strip()
-        if provider not in {"claude", "codex"}:
-            raise VerbError("resume_unsupported_provider", "only Claude and Codex sessions can resume")
+        if provider not in {"claude", "codex", "cursor"}:
+            raise VerbError("resume_unsupported_provider", "only Claude, Codex and Cursor sessions can resume")
         if str(msg.get("command") or "").strip():
             raise VerbError(
                 "resume_requires_native_launch",
@@ -1312,6 +1354,8 @@ class SpawnCtl:
 
         if provider == "codex":
             return await self._codex_resume_target(msg, host, tmux, session_id)
+        if provider == "cursor":
+            return await self._cursor_resume_target(msg, host, tmux, session_id)
 
         matches = await self.store.sessions_for_claude_session_id(session_id)
         local_matches = [row for row in matches if str(row.get("host") or "") == host]
@@ -1523,7 +1567,7 @@ class SpawnCtl:
             except ValueError as exc:
                 code = str(exc).split(":", 1)[0]
                 if provider == "cursor" and (code.startswith("cursor_") or code in {"provider_executable_missing", "resume_unsupported_provider"}):
-                    raise VerbError(code, code) from exc
+                    raise VerbError(code, cursor_refusal(code)) from exc
                 raise VerbError("spawn_launch_unavailable", str(exc)) from exc
         return machine
 
@@ -2280,6 +2324,11 @@ class SpawnCtl:
         host = str(msg.get("host") or local_host).strip()
         lock = self._resume_locks.setdefault(f"{host}:{session_id}", asyncio.Lock())
         async with lock:
+            if str(msg.get("provider") or "").strip() == "cursor":
+                try:
+                    return await self._spawn_impl(msg, local_host, admission=admission)
+                except _DeliveredCodexResume as delivered:
+                    return delivered.reply
             if str(msg.get("provider") or "").strip() != "codex":
                 return await self._spawn_impl(msg, local_host, admission=admission)
             generation = assistant_restore.service_session_generation(msg) or uuid.uuid4().hex
@@ -2353,6 +2402,13 @@ class SpawnCtl:
         resolved_provider = str(resolved["provider"])
         account_msg = await self._retain_handoff_account(msg)
         runtime = getattr(self, "account_runtime", None)
+        if resolved_provider == "cursor":
+            # The same refusals, in the same order, as an immediate start.
+            if host != local_host:
+                raise VerbError("cursor_remote_unsupported", cursor_refusal("cursor_remote_unsupported"))
+            if "account" in account_msg:
+                raise VerbError("cursor_named_accounts_unsupported",
+                                cursor_refusal("cursor_named_accounts_unsupported"))
         if "account" in account_msg:
             if runtime is None:
                 raise VerbError("account_feature_off", "named accounts are unavailable")
@@ -2785,6 +2841,8 @@ class SpawnCtl:
             "_defer_launch_token_stage": True,
             **({"_account_resume_binding": resume_prior_row.get("account_binding")} if resume_prior_row else {}),
             **({"_account_resume_source": resume_source} if resume_source else {}),
+            **({"_cursor_resume": (resume_prior_row.get("observer_binding") or {}).get("cursor")}
+               if resume_prior_row and resume_prior_row.get("provider") == "cursor" else {}),
         }
         # Cap decisions do not relaunch or invalidate a known admitted receipt.
         # A pending intent with no account admission still runs current checks.
@@ -4325,9 +4383,9 @@ class SpawnCtl:
         msg = await self._retain_handoff_account(msg)
         if provider == "cursor":
             if host != self.sessions.local_host:
-                raise VerbError("cursor_remote_unsupported", "Cursor seats are local only")
+                raise VerbError("cursor_remote_unsupported", cursor_refusal("cursor_remote_unsupported"))
             if "account" in msg or msg.get("_account_resume_binding"):
-                raise VerbError("cursor_named_accounts_unsupported", "Cursor uses the local sign-in")
+                raise VerbError("cursor_named_accounts_unsupported", cursor_refusal("cursor_named_accounts_unsupported"))
         if provider == "gemini" and ("account" in msg or msg.get("_account_resume_binding")):
             raise VerbError("gemini_named_accounts_unsupported", "Gemini uses the local sign-in")
         if account_runtime is None and ("account" in msg or (provider == "codex" and msg.get("_account_resume_binding"))):
@@ -4353,6 +4411,13 @@ class SpawnCtl:
         launch_effort = effort if (requested_effort is not None or handoff) else None
         if account_binding is not None:
             launch_model, launch_effort = model, effort
+        cursor_resume = msg.get("_cursor_resume") if provider == "cursor" else None
+        if provider == "cursor":
+            # The REPL always names its model: an explicit request, else the
+            # resolved host or profile default, else on resume the stored one.
+            if cursor_resume and requested_model is None:
+                model = str(cursor_resume.get("model") or "auto")
+            launch_model = model or "auto"
 
         session_id = jsonl_path = token_hash = ""
         deferred_launch_plan: launch.LaunchPlan | None = None
@@ -4392,12 +4457,13 @@ class SpawnCtl:
                         str(msg.get("cwd") or "") or None
                     ),
                     account_binding=account_binding,
+                    **({"cursor_resume": cursor_resume} if cursor_resume else {}),
                 )
                 plan = await asyncio.to_thread(build_plan) if provider == "cursor" else build_plan()
             except ValueError as exc:
                 code = str(exc).split(":", 1)[0]
                 if provider == "cursor" and (code.startswith("cursor_") or code in {"provider_executable_missing", "resume_unsupported_provider"}):
-                    raise VerbError(code, code) from exc
+                    raise VerbError(code, cursor_refusal(code)) from exc
                 raise VerbError("spawn_launch_unavailable", str(exc)) from exc
             if msg.get("_defer_launch_token_stage"):
                 deferred_launch_plan = plan

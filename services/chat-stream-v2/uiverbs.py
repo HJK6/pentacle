@@ -65,7 +65,7 @@ SERVICES_ROOT = str(Path(__file__).resolve().parents[1])
 if SERVICES_ROOT not in sys.path:
     sys.path.insert(0, SERVICES_ROOT)
 
-from _shared.spawn_profiles import catalog as spawn_catalog  # noqa: E402
+from _shared.spawn_profiles import KNOWN_PROVIDERS, catalog as spawn_catalog  # noqa: E402
 from _shared.specs_service import spec_resolution_view, SpecResolutionUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.uiverbs")
@@ -125,9 +125,14 @@ class UIVerbs:
         if isinstance(context, dict) and context.get("connection_client") == "pentacle-mobile":
             available = response.get("available_models")
             if isinstance(available, dict):
-                # Older mobile clients reject additive providers in this optional narrowing.
+                # Older mobile clients reject additive providers in this optional
+                # narrowing; a newer app names the extra providers it can show.
+                accepted = {"claude", "codex"}
+                extra = msg.get("accept_providers")
+                if isinstance(extra, list) and all(isinstance(item, str) for item in extra):
+                    accepted |= set(extra) & set(KNOWN_PROVIDERS)
                 response["available_models"] = {
-                    provider: models for provider, models in available.items() if provider in {"claude", "codex"}
+                    provider: models for provider, models in available.items() if provider in accepted
                 }
         return response
 
@@ -258,8 +263,8 @@ class UIVerbs:
         if not (tmux and await tmux.has_session(name)):
             return {"type": "send.interrupt.ok", "request_id": rid, "host": host, "session_name": name,
                     "interrupted": False, "landed": False, "confirm": "pane_unavailable", "coalesced": False}
+        row = await self.store.fetch_session(host, name) or {}
         if getattr(self, "queued_send_now", None) is not None:
-            row = await self.store.fetch_session(host, name) or {}
             expected = str(msg.get("expected_session_generation") or "")
             if expected and expected != row.get("session_generation"):
                 raise VerbError("stale_session_generation", "Selected generation changed")
@@ -267,9 +272,11 @@ class UIVerbs:
         # The interrupt itself: one Escape into the pane (v1's B6 mechanism). The
         # `Interrupted` landing marker is scraped from the transcript by the
         # mirror (lane 4); without it v2 reports the honest `interrupt_unconfirmed`
-        # rather than claiming a confirmed landing.
+        # rather than claiming a confirmed landing. The Cursor REPL reads Escape
+        # as the start of a paste; its interrupt key is Ctrl-C.
+        key = "C-c" if row.get("provider") == "cursor" else "Escape"
         async with self._maintenance_guard(host,name):
-            await tmux.run("send-keys", "-t", f"={name}:", "Escape")
+            await tmux.run("send-keys", "-t", f"={name}:", key)
         return {"type": "send.interrupt.ok", "request_id": rid, "host": host, "session_name": name,
                 "interrupted": True, "landed": False, "confirm": "interrupt_unconfirmed", "coalesced": False}
 

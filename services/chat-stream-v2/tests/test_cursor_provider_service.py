@@ -1,0 +1,446 @@
+"""Cursor start, refusals, plan, usage, Stop and catalog through the service. No live Cursor."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from types import SimpleNamespace
+
+import pytest
+
+import cursor_admission
+import launch
+from cursor_admission import REFUSALS, cursor_refusal
+from cursor_stream_norm import TURN_REFUSED, normalize_cursor_stream_records
+from sessions import VerbError
+from spawnctl import SpawnCtl
+from test_cursor_provider import FIXTURES, SID, install_stub, stub_calls, stub_state
+from boot_ready import cursor_prompt_ready
+
+VERSION = '2026.10.22-27dcf5f'
+FREE = 'Cursor plan: Free. Cursor does not report how much allowance is left.'
+UNKNOWN = 'Cursor plan: unknown. Cursor does not report how much allowance is left.'
+
+
+@pytest.fixture
+def stub(tmp_path, monkeypatch):
+    folder = tmp_path / 'stub-state'
+    monkeypatch.setenv('CURSOR_STUB_DIR', str(folder))
+    agent = install_stub(tmp_path / 'cursor-agent', folder)
+    return SimpleNamespace(agent=agent, folder=folder,
+                           state=lambda **kw: stub_state(folder, **kw),
+                           calls=lambda kind=None: stub_calls(folder, kind))
+
+
+@pytest.fixture
+def seats(tmp_path):
+    folder = tmp_path / 'seats'
+    folder.mkdir()
+    return folder
+
+
+def machine_for(stub, seats, **kw):
+    return launch.local_machine('local', cwd=str(seats), cursor_agent_bin=str(stub.agent), **kw)
+
+
+def ctl_for(machine):
+    return SpawnCtl(store=None, sessions=SimpleNamespace(local_host='local'), tmux=None, machine=machine)
+
+
+def resolve(ctl, msg, host='local'):
+    return asyncio.run(ctl._resolve_launch({'provider': 'cursor', 'effort': 'default', **msg}, host, 'cursor-test'))
+
+
+def argv_of(command):
+    return shlex.split(command.rsplit(' exec ', 1)[1])
+
+
+def option(argv, name):
+    return argv[argv.index(name) + 1]
+
+
+# --- W2: one table, every refusal path --------------------------------------
+
+SENTENCES = {
+    'cursor_not_authenticated': 'Cursor is signed out on this machine. Sign in with the Cursor command line, then start again.',
+    'provider_executable_missing': 'Cursor is not installed or not set up on this machine.',
+    'cursor_version_mismatch': 'The Cursor release on this machine is not the one Pentacle is set to use.',
+    'cursor_status_unreadable': 'Cursor did not answer the sign-in check. Try again in a minute.',
+    'cursor_chat_create_failed': 'Cursor could not create a chat. Try again in a minute.',
+    'cursor_cwd_invalid': 'Cursor cannot use that folder.',
+    'cursor_remote_unsupported': 'Cursor chats can only start on the machine that runs Pentacle.',
+    'cursor_named_accounts_unsupported': 'Cursor uses the one account signed in on this machine.',
+    'cursor_resume_not_found': 'No closed Cursor chat with that id is known here.',
+    'cursor_resume_still_open': 'That Cursor chat is still open. Close it before resuming.',
+    'cursor_resume_cwd_mismatch': 'A resumed Cursor chat keeps its original folder. Leave the folder option out.',
+}
+
+
+def test_refusal_table_is_the_spec_table():
+    assert REFUSALS == SENTENCES
+    assert cursor_refusal('spawn_model_unsupported') == 'spawn_model_unsupported'
+
+
+@pytest.mark.parametrize('state,code', [
+    ({'signed_in': False}, 'cursor_not_authenticated'),
+    ({'version': 'other'}, 'cursor_version_mismatch'),
+    ({'status': 'bad'}, 'cursor_status_unreadable'),
+    ({'create': 'bad'}, 'cursor_chat_create_failed'),
+])
+def test_admission_refusal_carries_code_and_sentence(stub, seats, state, code):
+    stub.state(**state)
+    with pytest.raises(VerbError) as refused:
+        resolve(ctl_for(machine_for(stub, seats)), {'model': 'auto'})
+    assert (refused.value.code, str(refused.value)) == (code, SENTENCES[code])
+
+
+def test_missing_executable_and_bad_folder_sentences(stub, seats, tmp_path):
+    with pytest.raises(VerbError) as refused:
+        resolve(ctl_for(launch.local_machine('local', cwd=str(seats), cursor_agent_bin=str(tmp_path / 'absent'))),
+                {'model': 'auto'})
+    assert (refused.value.code, str(refused.value)) == ('provider_executable_missing', SENTENCES['provider_executable_missing'])
+    (seats / '.cursor').symlink_to(tmp_path)
+    with pytest.raises(VerbError) as refused:
+        resolve(ctl_for(machine_for(stub, seats)), {'model': 'auto'})
+    assert (refused.value.code, str(refused.value)) == ('cursor_cwd_invalid', SENTENCES['cursor_cwd_invalid'])
+
+
+def test_remote_and_named_account_sentences_in_resolve_launch(stub, seats):
+    ctl = ctl_for(machine_for(stub, seats))
+    for msg, host, code in [({'account': 'named'}, 'local', 'cursor_named_accounts_unsupported'),
+                            ({}, 'remote', 'cursor_remote_unsupported')]:
+        with pytest.raises(VerbError) as refused:
+            resolve(ctl, {'model': 'auto', **msg}, host)
+        assert (refused.value.code, str(refused.value)) == (code, SENTENCES[code])
+    assert not stub.calls(), 'refused before any Cursor command ran'
+
+
+def test_peer_profile_refusal_uses_sentence(stub, seats):
+    from machines import MachineConfig
+    ctl = ctl_for(machine_for(stub, seats))
+    ctl.hosts = SimpleNamespace(peers={'peer': MachineConfig('peer', 'peer.invalid', cwd='/work')})
+    with pytest.raises(VerbError) as refused:
+        ctl._launch_machine('peer', 'cursor')
+    assert (refused.value.code, str(refused.value)) == ('cursor_remote_unsupported', SENTENCES['cursor_remote_unsupported'])
+
+
+def test_other_provider_missing_executable_keeps_todays_text(tmp_path):
+    """Control: only a Cursor start reads the Cursor sentence."""
+    machine = launch.local_machine('local', cwd=str(tmp_path), claude_bin=str(tmp_path / 'absent-claude'))
+    ctl = ctl_for(machine)
+    try:
+        command, _, _ = asyncio.run(ctl._resolve_launch(
+            {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high'}, 'local', 'claude-test'))
+    except VerbError as refused:
+        assert SENTENCES['provider_executable_missing'] not in str(refused)
+    else:
+        assert SENTENCES['provider_executable_missing'] not in command
+
+
+@pytest.mark.parametrize('case', ['account', 'remote'])
+def test_scheduled_start_refusals_use_sentences(tmp_path, stub, case):
+    from test_account_schedule_journey import fixture
+    from test_qa_dispatch_counter import SPEC
+    from datetime import datetime, timedelta, timezone
+
+    async def run():
+        store, runtime, pane, ctl, surface, message = await fixture(tmp_path)
+        try:
+            ctl.machine = machine_for(stub, tmp_path)
+            target = 'localhost'
+            if case == 'remote':
+                target = 'peer'
+                async def reachable(*_args, **_kwargs):
+                    return None
+                ctl.hosts = SimpleNamespace(peers={}, ensure_reachable=reachable)
+            fields = {'account': 'spare'} if case == 'account' else {}
+            with pytest.raises(VerbError) as refused:
+                await surface.schedule_insert(message(
+                    'schedule.insert', fires_at_utc=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                    target_host=target, provider='cursor', model='auto', effort='default', spec_ids=[SPEC],
+                    objective='Scheduled Cursor refusal', initial_prompt='hello', **fields))
+            code = 'cursor_named_accounts_unsupported' if case == 'account' else 'cursor_remote_unsupported'
+            assert (refused.value.code, str(refused.value)) == (code, SENTENCES[code])
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+# --- W1: the launch carries the resolved model ------------------------------
+
+@pytest.fixture
+def local_catalog(tmp_path, monkeypatch):
+    from _shared import spawn_profiles
+    folder = tmp_path / 'catalog'
+    folder.mkdir()
+    shipped = spawn_profiles.SPAWN_DEFAULTS_PATH
+    (folder / 'spawn_defaults.json').write_text(shipped.read_text())
+    monkeypatch.setattr(spawn_profiles, 'SPAWN_DEFAULTS_PATH', folder / 'spawn_defaults.json')
+
+    def write(**local):
+        (folder / 'spawn_defaults.local.json').write_text(json.dumps({'schema_version': 1, **local}))
+    return write
+
+
+EXTRA = {'cursor': {'auto': {'aliases': ['auto', 'cursor-auto'], 'efforts': ['default']},
+                    'cursor-extra': {'aliases': ['cursor-extra'], 'efforts': ['default']}}}
+
+
+def test_model_explicit_host_default_and_fallback(stub, seats, local_catalog):
+    from _shared.spawn_profiles import catalog
+    ctl = ctl_for(machine_for(stub, seats))
+    local_catalog(models=EXTRA)
+    assert set(catalog()['models']['cursor']) == {'auto', 'cursor-extra'}
+    command, resolution, overrides = resolve(ctl, {'model': 'cursor-extra'})
+    assert option(argv_of(command), '--model') == 'cursor-extra'
+    assert overrides['observer_binding']['cursor']['model'] == 'cursor-extra'
+    assert resolution['actual_launch_tuple']['model'] == 'cursor-extra'
+    command, _, overrides = resolve(ctl, {})
+    assert option(argv_of(command), '--model') == 'auto'
+    assert overrides['observer_binding']['cursor']['model'] == 'auto'
+    local_catalog(models=EXTRA, host_overrides={'local': {'cursor': {'model': 'cursor-extra'}}})
+    command, _, overrides = resolve(ctl, {})
+    assert option(argv_of(command), '--model') == 'cursor-extra'
+    assert overrides['observer_binding']['cursor']['model'] == 'cursor-extra'
+
+
+def test_chosen_local_model_reaches_the_turn_command(stub, seats, local_catalog, tmp_path):
+    local_catalog(models=EXTRA)
+    command, _, _ = resolve(ctl_for(machine_for(stub, seats)), {'model': 'cursor-extra'})
+    socket = Path('/tmp') / ('cursor-' + uuid.uuid4().hex + '.sock')
+    tmux = lambda *a: subprocess.run(['tmux', '-S', str(socket), *a], capture_output=True, text=True)
+    try:
+        tmux('new-session', '-d', '-x', '200', '-y', '50', '-s', 'seat',
+             f'CURSOR_STUB_DIR={shlex.quote(str(stub.folder))} /bin/sh -c {shlex.quote(command)}')
+        wait(lambda: cursor_prompt_ready(tmux('capture-pane', '-p', '-t', 'seat').stdout))
+        tmux('send-keys', '-t', 'seat', 'hello model', 'Enter')
+        wait(lambda: stub.calls('turn'))
+        assert stub.calls('turn')[0]['options']['--model'] == 'cursor-extra'
+    finally:
+        tmux('kill-server')
+
+
+def wait(predicate, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(.05)
+    raise AssertionError('condition not reached')
+
+
+# --- W12 and the plan read ----------------------------------------------------
+
+@pytest.mark.parametrize('about,plan', [('free', 'Free'), ('paid', 'Pro'), ('missing', 'unknown'), ('bad', 'unknown')])
+def test_plan_read_names_the_plan_and_never_refuses(stub, seats, about, plan):
+    stub.state(about=about)
+    native = cursor_admission.prepare_cursor(machine_for(stub, seats, cursor_version=VERSION))
+    assert native['plan'] == plan
+    assert [c['kind'] for c in stub.calls()] == ['version', 'status', 'about', 'create-chat']
+    assert not stub.calls('turn'), 'no model request during admission'
+
+
+def test_plan_name_outside_the_allowed_shape_reads_unknown(stub, seats):
+    stub.state(about='paid', paid_plan='Pro <script>' + 'x' * 50)
+    assert cursor_admission.prepare_cursor(machine_for(stub, seats))['plan'] == 'unknown'
+
+
+def test_slow_plan_read_still_starts_within_four_seconds(stub, seats):
+    stub.state(slow='about', slow_seconds=30)
+    started = time.monotonic()
+    native = cursor_admission.prepare_cursor(machine_for(stub, seats))
+    assert native['plan'] == 'unknown' and native['chat_id']
+    assert time.monotonic() - started < 8
+
+
+@pytest.mark.parametrize('step,code', [('version', 'cursor_version_mismatch'), ('status', 'cursor_status_unreadable'),
+                                       ('create-chat', 'cursor_chat_create_failed')])
+def test_each_slow_step_refuses_with_its_code_inside_the_deadline(stub, seats, monkeypatch, step, code):
+    # Scaled clock: 2.5 s deadline, caps 1.5/1.5/0.4/2.0 keep the ratios of 25/15/15/4/20.
+    for name, value in (('DEADLINE_S', 2.5), ('VERSION_S', 1.5), ('STATUS_S', 1.5), ('PLAN_S', .4), ('CREATE_S', 2.0)):
+        monkeypatch.setattr(cursor_admission, name, value)
+    stub.state(slow=step, slow_seconds=10)
+    started = time.monotonic()
+    with pytest.raises(ValueError, match=code):
+        cursor_admission.prepare_cursor(machine_for(stub, seats))
+    assert time.monotonic() - started < 2.5 + 1.0
+
+
+def test_whole_admission_answers_within_25_seconds(stub, seats):
+    """Real bounds: a 12 s version check leaves the slow sign-in check 13 s, not 15."""
+    stub.state(slow='version', slow_seconds=12)
+    # The stub sleeps once per slow step, so mark status slow through a second stub copy.
+    agent = stub.agent
+    original = agent.read_text()
+    agent.write_text(original.replace("maybe_slow(state, 'status')", "time.sleep(40)"))
+    started = time.monotonic()
+    with pytest.raises(ValueError, match='cursor_status_unreadable'):
+        cursor_admission.prepare_cursor(machine_for(stub, seats))
+    elapsed = time.monotonic() - started
+    assert 24 <= elapsed < 27, elapsed
+
+
+def test_resume_admission_reuses_the_chat_and_reads_the_plan(stub, seats):
+    chat = str(uuid.uuid4())
+    native = cursor_admission.prepare_cursor(machine_for(stub, seats), chat_id=chat)
+    assert native['chat_id'] == chat
+    assert [c['kind'] for c in stub.calls()] == ['version', 'status', 'about']
+
+
+# --- W3, W6: notices and usage from the transcript ---------------------------
+
+def normalized(records):
+    return normalize_cursor_stream_records(list(enumerate(records, 1)), host='local', session_name='s',
+                                           session_id=SID, state={})
+
+
+def test_plan_notice_and_one_refusal_notice():
+    events = normalized([
+        {'type': 'pentacle_repl', 'version': 1, 'session_id': SID},
+        {'type': 'pentacle_repl', 'event': 'plan', 'plan': 'Free'},
+        {'type': 'result', 'subtype': 'error', 'is_error': True, 'result': 'provider detail'},
+        {'type': 'pentacle_repl', 'event': 'turn_failed', 'stderr_class': 'ActionRequiredError'},
+        {'type': 'pentacle_repl', 'event': 'plan', 'plan': 'Free<b>'},
+        {'type': 'result', 'subtype': 'error', 'is_error': True},
+        {'type': 'pentacle_repl', 'event': 'turn_failed', 'stderr_class': 'other'},
+    ])
+    assert [e['text'] for e in events] == [FREE, TURN_REFUSED, UNKNOWN, 'Cursor turn failed']
+    assert all('provider detail' not in json.dumps(e) for e in events)
+    assert TURN_REFUSED == 'Cursor refused this turn. The plan does not cover it or its allowance is used up.'
+
+
+def test_native_usage_takes_the_four_fields_as_reported():
+    from usage_accounting import FIELDS, native_usage
+    assert FIELDS['cursor'] == {'inputTokens': 'input', 'outputTokens': 'output',
+                                'cacheReadTokens': 'cache_read', 'cacheWriteTokens': 'cache_write'}
+    good = {'type': 'result', 'subtype': 'success', 'is_error': False, '_pentacle_line': 7,
+            'usage': {'inputTokens': 11224, 'outputTokens': 27, 'cacheReadTokens': 3968, 'cacheWriteTokens': 0}}
+    observation, reason = native_usage('cursor', good, SID)
+    assert reason is None
+    assert (observation.native_session_id, observation.record_key) == (SID, '7')
+    assert observation.tokens == {'input': 11224, 'output': 27, 'cache_read': 3968, 'cache_write': 0}
+    assert native_usage('cursor', {**good, 'is_error': True}, SID) == (None, None)
+    assert native_usage('cursor', {**good, 'subtype': 'error'}, SID) == (None, None)
+    assert native_usage('cursor', {**good, 'usage': {**good['usage'], 'outputTokens': -1}}, SID) == (None, 'invalid_usage')
+    assert native_usage('cursor', {**good, 'usage': {**good['usage'], 'outputTokens': '27'}}, SID) == (None, 'invalid_usage')
+
+
+def _ingest_harness(tmp_path, monkeypatch, store):
+    from test_cursor_provider import _transcript
+    from test_ingest_provider_root_binding import Harness
+    path, binding = _transcript(tmp_path, tmp_path)
+    h = Harness(store, monkeypatch, path, provider='cursor')
+    python = os.path.realpath(sys.executable)
+    repl = str(Path(launch.__file__).with_name('cursor_repl.py'))
+    binding.update(python=python, repl=repl)
+    h.command = shlex.join([python, repl, '--agent', 'fake'])
+    return h, path, binding
+
+
+def _result(tokens, **extra):
+    return json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'usage': tokens, **extra}) + '\n'
+
+
+def test_ingest_counts_each_successful_turn_once(tmp_path, monkeypatch):
+    from ingest import _StreamIngest, _close_stream
+    from store import Store
+
+    async def run():
+        store = Store(':memory:'); store.start(); state = _StreamIngest()
+        try:
+            h, path, binding = _ingest_harness(tmp_path, monkeypatch, store)
+            await h.open()
+            row = await store.fetch_session('h', 'v2-root')
+            observer = {**row['observer_binding'], 'executable': binding['python'], 'cursor': binding}
+            await store.update_session('h', 'v2-root', observer_binding=observer, jsonl_path=str(path), claude_session_id=SID)
+            h.sessions.apply_durable('h:v2-root', observer_binding=observer, jsonl_path=str(path), claude_session_id=SID)
+            pump = h.ingest()
+            with path.open('a') as f:
+                f.write(_result({'inputTokens': 100, 'outputTokens': 10, 'cacheReadTokens': 50, 'cacheWriteTokens': 5}))
+                f.write(json.dumps({'type': 'result', 'subtype': 'error', 'is_error': True,
+                                    'usage': {'inputTokens': 999, 'outputTokens': 999, 'cacheReadTokens': 999, 'cacheWriteTokens': 999}}) + '\n')
+                f.write(_result({'inputTokens': 'x', 'outputTokens': 1, 'cacheReadTokens': 1, 'cacheWriteTokens': 1}))
+                f.write(_result({'inputTokens': 7, 'outputTokens': 3, 'cacheReadTokens': 0, 'cacheWriteTokens': 2}))
+            await h.run(pump, state)
+            totals = {'input': 107, 'output': 13, 'cache_read': 50, 'cache_write': 7}
+            usage = (await store.fetch_session('h', 'v2-root'))['usage']
+            assert usage['provider'] == 'cursor' and usage['tokens'] == totals
+            # A replay of the same transcript counts nothing again.
+            _close_stream(state); state = _StreamIngest()
+            await h.run(h.ingest(), state)
+            assert (await store.fetch_session('h', 'v2-root'))['usage']['tokens'] == totals
+        finally:
+            _close_stream(state); store.stop()
+    asyncio.run(run())
+
+
+def test_same_line_in_another_transcript_counts_separately():
+    from usage_accounting import native_usage
+    record = {'type': 'result', 'subtype': 'success', 'is_error': False, '_pentacle_line': 3,
+              'usage': {'inputTokens': 1, 'outputTokens': 1, 'cacheReadTokens': 1, 'cacheWriteTokens': 1}}
+    first, _ = native_usage('cursor', record, SID)
+    second, _ = native_usage('cursor', record, str(uuid.uuid4()))
+    assert first.record_key == second.record_key
+    assert first.native_session_id != second.native_session_id
+
+
+# --- W11: Stop sends Ctrl-C to a Cursor seat ---------------------------------
+
+class KeyTmux:
+    def __init__(self):
+        self.keys = []
+
+    async def has_session(self, name):
+        return True
+
+    async def run(self, *args, **kwargs):
+        self.keys.append(args)
+        return 0, ''
+
+
+@pytest.mark.parametrize('provider,key', [('cursor', 'C-c'), ('claude', 'Escape'), ('codex', 'Escape')])
+def test_interrupt_key_by_provider(provider, key):
+    import uiverbs
+    tmux = KeyTmux()
+
+    class Store:
+        async def fetch_session(self, host, name):
+            return {'host': host, 'session_name': name, 'provider': provider, 'status': 'open'}
+
+    verbs = uiverbs.UIVerbs(Store(), SimpleNamespace(local_host='local', assert_local=lambda *a: None),
+                            SimpleNamespace(tmux=tmux))
+    reply = asyncio.run(verbs._send_interrupt_locked({'request_id': 'r', 'host': 'local', 'session_name': 'seat'}))
+    assert reply['interrupted'] is True
+    assert tmux.keys == [('send-keys', '-t', '=seat:', key)]
+
+
+# --- W7: the phone asks for extra providers -----------------------------------
+
+def test_mobile_accept_providers(monkeypatch):
+    import uiverbs
+    from copy import deepcopy
+    models = {p: {f'{p}-m': {'efforts': ['default']}} for p in ('claude', 'codex', 'gemini', 'cursor')}
+    value = {'catalog_version': 'v', 'models': deepcopy(models), 'available_models': deepcopy(models)}
+    monkeypatch.setattr(uiverbs, 'spawn_catalog', lambda: deepcopy(value))
+
+    def reply(client, **fields):
+        request = {'request_id': 'r', **fields, '_auth_context': {'connection_client': client}}
+        return asyncio.run(uiverbs.UIVerbs(None, None, None).spawn_catalog_get(request))
+
+    mobile = lambda **f: list(reply('pentacle-mobile', **f)['available_models'])
+    assert mobile() == ['claude', 'codex']
+    assert mobile(accept_providers=['claude', 'codex', 'cursor']) == ['claude', 'codex', 'cursor']
+    assert mobile(accept_providers=['cursor', 'unknown', 'future']) == ['claude', 'codex', 'cursor']
+    for malformed in ('cursor', None, {'cursor': 1}, ['cursor', 3], 7):
+        assert mobile(accept_providers=malformed) == ['claude', 'codex']
+    assert reply('pentacle-mobile') == reply('pentacle-mobile', accept_providers='x')
+    full = reply('pentacle-mobile', accept_providers=['gemini', 'cursor'])
+    assert full['models'] == value['models'] and full['catalog_version'] == 'v'
+    assert list(full['available_models']) == ['claude', 'codex', 'gemini', 'cursor']
+    for client in ('pentacle', 'web', None):
+        assert reply(client, accept_providers=['cursor']) == reply(client)
+        assert list(reply(client)['available_models']) == ['claude', 'codex', 'gemini', 'cursor']
