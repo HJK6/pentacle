@@ -308,3 +308,71 @@ def test_authority_failure_does_not_fall_back_to_origin(tmp_path, history, obser
     pin = receipt["base_pin"]
     assert pin["candidate_sha"] == history.candidate and pin["target_ref"] == "refs/heads/main"
     assert pin["remote"] == gate_base.AUTHORITY and pin["target_tip"] is None and pin["merge_base"] is None
+
+
+def test_a_failed_authoritative_fetch_says_why(history, tmp_path, monkeypatch):
+    monkeypatch.setattr(gate_base, "AUTHORITY", str(tmp_path / "no-such-repository"))
+    with pytest.raises(gate_base.BaseError) as raised:
+        gate_base.fetch_pin(history.repo, history.candidate, 20.0)
+    assert "git fetch failed (exit 128): " in str(raised.value)
+    assert "does not appear to be a git repository" in str(raised.value)
+
+
+def _git_failure(monkeypatch, stderr):
+    monkeypatch.setattr(gate_base.subprocess, "run",
+                        lambda args, **kwargs: subprocess.CompletedProcess(args, 128, "", stderr))
+    with pytest.raises(ValueError) as raised:
+        gate_base._git(Path("."), gate_base.time.monotonic() + 10, "fetch")
+    return str(raised.value)
+
+
+_ADDRESSES = [
+    "https://invented-user:invented-secret@example.test/r.git",
+    "https://invented-secret@example.test/r.git",
+    "HTTP://invented@user:invented-secret@example.test/r.git",
+    "https://example.test/r.git?access_token=invented-secret&x=1",
+    "https://example.test/r.git?x=1&sig=invented-secret",
+    "https://invented-\x1bsecret@example.test/r.git",
+    "https://invented-first\ninvented-second@example.test/r",
+    "https://example.test/r?token=invented-first\ninvented-second&next=1",
+    "https://invented-first\n    invented-second@example.test/r",
+    "https://example.test/r?token=invented-first\n    invented-second",
+    "https://invented-first\u00a0invented-second@example.test/r",
+    "https://example.test/r?token=invented-first\u00a0invented-second",
+    "https:/\u200b/invented-secret@example.test/r",
+    "https:/\u034f/invented-secret@example.test/r",
+    "https:/\ufe0f/invented-secret@example.test/r",
+    "https://example.test/r?to\u202eken=invented-first\u2066invented-second",
+    "https%3A%2F%2Finvented-user%3Ainvented-secret%40example.test%2Fr",
+    "https://invented%40user:invented%3Apass@example.test/r",
+    "https://invented-a@one.test/r,https://invented-b@two.test/r",
+    "https://invented-a@one.test/rhttps://invented-b@two.test/r",
+    "invented-user\n@host.example.test:r.git",
+    "/private/invented-owner's-invented-path",
+    "/private/invented \\' invented-path",
+]
+
+
+@pytest.mark.parametrize("quote", ["'", ""], ids=["quoted", "bare"])
+@pytest.mark.parametrize("address", _ADDRESSES)
+def test_git_failure_text_never_repeats_git(monkeypatch, address, quote):
+    message = _git_failure(monkeypatch, f"fatal: unable to access {quote}{address}{quote}: Permission denied (publickey).")
+    assert message == "git fetch failed (exit 128): permission denied"
+
+
+@pytest.mark.parametrize("stderr, reason", [
+    ("fatal: unable to access 'https://invented-secret@example.test/r.git/': Could not resolve host: example.test\n",
+     ": could not resolve host"),
+    ("fatal: couldn't find remote ref main\n", ": couldn't find remote ref"),
+    ("fatal: unable to access 'https://example.test/r.git/': The requested URL returned error: 403\n",
+     ": the requested url returned error: 403"),
+    ("fatal: Could not read from\n    remote repository.\n", ": could not read from remote repository"),
+    ("fatal: unable to access 'https://example.test/r.git/': Failed to connect to example.test port 443 after 10 ms: "
+     "Couldn't connect to server\n", ": failed to connect; couldn't connect to server"),
+    ("fatal: unable to access 'https://example.test/r.git/': server certificate verification failed. "
+     "CAfile: none CRLfile: none\n", ": server certificate verification failed"),
+    ("fatal: something invented\n", ": a reason this check does not print"),
+    ("", ""),
+])
+def test_real_git_messages_keep_their_reason(monkeypatch, stderr, reason):
+    assert _git_failure(monkeypatch, stderr) == "git fetch failed (exit 128)" + reason

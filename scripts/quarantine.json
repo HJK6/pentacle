@@ -1,7 +1,6 @@
 {
   "version": 1,
   "nonblocking_tests": [
-    "test/web_server.test.js::two concurrent connections keep their local tmux sessions isolated",
     "tests/test_tmux_observation_delimiter.py::test_private_tmux_terminal_pane_refuses_anchor_and_preserves_foreign_sentinel[status]"
   ],
   "history": {

@@ -88,7 +88,9 @@ class _Runner:
         self.calls.append(tuple(command))
         if command[:2] == ("launchctl", "print") or command[:3] == ("systemctl", "--user", "show"):
             assert self.status is not None, f"unexpected state query: {command}"
-            return subprocess.CompletedProcess(command, self.status[0], self.status[1], "")
+            # launchd names the missing service; an unnamed 113 is not proof of absence.
+            missing = f'Could not find service "{command[-1].rsplit("/", 1)[-1]}" ' if self.status[0] == 113 else ""
+            return subprocess.CompletedProcess(command, self.status[0], self.status[1], missing)
         return subprocess.CompletedProcess(command, 0, "", "")
 
 
@@ -190,9 +192,11 @@ def test_enable_and_rollback_issue_only_the_documented_launchctl_commands(argv, 
     assert runner.calls == []
     assert installer.main(argv, home=home, runner=runner) == 0
 
+    runner.status = LAUNCHD_STOPPED  # nothing loaded yet: the stop only confirms it
     assert installer.main(["--enable"], home=home, runner=runner) == 0
     assert runner.calls == [
-        ("launchctl", "bootout", f"{domain}/com.pentacle.chat-streamd-v2"),
+        ("launchctl", "print", f"{domain}/com.pentacle.chat-streamd-v2"),
+        ("launchctl", "print", f"{domain}/com.pentacle.chat-streamd-v2"),
         ("launchctl", "bootstrap", domain, str(plist)),
     ]
 

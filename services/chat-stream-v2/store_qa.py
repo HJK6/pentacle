@@ -693,10 +693,11 @@ class QaStoreMixin:
         if isinstance(scope.get("spec_id"), str) and scope["spec_id"].strip():
             identity_inputs += normalize_spec_ids([scope["spec_id"]])
         identity_inputs = list(dict.fromkeys(identity_inputs))
+        resolution_available = True
         try:
             identities = (await self._resolve_spec_inputs(identity_inputs, admission=True)).values
         except SpecInputsUnavailable:
-            identities = {}
+            identities, resolution_available = {}, False
 
         def canonical(value):
             return identities.get(value) or ""
@@ -731,7 +732,36 @@ class QaStoreMixin:
                 assigned = canonical(effective_assignment(owner)) if effective_assignment(owner) else ""
                 hint = scope.get("spec_id")
                 hint_ids = normalize_spec_ids([hint]) if isinstance(hint, str) and hint.strip() else []
-                if raw_candidates:
+                named_given = hint is not None and not (isinstance(hint, str) and not hint.strip())
+                prior = None
+                if not check_only:
+                    prior = conn.execute(
+                        "SELECT * FROM v2_qa_commissions WHERE reviewer=? AND generation=? AND msg_id=?",
+                        (reviewer, generation, msg_id),
+                    ).fetchone()
+                # A named target that does not resolve matches nothing, and a
+                # malformed or unknown name never falls back to another item.
+                # Unavailable resolution keeps admitting the unknown spec.
+                named = canonical(hint_ids[0]) if len(hint_ids) == 1 else ""
+                if named_given and not named and resolution_available:
+                    raise QaError("qa_spec_mismatch", "the named review spec does not resolve")
+                if prior:
+                    # An exact replay keeps the spec it was first commissioned
+                    # on; actor, payload and routing are still compared below.
+                    # Naming another item, also on one stored blank, is not
+                    # a replay.
+                    spec = prior["spec_id"]
+                    if named and named != spec:
+                        raise QaError("qa_commission_conflict", "review commission cannot be rebound")
+                elif (raw_candidates and named_given and resolution_available
+                      and (len(raw_candidates) > 1 or "" not in candidates)):
+                    # A review keeps the work item it was sent for, which must
+                    # be one of the reviewer's. A single item that does not
+                    # resolve keeps admitting as before.
+                    if not named or named not in candidates:
+                        raise QaError("qa_spec_mismatch", "the named review spec is not one of the reviewer's specs")
+                    spec = named
+                elif raw_candidates:
                     if "" not in candidates and len(candidates) == 1:
                         spec = next(iter(candidates))
                     elif assigned and "" not in candidates and assigned in candidates:
@@ -746,12 +776,6 @@ class QaStoreMixin:
                     spec = canonical(hint_ids[0])
                 else:
                     spec = ""
-                prior = None
-                if not check_only:
-                    prior = conn.execute(
-                        "SELECT * FROM v2_qa_commissions WHERE reviewer=? AND generation=? AND msg_id=?",
-                        (reviewer, generation, msg_id),
-                    ).fetchone()
                 named_surface = scope.get("surface")
                 if isinstance(named_surface, str) and named_surface.strip():
                     surface = named_surface.strip()

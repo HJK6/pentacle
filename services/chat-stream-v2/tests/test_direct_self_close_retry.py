@@ -98,8 +98,16 @@ def test_nonself_metadata_close_keeps_existing_no_pane_path(actor):
                                             "session_generation": parent["session_generation"]}
             else:
                 request["_auth_context"] = _operator()
-            assert (await server._on_close(request))["type"] == "close.ok"
-            assert tmux.probes == tmux.captures == tmux.kills == 0
+            if actor == "parent":
+                # Retain the historical test ID: a parent's close is guarded,
+                # and liveness neither alive nor proven gone is refused.
+                with pytest.raises(VerbError) as refused:
+                    await server._on_close(request)
+                assert refused.value.code == "session_working" and tmux.kills == 0
+                assert (await store.fetch_session(HOST, "target"))["status"] == "open"
+            else:
+                assert (await server._on_close(request))["type"] == "close.ok"
+                assert tmux.probes == tmux.captures == tmux.kills == 0
             assert await store.self_close_intents() == []
         finally:
             store.stop()

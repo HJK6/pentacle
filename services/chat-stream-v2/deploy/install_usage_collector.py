@@ -32,6 +32,8 @@ from typing import Callable, Sequence
 from xml.sax.saxutils import escape
 
 DEPLOY_DIR = Path(__file__).resolve().parent
+sys.path.append(str(DEPLOY_DIR))
+import release_launchd  # noqa: E402  (sibling module, also when this file is run as a script)
 SATELLITE_DIR = DEPLOY_DIR / "satellite"
 LABEL = "com.pentacle.usage-state-collector"
 SERVICE = "pentacle-usage-state-collector.service"
@@ -201,13 +203,22 @@ def install(params: Params, runner: Runner = _run) -> dict:
     return {"written": sorted(str(path) for path in files), "preimage": str(store)}
 
 
+def _stop_launchd_job(label: str, runner: Runner) -> None:
+    # The real runner leaves the stop's own per-call limits in place; a supplied one takes only argv.
+    run = None if runner is _run else lambda argv, **_: runner(argv)
+    try:
+        release_launchd.stop(label, run=run)
+    except (release_launchd.RestartError, subprocess.SubprocessError, OSError) as exc:
+        raise InstallError(f"{label} did not stop, so it was not started: {exc}") from None
+
+
 def enable(params: Params, runner: Runner = _run) -> None:
     if _systemd():
         _checked(runner, "systemctl", "--user", "enable", "--now", TIMER)
     else:
         domain = f"gui/{os.getuid()}"
         plist = next(iter(target_files(params)))
-        runner(("launchctl", "bootout", f"{domain}/{LABEL}"))
+        _stop_launchd_job(f"{domain}/{LABEL}", runner)
         _checked(runner, "launchctl", "bootstrap", domain, str(plist))
 
 

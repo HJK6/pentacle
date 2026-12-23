@@ -239,8 +239,9 @@ Participants come from the configuration and each host's live
 `event_push.runtime.<host>` row, read just before the pin moves. A host that is not
 `smoke_optional` is required and must have pushed in the last 60 seconds, or the
 command refuses before the pin changes. Its current incarnation is recorded as the
-one the update must replace. An offline optional host stays pending (PARTIAL,
-exit 2) and catches up from the pin when it returns. The satellite's own updater
+one the update must replace; a host already admitted on the target has nothing to
+replace and is not expected to restart. An offline optional host stays pending
+(PARTIAL, exit 2) and catches up from the pin when it returns. The satellite's own updater
 checks its dedicated clone, origin, venv and candidate imports, and restores the
 previous checkout if they fail (section 1).
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 
 import pytest
 
@@ -304,3 +305,50 @@ def test_online_required_satellite_with_recovery_gaps_refuses_before_stage(tmp_p
         with pytest.raises(ValueError, match='workstation reports recovery gaps'):
             await event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / 'gate.json')
     asyncio.run(run())
+
+
+def _repeat_pin(tmp_path, monkeypatch, rows, *, restarts=()):
+    """Stage TARGET while it is already pinned; only `restarts` hosts boot again."""
+    monkeypatch.setattr(event_push_pin, 'SATELLITE_HOSTS', tuple(rows))
+    monkeypatch.setattr(event_push_pin, 'OPTIONAL_SATELLITE_HOSTS', tuple(h for h in rows if h == 'optional'))
+    monkeypatch.setattr(event_push_pin, '_load_gate_evidence', lambda path, sha: {'sha': sha})
+    monkeypatch.setattr(event_push_pin, 'SATELLITE_READBACK_DEADLINE_SECONDS', 0.01)
+    canaried = []
+    def smoke(command, **kwargs):
+        canaried.append(command[3])
+        return subprocess.CompletedProcess(command, 0, json.dumps({
+            'ok': True, 'status': 'PASS', 'failures': [], 'untested': []}), '')
+    monkeypatch.setattr(event_push_pin.subprocess, 'run', smoke)
+    follow(monkeypatch, Store, restarts)
+
+    async def run():
+        db = str(tmp_path / 'sessions.db')
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, TARGET)
+            for host, row in rows.items():
+                await store.put(f'event_push.runtime.{host}', json.dumps(row))
+        finally:
+            store.stop()
+        return await event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / 'gate.json')
+
+    return asyncio.run(run()), canaried
+
+
+def test_repeating_a_pin_a_required_peer_already_runs_demands_no_restart(tmp_path, monkeypatch):
+    result, canaried = _repeat_pin(tmp_path, monkeypatch, {'workstation': runtime(TARGET)})
+    assert result['status'] == 'PASS' and result['pending'] == []
+    assert canaried == ['workstation']
+
+
+def test_repeating_a_pin_an_optional_peer_already_runs_demands_no_restart(tmp_path, monkeypatch):
+    on_target = {**runtime(TARGET), 'target_sha': TARGET, 'observation_generation': 'fixture'}
+    result, _ = _repeat_pin(tmp_path, monkeypatch, {'workstation': prior_runtime(TARGET), 'optional': on_target},
+                            restarts=('workstation',))
+    assert result['reasons'] == {'optional': 'delivered'} and result['status'] == 'PASS'
+
+
+def test_repeating_a_pin_still_requires_a_useful_event(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match='activation deadline'):
+        _repeat_pin(tmp_path, monkeypatch, {'workstation': {**runtime(TARGET), 'useful_events': 0}})

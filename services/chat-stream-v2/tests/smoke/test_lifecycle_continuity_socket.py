@@ -264,9 +264,9 @@ def test_saved_self_close_spares_same_name_successor(tmp_path, missing_generatio
             original = await store.fetch_session(HOST, name)
             await _set_pane_state(sessions.tmux, name, "codex", "work")
             assert (await _self_close_cli(tmp_path, port, name, token))[1]["type"] == "close.deferred"
-            # The authenticated direct parent still closes a working child.
+            # The authenticated direct parent closes a working child with force.
             reply = await rpc({"type": "close", "request_id": "parent-close", "host": HOST,
-                               "session_name": name, "operator_confirm": True})
+                               "session_name": name, "operator_confirm": True, "force": True})
             assert reply["type"] == "close.ok", reply
             assert not await sessions.tmux.has_session(name)
             await _open_self_close_seat(store, sessions, name, "codex", False)

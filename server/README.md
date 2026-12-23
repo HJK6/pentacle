@@ -395,6 +395,18 @@ The product owner retains artifact/config/plist preimages, PID/listener/served-b
 checks and the exact rollback transaction. The old standalone activation helper
 is retired; activation needs an owner-reviewed plan for the current artifact.
 
+On macOS, both the update and going back to the prior version first stop the
+serving job with the shared bounded wait:
+
+```sh
+python3 services/chat-stream-v2/deploy/release_launchd.py stop gui/$(id -u)/com.pentacle.web <serving-pid>
+```
+
+Start the next version only when that command succeeds. It exits non-zero when
+the job or its process is still there 15 seconds after `bootout` has returned,
+or when launchd cannot say; then start nothing, hold the change and recover. `launchctl bootout` alone
+can return before the old job has gone, and a bootstrap at that moment fails.
+
 Daemon summary inventories contain active sessions and omit persistence lifecycle fields. The host's `ChatStreamClient.snapshot()` materializes `status: 'open'` only when the wire row has no status property; explicit values, including `null` or `closed`, remain intact. Strict consumers such as microphone wake delivery can use that known active membership without treating bootstrap `state` as lifecycle or changing the daemon wire contract.
 # Design library
 

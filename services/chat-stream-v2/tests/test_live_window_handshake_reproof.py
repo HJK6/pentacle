@@ -187,6 +187,7 @@ def test_reproof_transport_failure_keeps_the_first_failure(tmp_path, monkeypatch
 # --- cycle 2: real websockets client against an owned raw loopback peer ---
 import base64
 import hashlib as _hashlib
+import select
 import socket as _socket
 import struct
 import threading
@@ -243,6 +244,43 @@ class RawPeer:
                 pass
 
 
+def _read_until_closed(conn):
+    """Read past what the client had already sent, up to its close. A timeout still raises."""
+    while True:
+        try:
+            if not conn.recv(65536):
+                return
+        except ConnectionResetError:  # dropping with unread input resets instead of ending the stream
+            return
+
+
+@pytest.fixture
+def tcp_pair():
+    with _socket.create_server(("127.0.0.1", 0)) as listener:
+        client = _socket.create_connection(listener.getsockname())
+        server, _ = listener.accept()
+    with client, server:
+        server.settimeout(10.0)
+        yield client, server
+
+
+def test_a_client_that_drops_with_unread_data_counts_as_closed(tcp_pair):
+    client, server = tcp_pair
+    server.sendall(b"unread")
+    assert select.select([client], [], [], 10.0)[0]
+    client.close()  # unread input makes the system send a reset, not end of stream
+    _read_until_closed(server)
+
+
+@pytest.mark.parametrize("sent", [b"", b"still here"])
+def test_an_open_client_does_not_count_as_closed(tcp_pair, sent):
+    client, server = tcp_pair
+    client.sendall(sent)
+    server.settimeout(0.2)
+    with pytest.raises(TimeoutError):
+        _read_until_closed(server)
+
+
 @pytest.mark.parametrize("peer_closes", [False, True])
 def test_real_failed_socket_is_aborted_inside_the_budget(tmp_path, monkeypatch, peer_closes):
     monkeypatch.setattr(core, "operator_hello", lambda path, welcome: {"type": "hello"})
@@ -260,10 +298,7 @@ def test_real_failed_socket_is_aborted_inside_the_budget(tmp_path, monkeypatch, 
         connection.close(); connection._abort()  # repeated cleanup is idempotent
         assert connection._socket is None and connection.handshake_diagnostics[0]["error"]["error"] == "DENIED"
         peer.conn.settimeout(10.0)  # stuck detector only
-        while True:  # the owned transport is actually closed: the peer reads EOF
-            data = peer.conn.recv(65536)
-            if not data:
-                break
+        _read_until_closed(peer.conn)  # the owned transport is actually closed
         # The owned receive machinery terminates without waiting for the peer.
         deadline = _time.monotonic() + 10.0  # guaranteed by close_socket; stuck detector only (0.5 s flaked 1/20 under load)
         while any(t.is_alive() for t in set(threading.enumerate()) - before - {peer.thread}) and _time.monotonic() < deadline:

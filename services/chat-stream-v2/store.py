@@ -2764,6 +2764,7 @@ _CLOSE_ACTOR_BY_KIND = {
     "session_close": "self_or_parent",
     "reconciler_dead": "reconciler_dead",
 }
+CLOSE_BUSY_CHECKS = ("ran", "forced", "skipped")
 _CLOSE_AUDIT_COLUMNS = (
     "audit_id, stream_id, host, session_name, close_kind, disposition, "
     "actor_kind, closed_by, auth_kind, peer, reason, request_id, "
@@ -2788,6 +2789,10 @@ def _close_audit_payload(
     def _clean(value: Any) -> str | None:
         text = str(value or "").strip()
         return text or None
+
+    # Whether the busy check ran, was forced or was skipped, as a fixed suffix.
+    if attribution.get("busy_check") in CLOSE_BUSY_CHECKS:
+        reason = f"{reason or ''} [busy_check={attribution['busy_check']}]"
 
     return {
         "audit_id": uuid.uuid4().hex,
@@ -3598,7 +3603,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # which was never admitted through the progress bookkeeping.
             if metrics:
                 self.progress.discard()
-            loop.call_soon_threadsafe(_set_exception, fut, RuntimeError(why))
+            with suppress(RuntimeError):  # its caller's loop may be closed
+                loop.call_soon_threadsafe(_set_exception, fut, RuntimeError(why))
 
     # -- worker thread -----------------------------------------------------
 
@@ -4061,7 +4067,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     self.call_diag.expired += 1
                 elif timing is not None:
                     if timing.owner is None:
-                        loop.call_soon_threadsafe(timing.add, queued, started, finished)
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(timing.add, queued, started, finished)
                     else:
                         # Carry the stamps with this result until its caller resumes.
                         fut.store_timestamps = (queued, started, finished)
@@ -4072,7 +4079,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         self.call_diag.record(name, quiet, loop, queued, started, finished, caller)
                     else:
                         self.call_diag.record(name, quiet, loop, queued, started, finished, caller, phases)
-                loop.call_soon_threadsafe(_set_exception if failed else _set_result, fut, outcome)
+                # A caller can cancel its future and close its loop mid-write, as
+                # for the reader; the write stands and the worker serves on.
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_exception if failed else _set_result, fut, outcome)
                 # A stop that found the queue full queued no sentinel; once
                 # closing, exit when the queue drains. Checked under the lock so
                 # a concurrent stop's sentinel is either queued or not needed.
@@ -4225,8 +4235,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
         """Run a materialized history callback with an optional monotonic deadline at dequeue."""
-        if host_transfer.actor_context.get() is not None:
-            return await self.submit(fn)
         if self._history_binding is None:
             task = asyncio.current_task()
             cancellations = task.cancelling() if task is not None else 0
@@ -4243,8 +4251,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return await self._read(self._history, fn, deadline=deadline)
 
     async def _read(self, reader, fn, *, deadline, fenced=False):
-        if not self._shareable or not fenced and host_transfer.actor_context.get() is not None:
+        if not self._shareable:
             return await self.submit(fn)
+        actor = None if fenced else host_transfer.actor_context.get()
+        if actor is not None:
+            operation = fn
+
+            # Captured at admission and checked in the read's own snapshot, as
+            # read_feature does: a retirement committed before it is refused.
+            @wraps(operation)
+            def fn(conn):
+                host_transfer.require_active(conn, *actor)
+                return operation(conn)
         name, quiet = store_call_diag.admit(fn)
         caller = store_call_diag.capture_caller(self._caller_store_classes)
         loop = asyncio.get_running_loop()

@@ -410,12 +410,15 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
         checked = []
         monkeypatch.setattr(transfer, "require_active", lambda conn, *actor: (checked.append(actor), guard(conn, *actor))[1])
         token = transfer.actor_context.set((FD, env.gen))
+        reads, writes = len(seen[env.store.read_diag]), len(seen[env.store.call_diag])
         try:
             await server._on_work_lanes_show({"lane_id": lid, "_auth_context": auth})
         finally:
             transfer.actor_context.reset(token)
         await env.store.submit(lambda conn: None)  # the writer records a call name after releasing its caller
-        assert checked and any("get_work_lane" in name for name in seen[env.store.call_diag])
+        # An actor's lane read stays on the reader and checks the actor there.
+        assert checked and any("get_work_lane" in name for name in seen[env.store.read_diag][reads:])
+        assert not any("get_work_lane" in name for name in seen[env.store.call_diag][writes:])
         await env.store.submit(lambda conn: (conn.execute("UPDATE v2_assistant_composite_lanes SET title='New title' WHERE lane_id=?", (lid,)), conn.commit()))
         entered, release, pause = rendezvous()
         held = asyncio.create_task(env.store.read(lambda conn: pause()))

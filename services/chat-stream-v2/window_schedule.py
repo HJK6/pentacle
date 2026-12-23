@@ -24,12 +24,16 @@ import uuid
 from typing import Any, Awaitable, Callable
 
 import model_routing_schedule as routing_schedule
+import outcome_custody
 import question_guard
 import recurrence
 import review_runs as reviews
+from message_envelopes import build_notice_body
 from sessions import VerbError
+from store_routing import _insert_outbound_notice_conn
 from store_specs import effective_assignment, normalize_spec_ids
 from lane_execution import held_specs, schedule_spec
+from tmux_transport import sanitize_injectable
 
 
 RESOURCE_RE = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,127}\Z")
@@ -108,36 +112,40 @@ def _recovery_template_digest(row: dict[str, Any]) -> str:
     return hashlib.sha256(_compact(fields).encode()).hexdigest()
 
 
-def _unproven_spawn_delivery_proof(
+def _classify_start(
     outcome: dict[str, Any] | None,
     admitted: list[str] | None,
     *,
     target_host: str,
+    request_id: str,
+    spawn_key: str,
     prompt_required: bool,
-) -> tuple[str, str] | None:
-    """Accept a durable delivery receipt only for exactly one matching child.
+) -> dict[str, str] | None:
+    """What the stored outcome proves about exactly this start; None when it proves nothing.
 
-    A later readiness check can fail after delivery succeeds. An ambiguous
-    admission set or a reservation without delivery evidence remains unproved.
+    Live settlement and recovery both decide here. The outcome must carry this
+    start's host, request id and key, and name the only child admitted for that
+    key. A later readiness check can fail after delivery succeeds, so a delivery
+    receipt counts for an indeterminate outcome too. A proven failure does not
+    say that nothing was admitted and never releases a claim.
     """
-    if not isinstance(outcome, dict) or outcome.get("state") != "indeterminate":
+    if not isinstance(outcome, dict) or (
+            outcome.get("host"), outcome.get("request_id"), outcome.get("idempotency_key"),
+    ) != (target_host, request_id, spawn_key):
         return None
-    host = str(outcome.get("host") or "")
     session_name = str(outcome.get("session_name") or "")
-    if host != target_host or not session_name or admitted != [session_name]:
+    if not session_name or admitted != [session_name]:
         return None
     receipt = outcome.get("delivery_receipt")
-    if not isinstance(receipt, dict):
-        return None
+    receipt = receipt if isinstance(receipt, dict) else {}
     prompt_status = str(receipt.get("delivery_status") or receipt.get("state") or "")
-    proven = (
-        prompt_status == "delivered"
-        if prompt_required
-        else prompt_status in {"not_requested", "delivered"}
-    )
-    if not proven:
-        return None
-    return f"{host}:{session_name}", prompt_status
+    if outcome.get("state") == "failed" and prompt_status != "delivered":
+        return {"state": "failed",
+                "reason": str(outcome.get("reason") or "").split(":", 1)[0].strip() or "spawn_failed"}
+    if outcome.get("state") in {"delivered", "indeterminate"} and (
+            prompt_status == "delivered" or not prompt_required and prompt_status == "not_requested"):
+        return {"state": "fired", "child": f"{target_host}:{session_name}", "prompt_status": prompt_status}
+    return None
 
 
 def _b64_component(value: str) -> tuple[int, str]:
@@ -278,7 +286,9 @@ def _project_recurring(row: dict[str, Any] | None, *, include_prompt: bool = Fal
 
 
 _RECURRING_SELECT = (
-    "SELECT r.*,s.state AS last_schedule_state,d.child_stream_id AS last_child_stream_id "
+    "SELECT r.*,s.state AS last_schedule_state,"
+    "CASE WHEN s.state='failed' THEN s.last_error_code END AS last_schedule_reason,"
+    "d.child_stream_id AS last_child_stream_id "
     "FROM v2_recurring_schedules r "
     "LEFT JOIN v2_schedules s ON s.schedule_id=r.last_schedule_id "
     "LEFT JOIN v2_schedule_dispatches d ON d.schedule_id=s.schedule_id AND d.generation=s.generation "
@@ -1288,6 +1298,7 @@ class WindowSchedule:
                     ).fetchone())
                 elif dispatch["phase"] != "prepared":
                     raise VerbError("invalid_transition", "generation dispatch is already claimed")
+                dispatch["enrolled"] = self._enrolled_tx(conn, schedule_id)
                 conn.execute("UPDATE v2_schedules SET state='firing',updated_at=? WHERE schedule_id=?", (timestamp, schedule_id))
                 conn.commit()
                 schedule["state"] = "firing"
@@ -1451,22 +1462,20 @@ class WindowSchedule:
             except Exception:  # verification failure is uncertainty, never absence
                 admitted = None
         durable_outcome = None
+        failure_reason = None
         if oracle_error is None and not delivered:
             try:
                 durable_outcome = await self.store.get_spawn_outcome_by_request_id(
-                    str(dispatch["spawn_request_id"])
+                    str(dispatch["spawn_request_id"]), host=str(schedule["target_host"]),
                 )
             except Exception:  # verification failure is uncertainty, never proof
                 durable_outcome = None
-            durable_proof = _unproven_spawn_delivery_proof(
-                durable_outcome,
-                admitted,
-                target_host=str(schedule["target_host"]),
-                prompt_required=prompt_required,
-            )
-            if durable_proof is not None:
-                child, prompt_status = durable_proof
+            proof = self._prove_start(durable_outcome, admitted, schedule, dispatch)
+            if proof and proof["state"] == "fired":
+                child, prompt_status = proof["child"], proof["prompt_status"]
                 delivered = True
+            elif proof:
+                failure_reason = proof["reason"]
         response["delivery_proof"] = (
             "spawn_reply" if reply_delivered
             else "durable_spawn_outcome" if delivered
@@ -1476,7 +1485,8 @@ class WindowSchedule:
             response["measured_spawn_outcome"] = durable_outcome
         response["measured_admitted_sessions"] = admitted
         durable_rejection = response.get("type") == "spawn.error" and admitted == []
-        error_code = None if delivered else str(response.get("error_code") or response.get("error") or "delivery_unproved")
+        error_code = None if delivered else failure_reason or str(
+            response.get("error_code") or response.get("error") or "delivery_unproved")
         routing_pause = durable_rejection and bool(error_code and error_code.startswith(("model_routing_", "routing_")))
         recurring = schedule.get("owner_service_actor") == RECURRING_OWNER
         if durable_rejection and (error_code in {"work_lane_closed", "work_lane_parked"}
@@ -1512,17 +1522,21 @@ class WindowSchedule:
                     conn.rollback()
                     raise
             return await announce(await self.store.submit(unwind))
-        final_state = "fired" if delivered else ("failed" if durable_rejection else "indeterminate")
+        final_state = "fired" if delivered else (
+            "failed" if durable_rejection or failure_reason else "indeterminate")
         dispatch_phase = "spawn_delivered" if delivered else final_state
         terminal_at = _now()
-        def finish(conn: sqlite3.Connection) -> tuple[dict[str, Any], str | None]:
+        def finish(conn: sqlite3.Connection) -> tuple[dict[str, Any], str | None, str | None] | None:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
+                held = conn.execute(
                     "UPDATE v2_schedule_dispatches SET phase='dispatch_transmitted',transmitted_at=? "
-                    "WHERE schedule_id=? AND generation=? AND phase='dispatch_claimed'",
-                    (transmitted_at, schedule_id, schedule["generation"]),
-                )
+                    "WHERE schedule_id=? AND generation=? AND phase='dispatch_claimed' AND claimed_at=?",
+                    (transmitted_at, schedule_id, schedule["generation"], claimed_at),
+                ).rowcount
+                if held != 1:  # Recovery settled this claim first; its result stands.
+                    conn.rollback()
+                    return None
                 conn.execute(
                     "UPDATE v2_schedule_dispatches SET phase=?,outcome_at=?,"
                     "spawn_outcome_id=?,child_stream_id=?,prompt_delivery_status=?,error_code=?,evidence_json=? "
@@ -1563,23 +1577,109 @@ class WindowSchedule:
                     result=result, measured_at=terminal_at,
                 )
                 self._pin_schedule_receipts_tx(conn, schedule_id, terminal_at)
+                failed_rule = self._alert_failed_occurrence_tx(conn, current)
                 conn.commit()
-                return result, paused_rule["recurring_id"] if paused_rule else None
+                return result, paused_rule["recurring_id"] if paused_rule else None, failed_rule
             except Exception:
                 conn.rollback()
                 raise
-        result, paused_rule_id = await self.store.submit(finish)
+        settled = await self.store.submit(finish)
+        if settled is None:
+            return await self._settled_elsewhere(op_id)
+        result, paused_rule_id, failed_rule_id = settled
         await self._broadcast_schedule_lifecycle(final_state, schedule_id)
         if paused_rule_id:
             await self._broadcast_recurring("recurring_paused", paused_rule_id)
+        elif failed_rule_id:
+            await self._broadcast_recurring("recurring_updated", failed_rule_id)
         if not delivered and not routing_pause:
             raise VerbError(final_state, f"schedule dispatch {final_state}", schedule=result["schedule"], spawn=result["spawn"],
                             receipt_command=self._receipt_command("schedule", op_id, "terminal"))
         return result
 
+    @staticmethod
+    def _prove_start(outcome, admitted, schedule, dispatch) -> dict[str, str] | None:
+        """``_classify_start`` for one claim. An enrolled review keeps an admitted failure
+        uncertain: its own check reports it, and a settled failure would let it start again.
+        The transaction that claims or scans the dispatch reads ``enrolled``; a manual run
+        holds its caller's actor lock here, so nothing may wait on a reader."""
+        proof = _classify_start(
+            outcome, admitted, target_host=str(schedule["target_host"]),
+            request_id=str(dispatch["spawn_request_id"]), spawn_key=str(dispatch["spawn_key"]),
+            prompt_required=bool(schedule.get("prompt_sha256")),
+        )
+        if proof and proof["state"] == "failed" and dispatch["enrolled"]:
+            return None
+        return proof
+
+    def _enrolled_tx(self, conn: sqlite3.Connection, schedule_id: str) -> bool:
+        return self.reviews_ready and bool(
+            reviews.one(conn, "SELECT 1 FROM review_runs WHERE schedule=?", schedule_id))
+
+    async def _settled_elsewhere(self, op_id: str) -> dict[str, Any]:
+        """Answer a run whose claim was already settled with the stored result."""
+        for phase in ("spawn_delivered", "terminal"):
+            receipt = await self._get_receipt(op_id, phase)
+            if receipt is not None:
+                break
+        else:
+            raise VerbError("invalid_transition", "dispatch claim lost")
+        result = _decode(receipt["result_json"], {})
+        if phase == "terminal":
+            state = result["schedule"]["state"]
+            raise VerbError(state, f"schedule dispatch {state}", schedule=result["schedule"], spawn=result["spawn"],
+                            receipt_command=self._receipt_command("schedule", op_id, phase))
+        return result
+
+    def _alert_failed_occurrence_tx(self, conn: sqlite3.Connection, schedule: dict[str, Any]) -> str | None:
+        """Queue the one alert for a failed occurrence; return its rule id.
+
+        The caller settles the occurrence in this same transaction. The outbox
+        routes the alert to the seat generation recorded when the rule was made,
+        while it is open, else to the current front desk, and holds it until one
+        exists. An enrolled review already raises its own desk check.
+        """
+        if schedule.get("state") != "failed" or schedule.get("owner_service_actor") != RECURRING_OWNER:
+            return None
+        schedule_id = str(schedule["schedule_id"])
+        admission = conn.execute(
+            "SELECT measured_state_json FROM v2_operation_receipts WHERE request_id=? AND phase='row_committed'",
+            (schedule["request_id"],),
+        ).fetchone()
+        recurring_id = _decode(admission[0], {}).get("recurring_id") if admission else None
+        rule = conn.execute(
+            "SELECT recurring_id,name FROM v2_recurring_schedules WHERE recurring_id=? OR last_schedule_id=?",
+            (recurring_id, schedule_id),
+        ).fetchone()
+        rule_id = str(rule["recurring_id"]) if rule else None
+        if self._enrolled_tx(conn, schedule_id):
+            return rule_id
+        creator = str(schedule.get("created_by_stream_id") or "")
+        created = conn.execute(
+            "SELECT measured_state_json FROM v2_operation_receipts WHERE target_id=? AND phase='row_committed' "
+            "AND verb='schedule.recurring.create' AND actor_kind='seat' AND actor_id=?",
+            (rule_id or recurring_id, creator),
+        ).fetchone()
+        # Without this proof the generation stays empty and the front desk gets the
+        # alert: the seat that has the creator's name today may be another one.
+        origin = {"original_target": creator or RECURRING_OWNER, "original_generation":
+                  _decode(created[0], {}).get("owner_session_generation") if created else None}
+        name = self._prompt_preview(str(rule["name"])) if rule else str(recurring_id or schedule_id)
+        notice = f"schedule-failed:{schedule_id}"
+        body = (f'Scheduled job "{name}" did not start for {schedule["fires_at_utc"]}. '
+                f'Reason: {schedule["last_error_code"]}. This run will not be retried.')
+        if rule_id:
+            body += f" Inspect it with agent-orch schedule recurring get {rule_id}"
+        _insert_outbound_notice_conn(
+            conn, notice_id=notice, tell_id=notice, dedupe_key=notice, kind=outcome_custody.OUTCOME,
+            recipient_stream_id=origin["original_target"],
+            body=build_notice_body(notice, sanitize_injectable(body)), metadata=origin,
+        )
+        return rule_id
+
     async def recover(self) -> None:
         def scan(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            return [dict(row) for row in conn.execute(
+            return [{**dict(row), "enrolled": self._enrolled_tx(conn, row["schedule_id"])} for row in conn.execute(
                 "SELECT d.*,s.state AS schedule_state,s.target_host,s.prompt_sha256,"
                 "s.attestation_json,s.prompt_blob_id,s.target_sha "
                 "FROM v2_schedule_dispatches d "
@@ -1610,7 +1710,7 @@ class WindowSchedule:
                     None
                     if oracle_error is not None
                     else await self.store.get_spawn_outcome_by_request_id(
-                        str(dispatch["spawn_request_id"])
+                        str(dispatch["spawn_request_id"]), host=str(dispatch["target_host"]),
                     )
                 )
             except Exception:  # failed verification is never proof of absence
@@ -1625,25 +1725,11 @@ class WindowSchedule:
                 )
             except Exception:
                 admitted = None
-            state = "indeterminate"
-            child = None
-            if oracle_error is not None:
-                state = "failed"
-            elif outcome and outcome.get("state") == "delivered":
-                receipt = outcome.get("delivery_receipt") or {}
-                if receipt.get("state") in {"delivered", "not_requested"}:
-                    state = "fired"
-                    child = f"{outcome.get('host')}:{outcome.get('session_name')}"
-            elif durable_proof := _unproven_spawn_delivery_proof(
-                outcome,
-                admitted,
-                target_host=str(dispatch["target_host"]),
-                prompt_required=bool(dispatch.get("prompt_sha256")),
-            ):
-                state = "fired"
-                child = durable_proof[0]
-            elif outcome and outcome.get("state") == "failed" and admitted == []:
-                state = "failed"
+            proof = None
+            if oracle_error is None:
+                proof = self._prove_start(outcome, admitted, dispatch, dispatch)
+            state = "failed" if oracle_error is not None else proof["state"] if proof else "indeterminate"
+            child = proof.get("child") if proof else None
             timestamp = _now()
             evidence = {
                 "recovered": True, "spawn_outcome": outcome,
@@ -1655,7 +1741,7 @@ class WindowSchedule:
                 else (
                     oracle_error
                     if oracle_error is not None
-                    else "recovery_unproved"
+                    else proof["reason"] if state == "failed" else "recovery_unproved"
                 )
             )
             def settle(
@@ -1667,9 +1753,22 @@ class WindowSchedule:
                 ts=timestamp,
                 measured=evidence,
                 terminal_error_code=error_code,
-            ) -> None:
+                scanned_claim=(dispatch["phase"], dispatch["claimed_at"]),
+            ) -> tuple[bool, str | None]:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    final_phase = "spawn_delivered" if terminal == "fired" else "terminal"
+                    dispatch_phase = "spawn_delivered" if terminal == "fired" else terminal
+                    held = conn.execute(
+                        "UPDATE v2_schedule_dispatches SET phase=?,outcome_at=?,child_stream_id=?,"
+                        "spawn_outcome_id=?,error_code=?,evidence_json=? "
+                        "WHERE schedule_id=? AND generation=? AND phase=? AND claimed_at IS ?",
+                        (dispatch_phase, ts, child_id, dispatch["spawn_request_id"],
+                         terminal_error_code, _compact(measured), sid, generation, *scanned_claim),
+                    ).rowcount
+                    if held != 1:  # The live run settled this claim or gave it back first.
+                        conn.rollback()
+                        return False, None
                     claim_receipt = _row(conn.execute(
                         "SELECT * FROM v2_operation_receipts WHERE target_id=? "
                         "AND phase='dispatch_claimed' ORDER BY measured_at DESC LIMIT 1",
@@ -1677,15 +1776,6 @@ class WindowSchedule:
                     ).fetchone())
                     if claim_receipt is None:
                         raise RuntimeError("claimed dispatch is missing its operation receipt")
-                    final_phase = "spawn_delivered" if terminal == "fired" else "terminal"
-                    dispatch_phase = "spawn_delivered" if terminal == "fired" else terminal
-                    conn.execute(
-                        "UPDATE v2_schedule_dispatches SET phase=?,outcome_at=?,child_stream_id=?,"
-                        "spawn_outcome_id=?,error_code=?,evidence_json=? "
-                        "WHERE schedule_id=? AND generation=?",
-                        (dispatch_phase, ts, child_id, dispatch["spawn_request_id"],
-                         terminal_error_code, _compact(measured), sid, generation),
-                    )
                     conn.execute(
                         "UPDATE v2_schedules SET state=?,terminal_at=?,updated_at=?,last_error_code=? "
                         "WHERE schedule_id=?",
@@ -1713,12 +1803,18 @@ class WindowSchedule:
                         result=result, measured_at=ts,
                     )
                     self._pin_schedule_receipts_tx(conn, sid, ts)
+                    failed_rule = self._alert_failed_occurrence_tx(conn, current)
                     conn.commit()
+                    return True, failed_rule
                 except Exception:
                     conn.rollback()
                     raise
-            await self.store.submit(settle)
+            settled, failed_rule_id = await self.store.submit(settle)
+            if not settled:
+                continue
             await self._broadcast_schedule_lifecycle(state, str(dispatch["schedule_id"]))
+            if failed_rule_id:
+                await self._broadcast_recurring("recurring_updated", failed_rule_id)
         # Same evaluation as the periodic pass, applied to every due active rule.
         while await self.materialise_due_recurring() >= RECURRING_DUE_LIMIT:
             pass

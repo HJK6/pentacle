@@ -1,6 +1,7 @@
 """Current-FD lifecycle authority, including final-admission races and lane fencing."""
 import asyncio
 import sqlite3
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -149,7 +150,7 @@ def test_busy_target_refusal_says_working_and_idle_retry_closes():
         assert result["reason"].startswith("reap_fenced:") and result["error"] == result["reason"]
         assert "still working" in result["reason"] and "not closed" in result["reason"]
         audit = await env.store.latest_close_audit(HOST + ":target")
-        assert audit["disposition"] == "fenced" and audit["reason"] == result["reason"]
+        assert audit["disposition"] == "fenced" and audit["reason"] == result["reason"] + " [busy_check=ran]"
         assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
         assert env.tmux.killed == []
         env.tmux.working.clear()
@@ -722,7 +723,12 @@ def test_explicit_fd_instruction_closes_active_unmanaged_chat():
                    and r["actor_kind"] == "seat" and r["actor_identity"] == HOST + ":ordinary"
                    and r["reason"] == REASON and r["refusal_code"] == "close_unauthorized"
                    for r in await env.audit())
-        result = await env.server._on_close(close(auth))
+        # A plain desk close gets the busy check; only a literal force closes a busy seat.
+        with pytest.raises(VerbError) as refused:
+            await env.server._on_close(close(auth))
+        assert refused.value.code == "session_working" and refused.value.extra["fence_cause"] == "working"
+        assert env.tmux.killed == []
+        result = await env.server._on_close(close(auth, force=True))
         assert result["type"] == "close.ok" and env.tmux.killed == ["target"]
         audit = await env.store.latest_close_audit(HOST + ":target")
         assert audit["actor_kind"] == "front_desk" and audit["closed_by"] == FD
@@ -738,7 +744,7 @@ def test_authenticated_operator_closes_unmanaged_seat():
         assert result["type"] == "close.ok" and env.tmux.killed == ["target"]
         audit = await env.store.latest_close_audit(HOST + ":target")
         assert audit["actor_kind"] == "operator" and audit["closed_by"] == OPERATOR["operator_principal"]
-        assert audit["reason"] == REASON and audit["auth_kind"] == "operator_authenticated"
+        assert audit["reason"] == REASON + " [busy_check=skipped]" and audit["auth_kind"] == "operator_authenticated"
     scenario(run)
 
 
@@ -847,10 +853,26 @@ def test_fd_closes_unmanaged_remote_through_host_router(online):
             target = await store.fetch_session("remote-peer", "v2-offline")
             assert target["parent_stream_id"] is None and target["commissioner_stream_id"] is None
             peer.online = online
+            # The desk's plain close runs the busy check on the peer's idle screen.
+            peer.capture_checked = AsyncMock(return_value=(True, "ready\n"))
             msg = {"stream_id": "remote-peer:v2-offline", "request_id": "remote-fd-close", "reason": REASON,
                    "expected_generation": target["session_generation"], "_auth_context": {
                        "token_verified": True, "stream_id": "local-peer:front-desk",
                        "session_generation": fd["session_generation"]}}
+            if not online:
+                # An unreachable host proves neither idle nor gone. The plain desk
+                # close is refused before anything is marked closed or queued.
+                with pytest.raises(VerbError) as refused:
+                    await server._on_close(msg)
+                assert refused.value.code == "session_working"
+                assert refused.value.extra["fence_cause"] == "host_unreachable"
+                assert "force" in str(refused.value) and "operator" in str(refused.value)
+                assert (await store.fetch_session("remote-peer", "v2-offline"))["status"] == "open"
+                assert await store.get_deferred_reap("remote-peer:v2-offline") is None
+                refusal = await store.latest_close_audit("remote-peer:v2-offline")
+                assert refusal["disposition"] == "fenced"
+                assert refusal["reason"].endswith("[busy_check=skipped]")
+                msg = {**msg, "force": True, "request_id": "remote-fd-close-forced"}
             reply = await server._on_close(msg)
             assert reply["type"] == "close.ok", reply
             assert (await store.fetch_session("remote-peer", "v2-offline"))["status"] == "closed"

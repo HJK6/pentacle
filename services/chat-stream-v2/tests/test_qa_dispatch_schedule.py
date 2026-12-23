@@ -213,7 +213,7 @@ def test_schedule_persists_scope_and_checks_at_fire(monkeypatch, tmp_path, case)
                     assert result["report_ids"] == ["reject-qa1", "reject-qa2"]
                     assert len(result["commands"]) == 2
                     persisted = (await schedule.schedule_get(message("schedule.get", schedule_id=sid)))["schedule"]
-                    assert persisted["state"] == "indeterminate"
+                    assert persisted["state"] == "failed"
                     assert persisted["last_error_code"] == expected
                     assert len((await issue(server, "show"))["commissions"]) == 2
                 assert result.get("error_code") == expected, (

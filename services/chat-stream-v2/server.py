@@ -6876,6 +6876,18 @@ class Server:
         requires_idle = bool(msg.get("requires_idle") or msg.get("reap"))
         if direct_self and not requires_idle:
             defer_if_working = True
+        # A parent or front desk close with no explicit choice gets the busy
+        # check; a literal `force` skips it. An explicit `defer_if_working` or
+        # `reap`/`requires_idle` wins over `force`. Every unforced parent or
+        # desk close is guarded. A released desk ruling always defers, so its
+        # durable retry loop closes the seat once idle, whichever guard it chose.
+        leader_close = coordinator_authorized or manager_generation is not None
+        guard_choice = defer_if_working or requires_idle
+        forced = leader_close and msg.get("force") is True and not guard_choice
+        guarded = leader_close and not forced
+        busy_guard = guarded and not guard_choice
+        if guarded and msg.get("_ruling_release") is not None:
+            defer_if_working = True
         # `closed_by` names the caller; an operator connection carries no seat
         # stream id, so fall back to its authenticated principal.
         closed_by = caller_stream_id or str(auth.get("operator_principal") or "")
@@ -6894,6 +6906,13 @@ class Server:
             expected_generation = manager_generation
         fd_instruction = bool(manager_generation is not None and self.sessions.assistant.front_desk_mode
                               and self.sessions.assistant.manager_request_code(msg) is None)
+        # A parent may no longer skip the check with `operator_override`. A
+        # forced legacy manager close is unguarded and keeps today's check.
+        operator_override = (fd_instruction and forced) or (
+            bool(msg.get("operator_override")) and operator_authenticated and manager_generation is None)
+        requires_idle = requires_idle or manager_generation is not None or busy_guard
+        # `Sessions` records "ran" only once its probe actually runs.
+        attribution["busy_check"] = "forced" if forced else "skipped"
         admission_state: dict[str, bool] = {}
         close = functools.partial(
             self.sessions.close,
@@ -6902,10 +6921,8 @@ class Server:
             str(msg.get("reason") or ""),
             expected_generation=expected_generation,
             close_kind=close_kind,
-            requires_idle=requires_idle or manager_generation is not None,
-            operator_override=(fd_instruction and not requires_idle and not msg.get("defer_if_working"))
-            or (bool(msg.get("operator_override"))
-                and (operator_authenticated or coordinator_authorized) and manager_generation is None),
+            requires_idle=requires_idle,
+            operator_override=operator_override,
             operator_confirm=msg.get("operator_confirm") is True
             and manager_generation is None,
             defer_if_working=defer_if_working,
@@ -6913,6 +6930,7 @@ class Server:
             allow_absent_pane=bool(direct_self and auth.get("session_generation") and not requires_idle),
             attribution=attribution,
             front_desk_override=fd_instruction,
+            guarded=guarded,
             admission_guard=(
                 (lambda row: self._seat_close_admission(auth, caller_stream_id, target_stream_id, row))
                 if manager_generation is None and auth.get('token_verified')
@@ -6953,6 +6971,14 @@ class Server:
         # that could not be verified is now either recovered to `close.ok`
         # (SIGKILL/carcass) or an honest `close.failed` with the row left open —
         # local (no deliverable signal) and remote (`ssh_unreachable`) alike.
+        if busy_guard and result.get("fenced"):
+            raise VerbError(
+                "session_working",
+                f"{result.get('reason')} To close it anyway, repeat the close with --force.",
+                host=host, session_name=name,
+                **{k: result[k] for k in (
+                    "fence_cause", "capture_liveness", "working", "working_label", "retry_when") if k in result},
+            )
         if result.get("failed"):
             return {
                 "type": "close.failed", "ok": False, "host": host, "session_name": name,

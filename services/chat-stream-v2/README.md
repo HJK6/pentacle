@@ -468,6 +468,17 @@ reconnect and refetch.
 
 `v2_recurring_schedules` holds durable recurring rules (additive `CREATE TABLE IF NOT EXISTS`; a rollback to older code leaves it inert). `recurrence.py` is the pure next-occurrence math (`daily`, `weekdays`, `weekly`, an IANA zone, DST per the agent-orch README). `WindowSchedule` serves `schedule.recurring.create|list|get|update|pause|resume|run|delete`; admission mirrors `schedule.insert` and runs at create/update only. The `materialise_due_recurring()` pass runs inside `run_forever` before the one-shot due scan, and `recover()` applies the same evaluation to every due active rule. Missed (`late`, grace `RECURRING_LATE_FIRE_GRACE_S = 900`), overlap and unbound-parent policies are described under "Recurring" in the agent-orch README.
 
+Live settlement and recovery classify a start with the same evidence: the stored
+spawn outcome for its exact host, request id and key, when it names the only child
+admitted for that key. A delivery receipt settles the occurrence as `fired` even when
+the reply was an error. A stored failure settles it as `failed` with the stored reason.
+Anything else stays `indeterminate`. A failure never releases a dispatch claim. Both
+write by compare-and-set on the claim, so one of them settles it. The settling
+transaction also queues one `delivery_outcome` notice, `schedule-failed:<schedule_id>`,
+for the seat generation recorded when the rule was made, while that seat is open. When
+that is not proven the current front desk gets it. An occurrence of an enrolled review
+keeps an admitted failure `indeterminate`; the review raises its own check.
+
 The authenticated current primary front desk may also list, get, pause and delete
 rules whose creators are proved by the daemon's primary FD binding history,
 including open predecessors and earlier seat generations. This is a retirement
@@ -537,7 +548,7 @@ Frames reach authenticated operator clients only, like every `schedule.*` frame:
 
 - The hello snapshot carries `recurring: [rule, ...]` beside `schedules`.
 - `{"type": "schedule.lifecycle", "event": <event>, "recurring": <rule>}` with `event` one of `recurring_created`, `recurring_updated`, `recurring_paused`, `recurring_resumed`, `recurring_run_requested`, `recurring_materialised`, `recurring_missed`, `recurring_deleted`. A materialised occurrence also pushes the ordinary one-shot `created` lifecycle frame.
-- A projected rule carries `recurrence` (`every`, `at_time`, `days`, `tz`), `recurrence_text`, `state` (`active`|`paused`), `next_fire_at_utc`, `next_fire_local`, `last_result` (`fired`|`missed`), `last_result_reason`, `missed_count`, `last_schedule_state` and `last_child_stream_id`; never the prompt body (`get` returns `initial_prompt_b64`).
+- A projected rule carries `recurrence` (`every`, `at_time`, `days`, `tz`), `recurrence_text`, `state` (`active`|`paused`), `next_fire_at_utc`, `next_fire_local`, `last_result` (`fired`|`missed`), `last_result_reason`, `missed_count`, `last_schedule_state`, `last_schedule_reason` (set only when that state is `failed`) and `last_child_stream_id`; never the prompt body (`get` returns `initial_prompt_b64`).
 
 ### Scheduled spawn fleet smoke
 

@@ -144,9 +144,18 @@ node scripts/design-library.cjs board --drop /private/design-drop
 ## Prepare and publish
 
 Install the repository development dependencies and Playwright's recording
-helper (`npx playwright install ffmpeg`). Chromium/Chrome and system `ffmpeg` /
-`ffprobe` must be installed. `PENTACLE_CHROME`, `PENTACLE_FFMPEG`,
-`PENTACLE_FFPROBE` and `PENTACLE_PYTHON` can name the provisioned executables.
+helper (`npx playwright install ffmpeg`). System `ffmpeg` / `ffprobe` must be
+installed. `PENTACLE_CHROME`, `PENTACLE_FFMPEG`, `PENTACLE_FFPROBE` and
+`PENTACLE_PYTHON` can name the provisioned executables.
+
+Capture uses `PENTACLE_CHROME` when set; a browser named that way is not checked
+against the pin. Otherwise it uses one pinned build,
+Chrome for Testing 153.0.8010.12, from Playwright's browser cache. Install it
+with `npx playwright@1.63.0 install chromium` (the repository's own Playwright
+installs a different build). The version and SHA-256 are in
+`lib/design_record.cjs` and are checked before use; only the macOS arm64 build
+is recorded, so other hosts must set `PENTACLE_CHROME`. System Chrome is never
+used by default: versions 158 and 159 crash during capture.
 When changed screens need parity checks, the publisher also needs macOS with
 Swift (`/usr/bin/swift`) and system WebKit/WKWebView. The browser uses its
 sandbox; there are no certificate or harness bypass flags.
@@ -167,7 +176,15 @@ The parity check measures new or changed prepared screens before selection; it
 reuses a screen in the currently selected verified revision only when its ID,
 capture key and viewport match. Reselecting an older revision checks its changed
 screens first. A mismatch or failed check preserves current. Failed flows preserve current. Incomplete drops remain indexed
-drafts and never select current. An identical input with verified retained
+drafts and never select current. A complete drop with any `incomplete` view, from
+a failed preparation or capture, is refused with that view's ID and reason, and
+current is unchanged. A failed capture leaves any earlier picture file as it was
+and is not reused from. A browser that cannot start, or goes away, stops the
+recording at the first view. A flow that fails to record keeps no video, pictures
+or generated reference from an earlier run, is marked `incomplete`, and is
+refused the same way; a failed recording leaves the earlier files. A recording that
+is cut off leaves the folder marked `recording`, which cannot be finalized: record
+it again. An identical input with verified retained
 output is reused. Tool/dependency/output changes produce a new revision.
 
 Preparation runs for every view on every publish; it needs no browser. Only a
@@ -378,7 +395,8 @@ node scripts/design-library.cjs rollback --library /private/design-library \
 ```
 
 The command preserves the previous pointer and atomically replaces current.
-Only retained revisions can be selected; a pruned one cannot. Keep failed revisions/evidence. A web build/config rollback is separate from a
+Only retained revisions can be selected; a pruned one cannot. A revision with an
+`incomplete` view still verifies and stays readable, but cannot be selected again. Keep failed revisions/evidence. A web build/config rollback is separate from a
 library pointer rollback; verify the actual authenticated browser journey after
 both. Deploying the chat daemon does not activate a new web build.
 

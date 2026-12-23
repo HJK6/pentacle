@@ -870,3 +870,305 @@ test('reselecting an older retained revision checks changed screens before selec
   assert.equal(x.reader().selected('example').manifest.revision_id, old.revision_id);
   assert.deepEqual(checked, [['a', 'b'], ['a'], ['a'], ['a']]);
 });
+
+const twoScreens = extra => ({ views: { a: fixture.page('A'), b: fixture.page('B'), ...extra } });
+const selectedId = x => x.reader().selected('example').manifest.revision_id;
+
+test('a capture failure on a complete drop reports its own reason and keeps the selection', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const first = await x.publish();
+  await x.write('a.html', fixture.page('Changed'));
+  // A recorded flow on the failed screen must not hide why the screen failed.
+  x.edit(d => { d.flows = [{ id: 'tour', title: 'Tour', entry: 'a.html', view_ids: ['a'], viewport: { width: 800, height: 600 }, steps: [{ action: 'assert', name: 'Heading', selector: 'h1' }] }]; });
+  x.fake.hooks.capture = async () => { throw new Error('screenshot failed here'); };
+  await assert.rejects(x.publish(), /^Error: view a is incomplete: screenshot failed here$/);
+  assert.equal(selectedId(x), first.revision_id);
+  assert.deepEqual(x.revisions(), [first.revision_id]);
+});
+
+test('a capture failure leaves no orphan digest in the recorded draft', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  x.edit(d => { d.complete = false; d.missing_paths = ['missing.html']; });
+  const capture = x.fake.hooks.capture;
+  x.fake.hooks.capture = async options => { if (path.basename(options.file) === 'a.png') throw new Error('screenshot failed here'); return capture(options); };
+  const draft = await x.publish();
+  assert.equal(draft.current, false);
+  const [failed, passed] = x.revision(draft.revision_id).manifest.views;
+  assert.deepEqual(failed.compatibility, { status: 'incomplete', reason: 'screenshot failed here', fallback: null });
+  assert.equal(failed.prepared, undefined); assert.equal(failed.prepared_content_sha256, undefined);
+  assert.match(passed.prepared_content_sha256, /^[a-f0-9]{64}$/);
+});
+
+test('a screen that fails preparation cannot become part of the current design', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const first = await x.publish();
+  await x.write('b.html', '<img src="missing.png">');
+  await assert.rejects(x.publish(), /view b is incomplete: .*missing\.png/);
+  assert.equal(selectedId(x), first.revision_id);
+  assert.deepEqual(x.revisions(), [first.revision_id]);
+});
+
+test('a browser that goes away stops the recording at the first screen', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens({ c: fixture.page('C') }));
+  let connected = true, attempts = 0;
+  t.mock.method(require('playwright').chromium, 'launch', async () => ({ version: () => 'fake-1', isConnected: () => connected, close: async () => {} }));
+  x.fake.hooks.capture = async ({ launch }) => { await launch(); attempts++; connected = false; throw new Error('Target page, context or browser has been closed'); };
+  const error = await x.publish().then(() => null, caught => caught);
+  assert.equal(attempts, 1, 'no later screen was tried');
+  assert.equal(error.message, 'a: capture browser stopped: Target page, context or browser has been closed');
+  assert.equal(x.reader().catalog().projects.length, 0);
+});
+
+// A published revision rewritten and re-identified, then selected, as other code could have left it.
+async function alteredRevision(x, alter) {
+  const published = x.revision((await x.publish()).revision_id), dir = path.join(x.root, 'altered');
+  fs.cpSync(published.dir, dir, { recursive: true });
+  const manifest = L.readJson(path.join(dir, 'manifest.json'));
+  alter(manifest, dir);
+  delete manifest.revision_id; L.atomicJson(path.join(dir, 'manifest.json'), manifest);
+  const altered = L.finalize(dir);
+  fs.cpSync(dir, path.join(x.library, 'projects/example/revisions', altered.revision_id), { recursive: true });
+  L.atomicJson(path.join(x.library, 'projects/example/current.json'), { schema: 'design-current.v1', project_id: 'example', revision_id: altered.revision_id });
+  return { altered, dir, good: published.manifest.revision_id };
+}
+const markIncomplete = view => { view.compatibility = { status: 'incomplete', reason: 'it never loaded', fallback: null }; };
+// A complete revision holding a blank screen, as an earlier publisher selected it.
+async function blankRevision(x, id) {
+  const { altered, dir, good } = await alteredRevision(x, (manifest, dir) => {
+    const view = manifest.views.find(v => v.id === id);
+    for (const rel of [view.prepared, view.thumbnail.path, ...view.screenshots.map(shot => shot.path)]) fs.rmSync(path.join(dir, rel));
+    for (const key of ['prepared', 'prepared_content_sha256', 'generated', 'thumbnail', 'screenshots']) delete view[key];
+    markIncomplete(view);
+  });
+  return { blank: altered, dir, good };
+}
+
+test('an older revision with a blank screen stays readable but cannot be selected again', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const { blank, dir, good } = await blankRevision(x, 'b');
+  assert.equal(L.verifyRevision(dir).revision_id, blank.revision_id);
+  assert.equal(x.reader().selected('example').sync, 'verified');
+  assert.equal(selectedId(x), blank.revision_id);
+  const refused = /view b is incomplete: it never loaded/;
+  // Publishing the same drop finds that revision and must not report it as current.
+  fs.rmSync(path.join(x.library, 'projects/example/revisions', good), { recursive: true });
+  await assert.rejects(x.publish(), refused);
+  assert.throws(() => L.rollback({ library: x.library, project: 'example', revision: blank.revision_id }), refused);
+  const other = path.join(x.root, 'other-library');
+  assert.throws(() => L.publishRevision({ dir, library: other }), refused);
+  assert.equal(fs.existsSync(other), false);
+});
+
+function browsers(t) {
+  const cache = scratch(t), before = { PENTACLE_CHROME: process.env.PENTACLE_CHROME, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH };
+  delete process.env.PENTACLE_CHROME; process.env.PLAYWRIGHT_BROWSERS_PATH = cache;
+  t.after(() => { for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
+  return cache;
+}
+
+test('capture uses the named browser and never falls back to system Chrome', t => {
+  browsers(t);
+  assert.throws(() => R.launchOptions(), /PENTACLE_CHROME/);
+  assert.throws(() => R.pinnedBrowser('darwin-arm64'), /is missing at .*npx playwright@1\.63\.0 install chromium/);
+  assert.throws(() => R.pinnedBrowser('plan9-mips'), /No pinned capture browser .*PENTACLE_CHROME/);
+  process.env.PENTACLE_CHROME = '/named/chrome';
+  assert.equal(R.launchOptions().executablePath, '/named/chrome');
+});
+
+test('a browser in the cache is used only when its SHA-256 and version match the pin', { skip: process.platform === 'win32' }, t => {
+  const cache = browsers(t), { revision, version, builds } = R.PINNED_BROWSER, build = builds['darwin-arm64'];
+  const file = path.join(cache, 'chromium-' + revision, ...build.executable), pinned = build.sha256;
+  t.after(() => { build.sha256 = pinned; });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const fake = reported => { fs.writeFileSync(file, `#!/bin/sh\necho "Google Chrome for Testing ${reported}"\n`, { mode: 0o755 }); return L.sha256(fs.readFileSync(file)); };
+  fake(version);
+  assert.throws(() => R.pinnedBrowser('darwin-arm64'), /SHA-256 does not match/);
+  build.sha256 = fake('999.0.0.0');
+  assert.throws(() => R.pinnedBrowser('darwin-arm64'), /reports a different version/);
+  build.sha256 = fake(version);
+  assert.equal(R.pinnedBrowser('darwin-arm64'), file);
+});
+
+test('a failed re-capture makes the screen incomplete and leaves the earlier picture alone', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const first = await x.publish(), out = path.join(x.root, 'derived'), before = png(x, first.revision_id, 'a');
+  x.fake.hooks.capture = async ({ file }) => { fs.writeFileSync(file, 'half a picture'); throw new Error('page error after the picture'); };
+  await assert.rejects(x.cli('record', '--revision', first.revision_id, '--out', out), /view a is incomplete: page error after the picture/);
+  const shots = path.join(out, fs.readdirSync(out)[0], 'screenshots');
+  assert.deepEqual(fs.readFileSync(path.join(shots, 'a.png')), before);
+  assert.deepEqual(fs.readdirSync(shots).sort(), ['a.png', 'b.png']);
+});
+
+test('a failed re-capture of a draft lists no picture for the failed screen', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  x.edit(d => { d.complete = false; d.missing_paths = ['missing.html']; });
+  const draft = await x.publish();
+  x.fake.hooks.capture = async () => { throw new Error('page error'); };
+  const again = await x.cli('record', '--revision', draft.revision_id, '--out', path.join(x.root, 'derived'));
+  const view = L.readJson(path.join(again.dir, 'manifest.json')).views[0];
+  assert.equal(view.compatibility.status, 'incomplete');
+  assert.equal(view.screenshots, undefined); assert.equal(view.thumbnail, undefined);
+});
+
+test('source pictures named by preparation still publish', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: '<img src="missing.png">' }, files: { 'still.png': 'picture' } });
+  x.edit(d => { d.views[0].fallback = 'still.png'; d.views.push({ ...d.views[0], id: 'image', entry: 'still.png', fallback: undefined }); });
+  const published = await x.publish();
+  assert.equal(published.current, true);
+  assert.deepEqual(x.revision(published.revision_id).manifest.views.map(v => [v.compatibility.status, v.screenshots[0].path]),
+    [['screenshot/video-only', 'source/still.png'], ['screenshot/video-only', 'source/still.png']]);
+});
+
+test('a retained incomplete screen is captured and thumbnailed again, not copied', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const { good } = await alteredRevision(x, manifest => markIncomplete(manifest.views[0]));
+  fs.rmSync(path.join(x.library, 'projects/example/revisions', good), { recursive: true });
+  x.edit(d => { d.views[0].title = 'Renamed'; });
+  const next = await x.publish();
+  assert.deepEqual(next.counts, { captured: 1, reused: 1 });
+  assert.deepEqual(next.thumbnails, { made: 1, reused: 1 });
+  assert.equal(next.current, true);
+});
+
+test('a browser that cannot start stops at the first screen after one attempt', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens({ c: fixture.page('C') }));
+  let starts = 0;
+  t.mock.method(require('playwright').chromium, 'launch', async () => { starts++; throw new Error('Browser closed during startup'); });
+  x.fake.hooks.capture = async ({ launch }) => { await launch(); };
+  const error = await x.publish().then(() => null, caught => caught);
+  assert.equal(starts, 1, 'no second start');
+  assert.equal(error.message, 'a: capture browser did not start: Browser closed during startup');
+});
+
+const closedDuringStartup = async () => { throw new Error('Browser closed during startup'); };
+const goneBrowser = async () => ({ version: () => 'fake-1', isConnected: () => false, close: async () => {} });
+for (const [when, profiled, launched] of [
+  ['cannot start before the first screen', false, closedDuringStartup],
+  ['cannot start at the first screen', true, closedDuringStartup],
+  ['goes away at the first screen', true, goneBrowser],
+]) {
+  test(`a re-record whose browser ${when} cannot be published`, async t => {
+    const x = lab(t); fixture.pages(x.drop, twoScreens());
+    const first = await x.publish(), out = path.join(x.root, 'derived'), before = png(x, first.revision_id, 'a');
+    t.mock.method(require('playwright').chromium, 'launch', launched);
+    if (!profiled) x.fake.hooks.captureProfile = undefined;
+    x.fake.hooks.capture = async ({ launch }) => { await launch(); throw new Error('Target closed'); };
+    await assert.rejects(x.cli('record', '--revision', first.revision_id, '--out', out), /^Error: a: capture browser (did not start|stopped): /);
+    const dir = path.join(out, fs.readdirSync(out)[0]);
+    L.finalize(dir);
+    assert.throws(() => L.publishRevision({ dir, library: path.join(x.root, 'other') }), /view a is incomplete/);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'screenshots/a.png')), before);
+  });
+}
+
+test('a prepared page that cannot be written still publishes the named source picture', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: fixture.page('A') }, files: { 'still.png': 'picture' } });
+  x.edit(d => { d.views[0].fallback = 'still.png'; });
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+    if (String(file).endsWith(path.join('prepared', 'a.html'))) throw new Error('disk full');
+    return write(file, ...rest);
+  });
+  const published = await x.publish();
+  assert.equal(published.current, true);
+  const [view] = x.revision(published.revision_id).manifest.views;
+  assert.deepEqual([view.compatibility.status, view.screenshots[0].path, view.prepared], ['screenshot/video-only', 'source/still.png', undefined]);
+});
+
+// A finished revision with one recorded flow, made with the same profile a re-record will use.
+async function recordedFlow(root) {
+  const made = await fixture.revision(root, { mediaBytes: 10, configure: d => { d.flows[0].steps = [{ action: 'click', name: 'Open', selector: '#session' }, { action: 'assert', name: 'Opened', selector: '#state' }]; } });
+  const file = path.join(made.dir, 'manifest.json'), manifest = L.readJson(file), flow = manifest.flows[0];
+  fs.renameSync(path.join(made.dir, 'videos/large.mp4'), path.join(made.dir, 'videos/media.mp4'));
+  fs.renameSync(path.join(made.dir, 'videos/raw.webm'), path.join(made.dir, 'videos/media.webm'));
+  fs.writeFileSync(path.join(made.dir, 'screenshots/media-00.png'), 'earlier flow picture');
+  Object.assign(manifest.profile, { capture: fixture.PROFILE, recorder_sha256: L.sha256(fs.readFileSync(require.resolve('../lib/design_record.cjs'))), playwright: require('playwright/package.json').version });
+  manifest.input_id = L.inputIdentity(manifest.provenance, manifest.profile);
+  Object.assign(flow, { video: 'videos/media.mp4', recording: 'videos/media.webm', screenshots: [{ name: 'Initial state', path: 'screenshots/media-00.png' }], compatibility: { status: 'offline-interactive', reason: 'recorded earlier' }, generated: R.binding(manifest, flow, fixture.PROFILE.browser, flow.viewport) });
+  delete manifest.revision_id; L.atomicJson(file, manifest);
+  return { dir: made.dir, manifest: L.finalize(made.dir) };
+}
+// Records flows without a browser. `click` decides whether the flow gets past its first step.
+function flowBrowser(t, click = async () => {}) {
+  const chrome = process.env.PENTACLE_CHROME;
+  process.env.PENTACLE_CHROME = 'no-browser-is-launched';
+  t.after(() => { if (chrome === undefined) delete process.env.PENTACLE_CHROME; else process.env.PENTACLE_CHROME = chrome; });
+  let shots = 0, videos;
+  const locator = { first: () => locator, waitFor: async () => {}, evaluate: async () => {}, click };
+  const video = () => ({ path: async () => { const file = path.join(videos, 'raw.webm'); fs.writeFileSync(file, 'new webm'); return file; } });
+  const page = { on() {}, setContent: async () => {}, locator: () => ({ evaluate: async () => {} }), frameLocator: () => ({ locator: () => locator }), screenshot: async ({ path: file }) => fs.writeFileSync(file, 'new picture ' + ++shots), waitForTimeout: async () => {}, video };
+  const context = { on() {}, route: async () => {}, newPage: async () => page, close: async () => {} };
+  const browser = { version: () => 'fake-1', isConnected: () => true, close: async () => {}, newContext: async options => { videos = options.recordVideo?.dir; return context; } };
+  t.mock.method(require('playwright').chromium, 'launch', async () => browser);
+}
+function editingCopy(from, dir) {
+  fs.cpSync(from, dir, { recursive: true });
+  const copy = L.readJson(path.join(dir, 'manifest.json')); delete copy.revision_id; delete copy.files; L.atomicJson(path.join(dir, 'manifest.json'), copy);
+  return dir;
+}
+// Stand-ins for ffmpeg and ffprobe that accept the recording.
+function mediaTools(t, root) {
+  const tools = { PENTACLE_FFMPEG: 'for last; do :; done\nif [ "$last" = - ]; then printf \'0,aaaa\\n1,bbbb\\n\'; else echo new mp4 > "$last"; fi', PENTACLE_FFPROBE: 'echo \'{"streams":[{"codec_name":"h264","pix_fmt":"yuv420p","width":800,"height":600}],"format":{"duration":"1"}}\'' };
+  for (const [name, script] of Object.entries(tools)) {
+    const earlier = process.env[name], file = path.join(root, name);
+    fs.writeFileSync(file, `#!/bin/sh\n${script}\n`, { mode: 0o755 }); process.env[name] = file;
+    t.after(() => { if (earlier === undefined) delete process.env[name]; else process.env[name] = earlier; });
+  }
+}
+const rerecord = dir => R.recordRevision(dir, { profile: fixture.PROFILE, capture: async ({ file }) => fs.writeFileSync(file, fixture.PNG) });
+
+test('a flow that fails to record again keeps no earlier recording and cannot be selected', async t => {
+  const root = scratch(t), library = path.join(root, 'library'), earlier = await recordedFlow(path.join(root, 'earlier'));
+  L.publishRevision({ dir: earlier.dir, library });
+  const dir = editingCopy(earlier.dir, path.join(root, 'derived'));
+  flowBrowser(t, async () => { throw new Error('nothing to click'); });
+  await assert.rejects(rerecord(dir), /nothing to click/);
+  const [flow] = L.readJson(path.join(dir, 'manifest.json')).flows;
+  assert.deepEqual(flow.compatibility, { status: 'incomplete', reason: 'nothing to click' });
+  for (const key of ['video', 'recording', 'screenshots', 'generated', 'media_info']) assert.equal(flow[key], undefined, key);
+  assert.equal(fs.readFileSync(path.join(dir, 'screenshots/media-00.png'), 'utf8'), 'earlier flow picture');
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'videos')).sort(), ['media.mp4', 'media.webm']);
+  const failed = L.finalize(dir), refused = /flow media is incomplete: nothing to click/;
+  assert.throws(() => L.publishRevision({ dir, library }), refused);
+  // Held in a library as another writer could leave it: still readable, never selectable.
+  fs.cpSync(dir, path.join(library, 'projects/example/revisions', failed.revision_id), { recursive: true });
+  assert.equal(L.createLibraryReader(library).revision('example', failed.revision_id).manifest.revision_id, failed.revision_id);
+  assert.throws(() => L.rollback({ library, project: 'example', revision: failed.revision_id }), refused);
+  assert.equal(L.createLibraryReader(library).selected('example').manifest.revision_id, earlier.manifest.revision_id);
+});
+
+test('a recording stopped while its files are moved into place cannot be finalized', async t => {
+  const root = scratch(t), earlier = await recordedFlow(path.join(root, 'earlier'));
+  const dir = editingCopy(earlier.dir, path.join(root, 'derived')), stopped = path.join(root, 'stopped');
+  mediaTools(t, root); flowBrowser(t);
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    // The folder as it is once the new webm is in place and the new mp4 is not.
+    if (to === path.join(dir, 'videos/media.mp4')) fs.cpSync(dir, stopped, { recursive: true });
+    return rename(from, to);
+  });
+  await rerecord(dir);
+  assert.equal(fs.readFileSync(path.join(stopped, 'videos/media.webm'), 'utf8'), 'new webm');
+  assert.equal(fs.readFileSync(path.join(stopped, 'videos/media.mp4'), 'utf8'), fs.readFileSync(path.join(earlier.dir, 'videos/media.mp4'), 'utf8'));
+  assert.throws(() => L.finalize(stopped), /recording did not finish; record it again/);
+  assert.equal(L.finalize(dir).state, 'verified');
+  // Recording the stopped folder again makes it usable.
+  await rerecord(stopped);
+  assert.equal(L.finalize(stopped).state, 'verified');
+});
+
+test('an incomplete flow that still names media is verified like a recorded one', async t => {
+  const root = scratch(t), earlier = await recordedFlow(path.join(root, 'earlier'));
+  const marked = name => {
+    const dir = editingCopy(earlier.dir, path.join(root, name)), file = path.join(dir, 'manifest.json'), manifest = L.readJson(file);
+    manifest.flows[0].compatibility = { status: 'incomplete', reason: 'marked by an older writer' };
+    return { dir, file, manifest };
+  };
+  const valid = marked('valid'); L.atomicJson(valid.file, valid.manifest);
+  const { revision_id } = L.finalize(valid.dir);
+  assert.equal(L.verifyRevision(valid.dir, revision_id).revision_id, revision_id);
+  for (const [key, value] of [['video', 'videos/absent.mp4'], ['recording', 'videos/absent.webm']]) {
+    const broken = marked(key); broken.manifest.flows[0][key] = value; L.atomicJson(broken.file, broken.manifest);
+    assert.throws(() => L.finalize(broken.dir), /flow capture missing/, key);
+  }
+});
