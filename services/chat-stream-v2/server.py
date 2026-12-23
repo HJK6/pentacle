@@ -4624,9 +4624,9 @@ class Server:
                 and auth.get("stream_id") == stream_id and auth.get("session_generation")
                 and not auth.get("dot_principal") and not auth.get("scoped_principal")):
             # Only a verified current Plus lead titling itself learns how to file its thread.
-            import thread_chat
             generation = auth["session_generation"]
-            hint = await self.store.read_feature(lambda conn: thread_chat.filing_hint(conn, ledger, stream_id, generation))
+            hint = await self.store.read_feature(
+                lambda conn: self.store.registered_chat.filing_hint(conn, ledger, stream_id, generation))
             if hint:
                 response["thread"] = hint
         return response
@@ -4635,9 +4635,8 @@ class Server:
                                    session: dict[str, Any] | None = None) -> None:
         ledger = getattr(self, "thread_ledger", None)
         if ledger is not None:
-            import thread_chat
             chosen = (session.get("session_generation"), str(session.get("title") or "")) if explicit else None
-            await thread_chat.follow(ledger, stream_id, chosen=chosen)
+            await self.store.registered_chat.follow(ledger, stream_id, chosen=chosen)
 
     async def _on_set_visibility(self, msg: dict[str, Any]) -> dict[str, Any]:
         host, name = await self._authorize_seat_mutation(msg)
@@ -5428,11 +5427,11 @@ class Server:
             recorded = True
             generation = row.get("session_generation")
             if ledger is not None and ledger.available:
-                import thread_chat
                 # The first-message summary stands in until a chosen title replaces it. Its durable
                 # origin lands first, so a missed follow or a restart never promotes it.
                 try:
-                    await ledger.write(lambda conn: thread_chat.record_origin(conn, stream_id, generation, title))
+                    await ledger.write(
+                        lambda conn: self.store.registered_chat.record_origin(conn, stream_id, generation, title))
                 except Exception:  # noqa: BLE001 - without its origin the title waits for the agent; the card still lands
                     log.warning("first-message title origin failed stream=%s", stream_id, exc_info=True)
                     recorded = False
