@@ -585,10 +585,12 @@ def test_protected_home_is_outside_status_scope(tmp_path, monkeypatch):
         identity = await protected_home(h, tmp_path, monkeypatch)
         desk = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
         lead = h.peer(stream_id=SEAT_B, session_generation=h.gen[SEAT_B])
-        for caller in (OPERATOR, desk, lead):
+        for caller in (OPERATOR, desk):
             with pytest.raises(VerbError, match="thread_not_found"):
                 await rpc(h, "thread.status", caller, thread_id=identity)
-        with pytest.raises(VerbError, match="thread_not_found"):
+        with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
+            await rpc(h, "thread.status", lead, thread_id=identity)
+        with pytest.raises(VerbError, match="thread_ledger_unauthorized"):
             await rpc(h, "thread.update", lead, thread_id=identity, key="home",
                       changes=[{"kind": "progress", "outcome": "No"}])
 
@@ -612,3 +614,69 @@ async def test_merged_survivor_cannot_write_even_with_current_lead(tmp_path):
         with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
             await update(h, "merged", [{"kind": "progress", "outcome": "No"}])
         assert (await read(h))["current"]["progress"] is None
+
+
+@pytest.mark.asyncio
+async def test_unrelated_seat_receives_one_refusal_for_every_thread_state(tmp_path):
+    from test_thread_lead_moves import auth, seat
+
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        other = (await command(h, "open", caller=desk, title="Unrelated"))["thread_id"]
+        other_seat = await seat(h, "other-lead")
+        await command(h, "lead.set", other, stream=other_seat[0])
+        caller = auth(other_seat)
+
+        async def probe(identity):
+            with pytest.raises(ValueError) as read_error:
+                await command(h, "status", identity, caller=caller)
+            with pytest.raises(ValueError) as write_error:
+                await command(h, "update", identity, caller=caller, key="probe",
+                              changes=[{"kind": "progress", "outcome": "No"}])
+            return str(read_error.value), str(write_error.value)
+
+        live = await probe(h.thread)
+        absent = await probe("thr-" + "0" * 32)
+        await command(h, "park", h.thread)
+        parked = await probe(h.thread)
+        await command(h, "finish", h.thread)
+        closed = await probe(h.thread)
+        assert live == absent == parked == closed == ("thread_ledger_unauthorized",) * 2
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_exact_source_rechecks_full_authority_after_snapshot(tmp_path, monkeypatch):
+    from sessions import VerbError
+    from test_assistant_composite_addressing import _run
+    from test_thread_direct import prepare
+    from test_thread_record import APPEND, opened, enable, rpc
+    from thread_ledger import timeline_key
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        identity = await opened(h)
+        await enable(h)
+        await rpc(h, APPEND, thread_id=identity, request_id="source", input="Exact source text")
+        page = await rpc(h, "timeline", thread=identity, full=True)
+        row, = [item for item in page["entries"] if item["subject_id"] == "source"]
+        assert row["full_text"] is True
+        args = dict(thread=identity, full=True, limit=1, anchor_key=timeline_key(row))
+        assert (await rpc(h, "timeline", **args))["entries"][0]["text"] == "Exact source text"
+        original = h.store.read_feature
+        changed = False
+
+        async def revoke(fn, **kwargs):
+            nonlocal changed
+            result = await original(fn, **kwargs)
+            if not changed and isinstance(result, dict) and "entries" in result:
+                changed = True
+                ledger.public_append_standing_checker = lambda conn, key: key == identity
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.store, "read_feature", revoke)
+            with pytest.raises(VerbError, match="unauthorized|unavailable"):
+                await rpc(h, "timeline", **args)
+        assert changed
+
+    _run(tmp_path, journey, front_desk=True)

@@ -1605,14 +1605,9 @@ class ThreadLedger:
                     thread_status.confirm(conn, self, identity, role, actor, generation, auth, result)
                 await self.store.read_feature(confirm, slow=True)
             if action == "timeline" and "anchor_key" in args:
-                def confirm_anchor(conn):
-                    role, actor, generation = self._authorize(conn, action, auth)
-                    thread_status.authorize_read(conn, self, args["thread"], role, actor, generation, auth)
-                    happened, key, kind, stream = _after_key(args["anchor_key"])
-                    source = thread_status.resolve_source(conn, self, args["thread"], actor, (kind, stream, key))
-                    if source is None or source["happened_at"] != happened:
-                        raise ValueError("thread_ledger_source_unavailable")
-                await self.store.read_feature(confirm_anchor, slow=True)
+                # Re-run the same exact full read on a fresh snapshot. A still
+                # visible compact source does not retain full-body authority.
+                result = await self.store.read_feature(operation, slow=True)
             if action == "audit" and not args.get("outbox"):
                 unread = await asyncio.to_thread(unread_spec_changes, self.memory_root, result.pop("memory_cursor"))
                 result["commits_not_yet_read"] = unread

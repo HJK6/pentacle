@@ -1068,7 +1068,8 @@ Freshness contains `objective_present`, `last_visible_save_at`,
 `progress_at` and `operator_messages_since_save`. The count uses durable
 operator occurrence positions at save time and excludes physical mirrors
 and retries. If the filing or retention coverage is unproven, or count
-proof is lost, the count is null. A never-saved thread has no timestamps or
+proof is lost, the count is null. Freshness describes the read snapshot and may
+be a moment old while source text authority is rechecked. A never-saved thread has no timestamps or
 count. A lost current objective source gives null objective presence.
 Status reads do not wake a lead. Clients join lifecycle, lane, questions
 and verified review results from their existing authorized reads.

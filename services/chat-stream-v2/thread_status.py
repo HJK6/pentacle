@@ -114,30 +114,41 @@ def _validate(changes):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _require_current_lead(conn, identity, actor, generation):
+    # Check custody before exposing any target-specific errors. A different
+    # seat receives the same refusal for an absent, open or closed thread.
+    if (not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity)
+            or not thread_leads.seat_active(conn, actor, generation)):
+        raise ValueError(UNAUTHORIZED)
+    try:
+        if (thread_leads.current_lead(conn, identity) != {"stream_id": actor, "generation": generation}
+                or not thread_leads.lead_may_read(conn, actor, generation, identity)):
+            raise ValueError(UNAUTHORIZED)
+    except ValueError as exc:
+        raise ValueError(UNAUTHORIZED) from exc
+
+
 def authorize_read(conn, ledger, identity, role, actor, generation, auth):
     registry.require_enabled(conn)
+    if role == "operator":
+        thread_record.operator(ledger, auth)
+    elif role == "seat":
+        _require_current_lead(conn, identity, actor, generation)
+    elif role != "desk":
+        raise ValueError(UNAUTHORIZED)
     if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
         raise ValueError("thread_id_invalid")
     thread_home.require_ordinary(conn, identity)
     if thread_direct.audience(conn, identity) is not None:
         raise ValueError(UNAUTHORIZED)
-    current = registry._show(conn, ledger.composite_stream, identity)
-    if role == "operator":
-        thread_record.operator(ledger, auth)
-    elif role == "seat":
-        if (thread_leads.current_lead(conn, identity) != {"stream_id": actor, "generation": generation}
-                or not thread_leads.seat_active(conn, actor, generation)
-                or not thread_leads.lead_may_read(conn, actor, generation, identity)):
-            raise ValueError(UNAUTHORIZED)
-    elif role != "desk":
-        raise ValueError(UNAUTHORIZED)
-    return current
+    registry._show(conn, ledger.composite_stream, identity)
 
 
 def authorize_write(conn, ledger, identity, role, actor, generation):
     registry.require_enabled(conn)
     if role != "seat":
         raise ValueError(UNAUTHORIZED)
+    _require_current_lead(conn, identity, actor, generation)
     if organization.require_home_filing_scope(conn, ledger, identity, actor, generation, role=role) != [identity]:
         raise ValueError(UNAUTHORIZED)
 
