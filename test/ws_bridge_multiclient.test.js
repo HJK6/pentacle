@@ -144,6 +144,25 @@ test('closing one socket tears down only its ptys; the other stays live', async 
   await waitFor(() => ptyData(b, 0, 'STILL-B'), { label: 'B still echoes after A left' });
 });
 
+test('killing one connection\'s terminal leaves the same slot on the other live', async () => {
+  const { bridge, pty } = buildBridge();
+  const a = fakeSocket('a');
+  const b = fakeSocket('b');
+  bridge.addSocket(a);
+  bridge.addSocket(b);
+
+  await invoke(bridge, a, 1, 'pty:create', 0, 'sessA', 'local', 80, 24);
+  await invoke(bridge, b, 1, 'pty:create', 0, 'sessB', 'local', 80, 24);
+  const [procA, procB] = pty.procs;
+
+  assert.equal((await invoke(bridge, a, 2, 'pty:kill', 0)).ok, true);
+  assert.equal(procA.killed, true, 'A\'s terminal is killed');
+  assert.equal(procB.killed, false, 'B\'s terminal on the same slot is untouched');
+
+  await fire(bridge, b, 'pty:write', 0, 'STILL-B\r');
+  await waitFor(() => ptyData(b, 0, 'STILL-B'), { label: 'B still echoes after A killed its slot' });
+});
+
 test('a connection cannot exceed its per-connection terminal cap', async () => {
   const { bridge } = buildBridge({ maxPtysPerConnection: 2 });
   const a = fakeSocket('a');
