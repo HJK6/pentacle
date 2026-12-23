@@ -231,7 +231,7 @@ def test_range_fallback_is_sticky_and_other_ranges_still_load(monkeypatch, limit
     asyncio.run(run())
 
 
-def test_malformed_route_uses_legacy_short_circuit_and_same_sql_error(monkeypatch):
+def test_malformed_route_is_ignored_by_dispatch_projection(monkeypatch):
     import tell_proof
 
     async def run():
@@ -251,15 +251,12 @@ def test_malformed_route_uses_legacy_short_circuit_and_same_sql_error(monkeypatc
                 return await page(store, after_daemon_seq=hit)
             rows, sql = await traced(store, hit_only)
             assert rows[0]['raw']['input_provenance']['kind'] == 'operator'
-            assert counts(sql) == (1, 1)
+            assert counts(sql) == (0, 1)
+            missed = await miss_only()
             with monkeypatch.context() as patch:
                 patch.setattr(tell_proof.ProjectionReuse, 'enable_dispatch', lambda self: None)
                 assert await hit_only() == rows
-                with pytest.raises(sqlite3.OperationalError) as legacy:
-                    await miss_only()
-            with pytest.raises(sqlite3.OperationalError) as candidate:
-                await miss_only()
-            assert str(legacy.value) == str(candidate.value) == 'malformed JSON'
+                assert await miss_only() == missed
             assert await store.submit(lambda c: c.delivery_lookup.table.reuse is None and not c.in_transaction)
         finally:
             store.stop()

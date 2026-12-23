@@ -1778,14 +1778,20 @@ def direct_dispatch_user_proof(conn, route):
     try:
         payload = json.loads(route["route_json"] or "{}")
     except (TypeError, ValueError):
+        log.warning("Direct delivery malformed route row stream=%s dispatch=%s",
+                    route["stream_id"], route["dispatch_id"])
         return None
     if not isinstance(payload, dict):
+        log.warning("Direct delivery malformed route row stream=%s dispatch=%s",
+                    route["stream_id"], route["dispatch_id"])
         return None
     if payload.get("admission_mode") != "direct_primary" or payload.get("desk_dispatch"):
         return None
     dispatch, target, generation = route["dispatch_id"], route["route_target"], route["route_target_generation"]
     envelope = payload.get("direct_envelope")
     if not isinstance(envelope, dict):
+        log.warning("Direct delivery malformed envelope stream=%s dispatch=%s",
+                    route["stream_id"], route["dispatch_id"])
         return None
     wire = envelope.get("wire_body")
     if (not isinstance(wire, str) or not wire or envelope.get("dispatch_id") != dispatch
@@ -1800,6 +1806,8 @@ def direct_dispatch_user_proof(conn, route):
     if (not isinstance(scope, tuple) or len(scope) != 2
             or not isinstance(scope[0], str) or not scope[0]
             or not isinstance(scope[1], str) or scope[1] != generation):
+        log.warning("Direct delivery lifecycle unavailable stream=%s dispatch=%s",
+                    route["stream_id"], route["dispatch_id"])
         return None
     deliveries = [data["delivery"] for data, _ in send_proofs(conn, target, wire, scope=scope)]
     owned = [d for d in deliveries if d["_send_request_id"] == dispatch and d["text"] == wire
@@ -2119,8 +2127,8 @@ def _activity_summary_conn(conn, stream_id, *, strict):
                CASE WHEN wanted.value THEN r.dispatch_id END AS dispatch_id,
                CASE WHEN wanted.value THEN r.error_code END AS error_code,
                CASE WHEN wanted.value THEN r.route_json END AS route_json,
-               json_extract(NULLIF(r.route_json,''),'$.lane_id') AS lane_id,
-               CASE WHEN ? AND NOT wanted.value THEN NULLIF(r.route_json,'')->'$.desk_dispatch' END AS desk_dispatch
+               CASE WHEN json_valid(r.route_json) THEN json_extract(r.route_json,'$.lane_id') END AS lane_id,
+               CASE WHEN ? AND NOT wanted.value AND json_valid(r.route_json) THEN r.route_json->'$.desk_dispatch' END AS desk_dispatch
         FROM json_each(?) wanted CROSS JOIN v2_assistant_composite_routes r
         WHERE r.stream_id=? AND r.input_identity=wanted.key
         """, (strict, detail_keys, stream_id))}
@@ -2136,11 +2144,15 @@ def _activity_summary_conn(conn, stream_id, *, strict):
         ORDER BY reply_to_message_id, created_at, event_id
         """, (stream_id, visible_json)):
         publications.setdefault(row["reply_to_message_id"], []).append(row)
-    summary = summarize_activity({
-        identity: project_input(details[identity], publications.get(identity, ()), lanes.get(identity, ()),
-                                strict_publication=strict)
-        for identity in visible_ids
-    })
+    projected = {}
+    for identity in visible_ids:
+        try:
+            projected[identity] = project_input(
+                details[identity], publications.get(identity, ()), lanes.get(identity, ()),
+                strict_publication=strict)
+        except (AttributeError, TypeError, ValueError):
+            log.warning("Assistant activity row unavailable stream=%s input=%s", stream_id, identity)
+    summary = summarize_activity(projected)
     summary["has_more"] = len(candidates) > len(visible)
     for identity, route in offscreen.items():
         attached = offscreen_lanes.get(identity, {})

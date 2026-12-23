@@ -815,7 +815,9 @@ class AssistantComposite:
                      "WHERE stream_id=? AND route_target=? AND route_target_generation=? "
                      "AND routing_state='resolved' "
                      "AND delivery_state IN ('committed_pending','uncertain') "
-                     "AND json_extract(route_json,'$.admission_mode')='direct_primary'")
+                     "AND (CASE WHEN json_valid(route_json) THEN "
+                     "json_type(route_json) IS NOT 'object' OR "
+                     "json_extract(route_json,'$.admission_mode')='direct_primary' ELSE 1 END)")
             args = [self.config.stream_id, target, generation]
             if dispatch_ids is not None:
                 query += " AND dispatch_id IN (" + ",".join("?" for _ in dispatch_ids) + ")"
