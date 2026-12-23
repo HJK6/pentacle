@@ -4204,8 +4204,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
         """Run a materialized history callback with an optional monotonic deadline at dequeue."""
-        if host_transfer.actor_context.get() is not None:
-            return await self.submit(fn)
         if self._history_binding is None:
             task = asyncio.current_task()
             cancellations = task.cancelling() if task is not None else 0
@@ -4222,8 +4220,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return await self._read(self._history, fn, deadline=deadline)
 
     async def _read(self, reader, fn, *, deadline, fenced=False):
-        if not self._shareable or not fenced and host_transfer.actor_context.get() is not None:
+        if not self._shareable:
             return await self.submit(fn)
+        actor = None if fenced else host_transfer.actor_context.get()
+        if actor is not None:
+            operation = fn
+
+            # Captured at admission and checked in the read's own snapshot, as
+            # read_feature does: a retirement committed before it is refused.
+            @wraps(operation)
+            def fn(conn):
+                host_transfer.require_active(conn, *actor)
+                return operation(conn)
         name, quiet = store_call_diag.admit(fn)
         caller = store_call_diag.capture_caller(self._caller_store_classes)
         loop = asyncio.get_running_loop()
