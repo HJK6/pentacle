@@ -184,7 +184,7 @@ const chatWindow = createChatWindow({
     context(element, id) {
       const seat = threadSeat();
       const bound = seat && element === cards[seat].transcript && threadContext?.id && threadStream() === id;
-      return { home: element === assistantInner, hidden: !!bound && cards[seat].summaryView.tab !== 'thread',
+      return { home: element === assistantInner,
         thread: bound ? { id: threadContext.id, receipts: threadContext.receipts, summary: threadContext.summaryModel?.summary } : null };
     },
   },

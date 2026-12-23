@@ -1611,7 +1611,7 @@ test('Threads opens a chat pane, sends in its own scope and survives other menus
   assert.equal(menu.hidden, true);
   assert.equal(title.getAttribute('aria-expanded'), 'false');
   assert.equal(s.window.document.activeElement, title);
-  assert.ok(pane.querySelector('.threads-mark svg circle'));
+  assert.equal(pane.querySelector('.threads-mark svg path')?.getAttribute('d'), require('../pentacle-chat-core/src/services/threadMarks.ts').threadMarks(threadWire.list.threads.map(row => row.thread_id)).get(threadWire.show.thread_id));
   const input = draft(s, '.threads-detail', 'first\nsecond');
   input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', shiftKey:true, bubbles:true }));
   assert.equal(sent.length, 0);
@@ -1693,7 +1693,7 @@ test('New thread uses Chat picker, retries the same empty start and opens the ac
   assert.ok(!card.classList.contains('thread-card'));
   assert.match(card.querySelector('.thread-inner').textContent, /Transcript for fixture:a/);
   assert.ok(s.focused.at(-1).includes('fixture:a'));
-  assert.ok(card.querySelector('.next-chat-machine svg circle'));
+  assert.equal(card.querySelector('.next-chat-machine svg path')?.getAttribute('d'), require('../pentacle-chat-core/src/services/threadMarks.ts').threadMarks(threadWire.list.threads.map(row => row.thread_id)).get(threadWire.show.thread_id));
   card.querySelector('.next-chat-title').click();
   await eventually(() => s.$('.popover.chat-switch .next-chat-new'));
   s.$('.stage').click();
@@ -2350,7 +2350,7 @@ for (const native of [false, true]) {
       s.setShow(s.filed(5, 'lane-one', key)); await s.refresh();
       assert.equal(s.hue(), key);
       assert.equal(s.headerMark().style.getPropertyValue('--thread-lane-color'), hex);
-      for (const surface of s.window.document.querySelectorAll('.chat-card:not([hidden]) :is(.thread,.thread-summary-panel)')) {
+      for (const surface of s.window.document.querySelectorAll('.chat-card:not([hidden]) :is(.thread,.thread-status-panel)')) {
         assert.equal(surface.style.getPropertyValue('--thread-lane-color'), '');
         assert.equal(surface.closest('[data-hue]'), null, 'surface must not inherit a thread lane hue');
       }
@@ -2620,4 +2620,35 @@ test('QA history: Bart lane-name links follow current inventory without duplicat
   await flush();await flush();
   console.log('Current Alpha target after inventory replacement',links().map(a=>[a.textContent,a.dataset.laneId]));
   assert.deepEqual(links().map(a=>[a.textContent,a.dataset.laneId]),[['Alpha','lane-b']]);
+});
+
+test('registered thread Status chip opens the single side panel without replacing Chat or its draft', async t => {
+  const s = boundShell(t);
+  const stamp = '2026-12-23T07:00:00Z';
+  const source = { happened_at: stamp, subject_id: 'fixture-original', subject_kind: 'direct_message', subject_stream: binding.stream_id };
+  const objective = { sequence: 1, kind: 'objective', text: 'Verify the new screen', saved_at: stamp, source };
+  const check = { sequence: 2, kind: 'check', check_id: 'display', text: 'Display verified', state: 'met', saved_at: stamp, source };
+  s.window.cc.threadSummary = async (_ns, thread_id, request_id) => ({ type: 'thread_ledger.thread.status.ok', thread_id, request_id,
+    current: { objective, checks: [check], decisions: [], progress: null },
+    freshness: { objective_present: true, last_visible_save_at: stamp, progress_at: null, operator_messages_since_save: 0 },
+    events: [check, objective], next_before: null });
+  const show = s.window.cc.threadShow;
+  s.window.cc.threadShow = async (...args) => ({ ...await show(...args), waiting_for_operator: ['unmatched-question'] });
+  await flush(); s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  const card = await eventually(() => s.$('.chat-card:not([hidden]) .next-chat-machine[aria-label=Thread]')?.closest('.chat-card'));
+  const input = card.querySelector('[data-next-message]'); input.value = 'Draft stays'; input.dispatchEvent(new s.window.Event('input', { bubbles: true }));
+  const chip = card.querySelector('.thread-status-chip');
+  await eventually(() => !chip.querySelector('.thread-status-chip-attention').hidden);
+  chip.click(); await eventually(() => card.querySelector('.thread-status-content').textContent.includes('Verify the new screen'));
+  assert.equal(card.querySelectorAll('.thread-status-panel').length, 1);
+  assert.equal(card.querySelector('.thread-status-panel').hidden, false);
+  assert.equal(card.querySelector('.thread').hidden, false);
+  assert.equal(card.querySelector('.composer-host').hidden, false);
+  assert.equal(card.querySelector('[data-next-message]'), input);
+  assert.equal(card.querySelector('.thread-status-ask'), null);
+  assert.equal(card.querySelector('nav[aria-label="Thread views"]'), null);
+  assert.equal(chip.querySelector('.thread-status-ring-progress').style.display, '');
+  chip.click(); assert.equal(card.querySelector('.thread-status-panel').hidden, true);
+  assert.equal(input.value, 'Draft stays');
 });

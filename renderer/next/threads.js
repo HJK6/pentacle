@@ -1,7 +1,7 @@
 'use strict';
 
-const { mountChat } = require('./chat');
-const { mountThreadSummary } = require('./thread_summary_view');
+const { mountChat, threadMarkSvg } = require('./chat');
+const { mountThreadStatus } = require('./thread_summary_view');
 const { orderThreadsByRecent } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const createFrame = typeof module !== 'undefined' ? require('./chat_frame').mountChatFrame : window.mountChatFrame;
 const setLaneHue = typeof module !== 'undefined' ? require('./thread_filing').setLaneHue
@@ -30,17 +30,11 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
   const button = (cls, text, action) => {
     const n = el('button', cls, text); n.type = 'button'; n.addEventListener('click', action); return n;
   };
-  function mark(thread, browse = false) {
+  function mark(thread) {
     const wrap = el('span', 'threads-mark-wrap');
     const image = el('span', 'threads-mark');
-    if (browse && thread.mark && doc.createElementNS) {
-      const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      svg.setAttribute('viewBox', '0 0 16 16'); svg.setAttribute('width', '16'); svg.setAttribute('height', '16');
-      const path = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
-      path.setAttribute('d', thread.mark); path.setAttribute('fill', 'none');
-      path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '1.8');
-      path.setAttribute('stroke-linecap', 'round'); path.setAttribute('stroke-linejoin', 'round');
-      svg.append(path); image.append(svg);
+    if (thread.mark) {
+      image.append(threadMarkSvg(doc, thread.mark));
     } else if (icons?.threads) image.innerHTML = icons.threads;
     else image.textContent = '∿';
     wrap.append(image);
@@ -174,7 +168,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
     if (thread.preview) body.append(el('span', 'threads-preview', thread.preview));
     if (order === 'recent' && thread.lane) body.append(el('span', 'threads-lane-label', thread.lane));
     if (order === 'lane' && thread.waiting === true) body.append(el('span', 'threads-waiting-label', 'Needs you'));
-    row.append(mark(thread, true), body);
+    row.append(mark(thread), body);
     const age = timeLabel(thread);
     if (age) row.append(el('span', 'threads-time', age));
     host.append(row);
@@ -225,10 +219,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
     historyChat.ledger(thread, false);
     historyChat.setQuestions(questionController?.(), { threadId: thread.id, questions: thread.questions, verify: summaryActions.verifyQuestion });
     const compose = composerHost = frame.composerMount; compose.className += ' threads-compose';
-    summaryView = mountThreadSummary(root, { body: historyHost, composer: compose, ...summaryActions, onTab(tab, filter) {
-      if (tab === 'thread') historyChat?.resume();
-      summaryActions.onTab?.(tab, filter);
-    }, onOlder: () => onOlder(thread.id) });
+    summaryView = mountThreadStatus(root, { head: frame.head, body: historyHost, ...summaryActions, onOlder: () => onOlder(thread.id) });
     summaryView.update(thread);
     summaryView.setEnabled(!thread.historyRevoked);
     if (thread.historyRevoked) { compose.hidden = true; return; }
@@ -267,6 +258,7 @@ function mountThreads(root, { questionController, icons, switchFrom, onFullScree
       threads = Array.isArray(value) ? value.slice() : [];
       const current = threads.find(item => item.id === selected);
       if (current && historyHost) {
+        detailMark?.replaceChildren(...mark(current).childNodes);
         setLaneHue(detailMark, current.hue);
         if (detailTitle) detailTitle.textContent = current.title || '';
         if (detailSubtitle) {

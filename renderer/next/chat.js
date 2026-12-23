@@ -34,6 +34,16 @@ function meaningfulChatEntry(entry) {
   return entry.kind !== 'event' || entry.sourceMissing || (/[\p{L}\p{N}]/u.test(entry.text || '') && !/^activity$/i.test((entry.text || '').trim()));
 }
 
+function threadMarkSvg(doc, path) {
+  if (!path) return null;
+  const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16'); svg.setAttribute('width', '16'); svg.setAttribute('height', '16');
+  const shape = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
+  shape.setAttribute('d', path); shape.setAttribute('fill', 'none'); shape.setAttribute('stroke', 'currentColor');
+  shape.setAttribute('stroke-width', '1.8'); shape.setAttribute('stroke-linecap', 'round'); shape.setAttribute('stroke-linejoin', 'round');
+  svg.append(shape); return svg;
+}
+
 function threadChatEntryKey(entry) {
   return JSON.stringify(entry.chatIdentity ?? entry.identity);
 }
@@ -661,5 +671,5 @@ function createChatWindow({ source, actions, extras, env }) {
   return { paintTranscript, paintRows, showEarlier, attachTranscriptScroll, revealNativeSource, revealNativeMessage, updateNativeSummary, clearBoundMarkers() { boundMarkers.clear(); }, clearMarkers() { homeMarkers.clear(); boundMarkers.clear(); } };
 }
 
-module.exports = { createChatWindow, mountChat, chatFor, renderLedgerHistory, revealChatRow, withThreadSends, threadChatEntryKey,
+module.exports = { createChatWindow, mountChat, chatFor, renderLedgerHistory, revealChatRow, withThreadSends, threadChatEntryKey, threadMarkSvg,
   paneFor, selecting, atLatest, moveTo, transcriptRows, transcriptPlace, restoreTranscriptPlace };

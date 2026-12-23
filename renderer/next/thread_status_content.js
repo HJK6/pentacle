@@ -221,7 +221,7 @@ function renderThreadStatusContent(root, model, {
   else if (model.timelineStarted === false) root.append(node('p', 'thread-status-notice', 'History has not loaded'), button('thread-status-link', 'Retry thread history', onOlder));
 
   const f = state.freshness;
-  const updated = f?.last_visible_save_at ? `Updated ${statusDate(f.last_visible_save_at)}` : 'Update unknown';
+  const updated = f?.last_visible_save_at ? `Updated ${statusDate(f.last_visible_save_at)} · ${new Date(f.last_visible_save_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}` : 'Update unknown';
   const count = f?.operator_messages_since_save;
   const countText = Number.isInteger(count) && count >= 0
     ? `${count} ${count === 1 ? 'message' : 'messages'} since save` : 'Message count unknown';

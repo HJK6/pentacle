@@ -268,7 +268,7 @@ async function recordPanel(t, { store = storeFixture(), namespace = 'a'.repeat(6
   t.after(close);
   if (select) doc.querySelector('[aria-label="Open Existing"]').click();
   await flush();
-  const button = label => [...doc.querySelectorAll('button')].find(b => !b.hidden && (b.textContent === label || (label === 'Retry' && b.getAttribute('aria-label') === 'Retry sending')));
+  const button = label => [...doc.querySelectorAll('button')].find(b => !b.hidden && (b.textContent === label || b.getAttribute('aria-label') === label || (label === 'Retry' && b.getAttribute('aria-label') === 'Retry sending')));
   const input = doc.querySelector('[data-next-message]');
   return { doc, frames, close, button, input, connectionState, store,
     box: createThreadOutbox({ store, scope: namespace, clientId: 'web-profile' }),
@@ -540,7 +540,7 @@ test('Chat renders one inline send through early history, late receipt and Worki
 
 test('thread header uses the Threads icon and replies omit raw identities and quotes', async t => {
   const page = await recordPanel(t);
-  assert.ok(page.doc.querySelector('.card-head [data-test-thread]'));
+  assert.equal(page.doc.querySelector('.card-head .threads-mark path')?.getAttribute('d'), require('../pentacle-chat-core/src/services/threadMarks.ts').threadMarks(wire.list.threads.map(row => row.thread_id)).get(threadId));
   assert.doesNotMatch(page.doc.body.textContent, /localhost:seat-b|Reply to:/);
 });
 
@@ -2077,18 +2077,21 @@ test('selected detail reads supplemental status, revalidates the linked question
   const threadId = wire.show.thread_id, date = '2026-12-22T17:30:00Z';
   const source = { happened_at: date, subject_id: 'older-request', subject_kind: 'direct_message', subject_stream: 'example:chat' };
   const objective = { sequence: 1, kind: 'objective', text: 'Review the result', saved_at: date, source };
+  const absentSource = { ...source, subject_id: 'absent-request' };
+  const decision = { sequence: 2, kind: 'decision', choice: 'Other decision', active: true, saved_at: date, source: absentSource };
+  const exactRow = { ...source, entry_kind: 'direct_message', author: 'Operator', opening_words: 'Exact source body', detail: '', pointer: {}, source_missing: false, full_text: true, text: 'Exact source body' };
   let waiting = ['question-one'], returnNeighbor = false, denied = false, timelines = 0;
   const boundary = createThreadShellBoundary({ readScope: async () => ({ namespace, connectionGeneration: '1' }) });
   const cc = { async threadScopeGet() { return { namespace, connectionGeneration: '1' }; },
     async threadList() { return { ...wire.list, threads: wire.list.threads.map(row => ({ ...row, waiting: true })) }; },
     async threadShow() { return { ...wire.show, waiting_for_operator: waiting }; },
-    async threadTimeline() { timelines++; return wire.timeline; },
+    async threadTimeline(_scope, _id, after) { timelines++; return after ? timelinePage([exactRow]) : wire.timeline; },
     async threadSummary(scope, id, requestId) {
       assert.equal(scope, namespace); assert.equal(id, threadId);
       if (denied) throw Object.assign(new Error('Unavailable'), { code: 'thread_unavailable' });
       return { type: 'thread_ledger.thread.status.ok', thread_id: id, request_id: requestId,
-        current: { objective, checks: [], decisions: [], progress: null },
-        freshness: { objective_present: true, last_visible_save_at: date, progress_at: null, operator_messages_since_save: 3 }, events: [objective], next_before: null };
+        current: { objective, checks: [], decisions: [decision], progress: null },
+        freshness: { objective_present: true, last_visible_save_at: date, progress_at: null, operator_messages_since_save: 3 }, events: [decision, objective], next_before: null };
     },
     async promptList() { return { type: 'prompt.list.ok', questions: waiting.map(question_id => ({ question_id, notification_id: 'notification-' + question_id, state: 'open', envelope: { title: question_id } })) }; },
     async threadQuestion(scope, question_id, request_id) {
@@ -2097,27 +2100,31 @@ test('selected detail reads supplemental status, revalidates the linked question
     },
     async threadSource(scope, id, requestId, key) {
       sourceCalls.push({ scope, id, key });
-      const row = { ...source, subject_id: returnNeighbor ? 'neighbor' : source.subject_id, entry_kind: 'message', author: 'Operator', opening_words: '', detail: '', pointer: {}, source_missing: false, full_text: true, text: returnNeighbor ? 'Neighbor body' : 'Exact source body' };
+      const row = returnNeighbor ? { ...exactRow, subject_id: 'neighbor', text: 'Neighbor body' } : exactRow;
       return { type: 'thread_ledger.timeline.ok', request_id: requestId, entries: [row], next_key: [row.happened_at, row.subject_id, row.subject_kind, row.subject_stream] };
     },
   };
   const panel = await mountThreadPanel(dom.window.document.querySelector('#host'), { cc, boundary, env: dom.window, openStore: async () => store, onQuestion: id => opened.push(id) });
   t.after(() => { panel.destroy(); dom.window.close(); });
-  const doc = dom.window.document, button = label => [...doc.querySelectorAll('button')].find(b => b.textContent === label);
+  const doc = dom.window.document, button = label => [...doc.querySelectorAll('button')].find(b => b.textContent === label || b.getAttribute('aria-label') === label || b.querySelector('b')?.textContent === label);
+  dom.window.requestAnimationFrame = fn => { fn(); return 1; };
+  dom.window.HTMLElement.prototype.getBoundingClientRect = function () { return this.matches('.threads-history,[data-transcript-key]') ? { top: 0, bottom: 100, height: 100, width: 100 } : { top: 0, bottom: 0, height: 0, width: 0 }; };
+  const expand = sequence => doc.querySelector(`[data-summary-row="record:${sequence}"] .thread-status-event-copy`).click();
   doc.querySelector('.threads-row').click(); await flush(); await flush(); await flush();
   const draft = doc.querySelector('[data-next-message]'); draft.value = 'Keep my draft'; draft.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   button('Status').click(); await flush(); await flush();
-  const content = doc.querySelector('.thread-summary-content'); assert.match(content.textContent, /Review the result/); assert.match(content.textContent, /May be behind/);
+  const content = doc.querySelector('.thread-status-content'); assert.match(content.textContent, /Review the result/); assert.match(content.textContent, /May be behind/);
   button('question-one').click(); await flush(); await flush(); assert.deepEqual(opened, ['question-one']);
   waiting = ['question-two']; button('question-one').click(); await flush(); await flush(); assert.deepEqual(opened, ['question-one']);
   assert.equal(button('question-one'), undefined); assert.ok(button('question-two'));
-  button('Open source ↗').click(); await flush(); await flush(); assert.match(content.textContent, /Exact source body/);
+  expand(1); button('Show in thread').click(); await flush(); await flush();
+  assert.match(doc.querySelector('.thread-source-highlight').textContent, /Exact source body/);
   assert.equal(sourceCalls.length, 1); assert.equal(timelines, 2); assert.deepEqual(sourceCalls[0].key, [date, 'older-request', 'direct_message', 'example:chat']);
   button('‹ Back').click(); returnNeighbor = true;
-  button('Open source ↗').click(); await flush(); await flush(); assert.match(content.textContent, /Source unavailable/); assert.doesNotMatch(content.textContent, /Neighbor body/);
-  button('‹ Back').click(); button('Thread').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
+  expand(2); doc.querySelector('[data-summary-row="record:2"] .thread-status-link').click(); await flush(); await flush(); assert.match(doc.querySelector('.thread-status-panel').textContent, /Source unavailable/); assert.doesNotMatch(doc.body.textContent, /Neighbor body/);
+  button('Status').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
   denied = true; button('Status').click(); await flush(); await flush(); assert.match(content.textContent, /Status unavailable/);
-  button('Thread').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
+  button('Status').click(); assert.equal(doc.querySelector('[data-next-message]'), draft); assert.equal(draft.value, 'Keep my draft');
 });
 
 test('ledger conversation prepends an older photo page around a lead change without duplicating recent messages', async t => {
@@ -2475,7 +2482,7 @@ test('QA history: a new exact open question appears in mounted saved Chat on reg
   console.log('After new current thread question, regular poll', {listReads,statusReads,card:page.doc.querySelector('.chat-inline-questions .next-question-card')?.dataset.questionId,history:page.doc.querySelector('.threads-history')?.textContent?.slice(0,90)});
   const appearedOnPoll=page.doc.querySelector('.chat-inline-questions .next-question-card')?.dataset.questionId;
   page.button('Status').click();await flush();await flush();
-  page.button('Thread').click();await flush();
+  page.doc.querySelector('.thread-status-chip').click();await flush();
   const appearedAfterStatus=page.doc.querySelector('.chat-inline-questions .next-question-card')?.dataset.questionId;
   console.log('Explicit Status refresh as positive control',{appearedAfterStatus,listReads,statusReads});
   assert.equal(appearedAfterStatus,'q-new','fixture status reply and card match exactly');
@@ -2494,8 +2501,8 @@ test('QA history: finished read-only Chat hides meaningless Activity while retai
   const labels=[...history.querySelectorAll('[data-transcript-key]')].map(row=>row.textContent.trim());
   console.log('Finished read-only chat rows',labels);
   const activity=labels.some(s=>s==='Activity');
-  page.button('Event log').click();await flush();
-  const log=page.doc.querySelector('.thread-summary-content').textContent;
+  page.doc.querySelector('.thread-status-chip').click();await flush();
+  const log=page.doc.querySelector('.thread-status-content').textContent;
   assert.match(log,/Activity/);
   assert.equal(activity,false,'wordless placeholder belongs in Event log only');
 });

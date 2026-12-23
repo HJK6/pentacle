@@ -2,13 +2,13 @@
 const { threadRecordAppend, closedRevision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { createImageAttachments } = require('./image_attachments');
-const { acceptedDesign, reviewDesign, retainedScreens } = require('./thread_design');
+const { acceptedDesigns, reviewDesign, retainedScreens } = require('./thread_design');
 const { ledgerSourceId } = require('./thread_sources');
 const { createThreadSummarySession } = require('./thread_summary_session');
 const { decodeThreadSource, sourceKey } = require('../../pentacle-chat-core/src/services/threadSummary.ts');
 const { mountThreads } = require('./threads');
 const { createFixtureReadAdapter } = require('./thread_read_session');
-const { readTimelinePage } = require('./threads_read_model');
+const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMarks.ts');
 const { openThreadIndexedStore } = require('./thread_indexed_store');
 const { createThreadOutbox } = require('./thread_outbox');
 const { createThreadActions } = require('./thread_actions');
@@ -84,10 +84,11 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     const ids = (!overview || (overview.canonicalThreadId === state.selected && overview.mergedInto === null))
       && questionShow?.thread_id === state.selected && questionShow.canonical_thread_id === state.selected && questionShow.merged_into === null
       && Array.isArray(questionShow.waiting_for_operator) ? questionShow.waiting_for_operator : [];
-    const candidate = acceptedDesign(state.history, catalog);
-    return { generation: summaryGeneration, design: candidate && !hiddenDesigns.has(candidate.questionId) ? candidate : null, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
+    const designs = acceptedDesigns(state.history, catalog).filter(candidate => !hiddenDesigns.has(JSON.stringify([candidate.questionId, candidate.revisionId])));
+    const mark = overview?.mark ?? (state.selected && selectedAuthorized(state.selected) ? threadMarks([state.selected]).get(state.selected) : undefined);
+    return { generation: summaryGeneration, designs, mark, hue: state.context?.hue ?? overview?.hue, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
       timelineStarted: state.started, timelineLoading: state.loading, timelineError: !!state.error,
-      waiting: state.list.find(row => row.id === state.selected)?.waiting === true,
+      waiting: overview?.waiting === true || ids.length > 0,
       questions: questionRows.filter(row => ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1).map(row => ({ id: row.question_id, title: row.envelope?.title || row.title, notificationId: row.notification_id, revisionId: questionRevision(row) })),
       title: state.context?.title, lane: state.context?.lane, threadState: state.context?.threadState };
   }
@@ -181,12 +182,13 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   }
   const summaryActions = {
     verifyQuestion,
-    onTab(tab, decisions) {
-      actionEpoch++;
-      if (tab === 'thread') return;
-      if (tab === 'events' && decisions) void summarySession.load({ decisions: true }); else void summarySession.load();
+    onOpen(decisions) {
+      actionEpoch++; void summarySession.load();
+      if (decisions) void summarySession.load({ decisions: true });
       void refreshQuestions(true);
     },
+    onFilter(decisions) { actionEpoch++; void summarySession.load({ decisions }); },
+    onRetry: decisions => summarySession.load({ decisions }),
     onBack: () => { actionEpoch++; },
     onMore: decisions => summarySession.load({ decisions, more: true }),
     onOlder: () => session.loadOlder(),
@@ -203,6 +205,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       const id = boundary.current().threadId, ticket = ++actionEpoch;
       const valid = () => ticket === actionEpoch && selectedAuthorized(id);
       if (!valid()) return;
+      const designKey = JSON.stringify([target.questionId, target.revisionId]);
       const requestId = env.crypto.randomUUID();
       try {
         const reply = await cc.threadQuestion(namespace, target.questionId, requestId); await checkScope();
@@ -221,10 +224,10 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         }));
         await checkScope(); if (!valid()) return;
         control.showDesign({ title: review.title, screens: images }, async () => {
-          if (await checkTapAccess(id, valid)) { hiddenDesigns.add(target.questionId); control.back(); publishSummary(); }
-        }, target.questionId);
+          if (await checkTapAccess(id, valid)) { hiddenDesigns.add(designKey); control.back(); publishSummary(); }
+        }, designKey);
       } catch (_) {
-        if (await checkTapAccess(id, valid)) { hiddenDesigns.add(target.questionId); publishSummary(); }
+        if (await checkTapAccess(id, valid)) { hiddenDesigns.add(designKey); publishSummary(); }
       }
     },
     async onSource(source, control) {
@@ -243,10 +246,10 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         const exact = decodeThreadSource(reply, key, requestId);
         if (exact && valid()) {
           if (!native && await revealLedgerSource(source, valid) && await view.jumpSource?.(source, control, valid)) return;
-          if (valid()) control.showSource(readTimelinePage(reply).entries[0]);
+          if (valid()) control.showSource();
         }
-        else if (await checkTapAccess(id, valid)) control.showSource(null);
-      } catch (_) { if (await checkTapAccess(id, valid)) control.showSource(null); }
+        else if (await checkTapAccess(id, valid)) control.showSource();
+      } catch (_) { if (await checkTapAccess(id, valid)) control.showSource(); }
     },
   };
   let refreshTimer = null, refreshEpoch = 0;

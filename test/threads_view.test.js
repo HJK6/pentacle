@@ -91,15 +91,25 @@ test('By lane keeps equal labels separate by identity and keeps Recent independe
     ['Open Second thread, needs you', 'Open First thread', 'Open Unknown B', 'Open Unknown A']);
 });
 
-test('ordinary detail exposes the three tabs without remounting the conversation', t => {
-  const { root, view } = setup(t); view.update(fixtures);
+test('ordinary detail opens and closes Status without remounting the conversation', t => {
+  const { root, view } = setup(t); view.update([{ ...fixtures[0], waiting: true }, fixtures[1]]);
   view.open('one');
   const draft = find(root, n => n.tagName === 'TEXTAREA');
   draft.value = 'Keep this draft';
   assert.ok(text(root, 'First reply'));
-  text(root, 'Status').click();
+  const chip = root.querySelector('.thread-status-chip');
+  assert.equal(chip.querySelector('.thread-status-chip-attention').hidden, false);
+  assert.equal(root.querySelector('nav[aria-label="Thread views"]'), null);
+  assert.equal(root.querySelector('.threads-ask'), null);
+  chip.click();
   assert.ok(text(root, 'Event log'));
-  text(root, 'Thread').click();
+  assert.equal(chip.getAttribute('aria-pressed'), 'true');
+  assert.equal(root.querySelector('.thread-status-ask'), null);
+  assert.equal(root.querySelectorAll('.thread-status-panel').length, 1);
+  assert.equal(draft.closest('.composer-host').hidden, false);
+  chip.dispatchEvent(new root.ownerDocument.defaultView.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(chip.getAttribute('aria-pressed'), 'false');
+  assert.equal(root.ownerDocument.activeElement, chip);
   assert.equal(find(root, n => n.tagName === 'TEXTAREA'), draft);
   assert.equal(draft.value, 'Keep this draft');
 });
