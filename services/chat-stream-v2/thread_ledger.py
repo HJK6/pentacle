@@ -16,7 +16,7 @@ import store_host_transfer
 from store_routing import (
     _assistant_actor_conn, _classify_conn, _correct_classification_conn, _filing_status_conn,
     _reconcile_deferred_tag_filing_conn, _routing_iso_now, sync_pending_correction_conn,
-    initialize_about_links, correct_about, about_readback,
+    initialize_about_links, correct_about, about_readback, thread_route_id,
 )
 from store_work_index import effective_membership_ids_conn
 from thread_filing import (
@@ -382,12 +382,45 @@ def _read_full_text(conn, row, identity, public_operator):
     row["text"] = text if row["full_text"] else row["opening_words"]
 
 
+def _undelivered(conn, ledger, rows, auth):
+    """Operator messages for a lead that were refused before input. A refused reader or source has no marks."""
+    shown = {(row["subject_stream"], row["subject_id"]) for row in rows
+             if row["subject_kind"] == "operator_message" and row["subject_stream"].startswith("thread:")}
+    routes = {thread_route_id(key) for _, key in shown}
+    if not routes:
+        return set()
+    try:
+        thread_record.operator(ledger, auth)
+    except SOURCE_READ_ERRORS:
+        return set()
+    found, sources = set(), {}
+    for sent in conn.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE route_id IN ({','.join('?' * len(routes))})",
+                             tuple(routes)):
+        stream, subject = sent["stream_id"], (sent["stream_id"], sent["input_identity"])
+        if (subject not in shown or not (sent["actor_stream_id"] or "").startswith("operator:")
+                or json.loads(sent["route_json"] or "{}").get("admission_mode") != "thread_v1"
+                or thread_composite._response(sent)["state"] != "not_delivered"):
+            continue
+        if stream not in sources:
+            try:
+                thread_composite._sources(conn, ledger, stream.removeprefix("thread:"), history=True)
+                sources[stream] = True
+            except SOURCE_READ_ERRORS:
+                sources[stream] = False
+        if sources[stream]:
+            found.add(subject)
+    return found
+
+
 def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_operator=None, *, byte_budget=None):
     checked = set()
+    undelivered = _undelivered(conn, ledger, rows, auth) if full and role == "operator" else ()
     for index, row in enumerate(rows):
         if row["subject_stream"].startswith("thread:"):
             if row["subject_kind"] == "operator_message":
                 row["request_id"] = row["subject_id"]
+                if (row["subject_stream"], row["subject_id"]) in undelivered:
+                    row["delivery"] = "not_delivered"
             elif row["subject_kind"] == "publication":
                 ref = conn.execute("""SELECT reply_to_message_id,event_id FROM v2_assistant_composite_publications
                     WHERE stream_id=? AND publication_key=?""", (row["subject_stream"], row["subject_id"])).fetchone()

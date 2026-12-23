@@ -1029,6 +1029,9 @@ complete message. With `--json`, these entries keep `opening_words` and add
 `text` and `full_text`. If a record or archive is unavailable, `text` contains
 the opening words, `full_text` is false and the plain output marks that entry
 `[not read in full]`. The rest of the page and its cursor remain available.
+In a full read by an unscoped operator, on any of their clients, an operator's
+lead-bound message that was refused before input also carries `delivery: "not_delivered"`, including
+in a surviving thread after a merge. Every other row omits the field.
 Other entry kinds keep their normal format.
 
 The latest `lead_set`, `lead_cleared`, `parked` or `finished` event determines

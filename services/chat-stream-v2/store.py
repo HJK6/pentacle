@@ -1514,8 +1514,11 @@ def _bound_send_user_is_valid(conn, claim, binding):
     ))
 
 
-def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, allow_queued=True):
-    """Resolve the physical owner's USER in the supplied or current lifecycle."""
+def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, allow_queued=True, queue_echo=False):
+    """Resolve the physical owner's USER in the supplied or current lifecycle.
+
+    `queue_echo` asks only for this send's queue echo. The caller already holds the
+    send's own attempt, so how or when its receipt landed does not matter."""
     from tell_proof import send_proofs
 
     physical = _physical_send_rows(conn, target, source)
@@ -1531,6 +1534,8 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, all
         if (delivery["_send_request_id"], delivery["_send_receipt_id"]) != source:
             continue
         deliveries = [data["delivery"] for data in candidates]
+        if queue_echo:
+            return _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)
         occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
         if occurrence or not allow_queued or delivery.get("proof_event_id") is not None:
             return occurrence

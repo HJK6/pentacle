@@ -418,8 +418,8 @@ function renderAssistantTextParts(parts: WebTranscriptTextPart[], localFiles: Lo
 // operator's ask). Confirmed rows pass sendState undefined and render nothing.
 const ACTIONABLE_ASSISTANT_STATES = new Set(['waiting_for_operator', 'waiting_for_dependency', 'uncertain', 'failed', 'cancelled']);
 
-function renderUserSendStatus(sendState: PentacleSendState | 'sent' | 'approval-waiting', optimisticId?: string, streamId?: string, allowSendNow = false, allowDiscard = false): string {
-  const label = sendState === 'approval-waiting' ? 'Not delivered: approval prompt waiting' : sendState === 'indeterminate' ? 'sending…' : sendState === 'sent' ? 'Sent' : sendState === 'queued'
+function renderUserSendStatus(sendState: PentacleSendState | 'sent' | 'approval-waiting' | 'not-delivered', optimisticId?: string, streamId?: string, allowSendNow = false, allowDiscard = false): string {
+  const label = sendState === 'approval-waiting' ? 'Not delivered: approval prompt waiting' : sendState === 'not-delivered' ? 'Not delivered' : sendState === 'indeterminate' ? 'sending…' : sendState === 'sent' ? 'Sent' : sendState === 'queued'
     ? 'Queued'
     : sendState === 'sending'
       ? 'sending…'

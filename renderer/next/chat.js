@@ -101,7 +101,7 @@ function ledgerDetail(entries) {
     id: threadChatEntryKey(entry),
     timestamp: entry.happenedAt, timestampLabel: '',
     attachments: entry.attachments, voice: entry.voice, dashboardLink: entry.dashboardLink,
-    sendState: entry.sendState, receiptCaption: entry.receiptCaption, optimisticId: entry.optimisticId,
+    sendState: entry.sendState, receiptCaption: entry.delivery === 'not_delivered' ? 'not-delivered' : entry.receiptCaption, optimisticId: entry.optimisticId,
     label: '', text: entry.text, kind: entry.kind === 'input' ? 'USER' : entry.kind === 'event' ? 'SYSTEM' : 'ASSIST_TEXT',
     tone: entry.kind === 'input' ? 'user' : entry.kind === 'event' ? 'system' : 'assistant', isUser: entry.kind === 'input',
     displayRule: entry.kind === 'input' ? 'bubble:user' : entry.kind === 'event' ? 'activity:thread-event' : 'bubble:assistant',

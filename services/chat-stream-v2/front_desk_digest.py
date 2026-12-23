@@ -561,14 +561,27 @@ class FrontDeskDigest:
         dispatch_id = attempt.get('front_desk_dispatch_id')
         trigger = trigger_wire(attempt) if dispatch_id else None
         route = trigger and operator_dispatch(conn, target, trigger, generation)
-        trigger = trigger if route and route['dispatch_id'] == dispatch_id else None
         send_source = (attempt.get('send_request_id'), attempt.get('send_receipt_id'))
+        # A picture's trigger starts with its staged paths, so no route owns that wire.
+        # Its own physical send can still prove it.
+        materialized = trigger is not None and route is None and dispatch_id == send_source[0]
+        trigger = trigger if route and route['dispatch_id'] == dispatch_id else None
         send_digest = (provider_text_digest(wire) if all(send_source)
-                       and not attempt.get('front_desk_dispatch_id') else None)
+                       and (not dispatch_id or materialized) else None)
+        # A running turn echoes a queued input once. Only this send's own stamp proves it.
+        owns_queued = all(send_source) and (not dispatch_id or materialized
+                                            or trigger is not None and dispatch_id == send_source[0])
         matches = []
         for row in cursor:
             event = json.loads(row['event_json'])
             raw = event.get('raw') or {}
+            if owns_queued and event.get('kind') == 'USER' and raw.get('subtype') == 'queued-command':
+                occurrence = physical_send_user_occurrence(
+                    conn, target, send_source, wire, scope=(birth, generation), queue_echo=True,
+                )
+                if occurrence and row['event_id'] in occurrence.member_ids:
+                    return occurrence.anchor
+                continue
             native = (event.get('kind') == 'USER' or
                       (event.get('kind') == 'TELL' and isinstance(raw.get('peer_wire_text'), str)))
             if (not native or raw.get('is_sidechain')

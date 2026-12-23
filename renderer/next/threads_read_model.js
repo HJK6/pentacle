@@ -76,6 +76,7 @@ function presentTimelinePage(page, threadMedia = false) {
         kind: presentation === 'activity' ? 'event' : presentation,
         ...(threadMedia && presentation === 'input' && body.full && !body.sourceMissing && {
           ...(row.attachments && { attachments: row.attachments }), ...(row.voice && { voice: row.voice }),
+          ...(row.subject_kind === 'operator_message' && row.delivery === 'not_delivered' && { delivery: row.delivery }),
         }),
         ...(dashboardLink && { dashboardLink, attachments: Array.isArray(row.attachments)
           ? row.attachments.filter(item => item?.mime === 'image/png' && /^[0-9a-f]{64}$/.test(item.key)) : undefined }),
