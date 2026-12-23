@@ -3074,13 +3074,15 @@ const earlierRow = (message, text, dashboardLink, attachments) => ({ subject_kin
   subject_stream: 'fixture:assistant', subject_id: message, author: 'fixture:desk', happened_at: '2026-12-21T08:00:00Z',
   written_at: '2026-12-21T08:00:00Z', opening_words: text, pointer: { publication_key: message }, detail: '', source_missing: false,
   full_text: true, text, dashboard_link: dashboardLink, ...(attachments && { attachments }) });
-async function earlierHistoryDialog(t, rows, ready = async () => {}) {
+async function earlierHistoryDialog(t, rows, ready = async () => {}, items = []) {
   const stream = 'fixture:assistant', source = 'thr-earlier', message = rows[0].subject_id;
-  const anchor = [rows[0].happened_at, message, rows[0].subject_kind, rows[0].subject_stream];
+  const key = row => [row.happened_at, row.subject_id, row.subject_kind, row.subject_stream];
+  // The page opens at the linked row, and its next key is its last row's, as the core decoder requires.
+  const anchor = key(rows[0]), nextKey = key(rows.at(-1));
   const resolutions = [], fetches = [];
   let finish;
   const resolution = new Promise(resolve => { finish = resolve; });
-  const s = catalogLinkShell(t, { thread: window => {
+  const s = catalogLinkShell(t, { items, thread: window => {
     window.history.replaceState(null, '', `/next/?thread=${source}&message=${message}`);
     window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true, shared_home_history_v1: true };
     window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
@@ -3090,7 +3092,7 @@ async function earlierHistoryDialog(t, rows, ready = async () => {}) {
       async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: 1 }; },
       threadHomeResolve: (...args) => { resolutions.push(args); return resolution; },
       async threadHomeHistory() {
-        return { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream, source_thread_id: source, entries: rows, next_key: anchor };
+        return { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream, source_thread_id: source, entries: rows, next_key: nextKey };
       },
       async chatFetchBlob(key) { fetches.push(key); return { ok: true, content_b64: 'YWJj' }; },
     });
@@ -3126,18 +3128,18 @@ test('earlier-history links draw, change and leave with the catalog, and the ope
     earlierRow('earlier-shelf', 'Shelf b', { dashboard: 'fixture-adapter', target: { path: ['b'] } }),
   ], async s => {
     await s.publish([s.boards.adapter]);
-    // The board is already open, at home, before the dialog paints.
-    s.$('button[aria-label="Dashboards"]').click();
-    [...s.window.document.querySelectorAll('.dashboard-choice')].find(row => row.textContent === 'Fixture Adapter').click();
+    // The board is already open, at home, before the dialog paints: a link in the chat opened it.
+    s.links()[0].click();
     await eventually(() => s.mounts.length === 1);
-  });
+  }, [linkItem('chat-home', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' })]);
+  // The dialog paints oldest first, so the linked row (the page's newest) is last.
   const marks = () => [...dialog().querySelectorAll('[data-next-dashboard-link]')]
     .map(link => [link.dataset.nextDashboardLink, link.getAttribute('aria-pressed')]);
-  assert.equal(JSON.stringify(marks()), JSON.stringify([['adapter:fixture-adapter', 'true'], ['adapter:fixture-adapter/b', 'false']]),
+  assert.equal(JSON.stringify(marks()), JSON.stringify([['adapter:fixture-adapter/b', 'false'], ['adapter:fixture-adapter', 'true']]),
     'a newly painted link to the open target starts pressed; another target does not');
   await s.publish([{ ...s.boards.adapter, name: 'Fixture Renamed' }]);
   await eventually(() => /Fixture Renamed/.test(dialog().textContent));
-  assert.equal(JSON.stringify(marks()), JSON.stringify([['adapter:fixture-adapter', 'true'], ['adapter:fixture-adapter/b', 'false']]),
+  assert.equal(JSON.stringify(marks()), JSON.stringify([['adapter:fixture-adapter/b', 'false'], ['adapter:fixture-adapter', 'true']]),
     'a repaint after a catalog change keeps the marks');
   s.$('.hosted-dashboard [aria-label="Close dashboard"]').click();
   assert.equal(JSON.stringify(marks().map(([, pressed]) => pressed)), '["false","false"]', 'closing the board unpresses the open dialog');
