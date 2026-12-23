@@ -214,6 +214,7 @@ def test_no_lead_then_assigned_socket_reads_and_answers(tmp_path, monkeypatch):
                 await filing.tick()
                 history = await rpc(h, "timeline", thread=identity, full=True)
                 assert [e["text"] for e in history["entries"] if e.get("request_id") == "original"] == [message, text]
+                assert all(value is not None for entry in history["entries"] for value in entry.values())
                 assert not (await rpc(h, PENDING, thread_id=identity, request_id="list"))["pending"]
                 assert not h.tmux.inputs
                 await close(h, seat(h))
