@@ -407,11 +407,8 @@ def test_interrupt_key_by_provider(provider, key):
     import uiverbs
     tmux = KeyTmux()
 
-    class Store:
-        async def fetch_session(self, host, name):
-            return {'host': host, 'session_name': name, 'provider': provider, 'status': 'open'}
-
-    verbs = uiverbs.UIVerbs(Store(), SimpleNamespace(local_host='local', assert_local=lambda *a: None),
+    rows = {'local:seat': {'host': 'local', 'session_name': 'seat', 'provider': provider, 'status': 'open'}}
+    verbs = uiverbs.UIVerbs(None, SimpleNamespace(local_host='local', assert_local=lambda *a: None, get=rows.get),
                             SimpleNamespace(tmux=tmux))
     reply = asyncio.run(verbs._send_interrupt_locked({'request_id': 'r', 'host': 'local', 'session_name': 'seat'}))
     assert reply['interrupted'] is True

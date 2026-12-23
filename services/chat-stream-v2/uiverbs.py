@@ -263,8 +263,8 @@ class UIVerbs:
         if not (tmux and await tmux.has_session(name)):
             return {"type": "send.interrupt.ok", "request_id": rid, "host": host, "session_name": name,
                     "interrupted": False, "landed": False, "confirm": "pane_unavailable", "coalesced": False}
-        row = await self.store.fetch_session(host, name) or {}
         if getattr(self, "queued_send_now", None) is not None:
+            row = await self.store.fetch_session(host, name) or {}
             expected = str(msg.get("expected_session_generation") or "")
             if expected and expected != row.get("session_generation"):
                 raise VerbError("stale_session_generation", "Selected generation changed")
@@ -274,7 +274,8 @@ class UIVerbs:
         # mirror (lane 4); without it v2 reports the honest `interrupt_unconfirmed`
         # rather than claiming a confirmed landing. The Cursor REPL reads Escape
         # as the start of a paste; its interrupt key is Ctrl-C.
-        key = "C-c" if row.get("provider") == "cursor" else "Escape"
+        live = getattr(self.sessions, "get", lambda _sid: None)(f"{host}:{name}") or {}
+        key = "C-c" if live.get("provider") == "cursor" else "Escape"
         async with self._maintenance_guard(host,name):
             await tmux.run("send-keys", "-t", f"={name}:", key)
         return {"type": "send.interrupt.ok", "request_id": rid, "host": host, "session_name": name,
