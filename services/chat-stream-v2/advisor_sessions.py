@@ -340,11 +340,9 @@ class AdvisorSessions:
             self.failing.add((stage, rid))
             log.exception("advisor tick %s failed request=%s; serving the rest", stage, rid)
 
-    async def _serve(self, row, now):
+    async def _serve(self, row, now, history):
         """Start or skip one waiting request. True when it took a slot."""
         rid = row["ruling_request_id"]
-        history = await self.store.submit(lambda c: [dict(r) for r in c.execute(
-            "SELECT * FROM v2_advisor_sessions WHERE ruling_request_id=? ORDER BY attempt", (rid,))])
         failures = [r for r in history if r["failed"]]
         if any((r["end_reason"] or "").startswith(HARD_DENIAL) for r in failures):
             await self.failed_notice(row, "denied")
@@ -429,7 +427,9 @@ class AdvisorSessions:
                     if row["work_item"] and row["work_item"] in busy:
                         continue
                     try:
-                        started = await self._serve(row, now)
+                        history = await self.store.submit(lambda c: [dict(r) for r in c.execute(
+                            "SELECT * FROM v2_advisor_sessions WHERE ruling_request_id=? ORDER BY attempt", (rid,))])
+                        started = await self._serve(row, now, history)
                     except Exception:
                         self._isolated("serve", rid)
                         # The failed request may have reserved an attempt first. A store
