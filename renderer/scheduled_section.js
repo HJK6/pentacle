@@ -45,9 +45,6 @@ function lastRunText(rule) {
     return reason ? state + ': ' + reason : state;
   }
   if (rule.last_result === 'missed') return `missed: ${rule.last_result_reason || 'unknown'}`;
-  if (rule.last_result === 'fired' && rule.last_schedule_state === 'failed') {
-    return `failed: ${rule.last_schedule_reason || 'unknown'}`;
-  }
   if (rule.last_result === 'fired') return 'fired';
   return 'never run';
 }

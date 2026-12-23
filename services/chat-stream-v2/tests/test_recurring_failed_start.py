@@ -7,6 +7,7 @@ import json
 import pytest
 
 import launch
+import outcome_custody
 from outbound_notices import OutboundNoticeQueue
 from sessions import VerbError
 from store import Store
@@ -21,6 +22,7 @@ from test_window_schedule_contract import (
 from work_lane_link import link_specs
 
 CLOSED = "spawn_parent_closed"
+OWN = "the start's own key"
 
 
 class Died(BaseException):
@@ -30,9 +32,9 @@ class Died(BaseException):
 class StoredOutcome(FakeSpawn):
     """Settle like the spawn controller: store the outcome, then answer (or die before answering)."""
 
-    def __init__(self, store, state="failed", *, reason=f"{CLOSED}: not an open parent", host=None, key=None,
+    def __init__(self, store, state="failed", *, reason=f"{CLOSED}: not an open parent", host=None, key=OWN,
                  receipt=None, dies=False, **response):
-        super().__init__(response or {"type": "spawn.error", "error_code": CLOSED})
+        super().__init__(response or {"type": "spawn.error", "error_code": "TimeoutError"})
         self.store, self.state, self.reason, self.host, self.key = store, state, reason, host, key
         self.receipt, self.dies = receipt, dies
 
@@ -40,7 +42,7 @@ class StoredOutcome(FakeSpawn):
         reply = await super().spawn(msg, local_host)
         await self.store.set_spawn_outcome(
             self.host or msg["host"], "refused-child", self.state, request_id=msg["request_id"],
-            reason=self.reason, idempotency_key=self.key or msg["idempotency_key"], delivery_receipt=self.receipt)
+            reason=self.reason, idempotency_key=msg["idempotency_key"] if self.key is OWN else self.key, delivery_receipt=self.receipt)
         if self.dies:
             raise Died
         return reply
@@ -141,26 +143,35 @@ def test_refused_start_is_listed_with_its_reason_and_alerts_once(tmp_path) -> No
         store.stop()
 
 
-@pytest.mark.parametrize("response, state, receipt, expected", [
-    ({"type": "spawn.ok", "stream_id": "hosta:refused-child", "initial_prompt_delivery": {"state": "delivered"}},
-     "delivered", {"state": "delivered"}, "fired"),
-    ({"type": "spawn.error", "error_code": "tmux_timeout"}, "indeterminate", {"state": "delivered"}, "fired"),
-    ({"type": "spawn.error", "error_code": "tmux_timeout"}, "indeterminate", {"state": "unproven"}, "indeterminate"),
+@pytest.mark.parametrize("recovered", [False, True])
+@pytest.mark.parametrize("state, receipt, expected, reason", [
+    ("failed", None, "failed", CLOSED),
+    ("delivered", {"state": "delivered"}, "fired", None),
+    ("indeterminate", {"state": "delivered"}, "fired", None),
+    ("delivered", {"state": "not_requested"}, "indeterminate", None),  # the prompt is not proven
+    ("indeterminate", {"state": "unproven"}, "indeterminate", None),
+    ("failed", {"state": "delivered"}, "indeterminate", None),  # the evidence contradicts itself
 ])
-def test_delivered_and_uncertain_starts_keep_priority_and_do_not_alert(
-    tmp_path, response, state, receipt, expected,
+def test_live_and_recovery_read_the_same_evidence_the_same_way(
+    tmp_path, recovered, state, receipt, expected, reason,
 ) -> None:
+    """The reply is a transport error; only the stored outcome says what happened."""
     store, _sessions, _comms, _spawn, surface = harness(tmp_path)
-    surface.spawnctl = StoredOutcome(store, state, reason=None, receipt=receipt, **response)
+    surface.spawnctl = StoredOutcome(store, state, receipt=receipt, dies=recovered)
     try:
         _, sid = due_occurrence(surface, store)
-        if expected == "fired":
-            run(surface._fire_schedule(sid))
+        if recovered:
+            with pytest.raises(Died):
+                run(surface._fire_schedule(sid))
+            run(surface.recover())
+        elif expected == "fired":
+            assert run(surface._fire_schedule(sid))["type"] == "schedule.run.ok"
         else:
             assert fire(surface, sid) == expected
         rule = listed(surface)
-        assert (rule["last_schedule_state"], rule["last_schedule_reason"]) == (expected, None)
-        assert alerts(store) == []
+        assert (rule["last_schedule_state"], rule["last_schedule_reason"]) == (expected, reason)
+        assert rule["last_child_stream_id"] == ("hosta:refused-child" if expected == "fired" else None)
+        assert len(alerts(store)) == (expected == "failed")
     finally:
         store.stop()
 
@@ -197,9 +208,9 @@ def test_a_second_seat_under_the_key_keeps_the_start_uncertain(tmp_path) -> None
         store.stop()
 
 
-@pytest.mark.parametrize("elsewhere", [{"host": "hostb"}, {"key": "schedule:another:1"}])
+@pytest.mark.parametrize("elsewhere", [{"host": "hostb"}, {"key": "schedule:another:1"}, {"key": None}])
 @pytest.mark.parametrize("state, receipt", [("failed", None), ("delivered", {"state": "delivered"})])
-def test_another_hosts_or_keys_outcome_does_not_answer(tmp_path, elsewhere, state, receipt) -> None:
+def test_an_outcome_without_this_starts_host_and_key_does_not_answer(tmp_path, elsewhere, state, receipt) -> None:
     store, _sessions, _comms, _spawn, surface = harness(tmp_path)
     surface.spawnctl = StoredOutcome(store, state, receipt=receipt, dies=True, **elsewhere)
     try:
@@ -261,6 +272,98 @@ def test_settling_and_alerting_commit_together(tmp_path, monkeypatch, recovered)
         store, surface = restart(store, surface.spawnctl)
         run(surface.recover())
         assert listed(surface)["last_schedule_reason"] == CLOSED and len(alerts(store)) == 1
+    finally:
+        store.stop()
+
+
+@pytest.mark.parametrize("winner", ["recovery", "live"])
+def test_the_side_that_settles_second_writes_nothing(tmp_path, monkeypatch, winner) -> None:
+    store, _sessions, _comms, _spawn, surface = harness(tmp_path)
+
+    def rows(conn):
+        return {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")] for table in (
+            "v2_schedules", "v2_schedule_dispatches", "v2_operation_receipts", "v2_outbound_notices")}
+
+    async def journey(sid):
+        reached, resume = asyncio.Event(), asyncio.Event()
+
+        async def pause():
+            reached.set()
+            await resume.wait()
+
+        if winner == "recovery":
+            answer = surface.spawnctl.spawn
+
+            async def spawn(msg, local_host):
+                reply = await answer(msg, local_host)
+                await pause()
+                return reply
+            surface.spawnctl.spawn = spawn
+            late = asyncio.create_task(surface._fire_schedule(sid))
+            await reached.wait()
+            await surface.recover()
+        else:
+            # The live run stops before it settles; recovery stops after its scan.
+            live_reached, live_resume = asyncio.Event(), asyncio.Event()
+            answer, prove = surface.spawnctl.spawn, surface._prove_start
+
+            async def spawn(msg, local_host):
+                reply = await answer(msg, local_host)
+                live_reached.set()
+                await live_resume.wait()
+                return reply
+
+            async def recovering(*args):
+                await pause()
+                return await prove(*args)
+            surface.spawnctl.spawn = spawn
+            live = asyncio.create_task(surface._fire_schedule(sid))
+            await live_reached.wait()
+            monkeypatch.setattr(surface, "_prove_start", recovering)
+            late = asyncio.create_task(surface.recover())
+            await reached.wait()
+            monkeypatch.setattr(surface, "_prove_start", prove)
+            live_resume.set()
+            with pytest.raises(VerbError, match="dispatch failed"):
+                await live
+        settled = await store.submit(rows)
+        resume.set()
+        if winner == "recovery":
+            with pytest.raises(VerbError) as told:
+                await late
+            assert told.value.code == "failed" and told.value.extra["schedule"]["last_error_code"] == CLOSED
+        else:
+            await late
+        assert await store.submit(rows) == settled
+
+    surface.spawnctl = StoredOutcome(store)
+    try:
+        _, sid = due_occurrence(surface, store)
+        run(journey(sid))
+        assert listed(surface)["last_schedule_state"] == "failed" and len(alerts(store)) == 1
+    finally:
+        store.stop()
+
+
+@pytest.mark.parametrize("case", ["still_open", "name_reused", "unrecorded"])
+def test_the_alert_belongs_to_the_generation_that_made_the_rule(tmp_path, case) -> None:
+    store, sessions, _comms, _spawn, surface = harness(tmp_path)
+    surface.spawnctl = StoredOutcome(store)
+    try:
+        maker = run(store.open_session("hosta", "requester"))["session_generation"]
+        if case != "unrecorded":
+            sessions.rows["hosta:requester"]["session_generation"] = maker
+        _, sid = due_occurrence(surface, store)
+        if case == "name_reused":
+            run(store.mark_closed("hosta", "requester", closed_at="2026-10-20T00:00:00Z", pane_status="pane_dead"))
+            assert run(store.open_session("hosta", "requester"))["session_generation"] != maker
+        assert fire(surface, sid) == "failed"
+        [alert] = alerts(store)
+        meta = json.loads(alert["metadata"])
+        assert meta["original_generation"] == (None if case == "unrecorded" else maker)
+        # No desk is bound here, so None means that the alert waits for one.
+        assert run(store.submit(lambda conn: outcome_custody.destination(conn, meta))) == (
+            ("hosta:requester", maker) if case == "still_open" else None)
     finally:
         store.stop()
 

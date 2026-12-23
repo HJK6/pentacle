@@ -58,6 +58,7 @@ from _shared import report_review as review
 from _shared.notifications_store import NotificationResolutionInProgress
 import report_producer
 import thread_assets
+from attachment_locks import settle_future
 
 log = logging.getLogger("chat_streamd_v2.assets")
 
@@ -125,6 +126,14 @@ class Assets:
         if self._store is None:
             raise AssetStoreError("asset store not started")
         return await self._run(functools.partial(getattr(self._store, method), **kwargs))
+
+    async def _fenced_call(self, method: str, /, **kwargs: Any) -> Any:
+        """`_call` for a write under authority locks: a caller cancelled by a
+        disconnect keeps those locks until the write has ended."""
+        if self._store is None:
+            raise AssetStoreError("asset store not started")
+        return await settle_future(asyncio.get_running_loop().run_in_executor(
+            self._pool, functools.partial(getattr(self._store, method), **kwargs)))
 
     async def _await_ready(self) -> None:
         if not self._ready.is_set():
@@ -485,8 +494,8 @@ class Assets:
             failure = await self.notify.check_report_submit(msg, question, home_answer_actor=home_answer_actor)
             if failure:
                 return self._error(request_id, failure["error_code"], message=failure.get("message", ""))
-        result = await self._call("review_write", record=record, actor=actor, msg=msg, question=question,
-                                  home_answer_actor=home_answer_actor, desk=desk)
+        result = await self._fenced_call("review_write", record=record, actor=actor, msg=msg, question=question,
+                                         home_answer_actor=home_answer_actor, desk=desk)
         await self._broadcast_update(record)
         if verb == "asset.review.submit":
             pending_receipts[result["result"]["submit_id"]] = result

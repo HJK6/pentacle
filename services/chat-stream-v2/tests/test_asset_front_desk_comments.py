@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import threading
 
 import pytest
 
@@ -205,13 +206,12 @@ def test_a_write_paused_across_a_desk_change(tmp_path, monkeypatch, version, pau
                     return result
                 monkeypatch.setattr(assets, "_is_front_desk", checked)
             else:
-                original = assets._call
+                original = assets._fenced_call
 
                 async def call(method, /, **kwargs):
-                    if method == "review_write":
-                        await pause()
+                    await pause()
                     return await original(method, **kwargs)
-                monkeypatch.setattr(assets, "_call", call)
+                monkeypatch.setattr(assets, "_fenced_call", call)
             writing = asyncio.create_task(assets.asset(reply_to(h)))
             await asyncio.wait_for(entered.wait(), 5)
             moving = asyncio.create_task(h.move_to_b())
@@ -228,4 +228,37 @@ def test_a_write_paused_across_a_desk_change(tmp_path, monkeypatch, version, pau
                 assert reply["error_code"] == "asset_unauthorized" and written == []
             else:
                 assert reply["type"] == "asset.comment.add.ok" and written == [{"author": SEAT_A}]
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("message", [reply_to, resolve])
+def test_a_disconnect_during_the_write_keeps_the_desk_until_it_ends(tmp_path, monkeypatch, version, message):
+    """The server cancels the request when its client goes; the store transaction still runs."""
+    async def journey(h):
+        async with closed_report(h, tmp_path, version) as assets:
+            loop, entered, resume = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+            original = assets._store.review_write
+
+            def paused(*args, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                assert resume.wait(5)
+                return original(*args, **kwargs)
+            monkeypatch.setattr(assets._store, "review_write", paused)
+            writing = asyncio.create_task(assets.asset(message(h)))
+            await asyncio.wait_for(entered.wait(), 5)
+            writing.cancel()
+            moving = asyncio.create_task(h.move_to_b())
+            try:
+                await asyncio.wait({moving, writing}, timeout=0.2)
+                assert not moving.done() and not writing.done()
+            finally:
+                resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(writing, 5)
+            [audit] = await sql(assets, "SELECT details FROM desk_comment_audit")
+            assert json.loads(audit["details"])["actor"]["identity"] == SEAT_A
+            await asyncio.wait_for(moving, 5)
+            refused = await assets.asset(reply_to(h, comment_id="r2"))
+            assert refused["error_code"] == "asset_unauthorized"
     _run(tmp_path, journey, front_desk=True)

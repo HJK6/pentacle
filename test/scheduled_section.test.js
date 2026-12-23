@@ -242,17 +242,6 @@ test('stream client sends pause, resume and update with only the editable fields
   await update;
 });
 
-test('a failed start shows its reason unless a newer run was missed', () => {
-  const failed = { last_schedule_state: 'failed', last_schedule_reason: '<spawn_parent_closed>' };
-  const html = (overrides) => scheduledSectionHtml({
-    recurring: [projectRecurringRow(rule({ ...failed, ...overrides }))], schedules: [], nowMs: NOW,
-  });
-  const fired = html({ last_result: 'fired', last_result_reason: null });
-  assert.ok(fired.includes('Last: failed: &lt;spawn_parent_closed&gt;'));
-  assert.ok(!fired.includes('Last: fired'));
-  assert.ok(html({}).includes('Last: missed: late'));
-});
-
 test('enrolled review displays evidence instead of the dispatch label', () => {
   for (const state of ['scheduled', 'running', 'completed', 'failed']) {
     const row = projectRecurringRow(rule({last_result: 'fired', loop_run: {

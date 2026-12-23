@@ -468,13 +468,16 @@ reconnect and refetch.
 
 `v2_recurring_schedules` holds durable recurring rules (additive `CREATE TABLE IF NOT EXISTS`; a rollback to older code leaves it inert). `recurrence.py` is the pure next-occurrence math (`daily`, `weekdays`, `weekly`, an IANA zone, DST per the agent-orch README). `WindowSchedule` serves `schedule.recurring.create|list|get|update|pause|resume|run|delete`; admission mirrors `schedule.insert` and runs at create/update only. The `materialise_due_recurring()` pass runs inside `run_forever` before the one-shot due scan, and `recover()` applies the same evaluation to every due active rule. Missed (`late`, grace `RECURRING_LATE_FIRE_GRACE_S = 900`), overlap and unbound-parent policies are described under "Recurring" in the agent-orch README.
 
-A stored `failed` spawn outcome for the same host, request id and key settles its
-occurrence as `failed` with that reason, live or in recovery. It does not prove that
-nothing was admitted, so the dispatch claim stays spent; only a refusal with no stored
-outcome and no admitted name can release it. The settling transaction also queues one
-`delivery_outcome` notice, `schedule-failed:<schedule_id>`, for the rule's creator while
-that seat is open, else for the current front desk. An enrolled review raises its own
-check instead.
+Live settlement and recovery classify a start with the same evidence: the stored
+spawn outcome for its exact host, request id and key, when it names the only child
+admitted for that key. A delivery receipt settles the occurrence as `fired` even when
+the reply was an error. A stored failure settles it as `failed` with the stored reason.
+Anything else stays `indeterminate`. A failure never releases a dispatch claim. Both
+write by compare-and-set on the claim, so one of them settles it. The settling
+transaction also queues one `delivery_outcome` notice, `schedule-failed:<schedule_id>`,
+for the seat generation recorded when the rule was made, while that seat is open. When
+that is not proven the current front desk gets it. An occurrence of an enrolled review
+keeps an admitted failure `indeterminate`; the review raises its own check.
 
 The authenticated current primary front desk may also list, get, pause and delete
 rules whose creators are proved by the daemon's primary FD binding history,

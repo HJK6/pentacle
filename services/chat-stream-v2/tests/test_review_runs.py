@@ -159,7 +159,7 @@ def test_an_admitted_capacity_failure_is_not_retried_and_the_review_owns_its_ale
             await set_next_due(h, rid, moment + timedelta(minutes=90))
             h.surface.spawnctl = StoredOutcome(h.store, reason="commissioner_live_seat_limit: after admission",
                                                type="spawn.error", error_code="commissioner_live_seat_limit")
-            with pytest.raises(VerbError, match="dispatch failed"):
+            with pytest.raises(VerbError, match="dispatch indeterminate"):
                 await h.surface._fire_schedule(run["schedule"])
             for seconds in (0, 65, 70):
                 await h.surface.reconcile_reviews(moment + timedelta(seconds=seconds))
