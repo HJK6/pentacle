@@ -17,7 +17,7 @@ const { dashboardChoices } = require('./dashboard_choices');
 const { createHostedDashboards } = require('./hosted_dashboards');
 const hostedPanel = require('../dashboards/modeler-3d');
 const { initialDesignRoute, replaceDesignAddress } = require('./design_location');
-const { hydrateDesignPreviews, markDesignLinks } = require('./design_links');
+const { hydrateDesignPreviews, markDashboardLinks, markDesignLinks } = require('./design_links');
 const { createImageAttachments } = require('./image_attachments');
 const { parseDesignRoute } = require('../../lib/design_routes.cjs');
 const { mountComposer } = require('./composer');
@@ -44,7 +44,7 @@ const { createShellBridge } = require('./shell_bridge');
 const { promiseMarkers } = require('./promise_markers');
 const { createThreadPopover } = require('./thread_popover');
 const { decodeThreadTimelineKey, readAssistantHistoryPage } = require('./threads_read_model');
-const { createChatWindow, chatFor, renderLedgerHistory, paneFor, selecting, atLatest, moveTo, transcriptPlace, restoreTranscriptPlace } = require('./chat');
+const { createChatWindow, chatFor, renderLedgerHistory, setDashboardBoards, paneFor, selecting, atLatest, moveTo, transcriptPlace, restoreTranscriptPlace } = require('./chat');
 const { createChatHistory } = require('./chat_history');
 const { createAssistantThreadLabels, replyRoute, sameScope } = require('./assistant_thread_labels');
 const { registeredSendGuard } = require('./thread_chat');
@@ -213,6 +213,7 @@ const chatWindow = createChatWindow({
     assistantLabels: assistantLabels.labels,
     paintMedia(element) {
       markDesignLinks(element, designCard.hidden ? null : currentDesignPath);
+      markDashboardLinks(element, hostedMounted?.slot ?? null);
       pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
       hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
       imageAttachments.hydrate(element);
@@ -273,15 +274,22 @@ const hostedDashboards = createHostedDashboards({
     if (state.popover === 'dashboards') renderPopover();
     // A board no longer in the catalog closes; an outage keeps the cached entries.
     const open = catalogSlotId(state.layout.dash);
-    if (open && catalogSlot(hostedDashboards.find(open)) !== state.layout.dash) closeDashboard();
+    if (open && catalogSlot(hostedDashboards.find(open), catalogSlotTarget(state.layout.dash)) !== state.layout.dash) closeDashboard();
+    // Typed links to catalog boards become cards, or ordinary messages again, everywhere they are drawn.
+    if (setDashboardBoards(hostedDashboards.state?.entries)) render();
   },
 });
-const catalogSlot = entry => entry ? (entry.kind === 'web-adapter' ? 'adapter:' : 'hosted:') + entry.id : null;
-const catalogSlotId = slot => /^(?:hosted|adapter):/.test(slot || '') ? slot.slice(slot.indexOf(':') + 1) : null;
-function mountCatalogEntry(entry) {
+// A catalog slot is `hosted:<id>` or `adapter:<id>[/<segment>...]`: an adapter link's target rides in its slot,
+// so another target replaces what the card shows and only the link showing is pressed.
+const catalogSlot = (entry, target = []) => !entry || (target.length && entry.kind !== 'web-adapter') ? null
+  : (entry.kind === 'web-adapter' ? 'adapter:' : 'hosted:') + [entry.id, ...target].join('/');
+const catalogSlotId = slot => /^(?:hosted|adapter):/.test(slot || '') ? slot.slice(slot.indexOf(':') + 1).split('/')[0] : null;
+const catalogSlotTarget = slot => catalogSlotId(slot) ? slot.split('/').slice(1) : [];
+void hostedDashboards.read();
+function mountCatalogEntry(entry, target) {
   if (entry.kind === 'web-adapter') {
     const mounted = hostedDashboards.mountAdapter(entry.id, hostedBody,
-      { mode: 'interactive', width: hostedBody.clientWidth, onClose: closeDashboard, onFullScreen: toggleDashboardFullScreen });
+      { mode: 'interactive', width: hostedBody.clientWidth, target, onClose: closeDashboard, onFullScreen: toggleDashboardFullScreen });
     return () => { hostedDashboards.unmountAdapter(mounted); hostedBody.replaceChildren(); delete hostedBody.dataset.boardState; };
   }
   const refs = hostedPanel.mount(hostedBody, { hostedUrl: entry.url, name: entry.name });
@@ -360,8 +368,8 @@ function threadStream() {
 const seatElement = key => state.layout[key] === THREAD_PANE && !cards[key].id ? threadCard : cards[key].element;
 for (const event of ['focusin', 'pointerdown']) threadCard.addEventListener(event, () => usePane(threadSeat()));
 threadCard.addEventListener('click', event => {
-  const designLink = event.target.closest('[data-next-design-link]');
-  if (designLink && threadSeat()) { followDesignLink(threadSeat(), designLink.dataset.nextDesignLink); return; }
+  const dashboardLink = event.target.closest('[data-next-dashboard-link]');
+  if (dashboardLink && threadSeat()) { followDashboardLink(threadSeat(), dashboardLink.dataset.nextDashboardLink); return; }
   const button = event.target.closest(pictures.selector);
   if (button?.dataset.viewerSrc && threadSeat()) openPicture(threadCard, button, threadSeat());
 });
@@ -819,9 +827,9 @@ function attachTranscript(transcript, source) {
   if (historyButton && selecting(transcript)) document.getSelection().removeAllRanges();
   if (historyButton?.matches('.next-history-retry')) { historyReads.retry(transcript.dataset.streamId); render(); return; }
   if (historyButton) { void showEarlier(transcript); return; }
-  const designLink = event.target.closest('[data-next-design-link]');
-  if (designLink) {
-    followDesignLink(source, designLink.dataset.nextDesignLink);
+  const dashboardLink = event.target.closest('[data-next-dashboard-link]');
+  if (dashboardLink) {
+    followDashboardLink(source, dashboardLink.dataset.nextDashboardLink);
     return;
   }
   const thumbnail = event.target.closest(pictures.selector);
@@ -1045,14 +1053,15 @@ function syncLayout(admitted = null) {
   designCard.hidden = !visible.cards.includes('dash') || !state.layout.dash.startsWith('design:');
   const catalogId = visible.cards.includes('dash') ? catalogSlotId(state.layout.dash) : null;
   const catalogEntry = catalogId ? hostedDashboards.find(catalogId) : null;
-  const openSlot = catalogSlot(catalogEntry) === state.layout.dash ? state.layout.dash : null;
+  const catalogTarget = catalogSlotTarget(state.layout.dash);
+  const openSlot = catalogSlot(catalogEntry, catalogTarget) === state.layout.dash ? state.layout.dash : null;
   if ((hostedMounted?.slot ?? null) !== openSlot) {
     hostedMounted?.unmount();
     hostedMounted = null;
     if (openSlot) {
       hostedTitle.textContent = catalogEntry.name;
       hostedCard.hidden = false;
-      hostedMounted = { slot: openSlot, unmount: mountCatalogEntry(catalogEntry) };
+      hostedMounted = { slot: openSlot, unmount: mountCatalogEntry(catalogEntry, catalogTarget) };
     }
   }
   hostedCard.hidden = !hostedMounted;
@@ -1115,6 +1124,9 @@ function syncDesignLinkMarks() {
   markDesignLinks(assistantInner, path);
   markDesignLinks(threadCard, path);
   for (const card of Object.values(cards)) markDesignLinks(card.transcript, path);
+  for (const transcript of [assistantInner, threadCard, ...Object.values(cards).map(card => card.transcript)]) {
+    markDashboardLinks(transcript, hostedMounted?.slot ?? null);
+  }
 }
 
 // The viewer's target carries the review that owns what it shows; the address is the rest.
@@ -1137,6 +1149,15 @@ function openDesign(target = null, context = null) {
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'design:' + path, innerWidth);
   openDesignViewer(target, context);
+}
+
+// Every typed link's click: a Design path, or a catalog slot this page's catalog still opens.
+function followDashboardLink(source, slot) {
+  if (slot?.startsWith('design:')) { followDesignLink(source, slot.slice('design:'.length)); return; }
+  if (!slot || catalogSlot(hostedDashboards.find(catalogSlotId(slot)), catalogSlotTarget(slot)) !== slot) return;
+  closePopover();
+  state.layout = layout.follow(state.layout, source, slot, innerWidth);
+  syncLayout();
 }
 
 function followDesignLink(source, path) {
@@ -1278,7 +1299,7 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
       const message = entry.subjectKind === 'publication' ? `publication:${entry.subjectId}` : entry.subjectId;
       return entry.subjectStream !== streamId || !visible.has(message);
     });
-    const stamp = JSON.stringify(rows.map(row => row.identity));
+    const stamp = JSON.stringify([rows.map(row => row.identity), hostedDashboards.state?.entries]);
     if (stamp === rendered) return;
     rendered = stamp;
     renderLedgerHistory(transcript, rows.reverse());
@@ -1302,12 +1323,12 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
   }, { once: true });
   closeButton.onclick = reader.close;
   transcript.addEventListener('click', async event => {
-    const link = event.target.closest('[data-next-design-link]');
+    const link = event.target.closest('[data-next-dashboard-link]');
     if (!link) return;
     try {
       if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return;
       reader.close();
-      followDesignLink('assistant', link.dataset.nextDesignLink);
+      followDashboardLink('assistant', link.dataset.nextDashboardLink);
     } catch { reader.close(); }
   });
   async function load() {

@@ -968,6 +968,7 @@ async def run(args: argparse.Namespace) -> int:
             home_question_state=server._assistant_home_question_state,
             home_question_recover=server._recover_assistant_home_question,
             publication_attachments=server._assistant_publication_attachments,
+            dashboard_boards=server._dashboard_catalog_boards,
             voice_answers_validate=_validate_voice_answers,
             sessions=sessions,
         )
@@ -1197,6 +1198,7 @@ async def run(args: argparse.Namespace) -> int:
                     assistant_binding=assistant_composite.binding if assistant_composite.enabled else None,
                     chat_roots=_asset_chat_roots)
     server.handlers.update(assets.wire_handlers())
+    server.dashboard_catalog = assets.dashboard_boards
     # Report review cards: questions read report rows, and a report's publish and delete consult its card.
     notify.report_assets = assets
     assets.notify = notify

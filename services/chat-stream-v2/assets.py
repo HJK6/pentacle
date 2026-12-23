@@ -128,6 +128,22 @@ class Assets:
         if not self._ready.is_set():
             await asyncio.wait_for(self._ready.wait(), timeout=10.0)
 
+    async def dashboard_boards(self) -> list[dict] | None:
+        """The configured catalog's boards for dashboard link checks; None without exactly one valid catalog."""
+        try:
+            await self._await_ready()
+            records = await self._call("list_by_spec_id", spec_id=self._catalog_spec_id)
+        except (AssetStoreError, asyncio.TimeoutError, InvalidAsset, sqlite3.Error):
+            return None
+        catalogs = [record for record in records if record.get("asset_id") == "dashboard-catalog"
+                    and record.get("content_type") == "dashboard-catalog"]
+        if len(catalogs) != 1:
+            return None
+        try:
+            return json.loads(validate_asset_payload("dashboard-catalog", catalogs[0]["body"]))["boards"]
+        except (InvalidAsset, AssetValidationError, ValueError, TypeError):
+            return None
+
     def wire_handlers(self) -> dict[str, Callable[[dict[str, Any]], Awaitable[Any]]]:
         verbs = ("publish", "get", "list", "health", "delete", "read.set", "review.set",
                  "comment.add", "comment.edit", "comment.delete", "comment.resolve",

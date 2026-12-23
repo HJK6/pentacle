@@ -60,7 +60,7 @@ function createHostedDashboards({ specId, loader = catalogLoader.createLoader(),
     read,
     get state() { return specId ? { entries, failed } : null; },
     find: id => entries.find(entry => entry.id === id) || null,
-    // `ctx` is { mode, width, onClose, onFullScreen }; the board also gets its private API base.
+    // `ctx` is { mode, width, target, onClose, onFullScreen }; the board also gets its private API base.
     mountAdapter(id, container, ctx = {}) {
       const board = adapters.get(id);
       if (!board) return unavailable(container);

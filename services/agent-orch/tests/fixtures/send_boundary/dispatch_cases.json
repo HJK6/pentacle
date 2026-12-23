@@ -900,6 +900,17 @@
     "not_applicable": null
   },
   {
+    "command": "send-dashboard-link",
+    "argv": [
+      "send-dashboard-link",
+      "fixture-board",
+      "fixture-item"
+    ],
+    "handler": "agent_orch.cli.send_dashboard_link",
+    "network_entry": "assistant_once / upload_blob_once / send_image_once",
+    "not_applicable": null
+  },
+  {
     "command": "send-file",
     "argv": [
       "send-file",

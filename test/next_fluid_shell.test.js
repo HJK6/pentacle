@@ -2912,3 +2912,174 @@ for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed
   assert.equal(writes.length,1);
   assert.match(s.$('.assistant-thread-address').textContent,/unavailable|saved/i);
 });
+
+// Typed links to catalog boards. The catalog loader is replaced so no script loads; boards are made up.
+function catalogLinkShell(t, { items = [], thread = null } = {}) {
+  // Every shell in this file shares the page modules; each starts with no catalog boards.
+  entryRequire('./chat').setDashboardBoards([]);
+  const loaderModule = entryRequire('../dashboards/catalog_loader.js');
+  const real = loaderModule.createLoader;
+  const mounts = [], unmounts = [];
+  let answer = null, catalog = null;
+  const ready = () => ({ status: 'ready', catalog });
+  loaderModule.createLoader = () => ({
+    refresh: () => answer ? answer.promise : Promise.resolve(ready()),
+    merge: result => ({ errors: [], boards: (result.catalog?.boards || []).filter(board => board.kind === 'web-adapter').map(board => ({
+      ...board,
+      mount: (container, ctx) => { mounts.push([board.id, ctx]); container.textContent = board.id; container.dataset.boardState = 'ready'; return { id: board.id }; },
+      unmount: refs => unmounts.push(refs.id),
+    })) }),
+  });
+  t.after(() => { loaderModule.createLoader = real; });
+  const web = { script: 'web/fixture.js', sha256: 'c'.repeat(64) };
+  const boards = {
+    adapter: { id: 'fixture-adapter', name: 'Fixture Adapter', kind: 'web-adapter', web },
+    other: { id: 'fixture-other', name: 'Fixture Other', kind: 'web-adapter', web, actions: ['assetList'] },
+    household: { id: 'fixture-household', name: 'Fixture Household', kind: 'web-adapter', web, actions: ['household'] },
+  };
+  const hold = () => { let resolve; answer = { promise: new Promise(r => { resolve = r; }) }; answer.resolve = () => { const a = answer; answer = null; resolve(ready()); return a.promise; }; };
+  hold();
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    Object.assign(window.PentacleChatCore, require('../pentacle-chat-core/src/services/dashboardLinks.ts'));
+    window.__PENTACLE_CONFIG__ = { dashboards: { catalogSpecId: 'fixture__dashboard_catalog' } };
+    const detail = window.PentacleChatStore.selectSessionDetail;
+    window.PentacleChatStore.selectSessionDetail = id => id === 'fixture:assistant' ? { transcriptItems: items } : detail(id);
+    thread?.(window);
+  });
+  return { ...s, mounts, unmounts, boards,
+    async publish(next) { catalog = { boards: next }; if (answer) await answer.resolve(); else { s.$('button[aria-label="Dashboards"]').click(); await flush(); s.$('button[aria-label="Dashboards"]').click(); } for (let i = 0; i < 5; i++) await flush(); },
+    links: () => [...s.window.document.querySelectorAll('[data-pane=assistant] [data-next-dashboard-link]')],
+    pressed: () => [...s.window.document.querySelectorAll('[data-pane=assistant] [data-next-dashboard-link][aria-pressed=true]')].map(link => link.dataset.nextDashboardLink) };
+}
+
+const linkItem = (id, text, dashboardLink) => ({ id, messageId: id, kind: 'ASSIST', tone: 'assistant', label: '', text,
+  displayRule: 'bubble:assistant', eventCase: '', provider: '', source: '', timestamp: '2026-12-20T00:00:00Z', timestampLabel: '',
+  isUser: false, attachments: [], dashboardLink });
+
+test('catalog board links in the chat draw once the catalog arrives and follow, outline, close, replace and retarget', async t => {
+  const items = [
+    linkItem('l1', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' }),
+    linkItem('l2', 'Shelf a', { dashboard: 'fixture-adapter', target: { path: ['a'] }, title: 'Shelf a' }),
+    linkItem('l3', 'Shelf b', { dashboard: 'fixture-adapter', target: { path: ['b', 'c'] } }),
+    linkItem('l4', 'Dashboard: fixture-other', { dashboard: 'fixture-other' }),
+    linkItem('l5', 'Not openable here', { dashboard: 'fixture-household' }),
+  ];
+  const s = catalogLinkShell(t, { items });
+  await flush();
+  assert.equal(s.links().length, 0, 'no card before the catalog arrives');
+  assert.match(s.$('[data-pane=assistant]').textContent, /Dashboard: fixture-adapter/);
+  await s.publish([s.boards.adapter, s.boards.other, s.boards.household]);
+  assert.deepEqual(s.links().map(link => link.dataset.nextDashboardLink),
+    ['adapter:fixture-adapter', 'adapter:fixture-adapter/a', 'adapter:fixture-adapter/b/c', 'adapter:fixture-other']);
+  const [home, shelfA, shelfB, other] = s.links();
+  shelfA.click();
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.equal(JSON.stringify(s.mounts.map(([id, ctx]) => [id, ctx.target, ctx.mode])), JSON.stringify([['fixture-adapter', ['a'], 'interactive']]));
+  assert.deepEqual(s.pressed(), ['adapter:fixture-adapter/a']);
+  s.links()[2].click();
+  assert.equal(JSON.stringify([s.mounts.at(-1)[0], s.mounts.at(-1)[1].target]), JSON.stringify(['fixture-adapter', ['b', 'c']]));
+  assert.deepEqual(s.unmounts, ['fixture-adapter']);
+  assert.deepEqual(s.pressed(), ['adapter:fixture-adapter/b/c']);
+  s.links()[0].click();
+  assert.equal(JSON.stringify(s.mounts.at(-1)[1].target), '[]', 'a link with no target opens the board at home');
+  assert.deepEqual(s.pressed(), ['adapter:fixture-adapter']);
+  s.links()[3].click();
+  assert.equal(s.mounts.at(-1)[0], 'fixture-other', 'another dashboard replaces what the card shows');
+  assert.deepEqual(s.pressed(), ['adapter:fixture-other']);
+  s.links()[3].click();
+  assert.equal(s.$('.hosted-dashboard').hidden, true, 'a second click closes it');
+  assert.deepEqual(s.pressed(), []);
+  assert.equal(s.mounts.length, 4);
+  assert.ok(home && shelfB && other);
+  s.links()[1].click();
+  await s.publish([s.boards.other]);
+  assert.deepEqual(s.links().map(link => link.dataset.nextDashboardLink), ['adapter:fixture-other'],
+    'a board that leaves the catalog turns back into ordinary messages');
+  assert.equal(s.$('.hosted-dashboard').hidden, true, 'and its open card closes');
+  assert.match(s.$('[data-pane=assistant]').textContent, /Shelf a/);
+});
+
+test('at phone width a catalog link opens its board full screen and closing returns to the chat', async t => {
+  const s = catalogLinkShell(t, { items: [linkItem('l1', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' })] });
+  s.window.innerWidth = 390;
+  s.window.dispatchEvent(new s.window.Event('resize'));
+  await s.publish([s.boards.adapter]);
+  s.links()[0].click();
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.equal(s.$('[data-pane=assistant]').closest('[hidden]') !== null || s.$('.assistant')?.hidden !== false, true);
+  s.$('.hosted-dashboard [aria-label="Close dashboard"]').click();
+  assert.equal(s.$('.hosted-dashboard').hidden, true);
+  assert.equal(s.links().length, 1);
+});
+
+test('a catalog board link in a thread card draws once the catalog arrives and opens the board with its target', async t => {
+  const wire = threadWire, id = wire.show.thread_id;
+  const row = { ...wire.timeline.entries[0], text: 'Shelf a', opening_words: 'Shelf a',
+    dashboard_link: { dashboard: 'fixture-adapter', target: { path: ['a'] }, title: 'Shelf a' } };
+  const s = catalogLinkShell(t, { thread: window => {
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    window.history.replaceState(null, '', '/next/?thread=' + id);
+    window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true };
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: '1' }; },
+      async threadHomeResolve() { throw new Error('thread_not_found'); },
+      async threadList(scope, view) { return { ...wire.list, view, threads: [] }; },
+      async threadShow() { return { ...wire.show, state: 'finished' }; },
+      async threadTimeline(_scope, _id, after) {
+        const rows = after ? [] : [row], last = rows.at(-1);
+        return { ...wire.timeline, entries: rows, next_key: last ? [last.happened_at, last.subject_id, last.subject_kind, last.subject_stream] : null };
+      },
+    });
+  } });
+  await eventually(() => s.$('.thread-card .slot-chat-assistant-card'));
+  assert.equal(s.$('.thread-card [data-next-dashboard-link]'), null, 'an ordinary message before the catalog arrives');
+  assert.match(s.$('.thread-card').textContent, /Shelf a/);
+  await s.publish([s.boards.adapter]);
+  const link = await eventually(() => s.$('.thread-card [data-next-dashboard-link]'));
+  assert.equal(link.dataset.nextDashboardLink, 'adapter:fixture-adapter/a');
+  link.click();
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.equal(JSON.stringify(s.mounts.map(([board, ctx]) => [board, ctx.target])), JSON.stringify([['fixture-adapter', ['a']]]));
+  assert.equal(s.$('.thread-card [data-next-dashboard-link]').getAttribute('aria-pressed'), 'true');
+});
+
+test('a catalog board link in the earlier-history dialog opens the board and closes the dialog', async t => {
+  const stream = 'fixture:assistant', source = 'thr-earlier', message = 'earlier-link';
+  const row = { subject_kind: 'publication', entry_kind: 'publication', subject_stream: stream, subject_id: message,
+    author: 'fixture:desk', happened_at: '2026-12-21T08:00:00Z', written_at: '2026-12-21T08:00:00Z',
+    opening_words: 'Dashboard: fixture-adapter', pointer: { publication_key: message }, detail: '', source_missing: false,
+    full_text: true, text: 'Dashboard: fixture-adapter', dashboard_link: { dashboard: 'fixture-adapter', target: { path: ['b'] } } };
+  const anchor = [row.happened_at, message, row.subject_kind, row.subject_stream];
+  const calls = [], resolutions = [];
+  let finish;
+  const resolution = new Promise(resolve => { finish = resolve; });
+  const s = catalogLinkShell(t, { thread: window => {
+    window.history.replaceState(null, '', `/next/?thread=${source}&message=${message}`);
+    window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true, shared_home_history_v1: true };
+    window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event('close')); };
+    Object.assign(window.cc, {
+      async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: 1 }; },
+      threadHomeResolve: (...args) => { resolutions.push(args); return resolution; },
+      async threadHomeHistory(...args) {
+        calls.push(args);
+        return { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream, source_thread_id: source, entries: [row], next_key: anchor };
+      },
+    });
+  } });
+  await s.publish([s.boards.adapter]);
+  for (let turn = 0; turn < 20 && resolutions.length === 0; turn++) await flush();
+  const scroll = reader(s, s.$('[data-pane=assistant] .thread'));
+  scroll(1600);
+  scroll(240);
+  finish({ type: 'thread_ledger.assistant.home.resolve.ok', stream_id: stream, source_thread_id: source,
+    message_id: message, earlier_history: true, ledger_anchor: anchor });
+  const link = await eventually(() => s.$('.assistant-earlier-history [data-next-dashboard-link]'));
+  assert.equal(link.dataset.nextDashboardLink, 'adapter:fixture-adapter/b');
+  link.click();
+  await eventually(() => s.mounts.length === 1);
+  assert.equal(JSON.stringify(s.mounts[0][1].target), JSON.stringify(['b']));
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  assert.equal(s.$('.assistant-earlier-history'), null, 'the dialog closes');
+});

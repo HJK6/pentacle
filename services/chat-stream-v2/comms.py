@@ -87,7 +87,7 @@ log = logging.getLogger("chat_streamd_v2.comms")
 ROUTE_MAX_DEPTH = 8
 
 from chat_attachment_types import ATTACHMENT_MAX_BYTES
-from design_links import PNG_SIGNATURE, require_design_png
+from design_links import is_design, require_link_content, require_link_png_bytes
 ATTACHMENT_ROOT = Path.home() / ".local/share/pentacle-stream/attachments"
 SUPPORTED_ATTACHMENT_MIME = {"image/jpeg": "jpg", "image/png": "png"}
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -3227,13 +3227,15 @@ class Comms:
         The caller (server handler) resolves ``stream_id`` from the verified seat
         token, so a seat can only ever attach to its own conversation.
         """
+        # A link to a catalog board may be text alone; any upload keeps the ordinary checks.
+        bare_link = dashboard_link is not None and not is_design(dashboard_link) and not raw_attachments
         try:
-            attachments = validate_send_attachments(raw_attachments)
+            attachments = [] if bare_link else validate_send_attachments(raw_attachments)
         except AttachmentValidationError as exc:
             raise VerbError("attachment_invalid", str(exc)) from exc
 
         if dashboard_link is not None:
-            require_design_png(attachments)
+            require_link_content(dashboard_link, caption or "", attachments)
 
         # Prove every referenced blob is actually present and within the limit;
         # a path or a dangling ref is never treated as a delivered image.
@@ -3250,13 +3252,13 @@ class Comms:
                 raise VerbError("attachment_invalid", str(exc)) from exc
             except Exception as exc:  # noqa: BLE001 - stable public error surface
                 raise VerbError("attachment_fetch_failed", str(exc)) from exc
-            if dashboard_link is not None and not data.startswith(PNG_SIGNATURE):
-                raise VerbError("dashboard_link_png_required", "A Design link requires one recorded PNG")
+            if dashboard_link is not None:
+                require_link_png_bytes(dashboard_link, data)
 
         host, name = self.sessions.split(stream_id)
         row = self.sessions.get(stream_id) or await self.store.fetch_session(host, name) or {}
         caption = (caption or "").strip()
-        content_kind = "image_and_text" if caption else "attachment_only"
+        content_kind = ("image_and_text" if caption else "attachment_only") if attachments else "text"
         event = {
             "stream_id": stream_id,
             "host": host,

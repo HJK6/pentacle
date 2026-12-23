@@ -314,6 +314,7 @@ const FIXTURE_BOARD = `(window.DASHBOARDS = window.DASHBOARDS || []).push({ id: 
   mount(container, ctx) {
     const node = container.ownerDocument.createElement('p');
     node.dataset.fixtureBoard = ''; node.dataset.apiBase = ctx.apiBase; node.textContent = 'loading';
+    node.dataset.mode = ctx.mode; node.dataset.target = JSON.stringify(ctx.target || []);
     container.append(node);
     fetch(ctx.apiBase + 'ping').then(r => r.text()).then(text => { node.textContent = text; }, () => { node.textContent = 'failed'; });
     return { node };

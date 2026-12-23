@@ -59,6 +59,12 @@ except ImportError:  # pragma: no cover
 
 from _shared import operator_auth
 from _shared.asset_schema import hosted_dashboard_policy
+
+
+def hosted_dashboard_frame_policy():
+    """The policy clients read, plus `dashboardEmbed`: this release's Web serves /next/embed/dashboard/<id>."""
+    policy = hosted_dashboard_policy()
+    return None if policy is None else {**policy, "dashboardEmbed": True}
 from _shared.report_payload_v1 import is_advisor_rule_report
 from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
 from send_timing import send_counter
@@ -79,7 +85,7 @@ from seat_token_telemetry import (
     TOKEN_REASON_WRONG_SEAT,
 )
 from sessions import VerbError, _finish_despite_cancel, public_report, public_session_usage, with_bootstrap_state
-from design_links import validate_design_link
+from design_links import validate_dashboard_link
 from store import FeatureReadTimeout, SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
 from daemon_identity import (
     MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION,
@@ -4280,7 +4286,7 @@ class Server:
         if not snapshot_requested:
             frames = [{
                 "type": "ready", "snapshot": False, "events_mode": events_mode,
-                "hostedDashboardPolicy": hosted_dashboard_policy(),
+                "hostedDashboardPolicy": hosted_dashboard_frame_policy(),
             }]
             if self._any_composite_enabled():
                 frames[0]["capabilities"] = {"assistant_composite_v1": True}
@@ -4414,7 +4420,7 @@ class Server:
             # on a busy advisory reader the next frame is sent even if unchanged.
             try: snapshot["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
             except StoreReadBusy: self.work_lanes.force_emit()
-        hello["hostedDashboardPolicy"] = hosted_dashboard_policy()
+        hello["hostedDashboardPolicy"] = hosted_dashboard_frame_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
         frames: list[dict[str, Any]] = [hello, snapshot]
         if "hosts.stats" not in exclude_event_types:
@@ -5502,6 +5508,11 @@ class Server:
                 raise VerbError("attachment_fetch_failed", str(exc)) from exc
         return attachments
 
+    async def _dashboard_catalog_boards(self):
+        """The live catalog's boards for dashboard link checks, or None when no catalog is configured."""
+        read = getattr(self, "dashboard_catalog", None)
+        return await read() if read is not None else None
+
     async def _assistant_publication_attachments(self, attachment_ids, route):
         """Use the existing authenticated, content-addressed blob boundary."""
         blob_store = getattr(self.comms, "blob_store", None)
@@ -6289,7 +6300,8 @@ class Server:
         request_id = str(msg.get("request_id") or "").strip()
         if not request_id:
             raise VerbError("bad_request", "request_id is required")
-        dashboard_link = validate_design_link(msg["dashboard_link"]) if "dashboard_link" in msg else None
+        dashboard_link = (await validate_dashboard_link(msg["dashboard_link"], self._dashboard_catalog_boards)
+                          if "dashboard_link" in msg else None)
         return await self.comms.post_self_image(
             stream_id=stream_id,
             raw_attachments=msg.get("attachments"),
