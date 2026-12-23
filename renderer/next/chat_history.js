@@ -5,6 +5,8 @@ const { PENTACLE_PER_STREAM_MAX_EVENTS } = require('../../pentacle-chat-core/src
 
 const FIRST_ROWS = 120;
 const PAGE_ROWS = 48;
+// An origin refresh walks every retained row, so a burst of changes shares one.
+const ORIGIN_REFRESH_MS = 5000;
 
 // A preview-only fallback row or an answered question is not conversation history.
 function hasRows(detail, selectAll) {
@@ -29,6 +31,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   const state = { connected: false, eventsLoadedFor: new Set(), historyLoads: {}, historyPaging: {} };
   let focused = [];
   let originStream = null, originGeneration = null, originEpoch = 0, refreshNeeded = false, originJob = null;
+  let originStartedAt = -Infinity, originWaiting = false;
   function primaryCurrent() {
     const session = primary();
     return state.connected && session?.stream_id && focused.includes(session.stream_id) ? session : null;
@@ -61,7 +64,14 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer, pr
   }
   const retainedEvents = id => store.getState?.()?.eventBucketsByStream?.[id]?.events || [];
   function runOriginRefresh() {
-    if (originJob || !refreshNeeded || !originStream) return;
+    if (originJob || originWaiting || !refreshNeeded || !originStream) return;
+    const wait = originStartedAt + ORIGIN_REFRESH_MS - Date.now();
+    if (wait > 0) {
+      originWaiting = true;
+      (setTimer || setTimeout)(() => { originWaiting = false; runOriginRefresh(); }, wait);
+      return;
+    }
+    originStartedAt = Date.now();
     const id = originStream, ticket = originEpoch;
     refreshNeeded = false;
     const sequences = retainedEvents(id).map(event => event.daemon_seq).filter(Number.isSafeInteger);
