@@ -512,7 +512,22 @@ MOBILE_OLDER_PAGES_PER_MINUTE = 6  # Zero disables the temporary mobile walk lim
 STREAM_EVENTS_FRAME_BUDGET_BYTES = 900 * 1024
 # Compact session fields a mobile summary client does not consume. Keeping them
 # off its inventory keeps that frame at its slim size.
-_MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({"assistant_activity", "summary_source_event", "last_tool_activity"})
+_MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({
+    "assistant_activity", "summary_source_event", "last_tool_activity",
+    "spec_binding_provenance", "spec_resolution", "usage", "preview", "pane_pid", "last_activity",
+    "busy_reasons", "background_busy", "background_label",
+    "requested_model", "requested_effort", "effective_model", "effective_effort",
+    "routing_integrity", "routing_integrity_reason",
+    "routing_integrity_event_id", "routing_integrity_updated_at",
+})
+# A mobile client gets the complete list again for every change. A list in which
+# only these fields moved waits, and the newest list goes out when the wait ends.
+_MOBILE_LIST_HELD_FIELDS = frozenset({
+    "working_label", "last_event_at", "last_text", "last_text_provenance", "last_kind",
+    "context_tokens", "context_level", "context_updated_at", "busy",
+    "model", "effort", "eta_at", "eta_set_at", "draft", "spec_issues", "objective", "objective_source",
+})
+MOBILE_LIST_HOLD_S = 10.0
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a
@@ -977,6 +992,10 @@ class Server:
         #: last-delivered A as redundant while a different B for the same key
         #: is blocked in websocket.send().
         self._client_inflight_coalescible: dict[Any, tuple[str, str]] = {}
+        #: Mobile clients: (digest of the fields that never wait, time) of the last list queued.
+        self._mobile_list_sent: dict[Any, tuple[int, float]] = {}
+        self._mobile_list_held: set[Any] = set()
+        self._mobile_list_task: asyncio.Task[None] | None = None
         # Host stats fanout starts with the fresh replay in _admit_hello.
         # Ordinary broadcasts retain their pre-hello registration semantics.
         self._host_stats_clients: set[Any] = set()
@@ -1415,6 +1434,8 @@ class Server:
                 task.cancel()
             if still_running:
                 await settle(still_running)
+        if self._mobile_list_task is not None:
+            self._mobile_list_task.cancel()
         for task in tuple(self._client_writer_tasks.values()):
             task.cancel()
         self._client_writer_tasks.clear()
@@ -2238,26 +2259,9 @@ class Server:
             if projected is None:
                 continue
             encoded = _encode_frame(projected)
-            # Per-client byte-identical suppression for coalescible (latest-wins)
-            # frames: a frame equal to the one this client was last sent for the
-            # same key carries no new visible state. Append-only frames
-            # (chat.event) are never deduped.
-            dedupe = frame_type in COALESCIBLE_BROADCAST_FRAME_TYPES
-            key = self._coalesce_frame_key(frame_type, encoded) if dedupe else None
-            digest = hash(encoded) if dedupe else 0
-            for websocket in clients:
-                # Suppress only a frame byte-identical to the one last DELIVERED
-                # to this client for the same key — the digest is recorded by the
-                # writer loop AFTER a successful send, never at enqueue, so a
-                # frame coalesced-away or dropped before delivery is re-sent (it
-                # was never delivered) and the client always converges.
-                if (dedupe
-                        and self._client_last_sent_digest.get(websocket, {}).get(key) == digest
-                        and not self._has_different_pending_coalescible(
-                            websocket, key, encoded)):
-                    self._diag_traffic(websocket, frame_type, "deduped")
-                    continue
-                self._enqueue(websocket, frame_type, encoded)
+            if frame_type == "session.inventory" and self._uses_mobile_summary(clients[0]):
+                clients = self._mobile_lists_due(clients, projected)
+            self._enqueue_changed(clients, frame_type, encoded)
 
         # A committed ingest batch can call broadcast repeatedly without any
         # awaited operation suspending. Give the existing socket writers a turn
@@ -2265,6 +2269,66 @@ class Server:
         # overflow solely because its writer never ran. A blocked writer still
         # accumulates pressure and follows the unchanged overflow policy.
         await asyncio.sleep(0)
+
+    def _enqueue_changed(self, clients: list[Any], frame_type: str, encoded: str) -> None:
+        # Per-client byte-identical suppression for coalescible (latest-wins)
+        # frames: a frame equal to the one this client was last sent for the
+        # same key carries no new visible state. Append-only frames
+        # (chat.event) are never deduped.
+        dedupe = frame_type in COALESCIBLE_BROADCAST_FRAME_TYPES
+        key = self._coalesce_frame_key(frame_type, encoded) if dedupe else None
+        digest = hash(encoded) if dedupe else 0
+        for websocket in clients:
+            # Suppress only a frame byte-identical to the one last DELIVERED
+            # to this client for the same key — the digest is recorded by the
+            # writer loop AFTER a successful send, never at enqueue, so a
+            # frame coalesced-away or dropped before delivery is re-sent (it
+            # was never delivered) and the client always converges.
+            if (dedupe
+                    and self._client_last_sent_digest.get(websocket, {}).get(key) == digest
+                    and not self._has_different_pending_coalescible(
+                        websocket, key, encoded)):
+                self._diag_traffic(websocket, frame_type, "deduped")
+                continue
+            self._enqueue(websocket, frame_type, encoded)
+
+    def _mobile_lists_due(self, clients: list[Any], projected: dict[str, Any]) -> list[Any]:
+        """Return the mobile clients whose list goes out now; the others get the newest one later."""
+        urgent = hash(_encode_frame({"sessions": [
+            {field: value for field, value in row.items() if field not in _MOBILE_LIST_HELD_FIELDS}
+            for row in projected["sessions"]
+        ]}))
+        now, due = _monotonic(), []
+        for websocket in clients:
+            last = self._mobile_list_sent.get(websocket)
+            if last is not None and last[0] == urgent and now - last[1] < MOBILE_LIST_HOLD_S:
+                self._mobile_list_held.add(websocket)
+                continue
+            self._mobile_list_held.discard(websocket)
+            self._mobile_list_sent[websocket] = (urgent, now)
+            due.append(websocket)
+        if self._mobile_list_held and (self._mobile_list_task is None or self._mobile_list_task.done()):
+            self._mobile_list_task = asyncio.create_task(self._send_held_mobile_lists())
+        return due
+
+    async def _send_held_mobile_lists(self) -> None:
+        while self._mobile_list_held:
+            first = min(self._mobile_list_sent[websocket][1] for websocket in self._mobile_list_held)
+            await asyncio.sleep(max(0.01, first + MOBILE_LIST_HOLD_S - _monotonic()))
+            # Built when it is sent and without an await: a held list can never
+            # bring back an older start or stop of work.
+            for websocket in tuple(self._mobile_list_held):
+                if _monotonic() - self._mobile_list_sent[websocket][1] < MOBILE_LIST_HOLD_S:
+                    continue
+                self._mobile_list_held.discard(websocket)
+                try:
+                    projected = self._frame_for_client(websocket, "session.inventory", {
+                        "type": "session.inventory", "sessions": self.sessions.list_open()})
+                    if projected is not None:
+                        self._enqueue_changed(self._mobile_lists_due([websocket], projected),
+                                              "session.inventory", _encode_frame(projected))
+                except Exception:  # noqa: BLE001 - one client must not stop the others
+                    log.exception("held mobile session list failed")
 
     def _register_client(self, websocket: Any, *, broadcast: bool = True) -> None:
         websocket._pentacle_registration_live = True
@@ -2304,6 +2368,8 @@ class Server:
         if self.work_lanes is not None:
             self.work_lanes.update_clients.discard(websocket)
         self._client_last_sent_digest.pop(websocket, None)
+        self._mobile_list_sent.pop(websocket, None)
+        self._mobile_list_held.discard(websocket)
         self._client_inflight_coalescible.pop(websocket, None)
         self._host_stats_clients.discard(websocket)
         self._client_authenticated_streams.pop(websocket, None)
