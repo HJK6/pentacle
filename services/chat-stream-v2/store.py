@@ -1389,7 +1389,7 @@ def _insert_observed_send_landing(conn, latest, *, reason, commit=True):
         actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"], commit=commit)
 
 
-def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False, direct_dispatch_id=None):
+def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False, direct_dispatch_id=None, scan=None):
     """A provider occurrence can settle exactly one physical send's proof window."""
     from receipt_proof import epoch
     from tell_proof import send_user_occurrence
@@ -1399,7 +1399,7 @@ def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False, d
     occurrence = send_user_occurrence(
         conn, delivery, epoch(claim["created_at"]), claim["display_text"],
         lambda event: _send_event_matches_source(conn, target, event, source),
-        queued=queued, direct_dispatch_id=direct_dispatch_id,
+        queued=queued, direct_dispatch_id=direct_dispatch_id, scan=scan,
     )
     if occurrence is None:
         return None
@@ -1531,7 +1531,8 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, all
         if (delivery["_send_request_id"], delivery["_send_receipt_id"]) != source:
             continue
         deliveries = [data["delivery"] for data in candidates]
-        occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
+        scan = {}
+        occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, scan=scan)
         if occurrence or not allow_queued or delivery.get("proof_event_id") is not None:
             return occurrence
         # Queue admission is not consumption. Only the exact, trusted physical
@@ -1541,7 +1542,7 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, all
                 or latest["delivery"] != "landed" or not latest["submission_confirmed"]
                 or not latest["actor_trusted"]):
             return None
-        queued = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)
+        queued = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True, scan=scan)
         if queued:
             event = _retained_send_events(conn, queued.anchor)
             stamp = json.loads(event["event_json"]) if event else {}
@@ -3421,8 +3422,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._advisory = _StoreReader("advisory", window_origin)
         self._history = _StoreReader("history", window_origin)
         self._feature = _StoreReader("feature", window_origin)
+        # Slow feature reads. They need the archive too, but must never hold up an opening chat.
+        self._slow = _StoreReader("slow", window_origin)
         self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
-        self.feature_read_diag = self._feature.diag
+        self.feature_read_diag, self.slow_read_diag = self._feature.diag, self._slow.diag
         self._history_binding = None
         self._start_error: BaseException | None = None
         self._columns: set[str] = set()
@@ -3479,7 +3482,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if self._closing:
                     raise RuntimeError("store is still stopping: its worker still owns the database")
             else:
-                for reader in (self._advisory, self._history, self._feature):
+                for reader in (self._advisory, self._history, self._feature, self._slow):
                     if reader.thread is not None and reader.thread.is_alive():
                         raise RuntimeError("store is still stopping: its reader still owns a connection")
                     reader.thread = None
@@ -3544,7 +3547,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return False
         try:
             thread = self._thread
-            workers = [thread, self._advisory.thread, self._history.thread, self._feature.thread]
+            workers = [thread, *(r.thread for r in (self._advisory, self._history, self._feature, self._slow))]
             if thread is None:
                 return True
             if not self._closing:
@@ -3558,10 +3561,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 except queue.Full:
                     pass
             # Feature reads not yet started fail now, not behind a stuck in-flight read.
-            while self._feature.queue:
-                fut, loop = self._feature.queue.popleft()[1:3]
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(_set_exception, fut, RuntimeError("store stopped before this read ran"))
+            for reader in (self._feature, self._slow):
+                while reader.queue:
+                    fut, loop = reader.queue.popleft()[1:3]
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(
+                            _set_exception, fut, RuntimeError("store stopped before this read ran"))
             self._read_ready.notify_all()
         finally:
             self._lock.release()
@@ -3575,7 +3580,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             try:
                 if self._thread is thread:
                     self._thread = None
-                    self._advisory.thread = self._history.thread = self._feature.thread = None
+                    for reader in (self._advisory, self._history, self._feature, self._slow):
+                        reader.thread = None
                     self._closing = False
             finally:
                 self._lock.release()
@@ -4099,7 +4105,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # The writer publishes its database URI and initializes WAL and schema first.
         self._ready.wait()
         conn = None
-        history = reader is self._history
+        history = reader in (self._history, self._slow)
         try:
             while True:
                 with self._read_ready:
@@ -4177,8 +4183,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         running finishes on the reader and its result is discarded.
 
         Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
-        lines: it runs on the history reader, when one is bound, so it cannot hold up
-        other feature reads. A file-backed Store never runs it on the writer; an
+        lines: it runs on the slow reader, when an archive is bound, so it cannot hold up
+        other feature reads or an opening chat. A file-backed Store never runs it on the writer; an
         in-memory Store runs it on its one connection. A host-transfer actor
         scope is checked at the start of the read.
 
@@ -4192,7 +4198,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             raise ValueError(f"feature read deadline cannot exceed {FEATURE_READ_DEADLINE_S} s, "
                              f"got {deadline_s!r}")
         submitted = time.monotonic()
-        reader = self._history if slow and self._history_binding is not None else self._feature
+        reader = self._slow if slow and self._history_binding is not None else self._feature
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
@@ -4256,7 +4262,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if reader is self._advisory and len(reader.queue) >= 4 + (not reader.active):
                 raise StoreReadBusy("store reader queue is full")
             # A feature reader loop that died outside its per-job catch is replaced, never queued into.
-            if reader.thread is None or reader is self._feature and not reader.thread.is_alive():
+            if reader.thread is None or reader in (self._feature, self._slow) and not reader.thread.is_alive():
                 thread = threading.Thread(target=self._run_reads, args=(reader,),
                                           name=f"store-{reader.diag.worker}", daemon=True)
                 thread.start()
