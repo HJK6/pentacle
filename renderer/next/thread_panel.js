@@ -78,7 +78,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       timelineStarted: state.started, timelineLoading: state.loading, timelineError: !!state.error,
       waiting: state.list.find(row => row.id === state.selected)?.waiting === true,
       questions: questionRows.filter(row => ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1).map(row => ({ id: row.question_id, title: row.envelope?.title || row.title })),
-      canvasHue: state.context?.hue, title: state.context?.title, lane: state.context?.lane, threadState: state.context?.threadState };
+      title: state.context?.title, lane: state.context?.lane, threadState: state.context?.threadState };
   }
   function publishSummary() {
     if (!session || !view || disposed) return;
@@ -431,11 +431,11 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       rows.push({ id: state.selected, title: '' });
     }
     const hue = state.context?.hue || 'neutral';
-    const canvasHue = state.selected ? onFiling?.(state.selected, hue) ?? hue : 'neutral';
+    const markHue = state.selected ? onFiling?.(state.selected, hue) ?? hue : 'neutral';
     view.update(rows.map(row => row.id !== state.selected ? row : {
       ...row, ...(state.context || {}),
       ...(state.error && !state.context ? { subtitle: '', lane: '' } : {}),
-      ...summaryModel(state), hue: canvasHue, canvasHue, title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
+      ...summaryModel(state), hue: markHue, title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
       history: withThreadSends(threadChatEntries(state.history), sends, state.latestAccepted), historyError: !!state.error,

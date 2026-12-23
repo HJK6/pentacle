@@ -67,7 +67,8 @@ test('shows supplied lane and state markers, timeline markers, and a reversible 
   assert.equal(row.attributes['data-hue'], 'violet');
   assert.ok(find(row, n => n.className === 'threads-working'));
   row.fire('click');
-  assert.equal(root.attributes['data-hue'], 'violet');
+  assert.equal(root.attributes['data-hue'], undefined);
+  assert.equal(find(root, n => n.className === 'threads-mark-wrap').attributes['data-hue'], 'violet');
   assert.ok(find(root, n => n.className === 'threads-entry day'));
   assert.ok(find(root, n => n.className === 'threads-entry event'));
   find(root, n => n.attributes['aria-label'] === 'Maximize thread').fire('click');

@@ -6,7 +6,7 @@ const createFrame = typeof module !== 'undefined' ? require('./chat_frame').moun
 const chatEntryKey = typeof module !== 'undefined' ? require('./thread_history').threadChatEntryKey
   : entry => JSON.stringify(entry.identity);
 const setLaneHue = typeof module !== 'undefined' ? require('./thread_filing').setLaneHue
-  : (element, _key, canvas) => { if (!canvas) element.setAttribute('data-hue', 'neutral'); };
+  : element => element.setAttribute('data-hue', 'neutral');
 
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
@@ -20,7 +20,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
   let composer = null, composerHost = null, historyHost = null, historyContent = null, historyStatus = null;
   let olderControl = null, pendingHistory = null, paintedHistory = [], scrollControl;
   let currentSummary = null;
-  let detailTitle = null, detailSubtitle = null, summaryView = null;
+  let detailMark = null, detailTitle = null, detailSubtitle = null, summaryView = null;
   const el = (tag, cls, text) => {
     const n = doc.createElement(tag);
     n.className = cls;
@@ -204,7 +204,9 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
   }
   function paintThread(thread) {
     links = el('div', 'threads-links'); showLinks(thread);
-    const frame = createFrame(root, { icons, subject: 'thread', leading: mark(thread), tools: [links], onClose,
+    detailMark = mark(thread);
+    setLaneHue(detailMark, thread.hue);
+    const frame = createFrame(root, { icons, subject: 'thread', leading: detailMark, tools: [links], onClose,
       onSwitch: event => { event.stopPropagation?.(); if (onSwitch) onSwitch(thread.id, frame.title); else select(null); },
       onFullScreen: onFullScreen || (() => { maximized = !maximized; paint(); }) });
     frame.title.className += ' threads-back';
@@ -220,7 +222,6 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     }
     olderControl = button('next-history-earlier threads-older', 'Show earlier messages', () => onOlder(thread.id));
     historyHost = frame.body; historyHost.className += ' threads-history';
-    setLaneHue(historyHost, thread.canvasHue, true);
     historyHost.setAttribute('aria-label', 'Thread history');
     historyContent = frame.inner;
     historyHost.prepend?.(olderControl);
@@ -236,7 +237,6 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
       summaryActions.onTab?.(tab, filter);
     }, onOlder: () => onOlder(thread.id) });
     summaryView.update(thread);
-    setLaneHue(summaryView.panel, thread.canvasHue, true);
     summaryView.setEnabled(!thread.historyRevoked);
     if (thread.historyRevoked) { compose.hidden = true; return; }
     if (typeof mountDraftComposer === 'function') {
@@ -254,11 +254,10 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     void composer?.dispose?.(); composer = null; composerHost = null; historyHost = null; historyContent = null;
     historyStatus = null; olderControl = null; pendingHistory = null; paintedHistory = [];
     scrollControl?.dispose(); scrollControl = null;
-    detailTitle = null; detailSubtitle = null; summaryView?.destroy(); summaryView = null;
+    detailMark = null; detailTitle = null; detailSubtitle = null; summaryView?.destroy(); summaryView = null;
     root.replaceChildren();
     const thread = threads.find(item => item.id === selected);
     root.className = `${hostClass} threads-view ${thread ? 'threads-detail' : switchFrom ? 'threads-switch' : 'threads-list'}${thread && maximized ? ' threads-maximized' : ''}`.trim();
-    setLaneHue(root, thread?.hue);
     if (thread) paintThread(thread); else { selected = null; maximized = false; paintList(); }
   }
   return {
@@ -271,9 +270,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
       threads = Array.isArray(value) ? value.slice() : [];
       const current = threads.find(item => item.id === selected);
       if (current && historyHost) {
-        setLaneHue(root, current.hue);
-        setLaneHue(historyHost, current.canvasHue, true);
-        if (summaryView) setLaneHue(summaryView.panel, current.canvasHue, true);
+        setLaneHue(detailMark, current.hue);
         if (detailTitle) detailTitle.textContent = current.title || '';
         if (detailSubtitle) {
           detailSubtitle.textContent = current.subtitle || current.lane || '';

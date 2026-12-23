@@ -327,7 +327,8 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     if (id === selected && thread === context) return;
     summaryView.setEnabled(false); summaryModel = context?.summaryModel || {}; summaryActions = context?.summaryActions || {}; summaryView.update(summaryModel);
     thread = context;
-    setLaneHue(body, null, true);
+    machine.removeAttribute('data-hue');
+    machine.style.removeProperty('--thread-lane-color');
     ++selection;
     resetCopy();
     if (editing) { const edit = editing; editing = null; edit.input.remove(); title.hidden = false; }
@@ -393,7 +394,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   });
 
   return { element: card, transcript: inner, title, render, setStream, setVisible, showWorking, session, saveHistory,
-    setFilingHue(hue) { setLaneHue(body, thread && selected !== NEW_CHAT ? hue : null, true); setLaneHue(summaryView.panel, thread && selected !== NEW_CHAT ? hue : null, true); },
+    setThreadMarkHue(hue) { if (thread && selected !== NEW_CHAT) setLaneHue(machine, hue); },
     updateThreadSummary(model, actions) { if (!thread?.id) return; summaryModel = model; summaryActions = actions; summaryView.update(model); render(); },
     get summaryView() { return summaryView; },
     // The working row is on screen only in a visible card whose composer shows.
