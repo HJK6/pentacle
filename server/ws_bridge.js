@@ -28,12 +28,18 @@ function errorPayload(id, code, message) {
   return { id, ok: false, error: { code, message } };
 }
 
-function publicSessionUsageFrame(frame) {
+// The page shows a chat's newest status update and reads neither its older ones,
+// its usage nor who granted its specs. Together they are over half of the list.
+function browserSessionFrame(frame) {
   if (!frame || typeof frame !== 'object' || !Array.isArray(frame.sessions)) return frame;
   return { ...frame, sessions: frame.sessions.map((row) => {
-    if (!row || typeof row !== 'object' || !row.usage || typeof row.usage !== 'object' || Array.isArray(row.usage)) return row;
-    const { account_binding: _binding, ...usage } = row.usage;
-    return { ...row, usage };
+    if (!row || typeof row !== 'object') return row;
+    const { usage: _usage, spec_binding_provenance: _grants, ...shown } = row;
+    if (row.status_card && typeof row.status_card === 'object') {
+      const { updates: _updates, ...card } = row.status_card;
+      shown.status_card = card;
+    }
+    return shown;
   }) };
 }
 
@@ -174,7 +180,7 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
             return rawSend(socket, errorPayload(id, 'thread_unavailable', 'Thread scope unavailable'));
           }
         }
-        const outward = method === 'chat-stream:get-state' ? publicSessionUsageFrame(result) : result;
+        const outward = method === 'chat-stream:get-state' ? browserSessionFrame(result) : result;
         return rawSend(socket, { id, ok: true, result: outward === undefined ? null : outward });
       } catch (e) {
         if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
@@ -193,7 +199,7 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
     /** Push an event to every connected socket. */
     broadcast(event, ...args) {
       const outward = event === 'chat-stream:frame' && ['snapshot', 'session.inventory'].includes(args[0]?.type)
-        ? [publicSessionUsageFrame(args[0]), ...args.slice(1)] : args;
+        ? [browserSessionFrame(args[0]), ...args.slice(1)] : args;
       const list = event === 'chat-stream:frame' && args[0]?.type === 'session.inventory'
         && [...connections.values()].some(connection => connection.sessionListChanges) ? encodeSessionList(outward[0]) : null;
       for (const [socket, connection] of connections) {
