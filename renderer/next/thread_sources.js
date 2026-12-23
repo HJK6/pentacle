@@ -37,7 +37,7 @@ function sourceRecords(summary) {
     if (!row?.source || row.kind === 'progress') continue;
     held.set(row.sequence, held.get(row.sequence)?.active === false ? { ...row, active: false } : row);
   }
-  return [...held.values()].sort((a, b) => a.sequence - b.sequence);
+  return [...held.values()];
 }
 function groupByRow(records, findRow) {
   const groups = new Map();
@@ -48,6 +48,11 @@ function groupByRow(records, findRow) {
     facts.push(record); groups.set(row, facts);
   }
   return groups;
+}
+// A line inside a collapsed group would not be seen, so it follows the group.
+function outermostRow(host, row) {
+  for (let node = row?.parentElement; node && node !== host; node = node.parentElement) if (node.hasAttribute('data-transcript-key')) row = node;
+  return row;
 }
 function paintCheckMarkers(host, records, findRow) {
   const groups = groupByRow(records, findRow);
@@ -138,7 +143,8 @@ function paintEventLines(host, records, findRow, sourceWords, hue) {
 function paintSourceMarkers(host, summary, findRow, sourceWords = () => null, hue = null) {
   const records = sourceRecords(summary);
   paintCheckMarkers(host, records.filter(record => record.kind === 'check'), findRow);
-  paintEventLines(host, records.filter(record => threadFactLabel(record)), findRow, sourceWords, hue);
+  const lines = records.filter(record => threadFactLabel(record)).sort((a, b) => a.sequence - b.sequence);
+  paintEventLines(host, lines, source => outermostRow(host, findRow(source)), sourceWords, hue);
 }
 
 // Lines are not part of the rendered transcript, so it is repainted without them
