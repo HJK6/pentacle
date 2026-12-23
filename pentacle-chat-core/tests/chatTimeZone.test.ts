@@ -14,6 +14,26 @@ test('ISO UTC and "HH:MM UTC" forms convert to the given zone', () => {
   assert.equal(localizeUtcInText('From 14:00 UTC to 15:00 UTC', AT, CT), 'From 8:00 AM CST to 9:00 AM CST');
 });
 
+test('a prose colon after a marked UTC time is punctuation, not a clock suffix', () => {
+  const context = '2026-12-23T10:00:00Z';
+  const cases = [
+    ['about 2026-12-23T07:05Z: the list', 'about 1:05 AM CST: the list'],
+    ['about **2026-12-23T07:05Z: the list**', 'about **1:05 AM CST: the list**'],
+    ['about 07:05 UTC: the list', 'about 1:05 AM CST: the list'],
+    ['Dec 23 at 07:05Z: the list', 'Dec 23, 1:05 AM CST: the list'],
+    ['window 07:05Z–08:05Z: the list', 'window 1:05 AM CST–2:05 AM CST: the list'],
+    ['Dec 23 07:05–08:05 UTC: the list', 'Dec 23, 1:05 AM CST–2:05 AM CST: the list'],
+  ];
+  for (const [text, expected] of cases) assert.equal(localizeUtcInText(text, context, CT), expected, text);
+  for (const text of [
+    'about 2026-12-23T07:05Z:12',
+    'about 07:05 UTC:12',
+    'Dec 23 at 07:05Z:12',
+    'window 07:05–08:05Z:12',
+    'Dec 23 07:05–08:05 UTC:12',
+  ]) assert.equal(localizeUtcInText(text, context, CT), text, text);
+});
+
 test('the same message shows different local times under different device zones', () => {
   assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'America/New_York'), 'at 1:30 PM EST');
   assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'Asia/Kolkata'), 'at 12:00 AM GMT+5:30');
