@@ -170,6 +170,66 @@ def test_scheduled_start_refusals_use_sentences(tmp_path, stub, case):
     asyncio.run(run())
 
 
+def fire_after_insert(tmp_path, template, before_fire):
+    """Insert a valid local schedule, change the machine, fire it; return the refusal and receipt."""
+    from test_account_schedule_journey import fixture
+    from test_qa_dispatch_counter import SPEC
+    from datetime import datetime, timedelta, timezone
+
+    async def run():
+        store, runtime, pane, ctl, surface, message = await fixture(tmp_path)
+        try:
+            before_fire(ctl)
+            created = await surface.schedule_insert(message(
+                'schedule.insert', fires_at_utc=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                target_host='localhost', spec_ids=[SPEC], objective='Scheduled refusal at dispatch',
+                initial_prompt='hello', **template))
+            schedule_id = created['schedule']['schedule_id']
+            await before_fire.fire(ctl, runtime)
+            with pytest.raises(VerbError) as refused:
+                await surface._fire_schedule(schedule_id)
+            receipt = await store.read(lambda conn: conn.execute(
+                "SELECT result_json FROM v2_operation_receipts WHERE target_id=? AND verb='schedule.run' "
+                "AND phase='terminal'", (schedule_id,)).fetchone())
+            return refused.value, json.loads(receipt[0])
+        finally:
+            for task in tuple(ctl._background_spawns):
+                task.cancel()
+            store.stop()
+    return asyncio.run(run())
+
+
+def test_scheduled_cursor_start_refused_at_dispatch_keeps_the_sentence(tmp_path, stub):
+    def prepare(ctl):
+        ctl.machine = machine_for(stub, tmp_path)
+
+    async def sign_out(ctl, runtime):
+        stub.state(signed_in=False)
+    prepare.fire = sign_out
+    refused, receipt = fire_after_insert(tmp_path, {'provider': 'cursor', 'model': 'auto', 'effort': 'default'}, prepare)
+    sentence = SENTENCES['cursor_not_authenticated']
+    assert refused.extra['spawn']['error_code'] == 'cursor_not_authenticated'
+    assert refused.extra['spawn']['error'] == sentence
+    assert str(refused) == sentence
+    assert (receipt['spawn']['error_code'], receipt['spawn']['error']) == ('cursor_not_authenticated', sentence)
+
+
+def test_scheduled_codex_failure_at_dispatch_is_unchanged(tmp_path):
+    from test_account_schedule_journey import cap_fixture_pool
+
+    def prepare(ctl):
+        pass
+
+    async def block(ctl, runtime):
+        await cap_fixture_pool(runtime, provider='codex', blocked=True)
+    prepare.fire = block
+    refused, receipt = fire_after_insert(tmp_path, {'provider': 'codex', 'account': 'spare', 'model': 'gpt-6.2-sol',
+                                                 'effort': 'high'}, prepare)
+    assert receipt['spawn']['error_code'] == 'account_pool_blocked'
+    assert 'error' not in refused.extra['spawn'] and 'error' not in receipt['spawn']
+    assert str(refused) == f'schedule dispatch {refused.code}'
+
+
 # --- W1: the launch carries the resolved model ------------------------------
 
 @pytest.fixture

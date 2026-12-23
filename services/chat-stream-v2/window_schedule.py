@@ -28,6 +28,7 @@ import outcome_custody
 import question_guard
 import recurrence
 import review_runs as reviews
+from cursor_admission import REFUSALS
 from message_envelopes import build_notice_body
 from sessions import VerbError
 from store_routing import _insert_outbound_notice_conn
@@ -1458,6 +1459,9 @@ class WindowSchedule:
                 response = await self.spawnctl.spawn(spawn_msg, self.local_host)
             except VerbError as exc:
                 response = {"type": "spawn.error", "error_code": exc.code, **getattr(exc, "extra", {})}
+                if spawn_msg.get("provider") == "cursor" and exc.code in REFUSALS:
+                    # A Cursor refusal keeps its sentence on the fired receipt.
+                    response["error"] = str(exc)
             except Exception as exc:  # after claim: absence is unproved
                 response = {"type": "spawn.error", "error_code": type(exc).__name__}
         transmitted_at = _now()
@@ -1609,7 +1613,8 @@ class WindowSchedule:
         elif failed_rule_id:
             await self._broadcast_recurring("recurring_updated", failed_rule_id)
         if not delivered and not routing_pause:
-            raise VerbError(final_state, f"schedule dispatch {final_state}", schedule=result["schedule"], spawn=result["spawn"],
+            sentence = response.get("error") if spawn_msg.get("provider") == "cursor" else None
+            raise VerbError(final_state, sentence or f"schedule dispatch {final_state}", schedule=result["schedule"], spawn=result["spawn"],
                             receipt_command=self._receipt_command("schedule", op_id, "terminal"))
         return result
 
