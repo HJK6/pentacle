@@ -22,7 +22,8 @@ const readDenied = value => ['thread_unavailable', 'thread_ledger_unauthorized',
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
-  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onRevoke, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, getInventory = () => ({}) } = {}) {
+  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onRevoke, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore,
+  getInventory = () => ({}), subscribeInventory = () => () => {} } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
   if (!namespace) throw new Error('Threads unavailable');
@@ -31,6 +32,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     store.close(); throw new Error('Threads unavailable');
   }
   let disposed = false, view, session, lastShow = null, selectedReady = Promise.resolve(), activeComposer = null;
+  let factsShowEpoch = 0, factsAcceptedShow = null, scopeLost = false;
   let sends = new Map();
   let refreshTimer = null, refreshEpoch = 0;
   let selectionLead = null, selectionRecord = false, selectionObserved = false, selectionLocked = false, preparationTail = Promise.resolve();
@@ -75,24 +77,25 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       refreshTimer = null;
       if (disposed || epoch !== refreshEpoch || boundary.current().threadId !== threadId) return;
       try {
-        if (native) {
-          await request({ type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true });
-          if (disposed || epoch !== refreshEpoch) return;
-        }
-        await session.refreshLatest(); await activeComposer?.refreshStatuses?.();
+        const refreshed = await session.refreshLatest({ refreshShow: native });
+        if (disposed || epoch !== refreshEpoch || refreshed === false) return;
+        await activeComposer?.refreshStatuses?.();
       } catch (_) {} finally { scheduleRefresh(threadId, epoch); }
     }, 5000);
   }
   function revokeHistory(threadId) {
     stopRefresh(); selectionLocked = true; lastShow = null; sends = new Map();
+    factsShowEpoch++; factsAcceptedShow = null;
     boundary.select(null);
     if (native) onBinding?.(threadId, null);
     session.denySelection(threadId);
     onRevoke?.(threadId);
   }
   function loseScope() {
-    if (disposed || !boundary.current().scope) return;
+    if (disposed || scopeLost) return;
+    scopeLost = true;
     stopRefresh(); selectionLocked = true; lastShow = null; sends = new Map();
+    factsShowEpoch++; factsAcceptedShow = null;
     boundary.invalidate();
     session?.clear();
     onScopeLost();
@@ -146,6 +149,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     } });
   const request = async (payload, passive = false) => {
     const started = boundary.current();
+    const factsTicket = payload.type === 'thread_ledger.thread.show' ? ++factsShowEpoch : null;
     try {
       if (payload.type === 'thread_ledger.thread.list') {
         return await cc.threadList(namespace, payload.view, ...(passive ? ['refresh'] : []));
@@ -157,6 +161,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         const now = boundary.current();
         if (!disposed && selectionObserved && now.threadId === payload.thread_id
           && now.selectionGeneration === selection.selectionGeneration
+          && !(factsAcceptedShow && factsAcceptedShow.ticket > factsTicket)
           && ((result?.type === 'thread_ledger.thread.show.ok' && result.thread_id === payload.thread_id && result.state === 'unregistered')
             || decoded?.merged_into || (decoded && decoded.canonical_thread_id !== payload.thread_id))) {
           revokeHistory(payload.thread_id);
@@ -166,6 +171,15 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         const current = boundary.current();
         if (!disposed && current.threadId === payload.thread_id && current.selectionGeneration === selection.selectionGeneration) {
           const eligible = boundary.applyShow(result), { lead, record } = boundary.current();
+          if (factsTicket === factsShowEpoch) {
+            const prior = factsAcceptedShow?.reply;
+            if (prior && (prior.append_protocol !== result.append_protocol
+              || prior.lead?.stream_id !== result.lead?.stream_id || prior.lead?.generation !== result.lead?.generation
+              || prior.chat?.stream_id !== result.chat?.stream_id || prior.chat?.generation !== result.chat?.generation
+              || prior.append_target?.stream_id !== result.append_target?.stream_id
+              || prior.append_target?.generation !== result.append_target?.generation)) session.invalidateDetailFacts();
+            factsAcceptedShow = decoded ? { reply: result, ticket: factsTicket } : null;
+          }
           // Only a fresh, authorized ledger route can retire the native face.
           // Once shown, pin that lead even for V2, whose append target is null.
           const switchRoute = !change && eligible && binding.change && (native || !selectionObserved)
@@ -205,7 +219,13 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     } catch (error) {
       const now = boundary.current();
       const superseded = started.threadId !== now.threadId || started.selectionGeneration !== now.selectionGeneration;
-      if (!disposed && !superseded) {
+      // An earlier contextual read may finish after a newer authorized show.
+      // Its result must not revoke the newer read's facts or selection.
+      const olderShow = factsTicket !== null && factsAcceptedShow?.ticket > factsTicket;
+      if (!disposed && !superseded && !olderShow) {
+        if (factsTicket !== null && factsTicket === factsShowEpoch) {
+          factsAcceptedShow = null; session.invalidateDetailFacts();
+        }
         if (readDenied(error) && now.threadId && (payload.thread_id ?? payload.thread) === now.threadId)
           revokeHistory(now.threadId);
         let currentScope = null;
@@ -234,7 +254,13 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       historyRevoked: state.denied, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }));
   }
-  session = createFixtureReadAdapter({ request, onChange: refresh, getInventory });
+  session = createFixtureReadAdapter({ request, onChange: refresh, getInventory, factsCurrent(reply, threadId) {
+    const current = boundary.current();
+    const connection = cc.webConnectionState?.();
+    return !disposed && factsAcceptedShow?.reply === reply && current.threadId === threadId && current.scope === namespace
+      && (!connection || (connection.open && String(connection.epoch) === initial.connectionGeneration))
+      && current.connectionGeneration === initial.connectionGeneration;
+  } });
   function mountComposer(hostNode, thread) {
     let closed = false, composer = null;
     const threadId = thread.id, ready = selectedReady;
@@ -336,11 +362,22 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     onSelect(id) {
       stopRefresh(); markers.clear(); sends = new Map(); native = false; change = null;
       selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
+      factsShowEpoch++; factsAcceptedShow = null;
       boundary.select(id); lastShow = null;
       if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }
       const epoch = refreshEpoch;
       selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
     } });
+  const unsubscribeInventory = subscribeInventory(() => {
+    if (disposed) return;
+    const current = boundary.current();
+    const connection = cc.webConnectionState?.();
+    if (current.scope !== namespace || current.connectionGeneration !== initial.connectionGeneration
+      || (connection && (!connection.open || String(connection.epoch) !== initial.connectionGeneration))) {
+      loseScope(); return;
+    }
+    session.refreshInventory({ invalidateFacts: !getInventory().inventoryCurrent });
+  });
   await loadList();
   if (!disposed && initialThreadId && !boundary.current().threadId && !session.snapshot().error) {
     refresh({ ...session.snapshot(), selected: initialThreadId });
@@ -348,7 +385,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   }
   void opening.restore().then(() => { if (boundary.current().threadId) refresh(session.snapshot()); });
   return { destroy() {
-    if (disposed) return; disposed = true; stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
+    if (disposed) return; disposed = true; unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
     const cleanup = view.destroy();
     return Promise.resolve(cleanup).catch(() => {}).then(() => draftQueue.close()).finally(() => store.close());
   } };

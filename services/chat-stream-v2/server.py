@@ -6373,7 +6373,7 @@ class Server:
     async def _on_await_report(self, msg: dict[str, Any]) -> dict[str, Any]:
         return await self.ledger.await_report(msg)
 
-    async def _on_request_stream_events(self, msg: dict[str, Any]) -> Any:
+    async def _on_request_stream_events(self, msg: dict[str, Any], *, admit_operator=None) -> Any:
         """Return a cursor-resumable, byte-bounded event stream."""
         host, name = await self.sessions.resolve(msg)
         stream_id = f"{host}:{name}"
@@ -6424,6 +6424,9 @@ class Server:
             page_size = min(page_size, requested_chunk_limit)
 
         connection = self._connection_diagnostics.get(msg.get("_client_websocket"))
+        origin_auth = None
+        if msg.get("include_thread_origins") is True and admit_operator and not recovered_history:
+            origin_auth = dict(auth, current_operator=admit_operator())
         return self._stream_request_stream_events(
             stream_id=stream_id,
             request_id=msg.get("request_id"),
@@ -6432,7 +6435,10 @@ class Server:
             page_size=page_size,
             client_kind=connection.client_kind if connection is not None else "unknown",
             **({"generation": history_generation} if recovered_history else {}),
+            **({"origin_auth": origin_auth} if origin_auth is not None else {}),
         )
+
+    _on_request_stream_events.takes_operator_admission = True
 
     async def _work_lane_history_readable(self, msg: dict[str, Any], stream_id: str,
                                           auth: dict[str, Any]) -> bool:
@@ -6461,6 +6467,7 @@ class Server:
         page_size: int,
         generation: str | None = None,
         client_kind: str = "unknown",
+        origin_auth: dict[str, Any] | None = None,
     ) -> Any:
         """Walk a bounded cursor page at a time, yielding wire-ready frames."""
         remaining = limit
@@ -6517,6 +6524,24 @@ class Server:
                 _page_composite = self._composite_for(stream_id)
                 if _page_composite is not None:
                     page = await _page_composite.enrich_events(page)
+                page = [
+                    {**event, "raw": {key: value for key, value in event["raw"].items()
+                                      if key != "thread_origin"}}
+                    if isinstance(event.get("raw"), dict) and "thread_origin" in event["raw"] else event
+                    for event in page
+                ]
+                read_origins = getattr(getattr(self, "thread_ledger", None), "read_assistant_thread_origins", None)
+                if (origin_auth is not None and _page_composite is not None
+                        and _page_composite is self.assistant_composite and callable(read_origins)):
+                    annotated = await read_origins(stream_id, page, origin_auth)
+                    prefix, suffix = _event_frame_parts(
+                        frame_type="request_stream_events.chunk", request_id=request_id,
+                        stream_id=stream_id, complete=False,
+                        session_generation=lifecycle[1] if lifecycle else None)
+                    budget = STREAM_EVENTS_FRAME_BUDGET_BYTES - len(prefix) - len(suffix)
+                    # Never let optional facts cause an otherwise complete event to be truncated.
+                    page = [candidate if candidate is original or len(_json_bytes(candidate)) <= budget
+                            else original for original, candidate in zip(page, annotated)]
                 frames = await assemble(page, force_chunks=sent_chunks or has_more)
                 for frame in frames:
                     sent_frame = True

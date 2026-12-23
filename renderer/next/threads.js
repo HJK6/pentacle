@@ -86,12 +86,12 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     if (!threads.length) { root.append(el('p', 'threads-empty', 'No threads to show.')); return; }
     const groups = new Map();
     for (const thread of items) {
-      const group = order === 'recent' ? '' : (thread.lane || 'No lane');
+      const group = order === 'recent' ? '' : (thread.laneGroupKey ?? (thread.lane || 'No lane'));
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group).push(thread);
     }
     for (const [group, entries] of groups) {
-      if (group) root.append(el('div', 'threads-group', group));
+      if (group) root.append(el('div', 'threads-group', entries[0].lane || 'No lane'));
       for (const thread of entries) {
         const row = button('threads-row', '', () => select(thread.id));
         rowIds.set(row, thread.id);

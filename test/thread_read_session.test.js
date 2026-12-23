@@ -132,3 +132,128 @@ test('open_attention refresh revalidates a filtered selection by ID without losi
   assert.equal(adapter.snapshot().selected, null);
   assert.deepEqual(adapter.snapshot().history, []);
 });
+
+test('inventory refresh reprojects only the last accepted rows with stable group identities', async () => {
+  let inventory = { inventory: { lanes: [{ lane_id: 'x', title: 'Old' }] }, inventoryCurrent: true };
+  const filed = { ...row, filing: { home_lane: 'x', color_key: 'gray' } }, requests = [];
+  let release;
+  const adapter = createFixtureReadAdapter({ getInventory: () => inventory, request(payload) {
+    requests.push(payload);
+    if (requests.length === 1) return Promise.resolve(list([filed]));
+    return new Promise(resolve => { release = resolve; });
+  } });
+  await adapter.loadList();
+  assert.equal(adapter.snapshot().list[0].lane, 'Old');
+  const delayed = adapter.loadList();
+  inventory = { inventory: { lanes: [{ lane_id: 'x', title: 'Renamed' }] }, inventoryCurrent: true };
+  adapter.refreshInventory();
+  assert.equal(adapter.snapshot().list[0].lane, 'Renamed');
+  assert.equal(requests.length, 2);
+  inventory = { ...inventory, inventoryCurrent: false };
+  adapter.refreshInventory();
+  assert.equal(adapter.snapshot().list[0].lane, 'Lane unavailable');
+  release(list([filed])); await delayed;
+  assert.equal(adapter.snapshot().list[0].laneGroupKey, 'lane:x');
+  assert.equal(adapter.snapshot().list[0].lane, 'Lane unavailable');
+  adapter.clear(); adapter.refreshInventory();
+  assert.deepEqual(adapter.snapshot().list, []);
+});
+
+test('initial and native show supplement facts; timeline refresh and stale detail clear them without changing history', async () => {
+  const filed = { ...row, filing: { home_lane: null, color_key: 'gray' }, waiting: true };
+  let shown = { type: 'thread_ledger.thread.show.ok', ...filed, revision: 'r1', waiting_for_operator: ['q1'] };
+  let failTimeline = false; const requests = [];
+  const adapter = createFixtureReadAdapter({ request: async payload => {
+    requests.push(payload);
+    if (payload.type === 'thread_ledger.thread.list') return list([filed]);
+    if (payload.type === 'thread_ledger.thread.show') return shown;
+    if (failTimeline) throw new Error('offline');
+    return page;
+  } });
+  await adapter.loadList(); await adapter.select('a');
+  assert.deepEqual(adapter.snapshot().context.detailFacts.linkedOpenQuestionIds, ['q1']);
+  assert.equal(adapter.snapshot().context.appendTarget, null);
+  await adapter.refreshLatest();
+  assert.equal(adapter.snapshot().context.detailFacts, null);
+  assert.equal(requests.filter(p => p.type === 'thread_ledger.thread.show').length, 1);
+  shown = { ...shown, revision: 'r2', waiting_for_operator: [] };
+  await adapter.refreshLatest({ refreshShow: true });
+  assert.deepEqual(adapter.snapshot().context.detailFacts.linkedOpenQuestionIds, []);
+  assert.equal(adapter.snapshot().list[0].waiting, true);
+  assert.equal(requests.filter(p => p.type === 'thread_ledger.thread.show').length, 2);
+  failTimeline = true;
+  await adapter.refreshLatest({ refreshShow: true });
+  assert.equal(adapter.snapshot().context.detailFacts, null);
+  assert.deepEqual(adapter.snapshot().nextKey, page.next_key);
+  assert.equal(adapter.snapshot().history[0].text, event.text);
+});
+
+test('superseded contextual replies cannot replace or clear newer selection facts', async () => {
+  const make = id => ({ ...row, thread_id: id, canonical_thread_id: id, filing: { home_lane: null, color_key: 'gray' } });
+  const a = make('a'), b = make('b'), completes = [];
+  const adapter = createFixtureReadAdapter({ request: payload => {
+    if (payload.type === 'thread_ledger.thread.list') return Promise.resolve(list([a, b]));
+    if (payload.type === 'thread_ledger.thread.show') return new Promise(resolve => completes.push(resolve));
+    return Promise.resolve(page);
+  } });
+  await adapter.loadList();
+  const first = adapter.select('a'); await flush();
+  const second = adapter.select('b'); await flush();
+  completes[1]({ type: 'thread_ledger.thread.show.ok', ...b, revision: 'r2', waiting_for_operator: ['new'] });
+  await second;
+  completes[0]({ type: 'thread_ledger.thread.show.ok', ...a, revision: 'r1', waiting_for_operator: ['old'] });
+  await first;
+  assert.equal(adapter.snapshot().context.detailFacts.threadId, 'b');
+  assert.deepEqual(adapter.snapshot().context.detailFacts.linkedOpenQuestionIds, ['new']);
+  adapter.denySelection('b');
+  assert.equal(adapter.snapshot().context, null);
+});
+
+test('two native refreshes for one selection keep only the newest show and do not clear it on a stale failure', async () => {
+  const filed = { ...row, filing: { home_lane: null, color_key: 'gray' }, waiting: true };
+  const response = revision => ({ type: 'thread_ledger.thread.show.ok', ...filed, revision,
+    waiting_for_operator: [revision] });
+  let initial = true; const pending = [];
+  const adapter = createFixtureReadAdapter({ request: payload => {
+    if (payload.type === 'thread_ledger.thread.list') return Promise.resolve(list([filed]));
+    if (payload.type === 'thread_ledger.thread.show') {
+      if (initial) { initial = false; return Promise.resolve(response('initial')); }
+      return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+    }
+    return Promise.resolve(page);
+  } });
+  await adapter.loadList(); await adapter.select('a');
+  const older = adapter.refreshLatest({ refreshShow: true }); await flush();
+  const newer = adapter.refreshLatest({ refreshShow: true }); await flush();
+  pending[1].resolve(response('newer')); await newer;
+  pending[0].reject(new Error('superseded')); await older;
+  assert.deepEqual(adapter.snapshot().context.detailFacts.linkedOpenQuestionIds, ['newer']);
+  const late = adapter.refreshLatest({ refreshShow: true }); await flush();
+  adapter.clear();
+  pending[2].resolve(response('late')); await late;
+  assert.equal(adapter.snapshot().context, null);
+  assert.deepEqual(adapter.snapshot().list, []);
+});
+
+test('changed selected overview and rejected scope invalidate the in-flight show proof', async () => {
+  const filed = { ...row, filing: { home_lane: null, color_key: 'gray' }, waiting: true };
+  let rows = [filed], complete, scopeCurrent = true;
+  const adapter = createFixtureReadAdapter({ factsCurrent: () => scopeCurrent, request: payload => {
+    if (payload.type === 'thread_ledger.thread.list') return Promise.resolve(list(rows));
+    if (payload.type === 'thread_ledger.thread.show') return new Promise(resolve => { complete = resolve; });
+    return Promise.resolve(page);
+  } });
+  const response = { type: 'thread_ledger.thread.show.ok', ...filed, revision: 'stale', waiting_for_operator: ['old-question'] };
+  await adapter.loadList();
+  const pending = adapter.select('a'); await flush();
+  rows = [{ ...filed, waiting: false }];
+  await adapter.loadList();
+  complete(response); await pending;
+  assert.equal(adapter.snapshot().context.detailFacts, null);
+  assert.equal(adapter.snapshot().list[0].waiting, false);
+  const fresh = adapter.select('a'); await flush();
+  scopeCurrent = false;
+  complete({ ...response, revision: 'new' }); await fresh;
+  assert.equal(adapter.snapshot().context.detailFacts, null);
+  assert.equal(adapter.snapshot().context.appendTarget, null);
+});

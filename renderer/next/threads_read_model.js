@@ -6,30 +6,38 @@ const {
   decodeThreadList, decodeThreadShow, decodeThreadTimeline, decodeAssistantHomeHistory, decodeThreadTimelineKey,
   hasThreadAppendTarget, threadEntryBody, threadEntryPresentation,
 } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
+const { groupThreadsByLane } = require('../../pentacle-chat-core/src/services/threadLaneGroups.ts');
+const { threadListStatusFacts, threadDetailStatusFacts } = require('../../pentacle-chat-core/src/services/threadStatusFacts.ts');
 
-function lanePresentation(filing, inventory, inventoryCurrent) {
+function lanePresentation(filing, group) {
   if (!filing) return { lane: 'Lane unavailable', laneState: 'unknown', homeLaneId: null };
   const id = filing.home_lane;
   if (id === null) return { lane: 'No lane', laneState: 'none', homeLaneId: null };
-  const found = inventoryCurrent && Array.isArray(inventory?.lanes)
-    ? inventory.lanes.find(item => item?.lane_id === id) : null;
-  if (!found || typeof found.title !== 'string' || !found.title) {
+  if (!group.title) {
     return { lane: 'Lane unavailable', laneState: 'unknown', homeLaneId: id };
   }
-  return { lane: found.title, laneState: 'known', homeLaneId: id };
+  return { lane: group.title, laneState: 'known', homeLaneId: id };
+}
+
+function currentInventory(inventory, inventoryCurrent) {
+  return inventoryCurrent && Array.isArray(inventory?.lanes) ? inventory : undefined;
 }
 
 function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
   const list = decodeThreadList(reply);
   if (!list) throw new TypeError('Invalid thread list response');
+  const groups = groupThreadsByLane(list.threads, currentInventory(inventory, inventoryCurrent));
+  const byRow = new Map(groups.flatMap(group => group.rows.map(row => [row, group])));
   return list.threads.map(row => {
-    const updatedAt = typeof row.last_visible_at === 'string' ? Date.parse(row.last_visible_at) : NaN;
+    const facts = threadListStatusFacts(row);
+    const group = byRow.get(row);
+    const updatedAt = facts.lastVisibleAt === null ? NaN : Date.parse(facts.lastVisibleAt);
     return {
       id: row.thread_id, title: row.title, threadState: row.state,
       canonicalThreadId: row.canonical_thread_id, mergedInto: row.merged_into,
-      ...lanePresentation(row.filing, inventory, inventoryCurrent), hue: row.filing?.color_key || 'neutral',
-      lastVisibleAt: row.last_visible_at, waiting: row.waiting,
-      state: row.waiting === true ? 'ask' : '',
+      laneGroupKey: group.key, ...lanePresentation(row.filing, group), hue: row.filing?.color_key || 'neutral',
+      lastVisibleAt: facts.lastVisibleAt, waiting: facts.waiting,
+      state: facts.waiting === true ? 'ask' : '', listFacts: facts,
       updatedAt: Number.isFinite(updatedAt) ? updatedAt : null,
     };
   });
@@ -64,14 +72,17 @@ function presentTimelinePage(page, threadMedia = false) {
   };
 }
 
-function readThreadContext(reply, threadId, { fresh = false, inventory, inventoryCurrent = false } = {}) {
+function readThreadContext(reply, threadId, { fresh = false, inventory, inventoryCurrent = false,
+  factsFresh = false, currentListRow } = {}) {
   const show = decodeThreadShow(reply, threadId);
   if (!show) throw new TypeError('Invalid thread show response');
   const allowed = hasThreadAppendTarget(show, threadId, fresh);
+  const [group] = groupThreadsByLane([show], currentInventory(inventory, inventoryCurrent));
   return {
     threadId: show.thread_id, title: show.title, threadState: show.state,
     canonicalThreadId: show.canonical_thread_id, mergedInto: show.merged_into,
-    ...lanePresentation(show.filing, inventory, inventoryCurrent), hue: show.filing?.color_key || 'neutral',
+    ...lanePresentation(show.filing, group), hue: show.filing?.color_key || 'neutral',
+    detailFacts: threadDetailStatusFacts(currentListRow, show, factsFresh),
     appendProtocol: show.append_protocol,
     appendTarget: allowed && show.append_target
       ? { stream_id: show.append_target.stream_id, generation: show.append_target.generation } : null,
