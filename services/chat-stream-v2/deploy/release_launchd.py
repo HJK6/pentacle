@@ -64,7 +64,8 @@ def stop(label, expected_pid=None, *, run=None):
             return
         sleep(min(POLL_SECONDS, max(0, deadline - monotonic())))
     if pid is not None and state is None:
-        raise RestartError(f"PID {pid} still running after bootout")
+        # A rerun cannot see this process: the job that named it is gone.
+        raise RestartError(f"PID {pid} still running after bootout; end it before running this again")
     raise RestartError(f"{label} still loaded after bootout")
 
 

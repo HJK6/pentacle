@@ -62,9 +62,13 @@ def load(plist, domain):
 def switch_job(plist, rendered):
     domain = f"gui/{os.getuid()}"
     old = plist.read_bytes() if plist.exists() else None
-    was_loaded = launchctl("print", f"{domain}/{LABEL}").returncode == 0
-    if was_loaded:
-        release_launchd.stop(f"{domain}/{LABEL}")
+    try:
+        # Only launchd naming the job as missing counts as absent.
+        was_loaded = release_launchd.job(f"{domain}/{LABEL}") is not None
+        if was_loaded:
+            release_launchd.stop(f"{domain}/{LABEL}")
+    except (release_launchd.RestartError, subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError(f"{LABEL} was not started: {exc}") from None
     try:
         if rendered is None:
             plist.unlink(missing_ok=True)

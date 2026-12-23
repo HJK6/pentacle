@@ -198,3 +198,29 @@ def test_installer_does_not_start_when_the_old_job_stays(restart, launchd, tmp_p
     with pytest.raises((Exception, SystemExit), match="still loaded"):
         restart(tmp_path, monkeypatch)
     assert "bootstrap" not in verbs
+
+
+def test_heartbeat_installer_does_not_treat_an_unknown_state_as_absent(launchd, tmp_path, monkeypatch):
+    fake = launchd()
+    verbs = []
+
+    def unknown(argv, **kwargs):
+        verbs.append(list(argv)[1])
+        if list(argv)[1] == "print":
+            return CompletedProcess(argv, 5, "", "Input/output error")
+        return fake.run(argv, **kwargs)
+
+    monkeypatch.setattr(release_launchd.subprocess, "run", unknown)
+    with pytest.raises(RuntimeError, match="was not started: indeterminate launchd status"):
+        _restart_desk_heartbeat(tmp_path, monkeypatch)
+    assert "bootstrap" not in verbs
+    assert (tmp_path / "heartbeat.plist").read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("restart", INSTALLER_RESTARTS)
+def test_installer_names_a_process_that_outlives_its_job(restart, launchd, tmp_path, monkeypatch):
+    fake = launchd()
+    fake.alive_polls = 10**9
+    with pytest.raises((Exception, SystemExit), match="PID 4242 still running after bootout; end it before running this again"):
+        restart(tmp_path, monkeypatch)
+    assert not fake.started
