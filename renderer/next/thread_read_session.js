@@ -3,8 +3,14 @@
 // Do not expose to a live viewer without an approved principal-bound bridge.
 const { readThreadList, readThreadContext, readTimelinePage } = require('./threads_read_model');
 const { createFilingFreshness } = require('./thread_filing');
-function createFixtureReadAdapter({ request, onChange = () => {}, getInventory = () => ({}),
-  factsCurrent = () => true, filings = createFilingFreshness() }) {
+function createThreadReadCache() {
+  const listeners = new Set();
+  return { list: null, listTicket: 0, resetTicket: 0, pages: new Map(), pageFloors: new Map(),
+    publish() { for (const listener of listeners) listener(); },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); } };
+}
+function createFixtureReadAdapter({ request, requestList, onChange = () => {}, getInventory = () => ({}),
+  factsCurrent = () => true, filings = createFilingFreshness(), cache = createThreadReadCache(), ownsCache = () => true }) {
   if (typeof request !== 'function') throw new TypeError('fixture request required');
   let listEpoch = 0, selectionEpoch = 0, refreshEpoch = 0;
   // A latest read can retire a confirmed projection only if it was issued
@@ -13,7 +19,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   let list = [], selected = null, context = null, entries = [], nextKey = null;
   let listSource = null, listTicket = 0, contextSource = null, factsShow = null, factsEpoch = 0;
   let listFilings = new Map(), filingShow = null;
-  let initialPage = null;
+  let initialPage = null, selectionTicket = 0, openingShow = false;
   let loading = false, error = '', started = false, denied = false;
   filings.observeInventory(getInventory());
   const id = item => JSON.stringify([item.happenedAt, ...item.identity]);
@@ -48,6 +54,33 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     const threads = reply.threads.filter(row => filings.allowsBrowse(row?.thread_id, ticket));
     return threads.length === reply.threads.length ? reply : { ...reply, threads };
   }
+  function cachedPage(threadId) {
+    const saved = cache.pages.get(threadId);
+    return saved && filings.allowsBrowse(threadId, saved.ticket) ? saved : null;
+  }
+  function savePage(page, ticket) {
+    if (!ownsCache() || !contextSource || ticket <= cache.resetTicket || ticket <= (cache.pageFloors.get(selected) ?? 0)
+      || !filings.allowsBrowse(selected, ticket)
+      || ticket < (cache.pages.get(selected)?.ticket ?? 0)) return;
+    cache.pages.set(selected, { page, ticket, contextSource, filingShow });
+  }
+  function retirePage(threadId, ticket = filings.begin()) {
+    if (!ownsCache()) return;
+    cache.pageFloors.set(threadId, Math.max(ticket, cache.pageFloors.get(threadId) ?? 0));
+    if ((cache.pages.get(threadId)?.ticket ?? 0) <= ticket) cache.pages.delete(threadId);
+  }
+  function clearCache(ticket = filings.begin()) {
+    if (ownsCache() && ticket >= cache.listTicket) {
+      cache.list = null; cache.listTicket = ticket; cache.resetTicket = ticket;
+      cache.pages.clear(); cache.pageFloors.clear(); cache.publish();
+    }
+  }
+  if (cache.list) {
+    listTicket = cache.list.ticket;
+    listSource = allowedList(cache.list.reply, listTicket);
+    listFilings = new Map(cache.list.filings);
+    list = readThreadList(listSource, getInventory());
+  }
   function retireDeniedRows() {
     if (!listSource) return false;
     const remaining = allowedList(listSource, listTicket);
@@ -59,7 +92,13 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     list = readThreadList(listSource, getInventory());
     return true;
   }
-  const unsubscribe = filings.subscribe(() => notify(!retireDeniedRows()));
+  const unsubscribe = filings.subscribe(() => {
+    const changed = retireDeniedRows();
+    if (selected && !denied && !filings.allowsBrowse(selected, selectionTicket)) {
+      invalidateSelection(true); notify(); return;
+    }
+    notify(!changed);
+  });
   function clearFacts() {
     factsShow = null;
     if (context) context = { ...context, detailFacts: null };
@@ -92,27 +131,29 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     if (listSource || context) notify(!!context && !invalidateFacts);
   }
   function clear() {
+    clearCache();
     clearFacts(); listSource = null; listTicket = 0; contextSource = null;
     listFilings.clear(); filingShow = null;
     listEpoch++; selectionEpoch++; list = []; selected = null; context = null;
-    entries = []; nextKey = null; initialPage = null; latestAccepted = 0; loading = false; error = ''; started = false; denied = false;
-    filings.invalidateAll(); filings.publish(); notify();
+    entries = []; nextKey = null; initialPage = null; latestAccepted = 0; loading = false; error = ''; started = false; denied = false; openingShow = false;
+    if (ownsCache()) { filings.invalidateAll(); filings.publish(); }
+    notify();
   }
   function deselect() {
     clearFacts(); contextSource = null;
     filingShow = null;
     selectionEpoch++; selected = null; context = null; entries = []; nextKey = null;
-    initialPage = null; latestAccepted = 0; loading = false; error = ''; started = false; denied = false; notify();
+    initialPage = null; latestAccepted = 0; loading = false; error = ''; started = false; denied = false; openingShow = false; notify();
   }
-  function invalidateSelection(retainSelection = false) {
+  function invalidateSelection(retainSelection = false, ticket) {
     // Invalidate in-flight show and timeline requests without choosing a
     // replacement. A later selection must start with a fresh show.
-    if (selected) filings.invalidate(selected);
+    if (selected) { retirePage(selected, ticket); filings.invalidate(selected); }
     filingShow = null;
     selectionEpoch++; clearFacts(); contextSource = null;
     if (!retainSelection) selected = null;
     context = null; entries = []; initialPage = null; nextKey = null; latestAccepted = 0;
-    loading = false; started = false; denied = retainSelection; error = 'Thread unavailable';
+    loading = false; started = false; denied = retainSelection; openingShow = false; error = 'Thread unavailable';
     filings.publish();
   }
   async function show(threadId, filingOnly = false) {
@@ -144,9 +185,16 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     }
   }
   async function loadList({ isCurrent, onAccepted, passive = false } = {}) {
-    const epoch = ++listEpoch, ticket = filings.begin();
+    const epoch = ++listEpoch;
+    let ticket = filings.begin();
     try {
-      const response = await request({ type: 'thread_ledger.thread.list', overview: true, view: 'open_attention' }, passive);
+      let response;
+      if (requestList) {
+        const result = await requestList(ticket, passive);
+        ticket = result.ticket;
+        if (result.error) throw result.error;
+        response = result.response;
+      } else response = await request({ type: 'thread_ledger.thread.list', overview: true, view: 'open_attention' }, passive);
       if (epoch !== listEpoch || (isCurrent && !isCurrent())) return;
       const reply = allowedList(response, ticket);
       const rows = readThreadList(reply, getInventory());
@@ -160,11 +208,18 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       const currentRow = reply.threads.find(row => row.thread_id === selected);
       if (selected && JSON.stringify(previousRow) !== JSON.stringify(currentRow)) clearFacts();
       listSource = reply; listTicket = ticket;
+      if (ownsCache() && ticket >= cache.listTicket) {
+        cache.listTicket = ticket;
+        cache.list = { reply, ticket, filings: new Map(readings) };
+        for (const row of rows) if (row.mergedInto || row.canonicalThreadId !== row.id || row.threadState === 'unregistered') retirePage(row.id, ticket);
+        cache.publish();
+      }
       // Suppress idle repaints only for polling. Even an empty initial list mounts the composer.
       if (isCurrent && !selected && !error && JSON.stringify(rows) === JSON.stringify(list)) return;
       list = rows;
       let selectedRow = selected && list.find(row => row.id === selected);
-      if (selected && !denied && !selectedRow && reply.view === 'open_attention') {
+      const awaitingInitialShow = selected && !selectedRow && reply.view === 'open_attention' && openingShow;
+      if (selected && !denied && !selectedRow && reply.view === 'open_attention' && !awaitingInitialShow) {
         // A filtered list is not an access decision. Require a current,
         // exact show and preserve the existing draft and timeline window.
         filingShow = null; notify(true);
@@ -178,24 +233,26 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
           acceptFacts(shown.reply, factsTicket);
         }
       }
-      const invalid = selected && !denied && (!selectedRow || selectedRow.mergedInto
+      const invalid = selected && !denied && !awaitingInitialShow && (!selectedRow || selectedRow.mergedInto
         || (selectedRow.canonicalThreadId && selectedRow.canonicalThreadId !== selected)
         || selectedRow.threadState === 'unregistered');
-      if (invalid) invalidateSelection(); else error = '';
+      if (invalid) invalidateSelection(false, ticket); else error = '';
       notify();
     } catch (_) {
       if (epoch === listEpoch && (!isCurrent || isCurrent())) {
+        clearCache(ticket);
         for (const id of listFilings.keys()) filings.observe(id, null, ticket);
         listFilings.clear(); filings.publish();
         list = []; listSource = null; listTicket = 0;
-        if (selected) invalidateSelection();
+        if (selected) invalidateSelection(false, ticket);
         error = 'List unavailable'; notify();
       }
     }
   }
-  async function loadPage(epoch) {
-    if (!selected || !context || denied || loading || (started && nextKey === null)) return;
-    const threadId = selected, cursor = started ? nextKey.slice() : null, factsTicket = factsEpoch;
+  async function loadPage(epoch, replaceCached = false) {
+    if (!selected || !context || denied || openingShow || loading || (!replaceCached && started && nextKey === null)) return;
+    const threadId = selected, cursor = !replaceCached && started ? nextKey.slice() : null, factsTicket = factsEpoch;
+    const pageTicket = filings.begin();
     loading = true; error = ''; notify();
     try {
       const payload = { type: 'thread_ledger.timeline', thread: threadId, full: true,
@@ -204,14 +261,15 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       const reply = await request(payload);
       if (epoch !== selectionEpoch || selected !== threadId) return;
       const page = readTimelinePage(reply);
+      if (replaceCached) entries = [];
       merge(page.entries);
       // The decoder verifies next_key against the final source row before
       // the view reverses ledger order. Never derive it from displayed rows.
       nextKey = page.nextKey; started = true;
-      if (latest !== null) latestAccepted = latest;
+      if (latest !== null) { latestAccepted = latest; savePage(page, pageTicket); }
     } catch (_) { if (epoch === selectionEpoch) {
       if (factsTicket === factsEpoch) clearFacts();
-      error = 'History unavailable';
+      if (!replaceCached) error = 'History unavailable';
     } }
     finally { if (epoch === selectionEpoch) { loading = false; notify(); } }
   }
@@ -219,29 +277,41 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
     if (typeof threadId !== 'string' || !threadId) throw new TypeError('threadId required');
     const epoch = ++selectionEpoch;
     const factsTicket = clearFacts(); contextSource = null; filingShow = null;
+    selectionTicket = filings.begin();
     selected = threadId; context = null; entries = []; initialPage = null; nextKey = null; latestAccepted = 0;
-    started = false; loading = false; denied = false; error = ''; notify();
+    started = false; loading = false; denied = false; error = ''; openingShow = true;
+    const saved = cachedPage(threadId);
+    if (saved) {
+      contextSource = saved.contextSource; filingShow = saved.filingShow;
+      context = readThreadContext(contextSource, threadId, getInventory());
+      entries = saved.page.entries.slice(); nextKey = saved.page.nextKey; started = true;
+    }
+    notify();
     try {
       const shown = await show(threadId);
       if (epoch !== selectionEpoch || selected !== threadId) return;
+      openingShow = false;
       context = shown.detail; contextSource = shown.reply;
       // Preserve the selected identity. No silent switch to a merge survivor.
       if (context.mergedInto || (context.canonicalThreadId && context.canonicalThreadId !== threadId)
         || context.state === 'unregistered') {
+        retirePage(threadId);
         clearFacts(); contextSource = null; context = null; entries = []; nextKey = null; started = false; loading = false;
         error = 'Thread unavailable'; notify(); return;
       }
       acceptFacts(shown.reply, factsTicket);
       notify();
-      const pending = loadPage(epoch); initialPage = pending;
+      const pending = loadPage(epoch, !!saved); initialPage = pending;
       try { await pending; } finally { if (initialPage === pending) initialPage = null; }
     } catch (_) { if (epoch === selectionEpoch && selected === threadId) {
+      openingShow = false;
+      retirePage(threadId);
       clearFacts(); contextSource = null; context = null; entries = []; nextKey = null; started = false; loading = false;
       error = 'Thread unavailable'; notify();
     } }
   }
   async function refreshLatest({ refreshShow = false, refreshFiling = false } = {}) {
-    if (!selected || !context || denied) return;
+    if (!selected || !context || denied || openingShow) return;
     const threadId = selected, epoch = selectionEpoch, ticket = ++refreshEpoch;
     const current = () => epoch === selectionEpoch && selected === threadId && ticket === refreshEpoch;
     const hadFacts = context.detailFacts !== null;
@@ -259,7 +329,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       // Publish only a complete bridge between the latest and loaded windows.
       const known = new Set(entries.map(id)), fresh = [], cursors = new Set();
       let cursor = null, firstPage = null;
-      const latest = ++latestRequested;
+      const latest = ++latestRequested, pageTicket = filings.begin();
       do {
         const reply = await request({ type: 'thread_ledger.timeline', thread: threadId, full: true,
           ...(cursor ? { after_key: cursor } : {}) });
@@ -274,6 +344,7 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
       } while (true);
       merge(fresh, started);
       latestAccepted = latest;
+      savePage(firstPage, pageTicket);
       // A successful empty initial load has no older cursor to preserve.
       if (!started || !known.size) { nextKey = firstPage.nextKey; started = true; }
       if (shown && refreshShow) acceptFacts(shown.reply, factsTicket);
@@ -287,6 +358,12 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   function denySelection(threadId) {
     if (selected !== threadId) return;
     filings.denyBrowse(threadId);
+    retirePage(threadId);
+    if (ownsCache() && cache.list) {
+      cache.list.filings.delete(threadId);
+      cache.list = { ...cache.list, reply: allowedList(cache.list.reply, cache.list.ticket) };
+      cache.publish();
+    }
     invalidateSelection(true);
     notify();
   }
@@ -297,8 +374,9 @@ function createFixtureReadAdapter({ request, onChange = () => {}, getInventory =
   }
   return { loadList, select, deselect, denySelection, loadOlder: () => loadPage(selectionEpoch), refreshLatest,
     readShow: async (threadId, filingOnly = false) => (await show(threadId, filingOnly)).reply,
-    refreshFiling: () => selected && context && !denied ? show(selected, true) : Promise.resolve(),
+    refreshFiling: () => selected && context && !denied && !openingShow ? show(selected, true) : Promise.resolve(),
     refreshInventory, invalidateDetailFacts, invalidateFiling, clear, snapshot: state,
+    hasCachedList: () => !!listSource, hasCachedPage: id => !!cachedPage(id),
     destroy() { unsubscribe(); listEpoch++; selectionEpoch++; } };
 }
-module.exports = { createFixtureReadAdapter };
+module.exports = { createFixtureReadAdapter, createThreadReadCache };
