@@ -305,15 +305,18 @@ def test_resume_reopens_the_original_stream_and_chat(cell):
     assert live_panes_on(cell, chat) == ['cj-a']
     assert len(stub.calls('create-chat')) == creates
 
-    # A broken stored binding is refused as unknown.
+    # A broken stored binding is refused as unknown, whatever shape it decodes to.
     close(cell, 'cj-b')
     b = row(cell, 'cj-b')
-    broken = {**b['observer_binding'], 'cursor': {**b['observer_binding']['cursor'], 'chat_id': 'not-a-uuid'}}
+    bad_chat = {**b['observer_binding'], 'cursor': {**b['observer_binding']['cursor'], 'chat_id': 'not-a-uuid'}}
     import sqlite3
-    conn = sqlite3.connect(cell.daemon.db, timeout=10)
-    with conn:
-        conn.execute('UPDATE sessions SET observer_binding=? WHERE host=? AND session_name=?',
-                     (json.dumps(broken), rm.LOCAL_HOST, 'cj-b'))
-    conn.close()
-    rc, out, err = resume(cell, b['claude_session_id'])
-    assert rc != 0 and 'No closed Cursor chat with that id is known here.' in out + err
+    for stored in ('{not json', json.dumps(['cursor', b['observer_binding']]), json.dumps('cursor'),
+                   json.dumps({**b['observer_binding'], 'cursor': ['not', 'a', 'mapping']}), json.dumps(bad_chat)):
+        conn = sqlite3.connect(cell.daemon.db, timeout=10)
+        with conn:
+            conn.execute('UPDATE sessions SET observer_binding=? WHERE host=? AND session_name=?',
+                         (stored, rm.LOCAL_HOST, 'cj-b'))
+        conn.close()
+        rc, out, err = resume(cell, b['claude_session_id'])
+        assert rc != 0 and 'No closed Cursor chat with that id is known here.' in out + err, (stored, out, err)
+        assert 'cursor_resume_not_found' in out + err, (stored, out, err)

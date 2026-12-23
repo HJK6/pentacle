@@ -1314,7 +1314,8 @@ class SpawnCtl:
         if len(matches) != 1 or matches[0].get("host") != host:
             raise refuse("cursor_resume_not_found")
         prior = matches[0]
-        binding = (prior.get("observer_binding") or {}).get("cursor")
+        stored = prior.get("observer_binding")
+        binding = stored.get("cursor") if isinstance(stored, dict) else None
         try:
             if (not isinstance(binding, dict) or binding.get("session_id") != session_id
                     or str(uuid.UUID(str(binding.get("chat_id")))) != binding.get("chat_id")

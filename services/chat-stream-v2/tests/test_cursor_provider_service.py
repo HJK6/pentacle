@@ -540,6 +540,23 @@ def test_mobile_accept_providers(monkeypatch):
         assert list(reply(client)['available_models']) == ['claude', 'codex', 'gemini', 'cursor']
 
 
+@pytest.mark.parametrize('stored', ['{not json', ['cursor', {}], 'cursor', {'cursor': ['not', 'a', 'mapping']},
+                                    {'cursor': {'session_id': SID, 'chat_id': 'not-a-uuid', 'cwd': '/work'}}])
+def test_resume_refuses_a_broken_binding_of_any_shape(stored):
+    prior = {'host': 'local', 'session_name': 'cj-b', 'provider': 'cursor', 'claude_session_id': SID,
+             'status': 'closed', 'observer_binding': stored}
+
+    async def list_sessions(status=None):
+        return [prior]
+
+    ctl = SpawnCtl(store=SimpleNamespace(list_sessions=list_sessions), sessions=SimpleNamespace(local_host='local'),
+                   tmux=None, machine=None)
+    with pytest.raises(VerbError) as refused:
+        asyncio.run(ctl._cursor_resume_target({}, 'local', None, SID))
+    assert refused.value.code == 'cursor_resume_not_found'
+    assert str(refused.value) == 'No closed Cursor chat with that id is known here.'
+
+
 def test_resume_uses_the_stored_model_unless_one_is_given(stub, seats):
     ctl = ctl_for(machine_for(stub, seats))
     stored = {'chat_id': str(uuid.uuid4()), 'cwd': str(seats.resolve()), 'model': 'cursor-extra'}
