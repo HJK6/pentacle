@@ -160,6 +160,7 @@ FEATURE_GROUPS = (
     ("usage_accounting", ("UsageStoreMixin.record_usage_checked",)),
     ("session_lineage", ("Store.list_session_lineage",)),
     ("composite_activity", ("_RoutingStoreMixin.assistant_composite_activity_summary",)),
+    ("direct_queued_delivery", ("AssistantComposite.reconcile_direct_delivery.",)),
     ("desk_child_transfer", ("Store._children_for_desk_transfer.",)),
     ("overdue_reminders", ("AssistantLaneRulings._overdue_unchanged.",)),
     ("work_projects", ("WorkProjects.",)),

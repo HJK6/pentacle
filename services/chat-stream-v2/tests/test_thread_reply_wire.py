@@ -21,6 +21,15 @@ from test_thread_replies import DELIVERY, ENFORCE, MODE, notices, setting, tick
 BODY = "Please check the entire request, including all context after the eightieth character.\nSecond line."
 
 
+def assert_return_reference(notice, thread, reason):
+    body = notice["body"]
+    assert notice["notice_id"] == "thread_lead_return:input-first"
+    assert f"Thread {thread}" in body.splitlines()
+    assert f"Message first returned to you ({reason}). Lead acknowledged: no" in body.splitlines()
+    assert "A final answer is still due, even after acknowledgment." in body.splitlines()
+    assert all(line not in body for line in BODY.splitlines())
+
+
 async def setup(h):
     h.desk = OLD, (await h.store.fetch_session(*OLD.split(":")))["session_generation"]
     h.desk_token = await grant(h, h.desk)
@@ -130,7 +139,7 @@ async def test_return_and_assistant_commands(tmp_path, monkeypatch, path):
         await tick(h, 300)
         notice, = await notices(h, "thread_lead_return")
         assert notice["recipient_stream_id"] == OLD and json.loads(notice["metadata"])["root_generation"] == h.desk[1]
-        assert all(word in notice["body"] for word in (BODY, "lead_silent", h.thread, "A"))
+        assert_return_reference(notice, h.thread, "lead_silent")
         await cli(h, final, lead=True, error="thread_reply_returned")
         commands = [line for line in notice["body"].splitlines() if line.startswith("agent-orch assistant")]
         if path == "direct":

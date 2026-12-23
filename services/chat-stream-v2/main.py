@@ -590,6 +590,7 @@ def assemble_server(**kwargs) -> Server:
     from household import Household
     from retro_guidance_rpc import RetroGuidance
     from seat_token_telemetry import SeatTokenTelemetry
+    import thread_chat
     from thread_delivery_cutover import attachment_allowed, role_binding
     from thread_delivery_shadow import DeliveryShadow
     from thread_ledger import LOCK_FREE_READS, ThreadLedger
@@ -630,6 +631,7 @@ def assemble_server(**kwargs) -> Server:
         server.store.report_accepted_projection = report_accepted
         server.store.attachment_intent_check = attachment_allowed
         server.store.subscriber_role_binding = role_binding
+        server.store.registered_chat = thread_chat
     server.handlers.update(server.thread_ledger.wire_handlers())
     server.lock_free_reads.update(LOCK_FREE_READS)
     server.retro_guidance = RetroGuidance(server) if server.store is not None else None
@@ -970,6 +972,12 @@ async def run(args: argparse.Namespace) -> int:
             sessions=sessions,
         )
     server.assistant_composites = assistant_composites
+
+    def observe_chat_commit(event):
+        for composite in assistant_composites.values():
+            composite.observe_direct_delivery(event)
+
+    server.chat_commit_observer = observe_chat_commit
     # Primary alias: existing single-composite call sites (notify binding,
     # backend routing-integrity, watch-wake root, handler resolution fallbacks)
     # keep referring to the primary byte-identically.
@@ -1220,6 +1228,11 @@ async def run(args: argparse.Namespace) -> int:
         for _composite in assistant_composites.values():
             _composite.turn_observer = presence
             presence.turn_listeners.append(_composite.bound_turn_observed)
+        presence.bound_turn_targets = lambda: {
+            (composite.config.direct_primary_stream_id, composite.config.direct_primary_generation)
+            for composite in assistant_composites.values()
+            if composite.enabled and composite.config.direct_primary
+        }
     # Host and session liveness share one projection: every breaker flip emits
     # host.status and applies the same state to UI-visible inventory rows.
     host_status_change_lock = asyncio.Lock()
@@ -1549,6 +1562,10 @@ async def run(args: argparse.Namespace) -> int:
     # 3. Background tasks start last, each under the loop rules
     #    (cadence, per-pass cap, backoff, kill switch).
     tasks: list[asyncio.Task] = [asyncio.create_task(watchdog.run_consumer(), name="stall-handoff")]
+    for composite in assistant_composites.values():
+        if composite.enabled:
+            tasks.append(asyncio.create_task(composite.run_direct_delivery_reconciliation(),
+                                             name="assistant-direct-delivery"))
     tasks.append(asyncio.create_task(server.desk_heartbeat.run_forever(), name="heartbeat-silence"))
     if restart_task is not None:
         tasks.append(restart_task)

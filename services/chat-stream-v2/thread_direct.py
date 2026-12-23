@@ -156,7 +156,7 @@ def _receipt(conn, turn, attempt, actor):
 
 def _answer(conn, turn, attempt, actor):
     """Find the first native final response after this exact proven USER occurrence."""
-    from thread_filing import _first_final, _proven_input
+    from thread_filing import first_native_final, _proven_input
 
     if turn["reply_event_id"] is not None:
         row = tags.bound_event(conn, turn["reply_event_id"])
@@ -169,13 +169,10 @@ def _answer(conn, turn, attempt, actor):
     rows = [row for row in rows if (json.loads(row["meta_json"]).get("_input_proof") or {}).get(
         "proof_generation") == attempt["generation"]]
     archived = tags.archived_event_table(conn)
-    source = _proven_input(conn, rows, attempt["stream_id"], archived)
+    source = _proven_input(conn, rows, attempt["stream_id"], archived, strict=False)
     if source is None:
         return None
-    transcript = (json.loads(source["event_json"]).get("raw") or {}).get("source_session_identity")
-    hot = _first_final(conn, "main.session_event_tail", source, transcript)
-    cold = _first_final(conn, archived, source, transcript) if archived else None
-    return min((row for row in (hot, cold) if row is not None), key=lambda row: row["event_id"], default=None)
+    return first_native_final(conn, source, archived)
 
 
 def activity(conn, thread_id):

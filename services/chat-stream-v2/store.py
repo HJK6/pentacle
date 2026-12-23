@@ -110,7 +110,6 @@ from store_routing import (
     ROUTING_INTEGRITY_NOTICE_DDL,
     ModelRoutingHooks,
     _RoutingStoreMixin,
-    _end_return_notices_conn,
     _routing_iso_now,
 )
 from store_specs import (
@@ -832,6 +831,9 @@ def _valid_send_alias(conn, row, source, physical):
     meta = _send_metadata(row)
     if scope is None or meta is None or "_input_proof" in meta:
         return False
+    original = (_send_metadata(physical[0]) or {}).get("_registered_chat")
+    if (original != meta.get("_registered_chat") or original and row["wire_digest"] != physical[0]["wire_digest"]):
+        return False
     if "_send_lifecycle" in meta:
         return _send_lifecycle_marker(meta) == scope
     birth, generation = scope
@@ -1376,18 +1378,18 @@ def _retained_send_events(conn, anchor):
     return hot if hot is not None else archived
 
 
-def _insert_provider_queued_send_receipt(conn, latest):
+def _insert_observed_send_landing(conn, latest, *, reason, commit=True):
     return _insert_send_receipt_row(
         conn, to_stream_id=latest["to_stream_id"], request_id=latest["request_id"], receipt_id=latest["receipt_id"],
         state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
         display_text=latest["display_text"], content_kind=latest["content_kind"],
         attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
-        reason="provider_queued", attempts=latest["attempts"], created_at=iso_now(),
+        reason=reason, attempts=latest["attempts"], created_at=iso_now(),
         from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
-        actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
+        actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"], commit=commit)
 
 
-def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False):
+def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False, direct_dispatch_id=None):
     """A provider occurrence can settle exactly one physical send's proof window."""
     from receipt_proof import epoch
     from tell_proof import send_user_occurrence
@@ -1397,7 +1399,7 @@ def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False):
     occurrence = send_user_occurrence(
         conn, delivery, epoch(claim["created_at"]), claim["display_text"],
         lambda event: _send_event_matches_source(conn, target, event, source),
-        queued=queued,
+        queued=queued, direct_dispatch_id=direct_dispatch_id,
     )
     if occurrence is None:
         return None
@@ -1512,7 +1514,7 @@ def _bound_send_user_is_valid(conn, claim, binding):
     ))
 
 
-def physical_send_user_occurrence(conn, target, source, wire, *, scope=None):
+def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, allow_queued=True):
     """Resolve the physical owner's USER in the supplied or current lifecycle."""
     from tell_proof import send_proofs
 
@@ -1528,7 +1530,24 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None):
         delivery = payload["delivery"]
         if (delivery["_send_request_id"], delivery["_send_receipt_id"]) != source:
             continue
-        return _proved_send_user_conn(conn, physical[0], delivery, (data["delivery"] for data in candidates))
+        deliveries = [data["delivery"] for data in candidates]
+        occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
+        if occurrence or not allow_queued or delivery.get("proof_event_id") is not None:
+            return occurrence
+        # Queue admission is not consumption. Only the exact, trusted physical
+        # receipt and its later stamped native USER qualify for this readback.
+        latest = physical[-1]
+        if (latest["reason"] != "provider_queued" or latest["state"] != "landed"
+                or latest["delivery"] != "landed" or not latest["submission_confirmed"]
+                or not latest["actor_trusted"]):
+            return None
+        queued = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)
+        if queued:
+            event = _retained_send_events(conn, queued.anchor)
+            stamp = json.loads(event["event_json"]) if event else {}
+            if (stamp.get("request_id"), stamp.get("receipt_id")) == source:
+                return queued
+        return None
     return None
 
 
@@ -3362,6 +3381,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.report_accepted_projection = None
         self.attachment_intent_check = None
         self.subscriber_role_binding = None
+        # One policy shared by authenticated ingress, reservation and physical input.
+        self.registered_chat = None
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
@@ -4620,8 +4641,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
              canonical_json, dispatch_id, reply_to_message_id, reply_to_question_id, "status", "[]", "[]",
              int(cur.lastrowid), _routing_iso_now()),
         )
-        if route["turn_reply"] == "returned":
-            _end_return_notices_conn(conn, composite_stream_id, int(cur.lastrowid), _routing_iso_now())
         log.info(
             "assistant_mirror_turnfinal_projected source_event_id=%s trigger_event_id=%s "
             "dispatch_id=%s composite_event_id=%s",
@@ -4738,8 +4757,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             notice_id = "dispatch_no_reply:" + dispatch_id
             if conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone():
                 return
-            if conn.execute("SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND dispatch_id=? LIMIT 1",
-                            (composite_stream_id, dispatch_id)).fetchone():
+            from store_routing import _member_answered_conn
+            if _member_answered_conn(conn, composite_stream_id, route["input_identity"]):
                 return
             from outbound_notices import ensure_notice_marker
             from store_routing import _insert_outbound_notice_conn, direct_reply_commands
@@ -4849,6 +4868,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # all ambiguous delivery states, including a held receipt, until the
         # matching final publication or a proven no-submit failure. A landed,
         # unpublished dispatch's own turn final was projected above.
+        from store_routing import DISPATCH_PENDING
         open_route = conn.execute(
             "SELECT 1 FROM v2_assistant_composite_routes r "
             "WHERE r.stream_id=? AND r.routing_state='resolved' "
@@ -4856,10 +4876,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             "AND r.dispatch_id IS NOT NULL "
             "AND r.delivery_state IN ('intent','committed_pending','uncertain','landed') "
             "AND json_extract(r.route_json,'$.admission_mode')='direct_primary' "
-            "AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p "
-            "WHERE p.stream_id=r.stream_id AND p.dispatch_id=r.dispatch_id "
-            "AND p.publish_kind='prose' "
-            "AND json_extract(p.canonical_payload_json,'$.response_state')='final') "
+            f"AND {DISPATCH_PENDING} "
             "LIMIT 1", (binding[0], source_stream_id, source_generation),
         ).fetchone()
         if open_route is not None:
@@ -5426,10 +5443,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                    cols, attendance_gate, observation_available=attendance_available, deadline=attendance_deadline)
             custody_child = _session_for_stream_conn(conn, f"{host}:{session_name}") if transfer_child_watch_custody else None
             assign = ", ".join(f"{k}=?" for k in cols)
-            cur = conn.execute(
-                f"UPDATE sessions SET {assign} WHERE host=? AND session_name=?",
-                [*(_enc(k, v) for k, v in cols.items()), host, session_name],
-            )
+            try:
+                cur = conn.execute(
+                    f"UPDATE sessions SET {assign} WHERE host=? AND session_name=?",
+                    [*(_enc(k, v) for k, v in cols.items()), host, session_name],
+                )
+            except sqlite3.IntegrityError:
+                # A delivery fence refusal must not leak an open transaction to the next receipt.
+                conn.rollback()
+                raise
             if cur.rowcount == 0:
                 conn.commit()
                 return None
@@ -9559,7 +9581,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     or len({r["receipt_id"] for r in rows}) != 1
                     or _send_attempt_lifecycle(conn, rows) != _history_lifecycle_conn(conn, target, None)):
                 return None
-            inserted = _insert_provider_queued_send_receipt(conn, latest)
+            inserted = _insert_observed_send_landing(conn, latest, reason="provider_queued")
             row = history_query(conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
                                (inserted["receipt_rowid"],)).fetchone()
             return _project_send_receipt_row(conn, row)
@@ -9632,8 +9654,25 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             elif thread_public_claim is not None:
                 raise ValueError("thread_public_append_request_conflict")
             scope = _history_lifecycle_conn(conn, target, None)
+            meta = _send_metadata({"meta_json": meta_json}) or {}
+            chat = meta.get("_registered_chat")
+            if thread_public_claim is None and actor_trusted and str(actor).startswith("operator:"):
+                if self.registered_chat is not None:
+                    self.registered_chat.verify_binding(conn, target, chat, actor)
+                elif chat:
+                    raise ValueError("thread_chat_stale")
             identity = (target, actor, actor_trusted, opt or None, str(display_text or ""), encoded_attachments)
+
+            def require_same_chat(admission):
+                prior = (_send_metadata(admission) or {}).get("_registered_chat")
+                if chat or prior:
+                    if (prior != chat or _send_logical_identity(admission) != identity
+                            or admission["wire_digest"] != wire_digest):
+                        raise ValueError("thread_chat_request_conflict")
+
             history = _send_receipt_history(conn, target, request, receipt_stream=target)
+            if history:
+                require_same_chat(history[0])
             exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
             prior_delivery = None
             if exact is not None:
@@ -9651,7 +9690,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     return {"coalesced": True, "winner": _unconfirmed_send_projection(latest)}
                 prior_delivery = history[-1]
 
-            meta = _send_metadata({"meta_json": meta_json}) or {}
             meta["_send_lifecycle"] = list(scope)
             if opt:
                 matches = history_query(conn,
@@ -9668,6 +9706,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         continue
                     physical = _physical_send_rows(conn, target, source)
                     admission = physical[0]
+                    require_same_chat(admission)
                     if _send_is_alias(match):
                         admission = _send_receipt_history(
                             conn, target, match["request_id"], receipt_id=match["receipt_id"], receipt_stream=target,
@@ -10183,7 +10222,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     else:
                         eligible = stamped
                     if (eligible and _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)):
-                        _insert_provider_queued_send_receipt(conn, latest)
+                        _insert_observed_send_landing(conn, latest, reason="provider_queued")
                         continue
                 occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
                 if occurrence is not None:

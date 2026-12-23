@@ -758,7 +758,7 @@ async def test_send_queue_classification_across_ingest_startup(tmp_path, monkeyp
 
 # -- the transcript path's counts, under a real ingest (repair 5) ---------------
 
-def _counted_world(tmp_path):
+def _counted_world(tmp_path, *, file_backed=False):
     """The round-trip journey (`test_send_round_trips`) on a local Claude seat
     read by an ingest. The seat's user record lands from another task during
     the paste, as ingest appends it, so only the send's own submits count."""
@@ -769,7 +769,7 @@ def _counted_world(tmp_path):
         from v2_runtime import iso_now
 
         tmux = SilentTmux()
-        store, server, worker = await world(tmp_path, tmux)
+        store, server, worker = await world(tmp_path, tmux, file_backed=file_backed)
         comms = server.comms
         ingest = bare_ingest(comms.sessions, host="host-a")
         comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
@@ -825,7 +825,7 @@ def test_an_operator_transcript_send_adds_the_one_tail_read(tmp_path):
     from test_send_round_trips import OPERATOR_COMMS
 
     async def go():
-        tmux, store, server, worker = await _counted_world(tmp_path)()
+        tmux, store, server, worker = await _counted_world(tmp_path, file_backed=True)()
         try:
             names: list[str] = []
             original, owner = store.submit, []

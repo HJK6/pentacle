@@ -637,9 +637,7 @@ def _open_direct_dispatches_conn(conn: sqlite3.Connection, stream_id: str,
            "WHERE r.stream_id=? AND r.routing_state='resolved' AND r.dispatch_id IS NOT NULL "
            "AND r.delivery_state IN ('intent','committed_pending','uncertain','landed') "
            "AND json_extract(r.route_json,'$.admission_mode')='direct_primary' "
-           "AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p "
-           "WHERE p.stream_id=r.stream_id AND p.dispatch_id=r.dispatch_id AND p.publish_kind='prose' "
-           "AND json_extract(p.canonical_payload_json,'$.response_state')='final')")
+           f"AND {DISPATCH_PENDING}")
     sql += thread_reply_duty.exclude_held(conn)
     params: list[Any] = [stream_id]
     if target is not None:
@@ -663,21 +661,44 @@ def _direct_acknowledgment(direct_dispatch, kind, payload, key, dispatch):
             and key == "publish:" + dispatch + ":ack")
 
 
+def publication_response(*, first=False, dispatch=False):
+    """SQL for one receipt, aliased p. Only an acknowledgment can end just first-response duty."""
+    states = "('acknowledged','final')" if first else "('final')"
+    state = f"json_extract(p.canonical_payload_json,'$.response_state') IN {states}"
+    if dispatch and not first:
+        return f"(p.publish_kind='prose' AND {state})"
+    return f"(p.publish_kind='result' OR {state})"
+
+
+def pending_input(stream="r.stream_id", member="r.input_identity", *, first=False, dispatch=False):
+    column = "dispatch_id" if dispatch else "reply_to_message_id"
+    return f"""NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
+               WHERE p.stream_id={stream} AND p.{column}={member}
+               AND {publication_response(first=first, dispatch=dispatch)})"""
+
+
+SAVED_PENDING = """route_id GLOB 'thread-route-*'
+    AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END='thread_v2'
+    AND answered_by_event_id IS NULL AND error_code IS NOT 'dropped'"""
+DIRECT_PENDING = "f.reply_state IN ('waiting','no_reply')"
+DISPATCH_PENDING = pending_input(member="r.dispatch_id", dispatch=True)
+
+
+_ACTIVITY = f"""(r.route_id IN (SELECT route_id FROM v2_assistant_composite_routes
+                             WHERE stream_id=? ORDER BY created_at DESC LIMIT 2000)
+               OR ({pending_input()} AND (
+                   (r.routing_state!='routing_failed' AND COALESCE(r.delivery_state,'')!='failed')
+                   OR EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
+                              WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
+                              AND json_extract(p.canonical_payload_json,'$.response_state')='acknowledged'))))"""
+
+
 def _member_answered_conn(conn: sqlite3.Connection, stream_id: str, member_id: str) -> bool:
-    """A member input has had a first reply (acknowledgment or final/result)."""
-    return conn.execute(
-        "SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND reply_to_message_id=? "
-        "AND (publish_kind='result' OR json_extract(canonical_payload_json,'$.response_state') "
-        "IN ('acknowledged','final')) LIMIT 1", (stream_id, member_id)).fetchone() is not None
+    return not conn.execute("SELECT " + pending_input("?", "?", first=True), (stream_id, member_id)).fetchone()[0]
 
 
 def _member_finalized_conn(conn: sqlite3.Connection, stream_id: str, member_id: str) -> bool:
-    """A member input has had its final answer (a result or a final prose),
-    distinct from a mere acknowledgment."""
-    return conn.execute(
-        "SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND reply_to_message_id=? "
-        "AND (publish_kind='result' OR json_extract(canonical_payload_json,'$.response_state')='final') "
-        "LIMIT 1", (stream_id, member_id)).fetchone() is not None
+    return not conn.execute("SELECT " + pending_input("?", "?"), (stream_id, member_id)).fetchone()[0]
 
 
 def _end_return_notices_conn(conn, stream, event_id, stamp):
@@ -702,11 +723,6 @@ def _record_pass_response_conn(conn, stream_id, stored, payload):
         covered = ids.intersection(members)
         if not covered:
             continue
-        conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?, terminal_reason='reply_received',
-                        lease_owner=NULL, lease_until=NULL WHERE terminal_at IS NULL AND delivered_at IS NULL
-                        AND notice_id IN (SELECT 'dispatch_no_reply:' || dispatch_id
-                            FROM v2_assistant_composite_publications WHERE event_id=? AND stream_id=?)""",
-                     (stored["created_at"], stored["event_id"], stream_id))
         receipts = json.loads(row["first_response_json"])
         for member in covered:
             receipts.setdefault(member, {"publication_key": stored["publication_key"], "event_id": stored["event_id"],
@@ -801,10 +817,7 @@ def _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_genera
                json_extract(r.route_json,'$.home_thread_id') AS home_thread_id
         FROM v2_assistant_composite_routes r
         WHERE r.stream_id=? AND {_ORDINARY_INPUT} {thread_reply_duty.exclude_held(conn)}
-        AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
-                        WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
-                        AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')
-                             IN ('acknowledged','final')))
+        AND {pending_input(first=True)}
         ORDER BY r.created_at,r.rowid""", (stream_id,))
     return [dict(row) for row in rows if _original_owner(row) == (owner_stream_id, owner_generation)]
 
@@ -1359,6 +1372,26 @@ def _check_combined_final_conn(conn, stream_id, owner, covered, groups, tags, ta
             raise ValueError("assistant_publish_reply_tags_conflict")
 
 
+def select_reply_members(group, anchor, payload):
+    """Common frozen membership check, after the caller proves scope and authority."""
+    selector = payload.get("reply_set")
+    if group is None or selector and selector != group["digest"]:
+        raise ValueError("assistant_publish_reply_set_unknown")
+    covered = payload.get("reply_to_message_ids", [anchor])
+    if selector:
+        if "reply_subset" in payload and not group["splittable"]:
+            raise ValueError("assistant_publish_reply_incomplete")
+        covered = payload.get("reply_subset", group["members"])
+    if (not isinstance(covered, list) or not all(isinstance(m, str) for m in covered)
+            or len(set(covered)) != len(covered)):
+        raise ValueError("assistant_publish_reply_uncovered")
+    if anchor not in covered or not set(covered).issubset(group["members"]):
+        raise ValueError("assistant_publish_reply_uncovered")
+    if not group["splittable"] and set(covered) != set(group["members"]):
+        raise ValueError("assistant_publish_reply_incomplete")
+    return covered
+
+
 def _resolve_first_reply_conn(conn, stream_id, payload, tags, tags_present):
     """Resolve a fresh, direct publication under the writer lock. Frozen sets
     remain binding even when new intake has been switched to compatibility mode.
@@ -1404,16 +1437,7 @@ def _resolve_first_reply_conn(conn, stream_id, payload, tags, tags_present):
     if payload.get("response_state") not in {"acknowledged", "final"} and payload["publish_kind"] != "result":
         raise ValueError("assistant_publish_reply_incomplete")
     group = next((g for g in _reply_sets_for_pass_conn(conn, stream_id, frozen) if anchor in g["members"]), None)
-    if group is None or selector and selector != group["digest"]:
-        raise ValueError("assistant_publish_reply_set_unknown")
-    if selector:
-        if "reply_subset" in payload and not group["splittable"]:
-            raise ValueError("assistant_publish_reply_incomplete")
-        covered = payload.get("reply_subset", group["members"])
-    if anchor not in covered or not set(covered).issubset(group["members"]):
-        raise ValueError("assistant_publish_reply_uncovered")
-    if not group["splittable"] and set(covered) != set(group["members"]):
-        raise ValueError("assistant_publish_reply_incomplete")
+    covered = select_reply_members(group, anchor, payload)
     eligible = {r["input_identity"] for r in _pending_ordinary_inputs_conn(conn, stream_id, *owner)}
     if not set(covered).issubset(eligible):
         raise ValueError("assistant_publish_reply_uncovered")
@@ -1453,13 +1477,66 @@ def _projection_birth(conn, stream_id, destination, *, expected_origin_generatio
     return str(session["created_at"])
 
 
+def record_member_receipts(conn, stream_id, event_id, closing, *, stamp=None, publication_key=None,
+                           canonical_payload=None, combined_ack=False, saved=False, prior=()):
+    """Project member keys onto one existing event. Native receipts have no synthetic dispatch."""
+    for member in closing:
+        if publication_key is None:
+            receipt, user, digest, _, _ = closing[member]
+            conn.execute("INSERT INTO v2_thread_native_members VALUES (?,?,?,?,?,?)",
+                         (stream_id, member, receipt, user, digest, event_id))
+            if member in prior:
+                continue
+            if not conn.execute(f"""UPDATE v2_thread_filing_state AS f SET reply_state='filed'
+                    WHERE source='reply' AND subject_stream=? AND subject_id=? AND {DIRECT_PENDING}""",
+                    (stream_id, member)).rowcount:
+                raise ValueError("thread_reply_conflict")
+            continue
+        member_kind, member_state = ("status", "acknowledged") if combined_ack else ("prose", "final")
+        member_key = (("thread-answer-" if saved else "publish:") + member["dispatch_id"]
+                      + (":ack" if combined_ack else ""))
+        member_payload = {
+            "composite_stream_id": stream_id, "dispatch_id": member["dispatch_id"],
+            "reply_to_message_id": member["input_identity"],
+            "reply_to_question_id": member["reply_to_question_id"],
+            "publish_kind": member_kind, "response_state": member_state,
+            "merged_into_publication_key": publication_key,
+        }
+        if "classified_set" in canonical_payload:
+            member_payload["classified_set"] = canonical_payload["classified_set"]
+        member_json = json.dumps(member_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        conn.execute(
+            """INSERT INTO v2_assistant_composite_publications(
+                publication_key,stream_id,payload_digest,canonical_payload_json,dispatch_id,
+                reply_to_message_id,reply_to_question_id,publish_kind,attachment_ids_json,
+                evidence_refs_json,event_id,created_at,merged_into_event_id
+            ) VALUES (?,?,?,?,?,?,?,?,'[]','[]',?,?,?)""",
+            (member_key, stream_id,
+             hashlib.sha256(member_json.encode("utf-8")).hexdigest(), member_json,
+             member["dispatch_id"], member["input_identity"], member["reply_to_question_id"],
+             member_kind, event_id, stamp, event_id),
+        )
+    if publication_key is not None and not combined_ack:
+        dispatches = [row["dispatch_id"] for row in closing]
+        if saved:
+            dispatches.append(canonical_payload["dispatch_id"])
+        for dispatch in dispatches:
+            guard = f" AND {SAVED_PENDING} AND error_code IS NOT 'thread_work_security_refused'" if saved else ""
+            changed = conn.execute(
+                "UPDATE v2_assistant_composite_routes SET answered_by_event_id=?,updated_at=? "
+                "WHERE stream_id=? AND dispatch_id=?" + guard, (event_id, stamp, stream_id, dispatch))
+            if changed.rowcount != 1:
+                raise ValueError("thread_reply_conflict" if saved else "assistant_publish_reply_unverified")
+
+
 def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication_key, dispatch_id, reply_to_message_id,
                              reply_to_question_id, publish_kind, attachment_ids, evidence_refs,
                              canonical_payload, event, actor_stream_id=None, actor_generation=None,
                              authority_stream_id=None, direct_target_stream_id=None,
                              direct_target_generation=None, direct_single_final=False,
                              proactive_binding_name=None, proactive_env_binding=None,
-                             reply_to_message_ids=None, strict_publication=False, destination=None) -> dict[str, Any]:
+                             reply_to_message_ids=None, strict_publication=False, destination=None,
+                             thread_members=None) -> dict[str, Any]:
     """Insert one assistant publication and its receipt on ``conn``.
 
     The caller owns the transaction: it must hold ``BEGIN IMMEDIATE`` and
@@ -1523,9 +1600,11 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
         if saved["payload_digest"] != digest:
             raise ValueError("assistant_publish_conflict" if proactive_binding_name is not None
                              else "assistant_publication_idempotency_conflict")
-        replay_event = json.loads(conn.execute(
-            "SELECT event_json FROM session_event_tail WHERE event_id=?", (saved["event_id"],),
-        ).fetchone()[0])
+        from thread_tags import bound_event
+        original = bound_event(conn, saved["event_id"])
+        if original is None:
+            raise ValueError("assistant_publication_event_unavailable")
+        replay_event = json.loads(original["event_json"])
         replay_event["daemon_seq"] = int(saved["event_id"])
         saved.update({"event": replay_event, "duplicate": True,
                       "closed_dispatch_ids": _closed_dispatch_ids_conn(conn, int(saved["event_id"]), publication_key)})
@@ -1601,7 +1680,11 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
     combined_ack = _direct_acknowledgment(
         direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id)
     closing: list[dict[str, Any]] = []
-    if reply_to_message_ids is not None:
+    if thread_members is not None:
+        # Internal, already validated by the thread writer in this transaction.
+        combined_ack = canonical_payload["response_state"] == "acknowledged"
+        closing = [m for m in thread_members if m["input_identity"] != reply_to_message_id]
+    elif reply_to_message_ids is not None:
         if reply_to_message_id not in reply_to_message_ids:
             raise ValueError("assistant_publish_reply_unverified")
         others = [i for i in dict.fromkeys(reply_to_message_ids) if i != reply_to_message_id]
@@ -1645,36 +1728,15 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
             json.dumps(evidence_refs, separators=(",", ":")), event_id, stamp,
         ),
     )
-    for member in closing:
-        member_kind, member_state = ("status", "acknowledged") if combined_ack else ("prose", "final")
-        member_key = "publish:" + member["dispatch_id"] + (":ack" if combined_ack else "")
-        member_payload = {
-            "composite_stream_id": stream_id, "dispatch_id": member["dispatch_id"],
-            "reply_to_message_id": member["input_identity"],
-            "reply_to_question_id": member["reply_to_question_id"],
-            "publish_kind": member_kind, "response_state": member_state,
-            "merged_into_publication_key": publication_key,
-        }
-        if "classified_set" in canonical_payload:
-            member_payload["classified_set"] = canonical_payload["classified_set"]
-        member_json = json.dumps(member_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        conn.execute(
-            """INSERT INTO v2_assistant_composite_publications(
-                publication_key,stream_id,payload_digest,canonical_payload_json,dispatch_id,
-                reply_to_message_id,reply_to_question_id,publish_kind,attachment_ids_json,
-                evidence_refs_json,event_id,created_at,merged_into_event_id
-            ) VALUES (?,?,?,?,?,?,?,?,'[]','[]',?,?,?)""",
-            (member_key, stream_id,
-             hashlib.sha256(member_json.encode("utf-8")).hexdigest(), member_json,
-             member["dispatch_id"], member["input_identity"], member["reply_to_question_id"],
-             member_kind, event_id, stamp, event_id),
-        )
-        if not combined_ack:
-            # Only a final closes the dispatch; an acknowledgment leaves it open.
-            conn.execute(
-                "UPDATE v2_assistant_composite_routes SET answered_by_event_id=?, updated_at=? "
-                "WHERE stream_id=? AND dispatch_id=?", (event_id, stamp, stream_id, member["dispatch_id"]),
-            )
+    record_member_receipts(conn, stream_id, event_id, closing, stamp=stamp, publication_key=publication_key,
+                           canonical_payload=canonical_payload, combined_ack=combined_ack,
+                           saved=thread_members is not None and destination is not None)
+    if canonical_payload.get("response_state") in {"acknowledged", "final"} or publish_kind == "result":
+        conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?, terminal_reason='reply_received',
+                        lease_owner=NULL, lease_until=NULL WHERE terminal_at IS NULL AND delivered_at IS NULL
+                        AND notice_id IN (SELECT 'dispatch_no_reply:' || dispatch_id
+                            FROM v2_assistant_composite_publications WHERE event_id=? AND stream_id=?)""",
+                     (stamp, event_id, stream_id))
     for attachment in event.get('attachments') or []:
         conn.execute("INSERT INTO v2_attachment_refs(owner_kind,owner_id,stream_id,upload_id,blob_sha) VALUES ('publication',?,?,?,?)",
             (publication_key, stream_id, attachment['upload_id'], attachment['key']))
@@ -1698,6 +1760,60 @@ def _assistant_actor_conn(conn, actor, generation):
     if row is None or row["status"] != "open" or row["generation"] != generation:
         raise ValueError("assistant_actor_generation_unverified")
     return dict(row)
+
+
+def direct_dispatch_user_proof(conn, route):
+    """Prove consumption of the exact direct operator dispatch in its current seat.
+
+    The dispatch envelope is daemon-owned. Ordinary send/tell proof deliberately
+    excludes these wires; only this route may opt in to the structured USER check.
+    """
+    from store import (_effective_send_receipt_row, _history_lifecycle_conn,
+                       _physical_send_rows, _proved_send_user_conn, _send_attempt_lifecycle)
+    from tell_proof import send_proofs
+
+    if (route["routing_state"] != "resolved" or route["delivery_state"] not in {"committed_pending", "uncertain"}
+            or not str(route["actor_stream_id"] or "").startswith("operator:")):
+        return None
+    payload = json.loads(route["route_json"] or "{}")
+    if payload.get("admission_mode") != "direct_primary" or payload.get("desk_dispatch"):
+        return None
+    dispatch, target, generation = route["dispatch_id"], route["route_target"], route["route_target_generation"]
+    envelope = payload.get("direct_envelope") or {}
+    wire = envelope.get("wire_body")
+    if (not isinstance(wire, str) or not wire or envelope.get("dispatch_id") != dispatch
+            or envelope.get("target_stream_id") != target or envelope.get("target_generation") != generation
+            or envelope.get("origin") != route["stream_id"]):
+        return None
+    try:
+        _assistant_actor_conn(conn, target, generation)
+    except ValueError:
+        return None
+    scope = _history_lifecycle_conn(conn, target, None)
+    if scope[1] != generation:
+        return None
+    deliveries = [data["delivery"] for data, _ in send_proofs(conn, target, wire, scope=scope)]
+    owned = [d for d in deliveries if d["_send_request_id"] == dispatch and d["text"] == wire
+             and d.get("from_stream_id") == route["stream_id"]]
+    if len(owned) != 1:
+        return None
+    delivery = owned[0]
+    receipt_id = delivery["_send_receipt_id"]
+    physical = _physical_send_rows(conn, target, (dispatch, receipt_id))
+    if not physical or _send_attempt_lifecycle(conn, physical) != scope:
+        return None
+    latest = _effective_send_receipt_row(conn, target, dispatch)
+    if (latest is None or latest["receipt_id"] != receipt_id or latest["from_stream_id"] != route["stream_id"]
+            or latest["state"] not in {"accepted", "landed"} or latest["reason"] == "front_desk_held"):
+        return None
+    occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True,
+                                        direct_dispatch_id=dispatch)
+    if occurrence is not None:
+        return occurrence, latest, True
+    occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, direct_dispatch_id=dispatch)
+    if occurrence is not None:
+        return occurrence, latest, False
+    return None
 
 
 def _closed_bound_target_conn(conn, target, generation):
@@ -1914,22 +2030,10 @@ def _activity_summary_candidates(conn, stream_id):
     # Keep the legacy scan and UNION order for ties at the recent cutoff and
     # in the visible list. The older branches use the existing publication
     # (stream, input) index, independently of the recent limit.
-    return list(history_query(conn, """
+    return list(history_query(conn, f"""
         SELECT r.input_identity, r.created_at, r.routing_state, r.delivery_state
         FROM v2_assistant_composite_routes r
-        WHERE r.stream_id=? AND (
-            r.route_id IN (SELECT route_id FROM v2_assistant_composite_routes
-                           WHERE stream_id=? ORDER BY created_at DESC LIMIT 2000)
-            OR (r.routing_state!='routing_failed' AND COALESCE(r.delivery_state,'')!='failed' AND NOT EXISTS
-                (SELECT 1 FROM v2_assistant_composite_publications p
-                 WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity))
-            OR (EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
-                        WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
-                        AND json_extract(p.canonical_payload_json,'$.response_state')='acknowledged')
-                AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
-                                WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
-                                AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final')))
-        )
+        WHERE r.stream_id=? AND {_ACTIVITY}
         """, (stream_id, stream_id)))
 
 
@@ -2800,6 +2904,7 @@ class _RoutingStoreMixin:
         transfer_successor: tuple[str, str] | None = None,
         predispatch_only: bool = False,
         decision_observation: dict[str, Any] | None = None,
+        require_direct_user_proof: bool = False,
     ) -> dict[str, Any] | None:
         """``direct_batch(open_dispatches, enforcing) -> (route_payload, batched_into_dispatch_id)``
         builds a direct route's payload from the target's other open dispatches
@@ -2837,6 +2942,12 @@ class _RoutingStoreMixin:
                         and str(row["route_target_generation"] or "") != expected_route_target_generation):
                     conn.commit()
                     return None
+                direct_proof = None
+                if require_direct_user_proof:
+                    direct_proof = direct_dispatch_user_proof(conn, row)
+                    if direct_proof is None or delivery_state != "landed":
+                        conn.commit()
+                        return None
                 existing = dict(row)
                 stamp = _routing_iso_now()
                 prior_payload = json.loads(row["route_json"] or "{}")
@@ -2858,6 +2969,19 @@ class _RoutingStoreMixin:
                     ]
                     payload, batched_into = direct_batch(members, enforcing)
                 merged_payload = dict(payload) if payload is not None else dict(prior_payload)
+                if direct_proof is not None:
+                    from receipt_proof import PENDING_DELIVERIES
+                    from store import _insert_observed_send_landing
+                    occurrence, latest, queued = direct_proof
+                    # A deadline stays a historical outcome, but the route now
+                    # has durable evidence of actual consumption. Pending
+                    # physical receipts also settle in this transaction.
+                    if latest["state"] == "accepted" and latest["delivery"] in PENDING_DELIVERIES:
+                        _insert_observed_send_landing(
+                            conn, latest, reason="provider_queued" if queued else None, commit=False)
+                    merged_payload["direct_delivery_proof"] = {
+                        "event_id": occurrence.anchor, "receipt_id": latest["receipt_id"],
+                    }
                 origin = prior_payload.get("direct_binding_origin")
                 if binding_guard is not None:
                     if row["routing_state"] == "routing_failed" or row["delivery_state"] == "failed":
@@ -3067,11 +3191,7 @@ class _RoutingStoreMixin:
             else:
                 # Recent history plus older outstanding response obligations.
                 # Completed history remains available through the input-ID path.
-                where += """ AND (r.route_id IN (SELECT route_id FROM v2_assistant_composite_routes WHERE stream_id=? ORDER BY created_at DESC LIMIT 2000)
-                    OR (r.routing_state!='routing_failed' AND COALESCE(r.delivery_state,'')!='failed' AND NOT EXISTS
-                        (SELECT 1 FROM v2_assistant_composite_publications p WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity))
-                    OR (EXISTS (SELECT 1 FROM v2_assistant_composite_publications p WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity AND json_extract(p.canonical_payload_json,'$.response_state')='acknowledged')
-                        AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final'))))"""
+                where += " AND " + _ACTIVITY
                 params.append(stream_id)
             rows = [dict(r) for r in history_query(conn, "SELECT r.input_identity,r.created_at,r.routing_state,r.delivery_state,r.dispatch_id,r.route_json,r.error_code FROM v2_assistant_composite_routes r WHERE " + where, params)]
             result = {}
@@ -3256,8 +3376,8 @@ class _RoutingStoreMixin:
                 if "about_thread_id" in canonical_payload and not stored["duplicate"]:
                     initial_about(conn, stream_id, "publication:" + publication_key,
                                   about_ids([canonical_payload["about_thread_id"]], answer=True))
-                if not stored["duplicate"] and (publish_kind == "result"
-                        or saved_payload.get("response_state") in ("acknowledged", "final")):
+                # The original return is also the desk's outstanding final reminder.
+                if not stored["duplicate"] and (publish_kind == "result" or saved_payload.get("response_state") == "final"):
                     _end_return_notices_conn(conn, stream_id, stored["event_id"], stored["created_at"])
                 from assistant_owed import publication_effects
                 # A former desk retains direct dispatch authority. A declaration

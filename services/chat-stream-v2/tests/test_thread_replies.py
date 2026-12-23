@@ -691,7 +691,8 @@ def test_turn_end_during_delegation(tmp_path, order):
             publication, = await h.publications(h.dispatch)
             assert publication["publication_key"] == "turnfinal:" + h.dispatch
             notice, = await notices(h, "thread_lead_return")
-            assert notice["terminal_reason"] == "reply_received"
+            assert json.loads(publication["canonical_payload_json"])["response_state"] == "acknowledged"
+            assert not notice["terminal_at"]
         else:
             assert len(await h.publications(h.dispatch)) == 1
             await tick(h, 300)
@@ -764,11 +765,8 @@ def test_only_custody_writes_control_turn_disposition(tmp_path, prior):
         await h.dispatch_user(h.route_a, "direct")
         transaction = await traced_turn(h, "direct-end")
         assert any("INSERT INTO v2_assistant_composite_publications" in sql for sql in transaction)
-        assert any("UPDATE v2_outbound_notices" in sql for sql in transaction)
+        # A mirrored turn is only an acknowledgment. Preserve both identities
+        # and every delivery disposition until an explicit final.
         after = {n["notice_id"]: n for n in await notices(h, "thread_lead_return")}
-        assert after[sibling] == before[sibling]
-        if prior == "pending":
-            assert after[target]["terminal_reason"] == "reply_received"
-        else:
-            assert after[target] == before[target]
+        assert after == before
     run(tmp_path, body)

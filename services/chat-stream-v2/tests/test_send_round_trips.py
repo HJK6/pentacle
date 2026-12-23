@@ -56,8 +56,10 @@ class DraftTmux(FakeTmux):
         self.screen = _submitted(self.pastes[-1])
 
 
-async def world(tmp_path, tmux):
-    store, runtime = await setup(initialize_pin=False)
+async def world(tmp_path, tmux, *, file_backed=False):
+    # Operator journeys need the separate feature reader. In memory it uses the writer.
+    path = str(tmp_path / "writer.db") if file_backed else ":memory:"
+    store, runtime = await setup(path, initialize_pin=False)
     await seed_pin(runtime)
     account = binding(provider="claude")
     await runtime.run(lambda a: a.register(account))
@@ -149,7 +151,7 @@ OPERATOR_COMMS = 16  # S2 dedupe (was 18)
 def test_operator_send_keeps_the_settled_cap_write_as_its_own_submission(tmp_path):
     async def go():
         tmux = FakeTmux()
-        store, server, worker = await world(tmp_path, tmux)
+        store, server, worker = await world(tmp_path, tmux, file_backed=True)
         try:
             names: list[str] = []
             original = store.submit

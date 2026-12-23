@@ -282,6 +282,29 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread pending-replies",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "pending-replies",
+      "thr-0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread reconcile-replies",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "reconcile-replies"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread read",
     "argv": [
       "thread-ledger",
