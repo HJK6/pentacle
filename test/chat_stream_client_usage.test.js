@@ -434,6 +434,26 @@ test('reconnect backfill interleaving preserves event order with one canonical d
   assert.deepEqual(frames.map((frame) => frame.type), ['chat.event', 'stream_events']);
 });
 
+test('a history page goes to the caller that asked, without the copies no renderer reads', async (t) => {
+  const { client, frames, ws } = openClient();
+  t.after(() => client.destroy());
+  sendFrame(ws, { type: 'snapshot', events: [] });
+  frames.length = 0;
+  const copies = { source_record: { a: 1 }, legacy_input_events: [{}], tool_content: 'output' };
+  const row = (daemon_seq) => ({ daemon_seq, stream_id: 'stream-a', kind: 'TOOL_RESULT', text: 'output',
+    raw: { tool_use_id: 'tool-1', tool_input: { command: 'ls' }, ...copies } });
+  const kept = { tool_use_id: 'tool-1', tool_input: { command: 'ls' } };
+  const delivered = [];
+  const page = client.requestStreamEvents({ streamId: 'stream-a' }, frame => delivered.push(frame));
+  sendFrame(ws, { type: 'request_stream_events.ok', request_id: ws.sent.at(-1).request_id, stream_id: 'stream-a',
+    complete: true, events: [row(1)] });
+  assert.equal((await page).received, 1);
+  assert.equal(frames.length, 0, 'no other renderer receives the page');
+  assert.deepEqual(delivered.map(frame => [frame.type, frame.events[0].text, frame.events[0].raw]), [['stream_events', 'output', kept]]);
+  sendFrame(ws, { type: 'chat.event', event: row(2) });
+  assert.deepEqual(frames.map(frame => frame.event.raw), [kept], 'a live row is broadcast without them');
+});
+
 test('ChatStreamClient accepts an explicit complete valid-null limits update', (t) => {
   const { client, emitted, ws } = openClient();
   t.after(() => client.destroy());

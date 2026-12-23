@@ -164,6 +164,25 @@ test('an unbuilt bundle answers with a build hint instead of a stack trace', asy
   assert.ok(traversal.status === 403 || traversal.status === 404, `traversal returned ${traversal.status}`);
 });
 
+test('large socket messages are compressed for a browser that offers it', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pwt-'));
+  const host = await main(['--profile', writeProfile(dir), '--port', '0']);
+  t.after(async () => { await host.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const large = { event: 'fixture', args: ['x'.repeat(100000)] };
+  for (const offered of [true, false]) {
+    const ws = new WebSocket(`ws://127.0.0.1:${host.port}/cc`, { perMessageDeflate: offered });
+    await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+    const before = ws._socket.bytesRead;
+    const message = new Promise(resolve => ws.once('message', raw => resolve(JSON.parse(raw))));
+    host.bridge.broadcast(large.event, ...large.args);
+    assert.deepEqual(await message, large);
+    const size = ws._socket.bytesRead - before;
+    assert.ok(offered ? size < 2000 : size > 100000, `offered=${offered} size=${size}`);
+    ws.close();
+    await new Promise(resolve => ws.once('close', resolve));
+  }
+});
+
 test('retired companion routes and assets return the unknown-route response', async (t) => {
   // A clean build must not retain retired static assets in the frozen bundle.
   const { build, OUT } = require('../scripts/build-web');

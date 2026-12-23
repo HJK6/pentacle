@@ -20,6 +20,31 @@ test('next entry uses the frozen page and receives the injected configuration', 
   assert.match(response.body, /window\.__PENTACLE_CONFIG__=.*"marker":"next"/);
 });
 
+test('scripts are compressed when offered and cost nothing again while unchanged', async () => {
+  const zlib = require('node:zlib');
+  const source = 'const row = "fixture";\n'.repeat(500);
+  const frozen = { files: new Map([['next/bundle.js', Buffer.from(source)]]) };
+  const get = async (headers, files = frozen) => {
+    const response = { writeHead(status, out) { this.status = status; this.headers = out; return this; }, end(body) { this.body = body; return this; } };
+    await serveStatic(response, '/next/bundle.js', {}, files, headers);
+    return response;
+  };
+  const plain = await get({});
+  assert.equal(plain.headers['content-encoding'], undefined);
+  assert.equal(String(plain.body), source);
+  for (const [coding, unpack] of [['br', zlib.brotliDecompressSync], ['gzip', zlib.gunzipSync]]) {
+    const packed = await get({ 'accept-encoding': coding });
+    assert.equal(packed.headers['content-encoding'], coding);
+    assert.ok(packed.body.length < source.length / 10);
+    assert.equal(String(unpack(packed.body)), source);
+    assert.equal(packed.headers.etag, plain.headers.etag);
+  }
+  const again = await get({ 'accept-encoding': 'br', 'if-none-match': plain.headers.etag });
+  assert.deepEqual([again.status, again.body], [304, undefined]);
+  const changed = await get({ 'if-none-match': plain.headers.etag }, { files: new Map([['next/bundle.js', Buffer.from(source + '//')]]) });
+  assert.equal(changed.status, 200);
+});
+
 const identity = {
   'tailscale-user-login': 'tester@example.test',
   'x-forwarded-proto': 'https',

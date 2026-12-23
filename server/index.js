@@ -28,7 +28,8 @@ const { createCcHandlers, createCollector } = require(path.join(ROOT, 'main', 'c
 const { createWsBridge } = require('./ws_bridge');
 const { freezeWebDist, webHealthIdentity } = require('./web_build_id');
 const { createPrivateDashboardRoute, ROUTE_PREFIX: PRIVATE_FILES_PREFIX } = require('./private_dashboards');
-const { createDesignRoutes } = require('./designs');
+const { createDesignRoutes, encoding } = require('./designs');
+const { compressAs } = require('../lib/design_live_library.cjs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
 const chatStreamClient = require(path.join(ROOT, 'main', 'chat_stream_client'));
 const { createLocalFileRoute } = require('./local_file_routes');
@@ -413,7 +414,18 @@ function classifyDesignPath(pathname) {
   return match[1] || match[2] ? 'embed' : 'workspace';
 }
 
-function serveStatic(res, urlPath, configJson, frozen) {
+// The tag and compressed forms of each frozen file, made on its first request.
+const packedStatic = new WeakMap();
+const PACKED_TYPES = new Set(['.js', '.css', '.json', '.svg']);
+
+function packed(body) {
+  let entry = packedStatic.get(body);
+  if (!entry) packedStatic.set(body, entry = { etag: `W/"${crypto.createHash('sha256').update(body).digest('hex')}"` });
+  return entry;
+}
+
+// `accept` holds the request's headers; without it the file is sent plain.
+async function serveStatic(res, urlPath, configJson, frozen, accept = {}) {
   const rel = urlPath === '/' ? 'next/index.html' : urlPath.replace(/^\/+/, '');
   // Path traversal guard — a request must not escape the frozen bundle.
   if (path.isAbsolute(rel) || rel.split('/').includes('..')) {
@@ -441,10 +453,24 @@ function serveStatic(res, urlPath, configJson, frozen) {
       `<script>window.__PENTACLE_CONFIG__=${JSON.stringify(configJson).replace(/</g, '\\u003c')};</script>`,
     ));
   }
-  res.writeHead(200, {
-    'content-type': CONTENT_TYPES[ext] || 'application/octet-stream',
-    'cache-control': 'no-cache',
-  }).end(body);
+  const headers = { 'content-type': CONTENT_TYPES[ext] || 'application/octet-stream', 'cache-control': 'no-cache' };
+  if (ext === '.html') { res.writeHead(200, headers).end(body); return; }
+  // The browser asks every time, so a new build shows at once; an unchanged file costs no download.
+  const entry = packed(body);
+  headers.etag = entry.etag;
+  headers.vary = 'accept-encoding';
+  if (String(accept['if-none-match'] || '').split(',').some(tag => tag.trim() === entry.etag)) {
+    res.writeHead(304, headers).end();
+    return;
+  }
+  const coding = PACKED_TYPES.has(ext) && body.length > 1024 ? encoding(accept['accept-encoding']) : null;
+  if (coding) {
+    try {
+      body = await (entry[coding] ||= compressAs(coding, body));
+      headers['content-encoding'] = coding;
+    } catch { delete entry[coding]; }
+  }
+  res.writeHead(200, headers).end(body);
 }
 
 async function main(argv = process.argv.slice(2), snapshot) {
@@ -611,7 +637,7 @@ async function main(argv = process.argv.slice(2), snapshot) {
         res.writeHead(405, { allow: 'GET' }).end('method not allowed');
         return;
       }
-      serveStatic(res, route.mode === 'embed' ? DESIGN_EMBED_ENTRY : '/', configJson, frozen);
+      serveStatic(res, route.mode === 'embed' ? DESIGN_EMBED_ENTRY : '/', configJson, frozen, req.headers);
       return;
     }
     if (urlPath === '/api/config') {
@@ -639,12 +665,16 @@ async function main(argv = process.argv.slice(2), snapshot) {
       return;
     }
     if (privateDashboards.handle(req, res, urlPath)) return;
-    serveStatic(res, urlPath, configJson, frozen);
+    serveStatic(res, urlPath, configJson, frozen, req.headers);
   });
 
   const wss = new WebSocketServer({
     server,
     path: '/cc',
+    // Chat history is large and repetitive, and a browser can be on a slow link. No context is
+    // kept between messages, so an idle tab costs no compression memory. Short frames, such as
+    // terminal echo, stay plain.
+    perMessageDeflate: { threshold: 1024, serverNoContextTakeover: true, clientNoContextTakeover: true },
     // The upgrade carries the browser's cookies; reject an unauthenticated one
     // before it becomes a socket. Unauthenticated loopback also verifies the
     // local Host and browser Origin before exposing the operator bridge.
