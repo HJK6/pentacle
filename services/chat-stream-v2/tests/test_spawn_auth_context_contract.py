@@ -77,6 +77,9 @@ class _Hosts:
         self.read_results = list(read_results)
         self.commands: list[tuple[str, tuple[str, ...], float]] = []
 
+    def known(self, host: str) -> bool:
+        return host in {hosta, HOSTC}
+
     async def ensure_reachable(self, host: str, what: str) -> None:
         assert (host, what) == (HOSTC, "spawn")
 

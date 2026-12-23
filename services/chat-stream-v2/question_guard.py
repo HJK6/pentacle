@@ -157,6 +157,35 @@ def _bindings_tx(conn: sqlite3.Connection, question_id: str) -> list[tuple[str, 
     return [(key, b) for key in _index(conn, question_id) if (b := _load(conn, key)) is not None]
 
 
+def _bind_refusal(others: list[tuple[str, dict[str, Any]]], template: dict[str, Any], *,
+                  routed: bool = True) -> VerbError | None:
+    """Why ``template`` cannot bind beside the question's other bindings, or None.
+    ``routed=False`` leaves out the one check that needs the routed digest."""
+    question_id = template["question_id"]
+    tokens = {normalize(b["confirm_token"]) for _, b in others if b.get("confirm_token")}
+    if template.get("confirm_token") and normalize(template["confirm_token"]) in tokens:
+        return VerbError("question_guard_invalid", "the confirmation token is already declared")
+    if others:
+        # One question guards one action. The only exception is one narrower
+        # successor under the same question and verified prose source, after
+        # the predecessor's deny receipt committed and disabled it.
+        prior = others[0][1]
+        answer = template.get("answer") or {}
+        source = answer.get("source") if isinstance(answer.get("source"), dict) else {}
+        if (len(others) != 1 or (prior.get("decision") or {}).get("decision") != "deny"
+                or (prior.get("decision") or {}).get("basis") != "disposition"
+                or prior.get("predecessor_action_sha256") or prior.get("schema") != SCHEMA
+                or template["question_state"] not in _ANSWERED
+                or source.get("verified") is not True or _prose(answer) is None
+                or (routed and prior["action_sha256"] == template["action_sha256"])):
+            return VerbError("question_guard_conflict", "this question already guards an action",
+                             question_id=question_id)
+    elif template["question_state"] not in _OPEN:
+        return VerbError("question_guard_invalid", "bind a guard while its question is open",
+                         question_id=question_id)
+    return None
+
+
 def derive(binding: dict[str, Any], question: dict[str, Any] | None) -> dict[str, Any] | None:
     """The decision the committed answer supports, or None while it still waits."""
     if question is None:
@@ -256,42 +285,34 @@ class QuestionGuard:
                 raise VerbError("question_guard_conflict", "this action is already bound differently")
             return existing
         question_id = template["question_id"]
-        others = [(k, _load(conn, k)) for k in _index(conn, question_id)]
-        others = [(k, b) for k, b in others if b is not None]
-        tokens = {normalize(b["confirm_token"]) for _, b in others if b.get("confirm_token")}
-        if template.get("confirm_token") and normalize(template["confirm_token"]) in tokens:
-            raise VerbError("question_guard_invalid", "the confirmation token is already declared")
-        predecessor = None
-        if others:
-            # One question guards one action. The only exception is one narrower
-            # successor under the same question and verified prose source, after
-            # the predecessor's deny receipt committed and disabled it.
-            prior = others[0][1]
-            answer = template.get("answer") or {}
-            source = answer.get("source") if isinstance(answer.get("source"), dict) else {}
-            if (len(others) != 1 or (prior.get("decision") or {}).get("decision") != "deny"
-                    or (prior.get("decision") or {}).get("basis") != "disposition"
-                    or prior.get("predecessor_action_sha256") or prior.get("schema") != SCHEMA
-                    or template["question_state"] not in _ANSWERED
-                    or source.get("verified") is not True or _prose(answer) is None
-                    or prior["action_sha256"] == template["action_sha256"]):
-                raise VerbError("question_guard_conflict", "this question already guards an action",
-                                question_id=question_id)
-            predecessor = prior["action_sha256"]
-        elif template["question_state"] not in _OPEN:
-            raise VerbError("question_guard_invalid", "bind a guard while its question is open",
-                            question_id=question_id)
+        others = _bindings_tx(conn, question_id)
+        refusal = _bind_refusal(others, template)
+        if refusal is not None:
+            raise refusal
+        predecessor = others[0][1]["action_sha256"] if others else None
         binding = {key_: template[key_] for key_ in (
             "schema", "question_id", "action", "action_sha256", "owner_stream_id", "owner_generation",
             "owner_epoch", "permit_value", "confirm_token", "terms", "options")}
         binding.update({"key": key, "predecessor_action_sha256": predecessor, "bound_at": _now(),
                         "decision": None, "transfers": []})
+        if template.get("request_sha256"):
+            binding["request_sha256"] = template["request_sha256"]
         if predecessor is not None:
             binding["permit_value"] = None  # a successor is released only by its own disposition
             binding["source_message_id"] = (template["answer"].get("source") or {}).get("message_id")
         _save(conn, key, binding)
         _save(conn, QUESTION_PREFIX + question_id, {"bindings": [k for k, _ in others] + [key]})
         return binding
+
+    async def bind_refusal(self, template: dict[str, Any], *, routed: bool = True,
+                           key: str | None = None) -> VerbError | None:
+        """bind_tx's refusal for a new key, read without binding; bind_tx checks again.
+        A binding that appeared under ``key`` meanwhile is left to bind_tx."""
+        def op(conn: sqlite3.Connection) -> VerbError | None:
+            if key is not None and _load(conn, key) is not None:
+                return None
+            return _bind_refusal(_bindings_tx(conn, template["question_id"]), template, routed=routed)
+        return await self.write(op)
 
     @staticmethod
     def public(binding: dict[str, Any]) -> dict[str, Any]:
@@ -391,6 +412,20 @@ class QuestionGuard:
 
     async def admit_spawn(self, msg: dict[str, Any]) -> None:
         """Refuse a guarded start until its committed decision permits it."""
+        await self._admit_spawn(msg, early=False)
+
+    async def early_refusal(self, msg: dict[str, Any]) -> VerbError | None:
+        """The refusal admit_spawn would give, from local records and before routing, or
+        None when only the full path can tell. It never binds: the first request binds
+        after its target checks, so a correctable failure keeps the question
+        (spec_pentacle__question_guard_before_reachability_probe_2026_12)."""
+        try:
+            await self._admit_spawn(msg, early=True)
+        except VerbError as exc:
+            return exc
+        return None
+
+    async def _admit_spawn(self, msg: dict[str, Any], *, early: bool) -> None:
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         question_id = str(msg.get("question_id") or "").strip()
         if not question_id and any(msg.get(field) is not None for field in GUARD_FIELDS):
@@ -405,8 +440,17 @@ class QuestionGuard:
                 raise VerbError("question_guard_invalid", "a guarded spawn needs a stable request and a seat owner")
             key = SPAWN_PREFIX + stable
             binding = await self._binding(key)
+            # The request before routing, so an early retry can be matched exactly.
+            request_sha = action_digest(logical_action(msg.get("_routing_wire", msg)))
             if binding is None:
                 template = await self.prepare_binding(msg, actor=actor, generation=generation)
+                if early:
+                    # Only the routed request binds, and its successor check needs that digest.
+                    refusal = await self.bind_refusal(template, routed=False, key=key)
+                    if refusal is not None:
+                        raise refusal
+                    return
+                template["request_sha256"] = request_sha
 
                 def op(conn):
                     conn.execute("BEGIN IMMEDIATE")
@@ -418,16 +462,24 @@ class QuestionGuard:
                         conn.rollback()
                         raise
                 binding = await self.write(op)
-            # A retry, or a concurrent first request, must be the bound request exactly.
-            if binding.get("schema") != SCHEMA:
-                raise VerbError("question_guard_conflict", "this start was bound before the guard covered "
-                                "its whole request; ask a new question", question_id=binding["question_id"])
-            if (binding["question_id"] != question_id
-                    or binding["action_sha256"] != action_digest(logical_action(msg))
-                    or binding.get("terms") != guard_terms(msg)
-                    or not _owned_by(binding, actor, generation)):
-                raise VerbError("question_guard_conflict", "this request is already bound to another action",
-                                question_id=binding["question_id"])
+            if early:
+                # Only the same request, terms and owner is answered here; anything
+                # else, or a binding without the request digest, takes the full path.
+                if not (binding.get("schema") == SCHEMA and binding.get("request_sha256") == request_sha
+                        and binding["question_id"] == question_id and binding.get("terms") == guard_terms(msg)
+                        and _owned_by(binding, actor, generation)):
+                    return
+            else:
+                # A retry, or a concurrent first request, must be the bound request exactly.
+                if binding.get("schema") != SCHEMA:
+                    raise VerbError("question_guard_conflict", "this start was bound before the guard covered "
+                                    "its whole request; ask a new question", question_id=binding["question_id"])
+                if (binding["question_id"] != question_id
+                        or binding["action_sha256"] != action_digest(logical_action(msg))
+                        or binding.get("terms") != guard_terms(msg)
+                        or not _owned_by(binding, actor, generation)):
+                    raise VerbError("question_guard_conflict", "this request is already bound to another action",
+                                    question_id=binding["question_id"])
         else:
             match = _SCHEDULE_KEY.fullmatch(str(msg.get("idempotency_key") or ""))
             if not match or auth.get("service_actor") != SCHEDULER_ACTOR:
@@ -443,6 +495,8 @@ class QuestionGuard:
                                     "this request is bound to a question; retry it with the same --question-id",
                                     question_id=bound["question_id"], action_sha256=bound["action_sha256"])
                 return
+            if early:
+                return  # the scheduler's dispatch holds on its schedule's binding
             key = SCHEDULE_PREFIX + match.group(1)
             binding = await self._binding(key)
             if binding is None:

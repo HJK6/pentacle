@@ -904,6 +904,22 @@ class WindowSchedule:
         if "routing" not in msg:
             admission_msg.update(provider=requested_provider or msg.get("provider"),
                                  model=requested_model or None, effort=requested_effort or None)
+        if guard_template is not None:
+            # A used or closed question is refused before admission contacts the
+            # target; an unknown target is still refused first
+            # (spec_pentacle__question_guard_before_reachability_probe_2026_12).
+            known = getattr(self.spawnctl, "require_known_host", None)
+            if known is not None:
+                known(str(admission_msg["host"]).strip(), self.local_host, "schedule.insert")
+            refusal = await self.question_guard.bind_refusal(guard_template)
+            if refusal is not None:
+                # An identical insert may have bound the question meanwhile.
+                replay = await self._mutation_replay(
+                    msg, phase="row_committed", surface="schedule", actor_kind=kind, actor_id=actor,
+                )
+                if replay is not None:
+                    return replay
+                raise refusal
         admission = await self.spawnctl.admit_schedule(
             admission_msg, self.local_host, admission_name=f"schedule-{schedule_id[-12:]}",
         )
