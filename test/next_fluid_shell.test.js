@@ -10,6 +10,14 @@ const entryRequire = createRequire(entry);
 const laneCore = require('../pentacle-chat-core/src/services/workLanes.ts');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+function linkedQuestion(streamId, id) {
+  const question = { question_id: id, title: 'Fixture question', body: 'Pick one.',
+    producer_stream_id: streamId, spec_id: null, state: 'open', response_mode: 'single_choice',
+    options: [{ label: 'Yes', value: 'yes' }] };
+  return { notification_id: id + '-notice', producer: 'agent_question.v1', title: question.title,
+    state: 'open', answer_to_stream_id: streamId, question };
+}
+
 function openShell(t, width = 1440, storedRail = null, storageUnavailable = false, configure = () => {}, wire = null) {
   const dom = new JSDOM('<main id="app"></main>', { url: 'https://fixture.invalid/next/', runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
@@ -94,8 +102,20 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
     return entryRequire(id);
   });
   const $ = css => window.document.querySelector(css);
-  const choose = id => { $("button[aria-label^=Chats]").click(); $(`.popover [data-stream-id="fixture:${id}"]`).click(); };
-  return { $, window, calls, rendered, onData, choose, rows, activity, elapsed, wireDrafts, focused, unread,
+  let questionSequence = 0;
+  // Layout tests use the real Questions heading callback without opening the extra seat.
+  const openLinkedChat = streamId => {
+    const id = `shell-chat-${++questionSequence}`;
+    const notification = linkedQuestion(streamId, id);
+    frame({ type: 'notification', notification });
+    $('.questions-face .nq-back')?.click();
+    $(`[data-testid="next-question-row-${id}"]`).click();
+    $(`[data-testid="next-question-heading-${id}"]`).click();
+    frame({ type: 'notification', notification: { ...notification, state: 'closed', question: { ...notification.question, state: 'closed' } } });
+  };
+  const choose = id => openLinkedChat('fixture:' + id);
+  const newChat = () => { $('.chat-card:not([hidden]) .next-chat-title').click(); $('.popover [aria-label="New chat"]').click(); };
+  return { $, window, calls, rendered, onData, choose, openLinkedChat, newChat, rows, activity, elapsed, wireDrafts, focused, unread,
     update: () => notify(),
     frame: f => frame(f),
     inventory: () => { frame({type:'session.inventory', sessions:rows}); notify(); },
@@ -118,6 +138,18 @@ function draft(shell, section, text) {
   input.dispatchEvent(new shell.window.Event('input', { bubbles:true }));
   return input;
 }
+
+test('the Web rail omits Chats and Questions still opens its linked chat', async t => {
+  const s = openShell(t);
+  await flush();
+  s.frame({ type: 'notification', notification: linkedQuestion('fixture:a', 'linked-chat') });
+  s.$('button[aria-label^="Questions"]').click();
+  s.$('[data-testid="next-question-heading-linked-chat"]').click();
+  assert.ok(s.shown().some(card => card.querySelector('.thread-inner').dataset.streamId === 'fixture:a'));
+  assert.equal(s.$('.rail .chats-button'), null);
+  assert.equal(s.$('.rail [aria-label^="Chats"]'), null);
+  assert.equal(s.$('.popover').hidden, true);
+});
 
 test('fluid shell uses two actual card controllers and preserves draft and scroll, but starts in thread on replacement', async t => {
   const s = openShell(t);
@@ -142,7 +174,7 @@ test('fluid shell uses two actual card controllers and preserves draft and scrol
   assert.equal(s.$('[data-pane=chat] .status').hidden,true, 'the returning stream starts in thread mode');
   assert.equal(s.$('[data-pane=chat] .thread').scrollTop,37);
   assert.equal(s.$('[data-pane=chat2] [data-next-message]').value,'B draft');
-  for (let i=0;i<2;i++) { s.$('button[aria-label=Chats]').click(); s.$('.popover [aria-label="New chat"]').click(); }
+  for (let i=0;i<2;i++) s.newChat();
   assert.equal(s.window.document.querySelectorAll('.chat-card:not([hidden]) .new-chat-host:not([hidden])').length,1);
 });
 
@@ -199,7 +231,7 @@ test('returning to a chat that last used terminal starts in thread in a single c
     'selecting A again did not open a second PTY');
 });
 
-test('narrow Keep puts Assistant on stage without losing the session in Chats', async t => {
+test('narrow Keep puts Assistant on stage without losing the linked session', async t => {
   const s = openShell(t, 640);
   await flush();
   s.choose('a');
@@ -523,25 +555,29 @@ test('U2: session, draft, and phase each work independently but the composite tr
   s.update(); assert.equal(s.$('[data-pane=assistant] .next-working-time').textContent, '', 'no composite fallback');
 });
 
-test('U3: the rail counts newly unread chats offstage and does not mark a hidden or solo-covered card seen', async t => {
-  const s = openShell(t);
+test('U3: shell attention counts newly unread chats offstage and does not mark a hidden or solo-covered card seen', async t => {
+  let show;
+  let chats;
+  const s = openShell(t, 1440, null, false, window => {
+    window.pentacleShell = { version: 1, onNavigate() {}, onShowing(callback) { show = callback; },
+      ready(counts) { chats = counts.chats; }, setAttention(counts) { chats = counts.chats; } };
+  });
   const [assistant, a, b, c] = s.rows;
   c.last_kind = 'ASSIST'; c.last_text = 'First boot';
-  const badge = () => s.$('button[aria-label^=Chats]').getAttribute('aria-label');
-  await flush(); assert.equal(badge(), 'Chats');
+  await flush(); show(true); await flush(); assert.equal(chats, 0);
   s.choose('a'); s.choose('b');
   s.$('[data-pane=chat] [aria-label="Full screen"]').click();
   b.last_kind = 'ASSIST'; b.last_text = 'Behind solo'; s.update();
-  assert.equal(badge(), 'Chats, 1 unread', 'a hidden stage card does not consume unread');
-  a.last_kind = 'ASSIST'; a.last_text = 'Visible'; s.update(); assert.equal(badge(), 'Chats, 1 unread');
+  assert.equal(chats, 1, 'a hidden stage card does not consume unread');
+  a.last_kind = 'ASSIST'; a.last_text = 'Visible'; s.update(); assert.equal(chats, 1);
   Object.defineProperty(s.window.document, 'hidden', { configurable:true, value:true });
   s.$('[data-pane=chat] [aria-label="Leave full screen"]').click();
-  assert.equal(badge(), 'Chats, 1 unread', 'hidden document does not consume unread');
+  assert.equal(chats, 1, 'hidden document does not consume unread');
   Object.defineProperty(s.window.document, 'hidden', { configurable:true, value:false });
   s.window.document.dispatchEvent(new s.window.Event('visibilitychange'));
-  assert.equal(badge(), 'Chats');
-  c.last_text = 'An unseen answer'; s.update(); assert.equal(badge(), 'Chats, 1 unread');
-  c.last_kind = 'USER'; s.update(); assert.equal(badge(), 'Chats');
+  assert.equal(chats, 0);
+  c.last_text = 'An unseen answer'; s.update(); assert.equal(chats, 1);
+  c.last_kind = 'USER'; s.update(); assert.equal(chats, 0);
   assistant.last_kind = 'ASSIST'; assistant.last_text = 'Assistant out of view'; s.update();
   assert.equal(s.$('.brand').classList.contains('assistant-unread'), true);
   s.$('.brand').click();
@@ -559,7 +595,7 @@ test('U4: effective model and effort appear on a chat card but not in the new fo
   assert.equal(s.$('[data-pane=chat] .next-chat-model').textContent, 'Opus 5.5');
   s.choose('b'); assert.equal(s.$('[data-pane=chat2] .next-chat-model').textContent, '6 Sol');
   b.model = null; s.update(); assert.equal(s.$('[data-pane=chat2] .next-chat-model').hidden, true);
-  s.$('[aria-label=Chats]').click(); s.$('.popover [aria-label="New chat"]').click();
+  s.newChat();
   assert.equal(s.$('.chat-card:has(.new-chat-host:not([hidden])) .next-chat-model').hidden, true);
 });
 
@@ -603,7 +639,7 @@ test('title switching trades two sessions with draft and scroll, resetting both 
 test('rename suppresses Escape/blur saves, rejects empty names and rolls back a refusal; confirm closes the right seat', async t => {
   const s = openShell(t);
   await flush(); s.choose('a'); s.choose('b');
-  s.$('[aria-label=Chats]').click();
+  s.$('[data-pane=chat2] .next-chat-title').click();
   const row = id => s.$(`.next-chat-row:has([data-stream-id="fixture:${id}"])`);
   const startRename = () => {
     row('a').querySelector('.next-chat-rename').click();
@@ -870,13 +906,11 @@ test('U2 Settings lists named physical microphones, preserves a sole selected mi
 });
 
 
-test('only rail and title chat lists opt into the narrow scrollbar', async t => {
+test('only the title chat list opts into the narrow scrollbar', async t => {
   const s=openShell(t);
   await flush();
   const popover=s.$('.popover');
-  s.$('.chats-button').click();
-  assert.ok(popover.classList.contains('next-chat-list-popover'));
-  s.$('.popover [data-stream-id="fixture:a"]').click();
+  s.choose('a');
   s.$('[data-pane=chat] .next-chat-title').click();
   assert.ok(popover.classList.contains('next-chat-list-popover'));
   s.$('[aria-label=Settings]').click();
@@ -894,7 +928,7 @@ test('a newer build on the host adds one rail control that reloads, and only whi
   });
   const look = async () => { s.window.document.dispatchEvent(new s.window.Event('visibilitychange')); await flush(); await flush(); };
   const names = () => [...s.window.document.querySelectorAll('.rail-button')].map(button => button.getAttribute('aria-label'));
-  const normal = [s.rows[0].assistant_display_name, 'Lanes', 'Dashboards', 'Chats', 'Threads', 'Questions', 'Limits and machines', 'Settings'];
+  const normal = [s.rows[0].assistant_display_name, 'Lanes', 'Dashboards', 'Threads', 'Questions', 'Limits and machines', 'Settings'];
   await look();
   assert.equal(s.$('.update-button'), null, 'a page on the served build shows nothing');
   assert.deepEqual(names(), normal);
@@ -1069,19 +1103,18 @@ test('copying again during feedback writes again and restarts its timer', async 
   assert.equal(copy.getAttribute('aria-label'),'Copy agent ID');
 });
 
-test('the same corrected delete drawing is used in the head and both chat lists', async t => {
+test('the same corrected delete drawing is used in the head and title chat list', async t => {
   const s=openShell(t);await flush();s.choose('a');
   const expected='M4.5 6.5h15M9.5 6.5V5A1.5 1.5 0 0 1 11 3.5h2A1.5 1.5 0 0 1 14.5 5v1.5M6.5 6.5l.8 11.7a2 2 0 0 0 2 1.8h5.4a2 2 0 0 0 2-1.8l.8-11.7M10.2 10.5v5.5M13.8 10.5v5.5';
   assert.equal(s.$('[data-pane=chat] [aria-label="Delete"] path').getAttribute('d'),expected);
-  s.$('.rail .chats-button').click(); assert.equal(s.$('.popover .next-chat-delete path').getAttribute('d'),expected);
-  s.$('.rail .chats-button').click();s.$('[data-pane=chat] .next-chat-title').click();
+  s.$('[data-pane=chat] .next-chat-title').click();
   assert.equal(s.$('.popover .next-chat-delete path').getAttribute('d'),expected);
 });
 
 test('a chat with no identifiable host has no machine mark', async t => {
   const s=openShell(t,1440,null,false,window=>{window.__PENTACLE_CONFIG__={hostIds:['local','other']};});
   await flush();const row=s.rows.find(x=>x.stream_id==='fixture:a');row.stream_id='unknown';delete row.host;s.update();
-  s.$('.rail .chats-button').click();s.$('.popover [data-stream-id="unknown"]').click();
+  s.openLinkedChat('unknown');
   assert.equal(s.$('[data-pane=chat] .next-chat-machine').hidden,true);
 });
 

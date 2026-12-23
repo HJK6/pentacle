@@ -30,6 +30,7 @@ const { daemonLogTail } = require('./lib/daemon_log_tail');
 const scenarios = require('./lib/web_scenarios');
 const { dispatchScenario } = require('./lib/scenario_dispatch');
 const { REBIND_HOST } = require('./lib/cross_origin_scenario');
+const { installLinkedChatFixture } = require('./lib/next_linked_chat');
 
 // Chrome honours only the last --host-resolver-rules flag, so fold the
 // DNS-rebinding probe's mapping (cross-origin-boundary) into any fixture rules.
@@ -766,6 +767,9 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       }
     }
     if (!session) throw cdpErr || new Error('could not attach Chrome over CDP');
+    if (fixture) await session.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: '(' + installLinkedChatFixture.toString() + ')()',
+    });
 
     // Test-only: web_gate_interrupt.test.js parks the gate here so it can signal a
     // fully started run. Inert unless the env var is set; the wait is bounded.

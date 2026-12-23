@@ -56,12 +56,16 @@ function start({ decode = async () => {} } = {}) {
     hydrateFileAttachments: async () => {},
   };
   let closes = 0;
+  let openLinkedChat;
   const modules = {
     '../web_cc': { installWebCc: noop },
     '../sidebar_filter': { filterSidebarSessions: rows => rows },
     '../workspace_layout': { uniqueAssistantComposite: rows => rows[0] },
     './lane_reads': { createLaneReads: () => ({ subscribe: noop }) },
-    './questions': { createQuestions: () => ({ subscribe: noop, update: noop, mountCard: noop, leaveCard: noop, openCard: noop, showQuestion: noop }) },
+    './questions': { createQuestions: options => {
+      openLinkedChat = options.onOpenChat;
+      return { subscribe: noop, update: noop, mountCard: noop, leaveCard: noop, openCard: noop, showQuestion: noop };
+    } },
     './question_notifications': { createQuestionNotifications: () => ({ frame: noop, refreshIdentities: async () => {} }) },
     './lanes': { mountLanesCard: () => ({ render: noop }) },
     './design_viewer': {
@@ -84,7 +88,7 @@ function start({ decode = async () => {} } = {}) {
     assert.ok(el, selector);
     el.click();
   };
-  const chat = id => { click('.rail [aria-label="Chats"]'); click(`.popover [data-stream-id="${id}"]`); };
+  const chat = id => openLinkedChat(id);
   return { dom, find, click, chat, fetched, closes: () => closes };
 }
 
