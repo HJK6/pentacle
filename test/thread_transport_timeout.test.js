@@ -63,9 +63,9 @@ test('a silent timeline or status reply cannot stall the mounted panel on an ope
   const { transport, socket, expire } = harness(t);
   const browser = buildCc(transport, {});
   const dom = new JSDOM('<div id="root"></div>'), env = dom.window;
-  const timers = [], data = new Map(), tick = () => new Promise(resolve => setImmediate(resolve));
-  env.setTimeout = fn => timers.push(fn);
-  env.clearTimeout = () => {};
+  const timers = new Set(), data = new Map(), tick = () => new Promise(resolve => setImmediate(resolve));
+  env.setTimeout = fn => { timers.add(fn); return fn; };
+  env.clearTimeout = fn => timers.delete(fn);
   const namespace = 'c'.repeat(64), threadId = wire.show.thread_id;
   const store = { close() {}, transact: async fn => fn({
     get: async k => structuredClone(data.get(k)), put: async (k, v) => data.set(k, structuredClone(v)),
@@ -87,15 +87,15 @@ test('a silent timeline or status reply cannot stall the mounted panel on an ope
   env.document.querySelector('[aria-label="Open Existing"]').click();
   await tick(); await tick();
   opening = false;
-  timers.shift()(); await tick();
+  { const callback = timers.values().next().value; timers.delete(callback); callback(); } await tick();
   assert.equal(socket.sent.at(-1).method, 'thread-ledger:timeline');
   // Simulate missing responses at both stages of a single refresh.
   expire();
   await tick();
   assert.equal(socket.sent.at(-1).method, 'thread-ledger:status');
   expire(); await tick();
-  assert.ok(timers.length, 'a new poll must be scheduled even after both timeouts');
-  timers.shift()(); await tick();
+  assert.ok(timers.size, 'a new poll must be scheduled even after both timeouts');
+  { const callback = timers.values().next().value; timers.delete(callback); callback(); } await tick();
   const entry = { ...wire.timeline.entries[1], text: 'Late phone answer', opening_words: 'Late phone answer' };
   const next_key = [entry.happened_at, entry.subject_id, entry.subject_kind, entry.subject_stream];
   const deliver = (index, result) => socket.deliver({ id: socket.sent[index].id, ok: true, result });
@@ -110,6 +110,6 @@ test('a silent timeline or status reply cannot stall the mounted panel on an ope
   deliver(1, status(1));
   deliver(3, status(3));
   await tick();
-  assert.ok(timers.length);
+  assert.ok(timers.size);
   assert.equal((await outbox.readStatus(threadId, 'turn')).state, 'pending');
 });

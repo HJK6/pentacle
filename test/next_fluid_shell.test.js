@@ -2601,3 +2601,23 @@ test('QA probe: delayed picker list cannot restore a thread denied in currently 
   const popup = s.$('.popover');
   assert.equal(popup.querySelector('[data-thread-id="' + s.id + '"]'), null);
 });
+
+test('QA history: Bart lane-name links follow current inventory without duplicating old links', async t => {
+  const inventory = (...lanes) => ({ lanes: lanes.map(([lane_id,title]) => ({lane_id,title,state:'active'})) });
+  const s = openShell(t,1440,null,false,window => {
+    useRealChatView(window);
+    const store=window.PentacleChatStore;
+    const original=store.selectSessionDetail;
+    store.selectSessionDetail=(id,...args)=> id==='fixture:assistant'
+      ? {transcriptItems:[{id:'message',kind:'ASSIST_TEXT',tone:'assistant',displayRule:'bubble:assistant',text:'Alpha is ready. Alpha has details.'}]}
+      : original(id,...args);
+    window.cc.getChatStreamState=async()=>({connected:true,state_version:1,sessions:store.getState().sessions,work_lanes:inventory(['lane-a','Alpha'])});
+  });
+  const links=()=>[...s.window.document.querySelectorAll('.next-lane-name-link')];
+  await eventually(()=>links().length===1);
+  assert.equal(links()[0].dataset.laneId,'lane-a');
+  s.frame({type:'work_lanes.inventory',...inventory(['lane-b','Alpha'])});
+  await flush();await flush();
+  console.log('Current Alpha target after inventory replacement',links().map(a=>[a.textContent,a.dataset.laneId]));
+  assert.deepEqual(links().map(a=>[a.textContent,a.dataset.laneId]),[['Alpha','lane-b']]);
+});

@@ -2447,3 +2447,96 @@ test('QA control: ordinary refresh keeps confirmed rows while pending, then clea
   assert.equal(doc.querySelector('.threads-preview'), null);
   assert.equal(doc.querySelectorAll('.threads-row').length, 1);
 });
+
+test('QA history: a new exact open question appears in mounted saved Chat on regular refresh', async t => {
+  const { createQuestions } = require('../renderer/next/questions');
+  let waiting=[], controller, statusReads=0, listReads=0;
+  const notification={notification_id:'notice-new',producer:'agent_question.v1',state:'open',severity:'info',title:'New exact question',body:'Choose an answer.',
+    actions:[{kind:'yes_no'}],question:{question_id:'q-new',producer_stream_id:'fixture:agent',response_mode:'single_choice',options:[{label:'Yes',value:'yes'}],state:'open',allow_custom:false}};
+  const record={question_id:'q-new',notification_id:'notice-new',current_thread_id:threadId,state:'open',envelope:{title:notification.title}};
+  const page=await recordPanel(t,{
+    show:()=>({...noLead,waiting_for_operator:waiting}),
+    media:{
+      promptList:async()=>{listReads++; return {type:'prompt.list.ok',questions:waiting.length?[record]:[]}},
+      threadQuestion:async(_ns,_id,request_id)=>{statusReads++;return {type:'prompt.status.ok',request_id,question:record}}
+    },
+    mount:async(host,options)=>{
+      controller=createQuestions({document:host.ownerDocument, notifications:[],cc:options.cc,storage:null});
+      t.after(()=>controller.dispose());
+      return mountThreadPanel(host,{...options,questionController:()=>controller});
+    }
+  });
+  await flush();await flush();
+  assert.equal(page.doc.querySelector('.chat-inline-questions .next-question-card'),null);
+  waiting=['q-new'];
+  // Actual global question UI receives the notification through its normal public update API.
+  controller.update({notifications:[notification]});
+  await page.refresh();await flush();await flush();
+  console.log('After new current thread question, regular poll', {listReads,statusReads,card:page.doc.querySelector('.chat-inline-questions .next-question-card')?.dataset.questionId,history:page.doc.querySelector('.threads-history')?.textContent?.slice(0,90)});
+  const appearedOnPoll=page.doc.querySelector('.chat-inline-questions .next-question-card')?.dataset.questionId;
+  page.button('Status').click();await flush();await flush();
+  page.button('Thread').click();await flush();
+  const appearedAfterStatus=page.doc.querySelector('.chat-inline-questions .next-question-card')?.dataset.questionId;
+  console.log('Explicit Status refresh as positive control',{appearedAfterStatus,listReads,statusReads});
+  assert.equal(appearedAfterStatus,'q-new','fixture status reply and card match exactly');
+  assert.equal(appearedOnPoll,'q-new','ordinary refresh must discover the question');
+});
+
+test('QA history: finished read-only Chat hides meaningless Activity while retaining event log', async t => {
+  const event=threadEvent('finished',99,'Activity','2026-12-23T01:00:00Z');
+  const meaningful=threadEvent('parked',98,'Thread parked','2026-12-23T00:00:00Z');
+  const page=await recordPanel(t,{
+    show:()=>({...noLead,state:'finished',append_protocol:undefined}),
+    timeline:()=>timelinePage([event,meaningful,...wire.timeline.entries])
+  });
+  const history=page.doc.querySelector('.threads-history');
+  assert.ok(history);
+  const labels=[...history.querySelectorAll('[data-transcript-key]')].map(row=>row.textContent.trim());
+  console.log('Finished read-only chat rows',labels);
+  const activity=labels.some(s=>s==='Activity');
+  page.button('Event log').click();await flush();
+  const log=page.doc.querySelector('.thread-summary-content').textContent;
+  assert.match(log,/Activity/);
+  assert.equal(activity,false,'wordless placeholder belongs in Event log only');
+});
+
+test('QA history: mounted thread Design revocation leaves no scoped review/dashboard', async t => {
+  const { createQuestions }=require('../renderer/next/questions');
+  const fixture=require('../services/chat-stream-v2/tests/fixtures/typed_cards_v1.json').cards.find(c=>c.id==='review');
+  let counter=0;
+  const item=JSON.parse(JSON.stringify(fixture).replace(/0{64}/g,()=>String((counter++%9)+1).repeat(64)));
+  item.card.design.current=true;
+  const id='q-review-probe', noticeId='notice-review-probe';
+  const notification={notification_id:noticeId,producer:'agent_question.v1',state:'open',severity:'info',created_at:new Date().toISOString(),title:item.title,body:item.body,actions:[{kind:'yes_no'}],
+    question:{question_id:id,producer_stream_id:'fixture:agent',response_mode:item.response_mode,options:item.options,state:'open',answer:null,snoozed_until:null,allow_custom:true,card:item.card}};
+  const record={question_id:id,notification_id:noticeId,current_thread_id:threadId,state:'open',envelope:{title:item.title,card:item.card}};
+  let controller, shown, denied=false; const calls=[];
+  const design={
+    open(target,context){shown={...target,owner:{id:context.review,origin:'card'}};},
+    showing(){return shown;},
+    close(){shown=null;}
+  };
+  const page=await recordPanel(t,{
+    show:()=>({...noLead,waiting_for_operator:[id]}),
+    timeline:()=>{if(denied)throw Object.assign(new Error('Unavailable'),{code:'thread_unavailable'});return wire.timeline;},
+    media:{
+      promptList:async()=>({type:'prompt.list.ok',questions:[record]}),
+      threadQuestion:async(_ns,_id,request_id)=>({type:'prompt.status.ok',request_id,question:record}),
+      notificationResolve:async(...args)=>{calls.push(args);return {ok:true};}
+    },
+    mount:async(host,options)=>{
+      controller=createQuestions({document:host.ownerDocument,notifications:[notification],cc:options.cc,design,storage:null});
+      t.after(()=>controller.dispose());
+      return mountThreadPanel(host,{...options,questionController:()=>controller});
+    }
+  });
+  await flush();await flush();
+  assert.equal(page.doc.querySelector('.chat-inline-questions .next-question-card')?.dataset.questionId,id);
+  page.doc.querySelector('.chat-inline-questions .nq-shot').click();await flush();await flush();
+  assert.equal(shown?.owner?.id,id);
+  denied=true;await page.refresh();await flush();
+  assert.equal(page.doc.querySelector('.chat-inline-questions .next-question-card'),null);
+  assert.equal(page.doc.querySelector('.thread-inner [data-transcript-key]'),null);
+  console.log('Actual mounted panel denial after opening review',{owner:shown?.owner,resolveCalls:calls.length});
+  assert.equal(shown,null,'revoked thread-owned Design review remains visible');
+});

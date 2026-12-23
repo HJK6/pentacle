@@ -33,8 +33,13 @@ function findNames(text, targets, used = new Set()) {
   return found;
 }
 function linkAssistantNames(root, targets) {
-  const choices = uniqueTargets(targets); if (!root || !choices.length) return;
+  if (!root) return;
+  const choices = uniqueTargets(targets);
   for (const message of root.querySelectorAll('.slot-chat-assistant-card')) {
+    // The keyed transcript can retain a row already decorated for old inventory.
+    for (const link of message.querySelectorAll('.next-lane-name-link')) link.replaceWith(message.ownerDocument.createTextNode(link.textContent));
+    message.normalize();
+    if (!choices.length) continue;
     const used = new Set(); const walker = message.ownerDocument.createTreeWalker(message, 4);
     const textNodes = []; while (walker.nextNode()) textNodes.push(walker.currentNode);
     for (const textNode of textNodes) {

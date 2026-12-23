@@ -56,5 +56,5 @@ test('one Chat owns each pane, including an aliased mount and its pending send p
   assert.throws(assertRows, { name: 'AssertionError' });
   assert.equal(history.length, 4, 'Event log source stays intact');
   chat.ledger({ ...projection, writable: false });
-  assert.match(host.textContent, /Activity/, 'read-only history retains activity');
+  assert.doesNotMatch(host.textContent, /Activity/, 'read-only conversation hides wordless activity');
 });

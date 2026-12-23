@@ -4,7 +4,7 @@ const { compareTranscriptTimes } = require('../../pentacle-chat-core/src/service
 
 // Project registry facts in the Chat face only. Keep the ledger identities and
 // raw source rows for paging and audit, including rows with no visible bubble.
-function threadChatEntries(history, { writable = false } = {}) {
+function threadChatEntries(history) {
   const staffed = new Set(), visible = [];
   for (const entry of history) {
     if (entry.kind !== 'event' || entry.subjectKind !== 'thread_event') {
@@ -27,8 +27,11 @@ function threadChatEntries(history, { writable = false } = {}) {
       visible.push({ ...entry, text: 'Thread lead removed' });
     } else visible.push(entry);
   }
-  return writable ? visible.filter(entry => entry.kind !== 'event'
-    || entry.sourceMissing || ((/[\p{L}\p{N}]/u.test(entry.text || '')) && !/^activity$/i.test((entry.text || '').trim()))) : visible;
+  return visible.filter(meaningfulChatEntry);
+}
+
+function meaningfulChatEntry(entry) {
+  return entry.kind !== 'event' || entry.sourceMissing || (/[\p{L}\p{N}]/u.test(entry.text || '') && !/^activity$/i.test((entry.text || '').trim()));
 }
 
 function threadChatEntryKey(entry) {
@@ -181,7 +184,7 @@ function mountChat(host, conversation = {}) {
     pending = null;
     const previousTop = scroller.scrollTop, previousHeight = scroller.scrollHeight;
     const pinned = scroll?.atLatest() ?? previousHeight - scroller.clientHeight - previousTop <= 2;
-    const history = thread.historyRevoked ? [] : withThreadSends(threadChatEntries(thread.history || [], { writable: thread.writable }), thread.sends || new Map(), thread.latestAccepted);
+    const history = thread.historyRevoked ? [] : withThreadSends(threadChatEntries(thread.history || []), thread.sends || new Map(), thread.latestAccepted);
     const oldKeys = paintedHistory.map(threadChatEntryKey), oldIds = paintedHistory.map(row => JSON.stringify(row.identity));
     const newIds = history.map(row => JSON.stringify(row.identity));
     const viewportTop = scroller.getBoundingClientRect().top;
@@ -236,8 +239,13 @@ function mountChat(host, conversation = {}) {
     }
     const key = JSON.stringify([context.threadId, context.questions]);
     if (questionController === controller && questionKey === key && questionContext?.verify === context.verify) return;
+    if (questionController === controller && questionContext?.threadId === context.threadId && questionUnmount?.update) {
+      Object.assign(questionContext, context); questionKey = key;
+      questionUnmount.update(questionContext); return;
+    }
     clearQuestions();
     questionController = controller; questionContext = { ...context, level: 'thread' }; questionKey = key;
+    questionContext.threadScope = { active: true, context: questionContext };
     questionHost = doc.createElement('div');
     questionHost.className = 'chat-inline-questions';
     host.after(questionHost);
@@ -275,9 +283,9 @@ function mountChat(host, conversation = {}) {
   return api;
 }
 function chatFor(host) { return chatMounts.get(host) || mountChat(host); }
-function renderLedgerHistory(host, entries) {
+function renderLedgerHistory(host, entries, { exactSource = false } = {}) {
   const chat = chatFor(host);
-  chat.replace(chat.markup({ source: { detail: ledgerDetail(entries) },
+  chat.replace(chat.markup({ source: { detail: ledgerDetail(exactSource ? entries : entries.filter(meaningfulChatEntry)) },
     extras: { renderOptions: { allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: true } } }));
   decorateSendLines(host);
 }
@@ -653,5 +661,5 @@ function createChatWindow({ source, actions, extras, env }) {
   return { paintTranscript, paintRows, showEarlier, attachTranscriptScroll, revealNativeSource, revealNativeMessage, updateNativeSummary, clearBoundMarkers() { boundMarkers.clear(); }, clearMarkers() { homeMarkers.clear(); boundMarkers.clear(); } };
 }
 
-module.exports = { createChatWindow, mountChat, chatFor, renderLedgerHistory, revealChatRow, ledgerDetail, threadChatEntries, withThreadSends, threadChatEntryKey,
+module.exports = { createChatWindow, mountChat, chatFor, renderLedgerHistory, revealChatRow, withThreadSends, threadChatEntryKey,
   paneFor, selecting, atLatest, moveTo, transcriptRows, transcriptPlace, restoreTranscriptPlace };

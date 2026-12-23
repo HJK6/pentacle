@@ -518,6 +518,7 @@ function createQuestions(options = {}) {
   function refresh() {
     if (disposed) return;
     computeProjection();
+    retireThreadReviews();
     renderAll();
     for (const laneId of projection.requestedMembers) requestRead(laneId, 'members');
     for (const laneId of projection.requestedGoals) requestRead(laneId, 'goals');
@@ -840,7 +841,7 @@ function createQuestions(options = {}) {
     renderAll(); emit();
     if (item.threadGuard) {
       let valid = false;
-      try { valid = await item.threadGuard(); } catch (_) {}
+      try { valid = await item.threadGuard(item); } catch (_) {}
       if (!valid) {
         current.phase = 'not_sent';
         current.retryMessage = 'Question no longer available in this thread.';
@@ -919,10 +920,37 @@ function createQuestions(options = {}) {
   // card's question as the owner of what it shows (`showing().owner`) until it goes Home, to another board or
   // to another set.
   const threadReviewGuards = new Map();
+  function matchesThreadQuestion(item, target) {
+    return item?.id === target.id && durableQuestionNotificationId(item.notification) === target.notificationId
+      && (item.card?.design?.revision_id ?? null) === target.revisionId;
+  }
+  function threadPinCurrent(pin, item) {
+    const current = pin.scope?.context;
+    return pin.scope?.active && current.questions.some(target => target.id === pin.target.id
+      && target.notificationId === pin.target.notificationId && target.revisionId === pin.target.revisionId)
+      && (!item || matchesThreadQuestion(item, pin.target))
+      && getSnapshot().list.some(candidate => matchesThreadQuestion(candidate, pin.target));
+  }
+  async function verifyThreadPin(pin, item) {
+    if (!threadPinCurrent(pin, item)) return false;
+    const current = pin.scope.context;
+    return await current.verify(pin.target, current.threadId) && threadPinCurrent(pin, item);
+  }
+  function retireThreadReviews(scope) {
+    if (designPick?.threadPin && (!scope || designPick.threadPin.scope === scope) && !threadPinCurrent(designPick.threadPin)) designPick = null;
+    for (const [id, owned] of threadReviewGuards) {
+      if ((!scope || owned.pin.scope === scope) && !threadPinCurrent(owned.pin)) {
+        threadReviewGuards.delete(id);
+        if (options.design?.showing?.()?.owner?.id === id) releaseDesign(id);
+      }
+    }
+  }
   function designOpen(item, target, viewId) {
     if (!options.design?.open) return;
-    if (item.threadGuard) threadReviewGuards.set(item.id, item.threadGuard);
-    else threadReviewGuards.delete(item.id);
+    if (item.threadPin) {
+      if (!threadPinCurrent(item.threadPin, item)) return;
+      threadReviewGuards.set(item.id, { pin: item.threadPin, item, target: { ...target, ...(viewId ? { view_id: viewId } : {}) } });
+    } else threadReviewGuards.delete(item.id);
     options.design.open({ ...target, ...(viewId ? { view_id: viewId } : {}) }, { review: item.id });
   }
 
@@ -933,6 +961,8 @@ function createQuestions(options = {}) {
     const shown = options.design.showing?.();
     const owner = shown?.owner;
     if (owner?.id !== item.id || !sameBoard(shown, board) || shown.revision_id !== board.revision_id) return;
+    const scoped = threadReviewGuards.get(item.id);
+    if (scoped && !threadPinCurrent(scoped.pin, item)) return;
     options.design.open({ ...board, view_id: viewId, ...(shown.view_ids ? { view_ids: shown.view_ids } : {}) },
       { review: item.id, origin: owner.origin, view_ids: owner.ids });
   }
@@ -943,12 +973,12 @@ function createQuestions(options = {}) {
   // mounted (the Questions card, a lane, a spec page, the Later list) does not matter.
   let designPick = null;
   function pickDesign(item) {
-    designPick = { id: item.id, place: questionPlace(item.id), ...(item.threadGuard && { revision: item.card?.design?.revision_id }) };
+    designPick = { id: item.id, place: questionPlace(item.id), ...(item.threadPin && { threadPin: item.threadPin }) };
     return designPick;
   }
   function pickStands(pick) {
     return pick === designPick && pick.place !== null && questionPlace(pick.id) === pick.place
-      && (pick.revision === undefined || getSnapshot().list.find(item => item.id === pick.id)?.card?.design?.revision_id === pick.revision);
+      && (!pick.threadPin || threadPinCurrent(pick.threadPin));
   }
   // 'open' or 'later' while the question waits, null once it is answered, dismissed or gone.
   function questionPlace(id) {
@@ -1052,7 +1082,8 @@ function createQuestions(options = {}) {
   // The question as the page has it now, or the one given once it has left the list.
   function latestItem(item) {
     const latest = getSnapshot().list.find(candidate => candidate.id === item.id) ?? item;
-    return item.threadGuard ? { ...latest, threadGuard: item.threadGuard } : latest;
+    if (!item.threadPin) return latest;
+    return matchesThreadQuestion(latest, item.threadPin.target) ? { ...latest, threadPin: item.threadPin, threadGuard: item.threadGuard } : item;
   }
 
   // The card's design flag read again from the daemon at the click. The page's notification store
@@ -1064,7 +1095,7 @@ function createQuestions(options = {}) {
   async function rereadDesign(item) {
     if (item.threadGuard) {
       let valid = false;
-      try { valid = await item.threadGuard(); } catch (_) {}
+      try { valid = await item.threadGuard(item); } catch (_) {}
       if (!valid) { designPick = null; return undefined; }
     }
     const id = durableQuestionNotificationId(item.notification);
@@ -1099,7 +1130,16 @@ function createQuestions(options = {}) {
     if (!item?.card?.design) return null;
     const owner = options.design?.showing?.()?.owner;
     if (owner?.id === id && owner.origin === 'card' && threadReviewGuards.has(id)) {
-      item = { ...item, threadGuard: threadReviewGuards.get(id) };
+      const owned = threadReviewGuards.get(id);
+      const validDesign = () => {
+        const shown = options.design?.showing?.();
+        return threadReviewGuards.get(id) === owned && shown?.owner?.id === id && shown.owner.origin === 'card'
+          && sameBoard(shown, owned.target) && shown.revision_id === owned.target.revision_id
+          && (!shown.view_id || (owned.target.view_ids || [owned.target.view_id]).includes(shown.view_id));
+      };
+      if (!threadPinCurrent(owned.pin, item) || !validDesign()) return null;
+      item = { ...item, threadPin: owned.pin, threadGuard: async actual => validDesign()
+        && await verifyThreadPin(owned.pin, actual) && validDesign() };
     }
     stateFor(id).notification = item.notification;
     // The bar reads the question as the card has it now: a later list can bring its date, its current flag
@@ -1272,9 +1312,9 @@ function createQuestions(options = {}) {
       const targets = new Map((context.questions || []).map(question => [question.id, question]));
       items = snapshot.list.flatMap(item => {
         const target = targets.get(item.id);
-        if (!target || durableQuestionNotificationId(item.notification) !== target.notificationId
-          || (item.card?.design?.revision_id ?? null) !== target.revisionId) return [];
-        return [{ ...item, threadGuard: () => context.verify(target, context.threadId) }];
+        if (!target || !matchesThreadQuestion(item, target)) return [];
+        const pin = { scope: context.threadScope, target };
+        return [{ ...item, threadPin: pin, threadGuard: actual => verifyThreadPin(pin, actual) }];
       });
     }
     if (context?.noGoal) items = items.filter((item) => item.placement.kind === 'lane');
@@ -1670,12 +1710,13 @@ function createQuestions(options = {}) {
   function registerMount(container, mount) {
     if (!container || !doc) return () => {};
     const prior = mounts.get(container);
-    if (prior) releaseMountForms(prior);
+    if (prior) { if (prior.context?.threadScope) { prior.context.threadScope.active = false; retireThreadReviews(prior.context.threadScope); } releaseMountForms(prior); }
     mounts.set(container, mount);
     renderMount(mount);
     return () => {
       const current = mounts.get(container);
       if (current !== mount) return;
+      if (mount.context?.threadScope) { mount.context.threadScope.active = false; retireThreadReviews(mount.context.threadScope); }
       releaseMountForms(mount);
       mounts.delete(container);
       container.replaceChildren();
@@ -1687,7 +1728,12 @@ function createQuestions(options = {}) {
   }
 
   function mountCards(container, context = {}) {
-    return registerMount(container, { kind: 'cards', container, context: { ...context }, formIds: new Set(), formRefs: new Map() });
+    const mount = { kind: 'cards', container, context: { ...context }, formIds: new Set(), formRefs: new Map() };
+    const unmount = registerMount(container, mount);
+    if (context.threadScope) unmount.update = next => {
+      mount.context = { ...next }; retireThreadReviews(next.threadScope); renderMount(mount);
+    };
+    return unmount;
   }
 
   function selectContextQuestion(context, id) {

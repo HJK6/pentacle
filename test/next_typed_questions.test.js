@@ -1115,3 +1115,79 @@ test('shared thread Chat mounts only exact current-thread question cards and che
   assert.equal(s.$('#lane .next-question-card'), null);
   assert.ok(s.$('#card'), 'the existing Questions surface keeps its own context');
 });
+
+test('QA history: thread-owned Design answer cannot send a different notification than its exact guard', async t => {
+  const { mountChat }=require('../renderer/next/chat');
+  const review=notice('review'), bridge=design();
+  const s=setup([review],{design:bridge});
+  t.after(()=>s.dispose());
+  const host=s.document.createElement('div');
+  s.document.getElementById('lane').append(host);
+  const chat=mountChat(host);
+  t.after(()=>chat.destroy());
+  const target={id:review.question.question_id,notificationId:review.notification_id,revisionId:review.question.card.design.revision_id};
+  const checks=[];
+  chat.setQuestions(s.control,{threadId:'fixture-thread',questions:[target],verify:async(candidate,threadId)=>{
+    checks.push([candidate.notificationId,candidate.revisionId,threadId]);
+    // The independently scoped status still proves exactly the original notification.
+    return JSON.stringify(candidate)===JSON.stringify(target)&&threadId==='fixture-thread';
+  }});
+  s.$('#lane .nq-shot').click();
+  await flush();
+  assert.equal(bridge.showing()?.owner?.id,target.id);
+  assert.equal(bridge.showing()?.revision_id,target.revisionId);
+  const dashboard=s.document.createElement('div');s.document.body.append(dashboard);
+  const bar=s.control.mountDesignAnswer(dashboard,target.id,{origin:'card'});
+  assert.ok(bar);t.after(()=>bar.destroy());
+  // The notification store advances independently; the selected thread's exact status still confirms the old one.
+  const replacement=structuredClone(review);replacement.notification_id='notice-replacement';
+  s.control.update({notifications:[replacement]});
+  assert.equal(s.$('#lane .next-question-card'),null,'replacement no longer matches scoped target');
+  dashboard.querySelector('.design-answer-approve').click();
+  await flush();
+  console.log('Design guarded identity versus actual resolve:',{checks,calls:s.calls.map(x=>x[0]),shown:bridge.showing()?.revision_id});
+  assert.equal(s.calls.length,0,'stale Design answer must not resolve a notification outside the exact scoped guard');
+});
+
+test('QA history: thread-owned review dashboard closes when question context is revoked', async t => {
+  const {mountChat}=require('../renderer/next/chat');
+  const review=notice('review'),bridge=design();
+  const s=setup([review],{design:bridge});t.after(()=>s.dispose());
+  const host=s.document.createElement('div');s.document.getElementById('lane').append(host);
+  const chat=mountChat(host);t.after(()=>chat.destroy());
+  let authorized=true;
+  const target={id:review.question.question_id,notificationId:review.notification_id,revisionId:review.question.card.design.revision_id};
+  chat.setQuestions(s.control,{threadId:'fixture-thread',questions:[target],verify:async()=>authorized});
+  s.$('#lane .nq-shot').click();await flush();
+  assert.equal(bridge.showing()?.owner?.id,target.id);
+  authorized=false;chat.clearQuestions();await flush();
+  assert.equal(s.$('#lane .next-question-card'),null);
+  console.log('Thread review after context revoke',{showing:bridge.showing()?.owner,closes:bridge.calls.close});
+  assert.equal(bridge.showing(),null,'leave thread-owned review when scoped context is revoked');
+});
+
+test('QA control: exact thread-owned dashboard and inline card share one answer in flight', async t => {
+  const {mountChat}=require('../renderer/next/chat');
+  const review=notice('review'),bridge=design();
+  const s=setup([review],{design:bridge});t.after(()=>s.dispose());
+  const host=s.document.createElement('div');s.document.getElementById('lane').append(host);
+  const chat=mountChat(host);t.after(()=>chat.destroy());
+  let answerGate=false,release;
+  const target={id:review.question.question_id,notificationId:review.notification_id,revisionId:review.question.card.design.revision_id};
+  chat.setQuestions(s.control,{threadId:'fixture-thread',questions:[target],verify:candidate=>{
+    assert.deepEqual(candidate,target);
+    return answerGate?new Promise(resolve=>{release=resolve;}):Promise.resolve(true);
+  }});
+  s.$('#lane .nq-shot').click();await flush();
+  assert.equal(bridge.showing()?.owner?.id,target.id);
+  const dashboard=s.document.createElement('div');s.document.body.append(dashboard);
+  const bar=s.control.mountDesignAnswer(dashboard,target.id,{origin:'card'});assert.ok(bar);t.after(()=>bar.destroy());
+  answerGate=true;
+  dashboard.querySelector('.design-answer-approve').click();
+  assert.equal(typeof release,'function');
+  dashboard.querySelector('.design-answer-approve').click();
+  s.$('#lane .nq-approve')?.click();
+  assert.equal(s.calls.length,0);
+  release(true);await flush();
+  assert.deepEqual(s.calls.map(args=>args[0]),[target.notificationId]);
+});

@@ -53,7 +53,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   let factsShowEpoch = 0, factsAcceptedShow = null, scopeLost = false;
   let filingShowEpoch = 0, filingBindingTicket = 0, filingBinding = null;
   let sends = new Map();
-  let questionRows = [], questionShow = null, questionEpoch = 0, catalog = null, catalogEpoch = 0, hiddenDesigns = new Set();
+  let questionRows = [], questionShow = null, questionEpoch = 0, questionReadKey = null, catalog = null, catalogEpoch = 0, hiddenDesigns = new Set();
   let actionEpoch = 0, summaryGeneration = 0, questionPending = null;
   let summaryBinding = null;
   const selectedAuthorized = id => {
@@ -75,7 +75,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     onChange: () => publishSummary(),
   });
   function clearSummary(id = null) {
-    questionRows = []; questionShow = null; questionEpoch++; questionPending = null; summaryBinding = null;
+    questionRows = []; questionShow = null; questionReadKey = null; questionEpoch++; questionPending = null; summaryBinding = null;
     catalog = null; catalogEpoch++; hiddenDesigns.clear(); actionEpoch++; summaryGeneration++;
     summarySession.clear(id);
   }
@@ -107,10 +107,18 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       if (ticket === catalogEpoch && selectedAuthorized(id)) { catalog = value; publishSummary(); }
     } catch (_) { if (ticket === catalogEpoch) { catalog = null; publishSummary(); } }
   }
+  function questionMembership(show) {
+    return JSON.stringify(Array.isArray(show?.waiting_for_operator) ? [...show.waiting_for_operator].sort() : []);
+  }
   function refreshQuestions(refreshShow = false) {
     if (typeof cc.promptList !== 'function') return Promise.resolve();
     if (questionPending) return questionPending;
-    const pending = readQuestions(refreshShow).finally(() => { if (questionPending === pending) questionPending = null; });
+    questionReadKey = questionMembership(questionShow);
+    const pending = readQuestions(refreshShow).finally(() => {
+      if (questionPending !== pending) return;
+      questionPending = null;
+      if (selectedAuthorized(boundary.current().threadId) && questionReadKey !== questionMembership(questionShow)) void refreshQuestions();
+    });
     questionPending = pending; return pending;
   }
   async function readQuestions(refreshShow) {
@@ -119,6 +127,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
     try {
       const [shown, reply] = await Promise.all([refreshShow ? session.readShow(id, true) : questionShow || lastShow, cc.promptList({ open: true })]); await checkScope();
       if (ticket !== questionEpoch || !selectedAuthorized(id)) return;
+      questionReadKey = questionMembership(shown);
       const candidates = reply?.type === 'prompt.list.ok' && Array.isArray(reply.questions) ? reply.questions.filter(q => q?.state === 'open'
         && Array.isArray(shown?.waiting_for_operator) && shown.waiting_for_operator.includes(q.question_id)
         && reply.questions.filter(other => other.question_id === q.question_id).length === 1) : [];
@@ -130,7 +139,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
         } catch (_) { return null; }
       }));
       await checkScope();
-      if (ticket === questionEpoch && selectedAuthorized(id)) questionRows = verified.filter(Boolean);
+      if (ticket === questionEpoch && selectedAuthorized(id) && questionMembership(shown) === questionMembership(questionShow)) questionRows = verified.filter(Boolean);
     } catch (_) { if (ticket === questionEpoch) questionRows = []; }
     if (ticket === questionEpoch) publishSummary();
   }
@@ -400,8 +409,12 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
           if (filingTicket >= filingBindingTicket) {
             if (filingBinding !== null && signature !== filingBinding) { session.invalidateFiling(payload.thread_id); clearSummary(payload.thread_id); }
             filingBinding = signature; filingBindingTicket = filingTicket;
+            const previousQuestions = questionMembership(questionShow);
             questionShow = decoded ? result : null;
-            if (selectedAuthorized(payload.thread_id)) publishSummary();
+            if (selectedAuthorized(payload.thread_id)) {
+              publishSummary();
+              if (previousQuestions !== questionMembership(questionShow)) void refreshQuestions();
+            }
           }
         }
         // Ledger filing refresh uses the authorized contextual read without
@@ -499,7 +512,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       ...summaryModel(state), hue: markHue, title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
-      history: state.history, sends, latestAccepted: state.latestAccepted, writable: !!state.context && !selectionLocked && !native && !!state.context.appendProtocol,
+      history: state.history, sends, latestAccepted: state.latestAccepted,
       historyError: !!state.error,
       historyRevoked: state.denied, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }), { filingOnly });
@@ -625,6 +638,17 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
       const epoch = refreshEpoch;
       selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
     } });
+  let notificationKey = '';
+  const unsubscribeQuestions = questionController?.()?.subscribe?.(snapshot => {
+    const ids = new Set(questionShow?.waiting_for_operator || []);
+    const key = JSON.stringify((snapshot?.list || []).filter(item => ids.has(item.id)).map(item => [item.id,
+      item.notification?.notification_id, item.notification?.question?.state, item.card?.design?.revision_id]).sort());
+    if (key === notificationKey) return;
+    const prior = notificationKey; notificationKey = key;
+    if (prior && ids.size && selectedAuthorized(boundary.current().threadId)) {
+      questionEpoch++; questionPending = null; void refreshQuestions(true);
+    }
+  }) || (() => {});
   const unsubscribeInventory = subscribeInventory(() => {
     if (disposed) return;
     const current = boundary.current();
@@ -650,7 +674,7 @@ async function mountThreadPanel(host, { cc, boundary, questionController, env = 
   if (!switchFrom && !initialThreadId) scheduleBrowse();
   void opening.restore().then(() => { if (boundary.current().threadId) refresh(session.snapshot()); });
   return { invalidateFiling: id => session.invalidateFiling(id), destroy() {
-    if (disposed) return; disposed = true; unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
+    if (disposed) return; disposed = true; unsubscribeQuestions(); unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
     host.ownerDocument.removeEventListener('visibilitychange', refreshOnFocus);
     host.ownerDocument.defaultView?.removeEventListener('focus', refreshOnFocus);
     session.destroy();

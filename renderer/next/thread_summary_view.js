@@ -210,7 +210,7 @@ function mountThreadSummary(root, { body, composer, onTab = () => {}, onMore = (
       content.append(action('thread-summary-link', '‹ Back', () => back()), node('h3', '', source.text ? 'Source' : 'Source unavailable'));
       if (source.text) {
         const reader = node('div', 'thread-summary-source thread-inner'); content.append(reader);
-        sourceReader = chatFor(reader); renderLedgerHistory(reader, [source]);
+        sourceReader = chatFor(reader); renderLedgerHistory(reader, [source], { exactSource: true });
       }
     } else if (tab === 'status' || tab === 'events') {
       if (tab === 'events' && filter ? model.summary?.decisionsError : model.summary?.error) content.append(node('p', 'thread-summary-warning', 'Status unavailable'), action('thread-summary-link', 'Retry', () => onTab(tab, filter)));
