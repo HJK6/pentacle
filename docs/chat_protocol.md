@@ -740,9 +740,10 @@ the catalog name in place of "Design": the chip for a link with no PNG and no
 title, else the preview. A click opens the board beside its chat by the Design
 follow rules; an adapter link's target rides in its dashboard slot
 (`adapter:<id>/<segment>...`), so another target remounts the adapter and only
-the link showing is pressed. Web reads the catalog when the page loads and
-redraws chats, thread cards and the earlier-history dialog when it arrives,
-changes or loses an entry. A Web or phone build from before this change, and
+the link showing is pressed. Web reads the catalog when the page loads, again
+on the catalog asset's `asset.update` and `asset.removed` frames and on
+reconnect, and redraws chats, thread cards and the earlier-history dialog when
+it arrives, changes or loses an entry. A Web or phone build from before this change, and
 an older daemon's thread history, show the message text, and the picture where
 they kept it. An older daemon refuses the send with `dashboard_link_invalid`.
 `agent-orch send-dashboard-link` sends these links

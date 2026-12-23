@@ -57,7 +57,8 @@ only for a visible `web-adapter` with no actions. Every other case answers 404,
 as private files do: a token or loopback host, a signed-in viewer who is not
 the operator, another method, an unknown, hidden, hosted or action-needing
 board, a fourth segment, an encoded or empty segment, a trailing slash, a query
-or a fragment. The page's addresses come from the shared core's
+or a fragment. A request with no signed-in viewer gets the identity host's 401
+first, as on every path. The page's addresses come from the shared core's
 `buildDashboardEmbedPath`; `lib/dashboard_embed_routes.cjs` reads them by the
 same fixture (`pentacle-chat-core/tests/fixtures/dashboard_links_v2.json`).
 
