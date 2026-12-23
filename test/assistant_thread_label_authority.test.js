@@ -64,3 +64,25 @@ test('redacted supplemental browse and exact show cannot label an old origin', a
   await projection.request();
   assert.deepEqual([...projection.labels().keys()],[b]);
 });
+
+test('a session list reads labels again only when a chat came, went or restarted', async () => {
+  let reads = 0, seats = 'x 1';
+  const projection = createAssistantThreadLabels({
+    cc:{ threadScopeGet:async()=>scope, threadShow:async (_,id)=>show(id) }, readBrowse:async()=>{ reads++; return rows; },
+    primary:()=> 'assistant:assistant', items:()=>[input,answer], getInventory:()=>({}), onChange(){}, seats:()=>seats,
+  });
+  projection.sessionsChanged();
+  assert.equal(reads,0);
+  await projection.request();
+  for (let list = 0; list < 20; list++) projection.sessionsChanged();
+  assert.equal(reads,1);
+  assert.equal(projection.labels().size,3);
+  seats = 'x 2';
+  projection.sessionsChanged();
+  assert.equal(projection.labels().size,0,'an old reply destination goes at once');
+  await projection.request();
+  assert.equal(projection.labels().size,3);
+  const settled = reads;
+  projection.sessionsChanged();
+  assert.equal(reads,settled);
+});

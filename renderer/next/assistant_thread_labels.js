@@ -37,9 +37,9 @@ function targets(items) {
 
 // Browse owns the complete collision population and its denial fence. Only
 // linked off-list IDs and reply destinations need an additional exact show.
-function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, items, onChange, nativeAvailable = () => true }) {
+function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, items, onChange, nativeAvailable = () => true, seats = () => '' }) {
   let labels = new Map(), epoch = 0, pending = null, wanted = false, refresh = false;
-  let scope = null, browseRevision = 0;
+  let scope = null, browseRevision = 0, labelledSeats = null;
   function publish(next) { labels = next; onChange(); }
   function clear() {
     epoch++; wanted = false; refresh = false; scope = null;
@@ -51,7 +51,7 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
     pending = (async () => {
       while (wanted) {
         wanted = false;
-        const ticket = epoch, id = primary(), fresh = refresh;
+        const ticket = epoch, id = primary(), fresh = refresh, seatsNow = seats();
         refresh = false;
         const linked = targets(items(id));
         if (!id || !linked.size) { if (labels.size) publish(new Map()); continue; }
@@ -87,6 +87,7 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
         if (!sameScope(start, end)) { clear(); continue; }
         if (browseTicket !== browseRevision) { wanted = true; continue; }
         const current = targets(items(id));
+        labelledSeats = seatsNow;
         publish(new Map(accepted.filter(pair => pair && current.has(pair[0]))));
       }
     })().catch(clear).finally(() => { pending = null; if (wanted) request(); });
@@ -97,7 +98,13 @@ function createAssistantThreadLabels({ cc, readBrowse, getInventory, primary, it
     if (labels.size) publish(new Map());
     if (!pending) void request();
   }
-  return { labels: () => labels, request, clear, browseChanged, scope: () => scope };
+  // A session list arrives every few seconds. Only a chat that came, went or
+  // restarted can change where a label's reply goes.
+  function sessionsChanged() {
+    if (!labels.size || seats() === labelledSeats) return;
+    clear(); void request(true);
+  }
+  return { labels: () => labels, request, clear, browseChanged, sessionsChanged, scope: () => scope };
 }
 
 module.exports = { createAssistantThreadLabels, replyRoute, sameScope };
