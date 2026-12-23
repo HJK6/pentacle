@@ -73,14 +73,24 @@ async function nextDashboardLinks(ctx) {
     // Device metrics as the Design phone scenarios set them. With `mobile: true` Chrome reports the visual
     // viewport as innerWidth, and widens it to fit a wider layout, so the page need not read 390.
     await session.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
-    const viewport = `({ innerWidth, scrollWidth: document.documentElement.scrollWidth, scale: visualViewport?.scale })`;
+    // Report only: the layout at 390, with the five widest elements whose right edge is past it.
+    const viewport = `(() => {
+      const wide = [...document.querySelectorAll('body *')].map(el => [el, el.getBoundingClientRect()])
+        .filter(([, rect]) => rect.width > 0 && rect.height > 0 && rect.right + scrollX > 390.5)
+        .sort(([, a], [, b]) => b.width - a.width).slice(0, 5)
+        .map(([el, rect]) => ({ tag: el.tagName.toLowerCase(), id: el.id, class: String(el.className?.baseVal ?? el.className),
+          left: Math.round(rect.left + scrollX), right: Math.round(rect.right + scrollX), width: Math.round(rect.width) }));
+      return { innerWidth, scrollWidth: document.documentElement.scrollWidth, scale: visualViewport?.scale, wide };
+    })()`;
     await wait('innerWidth === 390', 'phone width').catch(async error => {
       throw new Error(`${error.message} ${JSON.stringify(await session.eval(viewport))}`);
     });
+    report.note(`next-dashboard-links layout at 390, board closed: ${JSON.stringify(await session.eval(viewport))}`);
     await click(slot('adapter:fixture-board'));
     await wait(`document.querySelector('${board}')?.textContent === 'pong'`, 'adapter mounted at phone width');
     const phone = await session.eval(`(() => { const rect = document.querySelector('${card}').getBoundingClientRect();
       return { full: rect.width >= innerWidth - 1, chatHidden: document.querySelector('.pane').hidden, viewport: ${viewport} }; })()`);
+    report.note(`next-dashboard-links layout at 390, board full screen: ${JSON.stringify(phone.viewport)}`);
     await session.eval(`document.querySelector('${card} .hosted-head [aria-label="Close dashboard"]').click()`);
     await wait(`document.querySelector('${card}').hidden === true && !document.querySelector('.pane').hidden`, 'chat back after close');
     report.ok('at 390 CSS px the tap opens the board full screen and closing returns to the chat', phone.full && phone.chatHidden, phone);
