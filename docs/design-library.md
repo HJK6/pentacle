@@ -182,7 +182,9 @@ current is unchanged. A failed capture leaves any earlier picture file as it was
 and is not reused from. A browser that cannot start, or goes away, stops the
 recording at the first view. A flow that fails to record keeps no video, pictures
 or generated reference from an earlier run, is marked `incomplete`, and is
-refused the same way; the earlier files stay on disk. An identical input with verified retained
+refused the same way; a failed recording leaves the earlier files. A recording that
+is cut off leaves the folder marked `recording`, which cannot be finalized: record
+it again. An identical input with verified retained
 output is reused. Tool/dependency/output changes produce a new revision.
 
 Preparation runs for every view on every publish; it needs no browser. Only a

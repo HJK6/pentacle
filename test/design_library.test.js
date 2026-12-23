@@ -1088,21 +1088,41 @@ async function recordedFlow(root) {
   delete manifest.revision_id; L.atomicJson(file, manifest);
   return { dir: made.dir, manifest: L.finalize(made.dir) };
 }
-// Takes the flow's first picture, then has nothing to click.
-function browserFailingAtClick() {
-  const locator = { first: () => locator, waitFor: async () => {}, evaluate: async () => {}, click: async () => { throw new Error('nothing to click'); } };
-  const page = { on() {}, setContent: async () => {}, locator: () => ({ evaluate: async () => {} }), frameLocator: () => ({ locator: () => locator }), screenshot: async ({ path: file }) => fs.writeFileSync(file, 'half a flow'), video: () => ({ path: async () => '' }) };
+// Records flows without a browser. `click` decides whether the flow gets past its first step.
+function flowBrowser(t, click = async () => {}) {
+  const chrome = process.env.PENTACLE_CHROME;
+  process.env.PENTACLE_CHROME = 'no-browser-is-launched';
+  t.after(() => { if (chrome === undefined) delete process.env.PENTACLE_CHROME; else process.env.PENTACLE_CHROME = chrome; });
+  let shots = 0, videos;
+  const locator = { first: () => locator, waitFor: async () => {}, evaluate: async () => {}, click };
+  const video = () => ({ path: async () => { const file = path.join(videos, 'raw.webm'); fs.writeFileSync(file, 'new webm'); return file; } });
+  const page = { on() {}, setContent: async () => {}, locator: () => ({ evaluate: async () => {} }), frameLocator: () => ({ locator: () => locator }), screenshot: async ({ path: file }) => fs.writeFileSync(file, 'new picture ' + ++shots), waitForTimeout: async () => {}, video };
   const context = { on() {}, route: async () => {}, newPage: async () => page, close: async () => {} };
-  return { version: () => 'fake-1', isConnected: () => true, close: async () => {}, newContext: async () => context };
+  const browser = { version: () => 'fake-1', isConnected: () => true, close: async () => {}, newContext: async options => { videos = options.recordVideo?.dir; return context; } };
+  t.mock.method(require('playwright').chromium, 'launch', async () => browser);
 }
+function editingCopy(from, dir) {
+  fs.cpSync(from, dir, { recursive: true });
+  const copy = L.readJson(path.join(dir, 'manifest.json')); delete copy.revision_id; delete copy.files; L.atomicJson(path.join(dir, 'manifest.json'), copy);
+  return dir;
+}
+// Stand-ins for ffmpeg and ffprobe that accept the recording.
+function mediaTools(t, root) {
+  const tools = { PENTACLE_FFMPEG: 'for last; do :; done\nif [ "$last" = - ]; then printf \'0,aaaa\\n1,bbbb\\n\'; else echo new mp4 > "$last"; fi', PENTACLE_FFPROBE: 'echo \'{"streams":[{"codec_name":"h264","pix_fmt":"yuv420p","width":800,"height":600}],"format":{"duration":"1"}}\'' };
+  for (const [name, script] of Object.entries(tools)) {
+    const earlier = process.env[name], file = path.join(root, name);
+    fs.writeFileSync(file, `#!/bin/sh\n${script}\n`, { mode: 0o755 }); process.env[name] = file;
+    t.after(() => { if (earlier === undefined) delete process.env[name]; else process.env[name] = earlier; });
+  }
+}
+const rerecord = dir => R.recordRevision(dir, { profile: fixture.PROFILE, capture: async ({ file }) => fs.writeFileSync(file, fixture.PNG) });
 
 test('a flow that fails to record again keeps no earlier recording and cannot be selected', async t => {
   const root = scratch(t), library = path.join(root, 'library'), earlier = await recordedFlow(path.join(root, 'earlier'));
   L.publishRevision({ dir: earlier.dir, library });
-  const dir = path.join(root, 'derived'); fs.cpSync(earlier.dir, dir, { recursive: true });
-  const copy = L.readJson(path.join(dir, 'manifest.json')); delete copy.revision_id; delete copy.files; L.atomicJson(path.join(dir, 'manifest.json'), copy);
-  t.mock.method(require('playwright').chromium, 'launch', async () => browserFailingAtClick());
-  await assert.rejects(R.recordRevision(dir, { profile: fixture.PROFILE, capture: async ({ file }) => fs.writeFileSync(file, fixture.PNG) }), /nothing to click/);
+  const dir = editingCopy(earlier.dir, path.join(root, 'derived'));
+  flowBrowser(t, async () => { throw new Error('nothing to click'); });
+  await assert.rejects(rerecord(dir), /nothing to click/);
   const [flow] = L.readJson(path.join(dir, 'manifest.json')).flows;
   assert.deepEqual(flow.compatibility, { status: 'incomplete', reason: 'nothing to click' });
   for (const key of ['video', 'recording', 'screenshots', 'generated', 'media_info']) assert.equal(flow[key], undefined, key);
@@ -1115,4 +1135,40 @@ test('a flow that fails to record again keeps no earlier recording and cannot be
   assert.equal(L.createLibraryReader(library).revision('example', failed.revision_id).manifest.revision_id, failed.revision_id);
   assert.throws(() => L.rollback({ library, project: 'example', revision: failed.revision_id }), refused);
   assert.equal(L.createLibraryReader(library).selected('example').manifest.revision_id, earlier.manifest.revision_id);
+});
+
+test('a recording stopped while its files are moved into place cannot be finalized', async t => {
+  const root = scratch(t), earlier = await recordedFlow(path.join(root, 'earlier'));
+  const dir = editingCopy(earlier.dir, path.join(root, 'derived')), stopped = path.join(root, 'stopped');
+  mediaTools(t, root); flowBrowser(t);
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    // The folder as it is once the new webm is in place and the new mp4 is not.
+    if (to === path.join(dir, 'videos/media.mp4')) fs.cpSync(dir, stopped, { recursive: true });
+    return rename(from, to);
+  });
+  await rerecord(dir);
+  assert.equal(fs.readFileSync(path.join(stopped, 'videos/media.webm'), 'utf8'), 'new webm');
+  assert.equal(fs.readFileSync(path.join(stopped, 'videos/media.mp4'), 'utf8'), fs.readFileSync(path.join(earlier.dir, 'videos/media.mp4'), 'utf8'));
+  assert.throws(() => L.finalize(stopped), /recording did not finish; record it again/);
+  assert.equal(L.finalize(dir).state, 'verified');
+  // Recording the stopped folder again makes it usable.
+  await rerecord(stopped);
+  assert.equal(L.finalize(stopped).state, 'verified');
+});
+
+test('an incomplete flow that still names media is verified like a recorded one', async t => {
+  const root = scratch(t), earlier = await recordedFlow(path.join(root, 'earlier'));
+  const marked = name => {
+    const dir = editingCopy(earlier.dir, path.join(root, name)), file = path.join(dir, 'manifest.json'), manifest = L.readJson(file);
+    manifest.flows[0].compatibility = { status: 'incomplete', reason: 'marked by an older writer' };
+    return { dir, file, manifest };
+  };
+  const valid = marked('valid'); L.atomicJson(valid.file, valid.manifest);
+  const { revision_id } = L.finalize(valid.dir);
+  assert.equal(L.verifyRevision(valid.dir, revision_id).revision_id, revision_id);
+  for (const [key, value] of [['video', 'videos/absent.mp4'], ['recording', 'videos/absent.webm']]) {
+    const broken = marked(key); broken.manifest.flows[0][key] = value; L.atomicJson(broken.file, broken.manifest);
+    assert.throws(() => L.finalize(broken.dir), /flow capture missing/, key);
+  }
 });
