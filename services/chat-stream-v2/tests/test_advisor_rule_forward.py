@@ -262,7 +262,8 @@ def test_full_primary_key_literal_words_and_tell_id_collisions(tmp_path, monkeyp
                 wrong = dict(conn.execute(f"SELECT * FROM {r.ROUTE_TABLE} WHERE input_identity=?",
                                           ("fixture-second-input",)).fetchone())
                 wrong.update(route_id="fixture-other-composite", stream_id="fixture:other",
-                             input_identity="fixture-wrong-primary", event_id=None)
+                             input_identity="fixture-wrong-primary", event_id=None,
+                             dispatch_id="fixture-other-dispatch")
                 columns = ",".join(wrong)
                 placeholders = ",".join("?" for _ in wrong)
                 conn.execute(f"INSERT INTO {r.ROUTE_TABLE} ({columns}) VALUES ({placeholders})", tuple(wrong.values()))
