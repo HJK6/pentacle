@@ -98,3 +98,120 @@ test('removal or rotation on an open sender suppresses in-flight scoped results 
     current = null; throw new Error('private daemon detail');
   } }), error => error.message === 'Thread scope unavailable');
 });
+
+test('assistant history associations are scoped to the requesting Web operator and rechecked before return', async () => {
+  const table = {}, viewers = new WeakMap(), operator = {};
+  const socket = () => ({frames:[],send(data){this.frames.push(JSON.parse(data));}});
+  let namespace='a'.repeat(64), release, delayed=false;
+  const calls=[];
+  let authority;
+  const bridge=createWsBridge({table,logger:{warn(){}},authorizeThreadOrigins:event=>{
+    const scope=authority.get(event);
+    return scope?.namespace ? ()=>authority.isCurrent(event.sender,scope.namespace) : null;
+  }});
+  authority=createThreadScopeAuthority({identityAuth:true,viewerForSender:sender=>viewers.get(sender),
+    isOperator:viewer=>viewer===operator,isAuthorizedSender:sender=>bridge.isAuthorizedSender(sender),readScope:()=>namespace});
+  const a=socket(),b=socket();
+  viewers.set(bridge.addSocket(a),operator);viewers.set(bridge.addSocket(b),{});
+  const evidence=[{daemon_seq:2,raw:{thread_origin:{direction:'from',thread_id:'thr-'+'a'.repeat(32),parent:{stream_id:'assistant:assistant',message_id:'synthetic-parent',daemon_seq:1,preview:'Synthetic private quote'}}}}];
+  table['chat-stream:request-stream-events']={mode:'invoke',async handler(_event,args){
+    calls.push(args);
+    if(delayed)await new Promise(resolve=>{release=resolve;});
+    return {ok:true,received:1,...(args.includeThreadOrigins===true&&{originEvents:evidence})};
+  }};
+  const request=(s,id,optIn=true)=>bridge.handleMessage(s,JSON.stringify({id,method:'chat-stream:request-stream-events',
+    args:[{streamId:'assistant:assistant',...(optIn&&{includeThreadOrigins:true})}]}));
+  await request(b,1);
+  assert.notEqual(calls[0].includeThreadOrigins,true,'nonoperator cannot ask the shared daemon connection for associations');
+  assert.deepEqual(b.frames[0].result,{ok:true,received:1});
+  await request(a,2);
+  assert.equal(calls[1].includeThreadOrigins,true);
+  assert.deepEqual(a.frames[0].result.originEvents,evidence);
+  assert.equal(b.frames.length,1);
+  await request(a,3,false);
+  assert.equal(a.frames[1].result.originEvents,undefined);
+  delayed=true;
+  const pending=request(a,4);
+  while(!release)await new Promise(resolve=>setImmediate(resolve));
+  namespace='b'.repeat(64);release();await pending;
+  assert.deepEqual(a.frames[2].result,{ok:true,received:1},'namespace rotation strips associations but keeps ordinary history');
+  release=null;
+  const disconnected=request(a,5);
+  while(!release)await new Promise(resolve=>setImmediate(resolve));
+  bridge.removeSocket(a);release();await disconnected;
+  assert.equal(a.frames.length,3,'removed socket receives no late result');
+});
+
+test('a bridge with no thread authority never forwards or returns association metadata', async () => {
+  const calls=[], socket={frames:[],send(data){this.frames.push(JSON.parse(data));}};
+  const bridge=createWsBridge({table:{'chat-stream:request-stream-events':{mode:'invoke',handler(_event,args){
+    calls.push(args);return {ok:true,originEvents:[{raw:{thread_origin:{thread_id:'private'}}}]};
+  }}},logger:{warn(){}}});
+  bridge.addSocket(socket);
+  await bridge.handleMessage(socket,JSON.stringify({id:1,method:'chat-stream:request-stream-events',args:[{streamId:'assistant:assistant',includeThreadOrigins:true}]}));
+  assert.notEqual(calls[0].includeThreadOrigins,true);
+  assert.deepEqual(socket.frames[0].result,{ok:true});
+});
+
+test('private origin read must be denied to the nonoperator Web sender, while ordinary history remains available', async t => {
+  const { createCcHandlers, createCollector } = require('../main/cc_handlers');
+  const client = require('../main/chat_stream_client');
+  const frame = require('./fixtures/assistant-thread-origin-wire.json')[6];
+  const before = { sessions: client._sessions, events: client._events, send: client.sendCommand, forward: client._forwardFrame };
+  const sent = [];
+  client._sessions = [{ stream_id: frame.stream_id, session_kind:'assistant_composite', session_generation:frame.session_generation }];
+  client.sendCommand = async payload => { sent.push(payload); return structuredClone(frame); };
+  client._forwardFrame = () => {};
+  t.after(() => { client._sessions = before.sessions; client._events = before.events; client.sendCommand = before.send; client._forwardFrame = before.forward; });
+  const collector = createCollector();
+  createCcHandlers({CONFIG:{chatStream:{}},chatStreamClient:client,harness:true}).register(collector);
+  const viewers = new WeakMap();
+  let authority;
+  const bridge = createWsBridge({table:collector.table,authorizeScopedResponse:(sender,method,args,result)=>authority.isCurrent(sender,method==='thread-scope:get'?result?.namespace:args[0]),
+    authorizeThreadOrigins(event){const scope=authority.get(event);return scope?.namespace?()=>authority.isCurrent(event.sender,scope.namespace):null;}});
+  authority = createThreadScopeAuthority({identityAuth:true,viewerForSender:s=>viewers.get(s),isOperator:v=>v==='operator',isAuthorizedSender:s=>bridge.isAuthorizedSender(s),readScope:()=> 'a'.repeat(64)});
+  collector.handle('thread-scope:get',authority.get);
+  const socket = () => ({frames:[],send(input){this.frames.push(JSON.parse(input));}});
+  const operator=socket(), visitor=socket();
+  viewers.set(bridge.addSocket(operator),'operator');
+  viewers.set(bridge.addSocket(visitor),'visitor');
+  const request=async (sock,method,args=[])=>{await bridge.handleMessage(sock,JSON.stringify({id:1,method,args}));return sock.frames.at(-1);};
+  assert.equal((await request(visitor,'thread-scope:get')).result,null);
+  assert.equal((await request(operator,'thread-scope:get')).result.namespace,'a'.repeat(64));
+  const args={streamId:frame.stream_id,includeThreadOrigins:true};
+  const allowed=await request(operator,'chat-stream:request-stream-events',[args]);
+  assert.ok(allowed.result.originEvents.some(e=>e.raw.thread_origin),'positive control');
+  const plain=await request(visitor,'chat-stream:request-stream-events',[{streamId:frame.stream_id}]);
+  assert.equal(plain.result.ok,true);
+  assert.equal(plain.result.originEvents,undefined);
+  const forbidden=await request(visitor,'chat-stream:request-stream-events',[args]);
+  assert.notEqual(sent.at(-1).include_thread_origins,true);
+  assert.equal(forbidden.result?.originEvents,undefined,'nonoperator cannot receive private origin evidence');
+});
+
+test('origin invalidation reaches only a currently authorized Web sender', () => {
+  const viewers = new WeakMap();
+  let authority, namespace = 'a'.repeat(64);
+  const bridge = createWsBridge({table:{}, authorizeThreadOrigins(event) {
+    const scope = authority.get(event);
+    return scope?.namespace ? () => authority.isCurrent(event.sender, scope.namespace) : null;
+  }});
+  authority = createThreadScopeAuthority({ identityAuth: true, viewerForSender: sender => viewers.get(sender),
+    isOperator: viewer => viewer === 'operator', isAuthorizedSender: sender => bridge.isAuthorizedSender(sender),
+    readScope: () => namespace });
+  const socket = () => ({frames:[],send(input){this.frames.push(JSON.parse(input));}});
+  const operator=socket(), visitor=socket(), sender=bridge.addSocket(operator);
+  viewers.set(sender,'operator'); viewers.set(bridge.addSocket(visitor),'visitor');
+  const changed={type:'assistant.thread_origins.changed',stream_id:'assistant:assistant'};
+  bridge.broadcast('chat-stream:frame', changed);
+  assert.deepEqual(operator.frames,[{event:'chat-stream:frame',args:[changed]}]);
+  assert.deepEqual(visitor.frames,[]);
+  namespace = null;
+  bridge.broadcast('chat-stream:frame', changed);
+  assert.equal(operator.frames.length,1);
+  assert.equal(visitor.frames.length,0);
+  const ordinary={type:'chat.event',event:{message_id:'ordinary',text:'Hello'}};
+  bridge.broadcast('chat-stream:frame', ordinary);
+  assert.deepEqual(visitor.frames,[{event:'chat-stream:frame',args:[ordinary]}]);
+  assert.deepEqual(operator.frames.at(-1),visitor.frames[0]);
+});

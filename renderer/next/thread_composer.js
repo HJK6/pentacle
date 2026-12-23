@@ -7,7 +7,7 @@ const { mountWorkingRow, formatElapsed } = require('./chat_status');
 const { mountComposer } = require('./composer');
 
 async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, makeIntent, getShow, isCurrent, isCurrentRead = isCurrent,
-  leadChange, closedRevision, destinations = [],
+  leadChange, closedRevision, destinations = [], transcriptHost,
   cc, mediaEnabled = false, recordEnabled = false, pendingEnabled = false, onSends = () => {}, onSaved = () => {}, onReply = () => {}, acquirePreparation = async () => () => {}, env = host.ownerDocument.defaultView, recorderOptions, confirmationReads, latestRead }) {
   if (!thread?.id || !outbox || !draftQueue || !actions || typeof makeIntent !== 'function' || typeof getShow !== 'function'
       || typeof isCurrent !== 'function' || typeof isCurrentRead !== 'function' || typeof acquirePreparation !== 'function') throw new TypeError('Thread composer dependencies required');
@@ -15,7 +15,7 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
   const restored = await actions.restore(thread.id);
   if (isCurrentRead() !== true) throw new Error('Thread scope unavailable');
   const drafts = new Map([[`thread:${thread.id}`, { text: draft.text ?? '', attachments: [], version: 0 }]]);
-  const transcript = host.parentElement?.querySelector('.threads-history');
+  const transcript = transcriptHost || host.parentElement?.querySelector('.threads-history');
   const voice = host.ownerDocument.createElement('div');
   voice.className = 'voice-host';
   transcript?.append(voice);
@@ -353,7 +353,7 @@ async function mountThreadComposer(host, { thread, outbox, draftQueue, actions, 
     if (row || (confirmedAfter !== undefined && latestAccepted > confirmedAfter)) {
       voiceHandoff = null; complete?.();
     }
-  }, async dispose() { disposed = true; voiceHandoff = null;
+  }, cancelRecording: composer.cancelRecording, async dispose() { disposed = true; voiceHandoff = null;
     env.clearInterval(timer); showWorking.dispose();
     transcript?.removeEventListener('click', sendAction);
     input.removeEventListener('input', changed);

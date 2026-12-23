@@ -291,8 +291,11 @@ The following actions use the `thread_ledger.` prefix. Check for
 also makes a server downgrade refuse a new Send before writing anything.
 
 Use `thread.list` with `include_context: true` and `overview: true` for
-an unpaged list. Each authorized row includes `filing.home_lane`,
-`last_visible_at` and `waiting`. Open `thread.show` for the revision.
+an unpaged list. Each authorized ordinary row includes `filing.home_lane`
+and `last_visible_at`. The optional `waiting` flag is true for a proven
+open operator question and false when the question store proves none.
+If the store is unavailable, omit the flag and preserve the selectable list.
+Open `thread.show` for the revision.
 Keep the selected ID separate from its canonical ID and merge link.
 
 The shared chat core's `groupThreadsByLane` groups the received list by
@@ -301,23 +304,74 @@ their titles match. A null lane, an absent filing and an unresolved lane ID
 have separate group identities. Resolve titles only from the current
 authorized lane inventory. Counts and attention totals cover received rows
 only, and a lane refresh reprojects the accepted list without a list fetch.
-Recent retains its own waiting-first order.
+The operator overview may include
+a plain optional `status_preview` from the newest visible authored progress.
+Use its result or outcome only, collapse whitespace and truncate to 160
+Unicode codepoints including any ellipsis. No objective, next action, owner
+or earlier-progress fallback is returned. The service checks at most 64 rows
+and 12 recent changed batches per eligible row. It selects the newest batch
+first, checking older batches only when needed. One batched scope check and
+one exact-subject membership read prove candidate visibility. Question and
+operator sources use batched source reads with the same Status proof; up to
+four other local source proofs use the exact resolver. The list omits Git
+sources. A fresh history read confirms the result. Timeouts, uncertain or
+inaccessible facts, private or merged-away IDs and response-budget exhaustion
+omit the preview without dropping the row or changing its activity time.
+Older services may omit the field entirely.
 
-The Web conversation canvas uses the canonical `pentacle-chat-core/lane_hues.json`
-palette bundled with the renderer. A current contextual show with an assigned
-home lane and a known color key can tint the selected thread's transcript by 8%
-in sRGB over the theme surface. The same treatment applies to the registered
-Chat face and the ledger history face. A current authorized inventory must
-resolve the exact lane ID. List rows keep their ordinary background and use
-the authorized overview for lane accents.
+Recent uses the shared waiting-first order and opens on first browse. Needs you
+counts only `waiting: true`; the other visible rows appear under Latest activity.
+Unknown attention stays unknown, and the Lanes view shows a positive count
+only when a member is proven waiting. Lane totals and expansions use the same
+received browse rows. Optional `status_preview` is the authorized newest progress
+fact from the list response, rendered as a single line when the shared decoder
+accepts its normalized text of at most 160 Unicode code points. A missing or
+malformed preview has no substitute. `threadMarks` resolves symbol collisions
+over the whole authorized browse population, independent of activity order,
+name or lane. The transient Web picker retains tab, expanded lane identities and
+scroll across verified reconnects within the same namespace, while every list
+read must establish current connection authority. An explicit thread read denial
+retires that row from all mounted browse surfaces and fences earlier requests
+in the shared scoped filing ticket sequence. A fresh authorized browse read may
+restore the row. Selecting a browse row
+opens the existing Chat face full width; Escape and outside dismissal restore
+trigger focus without changing the selected conversation or draft. Both tabs
+use the existing passive list refresh, with no separate per-row Status read.
+
+Within a verified account and connection generation, the Web page retains the
+last confirmed overview and newest confirmed conversation pages for the last
+20 read threads in memory. Reopening paints the retained read data and reading
+position after scope verification, while fresh list, contextual show and timeline
+reads proceed. Fresh contextual show establishes delivery authority and makes the
+saved draft available while the timeline refreshes. The accepted overview is
+shared by mounted browse surfaces and the assistant label projection. Denial,
+confirmed full-list removal, and scope or connection loss retire the corresponding
+cached and mounted data together. A filtered attention-list absence requires
+an exact contextual read of the selected thread. A passive reader sharing an
+in-flight list keeps that request's original issue ticket, including across an
+intervening denial.
+
+All overview views prove waiting from both open linked questions and open
+question origins, including before their tagging pass. An unavailable origin
+store leaves absence unknown. The operator credential is checked again before
+returning an overview, including attention-only rows; a revoked credential
+receives the existing unauthorized response.
+
+The Web thread list and header marks use the canonical
+`pentacle-chat-core/lane_hues.json` palette bundled with the renderer. A current
+contextual show with an assigned home lane and a known color key supplies the
+header mark hue in the registered Chat and ledger history faces. A current
+authorized inventory must resolve the exact lane ID. List marks use the
+authorized overview. Thread conversation, Status and Event log use the
+ordinary theme surface.
 
 For a connection scope, overview and contextual reads share a per-thread filing
 sequence watermark. Sequences must be nonnegative safe integers, and zero is
 reserved for an unfiled thread. A newer overview immediately clears a stale
-detail tint until a current contextual show catches up. Equal-sequence hue
+detail mark hue until a current contextual show catches up. Equal-sequence hue
 resolution follows request order, and conflicting lane IDs require another
 read. Missing inventory, invalid filings, and scope or binding invalidation
-clear the tint. The selected conversation rechecks filing on the existing
+clear the mark hue. The selected conversation rechecks filing on the existing
 detail refresh and browser focus paths while retaining draft and history state.
 Its passive `thread-ledger:show` Web bridge mode uses the same daemon read and
 can retire a withdrawn append grant. It cannot establish or replace a grant,
@@ -335,9 +389,9 @@ accepted show. This detail grants no append authority.
 In the operator overview, a currently accessible registered Chat can
 advance an open thread’s activity time. Use the later of the ledger time
 and the visible message preview time for that exact generation. Tools,
-hidden activity and an unregistered lead cannot advance it. The web
-Recent tab refreshes on entry and every five seconds while visible.
-Threads waiting for the operator still come first.
+hidden activity and an unregistered lead cannot advance it. The Web
+picker loads on entry and refreshes every five seconds while visible.
+Threads waiting for the operator still come first in Recent.
 
 For browsing, add `view: "open_attention"` without a state. The reply
 echoes this view and includes open threads and accessible finished or
@@ -563,9 +617,19 @@ an operator decision on a previously filed ordinary thread through
 nonempty `reason` and `ruling_message_id`. For a park include `due_at`
 in UTC. Use the input ID of a composite operator message or a trusted
 landed operator send filed to an open ordinary thread of the same home.
+For finish or park, the original operator message admitted directly to
+that exact thread also qualifies when its retained admission proof is available.
 The ledger verifies provenance. The desk must check the decision covers
 the chosen target and action. A publication, seat tell or caller-supplied
-message body cannot substitute for the input.
+message body cannot substitute for the input. For example:
+
+```sh
+agent-orch thread-ledger thread finish THREAD --request-id KEY \
+  --expected-revision REVISION --reason "Operator requested cleanup" \
+  --ruling-message-id INPUT_ID
+```
+
+Use `thread park` with the same flags and `--due-at UTC_TIME` to park.
 
 This path refuses protected, private and unfiled destinations, pending
 replies and active questions. It does not modify promises. Reconcile the
@@ -1184,16 +1248,51 @@ access or complete proof omit the optional metadata. Questions and answers
 can be on separate pages.
 
 For the primary assistant history, an unscoped registered operator can opt
-into `include_thread_origins: true` on `request_stream_events`. The
-server may add `raw.thread_origin` with `direction: "for"` or `"from"`
-and the exact ordinary `thread_id`. A For label requires the original
-landed operator route and one active thread classification. A From label
-requires a recorded lead publication with matching destination and writer
-proof. Recheck the destination's current registry and audience on each
-page. The existing `raw.thread` remains historical metadata. Protected
-Home handoffs, manual mirrors and ordinary assistant speech have no
-inferred direction. Both additions are read-only, optional, and omitted if
-the original page's byte budget or proof cannot support them.
+into `include_thread_origins: true` on `request_stream_events`. The optional
+`raw.thread_origin` belongs to the exact stream, message ID and daemon event
+sequence. A user input has `direction: "for"` and ordered distinct accessible
+ordinary `thread_ids`. The legacy `thread_id` scalar is present only for a
+genuine sole destination (legacy ordinary single origins may contain just that
+scalar). A publication with `direction: "from"` has one `thread_id`. An exact,
+visible, sole matching parent may additionally include `parent` with
+`stream_id`, `message_id`, `daemon_seq` and `preview`, normalized to one line
+and limited to 160 Unicode codepoints including an ellipsis. Multiple or
+mismatched parents and posts without a matching parent omit the quote.
+
+The original landed operator route, stored event, admission receipt and live
+ordinary classification prove ordinary input origins. Ordinary lead publications
+require the immutable publication and writer proof. The current registry and
+ordinary audience are checked again before returning visible origins. The
+existing `raw.thread` remains historical metadata. The page's byte budget and
+unavailable proof can omit the optional origin without changing the history.
+
+Home labels are explicit associations with the original landed Home event.
+Only the exact live front desk can supply `about_thread_ids` on an existing
+`assistant classify --inputs-json` member or `--about-thread-id` on an
+`assistant publish` Home publication. Inputs accept an ordered distinct array,
+publications accept one ordinary ID. Home's existing sole thread tag, delivery,
+classification pass and reply obligations continue to use their existing
+contracts. Association values participate in request idempotency. Pre-launch
+Home history stays plain and an omitted association never implies a label.
+
+The desk can read the exact saved input or `publication:KEY` including after
+final using `agent-orch assistant pending-replies --composite-stream-id STREAM
+--about-message-id MESSAGE`. It returns `about_thread_ids` and the independent link
+`revision` even when the list is empty. Use `assistant classify --correct-about
+--composite-stream-id STREAM --request-id KEY --expected-revision REVISION
+--inputs-json '{"MESSAGE":{"about_thread_ids":["THREAD"]}}'` to replace one
+link, with an empty array to clear it. No dispatch ID is needed for this mode.
+A stale revision or changed retry payload is refused. A replay returns its
+original receipt without reapplying the association.
+
+The authorized primary operator receives metadata-free
+`assistant.thread_origins.changed` with `stream_id` after a committed
+classification or correction, an explicit publication or a relevant ledger
+change. A publication also arrives through the existing `chat.event`. Clients
+invalidate loaded origins on these signals, access/inventory change and
+reconnect. Re-read exact loaded history windows using the existing exclusive
+`before_daemon_seq` and limit. A fresh accepted event replaces its optional
+origin entirely, including omission after clearance or access loss.
 
 ### Availability
 

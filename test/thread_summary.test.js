@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const { decodeThreadSummary, decodeThreadSource, sourceKey } = require('../pentacle-chat-core/src/services/threadSummary.ts');
 const { createThreadSummarySession } = require('../renderer/next/thread_summary_session');
-const { mountThreadSummary } = require('../renderer/next/thread_summary_view');
+const { mountThreadStatus: rawMountThreadSummary } = require('../renderer/next/thread_summary_view');
+function mountThreadStatus(root, options) { require('./fixtures/shared_chat_view.cjs').installSharedChatView(root.ownerDocument.defaultView); return rawMountThreadSummary(root, options); }
 const { ledgerSourceId, nativeSourceId, renderedSourceRow } = require('../renderer/next/thread_sources');
 const { acceptedDesign, reviewDesign, retainedScreens } = require('../renderer/next/thread_design');
 const stamp = '2026-12-22T17:30:00Z';
@@ -88,6 +89,12 @@ test('loaded native and ledger source lookup uses occurrence identity and the re
   const answer = { ...source, subject_kind: 'direct_reply', subject_id: '42' };
   assert.equal(nativeSourceId([{ id: 'rendered', kind: 'ASSIST_TEXT', daemonSeq: 42 }], source.subject_stream, answer), 'rendered');
   assert.equal(nativeSourceId([{ id: 'wrong', kind: 'ASSIST_TEXT', messageId: '42' }], source.subject_stream, answer), null);
+  const routed = { ...source, subject_kind: 'operator_message', subject_id: 'route-input' };
+  assert.equal(nativeSourceId([{ id: 'saved', isUser: true, daemonSeq: 1, messageId: 'route-input' }], source.subject_stream, routed), 'saved');
+  assert.equal(nativeSourceId([{ id: 'unsaved', isUser: true, messageId: 'route-input' }], source.subject_stream, routed), null);
+  const publication = { ...source, subject_kind: 'publication', subject_id: 'posted' };
+  assert.equal(nativeSourceId([{ id: 'published', kind: 'ASSIST_TEXT', messageId: 'publication:posted' }], source.subject_stream, publication), 'published');
+  assert.equal(nativeSourceId([{ id: 'neighbor', kind: 'ASSIST_TEXT', messageId: 'posted' }], source.subject_stream, publication), null);
   const entry = { happenedAt: stamp, subjectKind: source.subject_kind, subjectId: source.subject_id, subjectStream: source.subject_stream,
     identity: [source.subject_kind, source.subject_stream, source.subject_id], chatIdentity: ['outgoing', source.subject_id] };
   assert.equal(ledgerSourceId([entry], source), JSON.stringify(entry.chatIdentity));
@@ -123,17 +130,16 @@ test('accepted design requires paired proof, a unique retained complete revision
 test('view preserves mounted draft, exact source return and freshness states', async () => {
   const dom = new JSDOM('<section><div class="chat"><div class="row">Exact source</div></div><div><textarea></textarea></div></section>', { pretendToBeVisual: true });
   const doc = dom.window.document, root = doc.querySelector('section'), body = doc.querySelector('.chat'), composer = root.lastElementChild;
-  const view = mountThreadSummary(root, { body, composer }); const draft = composer.querySelector('textarea'); draft.value = 'Draft';
+  const view = mountThreadStatus(root, { body, composer }); const draft = composer.querySelector('textarea'); draft.value = 'Draft';
   view.update({ summary: { current, freshness, events: events.slice(0, 25), decisions, moreEvents: true }, generation: 1 });
-  view.choose('status'); assert.match(view.panel.textContent, /2 messages since save/); assert.doesNotMatch(view.panel.textContent, /May be behind/);
+  view.show(); assert.match(view.panel.textContent, /2 messages since save/); assert.doesNotMatch(view.panel.textContent, /May be behind/);
   view.update({ summary: { current, freshness: { ...freshness, operator_messages_since_save: 3 } }, generation: 1 }); assert.match(view.panel.textContent, /May be behind/);
   view.update({ summary: { current, freshness: { ...freshness, operator_messages_since_save: null } }, generation: 1 }); assert.match(view.panel.textContent, /Message count unknown/);
   const row = body.querySelector('.row'); row.getBoundingClientRect = () => ({ height: 20, top: 30, bottom: 50 }); body.getBoundingClientRect = () => ({ height: 100, top: 0, bottom: 100 });
-  assert.equal(await view.jump(() => row), true); assert.ok(row.classList.contains('thread-source-highlight')); assert.equal(view.tab, 'thread');
-  view.back(); assert.equal(view.tab, 'status'); assert.equal(row.classList.contains('thread-source-highlight'), false); assert.equal(draft.value, 'Draft');
-  row.getBoundingClientRect = () => ({ height: 20, top: 120, bottom: 140 }); assert.equal(await view.jump(() => row), false); assert.equal(view.tab, 'status');
-  view.showSource({ text: 'Unloaded body' }); assert.match(view.panel.textContent, /Unloaded body/); view.back();
-  view.showSource(null); assert.match(view.panel.textContent, /Source unavailable/); view.back();
-  view.choose('thread'); assert.equal(composer.hidden, false); assert.equal(body.hidden, false); assert.equal(draft.value, 'Draft');
+  assert.equal(await view.jump(() => row), true); assert.ok(row.classList.contains('thread-source-highlight')); assert.equal(view.open, true);
+  view.back(); assert.equal(view.open, true); assert.equal(row.classList.contains('thread-source-highlight'), false); assert.equal(draft.value, 'Draft');
+  row.getBoundingClientRect = () => ({ height: 20, top: 120, bottom: 140 }); assert.equal(await view.jump(() => row), false); assert.equal(view.open, true);
+  view.showSource(); assert.match(view.panel.textContent, /Source unavailable/); view.back();
+  view.close(); assert.equal(composer.hidden, false); assert.equal(body.hidden, false); assert.equal(draft.value, 'Draft');
   view.destroy(); dom.window.close();
 });

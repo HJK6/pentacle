@@ -2,21 +2,24 @@
 const { threadRecordAppend, closedRevision } = require('../../pentacle-chat-core/src/services/threadRecord.ts');
 const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { createImageAttachments } = require('./image_attachments');
-const { acceptedDesign, reviewDesign, retainedScreens } = require('./thread_design');
+const { acceptedDesigns, reviewDesign, retainedScreens } = require('./thread_design');
+const { ledgerSourceId } = require('./thread_sources');
 const { createThreadSummarySession } = require('./thread_summary_session');
 const { decodeThreadSource, sourceKey } = require('../../pentacle-chat-core/src/services/threadSummary.ts');
 const { mountThreads } = require('./threads');
 const { createFixtureReadAdapter } = require('./thread_read_session');
+const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMarks.ts');
 const { openThreadIndexedStore } = require('./thread_indexed_store');
 const { createThreadOutbox } = require('./thread_outbox');
 const { createThreadActions } = require('./thread_actions');
 const { mountThreadComposer } = require('./thread_composer');
-const { renderThreadHistory, threadChatEntries, withThreadSends } = require('./thread_history');
 const { hydrateDesignPreviews } = require('./design_links');
 const { promiseMarkers } = require('./promise_markers');
 const { createThreadDraftQueue } = require('./thread_draft_queue');
 const { createThreadChat } = require('./thread_chat');
 const { threadOpeningView } = require('./thread_opening');
+const { replyRoute } = require('./assistant_thread_labels');
+const { renderLedgerDelivery } = require('./chat');
 
 // The web bridge deliberately collapses rejected scoped RPCs to
 // thread_unavailable. This includes denials whose daemon detail is private.
@@ -27,22 +30,33 @@ const filingBindingKey = show => show && JSON.stringify([show.state, bindingPair
   bindingPair(show.append_target ?? show.lead), show.lead_qualifies]);
 
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
-async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
+function questionRevision(question) { return question?.envelope?.card?.design?.revision_id ?? null; }
+function exactThreadQuestion(reply, requestId, threadId, candidate) {
+  const question = reply?.question;
+  return reply?.type === 'prompt.status.ok' && reply.request_id === requestId
+    && question?.question_id === candidate.question_id && question.current_thread_id === threadId
+    && question.state === 'open' && typeof candidate.notification_id === 'string' && !!candidate.notification_id
+    && question.notification_id === candidate.notification_id && questionRevision(question) === questionRevision(candidate)
+    ? question : null;
+}
+
+async function mountThreadPanel(host, { cc, boundary, questionController, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
-  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor,
-  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions } = {}) {
+  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor, browseStateFor,
+  getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions, addressedRoute, addressedVoice, addressedScope, cacheFor, ownsCache, readList } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
-  if (!namespace) throw new Error('Threads unavailable');
+  if (!namespace || (addressedScope && (namespace !== addressedScope.namespace
+    || initial.connectionGeneration !== addressedScope.connectionGeneration))) throw new Error('Threads unavailable');
   const store = await openStore({ indexedDB: env.indexedDB, name: 'pentacle-thread-drafts-v1' });
   if (boundary.current().scope !== namespace || boundary.current().connectionGeneration !== initial.connectionGeneration) {
     store.close(); throw new Error('Threads unavailable');
   }
-  let disposed = false, view, session, lastShow = null, selectedReady = Promise.resolve(), activeComposer = null;
+  let disposed = false, view, session, lastShow = null, selectedReady = Promise.resolve(), activeComposer = null, addressedDelivery = null;
   let factsShowEpoch = 0, factsAcceptedShow = null, scopeLost = false;
   let filingShowEpoch = 0, filingBindingTicket = 0, filingBinding = null;
   let sends = new Map();
-  let questionRows = [], questionShow = null, questionEpoch = 0, catalog = null, catalogEpoch = 0, hiddenDesigns = new Set();
+  let questionRows = [], questionShow = null, questionEpoch = 0, questionReadKey = null, catalog = null, catalogEpoch = 0, hiddenDesigns = new Set();
   let actionEpoch = 0, summaryGeneration = 0, questionPending = null;
   let summaryBinding = null;
   const selectedAuthorized = id => {
@@ -64,7 +78,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     onChange: () => publishSummary(),
   });
   function clearSummary(id = null) {
-    questionRows = []; questionShow = null; questionEpoch++; questionPending = null; summaryBinding = null;
+    questionRows = []; questionShow = null; questionReadKey = null; questionEpoch++; questionPending = null; summaryBinding = null;
     catalog = null; catalogEpoch++; hiddenDesigns.clear(); actionEpoch++; summaryGeneration++;
     summarySession.clear(id);
   }
@@ -73,12 +87,13 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     const ids = (!overview || (overview.canonicalThreadId === state.selected && overview.mergedInto === null))
       && questionShow?.thread_id === state.selected && questionShow.canonical_thread_id === state.selected && questionShow.merged_into === null
       && Array.isArray(questionShow.waiting_for_operator) ? questionShow.waiting_for_operator : [];
-    const candidate = acceptedDesign(state.history, catalog);
-    return { generation: summaryGeneration, design: candidate && !hiddenDesigns.has(candidate.questionId) ? candidate : null, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
+    const designs = acceptedDesigns(state.history, catalog).filter(candidate => !hiddenDesigns.has(JSON.stringify([candidate.questionId, candidate.revisionId])));
+    const mark = overview?.mark ?? (state.selected && selectedAuthorized(state.selected) ? threadMarks([state.selected]).get(state.selected) : undefined);
+    return { generation: summaryGeneration, designs, mark, hue: state.context?.hue ?? overview?.hue, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
       timelineStarted: state.started, timelineLoading: state.loading, timelineError: !!state.error,
-      waiting: state.list.find(row => row.id === state.selected)?.waiting === true,
-      questions: questionRows.filter(row => ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1).map(row => ({ id: row.question_id, title: row.envelope?.title || row.title })),
-      canvasHue: state.context?.hue, title: state.context?.title, lane: state.context?.lane, threadState: state.context?.threadState };
+      waiting: overview?.waiting === true || ids.length > 0,
+      questions: questionRows.filter(row => ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1).map(row => ({ id: row.question_id, title: row.envelope?.title || row.title, notificationId: row.notification_id, revisionId: questionRevision(row) })),
+      title: state.context?.title, lane: state.context?.lane, threadState: state.context?.threadState };
   }
   function publishSummary() {
     if (!session || !view || disposed) return;
@@ -96,21 +111,40 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       if (ticket === catalogEpoch && selectedAuthorized(id)) { catalog = value; publishSummary(); }
     } catch (_) { if (ticket === catalogEpoch) { catalog = null; publishSummary(); } }
   }
+  function questionMembership(show) {
+    return JSON.stringify(Array.isArray(show?.waiting_for_operator) ? [...show.waiting_for_operator].sort() : []);
+  }
   function refreshQuestions(refreshShow = false) {
     if (typeof cc.promptList !== 'function') return Promise.resolve();
     if (questionPending) return questionPending;
-    const pending = readQuestions(refreshShow).finally(() => { if (questionPending === pending) questionPending = null; });
+    questionReadKey = questionMembership(questionShow);
+    const pending = readQuestions(refreshShow).finally(() => {
+      if (questionPending !== pending) return;
+      questionPending = null;
+      if (selectedAuthorized(boundary.current().threadId) && questionReadKey !== questionMembership(questionShow)) void refreshQuestions();
+    });
     questionPending = pending; return pending;
   }
   async function readQuestions(refreshShow) {
     const id = boundary.current().threadId, ticket = ++questionEpoch;
     if (!selectedAuthorized(id)) return;
     try {
-      const [shown, reply] = await Promise.all([refreshShow ? session.readShow(id, true) : lastShow, cc.promptList({ open: true })]); await checkScope();
+      const [shown, reply] = await Promise.all([refreshShow ? session.readShow(id, true) : questionShow || lastShow, cc.promptList({ open: true })]); await checkScope();
       if (ticket !== questionEpoch || !selectedAuthorized(id)) return;
-      questionShow = shown;
-      questionRows = reply?.type === 'prompt.list.ok' && Array.isArray(reply.questions) ? reply.questions.filter(q => q?.state === 'open' && Array.isArray(shown?.waiting_for_operator) && shown.waiting_for_operator.includes(q.question_id)) : [];
-    } catch (_) { if (ticket === questionEpoch) { questionRows = []; questionShow = null; } }
+      questionReadKey = questionMembership(shown);
+      const candidates = reply?.type === 'prompt.list.ok' && Array.isArray(reply.questions) ? reply.questions.filter(q => q?.state === 'open'
+        && Array.isArray(shown?.waiting_for_operator) && shown.waiting_for_operator.includes(q.question_id)
+        && reply.questions.filter(other => other.question_id === q.question_id).length === 1) : [];
+      const verified = await Promise.all(candidates.map(async candidate => {
+        try {
+          const requestId = env.crypto.randomUUID();
+          const exact = await cc.threadQuestion(namespace, candidate.question_id, requestId);
+          return exactThreadQuestion(exact, requestId, id, candidate);
+        } catch (_) { return null; }
+      }));
+      await checkScope();
+      if (ticket === questionEpoch && selectedAuthorized(id) && questionMembership(shown) === questionMembership(questionShow)) questionRows = verified.filter(Boolean);
+    } catch (_) { if (ticket === questionEpoch) questionRows = []; }
     if (ticket === questionEpoch) publishSummary();
   }
   async function checkTapAccess(id, valid) {
@@ -122,27 +156,59 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     catch (_) { return valid(); } // The existing show path revokes actual refusal.
     return valid();
   }
+  async function verifyQuestion(target, id) {
+    const captured = boundary.captureRead();
+    const valid = () => captured() && selectedAuthorized(id);
+    if (!valid()) return false;
+    try {
+      const candidate = questionRows.find(q => q.question_id === target.id && q.notification_id === target.notificationId
+        && questionRevision(q) === target.revisionId);
+      const shown = await session.readShow(id, true);
+      if (!candidate || !valid() || !shown?.waiting_for_operator?.includes(candidate.question_id)) return false;
+      const requestId = env.crypto.randomUUID();
+      const reply = await cc.threadQuestion(namespace, candidate.question_id, requestId);
+      await checkScope();
+      return valid() && !!exactThreadQuestion(reply, requestId, id, candidate);
+    } catch (_) { return false; }
+  }
+  async function revealLedgerSource(source, valid) {
+    while (valid()) {
+      const before = session.snapshot();
+      if (ledgerSourceId(before.history, source)) return true;
+      if (!before.started || !before.nextKey || before.loading || before.error) return false;
+      const cursor = JSON.stringify(before.nextKey);
+      await session.loadOlder();
+      const after = session.snapshot();
+      if (!valid() || after.error || JSON.stringify(after.nextKey) === cursor) return false;
+    }
+    return false;
+  }
   const summaryActions = {
-    onTab(tab, decisions) {
-      actionEpoch++;
-      if (tab === 'thread') return;
-      if (tab === 'events' && decisions) void summarySession.load({ decisions: true }); else void summarySession.load();
+    verifyQuestion,
+    onOpen(decisions) {
+      actionEpoch++; void summarySession.load();
+      if (decisions) void summarySession.load({ decisions: true });
       void refreshQuestions(true);
     },
+    onFilter(decisions) { actionEpoch++; void summarySession.load({ decisions }); },
+    onRetry: decisions => summarySession.load({ decisions }),
     onBack: () => { actionEpoch++; },
     onMore: decisions => summarySession.load({ decisions, more: true }),
     onOlder: () => session.loadOlder(),
-    async onQuestion(id) {
+    async onQuestion(id, control) {
       const current = boundary.current().threadId, ticket = ++actionEpoch;
-      try { questionEpoch++; questionPending = null; await refreshQuestions(true); } catch (_) { return; }
-      const freshIds = questionShow?.waiting_for_operator;
-      if (ticket === actionEpoch && selectedAuthorized(current) && Array.isArray(freshIds) && freshIds.includes(id)
-        && questionRows.some(q => q.question_id === id)) onQuestion?.(id);
+      const valid = () => ticket === actionEpoch && selectedAuthorized(current);
+      try { questionEpoch++; questionPending = null; await refreshQuestions(true); } catch (_) { return false; }
+      if (!valid() || !questionRows.some(q => q.question_id === id)) return false;
+      if (!native && control && await view.jumpQuestion?.(id, control, valid)) return true;
+      if (valid()) return onQuestion?.(id, control, valid);
+      return false;
     },
     async onDesign(target, control) {
       const id = boundary.current().threadId, ticket = ++actionEpoch;
       const valid = () => ticket === actionEpoch && selectedAuthorized(id);
       if (!valid()) return;
+      const designKey = JSON.stringify([target.questionId, target.revisionId]);
       const requestId = env.crypto.randomUUID();
       try {
         const reply = await cc.threadQuestion(namespace, target.questionId, requestId); await checkScope();
@@ -161,10 +227,10 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
         }));
         await checkScope(); if (!valid()) return;
         control.showDesign({ title: review.title, screens: images }, async () => {
-          if (await checkTapAccess(id, valid)) { hiddenDesigns.add(target.questionId); control.back(); publishSummary(); }
-        }, target.questionId);
+          if (await checkTapAccess(id, valid)) { hiddenDesigns.add(designKey); control.back(); publishSummary(); }
+        }, designKey);
       } catch (_) {
-        if (await checkTapAccess(id, valid)) { hiddenDesigns.add(target.questionId); publishSummary(); }
+        if (await checkTapAccess(id, valid)) { hiddenDesigns.add(designKey); publishSummary(); }
       }
     },
     async onSource(source, control) {
@@ -181,9 +247,12 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       try {
         const reply = await cc.threadSource(namespace, id, requestId, key); await checkScope();
         const exact = decodeThreadSource(reply, key, requestId);
-        if (exact && valid()) control.showSource(exact);
-        else if (await checkTapAccess(id, valid)) control.showSource(null);
-      } catch (_) { if (await checkTapAccess(id, valid)) control.showSource(null); }
+        if (exact && valid()) {
+          if (!native && await revealLedgerSource(source, valid) && await view.jumpSource?.(source, control, valid)) return;
+          if (valid()) control.showSource();
+        }
+        else if (await checkTapAccess(id, valid)) control.showSource();
+      } catch (_) { if (await checkTapAccess(id, valid)) control.showSource(); }
     },
   };
   let refreshTimer = null, refreshEpoch = 0;
@@ -213,15 +282,20 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     try { await session.loadList({ onAccepted: enableOpening }); }
     finally { foregroundReads--; }
   }
-  function refreshRecent(epoch) {
+  function refreshBrowse(epoch) {
     const current = () => !disposed && epoch === refreshEpoch && !boundary.current().threadId
       && boundary.current().scope === namespace;
     if (!current()) return;
     const visible = () => current() && !foregroundReads && !host.ownerDocument.hidden;
     const read = visible() ? session.loadList({ passive: true, isCurrent: visible, onAccepted: enableOpening }) : Promise.resolve();
     void read.finally(() => {
-      if (current()) refreshTimer = env.setTimeout(() => refreshRecent(epoch), 5000);
+      if (current()) refreshTimer = env.setTimeout(() => refreshBrowse(epoch), 5000);
     });
+  }
+  function scheduleBrowse() {
+    if (disposed || boundary.current().threadId || refreshTimer != null) return;
+    const epoch = refreshEpoch;
+    refreshTimer = env.setTimeout(() => refreshBrowse(epoch), 5000);
   }
   function scheduleRefresh(threadId, epoch) {
     if (disposed || epoch !== refreshEpoch || boundary.current().threadId !== threadId) return;
@@ -311,14 +385,14 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       loseScope(); throw new Error('Thread scope unavailable');
     }
   }
-  const request = async (payload, passive = false, filingOnly = false) => {
+  const request = async (payload, passive = false, filingOnly = false, listTicket = null) => {
     const started = boundary.current();
     const showRequest = payload.type === 'thread_ledger.thread.show';
     const factsTicket = showRequest && !filingOnly ? ++factsShowEpoch : null;
     const filingTicket = showRequest ? ++filingShowEpoch : null;
     try {
       if (payload.type === 'thread_ledger.thread.list') {
-        const reply = await cc.threadList(namespace, payload.view, ...(passive ? ['refresh'] : []));
+        const reply = await (readList ? readList(initial, passive, listTicket) : cc.threadList(namespace, payload.view, ...(passive ? ['refresh'] : [])));
         assertConnection(); return reply;
       }
       if (payload.type === 'thread_ledger.thread.show') {
@@ -341,6 +415,12 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           if (filingTicket >= filingBindingTicket) {
             if (filingBinding !== null && signature !== filingBinding) { session.invalidateFiling(payload.thread_id); clearSummary(payload.thread_id); }
             filingBinding = signature; filingBindingTicket = filingTicket;
+            const previousQuestions = questionMembership(questionShow);
+            questionShow = decoded ? result : null;
+            if (selectedAuthorized(payload.thread_id)) {
+              publishSummary();
+              if (previousQuestions !== questionMembership(questionShow)) void refreshQuestions();
+            }
           }
         }
         // Ledger filing refresh uses the authorized contextual read without
@@ -381,6 +461,10 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           }
           if (!eligible || record !== selectionRecord || (!record && (!lead || !selectionLead
             || selectionLead.stream_id !== lead.stream_id || selectionLead.generation !== lead.generation))) selectionLocked = true;
+          if (addressedRoute) {
+            const route = replyRoute(decoded, payload.thread_id);
+            if (JSON.stringify(route) !== JSON.stringify(addressedRoute)) selectionLocked = true;
+          }
           lastShow = result;
           if (switchRoute) activeComposer?.reveal();
           if (!change) native ||= binding.native || !!binding.change;
@@ -420,6 +504,18 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   };
   function refresh(state, { filingOnly = false } = {}) {
     if (disposed || !view) return;
+    if (addressedRoute) {
+      if (state.denied) {
+        if (addressedDelivery) { addressedDelivery.replaceChildren(); addressedDelivery.hidden = true; }
+        void activeComposer?.dispose();
+        host.textContent = 'Thread unavailable. Your draft is saved.';
+      } else if (addressedDelivery) {
+        renderLedgerDelivery(addressedDelivery, state.history, sends, state.latestAccepted);
+        images.hydrate(addressedDelivery);
+        activeComposer?.historyRendered(addressedDelivery);
+      }
+      return;
+    }
     if (!state.selected && boundary.current().threadId) { boundary.select(null); lastShow = null; clearSummary(); }
     if (state.selected && selectedAuthorized(state.selected) && summaryBinding !== filingBinding) {
       summaryBinding = filingBinding; void summarySession.load(); void refreshQuestions(); void refreshCatalog();
@@ -431,19 +527,24 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       rows.push({ id: state.selected, title: '' });
     }
     const hue = state.context?.hue || 'neutral';
-    const canvasHue = state.selected ? onFiling?.(state.selected, hue) ?? hue : 'neutral';
+    const markHue = state.selected ? onFiling?.(state.selected, hue) ?? hue : 'neutral';
     view.update(rows.map(row => row.id !== state.selected ? row : {
       ...row, ...(state.context || {}),
       ...(state.error && !state.context ? { subtitle: '', lane: '' } : {}),
-      ...summaryModel(state), hue: canvasHue, canvasHue, title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
+      ...summaryModel(state), hue: markHue, title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
-      history: withThreadSends(threadChatEntries(state.history), sends, state.latestAccepted), historyError: !!state.error,
-      historyRevoked: state.denied, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
+      history: state.history, sends, latestAccepted: state.latestAccepted,
+      historyError: !!state.error,
+      historyRevoked: state.denied, historyPosition: state.cachedPosition, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }), { filingOnly });
     if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, summaryModel(state), summaryActions);
   }
-  session = createFixtureReadAdapter({ request, onChange: refresh, getInventory, filings: filingsFor?.(initial), factsCurrent(reply, threadId) {
+  session = createFixtureReadAdapter({ request, onChange: refresh, getInventory, filings: filingsFor?.(initial),
+    cache: cacheFor?.(initial), ownsCache,
+    onScopeLost: loseScope, onSelectionLost(id) { if (boundary.current().threadId === id) revokeHistory(id); },
+    requestList: readList && ((ticket, passive) => request({ type: 'thread_ledger.thread.list', view: 'open_attention' }, passive, false, ticket)),
+    factsCurrent(reply, threadId) {
     const current = boundary.current();
     const connection = cc.webConnectionState?.();
     return !disposed && factsAcceptedShow?.reply === reply && current.threadId === threadId && current.scope === namespace
@@ -458,7 +559,11 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     const activate = async () => {
       if (started) return;
       if (closed || disposed || boundary.current().threadId !== threadId) return;
-      if (native) { hostNode.hidden = true; return; }
+      if (native || (addressedRoute && (selectionLocked || !lastShow))) {
+        if (addressedRoute) hostNode.textContent = 'Thread unavailable. Your draft is saved.';
+        else hostNode.hidden = true;
+        return;
+      }
       started = true;
       hostNode.hidden = false;
       const readCurrent = boundary.captureRead();
@@ -488,7 +593,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       const selectedState = session.snapshot();
       const composerThread = selectedState.error && !selectedState.context ? { ...thread, title: 'Thread unavailable' } : thread;
       const mounted = await mountThreadComposer(hostNode, { thread: composerThread, outbox, draftQueue, actions, env, recorderOptions, confirmationReads, latestRead,
-        leadChange: change ? currentChange : null,
+        leadChange: change ? currentChange : null, transcriptHost: addressedVoice,
         recordEnabled: selectionRecord, cc: media, mediaEnabled: selectionRecord && lastShow?.media_protocol === 'thread_media_v1',
         closedRevision: closedRevision(lastShow, threadId), destinations: selectedState.list,
         pendingEnabled: selectionRecord || (selectedState.context && lastShow?.pending_protocol === 'composite_v2'),
@@ -528,6 +633,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       else {
         composer = { async dispose() { actions.invalidate(); await mounted.dispose(); },
           async refreshStatuses() { await mounted.refreshStatuses(); },
+          cancelRecording: mounted.cancelRecording,
           historyRendered(node) { mounted.historyRendered(node, session.snapshot().latestAccepted); } };
         if (host.ownerDocument.activeElement === host.ownerDocument.body && !host.closest('[hidden]'))
           hostNode.querySelector('[data-next-message]')?.focus();
@@ -539,23 +645,12 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     reveal();
     const control = { reveal, async dispose() { closed = true; if (activeComposer === control) activeComposer = null; await composer?.dispose(); },
       async refreshStatuses() { await composer?.refreshStatuses?.(); },
+      cancelRecording() { return composer?.cancelRecording?.(); },
       historyRendered(node) { composer?.historyRendered?.(node); } };
     activeComposer = control; return control;
   }
   const markers = promiseMarkers(cc, env);
-  view = mountThreads(host, { summaryActions, icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
-      renderThreadHistory(node, entries, transcriptView, { chat: true });
-      activeComposer?.historyRendered(node);
-      hydrateDesignPreviews(node, fetchBlob);
-      images.hydrate(node);
-      markers.showHistory(node, 'thread', boundary.current().threadId, entries);
-    },
-    mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
-    onOrder(order) {
-      stopRefresh();
-      if (order === 'recent') refreshRecent(refreshEpoch);
-    },
-    onSelect(id) {
+  function selectThread(id) {
       stopRefresh(); markers.clear(); sends = new Map(); native = false; change = null;
       selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
       factsShowEpoch++; factsAcceptedShow = null;
@@ -563,8 +658,61 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       boundary.select(id); lastShow = null; clearSummary(id);
       if (!id) { session.deselect(); selectedReady = Promise.resolve(); return; }
       const epoch = refreshEpoch;
-      selectedReady = Promise.resolve().then(() => session.select(id)).finally(() => scheduleRefresh(id, epoch));
-    } });
+      const cached = session.hasCachedPage(id);
+      let showReady;
+      if (cached) selectedReady = new Promise(resolve => { showReady = resolve; });
+      const complete = Promise.resolve().then(() => session.select(id, showReady)).finally(() => {
+        showReady?.(); scheduleRefresh(id, epoch);
+      });
+      if (!cached) selectedReady = complete;
+  }
+  if (addressedRoute) {
+    host.replaceChildren();
+    if (addressedVoice) {
+      addressedDelivery = host.ownerDocument.createElement('div');
+      addressedDelivery.className = 'assistant-thread-delivery';
+      addressedDelivery.hidden = true; addressedVoice.append(addressedDelivery);
+    }
+    view = { destroy() { addressedDelivery?.remove(); return activeComposer?.dispose(); } };
+    selectThread(initialThreadId);
+    const thread = { id: initialThreadId, title: '' };
+    void selectedReady.then(() => {
+      if (!disposed && boundary.current().threadId === initialThreadId) {
+        thread.title = session.snapshot().context?.title || 'Thread';
+        mountComposer(host, thread);
+      }
+    });
+    return { invalidateFiling: id => session.invalidateFiling(id),
+      cancelRecording: () => activeComposer?.cancelRecording(),
+      destroy() {
+        if (disposed) return; disposed = true; stopRefresh(); opening.dispose(); boundary.invalidate();
+        session.destroy(); clearSummary();
+        return Promise.resolve(view.destroy()).catch(() => {}).then(() => draftQueue.close()).finally(() => store.close());
+      } };
+  }
+  view = mountThreads(host, { summaryActions, questionController, browseState: browseStateFor?.(initial), icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, conversation: {
+      actions: { historyRendered(node) { activeComposer?.historyRendered(node); } },
+      extras: { paintMedia(node, entries) {
+        hydrateDesignPreviews(node, fetchBlob);
+        images.hydrate(node);
+        markers.showHistory(node, 'thread', boundary.current().threadId, entries);
+      } },
+    },
+    onHistoryPosition: (id, position) => session.rememberPosition(id, position),
+    mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
+    onOrder: scheduleBrowse,
+    onSelect: selectThread });
+  let notificationKey = '';
+  const unsubscribeQuestions = questionController?.()?.subscribe?.(snapshot => {
+    const ids = new Set(questionShow?.waiting_for_operator || []);
+    const key = JSON.stringify((snapshot?.list || []).filter(item => ids.has(item.id)).map(item => [item.id,
+      item.notification?.notification_id, item.notification?.question?.state, item.card?.design?.revision_id]).sort());
+    if (key === notificationKey) return;
+    const prior = notificationKey; notificationKey = key;
+    if (prior && ids.size && selectedAuthorized(boundary.current().threadId)) {
+      questionEpoch++; questionPending = null; void refreshQuestions(true);
+    }
+  }) || (() => {});
   const unsubscribeInventory = subscribeInventory(() => {
     if (disposed) return;
     const current = boundary.current();
@@ -582,14 +730,21 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   }
   host.ownerDocument.addEventListener('visibilitychange', refreshOnFocus);
   host.ownerDocument.defaultView?.addEventListener('focus', refreshOnFocus);
-  await loadList();
-  if (!disposed && initialThreadId && !boundary.current().threadId && !session.snapshot().error) {
+  if (session.hasCachedList()) refresh(session.snapshot());
+  const openedCachedThread = initialThreadId && session.hasCachedPage(initialThreadId);
+  if (openedCachedThread) {
     refresh({ ...session.snapshot(), selected: initialThreadId });
     view.open(initialThreadId);
   }
+  await loadList();
+  if (!disposed && initialThreadId && !openedCachedThread && !boundary.current().threadId && !session.snapshot().error) {
+    refresh({ ...session.snapshot(), selected: initialThreadId });
+    view.open(initialThreadId);
+  }
+  if (!switchFrom && !initialThreadId) scheduleBrowse();
   void opening.restore().then(() => { if (boundary.current().threadId) refresh(session.snapshot()); });
-  return { invalidateFiling: id => session.invalidateFiling(id), destroy() {
-    if (disposed) return; disposed = true; unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
+  return { invalidateFiling: id => session.invalidateFiling(id), rememberPosition: () => view.rememberHistoryPosition(), destroy() {
+    if (disposed) return; view.rememberHistoryPosition(); disposed = true; unsubscribeQuestions(); unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();
     host.ownerDocument.removeEventListener('visibilitychange', refreshOnFocus);
     host.ownerDocument.defaultView?.removeEventListener('focus', refreshOnFocus);
     session.destroy();

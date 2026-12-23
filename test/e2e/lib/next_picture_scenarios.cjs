@@ -1,4 +1,5 @@
 'use strict';
+const { openLinkedChat } = require('./next_linked_chat');
 
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
@@ -38,8 +39,7 @@ function seed(ctx) {
 }
 
 async function openChat(ctx, id) {
-  await ctx.session.click('.rail [aria-label="Chats"]');
-  await ctx.session.click(`.popover [data-stream-id="${id}"]`);
+  await openLinkedChat(ctx.session, id);
   await wait(ctx, `document.querySelector(${JSON.stringify(chatThread(id))})?.closest('.chat-card').hidden === false`, 'source chat opened');
 }
 
@@ -90,7 +90,7 @@ const desktop = isolated(async ctx => {
     `(() => { const pane=document.querySelector('.pane'), picture=document.querySelector('${card}');
       return !pane.hidden && Math.abs(pane.clientWidth-picture.clientWidth)<3 &&
       !document.querySelector('.rail [aria-label="Dashboards"]').classList.contains('on')
-      && document.querySelectorAll('.rail .rail-button').length === 8
+      && document.querySelectorAll('.rail .rail-button').length === 7
       && document.querySelectorAll('.rail .rail-button[aria-label="Threads"]').length === 1; })()`);
   await shot(ctx, 'next-picture-wide');
   await session.click(thumb('.pane', wide));

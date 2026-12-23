@@ -8,8 +8,10 @@ const { JSDOM } = require('jsdom');
 
 test('question actions that redraw the popover do not dismiss it as outside clicks', () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/next/entry.js'), 'utf8');
-  const listener = source.split('\n').find(line => line.startsWith("document.addEventListener('click', event =>"));
-  assert.ok(listener, 'the entry point registers the document click-away handler');
+  const start = source.indexOf("document.addEventListener('click', event =>");
+  const end = source.indexOf("\ndocument.addEventListener('pointerdown', event =>", start);
+  assert.ok(start >= 0 && end > start, 'the entry point registers the complete document click-away handler');
+  const listener = source.slice(start, end);
   const dom = new JSDOM('<div class="rail"></div><div class="popover"></div><button id="outside">Outside</button>');
   const { document, MouseEvent } = dom.window;
   const popover = document.querySelector('.popover');

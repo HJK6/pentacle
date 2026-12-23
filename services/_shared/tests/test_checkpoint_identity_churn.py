@@ -36,7 +36,7 @@ def board(tmp_path):
 
 def during_scan(monkeypatch, target, mutate, *, writes=1):
     """Mutate after the early file is captured in each requested scan."""
-    original_parse = specs_service._parse_identity_bytes
+    original_read = specs_service.SpecsSubsystem._read_identity_input
     original_iterdir = Path.iterdir
     applied = []
 
@@ -44,15 +44,16 @@ def during_scan(monkeypatch, target, mutate, *, writes=1):
         children = original_iterdir(path)
         return iter(sorted(children)) if path == target.parent.parent else children
 
-    def parsed(path, content):
-        front = original_parse(path, content)
+    # Every scan reads the target, but a retry does not parse unchanged bytes.
+    def captured(self, path, **kwargs):
+        content = original_read(self, path, **kwargs)
         if path == target and len(applied) < writes:
             applied.append(True)
             mutate()
-        return front
+        return content
 
     monkeypatch.setattr(Path, "iterdir", ordered)
-    monkeypatch.setattr(specs_service, "_parse_identity_bytes", parsed)
+    monkeypatch.setattr(specs_service.SpecsSubsystem, "_read_identity_input", captured)
     return applied
 
 
@@ -265,3 +266,60 @@ def test_summary_source_contract(board, kind):
     assert result["state"] == ("valid" if kind in ("crlf", "cr") else "unverifiable")
     if kind == "missing":
         assert result["error"] == "FileNotFoundError"
+
+
+def counted_parses(monkeypatch):
+    original, calls = specs_service._parse_identity_bytes, []
+    monkeypatch.setattr(specs_service, "_parse_identity_bytes",
+                        lambda path, content: calls.append(path) or original(path, content))
+    return calls
+
+
+@pytest.mark.parametrize("identity_only", [False, True])
+def test_fresh_readers_parse_only_changed_specs(board, monkeypatch, identity_only):
+    root, target, other = board
+    calls = counted_parses(monkeypatch)
+    first = SpecReader(root, identity_only=identity_only)
+    assert sorted(calls) == [other, target]
+    calls.clear()
+    second = SpecReader(root, identity_only=identity_only)
+    assert calls == []
+    assert (second.index, second.index.identities) == (first.index, first.index.identities)
+    other.write_text(OTHER.replace("other", "renamed"))
+    third = SpecReader(root, identity_only=identity_only)
+    assert calls == [other]
+    assert third.resolve("spec_fixture__renamed")[1] == other.parent
+    with pytest.raises(ValueError, match="spec_unresolved"):
+        third.resolve("spec_fixture__other")
+
+
+def test_equal_bytes_in_another_folder_keep_their_own_folder_identity(board):
+    root, target, other = board
+    for path in (target, other):
+        path.write_text("No header.\n")
+    reader = SpecReader(root)
+    assert reader.resolve("fixture__zzz")[1:] == (target.parent, "fixture__zzz")
+    assert reader.resolve("fixture__aaa")[1:] == (other.parent, "fixture__aaa")
+
+
+def test_removed_spec_leaves_no_parsed_identity(board):
+    root, target, other = board
+    SpecReader(root)
+    assert other in specs_service._PARSED_IDENTITIES
+    other.unlink()
+    other.with_name("summary.md").unlink()
+    other.parent.rmdir()
+    SpecReader(root)
+    assert other not in specs_service._PARSED_IDENTITIES
+    assert target in specs_service._PARSED_IDENTITIES
+    with pytest.raises(ValueError, match="spec_unresolved"):
+        SpecReader(root).resolve("spec_fixture__other")
+
+
+def test_malformed_spec_is_refused_every_time(board):
+    root, target, other = board
+    SpecReader(root)
+    other.write_text("---\nid: [\n---\n")
+    for _ in range(2):
+        with pytest.raises(specs_service.SpecResolutionUnavailable):
+            SpecReader(root)

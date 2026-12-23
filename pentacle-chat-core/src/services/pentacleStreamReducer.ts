@@ -1,3 +1,4 @@
+import { acceptedOrigin, decodeThreadOrigin, type OriginEvent, type ThreadOrigin } from './threadOrigins';
 import { decodeChildAgents } from "./daemonUpdates";
 import { dedupeRecentEventsByStream, mergeProgressiveUpdate } from './pentacleEventUtils';
 import {
@@ -2791,6 +2792,57 @@ export function applyFetchedStreamEvents(
   // no-op.
   if (!mutated && nextWorkingByStream === undefined) return state;
   return observedState;
+}
+
+/** Apply only after an authorized history page has passed the caller's scope
+ * and request guards. Missing evidence on a refreshed row clears it. A null
+ * page invalidates all loaded pages without changing their text or order. */
+export function replaceThreadOrigins(
+  state: PentacleStreamState, streamId: string, page: readonly PentacleEvent[] | null,
+): PentacleStreamState {
+  if (page && !assistantCompositeStreamIds(state.sessions).has(streamId)) return state;
+  const fresh = new Map<number, PentacleEvent>();
+  for (const e of page ?? []) if (e.stream_id === streamId && !e.client_origin) fresh.set(e.daemon_seq, e);
+  const next = new Map<number, ThreadOrigin | undefined>();
+  const loaded = new Map<number, OriginEvent>();
+  for (const event of state.events as readonly OriginEvent[]) {
+    if (event.stream_id !== streamId || event.client_origin) continue;
+    loaded.set(event.daemon_seq, event);
+    const row = fresh.get(event.daemon_seq);
+    if (!page) next.set(event.daemon_seq, undefined);
+    else if (row && row.message_id === event.message_id && row.kind === event.kind)
+      next.set(event.daemon_seq, decodeThreadOrigin(row));
+  }
+  let changed = false;
+  const events = state.events.map((event: OriginEvent) => {
+    if (event.stream_id !== streamId || event.client_origin) return event;
+    const prior = event[acceptedOrigin];
+    let origin = next.has(event.daemon_seq) ? next.get(event.daemon_seq) : prior;
+    // A parent outside the loaded window is proven by the authorized page.
+    // A loaded parent, including one corrected on another page, must agree.
+    if (origin?.direction === 'from' && origin.parent) {
+      const parent = loaded.get(origin.parent.daemonSeq);
+      if (parent) {
+        const link = next.has(parent.daemon_seq) ? next.get(parent.daemon_seq) : parent[acceptedOrigin];
+        if (parent.kind !== 'USER' || parent.message_id !== origin.parent.messageId ||
+            link?.direction !== 'for' || link.threadIds.length !== 1 || link.threadIds[0] !== origin.threadId)
+          origin = { direction: 'from', threadId: origin.threadId };
+      }
+    }
+    const hasRaw = event.raw && 'thread_origin' in event.raw;
+    if (!hasRaw && (origin === prior || JSON.stringify(origin) === JSON.stringify(prior))) return event;
+    changed = true;
+    const updated: OriginEvent = { ...event };
+    // Do not leave private quote text in serializable history.
+    if (hasRaw) {
+      updated.raw = { ...event.raw };
+      delete updated.raw.thread_origin;
+    }
+    if (origin) updated[acceptedOrigin] = origin;
+    else delete updated[acceptedOrigin];
+    return freezeEventInDev(updated);
+  });
+  return changed ? replacePentacleEventProjection(state, events) : state;
 }
 
 export function clearPentacleStreamDraft(

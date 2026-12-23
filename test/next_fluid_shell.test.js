@@ -10,6 +10,14 @@ const entryRequire = createRequire(entry);
 const laneCore = require('../pentacle-chat-core/src/services/workLanes.ts');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+function linkedQuestion(streamId, id) {
+  const question = { question_id: id, title: 'Fixture question', body: 'Pick one.',
+    producer_stream_id: streamId, spec_id: null, state: 'open', response_mode: 'single_choice',
+    options: [{ label: 'Yes', value: 'yes' }] };
+  return { notification_id: id + '-notice', producer: 'agent_question.v1', title: question.title,
+    state: 'open', answer_to_stream_id: streamId, question };
+}
+
 function openShell(t, width = 1440, storedRail = null, storageUnavailable = false, configure = () => {}, wire = null) {
   const dom = new JSDOM('<main id="app"></main>', { url: 'https://fixture.invalid/next/', runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
@@ -55,7 +63,9 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
   }
   class Addon { fit() {} onContextLoss() {} }
   window.PentacleChatCore = { ...laneCore, MAX_CHAT_ATTACHMENTS: 5 };
+  const sharedView = require('./fixtures/shared_chat_view.cjs').installSharedChatView(window);
   window.PentacleChatView = {
+    replaceTranscriptHtml: sharedView.replaceTranscriptHtml,
     renderTranscriptTimelineHtml: (id, unused, options) =>
       `<p>Transcript for ${id}</p>` + (sendStage ? `<div class="slot-chat-send-status is-${sendStage}">${sendStage === 'sending' ? 'sending…' : 'Queued'}${sendStage === 'queued' && options?.allowQueuedSendNow ?
         `<button class="slot-chat-send-now" data-stream-id="${id}" data-optimistic-id="receipt">Send now</button>`: ''}</div>` : ''),
@@ -94,8 +104,20 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
     return entryRequire(id);
   });
   const $ = css => window.document.querySelector(css);
-  const choose = id => { $("button[aria-label^=Chats]").click(); $(`.popover [data-stream-id="fixture:${id}"]`).click(); };
-  return { $, window, calls, rendered, onData, choose, rows, activity, elapsed, wireDrafts, focused, unread,
+  let questionSequence = 0;
+  // Layout tests use the real Questions heading callback without opening the extra seat.
+  const openLinkedChat = streamId => {
+    const id = `shell-chat-${++questionSequence}`;
+    const notification = linkedQuestion(streamId, id);
+    frame({ type: 'notification', notification });
+    $('.questions-face .nq-back')?.click();
+    $(`[data-testid="next-question-row-${id}"]`).click();
+    $(`[data-testid="next-question-heading-${id}"]`).click();
+    frame({ type: 'notification', notification: { ...notification, state: 'closed', question: { ...notification.question, state: 'closed' } } });
+  };
+  const choose = id => openLinkedChat('fixture:' + id);
+  const newChat = () => { $('.chat-card:not([hidden]) .next-chat-title').click(); $('.popover [aria-label="New chat"]').click(); };
+  return { $, window, calls, rendered, onData, choose, openLinkedChat, newChat, rows, activity, elapsed, wireDrafts, focused, unread,
     update: () => notify(),
     frame: f => frame(f),
     inventory: () => { frame({type:'session.inventory', sessions:rows}); notify(); },
@@ -118,6 +140,18 @@ function draft(shell, section, text) {
   input.dispatchEvent(new shell.window.Event('input', { bubbles:true }));
   return input;
 }
+
+test('the Web rail omits Chats and Questions still opens its linked chat', async t => {
+  const s = openShell(t);
+  await flush();
+  s.frame({ type: 'notification', notification: linkedQuestion('fixture:a', 'linked-chat') });
+  s.$('button[aria-label^="Questions"]').click();
+  s.$('[data-testid="next-question-heading-linked-chat"]').click();
+  assert.ok(s.shown().some(card => card.querySelector('.thread-inner').dataset.streamId === 'fixture:a'));
+  assert.equal(s.$('.rail .chats-button'), null);
+  assert.equal(s.$('.rail [aria-label^="Chats"]'), null);
+  assert.equal(s.$('.popover').hidden, true);
+});
 
 test('fluid shell uses two actual card controllers and preserves draft and scroll, but starts in thread on replacement', async t => {
   const s = openShell(t);
@@ -142,7 +176,7 @@ test('fluid shell uses two actual card controllers and preserves draft and scrol
   assert.equal(s.$('[data-pane=chat] .status').hidden,true, 'the returning stream starts in thread mode');
   assert.equal(s.$('[data-pane=chat] .thread').scrollTop,37);
   assert.equal(s.$('[data-pane=chat2] [data-next-message]').value,'B draft');
-  for (let i=0;i<2;i++) { s.$('button[aria-label=Chats]').click(); s.$('.popover [aria-label="New chat"]').click(); }
+  for (let i=0;i<2;i++) s.newChat();
   assert.equal(s.window.document.querySelectorAll('.chat-card:not([hidden]) .new-chat-host:not([hidden])').length,1);
 });
 
@@ -199,7 +233,7 @@ test('returning to a chat that last used terminal starts in thread in a single c
     'selecting A again did not open a second PTY');
 });
 
-test('narrow Keep puts Assistant on stage without losing the session in Chats', async t => {
+test('narrow Keep puts Assistant on stage without losing the linked session', async t => {
   const s = openShell(t, 640);
   await flush();
   s.choose('a');
@@ -523,29 +557,55 @@ test('U2: session, draft, and phase each work independently but the composite tr
   s.update(); assert.equal(s.$('[data-pane=assistant] .next-working-time').textContent, '', 'no composite fallback');
 });
 
-test('U3: the rail counts newly unread chats offstage and does not mark a hidden or solo-covered card seen', async t => {
-  const s = openShell(t);
+test('U3: shell attention counts newly unread chats offstage and does not mark a hidden or solo-covered card seen', async t => {
+  let show;
+  let chats;
+  const s = openShell(t, 1440, null, false, window => {
+    window.pentacleShell = { version: 1, onNavigate() {}, onShowing(callback) { show = callback; },
+      ready(counts) { chats = counts.chats; }, setAttention(counts) { chats = counts.chats; } };
+  });
   const [assistant, a, b, c] = s.rows;
   c.last_kind = 'ASSIST'; c.last_text = 'First boot';
-  const badge = () => s.$('button[aria-label^=Chats]').getAttribute('aria-label');
-  await flush(); assert.equal(badge(), 'Chats');
+  await flush(); show(true); await flush(); assert.equal(chats, 0);
   s.choose('a'); s.choose('b');
   s.$('[data-pane=chat] [aria-label="Full screen"]').click();
   b.last_kind = 'ASSIST'; b.last_text = 'Behind solo'; s.update();
-  assert.equal(badge(), 'Chats, 1 unread', 'a hidden stage card does not consume unread');
-  a.last_kind = 'ASSIST'; a.last_text = 'Visible'; s.update(); assert.equal(badge(), 'Chats, 1 unread');
+  assert.equal(chats, 1, 'a hidden stage card does not consume unread');
+  a.last_kind = 'ASSIST'; a.last_text = 'Visible'; s.update(); assert.equal(chats, 1);
   Object.defineProperty(s.window.document, 'hidden', { configurable:true, value:true });
   s.$('[data-pane=chat] [aria-label="Leave full screen"]').click();
-  assert.equal(badge(), 'Chats, 1 unread', 'hidden document does not consume unread');
+  assert.equal(chats, 1, 'hidden document does not consume unread');
   Object.defineProperty(s.window.document, 'hidden', { configurable:true, value:false });
   s.window.document.dispatchEvent(new s.window.Event('visibilitychange'));
-  assert.equal(badge(), 'Chats');
-  c.last_text = 'An unseen answer'; s.update(); assert.equal(badge(), 'Chats, 1 unread');
-  c.last_kind = 'USER'; s.update(); assert.equal(badge(), 'Chats');
+  assert.equal(chats, 0);
+  c.last_text = 'An unseen answer'; s.update(); assert.equal(chats, 1);
+  c.last_kind = 'USER'; s.update(); assert.equal(chats, 0);
   assistant.last_kind = 'ASSIST'; assistant.last_text = 'Assistant out of view'; s.update();
   assert.equal(s.$('.brand').classList.contains('assistant-unread'), true);
   s.$('.brand').click();
   assert.equal(s.$('.brand').classList.contains('assistant-unread'), false);
+});
+
+test('unread browser fixture puts Assistant aside from either a visible or covered pane', async t => {
+  const { putAssistantAside } = require('./e2e/lib/next_chat_tools_scenarios');
+  const s = openShell(t, 1440);
+  await flush();
+  const assistant = s.$('[data-pane=assistant]');
+  const context = shell => ({ session: {
+    async eval(expression) { return shell.window.eval(expression); },
+    async click(selector) { shell.$(selector).click(); },
+    async waitFor(expression, options) { assert.equal(shell.window.eval(expression), true, options.label); },
+  } });
+  s.choose('a');
+  assert.equal(assistant.hidden, false);
+  await putAssistantAside(context(s));
+  assert.equal(assistant.hidden, true);
+  const covered = openShell(t, 1440);
+  await flush();
+  covered.choose('a'); covered.choose('b');
+  assert.equal(covered.$('[data-pane=assistant]').hidden, true, 'two linked chat cards cover Assistant');
+  await putAssistantAside(context(covered));
+  assert.equal(covered.$('[data-pane=assistant]').hidden, true);
 });
 
 test('U4: effective model and effort appear on a chat card but not in the new form', async t => {
@@ -559,7 +619,7 @@ test('U4: effective model and effort appear on a chat card but not in the new fo
   assert.equal(s.$('[data-pane=chat] .next-chat-model').textContent, 'Opus 5.5');
   s.choose('b'); assert.equal(s.$('[data-pane=chat2] .next-chat-model').textContent, '6 Sol');
   b.model = null; s.update(); assert.equal(s.$('[data-pane=chat2] .next-chat-model').hidden, true);
-  s.$('[aria-label=Chats]').click(); s.$('.popover [aria-label="New chat"]').click();
+  s.newChat();
   assert.equal(s.$('.chat-card:has(.new-chat-host:not([hidden])) .next-chat-model').hidden, true);
 });
 
@@ -603,7 +663,7 @@ test('title switching trades two sessions with draft and scroll, resetting both 
 test('rename suppresses Escape/blur saves, rejects empty names and rolls back a refusal; confirm closes the right seat', async t => {
   const s = openShell(t);
   await flush(); s.choose('a'); s.choose('b');
-  s.$('[aria-label=Chats]').click();
+  s.$('[data-pane=chat2] .next-chat-title').click();
   const row = id => s.$(`.next-chat-row:has([data-stream-id="fixture:${id}"])`);
   const startRename = () => {
     row('a').querySelector('.next-chat-rename').click();
@@ -870,13 +930,11 @@ test('U2 Settings lists named physical microphones, preserves a sole selected mi
 });
 
 
-test('only rail and title chat lists opt into the narrow scrollbar', async t => {
+test('only the title chat list opts into the narrow scrollbar', async t => {
   const s=openShell(t);
   await flush();
   const popover=s.$('.popover');
-  s.$('.chats-button').click();
-  assert.ok(popover.classList.contains('next-chat-list-popover'));
-  s.$('.popover [data-stream-id="fixture:a"]').click();
+  s.choose('a');
   s.$('[data-pane=chat] .next-chat-title').click();
   assert.ok(popover.classList.contains('next-chat-list-popover'));
   s.$('[aria-label=Settings]').click();
@@ -894,7 +952,7 @@ test('a newer build on the host adds one rail control that reloads, and only whi
   });
   const look = async () => { s.window.document.dispatchEvent(new s.window.Event('visibilitychange')); await flush(); await flush(); };
   const names = () => [...s.window.document.querySelectorAll('.rail-button')].map(button => button.getAttribute('aria-label'));
-  const normal = [s.rows[0].assistant_display_name, 'Lanes', 'Dashboards', 'Chats', 'Threads', 'Questions', 'Limits and machines', 'Settings'];
+  const normal = [s.rows[0].assistant_display_name, 'Lanes', 'Dashboards', 'Threads', 'Questions', 'Limits and machines', 'Settings'];
   await look();
   assert.equal(s.$('.update-button'), null, 'a page on the served build shows nothing');
   assert.deepEqual(names(), normal);
@@ -1069,19 +1127,18 @@ test('copying again during feedback writes again and restarts its timer', async 
   assert.equal(copy.getAttribute('aria-label'),'Copy agent ID');
 });
 
-test('the same corrected delete drawing is used in the head and both chat lists', async t => {
+test('the same corrected delete drawing is used in the head and title chat list', async t => {
   const s=openShell(t);await flush();s.choose('a');
   const expected='M4.5 6.5h15M9.5 6.5V5A1.5 1.5 0 0 1 11 3.5h2A1.5 1.5 0 0 1 14.5 5v1.5M6.5 6.5l.8 11.7a2 2 0 0 0 2 1.8h5.4a2 2 0 0 0 2-1.8l.8-11.7M10.2 10.5v5.5M13.8 10.5v5.5';
   assert.equal(s.$('[data-pane=chat] [aria-label="Delete"] path').getAttribute('d'),expected);
-  s.$('.rail .chats-button').click(); assert.equal(s.$('.popover .next-chat-delete path').getAttribute('d'),expected);
-  s.$('.rail .chats-button').click();s.$('[data-pane=chat] .next-chat-title').click();
+  s.$('[data-pane=chat] .next-chat-title').click();
   assert.equal(s.$('.popover .next-chat-delete path').getAttribute('d'),expected);
 });
 
 test('a chat with no identifiable host has no machine mark', async t => {
   const s=openShell(t,1440,null,false,window=>{window.__PENTACLE_CONFIG__={hostIds:['local','other']};});
   await flush();const row=s.rows.find(x=>x.stream_id==='fixture:a');row.stream_id='unknown';delete row.host;s.update();
-  s.$('.rail .chats-button').click();s.$('.popover [data-stream-id="unknown"]').click();
+  s.openLinkedChat('unknown');
   assert.equal(s.$('[data-pane=chat] .next-chat-machine').hidden,true);
 });
 
@@ -1609,12 +1666,14 @@ test('Threads opens a chat pane, sends in its own scope and survives other menus
   assert.equal(menu.hidden, true);
   assert.equal(title.getAttribute('aria-expanded'), 'false');
   assert.equal(s.window.document.activeElement, title);
-  assert.ok(pane.querySelector('.threads-mark svg circle'));
+  assert.equal(pane.querySelector('.threads-mark svg path')?.getAttribute('d'), require('../pentacle-chat-core/src/services/threadMarks.ts').threadMarks(threadWire.list.threads.map(row => row.thread_id)).get(threadWire.show.thread_id));
   const input = draft(s, '.threads-detail', 'first\nsecond');
   input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key:'Enter', shiftKey:true, bubbles:true }));
   assert.equal(sent.length, 0);
   s.$('[aria-label=Settings]').click();
   s.$('.stage').click();
+  assert.equal(s.$('.pane').hidden, true, 'selecting a row opens the full pane');
+  pane.querySelector('[aria-label="Leave full screen"]').click();
   pane.querySelector('[aria-label="Full screen"]').click();
   assert.equal(s.$('.pane').hidden, true);
   pane.querySelector('[aria-label="Leave full screen"]').click();
@@ -1689,7 +1748,7 @@ test('New thread uses Chat picker, retries the same empty start and opens the ac
   assert.ok(!card.classList.contains('thread-card'));
   assert.match(card.querySelector('.thread-inner').textContent, /Transcript for fixture:a/);
   assert.ok(s.focused.at(-1).includes('fixture:a'));
-  assert.ok(card.querySelector('.next-chat-machine svg circle'));
+  assert.equal(card.querySelector('.next-chat-machine svg path')?.getAttribute('d'), require('../pentacle-chat-core/src/services/threadMarks.ts').threadMarks(threadWire.list.threads.map(row => row.thread_id)).get(threadWire.show.thread_id));
   card.querySelector('.next-chat-title').click();
   await eventually(() => s.$('.popover.chat-switch .next-chat-new'));
   s.$('.stage').click();
@@ -2215,7 +2274,7 @@ function filingShell(t, native, link = false) {
   const inventory = (...lanes) => ({ lanes: lanes.map(lane => ({ title: 'Twin', state: 'active',
     ...(typeof lane === 'string' ? { lane_id: lane } : lane) })) });
   let listFiling = filed(5), showFiling = filed(5), poll, disconnect, delayed = false, epoch = 1, open = true;
-  let namespace = 'a'.repeat(64), nativeChat = binding;
+  let namespace = 'a'.repeat(64), nativeChat = binding, otherShown = false;
   const pending = [], appends = [], timelineRows = threadWire.timeline.entries.slice();
   const context = () => ({ ...threadWire.show, filing: showFiling,
     ...(native ? { ...(nativeChat ? { chat: nativeChat } : {}), lead: nativeChat, lead_qualifies: !!nativeChat,
@@ -2252,8 +2311,11 @@ function filingShell(t, native, link = false) {
           { ...row, thread_id: 'other-thread', canonical_thread_id: 'other-thread', title: 'Other', filing: filed(1, 'lane-two', 'rose') }] };
       },
       async threadShow(_scope, threadId) {
-        if (threadId !== id) return { ...threadWire.show, thread_id: threadId, canonical_thread_id: threadId,
-          title: 'Other', filing: filed(1, 'lane-two', 'rose') };
+        if (threadId !== id) {
+          otherShown = true;
+          return { ...threadWire.show, thread_id: threadId, canonical_thread_id: threadId,
+            title: 'Other', filing: filed(1, 'lane-two', 'rose') };
+        }
         const reply = context();
         return delayed ? new Promise(resolve => pending.push(() => resolve(reply))) : reply;
       },
@@ -2270,12 +2332,13 @@ function filingShell(t, native, link = false) {
     });
   });
   const canvas = () => s.$('.chat-card:not([hidden]) .thread');
-  const hue = () => canvas()?.getAttribute('data-thread-lane-hue') || null;
+  const headerMark = () => s.$('.chat-card:not([hidden]) :is(.next-chat-machine[data-hue],.threads-mark-wrap[data-hue])');
+  const hue = () => { const key = headerMark()?.getAttribute('data-hue'); return key && key !== 'neutral' ? key : null; };
   const overview = async () => {
     s.$('[aria-label=Threads]').click();
-    return eventually(() => s.$('.popover:not([hidden]) .threads-row'));
+    return eventually(() => s.$(`.popover:not([hidden]) [data-thread-id="${id}"]`));
   };
-  return { ...s, id, filed, pending, appends, canvas, hue, overview,
+  return { ...s, id, filed, pending, appends, canvas, headerMark, hue, overview, otherShown: () => otherShown,
     async select() { if (!link) (await overview()).click();
       await eventually(() => poll && canvas() && s.$('.chat-card:not([hidden]) [data-next-message]')); },
     setList(value) { listFiling = value; }, setShow(value) { showFiling = value; },
@@ -2299,7 +2362,7 @@ for (const native of [false, true]) {
       await eventually(() => s.pending.length);
       s.setList(clear ? s.filed(6, null, 'gray') : s.filed(6, 'lane-two', 'chartreuse'));
       const listRow = await s.overview();
-      assert.equal(listRow.hasAttribute('data-thread-lane-hue'), false);
+      assert.equal(listRow.getAttribute('data-hue'), clear ? 'neutral' : 'chartreuse');
       assert.equal(s.hue(), null, 'overview must neutralize the still-mounted detail');
       s.pending.shift()(); await pending;
       assert.equal(s.hue(), null, 'late N show cannot reintroduce a stale hue');
@@ -2326,7 +2389,7 @@ for (const native of [false, true]) {
     const pending = s.refresh(); await eventually(() => s.pending.length);
     await s.overview();
     s.$('.popover [data-thread-id=other-thread]').click();
-    await eventually(() => s.hue() === 'rose');
+    await eventually(() => s.otherShown() && s.hue() === 'rose');
     s.pending.shift()(); await pending;
     assert.equal(s.hue(), 'rose');
     assert.match(s.$('.chat-card:not([hidden]) .next-chat-title').textContent, /Other/);
@@ -2341,7 +2404,11 @@ for (const native of [false, true]) {
     for (const { key, hex } of palette) {
       s.setShow(s.filed(5, 'lane-one', key)); await s.refresh();
       assert.equal(s.hue(), key);
-      assert.equal(canvas.style.getPropertyValue('--thread-lane-color'), hex);
+      assert.equal(s.headerMark().style.getPropertyValue('--thread-lane-color'), hex);
+      for (const surface of s.window.document.querySelectorAll('.chat-card:not([hidden]) :is(.thread,.thread-status-panel)')) {
+        assert.equal(surface.style.getPropertyValue('--thread-lane-color'), '');
+        assert.equal(surface.closest('[data-hue]'), null, 'surface must not inherit a thread lane hue');
+      }
       assert.equal(s.canvas(), canvas);
       assert.equal(s.$('.chat-card:not([hidden]) [data-next-message]'), input);
       assert.equal(input.value, 'One synthetic send');
@@ -2375,7 +2442,6 @@ for (const native of [false, true]) {
     const full = s.$('.chat-card:not([hidden]) .fullscreen'); full.click();
     assert.equal(s.hue(), 'sky'); assert.equal(s.canvas(), canvas);
     full.click(); assert.equal(s.hue(), 'sky');
-    assert.equal(s.$('[data-pane=assistant] .thread')?.hasAttribute('data-thread-lane-hue'), false);
     if (native) input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     else s.$('.chat-card:not([hidden]) [data-next-send]').click();
     await eventually(() => native ? s.calls.some(([kind]) => kind === 'send') : s.appends.length);
@@ -2387,12 +2453,11 @@ for (const native of [false, true]) {
     s.disconnect(); assert.equal(s.hue(), null);
     s.otherAccount(); s.pending.shift()(); await pending;
     assert.equal(s.hue(), null);
-    assert.equal(s.window.document.querySelector('[data-thread-lane-hue]'), null);
     s.choose('b'); assert.equal(s.hue(), null, 'standalone Chat is neutral');
   });
 }
 
-test('registered Chat binding loss immediately hides stale tint from both faces until a current show verifies the ledger route', async t => {
+test('registered Chat binding loss immediately hides stale header hue from both faces until a current show verifies the ledger route', async t => {
   const s = filingShell(t, true);
   await s.select(); await eventually(() => s.hue() === 'cyan');
   s.delay(true); const pending = s.refresh(); await eventually(() => s.pending.length);
@@ -2427,7 +2492,8 @@ test('Threads popover immediately reprojects lane titles from authorized shell i
   s.frame({ connected: true, state_version: 1, work_lanes: inventory('Original') });
   s.$('button[aria-label="Threads"]').click();
   for (let i = 0; i < 80 && !s.$('.threads-row'); i++) await flush();
-  const headings = () => [...s.window.document.querySelectorAll('.threads-group')].map(n => n.textContent);
+  s.$('.threads-tabs button:last-child').click();
+  const headings = () => [...s.window.document.querySelectorAll('.threads-group-name')].map(n => n.textContent);
   assert.deepEqual(headings(), ['Original', 'Original']);
   s.frame({ type: 'work_lanes.inventory', ...inventory('Renamed') });
   assert.deepEqual(headings(), ['Renamed', 'Original']);
@@ -2496,3 +2562,353 @@ for (const closed of [false, true]) {
     assert.equal(s.$('.design-card').hidden, false);
   });
 }
+
+test('ordinary thread picker dismisses with trigger focus, restores browse state, and opens a full pane without changing the other draft', async t => {
+  const s = filingShell(t, false);
+  await flush(); s.choose('b');
+  const original = draft(s, '[data-pane=chat]', 'Draft for the other chat');
+  const trigger = s.$('[aria-label=Threads]'), popup = s.$('.popover');
+  await s.overview();
+  assert.equal(popup.querySelector('.threads-tabs button:first-child').getAttribute('aria-pressed'), 'true');
+  popup.querySelector('.threads-tabs button:last-child').click();
+  const firstGroup = popup.querySelector('.threads-group');
+  if (firstGroup.getAttribute('aria-expanded') !== 'true') firstGroup.click();
+  popup.querySelector('.threads-list').scrollTop = 39;
+  s.$('.rail').dispatchEvent(new s.window.MouseEvent('click', { bubbles: true }));
+  assert.equal(popup.hidden, true);
+  assert.equal(s.window.document.activeElement, trigger);
+  assert.equal(original.value, 'Draft for the other chat');
+  await s.overview();
+  assert.equal(popup.querySelector('.threads-tabs button:last-child').getAttribute('aria-pressed'), 'true');
+  assert.equal(popup.querySelector('.threads-list').scrollTop, 39);
+  popup.querySelector('.threads-group').focus();
+  s.window.document.activeElement.dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(popup.hidden, true);
+  assert.equal(s.window.document.activeElement, trigger);
+  assert.equal(original.value, 'Draft for the other chat');
+  await s.select();
+  assert.equal(popup.hidden, true);
+  const face = s.$('.thread-card:not([hidden])');
+  assert.ok(face);
+  assert.equal(s.shown().length, 1);
+  assert.equal(s.$('.pane').hidden, true);
+  face.querySelector('[aria-label="Close"]').click();
+  await flush();
+  assert.equal(s.$('[data-pane=chat] [data-next-message]').value, 'Draft for the other chat');
+});
+
+test('QA probe: same-account reconnect preserves Lanes expansion and scroll', async t => {
+  let epoch = 1, open = true, disconnect, reconnect;
+  const source = require('../pentacle-chat-core/tests/fixtures/thread-list-preview-v1.json');
+  const s = openShell(t, 390, null, false, window => {
+    useRealChatView(window);
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    Object.assign(window.cc, {
+      webConnectionState: () => ({open, epoch}),
+      onDisconnect(fn) { disconnect = fn; },
+      onReconnect(fn) { reconnect = fn; },
+      async threadScopeGet() { return open ? { namespace: 'a'.repeat(64), connectionGeneration: String(epoch) } : null; },
+      async threadList() { return source.list; }
+    });
+  });
+  const trigger = s.$('[aria-label=Threads]');
+  trigger.click();
+  await eventually(() => s.$('.threads-row'));
+  s.$('.threads-tabs button:last-child').click();
+  const headings = () => [...s.window.document.querySelectorAll('.threads-group')];
+  headings()[0].click();
+  headings()[1].click();
+  s.$('.threads-list').scrollTop = 73;
+  open = false; disconnect({epoch});
+  assert.equal(s.$('.popover').hidden, true);
+  epoch++; open = true; reconnect({epoch});
+  await flush(); await flush();
+  trigger.click();
+  await eventually(() => s.$('.threads-tabs'));
+  await eventually(() => s.$('.threads-row'));
+  const current = s.$('.threads-tabs button[aria-pressed=true]').textContent;
+  assert.equal(current, 'Lanes');
+  assert.equal(headings()[0].getAttribute('aria-expanded'), 'false');
+  assert.equal(headings()[1].getAttribute('aria-expanded'), 'true');
+  assert.equal(s.$('.threads-list').scrollTop, 73);
+});
+
+test('QA probe: delayed picker list cannot restore a thread denied in currently selected pane', async t => {
+  const s = filingShell(t, false);
+  await s.select();
+  await eventually(() => s.$('.threads-detail [data-next-message]'));
+  const cc = s.window.cc;
+  const originalList = cc.threadList;
+  let deliver;
+  cc.threadList = async (...args) => {
+    const reply = await originalList(...args);
+    reply.threads[0] = {...reply.threads[0], waiting:true, status_preview:'Previously authorized progress'};
+    return new Promise(resolve => { deliver = () => resolve(reply); });
+  };
+  s.$('[aria-label=Threads]').click();
+  await eventually(() => deliver);
+  cc.threadShow = async () => { throw Object.assign(new Error('Thread unavailable'), {code:'thread_not_found'}); };
+  await s.refresh();
+  assert.equal(s.$('.threads-detail [data-next-message]'), null, 'selected pane received denial');
+  deliver();
+  await flush(); await flush();
+  await eventually(() => s.$('.popover .threads-row'));
+  const popup = s.$('.popover');
+  assert.equal(popup.querySelector('[data-thread-id="' + s.id + '"]'), null);
+});
+
+test('QA history: Assistant lane-name links follow current inventory without duplicating old links', async t => {
+  const inventory = (...lanes) => ({ lanes: lanes.map(([lane_id,title]) => ({lane_id,title,state:'active'})) });
+  const s = openShell(t,1440,null,false,window => {
+    useRealChatView(window);
+    const store=window.PentacleChatStore;
+    const original=store.selectSessionDetail;
+    store.selectSessionDetail=(id,...args)=> id==='fixture:assistant'
+      ? {transcriptItems:[{id:'message',kind:'ASSIST_TEXT',tone:'assistant',displayRule:'bubble:assistant',text:'Alpha is ready. Alpha has details.'}]}
+      : original(id,...args);
+    window.cc.getChatStreamState=async()=>({connected:true,state_version:1,sessions:store.getState().sessions,work_lanes:inventory(['lane-a','Alpha'])});
+  });
+  const links=()=>[...s.window.document.querySelectorAll('.next-lane-name-link')];
+  await eventually(()=>links().length===1);
+  assert.equal(links()[0].dataset.laneId,'lane-a');
+  s.frame({type:'work_lanes.inventory',...inventory(['lane-b','Alpha'])});
+  await flush();await flush();
+  console.log('Current Alpha target after inventory replacement',links().map(a=>[a.textContent,a.dataset.laneId]));
+  assert.deepEqual(links().map(a=>[a.textContent,a.dataset.laneId]),[['Alpha','lane-b']]);
+});
+
+test('registered thread Status chip opens the single side panel without replacing Chat or its draft', async t => {
+  const s = boundShell(t);
+  const stamp = '2026-12-23T07:00:00Z';
+  const source = { happened_at: stamp, subject_id: 'fixture-original', subject_kind: 'direct_message', subject_stream: binding.stream_id };
+  const objective = { sequence: 1, kind: 'objective', text: 'Verify the new screen', saved_at: stamp, source };
+  const check = { sequence: 2, kind: 'check', check_id: 'display', text: 'Display verified', state: 'met', saved_at: stamp, source };
+  s.window.cc.threadSummary = async (_ns, thread_id, request_id) => ({ type: 'thread_ledger.thread.status.ok', thread_id, request_id,
+    current: { objective, checks: [check], decisions: [], progress: null },
+    freshness: { objective_present: true, last_visible_save_at: stamp, progress_at: null, operator_messages_since_save: 0 },
+    events: [check, objective], next_before: null });
+  const show = s.window.cc.threadShow;
+  s.window.cc.threadShow = async (...args) => ({ ...await show(...args), waiting_for_operator: ['unmatched-question'] });
+  await flush(); s.$('[aria-label=Threads]').click();
+  (await eventually(() => s.$('.popover .threads-row'))).click();
+  const card = await eventually(() => s.$('.chat-card:not([hidden]) .next-chat-machine[aria-label=Thread]')?.closest('.chat-card'));
+  const input = card.querySelector('[data-next-message]'); input.value = 'Draft stays'; input.dispatchEvent(new s.window.Event('input', { bubbles: true }));
+  const chip = card.querySelector('.thread-status-chip');
+  await eventually(() => !chip.querySelector('.thread-status-chip-attention').hidden);
+  chip.click(); await eventually(() => card.querySelector('.thread-status-content').textContent.includes('Verify the new screen'));
+  assert.equal(card.querySelectorAll('.thread-status-panel').length, 1);
+  assert.equal(card.querySelector('.thread-status-panel').hidden, false);
+  assert.equal(card.querySelector('.thread').hidden, false);
+  assert.equal(card.querySelector('.composer-host').hidden, false);
+  assert.equal(card.querySelector('[data-next-message]'), input);
+  assert.equal(card.querySelector('.thread-status-ask'), null);
+  assert.equal(card.querySelector('nav[aria-label="Thread views"]'), null);
+  assert.equal(chip.querySelector('.thread-status-ring-progress').style.display, '');
+  chip.click(); assert.equal(card.querySelector('.thread-status-panel').hidden, true);
+  assert.equal(input.value, 'Draft stays');
+});
+
+for (const heldReader of [false,true]) test(heldReader ? 'QA held reader revocation clears labels' : 'Assistant mounted reply labels use the real history fixture, exact older source and addressed native composer', async t => {
+  const bundledCore = require('esbuild').buildSync({ entryPoints:[require.resolve('../pentacle-chat-core/src/index.ts')],
+    bundle:true, format:'iife', globalName:'fixtureCore', platform:'node', write:false }).outputFiles[0].text;
+  const core = new Function('require', bundledCore + '\nreturn fixtureCore;')(require);
+  const capture = require('./fixtures/assistant-thread-origin-wire.json');
+  const initial = capture[6], older = capture[3], correction = capture[14];
+  const threadId = initial.events[0].raw.thread_origin.thread_id;
+  const secondId = correction.events.at(-2).raw.thread_origin.thread_ids[0];
+  const stream = initial.stream_id, native = {stream_id:'fixture:registered',generation:'generation-registered'};
+  const lookup = id => ({
+    ...threadWire.list.threads[0], thread_id:id, canonical_thread_id:id,
+    title:id===threadId?'Music composer':'Weekend in Taos', filing:{...threadWire.list.threads[0].filing,mark:id},
+  });
+  const namespace = 'a'.repeat(64), scope = {namespace,connectionGeneration:'1'};
+  const sessions = [
+    { stream_id:stream, session_kind:'assistant_composite', session_generation:initial.session_generation,
+      title:'Assistant', visibility:'visible', provider:'composite', host:'assistant', session_name:'assistant', online:true },
+    { stream_id:native.stream_id, session_generation:native.generation, session_kind:'session',
+      title:'Registered', visibility:'default', provider:'codex', host:'fixture', session_name:'registered', online:true },
+  ];
+  let model = {...core.initialPentacleStreamState,sessions};
+  let allowed = true, changed = false, listReads = 0, nativeSends = [], historyCalls = [];
+  const latestEvents = [initial.events[0], ...Array.from({length:63}, (_,index) => ({
+    ...older.events[0], daemon_seq:index+5, message_id:'extra-'+index, optimistic_id:'extra-'+index, text:'Other input '+index,
+    raw:{assistant_composite:true},
+  }))];
+  const strip = event => {const {thread_origin,...raw}=event.raw||{};return {...event,raw};};
+  const s = openShell(t, 1440, null, false, window => {
+    useRealChatView(window);
+    window.indexedDB = require('./helpers/thread_indexed_db').fakeIndexedDB();
+    const store = window.PentacleChatStore;
+    Object.assign(store,{
+      getState:()=>model, applyFrame(){}, selectSessionDetail:(id,opts)=>core.selectSessionDetail(model,id,{...opts,emitRenderTelemetry:false}),
+      replaceThreadOrigins(id,page){model=core.replaceThreadOrigins(model,id,page);},
+      sendTurn(id,text,attachments,options){
+        nativeSends.push([id,text,options]); options?.registered?.onAdmitted(); return 'synthetic-optimistic';
+      },
+      setHistoryExpanded(){},setFocusedChatStreams(){},
+    });
+    Object.assign(window.cc,{
+      getChatStreamState:async()=>({connected:true,sessions}),
+      threadScopeGet:async()=>allowed?scope:null,
+      threadList:async (_,view)=>{listReads++;return {...threadWire.list,view,threads:[lookup(threadId),lookup(secondId)]};},
+      threadShow:async (_,id)=>{
+        if(!allowed) throw new Error('Thread unavailable');
+        return {...threadWire.show,...lookup(id),type:'thread_ledger.thread.show.ok',
+          chat:native,lead:native,append_protocol:'composite_v2',append_target:null};
+      },
+      threadTimeline:async()=>threadWire.timeline,
+      requestStreamEvents:async args=>{
+        historyCalls.push(args);
+        if(args.streamId!==stream) return {ok:true,complete:true,received:0,stream_id:args.streamId,exhausted:true};
+        const events=args.beforeDaemonSeq?older.events:changed?correction.events:latestEvents;
+        model=core.applyFetchedStreamEvents(model,events.map(strip),{requestedStreamId:stream});
+        return {ok:true,complete:true,received:events.length,stream_id:stream,exhausted:events.length<64,
+          nextBeforeDaemonSeq:Math.min(...events.map(event=>event.daemon_seq)),
+          ...(args.includeThreadOrigins&&{originEvents:events})};
+      },
+    });
+  });
+  const quote = await eventually(()=>s.$('[data-assistant-thread-source]'));
+  assert.equal(listReads,1);
+  if (heldReader) {
+    const scroller=s.$('[data-pane=assistant] .thread'), inner=scroller.querySelector('.thread-inner');
+    const rows=()=>[...inner.querySelectorAll('[data-transcript-key]')];
+    const rowHeight=100, height=400;
+    Object.defineProperty(scroller,'clientHeight',{configurable:true,get:()=>height});
+    Object.defineProperty(scroller,'scrollHeight',{configurable:true,get:()=>rows().length*rowHeight});
+    scroller.getBoundingClientRect=()=>({top:0,bottom:height,left:0,right:500,width:500,height});
+    const oldRect=s.window.Element.prototype.getBoundingClientRect;
+    s.window.Element.prototype.getBoundingClientRect=function(){
+      if(this.hasAttribute('data-transcript-key') && inner.contains(this)){
+        const top=rows().indexOf(this)*rowHeight-scroller.scrollTop;
+        return {top,bottom:top+rowHeight,left:0,right:500,width:500,height:rowHeight};
+      }
+      return oldRect.call(this);
+    };
+    scroller.scrollTop=scroller.scrollHeight-height;scroller.dispatchEvent(new s.window.Event('scroll'));
+    scroller.scrollTop=300;scroller.dispatchEvent(new s.window.Event('scroll'));
+    assert.equal(scroller.scrollTop,300);
+    const old=rows()[3].dataset.transcriptKey;
+    assert.ok(rows().length>32,'more than eight viewports');
+    allowed=false;
+    s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
+    await flush();await flush();await flush();
+    console.log('held reading window', {rows:rows().length,scroll:scroller.scrollTop,source:!!s.$('[data-assistant-thread-source]'),label:!!s.$('.assistant-thread-reply'),oldStillVisible:rows().some(row=>row.dataset.transcriptKey===old)});
+    assert.equal(s.$('[data-assistant-thread-source]'),null,'revocation must purge quote even if the old reading window is held');
+    assert.equal(s.$('.assistant-thread-reply'),null);
+    assert.ok(rows().some(row=>row.dataset.transcriptKey===old),'reading position remains on same occurrence');
+    assert.equal(scroller.scrollTop,300);
+    return;
+  }
+  assert.equal(historyCalls[0].includeThreadOrigins,true);
+  const scroller=s.$('[data-pane=assistant] .thread');
+  reader(s,scroller)(177);
+  quote.click();
+  await eventually(()=>s.$('.thread-source-highlight'));
+  assert.ok(historyCalls.some(call=>call.beforeDaemonSeq===4 && call.includeThreadOrigins));
+  s.$('.assistant-thread-source-back').click();
+  assert.equal(scroller.scrollTop,177);
+  assert.equal(s.$('.thread-source-highlight'),null);
+  const homeDraft=draft(s,'[data-pane=assistant]','Assistant ordinary draft');
+  s.$('[data-assistant-thread-reply]').click();
+  const addressed=await eventually(()=>s.$('.assistant-thread-address [data-next-message]'));
+  assert.notEqual(addressed,homeDraft);
+  assert.equal(addressed.value,'');
+  addressed.value='Native thread draft';addressed.dispatchEvent(new s.window.Event('input',{bubbles:true}));
+  s.$('[aria-label="Cancel thread reply"]').click();
+  await eventually(()=>s.$('[data-pane=assistant] [data-next-message]'));
+  assert.equal(s.$('[data-pane=assistant] [data-next-message]').value,'Assistant ordinary draft');
+  s.$('[data-assistant-thread-reply]').click();
+  const reopened=await eventually(()=>s.$('.assistant-thread-address [data-next-message]'));
+  assert.equal(reopened.value,'Native thread draft');
+  s.$('.assistant-thread-address [data-next-send]').click();
+  await eventually(()=>nativeSends.length);
+  assert.equal(nativeSends.length,1);
+  assert.deepEqual(nativeSends[0].slice(0,2),[native.stream_id,'Native thread draft']);
+  assert.equal(typeof nativeSends[0][2].registered.verify,'function');
+  s.$('[aria-label="Cancel thread reply"]').click();
+
+  changed=true;
+  s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
+  await eventually(()=>s.$('.assistant-thread-input-labels.multiple'));
+  assert.deepEqual([...s.window.document.querySelectorAll('.assistant-thread-input-labels.multiple [data-assistant-thread-open]')].map(node=>node.dataset.assistantThreadOpen),[secondId,threadId]);
+  assert.equal(s.$('[data-assistant-thread-source]'),null);
+  const selection=s.window.getSelection(), range=s.window.document.createRange();
+  range.selectNodeContents(s.$('.assistant-thread-input-labels.multiple'));selection.removeAllRanges();selection.addRange(range);
+  allowed=false;s.frame({type:'assistant.thread_origins.changed',stream_id:stream});
+  await eventually(()=>!s.$('[data-assistant-thread-open]'));
+  assert.equal(s.$('[data-pane=assistant] .thread-inner').dataset.rendered.includes('Music composer'),false);
+});
+
+for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed saved input keeps its unknown delivery row across Cancel and reopen' : 'Assistant saved-thread reply preserves its draft through Cancel and writes once using the existing scoped editor', async t => {
+  const wire = threadWire, id = wire.show.thread_id, scope = {namespace:'a'.repeat(64),connectionGeneration:'1'};
+  const stream = 'fixture:assistant', answer = { id:'assistant-answer', messageId:'publication:synthetic', daemonSeq:12,
+    timestamp:'2026-12-23T07:00:00Z', kind:'ASSIST_TEXT', text:'Answer for this thread', displayRule:'bubble:assistant',
+    tone:'assistant', isUser:false, threadOrigin:{direction:'from',threadId:id} };
+  let authorized=true, linked=false, writes=[];
+  const s=openShell(t,1080,null,false,window=>{
+    useRealChatView(window);
+    window.indexedDB=require('./helpers/thread_indexed_db').fakeIndexedDB();
+    const store=window.PentacleChatStore;
+    Object.assign(store,{
+      selectSessionDetail: requested => ({transcriptItems:requested===stream?[{...answer,...(!linked&&{threadOrigin:undefined})}]:[],remainingCount:0}),
+      replaceThreadOrigins(_stream,page){linked=!!page&&authorized;},
+    });
+    Object.assign(window.cc,{
+      threadScopeGet:async()=>authorized?scope:null,
+      threadList:async()=>wire.list,
+      threadShow:async(_,requested,protocol,mode)=>{
+        assert.equal(requested,id);
+        if(!authorized)throw Object.assign(new Error('Thread unavailable'),{code:'thread_unavailable'});
+        assert.equal(protocol,'composite_v2');
+        const shown={...wire.show,append_protocol:'composite_v2',append_target:null};
+        return mode==='refresh' ? {...shown,append_protocol:undefined,read_reply_route:{kind:'record'}} : shown;
+      },
+      threadTimeline:async()=>wire.timeline,
+      threadPending:async(_,requested,requestId)=>({type:'thread_ledger.thread.pending.v2.ok',thread_id:requested,request_id:requestId,pending:[],next_key:null}),
+      threadStatusV2:async(_,requested,original,requestId)=>({type:'thread_ledger.thread.append.status.v2.ok',thread_id:requested,request_id:requestId,original_request_id:original,state:'unknown'}),
+      threadAppend:async(_,payload)=>{writes.push(payload);if(unknownDelivery)throw new Error('synthetic receipt lost');return{type:'thread_ledger.thread.append.v2.ok',thread_id:payload.thread_id,request_id:payload.request_id,state:'saved',dispatch_id:'fixture-dispatch'};},
+      requestStreamEvents:async args=>({ok:true,complete:true,stream_id:args.streamId,received:1,exhausted:true,originEvents:authorized?[answer]:[]}),
+    });
+  });
+  await eventually(()=>s.$('[data-assistant-thread-reply]'));
+  draft(s,'[data-pane=assistant]','Assistant draft stays');
+  s.$('[data-assistant-thread-reply]').click();
+  const first=await eventually(()=>s.$('.assistant-thread-address [data-next-message]'));
+  first.value='Saved thread draft';first.dispatchEvent(new s.window.Event('input',{bubbles:true}));
+  for(let i=0;i<10;i++)await flush();
+  s.$('[aria-label="Cancel thread reply"]').click();
+  assert.equal(s.$('[data-pane=assistant] [data-next-message]').value,'Assistant draft stays');
+  s.$('[data-assistant-thread-reply]').click();
+  const second=await eventually(()=>s.$('.assistant-thread-address [data-next-message]'));
+  assert.equal(second.value,'Saved thread draft');
+  assert.equal(s.$('.threads-detail'),null);
+  s.$('.assistant-thread-address [data-next-send]').click();
+  await eventually(()=>writes.length);
+  assert.equal(writes.length,1);assert.equal(writes[0].thread_id,id);assert.equal(writes[0].input,'Saved thread draft');
+  assert.equal(writes[0].type,'thread_ledger.thread.append.v2');
+  assert.equal(s.calls.some(([action])=>action==='send'),false);
+  if (unknownDelivery) {
+    const row = await eventually(()=>s.$('.assistant-thread-delivery .slot-chat-row[data-thread-request-id]'));
+    assert.equal(row.dataset.threadRequestId,writes[0].request_id);
+    assert.match(row.textContent,/Saved thread draft/);
+    assert.ok(row.querySelector('.slot-chat-send-status.is-sending'));
+    assert.equal(row.querySelector('.slot-chat-send-retry'),null,'unknown receipt is not a retry grant');
+    s.$('[aria-label="Cancel thread reply"]').click();
+    assert.equal(s.$('.assistant-thread-delivery'),null);
+    s.$('[data-assistant-thread-reply]').click();
+    const restored=await eventually(()=>s.$('.assistant-thread-delivery .slot-chat-row[data-thread-request-id]'));
+    assert.equal(restored.dataset.threadRequestId,writes[0].request_id);
+    assert.ok(restored.querySelector('.slot-chat-send-status.is-sending'));
+    assert.equal(writes.length,1,'reopen cannot resend a previous unknown input');
+    return;
+  }
+  await eventually(()=>!second.value);
+  second.value='Keep after denial';second.dispatchEvent(new s.window.Event('input',{bubbles:true}));
+  for(let i=0;i<10;i++)await flush();
+  authorized=false;
+  s.$('.assistant-thread-address [data-next-send]').click();
+  for(let i=0;i<10;i++)await flush();
+  assert.equal(writes.length,1);
+  assert.match(s.$('.assistant-thread-address').textContent,/unavailable|saved/i);
+});

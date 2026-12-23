@@ -514,7 +514,11 @@ async function main(argv = process.argv.slice(2), snapshot) {
   const collector = createCollector();
   const stopTerminals = ccHandlers.register(collector);
   bridge = createWsBridge({ table: collector.table, authorizeScopedResponse: (sender, method, args, result) =>
-    threadScope?.isCurrent(sender, method === 'thread-scope:get' ? result?.namespace : args[0]) === true });
+    threadScope?.isCurrent(sender, method === 'thread-scope:get' ? result?.namespace : args[0]) === true,
+    authorizeThreadOrigins(event) {
+      const scope = threadScope?.get(event);
+      return scope?.namespace ? () => threadScope.isCurrent(event.sender, scope.namespace) : null;
+    } });
 
   // One daemon connection per host process, exactly as the desktop does; every
   // browser tab shares it and receives the frames as `chat-stream:frame` pushes.

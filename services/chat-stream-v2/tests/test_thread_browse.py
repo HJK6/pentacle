@@ -59,7 +59,8 @@ def test_attention_after_transition(tmp_path, action):
         assert tid not in await rows(h, **BROWSE)
         await h.route("unanswered")
         await tag(h, "unanswered", tid)
-        assert tid in await rows(h, **BROWSE)
+        pending_only = (await rows(h, **BROWSE))[tid]
+        assert pending_only["waiting"] is False
     run_with_questions(tmp_path, body)
 
 

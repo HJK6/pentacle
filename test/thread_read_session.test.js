@@ -257,3 +257,106 @@ test('changed selected overview and rejected scope invalidate the in-flight show
   assert.equal(adapter.snapshot().context.detailFacts, null);
   assert.equal(adapter.snapshot().context.appendTarget, null);
 });
+
+test('a newer list without a progress preview retires its old preview and a delayed older list cannot restore it', async () => {
+  let reads = 0, release;
+  const adapter = createFixtureReadAdapter({ request: async () => {
+    if (++reads === 1) return list([{ ...row, status_preview: 'Visible old progress' }]);
+    if (reads === 2) return new Promise(resolve => { release = resolve; });
+    if (reads === 3) return list([row]);
+    throw new Error('scope denied');
+  } });
+  await adapter.loadList();
+  assert.equal(adapter.snapshot().list[0].preview, 'Visible old progress');
+  const late = adapter.loadList(); await flush();
+  await adapter.loadList(); assert.equal(adapter.snapshot().list[0].preview, undefined);
+  release(list([{ ...row, status_preview: 'Stale progress' }])); await late;
+  assert.equal(adapter.snapshot().list[0].preview, undefined);
+  await adapter.loadList(); assert.deepEqual(adapter.snapshot().list, []);
+  adapter.destroy();
+});
+
+test('one scoped denial retires mounted rows, fences delayed rows, and permits a fresh authorized list', async () => {
+  const { createFilingFreshness } = require('../renderer/next/thread_filing');
+  const filings = createFilingFreshness();
+  const attention = { ...row, waiting: true, status_preview: 'Old progress' };
+  const other = { ...row, thread_id: 'b', canonical_thread_id: 'b', waiting: false, title: 'Other' };
+  let release;
+  const detail = createFixtureReadAdapter({ filings, request: async payload => {
+    if (payload.type === 'thread_ledger.thread.list') return list([attention, other]);
+    if (payload.type === 'thread_ledger.thread.show') return { ...row, type: 'thread_ledger.thread.show.ok' };
+    return page;
+  } });
+  let newList = list([attention, other]);
+  const browser = createFixtureReadAdapter({ filings, request: async () => newList });
+  const pending = createFixtureReadAdapter({ filings, request: async () => new Promise(resolve => { release = resolve; }) });
+  await detail.loadList(); await detail.select('a'); await browser.loadList();
+  const stale = pending.loadList(); await flush();
+  assert.equal(browser.snapshot().list[0].preview, 'Old progress');
+  detail.denySelection('a');
+  assert.deepEqual(detail.snapshot().list.map(row => row.id), ['b']);
+  assert.deepEqual(browser.snapshot().list.map(row => row.id), ['b']);
+  browser.refreshInventory();
+  assert.deepEqual(browser.snapshot().list.map(row => row.id), ['b']);
+  detail.deselect(); assert.deepEqual(detail.snapshot().list.map(row => row.id), ['b']);
+  newList = list([{ ...attention, status_preview: 'Newly authorized progress' }, other]);
+  await browser.loadList();
+  assert.equal(browser.snapshot().list[0].preview, 'Newly authorized progress');
+  release(list([attention, other])); await stale;
+  assert.deepEqual(pending.snapshot().list.map(row => row.id), ['b']);
+  assert.deepEqual(detail.snapshot().list.map(row => row.id), ['b']);
+  detail.destroy(); browser.destroy(); pending.destroy();
+});
+
+test('the scoped read cache retains only the last twenty newest pages', async () => {
+  const {createThreadReadCache}=require('../renderer/next/thread_read_session');
+  const {createFilingFreshness}=require('../renderer/next/thread_filing');
+  const cache=createThreadReadCache(),filings=createFilingFreshness();
+  const adapter=createFixtureReadAdapter({cache,filings,request:async payload=>{
+    if(payload.type==='thread_ledger.thread.show')return {...row,type:'thread_ledger.thread.show.ok',thread_id:payload.thread_id,canonical_thread_id:payload.thread_id};
+    if(payload.type==='thread_ledger.timeline')return page;
+    throw new Error('Unexpected request');
+  }});
+  const sizes=[];
+  for(let i=0;i<1024;i++){
+    await adapter.select('thread-'+i);adapter.deselect();
+    if([255,511,1023].includes(i))sizes.push(cache.pages.size);
+  }
+  assert.deepEqual(sizes,[20,20,20]);
+  assert.deepEqual([...cache.pages.keys()], Array.from({length:20}, (_, i) => 'thread-' + (1004 + i)));
+  adapter.destroy();
+});
+
+test('an older timeline reply cannot replace a newer accepted page from a sibling reader', async () => {
+  const { createThreadReadCache } = require('../renderer/next/thread_read_session');
+  const { createFilingFreshness } = require('../renderer/next/thread_filing');
+  const cache = createThreadReadCache(), filings = createFilingFreshness();
+  let release;
+  const old = createFixtureReadAdapter({ cache, filings, request: async payload => payload.type === 'thread_ledger.thread.show'
+    ? { type: 'thread_ledger.thread.show.ok', ...row }
+    : new Promise(resolve => { release = resolve; }) });
+  const newerPage = { ...page, entries: [{ ...event, text: 'Newer confirmed reply' }] };
+  const newer = createFixtureReadAdapter({ cache, filings, request: async payload => payload.type === 'thread_ledger.thread.show'
+    ? { type: 'thread_ledger.thread.show.ok', ...row } : newerPage });
+  const pending = old.select('a'); await flush();
+  await newer.select('a');
+  release(page); await pending;
+  assert.equal(old.snapshot().history[0].text, 'Newer confirmed reply');
+  assert.equal(cache.pages.get('a').page.entries[0].text, 'Newer confirmed reply');
+  old.destroy(); newer.destroy();
+});
+
+test('evicting a confirmed page fences an older in-flight page until it returns', () => {
+  const { createThreadReadCache } = require('../renderer/next/thread_read_session');
+  const cache = createThreadReadCache();
+  const finish = cache.beginPage('old', 1);
+  cache.savePage('old', { ticket: 2 });
+  for (let i = 0; i < 20; i++) cache.savePage('other-' + i, { ticket: i + 3 });
+  assert.equal(cache.pages.size, 20);
+  assert.equal(cache.pages.has('old'), false);
+  cache.savePage('old', { ticket: 1 }); finish();
+  assert.equal(cache.pages.has('old'), false);
+  cache.savePage('old', { ticket: 23 });
+  assert.equal(cache.pages.get('old').ticket, 23);
+  assert.equal(cache.pages.size, 20);
+});

@@ -355,3 +355,67 @@ test('supplemental status, exact source and question reads are scoped, bounded a
   await assert.rejects(rpc.threadQuestion({ sender: other }, scope, 'question', 'req'), /scope/);
   assert.equal(frames.length, 4);
 });
+
+test('every scoped thread read requires its requesting sender and rejects an in-flight namespace change', async () => {
+  const owner={}, visitor={}, scope='a'.repeat(64), id=wire.show.thread_id;
+  const key=wire.timeline.next_key;
+  let valid=true, resolve, writes=0;
+  const client={_ws:{},_socketGeneration:1,sendCommand(payload,prefix,options) {
+    options.beforeSend();writes++;
+    return new Promise(done=>{resolve=()=>done({type:prefix+'.ok',request_id:options.requestId,private:'synthetic scoped evidence'});});
+  }};
+  const rpc=createThreadRpc({client,authority:{isCurrent:(sender,namespace)=>valid&&sender===owner&&namespace===scope}});
+  const reads=[
+    ['list',[]], ['list',['open_attention','refresh']],
+    ['show',[id,'composite_v2']], ['show',[id,'composite_v2','refresh']],
+    ['timeline',[id,null,true]], ['threadSummary',[id,'summary',null,false]],
+    ['threadSource',[id,'source',key]], ['threadQuestion',['question','question-read']],
+    ['checkins',['thread',id]], ['checkins',['home','assistant:assistant']],
+    ['homeResolve',[id,null,key]], ['homeHistory',[id,null,key]],
+    ['status',[id,'original','status']], ['statusV2',[id,'original','status-v2']],
+    ['pending',[id,'pending']], ['startStatus',['original','start-status']],
+  ];
+  for(const [method,args] of reads) {
+    valid=true;
+    const before=writes;
+    await assert.rejects(Promise.resolve().then(()=>rpc[method]({sender:visitor},scope,...args)),/scope/);
+    assert.equal(writes,before,method+' visitor must not reach the shared daemon');
+    valid=true;resolve=null;
+    const pending=Promise.resolve().then(()=>rpc[method]({sender:owner},scope,...args));
+    const rejected=assert.rejects(pending,/scope|unavailable/);
+    while(!resolve)await new Promise(done=>setImmediate(done));
+    valid=false;resolve();await rejected;
+    assert.equal(writes,before+1,method+' old authorized read cannot return after scope loss');
+  }
+});
+
+test('passive exact show exposes a reply route fact for the assistant without granting saved-thread append', async () => {
+  const sender={},scope='a'.repeat(64),id=wire.show.thread_id;
+  const { replyRoute }=require('../renderer/next/assistant_thread_labels');
+  const record={...wire.show,append_protocol:'composite_v2',append_target:null};
+  let response=record;
+  const writes=[];
+  const client={_ws:{},_socketGeneration:1,async sendCommand(payload,prefix,options){
+    options.beforeSend();writes.push(payload.type);
+    return payload.type==='thread_ledger.thread.show'?response:{type:prefix+'.ok'};
+  }};
+  const rpc=createThreadRpc({client,authority:{isCurrent:(s,value)=>s===sender&&value===scope}});
+  const read=()=>rpc.show({sender},scope,id,'composite_v2','refresh');
+  const input={type:'thread_ledger.thread.append.v2',thread_id:id,request_id:'reply',input:'fixture'};
+  const passive=await read();
+  assert.equal(passive.append_protocol,undefined);
+  assert.equal(passive.append_target,null);
+  assert.deepEqual(replyRoute(passive,id),{kind:'record'},'the label can show a proven destination without a write grant');
+  await assert.rejects(rpc.append({sender},scope,input),/authority/);
+  await rpc.show({sender},scope,id,'composite_v2');
+  await rpc.append({sender},scope,input);
+  assert.equal(writes.filter(type=>type===input.type).length,1);
+  response={...record,state:'finished'};
+  assert.equal(replyRoute(await read(),id),null);
+  await assert.rejects(rpc.append({sender},scope,input),/authority/);
+  response=wire.show;
+  const legacy=await read();
+  assert.equal(legacy.append_target,null);
+  assert.deepEqual(replyRoute(legacy,id),{kind:'append',binding:wire.show.append_target});
+  await assert.rejects(rpc.append({sender},scope,wire.append_request),/authority/);
+});

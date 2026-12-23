@@ -1063,3 +1063,23 @@ for (const outcome of ['landed','not_landed'] as const) {
     assert.equal(c.getState().optimisticSends![id].status,outcome==='landed'?'acked':'failed');
   });
 }
+
+
+test('registered sends recheck the same registration for every recovery write', async t => {
+  const c = store(t), writes: Parameters<ChatSendBridge>[0][] = [];
+  let allowed = true, reads = 0, admitted = 0;
+  c.setSendBridge(async args => { writes.push(args); return { ok: true }; });
+  const registered = { verify: async () => { reads++; if (!allowed) throw new Error('The thread’s agent changed.'); }, onAdmitted: () => { admitted++; } };
+  const id = c.sendTurn(STREAM, 'one thread input', [], { registered });
+  await flush(); assert.equal(writes.length, 1); assert.equal(admitted, 1);
+  allowed = false;
+  c.applyFrame({ type: '__reconnect', generation: 0, next_generation: 1 });
+  await flush(); await flush();
+  assert.equal(reads, 2); assert.equal(writes.length, 1); assert.equal(admitted, 1);
+  assert.ok(c.getState().optimisticSends?.[id], 'refusal keeps the original input recoverable');
+  allowed = true;
+  assert.equal(c.retryOptimisticSend(id), true);
+  await flush(); await flush();
+  assert.equal(reads, 3); assert.equal(writes.length, 2);
+  assert.equal(writes[1].optimisticId, id);
+});

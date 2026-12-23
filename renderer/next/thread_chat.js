@@ -64,4 +64,28 @@ function createThreadChat({ namespace, store, cc }) {
   }
   return { start, resolve };
 }
-module.exports = { createThreadChat };
+// A native row keeps its original authorized registration across a retry or
+// connection change. Re-read through the scoped bridge immediately before a
+// write. A fresh socket may have the same account but a different epoch.
+function registeredSendGuard({ cc, namespace, threadId, streamId, generation }) {
+  const expected = { stream_id: streamId, generation };
+  const unavailable = () => new Error('Couldn’t verify the thread’s agent. Your draft is saved.');
+  const changed = () => new Error('The thread’s agent changed.');
+  const verify = async () => {
+    if (!namespace || !present(threadId) || !present(streamId) || !present(generation)) throw unavailable();
+    let scope, result, current;
+    try {
+      scope = await cc.threadScopeGet();
+      if (scope?.namespace !== namespace) throw unavailable();
+      result = await cc.threadShow(namespace, threadId, 'composite_v2', 'refresh');
+      current = await cc.threadScopeGet();
+    } catch (_) { throw unavailable(); }
+    if (current?.namespace !== namespace || current.connectionGeneration !== scope.connectionGeneration) throw unavailable();
+    const show = decodeThreadShow(result, threadId);
+    if (!show) throw unavailable();
+    if (show.state !== 'open' || show.canonical_thread_id !== threadId || show.merged_into !== null
+      || show.lead_qualifies !== true || !same(show.chat, expected) || !same(show.lead, expected)) throw changed();
+  };
+  return Object.assign(verify, { registration: { threadId, streamId, generation } });
+}
+module.exports = { createThreadChat, registeredSendGuard };

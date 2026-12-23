@@ -250,3 +250,17 @@ def test_assistant_publish_forwards_missing_place_outside_note_reason(monkeypatc
     assert captured["tags"] == ["none"]
     assert captured["none_reason"] == "No intake lane"
     assert "note_reason" not in captured
+
+
+def test_assistant_about_message_id_point_read(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(cli, "_assistant_call", lambda args, payload: captured.update(payload) or 0)
+    parser = cli.build_parser()
+    args = parser.parse_args(["assistant", "pending-replies", "--composite-stream-id", "fixture:assistant",
+                              "--about-message-id", "publication:fixture"])
+    assert args.func(args) == 0
+    assert captured == {"type": "assistant.pending-replies", "composite_stream_id": "fixture:assistant",
+                        "about_id": "publication:fixture"}
+    alias = parser.parse_args(["assistant", "pending-replies", "--composite-stream-id", "fixture:assistant",
+                               "--about-id", "publication:fixture"])
+    assert alias.func(alias) == 0 and captured["about_id"] == "publication:fixture"

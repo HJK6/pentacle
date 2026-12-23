@@ -15,7 +15,7 @@ const anyCase = (pattern: string) => pattern.replace(/[a-z]/g, (c) => `[${c}${c.
 
 // An ISO date and time, with `T` or a space between them, ending in a UTC
 // marker. An explicit offset after the marker (`UTC+5`, `UTC +5`) is not UTC.
-const ISO_UTC = new RegExp(`(?<![\\w.:/-])(?:(${anyCase(WEEKDAY)})\\.?,?\\s+)?(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d+)?)?(?:Z|\\+00:?00|\\s?UTC)(?![\\w:+-]|\\s[+-]\\d|\\.\\d)`, 'g');
+const ISO_UTC = new RegExp(`(?<![\\w.:/-])(?:(${anyCase(WEEKDAY)})\\.?,?\\s+)?(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d+)?)?(?:Z|\\+00:?00|\\s?UTC)(?![\\w+-]|:\\d|\\s[+-]\\d|\\.\\d)`, 'g');
 // A written date with a marked UTC clock: `Dec 15 at 02:00 UTC`, `Tue, 15 Dec 2026 02:00Z`,
 // or a range on that date, `Dec 15 02:00–03:00 UTC`. The date and clock are one instant, so the
 // whole phrase is rewritten. Numeric dates (`12/15`, `15-12-2026`) stay ambiguous and never match.
@@ -26,7 +26,7 @@ const RANGE_JOIN = '\\s*(?:–|—|-{1,2}|~|→)\\s*|\\s+(?:to|until|till|throug
 // not converted alone; one followed by any other number (`12:00Z – 79%`) is. Whether the text
 // before it makes the conversion unsafe is decided in `unsafeBefore`.
 const CLOCK_MARK = '(?:\\s?UTC|Z)';
-const CLOCK_UTC = new RegExp(`(?<![\\w.:-])(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?(?:${CLOCK_MARK}?(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?${CLOCK_MARK}(?![\\w:+-]|\\s[+-]\\d|\\.\\d)|${CLOCK_MARK}(?![\\w:+-]|\\s[+-]\\d|\\.\\d)(?!(?:${RANGE_JOIN})\\d{1,2}:\\d{2}))`, 'g');
+const CLOCK_UTC = new RegExp(`(?<![\\w.:-])(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?(?:${CLOCK_MARK}?(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::[0-5]\\d)?${CLOCK_MARK}(?![\\w+-]|:\\d|\\s[+-]\\d|\\.\\d)|${CLOCK_MARK}(?![\\w+-]|:\\d|\\s[+-]\\d|\\.\\d)(?!(?:${RANGE_JOIN})\\d{1,2}:\\d{2}))`, 'g');
 const DATE_PHRASE_UTC = new RegExp([
   `(?<![\\w.:/-])${WEEKDAY_PREFIX}`,
   `(?:(${MONTH})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH})\\.?)`,
@@ -34,8 +34,8 @@ const DATE_PHRASE_UTC = new RegExp([
   '(?:(?:\\s*,\\s*|\\s+)(?:at\\s+|@\\s*)?|\\s*@\\s*)',
   '(\\d{1,2}):(\\d{2})(?::(\\d{2}))?',
   // The first clock's own marker, unless an offset follows it (`UTC+5`, `UTC-05:00`).
-  '((?:\\s?UTC|Z)(?![\\w:+]|-\\d|\\s[+-]\\d|\\.\\d))?',
-  `(?:(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::(\\d{2}))?(?:\\s?UTC|Z)(?![\\w:+-]|\\s[+-]\\d|\\.\\d))?`,
+  '((?:\\s?UTC|Z)(?![\\w+]|:\\d|-\\d|\\s[+-]\\d|\\.\\d))?',
+  `(?:(${RANGE_JOIN})(\\d{1,2}):(\\d{2})(?::(\\d{2}))?(?:\\s?UTC|Z)(?![\\w+-]|:\\d|\\s[+-]\\d|\\.\\d))?`,
   // A range whose far end has no marker is not converted at all.
   `(?!(?:${RANGE_JOIN})\\d)`,
 ].join(''), 'gi');

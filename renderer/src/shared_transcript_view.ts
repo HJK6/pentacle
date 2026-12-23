@@ -64,6 +64,7 @@ export type TranscriptRenderOptions = {
   allowQueuedSendNow?: boolean;
   allowFailedDiscard?: boolean;
   resolvedQuestions?: readonly ResolvedQuestionRecord[];
+  assistantThreadLabels?: ReadonlyMap<string, AssistantThreadLabel>;
 };
 
 type LocalFileLinkContext = {
@@ -163,6 +164,40 @@ function escapeHtml(str: unknown): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+// These visual extras receive the already-authorized full-list projection.
+// Source keys are resolved by the shared Chat reader before a quote is offered.
+export type AssistantThreadLabel = { id: string; title: string; mark: string; hue: string; writable: boolean };
+export type AssistantThreadQuote = { text: string; sourceKey: string };
+const assistantLaneColors = new Map<string, string>(require('../../pentacle-chat-core/lane_hues.json').palette
+  .map((lane: { key: string; hex: string }) => [lane.key, lane.hex]));
+
+function assistantThreadColor(hue: string) {
+  return assistantLaneColors.get(hue) || 'var(--dim)';
+}
+
+function assistantThreadMark(label: AssistantThreadLabel) {
+  return `<svg class="assistant-thread-mark" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${escapeHtml(label.mark)}"/></svg>`;
+}
+
+function assistantThreadOpen(label: AssistantThreadLabel, text = '') {
+  return `<button type="button" class="assistant-thread-open" data-assistant-thread-open="${escapeHtml(label.id)}" aria-label="${escapeHtml('Open thread ' + label.title)}" title="${escapeHtml(label.title)}" style="--assistant-thread-lane:${assistantThreadColor(label.hue)}">${assistantThreadMark(label)}${text ? `<span>${escapeHtml(text)}</span>` : ''}</button>`;
+}
+
+export function renderAssistantInputLabels(labels: readonly AssistantThreadLabel[], multiple = labels.length > 1, key?: string): string {
+  if (!labels.length) return '';
+  return `<div class="assistant-thread-input-labels${multiple ? ' multiple' : ''}"${key ? ` data-chat-control-key="${escapeHtml(key)}"` : ''}>${labels.map(label => assistantThreadOpen(label, multiple ? '' : label.title)).join('')}</div>`;
+}
+
+export function renderAssistantThreadReply(label: AssistantThreadLabel, quote: AssistantThreadQuote | null, bodyHtml: string): string {
+  const hasQuote = !!quote?.text.trim() && !!quote.sourceKey;
+  const origin = hasQuote
+    ? `${assistantThreadOpen(label)}<button type="button" class="assistant-thread-quote" data-assistant-thread-source="${escapeHtml(quote.sourceKey)}" title="${escapeHtml(quote.text)}" aria-label="${escapeHtml('Show original message in ' + label.title)}">“${escapeHtml(quote.text)}”</button>`
+    : assistantThreadOpen(label, label.title);
+  const reply = label.writable
+    ? `<button type="button" class="assistant-thread-reply-action" data-assistant-thread-reply="${escapeHtml(label.id)}" aria-label="${escapeHtml('Reply in ' + label.title)}" title="${escapeHtml('Reply in ' + label.title)}"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3L2.5 6.5 6 10M2.5 6.5H9a4.5 4.5 0 0 1 4.5 4.5V13"/></svg></button>` : '';
+  return `<div class="assistant-thread-reply" style="--assistant-thread-lane:${assistantThreadColor(label.hue)}"><div class="assistant-thread-reply-header">${origin}${reply}</div><div class="assistant-thread-reply-body">${bodyHtml}</div></div>`;
 }
 
 function renderCopyButton(text: string, label: string, className = ''): string {
@@ -499,6 +534,62 @@ function groupMembers(el: HTMLElement): string[] {
   try { return JSON.parse(el.dataset.groupMembers || '[]'); } catch { return []; }
 }
 
+const renderedTranscriptMarkup = new WeakMap<Node, string>();
+
+function transcriptChildKey(node: Node): string | null {
+  if (node.nodeType !== 1) return null;
+  const row = node as HTMLElement;
+  if (row.dataset.transcriptKey) return row.dataset.transcriptKey;
+  if (row.dataset.chatControlKey) return 'control:' + row.dataset.chatControlKey;
+  if (row.classList.contains('slot-chat-v3-turn')) {
+    const first = row.querySelector<HTMLElement>('[data-transcript-key]')?.dataset.transcriptKey;
+    return first ? 'turn:' + first : null;
+  }
+  return null;
+}
+
+function uniqueTranscriptChildren(nodes: Node[]): Map<string, Node | null> {
+  const rows = new Map<string, Node | null>();
+  for (const child of nodes) {
+    const key = transcriptChildKey(child);
+    if (key) rows.set(key, rows.has(key) ? null : child);
+  }
+  return rows;
+}
+
+function reconcileTranscriptChildren(host: Node & ParentNode, next: Node & ParentNode): void {
+  const incoming = [...next.childNodes];
+  const previous = uniqueTranscriptChildren([...host.childNodes]);
+  const expected = uniqueTranscriptChildren(incoming);
+  let position = host.firstChild;
+  for (const child of incoming) {
+    const key = transcriptChildKey(child);
+    const markup = child.nodeType === 1 ? (child as Element).outerHTML : child.nodeValue || '';
+    const matched = key && expected.get(key) === child ? previous.get(key)
+      : !key && position && !transcriptChildKey(position) && renderedTranscriptMarkup.get(position) === markup ? position : null;
+    const current = matched?.nodeName === child.nodeName ? matched : null;
+    const row = current ?? child;
+    if (current && renderedTranscriptMarkup.get(current) !== markup) {
+      if (current.nodeType === 1 && (current as Element).classList.contains('slot-chat-v3-turn')) {
+        reconcileTranscriptChildren(current as Element, child as Element);
+      } else if (current.nodeType === 1 && child.nodeType === 1) {
+        const before = current as Element, after = child as Element;
+        for (const name of before.getAttributeNames()) if (!after.hasAttribute(name)) before.removeAttribute(name);
+        for (const { name, value } of after.attributes) before.setAttribute(name, value);
+        before.replaceChildren(...after.childNodes);
+      }
+    }
+    renderedTranscriptMarkup.set(row, markup);
+    if (row !== position) host.insertBefore(row, position);
+    position = row.nextSibling;
+  }
+  while (position) {
+    const following = position.nextSibling;
+    host.removeChild(position);
+    position = following;
+  }
+}
+
 // Keys survive same-stream HTML refreshes; a different stream has a separate namespace.
 // A group is a run of consecutive items, so it also stays open while it shares a
 // member with an open group, as items join at either end. A row opened on its own
@@ -508,7 +599,9 @@ export function replaceTranscriptHtml(container: HTMLElement, html: string): voi
   const open = new Set(opened.map(el => el.dataset.disclosureKey));
   const alone = new Set(opened.filter(el => !el.parentElement?.closest('details')).map(el => el.dataset.disclosureKey));
   const members = new Set(opened.flatMap(groupMembers));
-  container.innerHTML = html;
+  const template = container.ownerDocument.createElement('template');
+  template.innerHTML = html;
+  reconcileTranscriptChildren(container, template.content);
   for (const el of container.querySelectorAll<HTMLDetailsElement>('details[data-disclosure-key]')) {
     el.open = open.has(el.dataset.disclosureKey) || groupMembers(el).some(member => members.has(member));
   }
@@ -660,7 +753,7 @@ function renderTranscriptItemBodyHtml(
       options.pictureCards ? item.id : undefined);
   const blocks = display.presentation === 'assistant-card' ? display.blocks : [];
   const localFiles = webLocalFileContext(item, options);
-  return `<article class="slot-chat-row" data-copy-kind="message"><div class="slot-chat-assistant-card">
+  const answerHtml = `<div class="slot-chat-assistant-card">
     ${blocks.map((block, index) => {
       if (block.type === 'edit') {
         return `<article class="slot-chat-file-card" aria-label="File ${escapeHtml(block.action)} ${escapeHtml(block.title)}" style="--machine:${escapeHtml(chrome.accent)};--machine-surface:${escapeHtml(chrome.surface)};--machine-border:${escapeHtml(chrome.border)};"><b>${escapeHtml(block.action)} ${escapeHtml(block.title)}</b>${block.meta ? `<p>${escapeHtml(block.meta)}</p>` : ''}${block.body ? `<details class="slot-chat-file-body" data-disclosure-key="${disclosureKey(item, options, String(index))}"><summary aria-label="Show file body"><span>File details</span><pre>${escapeHtml(block.body.split('\n').slice(0, 6).join('\n'))}</pre></summary>${renderCodeBody(block.body)}</details>` : ''}</article>`;
@@ -670,7 +763,13 @@ function renderTranscriptItemBodyHtml(
       }
       return renderAssistantTextParts(block.parts, localFiles, item.timestamp);
     }).join('')}${assistantAttachments}
-  </div>${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}</article>`;
+  </div>`;
+  const origin = item.threadOrigin;
+  const label = origin?.direction === 'from' ? options.assistantThreadLabels?.get(origin.threadId) : undefined;
+  const parent = origin?.direction === 'from' ? origin.parent : undefined;
+  const quote = label && parent && parent.streamId === options.streamId && parent.messageId === item.replyToMessageId
+    ? { text: parent.preview, sourceKey: JSON.stringify([parent.streamId, parent.messageId, parent.daemonSeq, label.id, item.messageId, item.daemonSeq]) } : null;
+  return `<article class="slot-chat-row" data-copy-kind="message">${label ? renderAssistantThreadReply(label, quote, answerHtml) : answerHtml}${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}</article>`;
 }
 
 export function renderTranscriptItemHtml(
@@ -692,8 +791,15 @@ export function renderTranscriptItemHtml(
   }
   const response = item.assistantPublication?.responseState;
   const description = response === 'acknowledged' ? 'Acknowledgment' : response === 'final' ? 'Final reply' : undefined;
-  return html.replace(/^(<(?:article|div)\b[^>]*)(>)/, (_match, open, close) =>
-    `${open} data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}"${item.timestamp ? ` title="${escapeHtml(item.timestamp)}"` : ''}${description ? ` aria-description="${description}"` : ''}${close}`);
+  const rendered = html.replace(/^(<(?:article|div)\b[^>]*)(>)/, (_match, open, close) =>
+    `${open} data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}"${item.timestamp ? ` title="${escapeHtml(item.timestamp)}"` : ''}${description ? ` aria-description="${description}"` : ''}${item.threadRequestId ? ` data-thread-request-id="${escapeHtml(item.threadRequestId)}"` : ''}${close}`);
+  const origin = item.threadOrigin;
+  const labels = item.isUser && origin?.direction === 'for' && options.assistantThreadLabels
+    ? renderAssistantInputLabels(origin.threadIds.flatMap(id => {
+      const label = options.assistantThreadLabels?.get(id); return label ? [label] : [];
+    }), origin.threadIds.length > 1, JSON.stringify([options.streamId, item.id, 'assistant-labels'])) : '';
+  const note = item.threadSourceMissing ? 'Source unavailable' : item.threadPreview ? 'Preview' : '';
+  return rendered + labels + (note ? `<div class="threads-entry-label">${note}</div>` : '');
 }
 
 type DisplayedRow = { item: PentacleTranscriptItem; display: WebTranscriptDisplayBody };

@@ -147,3 +147,63 @@ for (const operation of ['append', 'status'] as const) {
     assert.equal(decode({ ...unknown, dispatch_id: null }), null);
   });
 }
+
+test('list status preview and attention are optional independent fields', () => {
+  const source = JSON.parse(readFileSync(new URL('./fixtures/thread-list-preview-v1.json', import.meta.url), 'utf8')).list;
+  const decoded = decodeThreadList(source);
+  assert.ok(decoded);
+  assert.deepEqual(decoded.threads.map(row => row.thread_id), source.threads.map((row: any) => row.thread_id));
+  assert.equal(decoded.threads[0].status_preview, 'The scroll fix is in review.');
+  assert.equal(decoded.threads[1].waiting, true);
+  assert.equal(decoded.threads[3].waiting, undefined);
+  assert.equal(decoded.threads[4].waiting, undefined);
+  assert.equal(decoded.threads[4].status_preview, undefined);
+  assert.equal(source.threads[4].waiting, 'true');
+});
+
+test('malformed or oversized preview alone is omitted and Unicode codepoint limits are exact', () => {
+  const row = fixture.list.threads[0];
+  const valid = '🎵'.repeat(159) + '…';
+  for (const status_preview of [null, false, 7, {}, [], '', '  ', 'a\nb', 'a\t b', 'a  b', 'a\u00a0b', '🎵'.repeat(161)]) {
+    const list = decodeThreadList({ ...fixture.list, threads: [{ ...row, status_preview }] });
+    assert.ok(list);
+    assert.equal(list.threads[0].status_preview, undefined);
+    assert.equal(list.threads[0].thread_id, row.thread_id);
+    assert.equal(list.threads[0].waiting, row.waiting);
+  }
+  assert.equal(decodeThreadList({ ...fixture.list, threads: [{ ...row, status_preview: valid }] })?.threads[0].status_preview, valid);
+});
+
+
+test('malformed optional visible time is omitted independently from the browse row', () => {
+  const row = { ...fixture.list.threads[0], waiting: true, status_preview: 'Proven progress' };
+  for (const last_visible_at of [17, false, {}, [], '', 'not a timestamp']) {
+    const list = decodeThreadList({ ...fixture.list, threads: [{ ...row, last_visible_at }, fixture.list.threads[1]] });
+    assert.ok(list);
+    assert.equal(list.threads.length, 2);
+    assert.equal(list.threads[0].thread_id, row.thread_id);
+    assert.equal(list.threads[0].last_visible_at, undefined);
+    assert.equal(list.threads[0].waiting, true);
+    assert.equal(list.threads[0].status_preview, 'Proven progress');
+  }
+  for (const last_visible_at of [null, '2026-12-20T03:00:06Z']) {
+    assert.equal(decodeThreadList({ ...fixture.list, threads: [{ ...row, last_visible_at }] })?.threads[0].last_visible_at, last_visible_at);
+  }
+});
+
+test('invalid optional publication request IDs do not remove a page or give it an input identity', () => {
+  const { entries, next_key } = fixture.timeline;
+  for (const request_id of [null, '', '  ', 0, false, [], {}]) {
+    const publication = Object.freeze({ ...entries[0], subject_kind: 'publication', entry_kind: 'publication', request_id });
+    const wire = { ...fixture.timeline, entries: [publication, ...entries.slice(1)] };
+    const page = decodeThreadTimeline(wire);
+    assert.ok(page);
+    assert.equal('request_id' in page.entries[0], false);
+    assert.deepEqual(page.entries[0], (({request_id, ...row}) => row)(publication));
+    assert.equal(page.entries[1], entries[1]);
+    assert.equal(page.next_key, next_key);
+    assert.equal(decodeThreadTimeline({ ...wire, next_key: null }), null);
+    assert.equal(decodeThreadTimeline({ ...wire, entries: [{ ...publication, subject_id: '' }, ...entries.slice(1)] }), null);
+  }
+  assert.equal(decodeThreadTimeline(fixture.timeline), fixture.timeline);
+});

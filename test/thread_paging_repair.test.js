@@ -3,7 +3,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const { createFixtureReadAdapter } = require('../renderer/next/thread_read_session');
-const { mountThreads } = require('../renderer/next/threads');
+const { mountThreads: rawMountThreads } = require('../renderer/next/threads');
+const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
+function mountThreads(host, options) { installSharedChatView(host.ownerDocument.defaultView); return rawMountThreads(host, options); }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const key = r => [r.happened_at, r.subject_id, r.subject_kind, r.subject_stream];
 const row = n => ({ subject_kind: 'direct_reply', subject_stream: 'fixture:lead', subject_id: String(n).padStart(4, '0'),
@@ -48,7 +50,7 @@ test('mounted history retains an up-thread position on append and prepends, and 
   const f = setup(t); await f.session.loadList(); f.root.querySelector('[aria-label="Open A"]').click(); await flush();
   const h = f.root.querySelector('.threads-history');
   Object.defineProperty(h, 'clientHeight', { configurable: true, value: 100 });
-  Object.defineProperty(h, 'scrollHeight', { configurable: true, get: () => h.querySelectorAll('.threads-entry').length * 10 });
+  Object.defineProperty(h, 'scrollHeight', { configurable: true, get: () => h.querySelectorAll('[data-transcript-key]').length * 10 });
   h.scrollTop = 40; f.setLatest(71); await f.session.refreshLatest();
   assert.equal(h.scrollTop, 40, 'append must not shift a reader away from the same content');
   f.root.querySelector('.threads-older').click(); await flush();
@@ -119,28 +121,20 @@ test('a superseded refresh cannot restore an obsolete projection over newer hist
 test('keyed mounted transcript keeps the visible row through a simultaneous prepend and append', t => {
   const dom = new JSDOM('<div id="root"></div>'); t.after(() => dom.window.close());
   const root = dom.window.document.querySelector('#root');
-  const make = n => ({ identity: ['reply', 'stream', String(n)], text: String(n) });
+  const make = n => ({ identity: ['reply', 'stream', String(n)], kind: 'reply', text: String(n) });
   const data = list => [{ id: 'a', title: 'A', history: list.map(make) }];
-  const view = mountThreads(root, { renderHistory(host, entries) {
-    host.replaceChildren(...entries.map(entry => {
-      const node = dom.window.document.createElement('div');
-      node.setAttribute('data-transcript-key', JSON.stringify(['fixture', JSON.stringify(entry.identity)]));
-      node.textContent = entry.text;
-      node.getBoundingClientRect = () => {
-        const h = root.querySelector('.threads-history');
-        const index = [...host.children].indexOf(node);
-        const top = index * 20 - h.scrollTop;
-        return { top, bottom: top + 20 };
-      };
-      return node;
-    }));
-  } });
+  const view = mountThreads(root);
   t.after(() => view.destroy()); view.update(data([1, 2, 3, 4, 5, 6, 7, 8]));
   root.querySelector('[aria-label="Open A"]').click();
   const h = root.querySelector('.threads-history');
   Object.defineProperty(h, 'clientHeight', { value: 60 });
-  Object.defineProperty(h, 'scrollHeight', { get: () => h.querySelector('.thread-inner').children.length * 20 });
+  Object.defineProperty(h, 'scrollHeight', { get: () => h.querySelectorAll('[data-transcript-key]').length * 20 });
   h.getBoundingClientRect = () => ({ top: 0, bottom: 60 });
+  dom.window.HTMLElement.prototype.getBoundingClientRect = function () {
+    const index = [...h.querySelectorAll('[data-transcript-key]')].indexOf(this);
+    const top = index * 20 - h.scrollTop;
+    return { top, bottom: top + 20 };
+  };
   h.scrollTop = 40;
   view.update(data([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
   assert.equal(h.scrollTop, 60);

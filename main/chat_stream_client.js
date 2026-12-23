@@ -38,6 +38,17 @@ const HISTORY_REQUEST_MAX_EVENTS = 64;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const { nullLimits, validatedLimits, limitsHealthFromFrame } = require('./limits_contract');
 
+// Origin facts are private to an exact authorized history RPC. Ordinary
+// frames and the shared host cache keep the underlying chat event only.
+function stripSharedThreadFacts(event) {
+  const raw = event?.raw;
+  if (!raw || (!Object.hasOwn(raw, 'thread_origin') && !(raw.assistant_composite === true && Object.hasOwn(raw, 'thread')))) return event;
+  const safe = { ...raw };
+  delete safe.thread_origin;
+  if (safe.assistant_composite === true) delete safe.thread;
+  return { ...event, raw: safe };
+}
+
 function operatorAuthError(code) {
   const error = new Error(code);
   error.code = code;
@@ -1042,12 +1053,13 @@ try {
     });
   }
 
-  async requestStreamEventsRaw({ streamId, generation, limit, beforeDaemonSeq, chunkLimit } = {}) {
+  async requestStreamEventsRaw({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins } = {}) {
     const stream_id = String(streamId || '');
     if (!stream_id) {
       return { ok: false, error: 'streamId is required' };
     }
     const payload = { type: 'request_stream_events', stream_id };
+    if (includeThreadOrigins === true && !generation && this._primaryHistoryStream() === stream_id) payload.include_thread_origins = true;
     // A closed lane chat is served only for the exact visible-chat generation.
     if (generation) payload.generation = String(generation);
     const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
@@ -1057,19 +1069,46 @@ try {
     return this.sendCommand(payload, 'request_stream_events', { rawResponse: true });
   }
 
-  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit } = {}) {
+  _primaryHistoryStream() {
+    const composites = this._sessions.filter(session => session?.session_kind === 'assistant_composite'
+      && session.visibility !== 'hidden' && session.closed_at == null && session.status !== 'closed');
+    return composites.length === 1 ? composites[0].stream_id : null;
+  }
+
+  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins } = {}) {
     const stream_id = String(streamId || '');
     const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
+    const origins = includeThreadOrigins === true && !generation && this._primaryHistoryStream() === stream_id;
+    const socketGeneration = this._socketGeneration;
+    const originSessionGeneration = this._sessions.find(session => session.stream_id === stream_id)?.session_generation;
     try {
-      const reply = await this.requestStreamEventsRaw({ streamId, generation, limit, beforeDaemonSeq, chunkLimit });
+      const reply = await this.requestStreamEventsRaw({ streamId, generation, limit, beforeDaemonSeq, chunkLimit, includeThreadOrigins: origins });
       if (reply?.ok === false) return reply;
-      const events = Array.isArray(reply?.events) ? reply.events : [];
-      const merged = this._mergeStreamEvents(events);
-      if (events.length > 0) {
-        this._forwardFrame({ type: 'stream_events', stream_id, events });
+      const received = Array.isArray(reply?.events) ? reply.events : [];
+      // Origins are an opt-in read-time association. Only the requesting
+      // renderer receives them; never keep or broadcast them with ordinary history.
+      const events = received.map(stripSharedThreadFacts);
+      const complete = reply?.complete === true && Array.isArray(reply.events);
+      let originEvents;
+      if (origins && complete && socketGeneration === this._socketGeneration && this._primaryHistoryStream() === stream_id
+        && reply.stream_id === stream_id
+        && this._sessions.find(session => session.stream_id === stream_id)?.session_generation === originSessionGeneration
+        && (!originSessionGeneration || reply.session_generation === originSessionGeneration)
+        && received.every(event => event?.stream_id === stream_id && Number.isSafeInteger(event.daemon_seq))
+        && new Set(received.map(event => event.daemon_seq)).size === received.length) {
+        originEvents = received.map(event => ({
+          stream_id: event.stream_id, daemon_seq: event.daemon_seq, message_id: event.message_id, kind: event.kind,
+          client_origin: event.client_origin, reply_to_message_id: event.reply_to_message_id, reply_to_message_ids: event.reply_to_message_ids,
+          raw: { assistant_composite: event.raw?.assistant_composite, reply_to_message_ids: event.raw?.reply_to_message_ids,
+            ...(Object.hasOwn(event.raw || {}, 'thread_origin') && { thread_origin: event.raw.thread_origin }) },
+        }));
       }
+      const merged = this._mergeStreamEvents(events);
+      if (events.length > 0) this._forwardFrame({ type: 'stream_events', stream_id, events });
       const exhausted = events.length < effectiveLimit;
-      return { ok: true, stream_id, count: merged, received: events.length, complete: reply?.complete === true && Array.isArray(reply.events), exhausted, nextBeforeDaemonSeq: events.length ? Math.min(...events.map((event) => Number(event?.daemon_seq)).filter(Number.isFinite)) : null };
+      return { ok: true, stream_id, count: merged, received: events.length, complete, exhausted,
+        nextBeforeDaemonSeq: events.length ? Math.min(...events.map(event => Number(event?.daemon_seq)).filter(Number.isFinite)) : null,
+        ...(originEvents && { originEvents }) };
     } catch (err) {
       return { ok: false, error: err?.error || err?.message || String(err) };
     }
@@ -1573,14 +1612,19 @@ try {
   }
 
   _push(event) {
-    this._events.push(event);
+    this._events.push(stripSharedThreadFacts(event));
     if (this._events.length > this._recentLimit) {
       this._events.splice(0, this._events.length - this._recentLimit);
     }
   }
 
   _forwardFrame(msg) {
-    if (this._emitFrame) this._emitFrame({ ...msg, state_version: this._stateVersion });
+    if (!this._emitFrame) return;
+    const frame = { ...msg, state_version: this._stateVersion };
+    if (frame.type === 'chat.event') frame.event = stripSharedThreadFacts(frame.event);
+    if (Array.isArray(frame.events)) frame.events = frame.events.map(stripSharedThreadFacts);
+    delete frame.originEvents;
+    this._emitFrame(frame);
   }
 
   // User sends are a focused interaction. If a socket has silently missed its
@@ -1734,8 +1778,9 @@ try {
           events: Array.isArray(msg.events) ? msg.events.length : 0,
           sessions: Array.isArray(msg.sessions) ? msg.sessions.length : 0,
         });
-        this._events = Array.isArray(msg.events) ? msg.events.slice(-this._recentLimit) : [];
-        this._drafts = msg.drafts || {};
+        this._events = Array.isArray(msg.events) ? msg.events.slice(-this._recentLimit).map(stripSharedThreadFacts) : [];
+        this._drafts = Object.fromEntries(Object.entries(msg.drafts || {}).map(([streamId, event]) =>
+          [streamId, stripSharedThreadFacts(event)]));
         this._sessions = Array.isArray(msg.sessions) ? msg.sessions : [];
         this._capabilities = msg.capabilities && typeof msg.capabilities === 'object' ? { ...msg.capabilities } : {};
         this._hostedDashboardPolicy = msg.hostedDashboardPolicy || null;
@@ -1757,6 +1802,7 @@ try {
           connected: true,
           hostedDashboardPolicy: this._hostedDashboardPolicy,
           events: this._events,
+          drafts: this._drafts,
           schedules: this._schedules,
           recurring: this._recurring,
         });
@@ -1770,8 +1816,8 @@ try {
           this._limitsHealth = health.value;
         }
       } else if (msg.type === 'session.inventory' && Array.isArray(msg.sessions)) {
-        this._forwardFrame(msg);
         this._sessions = msg.sessions;
+        this._forwardFrame(msg);
       } else if (msg.type === 'work_lanes.inventory' && Array.isArray(msg.lanes)) {
         this._workLanes = msg;
         this._forwardFrame(msg);
@@ -1790,7 +1836,7 @@ try {
       } else if (msg.type === 'chat.event' && msg.event) {
         this._forwardFrame(msg);
         if (msg.event.kind === 'DRAFT' && msg.event.stream_id) {
-          this._drafts[msg.event.stream_id] = msg.event;
+          this._drafts[msg.event.stream_id] = stripSharedThreadFacts(msg.event);
         }
         this._push(msg.event);
       } else {

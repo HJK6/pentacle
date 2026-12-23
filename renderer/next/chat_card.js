@@ -1,13 +1,14 @@
 'use strict';
 
 const { mountChatFrame, setChatFullScreen } = require('./chat_frame');
+const { chatFor, threadMarkSvg } = require('./chat');
 const { mountComposer } = require('./composer');
 const { mountNewChatForm } = require('./new_chat');
 const { statusRollup, nextMode } = require('./status_card');
 const { createTerminalView, disposeTerminalView } = require('../terminal_view');
 const { createTerminalPaste } = require('../terminal_paste');
 const { mountWorkingRow, modelAndEffort } = require('./chat_status');
-const { mountThreadSummary } = require('./thread_summary_view');
+const { mountThreadStatus } = require('./thread_summary_view');
 const { setLaneHue } = require('./thread_filing');
 let machineSigil;
 try { ({ machineSigil } = require('./machine_sigil.ts')); } catch (_) { /* jsdom can provide the already bundled component */ }
@@ -66,8 +67,9 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
 
   let selected = null, admitted = null, mode = 'thread', composer = null;
   let summaryModel = {}, summaryActions = {};
-  const summaryView = mountThreadSummary(card, { body, composer: composerMount,
-    onTab: (...args) => { if (args[0] === 'thread') render(); summaryActions.onTab?.(...args); }, onMore: (...args) => summaryActions.onMore?.(...args),
+  const summaryView = mountThreadStatus(card, { head, body,
+    onOpen: (...args) => summaryActions.onOpen?.(...args), onFilter: (...args) => summaryActions.onFilter?.(...args),
+    onRetry: (...args) => summaryActions.onRetry?.(...args), onMore: (...args) => summaryActions.onMore?.(...args),
     onBack: () => summaryActions.onBack?.(), onOlder: () => summaryActions.onOlder?.(), onSource: (...args) => summaryActions.onSource?.(...args),
     onQuestion: (...args) => summaryActions.onQuestion?.(...args), onDesign: (...args) => summaryActions.onDesign?.(...args) });
   summaryView.setEnabled(false);
@@ -164,7 +166,8 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
       machine.title = 'Thread';
       machine.setAttribute('role', 'img');
       machine.setAttribute('aria-label', 'Thread');
-      machine.innerHTML = icons.threads;
+      const mark = threadMarkSvg(machine.ownerDocument, summaryModel.mark);
+      if (mark) machine.replaceChildren(mark); else machine.innerHTML = icons.threads;
     } else if (!machine.hidden) {
       const label = hostPresentation.hostLabel(config, host); machine.title = label; machine.setAttribute('role', 'img'); machine.setAttribute('aria-label', label);
       const sigil = (machineSigil || env.PentacleCosmic?.machineSigil)?.(hostPresentation.hostSigil(config, host, roster), {size: 22, color: 'currentColor'});
@@ -182,7 +185,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
         renameButton.disabled = deleteButton.disabled = isPending(s.stream_id);
       }
       const place = !card.hidden && mode === 'thread' ? restoredScroll : null;
-      if (!thread?.id || summaryView.tab === 'thread') { if (paintTranscript(inner, s.stream_id, place)) restoredScroll = null; }
+      if (paintTranscript(inner, s.stream_id, place)) restoredScroll = null;
       if (mode === 'status') renderStatus(s);
     } else if (mode !== 'new' && !asking) {
       // A chat whose row is gone offers nothing the list would refuse.
@@ -264,8 +267,8 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     renameButton.hidden = deleteButton.hidden = !edit;
     statusButton.hidden = form || !!thread?.id || !session()?.status_card;
     summaryView.setEnabled(!!thread?.id && mode === 'thread');
-    body.hidden = mode !== 'thread' || (!!thread?.id && summaryView.tab !== 'thread');
-    composerMount.hidden = mode === 'terminal' || form || (!!thread?.id && summaryView.tab !== 'thread');
+    body.hidden = mode !== 'thread';
+    composerMount.hidden = mode === 'terminal' || form;
     terminalMount.hidden = mode !== 'terminal';
     statusMount.hidden = mode !== 'status';
     newChatMount.hidden = !form;
@@ -327,7 +330,8 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     if (id === selected && thread === context) return;
     summaryView.setEnabled(false); summaryModel = context?.summaryModel || {}; summaryActions = context?.summaryActions || {}; summaryView.update(summaryModel);
     thread = context;
-    setLaneHue(body, null, true);
+    machine.removeAttribute('data-hue');
+    machine.style.removeProperty('--thread-lane-color');
     ++selection;
     resetCopy();
     if (editing) { const edit = editing; editing = null; edit.input.remove(); title.hidden = false; }
@@ -344,7 +348,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     title.hidden = !id || id === NEW_CHAT;
     model.hidden = true;
     showWorking(false, '');
-    inner.replaceChildren();
+    chatFor(inner).clear();
     delete inner.dataset.rendered;
     delete inner.dataset.linkVersion;
     inner.dataset.streamId = '';
@@ -393,7 +397,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   });
 
   return { element: card, transcript: inner, title, render, setStream, setVisible, showWorking, session, saveHistory,
-    setFilingHue(hue) { setLaneHue(body, thread && selected !== NEW_CHAT ? hue : null, true); setLaneHue(summaryView.panel, thread && selected !== NEW_CHAT ? hue : null, true); },
+    setThreadMarkHue(hue) { if (thread && selected !== NEW_CHAT) setLaneHue(machine, hue); },
     updateThreadSummary(model, actions) { if (!thread?.id) return; summaryModel = model; summaryActions = actions; summaryView.update(model); render(); },
     get summaryView() { return summaryView; },
     // The working row is on screen only in a visible card whose composer shows.

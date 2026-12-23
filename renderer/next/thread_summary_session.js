@@ -9,6 +9,7 @@ function createThreadSummarySession({ request, nextId, onChange, isCurrent }) {
   let pages = feeds();
   const snapshot = () => ({ current, freshness, error: pages.events.error, decisionsError: pages.decisions.error, events: pages.events.rows, decisions: pages.decisions.rows,
     moreEvents: pages.events.loaded && pages.events.cursor !== null, moreDecisions: pages.decisions.loaded && pages.decisions.cursor !== null,
+    eventsLoaded: pages.events.loaded, decisionsLoaded: pages.decisions.loaded,
     loading: !!pages.events.pending, loadingDecisions: !!pages.decisions.pending });
   function clear(id = null) {
     epoch++; threadId = id; current = freshness = null; currentOrder = requestOrder; pages = feeds(); onChange(snapshot());

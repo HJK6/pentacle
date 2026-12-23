@@ -1,0 +1,106 @@
+{
+  "list": {
+    "type": "thread_ledger.thread.list.ok",
+    "view": "open_attention",
+    "threads": [
+      {
+        "thread_id": "activity-a",
+        "canonical_thread_id": "activity-a",
+        "merged_into": null,
+        "title": "Recent update",
+        "state": "open",
+        "filing": {
+          "home_lane": "lane-a",
+          "color_key": "cyan",
+          "sequence": 1
+        },
+        "waiting": false,
+        "last_visible_at": "2026-12-23T05:30:00Z",
+        "status_preview": "The scroll fix is in review."
+      },
+      {
+        "thread_id": "waiting-b",
+        "canonical_thread_id": "waiting-b",
+        "merged_into": null,
+        "title": "Festival plan",
+        "state": "open",
+        "filing": {
+          "home_lane": "lane-b",
+          "color_key": "rose",
+          "sequence": 1
+        },
+        "waiting": true,
+        "last_visible_at": "2026-12-23T05:10:00Z",
+        "status_preview": "Two dates are available. Pick one."
+      },
+      {
+        "thread_id": "waiting-a",
+        "canonical_thread_id": "waiting-a",
+        "merged_into": null,
+        "title": "Music composer",
+        "state": "open",
+        "filing": {
+          "home_lane": "lane-a",
+          "color_key": "cyan",
+          "sequence": 1
+        },
+        "waiting": true,
+        "last_visible_at": "2026-12-23T05:35:00Z",
+        "status_preview": "Review the Beat and Melody editor."
+      },
+      {
+        "thread_id": "unknown-none",
+        "canonical_thread_id": "unknown-none",
+        "merged_into": null,
+        "title": "Garden plan",
+        "state": "open",
+        "filing": {
+          "home_lane": null,
+          "color_key": "gray",
+          "sequence": 1
+        }
+      },
+      {
+        "thread_id": "unknown-filing",
+        "canonical_thread_id": "unknown-filing",
+        "merged_into": null,
+        "title": "Unassigned fact",
+        "state": "open",
+        "waiting": "true",
+        "last_visible_at": "2026-12-23T05:30:00Z",
+        "status_preview": {
+          "text": "untrusted"
+        }
+      },
+      {
+        "thread_id": "activity-b",
+        "canonical_thread_id": "activity-b",
+        "merged_into": null,
+        "title": "Packing list",
+        "state": "open",
+        "filing": {
+          "home_lane": "lane-b",
+          "color_key": "rose",
+          "sequence": 1
+        },
+        "waiting": false,
+        "last_visible_at": "2026-12-23T05:30:00Z",
+        "status_preview": "Boots and goggles are checked off."
+      }
+    ]
+  },
+  "inventory": {
+    "lanes": [
+      {
+        "lane_id": "lane-a",
+        "title": "Twin lane",
+        "hue": "cyan"
+      },
+      {
+        "lane_id": "lane-b",
+        "title": "Twin lane",
+        "hue": "rose"
+      }
+    ]
+  }
+}

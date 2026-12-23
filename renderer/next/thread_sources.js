@@ -1,7 +1,7 @@
 'use strict';
-const { threadChatEntryKey } = require('./thread_history');
 
 function ledgerSourceId(entries, source) {
+  const { threadChatEntryKey } = require('./chat');
   const matches = entries.filter(row => row.happenedAt === source.happened_at && row.subjectKind === source.subject_kind
     && row.subjectStream === source.subject_stream && row.subjectId === source.subject_id && !row.sourceMissing);
   if (matches.length !== 1) return null;
@@ -12,6 +12,8 @@ function nativeSourceId(items, stream, source) {
   if (source.subject_stream !== stream) return null;
   const matches = items.filter(item => {
     if (source.subject_kind === 'direct_message') return item.isUser && item.threadSourceRequestId === source.subject_id;
+    if (source.subject_kind === 'operator_message') return item.isUser && Number.isSafeInteger(item.daemonSeq) && item.messageId === source.subject_id;
+    if (source.subject_kind === 'publication') return !item.isUser && item.kind === 'ASSIST_TEXT' && item.messageId === `publication:${source.subject_id}`;
     if (source.subject_kind === 'direct_reply') return !item.isUser && item.kind === 'ASSIST_TEXT' && Number.isSafeInteger(item.daemonSeq)
       && String(item.daemonSeq) === source.subject_id;
     return false;

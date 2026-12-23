@@ -1,4 +1,5 @@
 'use strict';
+const { openLinkedChat, openChatList } = require('./next_linked_chat');
 
 const path = require('node:path');
 const fs = require('node:fs');
@@ -18,11 +19,10 @@ const mouse = (s,type,x,y,held=false) => s.send('Input.dispatchMouseEvent',{type
 async function enter(ctx,width=1440) {
   await ctx.session.send('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
   await ctx.session.send('Page.navigate',{url:new URL('/', ctx.url).href});
-  await wait(ctx,`!!${q('.chats-button')} && window.PentacleChatStore.getState().sessions.some(s=>s.stream_id==='local:web-gate-1')`,'web fixture inventory');
+  await wait(ctx,`!!${q('.rail [aria-label=Threads]')} && window.PentacleChatStore.getState().sessions.some(s=>s.stream_id==='local:web-gate-1')`,'web fixture inventory');
 }
 async function openChat(ctx) {
-  await ctx.session.click('.chats-button');
-  await ctx.session.click('.popover [data-stream-id="local:web-gate-1"]');
+  await openLinkedChat(ctx.session, 'local:web-gate-1');
   await wait(ctx,`${q(B + ' .thread-inner')}?.dataset.streamId==='local:web-gate-1'`,'live fixture chat card');
 }
 async function setInput(s,selector,value) { if (!await s.type(selector,value)) throw new Error('missing '+selector); }
@@ -342,7 +342,7 @@ async function scrollbars(ctx) {
       const calm=await sample(ctx,'next-scroll-'+theme+'-calm',long,14,23);
       requireProof(ctx,theme+' thumb returns to rest after inactivity',delta(calm.color,rest.color)<=2,{calm,rest});
 
-      await s.click('.chats-button');
+      await openChatList(s);
       const box=await setupScroll(s,list,true);
       requireProof(ctx,theme+' overflowing chat list has visible 10px native scrollbar',box.width==='auto' && box.overflow && box.diff===10,box);
       await sleep(1220);
@@ -350,7 +350,7 @@ async function scrollbars(ctx) {
       await mouse(s,'mouseMoved',listRest.x,listRest.y); await frame(s);
       const listHot=await sample(ctx,'next-scroll-'+theme+'-list-hot',box,10,23,6);
       requireProof(ctx,theme+' list thumb paints 4 px at rest and 6 px hot',listRest.width===4 && listHot.width===6,{listRest,listHot});
-      await s.click('.chats-button');
+      await openChatList(s);
     }
   });
 }

@@ -305,3 +305,45 @@ test('a pending automatic page cannot continue after the reader switches chats',
   const pending=history.loadOlderPage('a'); await flush(); history.focus([]); release(); await pending;
   assert.equal(calls.length,2); assert.deepEqual(expanded,[]); assert.equal(history.loadingOlder('a'),false);
 });
+
+test('Assistant reads opt in only on the unique primary and replace loaded evidence after a complete refresh', async () => {
+  const stream = 'assistant:assistant', primary = { stream_id: stream, session_generation: 'exact' };
+  const calls = [], updates = [], requests = [];
+  let retained = [];
+  const history = createChatHistory({
+    cc: { requestStreamEvents(args) { calls.push(args); return new Promise(resolve => requests.push(resolve)); } },
+    store: {
+      getState: () => ({eventBucketsByStream: {[stream]: { events: retained }}}),
+      selectSessionDetail: () => ({ transcriptItems: [{id:'held'}] }),
+      replaceThreadOrigins: (id, page) => updates.push([id, page]),
+    },
+    primary: () => primary, onChange() {}, logger: { warn() {} },
+  });
+  history.setConnected(true);
+  history.focus([stream, 'fixture:agent']);
+  assert.deepEqual(calls, [
+    { streamId: stream, limit: 64, includeThreadOrigins: true },
+    { streamId: 'fixture:agent', limit: 64 },
+  ]);
+  const evidence = [{ daemon_seq: 100 }];
+  requests[0]({ ok: true, complete: true, stream_id: stream, received: 64, nextBeforeDaemonSeq: 37, originEvents: evidence });
+  requests[1]({ ok: true, complete: true, received: 0 });
+  await flush();
+  assert.deepEqual(updates, [[stream, evidence]]);
+  retained = Array.from({length:100}, (_, index) => ({daemon_seq:index + 1}));
+  history.invalidateOrigins(stream);
+  assert.deepEqual(updates.at(-1), [stream,null]);
+  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, includeThreadOrigins:true});
+  requests[2]({ ok:true, complete:true, stream_id:stream, nextBeforeDaemonSeq:37, originEvents:evidence });
+  await flush();
+  assert.deepEqual(calls.at(-1), {streamId:stream, limit:64, beforeDaemonSeq:37, includeThreadOrigins:true});
+  const older = [{daemon_seq:1}];
+  requests[3]({ ok:true, complete:true, stream_id:stream, exhausted:true, originEvents:older });
+  await flush();
+  assert.deepEqual(updates.at(-1), [stream, [...evidence, ...older]]);
+  history.invalidateOrigins(stream);
+  history.setConnected(false);
+  requests[4]({ ok:true, complete:true, stream_id:stream, exhausted:true, originEvents:evidence });
+  await flush();
+  assert.deepEqual(updates.at(-1), [stream,null], 'late response after loss must not restore metadata');
+});

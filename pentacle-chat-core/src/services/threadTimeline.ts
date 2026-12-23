@@ -18,6 +18,7 @@ export interface ThreadOverview {
   readonly filing?: ThreadFiling;
   readonly last_visible_at?: string | null;
   readonly waiting?: boolean;
+  readonly status_preview?: string;
   readonly [key: string]: unknown;
 }
 export interface ThreadShow extends ThreadOverview {
@@ -83,16 +84,41 @@ const validOverview = (value: unknown): value is ThreadOverview => record(value)
   && (value.last_visible_at === undefined || nullableString(value.last_visible_at))
   && (value.waiting === undefined || typeof value.waiting === 'boolean');
 
-/** Keep the server's projected order, identifiers and audience-redacted fields. */
+/** The service emits only a normalized, single-line, bounded progress fact. */
+function validStatusPreview(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 320
+    && [...value].length <= 160 && !/[\p{Cc}\p{Cs}]/u.test(value)
+    && value === value.replace(/[\p{White_Space}\u001c-\u001f]+/gu, ' ').trim();
+}
+
+function validListTime(value: unknown): value is string | null {
+  return value === null || (typeof value === 'string' && Number.isFinite(Date.parse(value)));
+}
+
+/** Keep projected order and identifiers; malformed optional facts are unknown. */
 export function decodeThreadList(value: unknown): ThreadList | null {
-  if (!record(value) || value.type !== 'thread_ledger.thread.list.ok' || !Array.isArray(value.threads)
-    || !value.threads.every(validOverview)) return null;
-  return value as unknown as ThreadList;
+  if (!record(value) || value.type !== 'thread_ledger.thread.list.ok' || !Array.isArray(value.threads)) return null;
+  const threads: ThreadOverview[] = [];
+  for (const raw of value.threads) {
+    if (!record(raw)) return null;
+    const { waiting, status_preview, last_visible_at, ...fields } = raw;
+    const row = (waiting === undefined || typeof waiting === 'boolean')
+      && (status_preview === undefined || validStatusPreview(status_preview))
+      && (last_visible_at === undefined || validListTime(last_visible_at)) ? raw : {
+        ...fields,
+        ...(typeof waiting === 'boolean' ? { waiting } : {}),
+        ...(validStatusPreview(status_preview) ? { status_preview } : {}),
+        ...(validListTime(last_visible_at) ? { last_visible_at } : {}),
+      };
+    if (!validOverview(row)) return null;
+    threads.push(row);
+  }
+  return { ...value, type: 'thread_ledger.thread.list.ok', threads };
 }
 
 /** Waiting first, then visible activity; unknown activity stays unknown. */
-export function orderThreadsByRecent(threads: readonly ThreadOverview[]): ThreadOverview[] {
-  const stamp = (thread: ThreadOverview) => {
+export function orderThreadsByRecent<T extends Pick<ThreadOverview, 'thread_id' | 'last_visible_at' | 'waiting'>>(threads: readonly T[]): T[] {
+  const stamp = (thread: T) => {
     const parsed = typeof thread.last_visible_at === 'string' ? Date.parse(thread.last_visible_at) : NaN;
     return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
   };
@@ -130,15 +156,23 @@ export function decodeThreadTimeline(value: unknown): ThreadTimelinePage | null 
     || (value.paused !== undefined && typeof value.paused !== 'boolean')
     || (value.reached !== undefined && !record(value.reached))
     || (value.text !== undefined && typeof value.text !== 'string')) return null;
-  for (const row of value.entries) {
+  let entries: Record<string, unknown>[] | undefined;
+  for (let index = 0; index < value.entries.length; index++) {
+    const row = value.entries[index];
     if (!record(row) || !nonempty(row.subject_kind) || typeof row.subject_stream !== 'string'
       || !nonempty(row.subject_id) || !nonempty(row.entry_kind) || !nonempty(row.happened_at)
       || typeof row.author !== 'string' || typeof row.opening_words !== 'string' || typeof row.detail !== 'string'
       || typeof row.source_missing !== 'boolean' || !record(row.pointer)
       || (row.full_text !== undefined && typeof row.full_text !== 'boolean')
       || (row.text !== undefined && typeof row.text !== 'string')
-      || (row.full_text === true && typeof row.text !== 'string')
-      || (row.request_id !== undefined && !nonempty(row.request_id))) return null;
+      || (row.full_text === true && typeof row.text !== 'string')) return null;
+    // Publications may have no originating send. A malformed optional ID
+    // cannot correlate a receipt, but it does not invalidate the history.
+    if ('request_id' in row && (!nonempty(row.request_id) || !row.request_id.trim())) {
+      entries ??= [...value.entries];
+      const { request_id, ...entry } = row;
+      entries[index] = entry;
+    }
   }
   if (!value.entries.length) return value.next_key === null ? value as unknown as ThreadTimelinePage : null;
   const last = value.entries[value.entries.length - 1] as Record<string, unknown>;
@@ -146,7 +180,7 @@ export function decodeThreadTimeline(value: unknown): ThreadTimelinePage | null 
   const next = value.next_key;
   if (!Array.isArray(next) || next.length !== 4
     || !expected.every((part, index) => next[index] === part)) return null;
-  return value as unknown as ThreadTimelinePage;
+  return (entries ? { ...value, entries } : value) as unknown as ThreadTimelinePage;
 }
 
 /** Older daemons omit these optional proofs; malformed metadata grants no milestone. */

@@ -1,0 +1,918 @@
+[
+  {
+    "type": "assistant.thread_origins.changed",
+    "stream_id": "assistant:assistant"
+  },
+  {
+    "type": "request_stream_events.ok",
+    "stream_id": "assistant:assistant",
+    "events": [
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "prelaunch",
+        "optimistic_id": "prelaunch",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "prelaunch",
+          "input_request_id": "fixture-1",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "prelaunch",
+            "accepted_at": "2026-12-23T06:39:51.037674Z",
+            "first_visible_at": "2026-12-23T06:39:51.476597Z",
+            "final_visible_at": "2026-12-23T06:39:51.476597Z",
+            "reply_latency_ms": 438,
+            "final_latency_ms": 438,
+            "routing_started_at": "2026-12-23T06:39:51.043533Z",
+            "routed_at": "2026-12-23T06:39:51.050667Z",
+            "delivery_recorded_at": "2026-12-23T06:39:51.053569Z",
+            "queue_latency_ms": 5,
+            "routing_latency_ms": 7,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb"
+            ]
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Earlier Home input",
+        "timestamp": "2026-12-23T06:39:51.037674Z",
+        "daemon_seq": 1
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "prelaunch",
+          "reply_to_question_id": null,
+          "response_state": "final"
+        },
+        "reply_to_message_id": "prelaunch",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:51.475020Z",
+        "daemon_seq": 2
+      }
+    ],
+    "complete": true,
+    "session_generation": "assistant-composite-v1-349e774bda0652c612476d9d",
+    "request_id": "thread-origin-page-2"
+  },
+  {
+    "type": "assistant.thread_origins.changed",
+    "stream_id": "assistant:assistant"
+  },
+  {
+    "type": "request_stream_events.ok",
+    "stream_id": "assistant:assistant",
+    "events": [
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "prelaunch",
+        "optimistic_id": "prelaunch",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "prelaunch",
+          "input_request_id": "fixture-1",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "prelaunch",
+            "accepted_at": "2026-12-23T06:39:51.037674Z",
+            "first_visible_at": "2026-12-23T06:39:51.476597Z",
+            "final_visible_at": "2026-12-23T06:39:51.476597Z",
+            "reply_latency_ms": 438,
+            "final_latency_ms": 438,
+            "routing_started_at": "2026-12-23T06:39:51.043533Z",
+            "routed_at": "2026-12-23T06:39:51.050667Z",
+            "delivery_recorded_at": "2026-12-23T06:39:51.053569Z",
+            "queue_latency_ms": 5,
+            "routing_latency_ms": 7,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb"
+            ]
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Earlier Home input",
+        "timestamp": "2026-12-23T06:39:51.037674Z",
+        "daemon_seq": 1
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "prelaunch",
+          "reply_to_question_id": null,
+          "response_state": "final"
+        },
+        "reply_to_message_id": "prelaunch",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:51.475020Z",
+        "daemon_seq": 2
+      },
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "new-home",
+        "optimistic_id": "new-home",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "new-home",
+          "input_request_id": "fixture-3",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "new-home",
+            "accepted_at": "2026-12-23T06:39:52.297585Z",
+            "first_visible_at": null,
+            "final_visible_at": null,
+            "reply_latency_ms": null,
+            "final_latency_ms": null,
+            "routing_started_at": "2026-12-23T06:39:52.302102Z",
+            "routed_at": "2026-12-23T06:39:52.308157Z",
+            "delivery_recorded_at": "2026-12-23T06:39:52.310188Z",
+            "queue_latency_ms": 4,
+            "routing_latency_ms": 6,
+            "response_state": "awaiting_reply",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+            "lane_ids": [],
+            "publication_ids": []
+          },
+          "thread_origin": {
+            "direction": "for",
+            "thread_ids": [
+              "thr-324c4e32b31f4f9f8578418a0a9763f8"
+            ],
+            "thread_id": "thr-324c4e32b31f4f9f8578418a0a9763f8"
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "  Exact   parent  🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵",
+        "timestamp": "2026-12-23T06:39:52.297585Z",
+        "daemon_seq": 3
+      }
+    ],
+    "complete": true,
+    "session_generation": "assistant-composite-v1-349e774bda0652c612476d9d",
+    "request_id": "thread-origin-page-4"
+  },
+  {
+    "type": "assistant.thread_origins.changed",
+    "stream_id": "assistant:assistant"
+  },
+  {
+    "type": "assistant.thread_origins.changed",
+    "stream_id": "assistant:assistant"
+  },
+  {
+    "type": "request_stream_events.ok",
+    "stream_id": "assistant:assistant",
+    "events": [
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "new-home",
+          "reply_to_question_id": null,
+          "response_state": "final",
+          "thread_origin": {
+            "direction": "from",
+            "thread_id": "thr-324c4e32b31f4f9f8578418a0a9763f8",
+            "parent": {
+              "stream_id": "assistant:assistant",
+              "message_id": "new-home",
+              "daemon_seq": 3,
+              "preview": "Exact parent 🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵…"
+            }
+          }
+        },
+        "reply_to_message_id": "new-home",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:54.163483Z",
+        "daemon_seq": 4
+      }
+    ],
+    "complete": true,
+    "session_generation": "assistant-composite-v1-349e774bda0652c612476d9d",
+    "request_id": "thread-origin-page-5"
+  },
+  {
+    "type": "request_stream_events.ok",
+    "stream_id": "assistant:assistant",
+    "events": [
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "prelaunch",
+        "optimistic_id": "prelaunch",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "prelaunch",
+          "input_request_id": "fixture-1",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "prelaunch",
+            "accepted_at": "2026-12-23T06:39:51.037674Z",
+            "first_visible_at": "2026-12-23T06:39:51.476597Z",
+            "final_visible_at": "2026-12-23T06:39:51.476597Z",
+            "reply_latency_ms": 438,
+            "final_latency_ms": 438,
+            "routing_started_at": "2026-12-23T06:39:51.043533Z",
+            "routed_at": "2026-12-23T06:39:51.050667Z",
+            "delivery_recorded_at": "2026-12-23T06:39:51.053569Z",
+            "queue_latency_ms": 5,
+            "routing_latency_ms": 7,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb"
+            ]
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Earlier Home input",
+        "timestamp": "2026-12-23T06:39:51.037674Z",
+        "daemon_seq": 1
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "prelaunch",
+          "reply_to_question_id": null,
+          "response_state": "final"
+        },
+        "reply_to_message_id": "prelaunch",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:51.475020Z",
+        "daemon_seq": 2
+      },
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "new-home",
+        "optimistic_id": "new-home",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "new-home",
+          "input_request_id": "fixture-3",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "new-home",
+            "accepted_at": "2026-12-23T06:39:52.297585Z",
+            "first_visible_at": "2026-12-23T06:39:54.164621Z",
+            "final_visible_at": "2026-12-23T06:39:54.164621Z",
+            "reply_latency_ms": 1867,
+            "final_latency_ms": 1867,
+            "routing_started_at": "2026-12-23T06:39:52.302102Z",
+            "routed_at": "2026-12-23T06:39:52.308157Z",
+            "delivery_recorded_at": "2026-12-23T06:39:52.310188Z",
+            "queue_latency_ms": 4,
+            "routing_latency_ms": 6,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-827ca4fbed7d44388c2c62d071941b4a"
+            ]
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "  Exact   parent  🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵",
+        "timestamp": "2026-12-23T06:39:52.297585Z",
+        "daemon_seq": 3
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "new-home",
+          "reply_to_question_id": null,
+          "response_state": "final",
+          "thread_origin": {
+            "direction": "from",
+            "thread_id": "thr-324c4e32b31f4f9f8578418a0a9763f8"
+          }
+        },
+        "reply_to_message_id": "new-home",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:54.163483Z",
+        "daemon_seq": 4
+      }
+    ],
+    "complete": true,
+    "session_generation": "assistant-composite-v1-349e774bda0652c612476d9d",
+    "request_id": "thread-origin-page-6"
+  },
+  {
+    "type": "assistant.thread_origins.changed",
+    "stream_id": "assistant:assistant"
+  },
+  {
+    "type": "request_stream_events.ok",
+    "stream_id": "assistant:assistant",
+    "events": [
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "prelaunch",
+        "optimistic_id": "prelaunch",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "prelaunch",
+          "input_request_id": "fixture-1",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "prelaunch",
+            "accepted_at": "2026-12-23T06:39:51.037674Z",
+            "first_visible_at": "2026-12-23T06:39:51.476597Z",
+            "final_visible_at": "2026-12-23T06:39:51.476597Z",
+            "reply_latency_ms": 438,
+            "final_latency_ms": 438,
+            "routing_started_at": "2026-12-23T06:39:51.043533Z",
+            "routed_at": "2026-12-23T06:39:51.050667Z",
+            "delivery_recorded_at": "2026-12-23T06:39:51.053569Z",
+            "queue_latency_ms": 5,
+            "routing_latency_ms": 7,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb"
+            ]
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Earlier Home input",
+        "timestamp": "2026-12-23T06:39:51.037674Z",
+        "daemon_seq": 1
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "prelaunch",
+          "reply_to_question_id": null,
+          "response_state": "final"
+        },
+        "reply_to_message_id": "prelaunch",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:51.475020Z",
+        "daemon_seq": 2
+      },
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "new-home",
+        "optimistic_id": "new-home",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "new-home",
+          "input_request_id": "fixture-3",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "new-home",
+            "accepted_at": "2026-12-23T06:39:52.297585Z",
+            "first_visible_at": "2026-12-23T06:39:54.164621Z",
+            "final_visible_at": "2026-12-23T06:39:54.164621Z",
+            "reply_latency_ms": 1867,
+            "final_latency_ms": 1867,
+            "routing_started_at": "2026-12-23T06:39:52.302102Z",
+            "routed_at": "2026-12-23T06:39:52.308157Z",
+            "delivery_recorded_at": "2026-12-23T06:39:52.310188Z",
+            "queue_latency_ms": 4,
+            "routing_latency_ms": 6,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-827ca4fbed7d44388c2c62d071941b4a"
+            ]
+          },
+          "thread_origin": {
+            "direction": "for",
+            "thread_ids": [
+              "thr-324c4e32b31f4f9f8578418a0a9763f8"
+            ],
+            "thread_id": "thr-324c4e32b31f4f9f8578418a0a9763f8"
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "  Exact   parent  🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵",
+        "timestamp": "2026-12-23T06:39:52.297585Z",
+        "daemon_seq": 3
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "new-home",
+          "reply_to_question_id": null,
+          "response_state": "final"
+        },
+        "reply_to_message_id": "new-home",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:54.163483Z",
+        "daemon_seq": 4
+      }
+    ],
+    "complete": true,
+    "session_generation": "assistant-composite-v1-349e774bda0652c612476d9d",
+    "request_id": "thread-origin-page-7"
+  },
+  {
+    "type": "assistant.thread_origins.changed",
+    "stream_id": "assistant:assistant"
+  },
+  {
+    "type": "request_stream_events.ok",
+    "stream_id": "assistant:assistant",
+    "events": [
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "prelaunch",
+        "optimistic_id": "prelaunch",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "prelaunch",
+          "input_request_id": "fixture-1",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "prelaunch",
+            "accepted_at": "2026-12-23T06:39:51.037674Z",
+            "first_visible_at": "2026-12-23T06:39:51.476597Z",
+            "final_visible_at": "2026-12-23T06:39:51.476597Z",
+            "reply_latency_ms": 438,
+            "final_latency_ms": 438,
+            "routing_started_at": "2026-12-23T06:39:51.043533Z",
+            "routed_at": "2026-12-23T06:39:51.050667Z",
+            "delivery_recorded_at": "2026-12-23T06:39:51.053569Z",
+            "queue_latency_ms": 5,
+            "routing_latency_ms": 7,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb"
+            ]
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Earlier Home input",
+        "timestamp": "2026-12-23T06:39:51.037674Z",
+        "daemon_seq": 1
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "prelaunch",
+          "reply_to_question_id": null,
+          "response_state": "final"
+        },
+        "reply_to_message_id": "prelaunch",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:51.475020Z",
+        "daemon_seq": 2
+      },
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "new-home",
+        "optimistic_id": "new-home",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "new-home",
+          "input_request_id": "fixture-3",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "new-home",
+            "accepted_at": "2026-12-23T06:39:52.297585Z",
+            "first_visible_at": "2026-12-23T06:39:54.164621Z",
+            "final_visible_at": "2026-12-23T06:39:54.164621Z",
+            "reply_latency_ms": 1867,
+            "final_latency_ms": 1867,
+            "routing_started_at": "2026-12-23T06:39:52.302102Z",
+            "routed_at": "2026-12-23T06:39:52.308157Z",
+            "delivery_recorded_at": "2026-12-23T06:39:52.310188Z",
+            "queue_latency_ms": 4,
+            "routing_latency_ms": 6,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-827ca4fbed7d44388c2c62d071941b4a"
+            ]
+          },
+          "thread_origin": {
+            "direction": "for",
+            "thread_ids": [
+              "thr-324c4e32b31f4f9f8578418a0a9763f8"
+            ],
+            "thread_id": "thr-324c4e32b31f4f9f8578418a0a9763f8"
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "  Exact   parent  🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵",
+        "timestamp": "2026-12-23T06:39:52.297585Z",
+        "daemon_seq": 3
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "new-home",
+          "reply_to_question_id": null,
+          "response_state": "final"
+        },
+        "reply_to_message_id": "new-home",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:54.163483Z",
+        "daemon_seq": 4
+      }
+    ],
+    "complete": true,
+    "session_generation": "assistant-composite-v1-349e774bda0652c612476d9d",
+    "request_id": "thread-origin-page-8"
+  },
+  {
+    "type": "assistant.thread_origins.changed",
+    "stream_id": "assistant:assistant"
+  },
+  {
+    "type": "assistant.thread_origins.changed",
+    "stream_id": "assistant:assistant"
+  },
+  {
+    "type": "request_stream_events.ok",
+    "stream_id": "assistant:assistant",
+    "events": [
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "prelaunch",
+        "optimistic_id": "prelaunch",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "prelaunch",
+          "input_request_id": "fixture-1",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "prelaunch",
+            "accepted_at": "2026-12-23T06:39:51.037674Z",
+            "first_visible_at": "2026-12-23T06:39:51.476597Z",
+            "final_visible_at": "2026-12-23T06:39:51.476597Z",
+            "reply_latency_ms": 438,
+            "final_latency_ms": 438,
+            "routing_started_at": "2026-12-23T06:39:51.043533Z",
+            "routed_at": "2026-12-23T06:39:51.050667Z",
+            "delivery_recorded_at": "2026-12-23T06:39:51.053569Z",
+            "queue_latency_ms": 5,
+            "routing_latency_ms": 7,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb"
+            ]
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Earlier Home input",
+        "timestamp": "2026-12-23T06:39:51.037674Z",
+        "daemon_seq": 1
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-794f3cd449fc45a291d04e158aaab3fb",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "prelaunch",
+          "reply_to_question_id": null,
+          "response_state": "final"
+        },
+        "reply_to_message_id": "prelaunch",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:51.475020Z",
+        "daemon_seq": 2
+      },
+      {
+        "attachments": [],
+        "kind": "USER",
+        "message_id": "new-home",
+        "optimistic_id": "new-home",
+        "provider": "composite",
+        "raw": {
+          "actor_stream_id": "operator:609bd3d9-a1bc-4e64-a28f-6fdf0d2d0f1e",
+          "assistant_composite": true,
+          "attachments": [],
+          "input_identity": "new-home",
+          "input_request_id": "fixture-3",
+          "reply_to_message_id": null,
+          "reply_to_question_id": null,
+          "input_provenance": {
+            "kind": "unknown",
+            "verified": false
+          },
+          "assistant_activity": {
+            "message_id": "new-home",
+            "accepted_at": "2026-12-23T06:39:52.297585Z",
+            "first_visible_at": "2026-12-23T06:39:54.164621Z",
+            "final_visible_at": "2026-12-23T06:39:54.164621Z",
+            "reply_latency_ms": 1867,
+            "final_latency_ms": 1867,
+            "routing_started_at": "2026-12-23T06:39:52.302102Z",
+            "routed_at": "2026-12-23T06:39:52.308157Z",
+            "delivery_recorded_at": "2026-12-23T06:39:52.310188Z",
+            "queue_latency_ms": 4,
+            "routing_latency_ms": 6,
+            "response_state": "answered",
+            "work_state": "unknown",
+            "error_code": null,
+            "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+            "lane_ids": [],
+            "publication_ids": [
+              "publish:assistant-direct-827ca4fbed7d44388c2c62d071941b4a"
+            ]
+          },
+          "thread_origin": {
+            "direction": "for",
+            "thread_ids": [
+              "thr-f796a3d899ab489f9f7657313af005bf",
+              "thr-324c4e32b31f4f9f8578418a0a9763f8"
+            ]
+          }
+        },
+        "reply_to_message_id": null,
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "  Exact   parent  🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵",
+        "timestamp": "2026-12-23T06:39:52.297585Z",
+        "daemon_seq": 3
+      },
+      {
+        "attachments": [],
+        "kind": "ASSIST_TEXT",
+        "message_id": "publication:publish:assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+        "provider": "composite",
+        "publish_kind": "prose",
+        "raw": {
+          "actor_stream_id": "localhost:seat-a",
+          "assistant_composite": true,
+          "attachment_ids": [],
+          "dispatch_id": "assistant-direct-827ca4fbed7d44388c2c62d071941b4a",
+          "evidence_refs": [],
+          "publish_kind": "prose",
+          "reply_to_message_id": "new-home",
+          "reply_to_question_id": null,
+          "response_state": "final"
+        },
+        "reply_to_message_id": "new-home",
+        "reply_to_question_id": null,
+        "stream_id": "assistant:assistant",
+        "text": "Answer",
+        "timestamp": "2026-12-23T06:39:54.163483Z",
+        "daemon_seq": 4
+      }
+    ],
+    "complete": true,
+    "session_generation": "assistant-composite-v1-349e774bda0652c612476d9d",
+    "request_id": "thread-origin-page-9"
+  }
+]

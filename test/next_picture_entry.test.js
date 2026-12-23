@@ -48,7 +48,9 @@ function start({ decode = async () => {} } = {}) {
     emptyWorkLanesInventory: () => ({ lanes: [] }), applyWorkLanesFrame: old => old,
     buildDesignPath: () => '/next/design',
   };
+  const sharedView = require('./fixtures/shared_chat_view.cjs').installSharedChatView(window);
   window.PentacleChatView = {
+    replaceTranscriptHtml: sharedView.replaceTranscriptHtml,
     renderTranscriptTimelineHtml: (_id, _chrome, options) => {
       const data = options.pictureCards ? 'data-next-picture="event-wide"' : '';
       return `<div class="slot-chat-media-grid"><button type="button" class="slot-chat-media-button" ${data} aria-label="wide.png" data-attachment-key="${'a'.repeat(64)}" data-attachment-mime="image/png"><img data-needs-blob="1"><span class="slot-chat-media-loading">Loading image</span></button></div>`;
@@ -56,12 +58,16 @@ function start({ decode = async () => {} } = {}) {
     hydrateFileAttachments: async () => {},
   };
   let closes = 0;
+  let openLinkedChat;
   const modules = {
     '../web_cc': { installWebCc: noop },
     '../sidebar_filter': { filterSidebarSessions: rows => rows },
     '../workspace_layout': { uniqueAssistantComposite: rows => rows[0] },
     './lane_reads': { createLaneReads: () => ({ subscribe: noop }) },
-    './questions': { createQuestions: () => ({ subscribe: noop, update: noop, mountCard: noop, leaveCard: noop, openCard: noop, showQuestion: noop }) },
+    './questions': { createQuestions: options => {
+      openLinkedChat = options.onOpenChat;
+      return { subscribe: noop, update: noop, mountCard: noop, leaveCard: noop, openCard: noop, showQuestion: noop };
+    } },
     './question_notifications': { createQuestionNotifications: () => ({ frame: noop, refreshIdentities: async () => {} }) },
     './lanes': { mountLanesCard: () => ({ render: noop }) },
     './design_viewer': {
@@ -84,7 +90,7 @@ function start({ decode = async () => {} } = {}) {
     assert.ok(el, selector);
     el.click();
   };
-  const chat = id => { click('.rail [aria-label="Chats"]'); click(`.popover [data-stream-id="${id}"]`); };
+  const chat = id => openLinkedChat(id);
   return { dom, find, click, chat, fetched, closes: () => closes };
 }
 

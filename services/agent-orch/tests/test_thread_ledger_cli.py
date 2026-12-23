@@ -92,6 +92,10 @@ def test_publish_parser_supports_repeated_tag(tail):
       "--message", "Done.\nTwo lines.", "--stay-active-reason", "Review pending"], "thread.answer.v2",
      {"thread_id": "key", "original_request_id": "sent-1", "assignment_sequence": 27,
       "dispatch_id": "route-1", "state": "final", "message": "Done.\nTwo lines.", "stay_active_reason": "Review pending"}),
+    (["setting", "set", "thread.status.enforcement.enabled", "on",
+      "--ruling-message-id", "operator-input", "--reason", "Operator approved"], "setting.set",
+     {"name": "thread.status.enforcement.enabled", "value": "on",
+      "ruling_message_id": "operator-input", "reason": "Operator approved"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
@@ -237,3 +241,27 @@ def test_timeline_after_key_must_be_the_printed_next_key():
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["thread-ledger", "timeline", "--lane", "wl-example",
                                        "--after-key", "2026-12-13T05:00:00Z"])
+
+
+@pytest.mark.parametrize("action", ["finish", "park"])
+def test_desk_cleanup_cli_carries_operator_ruling(monkeypatch, capsys, action):
+    seen = []
+
+    async def rpc(_config, payload, **_options):
+        seen.append(payload)
+        return {"type": payload["type"] + ".ok", "text": "ledger output"}
+
+    monkeypatch.setattr(cli, "assistant_once", rpc)
+    tail = ["thread-ledger", "thread", action, "thr-fixture", "--request-id", "cleanup",
+            "--expected-revision", "revision-1", "--reason", "Operator requested cleanup",
+            "--ruling-message-id", "direct-ruling"]
+    expected = {"type": "thread_ledger.thread." + action, "thread_id": "thr-fixture",
+                "request_id": "cleanup", "expected_revision": "revision-1",
+                "reason": "Operator requested cleanup", "ruling_message_id": "direct-ruling"}
+    if action == "park":
+        tail += ["--due-at", "2099-01-01T00:00:00Z"]
+        expected["due_at"] = "2099-01-01T00:00:00Z"
+    args = cli.build_parser().parse_args(tail)
+    assert args.func(args) == 0
+    assert seen == [expected]
+    assert capsys.readouterr().out == "ledger output\n"

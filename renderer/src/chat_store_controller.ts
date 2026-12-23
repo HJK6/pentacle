@@ -3,6 +3,7 @@ import {
   mutatePentacleEventBuckets,
   applyPentacleEvent,
   applyFetchedStreamEvents,
+  replaceThreadOrigins,
   applyPentacleWorkingState,
   applyPentacleHostStatus,
   applyPentacleMachineStats,
@@ -141,6 +142,7 @@ export type ChatStoreDiagnosticsHook = (info: {
 // chatStreamClient.sendMessage({ ..., requestId })). Returns the IPC result so
 // the controller can mark dispatched/failed. Injectable for tests.
 type VoiceMeta = { voice: { duration_s: number } };
+type RegisteredSend = { verify: () => Promise<void>; onAdmitted?: () => void; onRefused?: (error: unknown) => void };
 
 export type ChatSendBridge = (args: {
   streamId: string;
@@ -238,6 +240,7 @@ export class ChatStoreController {
   private socketGeneration = 0;
   private voiceMetas = new Map<string, VoiceMeta>();
   private sendSessionGenerations = new Map<string, string>();
+  private registeredSends = new Map<string, RegisteredSend>();
   private sendBridge: ChatSendBridge | null = null;
   private receiptBridge: ((args: { streamId: string; requestId: string; originalRequest?: unknown }) => Promise<any>) | null = null;
   private receiptTracking = new Map<string, { optimisticId: string; committedAt?: number; assumedSent: boolean; timer?: ReturnType<typeof setTimeout>; step: number; inFlight: boolean; reconnectPending: boolean }>();
@@ -751,6 +754,7 @@ export class ChatStoreController {
     for (const id of this.sendSessionGenerations.keys()) {
       if (!next.optimisticSends?.[id]) this.sendSessionGenerations.delete(id);
     }
+    for (const id of this.registeredSends.keys()) if (!next.optimisticSends?.[id]) this.registeredSends.delete(id);
     this.reconcileQueueEscapesAndNotices();
     this.notifyListeners();
   }
@@ -942,6 +946,7 @@ export class ChatStoreController {
   /** Clear all pending settle timers (tests / teardown). */
   dispose(): void {
     this.sendSessionGenerations.clear();
+    this.registeredSends.clear();
     for (const id of this.receiptTracking.keys()) this.stopReceiptTracking(id);
     this.originalRequests.clear();
     for (const timer of this.proofBoundTimers.values()) clearTimeout(timer);
@@ -1030,7 +1035,7 @@ export class ChatStoreController {
    *      the visible running turn.
    * Returns the optimistic_id ('' only on empty/invalid input).
    */
-  sendTurn(streamId: string, text: string, attachments: ChatAttachment[] = [], reply: { reply_to_message_id?: string; reply_to_question_id?: string; meta?: VoiceMeta; identity?: { requestId: string; optimisticId: string; originalRequest?: unknown } } = {}): string {
+  sendTurn(streamId: string, text: string, attachments: ChatAttachment[] = [], reply: { reply_to_message_id?: string; reply_to_question_id?: string; meta?: VoiceMeta; identity?: { requestId: string; optimisticId: string; originalRequest?: unknown }; registered?: RegisteredSend } = {}): string {
     const literal = String(text || '');
     const composite = this.state.sessions.find(item => item.stream_id === streamId)?.session_kind === 'assistant_composite';
     if (this.disposed) return '';
@@ -1086,6 +1091,7 @@ export class ChatStoreController {
         previous: summaryFields(previousSession), previousOwner: priorOwner, written: summaryFields(writtenSession) });
       this.summaryOwners.set(streamId, optimisticId);
     }
+    if (reply.registered) this.registeredSends.set(optimisticId, reply.registered);
     this.setState(optimistic);
 
     // Optimistic-send lifecycle telemetry (mirrors mobile's beacons). Routed
@@ -1153,6 +1159,7 @@ export class ChatStoreController {
     this.voiceMetas.delete(optimisticId);
     this.originalRequests.delete(optimisticId);
     this.sendSessionGenerations.delete(optimisticId);
+    this.registeredSends.delete(optimisticId);
     const write = this.summaryWrites.get(optimisticId);
     const ownerId = this.summaryOwners.get(send.stream_id);
     const owner = ownerId && this.summaryWrites.get(ownerId);
@@ -1291,12 +1298,28 @@ export class ChatStoreController {
     this.sendDispatches.add(requestId);
     if (reconciling) this.reconcilingDispatches.add(requestId);
     Promise.resolve()
-      .then(() => {
-        const current = this.state.optimisticSends?.[optimisticId];
-        if (this.disposed || !current || current.request_id !== requestId
-            || ['acked', 'echoed', 'reconciled', 'cancelled', 'failed'].includes(current.status)
-            || ((reconciling || reconnectReplay) && current.action_committed === true)) return undefined;
-        return this.sendBridge!({
+      .then(async () => {
+        const eligible = () => {
+          const current = this.state.optimisticSends?.[optimisticId];
+          return !this.disposed && current?.request_id === requestId
+            && !['acked', 'echoed', 'reconciled', 'cancelled', 'failed'].includes(current.status)
+            && !((reconciling || reconnectReplay) && current.action_committed === true);
+        };
+        if (!eligible()) return undefined;
+        const registered = this.registeredSends.get(optimisticId);
+        if (registered) {
+          try {
+            await registered.verify();
+            if (this.socketGeneration !== generation) throw new Error("Couldn’t verify the thread’s agent. Your draft is saved.");
+          } catch (error) {
+            try { registered.onRefused?.(error); } catch (_) { /* The delivery state still records the refusal. */ }
+            delete registered.onRefused;
+            if (eligible()) this.setComposerNotice(streamId, error instanceof Error ? error.message : String(error));
+            throw Object.assign(error instanceof Error ? error : new Error(String(error)), { registeredRefusal: true });
+          }
+          if (!eligible()) return undefined;
+        }
+        const result = this.sendBridge!({
         streamId,
         text,
         requestId,
@@ -1305,7 +1328,14 @@ export class ChatStoreController {
         replyToMessageId: this.state.optimisticSends?.[optimisticId]?.reply_to_message_id,
         replyToQuestionId: this.state.optimisticSends?.[optimisticId]?.reply_to_question_id,
         ...(attachments.length ? { attachments } : {}),
-      });
+        });
+        if (registered) {
+          const admitted = registered.onAdmitted;
+          delete registered.onAdmitted;
+          delete registered.onRefused;
+          try { admitted?.(); } catch (_) { /* A local view callback cannot change the delivery receipt. */ }
+        }
+        return result;
       })
       .then((result) => {
         if (this.disposed) return;
@@ -1322,12 +1352,12 @@ export class ChatStoreController {
         this.setState(next);
       })
       .catch((error: unknown) => {
-        const transport = error as { code?: unknown; webEpoch?: unknown } | null;
+        const transport = error as { code?: unknown; webEpoch?: unknown; registeredRefusal?: boolean } | null;
         const lostEpoch = transport?.code === 'pentacle_web_host_connection_lost'
           && Number.isInteger(transport.webEpoch) && error instanceof Error
           && error.message === 'pentacle web host connection lost' ? Number(transport.webEpoch) : undefined;
         this.resolveSendDispatchError(streamId, optimisticId, requestId,
-          error instanceof Error ? error.message : String(error || 'send_error'), reconciling, lostEpoch);
+          error instanceof Error ? error.message : String(error || 'send_error'), reconciling || (reconnectReplay && transport?.registeredRefusal === true), lostEpoch);
       })
       .finally(() => {
         this.sendDispatches.delete(requestId);
@@ -1354,7 +1384,9 @@ export class ChatStoreController {
     this.queuedSendNowDispatches.add(requestId);
     this.recordOperatorRoute('queued_now', streamId, requestId);
     this.notifyListeners();
-    Promise.resolve().then(() => {
+    Promise.resolve().then(async () => {
+      const registered = this.registeredSends.get(optimisticId);
+      if (registered) await registered.verify();
       const session = this.state.sessions.find(item => item.stream_id === streamId);
       const send = this.state.optimisticSends?.[optimisticId];
       if (this.disposed || session?.session_generation !== generation || session?.status === 'closed'
@@ -1624,6 +1656,10 @@ export class ChatStoreController {
     logTelemetry(TELEMETRY_EVENTS.CHAT_COMPOSE_OPTIMISTIC_FAILED, {
       stream_id: streamId, optimistic_id: optimisticId, request_id: requestId, reason,
     });
+  }
+
+  replaceThreadOrigins(streamId: string, page: readonly PentacleEvent[] | null): void {
+    if (!this.disposed) this.setState(replaceThreadOrigins(this.state, streamId, page));
   }
 
   /**

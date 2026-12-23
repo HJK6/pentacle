@@ -1,4 +1,5 @@
 'use strict';
+const { openLinkedChat, openChatList } = require('./next_linked_chat');
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -7,7 +8,6 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { readViewport, clearAndSettle } = require('./viewport_settle');
 
 const A = 'web-gate-1', B = 'web-gate-survivor', C = 'web-gate-empty', ASSISTANT = 'web-gate-assistant';
-const rail = '.chats-button';
 const menu = '.popover:not([hidden])';
 const card = seat => `[data-pane=${seat}]`;
 const title = seat => card(seat) + ' .next-chat-title';
@@ -58,7 +58,7 @@ async function waitCall(ctx, predicate) {
 async function enter(ctx, width) {
   await ctx.session.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
   await ctx.session.send('Page.navigate', { url: new URL('/', ctx.url).href });
-  await wait(ctx, `!!${query(rail)} && [...window.PentacleChatStore.getState().sessions].some(s=>s.stream_id==='local:${A}')`, 'fixture inventory loaded');
+  await wait(ctx, `!!${query('.rail [aria-label=Threads]')} && [...window.PentacleChatStore.getState().sessions].some(s=>s.stream_id==='local:${A}')`, 'fixture inventory loaded');
 }
 
 const workspaceKeys = `key => key.startsWith('pentacle.next.') || key === 'pentacle.workspace.v1'`;
@@ -149,7 +149,8 @@ function isolated(run, { width = 1440, restoreNextAfterNavigation = false } = {}
   };
 }
 
-async function select(ctx, name, from = rail) {
+async function select(ctx, name, from) {
+  if (!from) return openLinkedChat(ctx.session, 'local:' + name);
   await ctx.session.click(from);
   await wait(ctx, shown(row(name)), 'chat row available');
   await ctx.session.click(row(name));
@@ -207,19 +208,17 @@ const head = isolated(async ctx => {
 
 const renaming = isolated(async ctx => {
   await select(ctx, A);
-  await ctx.session.click(rail);
-  await rename(ctx, A, 'Rail renamed', 'Enter');
-  await wait(ctx, `${text(row(A))}==='Rail renamed' && ${text(title('chat'))}==='Rail renamed'`, 'rail rename visible');
-  await waitCall(ctx, r => r.verb === 'rename' && r.session_name === A && r.display_name === 'Rail renamed');
-  await ctx.session.click(title('chat'));
+  await openChatList(ctx.session);
+  await rename(ctx, A, 'First rename', 'Enter');
+  await wait(ctx, `${text(row(A))}==='First rename' && ${text(title('chat'))}==='First rename'`, 'title list rename visible');
+  await waitCall(ctx, r => r.verb === 'rename' && r.session_name === A && r.display_name === 'First rename');
   await renameReady(ctx,A);
   await rename(ctx, A, 'Title renamed', 'blur');
   await wait(ctx, `${text(row(A))}==='Title renamed' && ${text(title('chat'))}==='Title renamed'`, 'blur rename visible');
   await waitCall(ctx, r => r.verb === 'rename' && r.session_name === A && r.display_name === 'Title renamed');
   await renameReady(ctx,A);
   await rename(ctx, A, 'Escaped name', 'Escape');
-  await ctx.session.click(rail);
-  ctx.report.ok('Escape sends nothing and both lists reflect rename', !calls(ctx).some(r => r.display_name === 'Escaped name')
+  ctx.report.ok('Escape sends nothing and the title list reflects rename', !calls(ctx).some(r => r.display_name === 'Escaped name')
     && await ctx.session.eval(`${text(row(A))}==='Title renamed'`));
   await renameReady(ctx,A);
   await rename(ctx, A, 'Refused name', 'Enter');
@@ -230,7 +229,7 @@ const renaming = isolated(async ctx => {
 const deleting = isolated(async ctx => {
   await command(ctx, { settings: { refuse_close: B, rows: { [C]: { role: 'web-gate-chat-tools-protected' } } } });
   await select(ctx, A); await select(ctx, B);
-  await ctx.session.click(rail);
+  await ctx.session.click(title('chat2'));
   ctx.report.ok('protected row is listed without mutation actions', await ctx.session.eval(`!!${query(row(C))} && !${query(action(C,'.next-chat-rename'))} && !${query(action(C,'.next-chat-delete'))}`));
   await clickAction(ctx, A, '.next-chat-delete');
   await wait(ctx, `${text(menu + ' .next-chat-question')}==='Delete chat?'`, 'in-row confirmation');
@@ -244,7 +243,8 @@ const deleting = isolated(async ctx => {
   await ctx.session.click(menu + ' .next-chat-confirm');
   const close = await waitCall(ctx, r=>r.verb==='close' && r.session_name===A);
   ctx.report.ok('close received both confirmation and force', close.operator_confirm === true && close.force === true);
-  await wait(ctx, `!${query(row(A))} && ${query(card('chat'))}.hidden && ${shown(card('chat2'))}`, 'rail and card update before inventory removal');
+  await wait(ctx, `!${query(row(A))} && ${query(card('chat'))}.hidden && ${shown(card('chat2'))}`, 'title list and card update before inventory removal');
+  await ctx.session.click(title('chat2'));
   await ctx.session.click(title('chat2'));
   ctx.report.ok('deleted chat absent from surviving title list', await ctx.session.eval(`!${query(row(A))}`));
 });
@@ -279,9 +279,9 @@ const headerTools = isolated(async ctx => {
     el.dispatchEvent(new KeyboardEvent('keydown',{ key:'Enter', bubbles:true, cancelable:true })); return true; })()`);
   await wait(ctx, `${text(title('chat'))}==='Header renamed'`, 'header rename visible');
   await waitCall(ctx, r => r.verb === 'rename' && r.session_name === A && r.display_name === 'Header renamed');
-  await ctx.session.click(rail);
+  await ctx.session.click(title('chat'));
   await wait(ctx, `${text(row(A))}==='Header renamed'`, 'header rename reaches the list');
-  await ctx.session.click(rail);
+  await ctx.session.click(title('chat'));
   await wait(ctx, `!${shown(menu)}`, 'chat list closed');
   await wait(ctx, `${query(hb('chat', 'Delete'))}?.disabled === false`, 'header Delete enabled after the rename settles');
   await ctx.session.click(hb('chat', 'Delete'));
@@ -345,25 +345,33 @@ const snapshotThenOmission = kind => isolated(async ctx => {
 const headerSnapshot = snapshotThenOmission('full');
 const headerBareSnapshot = snapshotThenOmission('bare');
 
+async function putAssistantAside(ctx) {
+  const hidden = `${query('[data-pane=assistant]')}.hidden`;
+  // Two linked chat cards already cover Assistant. Start with it visible so
+  // the brand click always exercises putting it aside, not opening it.
+  if (await ctx.session.eval(hidden)) {
+    await ctx.session.click('.brand');
+    await wait(ctx, `!${hidden}`, 'Assistant visible before aside');
+  }
+  await ctx.session.click('.brand');
+  await wait(ctx, hidden, 'Assistant aside');
+}
+
 const unread = isolated(async ctx => {
   await select(ctx, A);
   await command(ctx, { settings:{ rows:{[B]: {last_kind:'ASSIST',last_text:'New offstage answer'} } } });
-  await wait(ctx, `${query(rail)}.getAttribute('aria-label')==='Chats, 1 unread'`, 'one unread on badge and label');
-  await ctx.session.click(rail);
-  await wait(ctx, shown(action(B, '.next-chat-dot')), 'rail row unread dot');
-  await ctx.session.click(title('chat'));
-  await wait(ctx, shown(action(B, '.next-chat-dot')), 'title row unread dot');
+  await openChatList(ctx.session);
+  await wait(ctx, shown(action(B, '.next-chat-dot')), 'title list shows one unread row');
   await enter(ctx, 1440);
-  await wait(ctx, `${query(rail)}.dataset.count==='1'`, 'unread preserved across reload');
+  await select(ctx, A);
+  await openChatList(ctx.session);
+  await wait(ctx, shown(action(B, '.next-chat-dot')), 'unread preserved across reload');
+  await openChatList(ctx.session);
   await select(ctx, B);
-  await wait(ctx, `!${query(rail)}.dataset.count`, 'opening chat clears unread');
-  await ctx.session.click(rail);
-  await wait(ctx,`!!${query(row(B))} && !${query(action(B,'.next-chat-dot'))}`,'opened chat loses its dot in the rail list');
-  await ctx.session.click(title('chat'));
-  await wait(ctx,`!!${query(row(B))} && !${query(action(B,'.next-chat-dot'))}`,'opened chat loses its dot in the title list');
-  await ctx.session.click(title('chat'));
-  await ctx.session.click('.brand');
-  await wait(ctx, `${query('[data-pane=assistant]')}.hidden`, 'Assistant aside');
+  await ctx.session.click(title('chat2'));
+  await wait(ctx, `!!${query(row(B))} && !${query(action(B,'.next-chat-dot'))}`, 'opening the linked chat clears its unread dot');
+  await ctx.session.click(title('chat2'));
+  await putAssistantAside(ctx);
   await command(ctx, { settings:{ rows:{[B]: {last_kind:'ASSIST',last_text:'New offstage answer'}, [ASSISTANT]: {last_kind:'ASSIST',last_text:'Assistant aside update'} } } });
   await wait(ctx, `${query('.brand')}.classList.contains('assistant-unread')`, 'assistant mark gets unread dot');
   await ctx.session.click('.brand');
@@ -379,8 +387,6 @@ const work = isolated(async ctx => {
   const initial = await ctx.session.eval(text(timer));
   await wait(ctx, `${text(timer)}!==${JSON.stringify(initial)} && !!${text(timer)}`, 'elapsed clock moves');
   ctx.report.ok('Assistant row and breathing mark, no Stop', await ctx.session.eval(`${shown('[data-pane=assistant] .next-working')} && !${query('[aria-label=Stop]')} && getComputedStyle(${query('.brand .logo')}).animationName==='next-assistant-breathe'`));
-  await ctx.session.click(rail);
-  await wait(ctx, shown(action(A, '.next-ring')), 'working chat has rail ring');
   await ctx.session.click(title('chat'));
   await wait(ctx, shown(action(A, '.next-ring')), 'working chat has title ring');
   await ctx.session.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-reduced-motion',value:'reduce'}]});
@@ -580,4 +586,4 @@ const phone = isolated(async ctx => {
   await wait(ctx, shown('[data-pane=chat] .slot-chat-send-status .stream'), 'phone send status visible');
 }, { width: 440 });
 
-module.exports = { switching, head, renaming, deleting, headerTools, headerCover, headerSnapshot, headerBareSnapshot, unread, work, sendStatus, sendDelivery, phone };
+module.exports = { switching, head, renaming, deleting, headerTools, headerCover, headerSnapshot, headerBareSnapshot, unread, work, sendStatus, sendDelivery, phone, putAssistantAside };

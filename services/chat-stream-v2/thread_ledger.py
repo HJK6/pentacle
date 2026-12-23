@@ -16,6 +16,7 @@ import store_host_transfer
 from store_routing import (
     _assistant_actor_conn, _classify_conn, _correct_classification_conn, _filing_status_conn,
     _reconcile_deferred_tag_filing_conn, _routing_iso_now, sync_pending_correction_conn,
+    initialize_about_links, correct_about, about_readback,
 )
 from store_work_index import effective_membership_ids_conn
 from thread_filing import (
@@ -389,7 +390,7 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
             elif row["subject_kind"] == "publication":
                 ref = conn.execute("""SELECT reply_to_message_id FROM v2_assistant_composite_publications
                     WHERE stream_id=? AND publication_key=?""", (row["subject_stream"], row["subject_id"])).fetchone()
-                if ref:
+                if ref and ref[0]:
                     row["request_id"] = ref[0]
             stream = row["subject_stream"]
             if stream not in checked and row.get("request_id") and thread_record.authorize_subject(
@@ -777,14 +778,35 @@ class ThreadLedger:
     async def verify_home_history_operator(self, auth):
         await asyncio.to_thread(thread_record.operator, self, auth)
 
+    def assistant_thread_origins_authorized(self, stream, auth):
+        from assistant_thread_origins import _authorized
+
+        return _authorized(self, stream, auth)
+
     async def read_assistant_thread_origins(self, stream, page, auth):
         from assistant_thread_origins import strip_origins, _authorized, _annotate
+
+        def origin(event):
+            raw = event.get("raw")
+            return raw.get("thread_origin") if isinstance(raw, dict) else None
 
         page = strip_origins(page)
         if not _authorized(self, stream, auth):
             return page
         try:
-            result = await self.store.read_feature(lambda conn: _annotate(conn, stream, page))
+            result = await self.store.read_feature(lambda conn: _annotate(conn, stream, page), slow=True, deadline_s=1.0)
+            if not _authorized(self, stream, auth):
+                return page
+            # Confirm only occurrences with optional metadata. A scope or link
+            # change during paging withdraws the decoration for that occurrence.
+            candidates = [event for event in result if origin(event)]
+            if not candidates:
+                return page
+            fresh = await self.store.read_feature(lambda conn: _annotate(conn, stream, strip_origins(candidates)),
+                                                  slow=True, deadline_s=1.0)
+            confirmed = {(event["message_id"], event["daemon_seq"]): origin(event) for event in fresh}
+            result = [event if confirmed.get((event.get("message_id"), event.get("daemon_seq"))) == origin(event)
+                      else strip_origins([event])[0] for event in result]
         except (TimeoutError, OSError, ValueError, sqlite3.Error, RetentionError):
             return page
         return result if _authorized(self, stream, auth) else page
@@ -855,6 +877,22 @@ class ThreadLedger:
                 raise
         return await self.write(_op)
 
+    async def correct_assistant_about(self, *, stream_id, request_id, inputs, expected_revision, actor, generation):
+        def _op(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return correct_about(conn, self, stream_id, request_id, inputs, expected_revision, actor, generation)
+        return await self.write(_op)
+
+    async def read_assistant_about(self, *, stream_id, message_id, actor, generation):
+        def load(conn):
+            return about_readback(conn, self, stream_id, message_id, actor, generation)
+
+        try:
+            return await self.store.read_feature(load, slow=True)
+        except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
+            raise ValueError("assistant_about_source_unavailable") from exc
+
     async def reconcile_deferred_tag_filing(self, *, stream_id: str) -> dict[str, Any]:
         """Replay tag intents captured during a ledger outage, once the ledger is
         back. Called after a successful ledger initialization."""
@@ -891,6 +929,7 @@ class ThreadLedger:
                 organization.initialize(conn)
                 thread_status.initialize(conn)
                 thread_status_enforcement.initialize(conn)
+                initialize_about_links(conn)
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
                 thread_reply_duty.initialize(conn)
@@ -1027,6 +1066,11 @@ class ThreadLedger:
             result = await self.request(action, msg, msg.get("_auth_context") or {})
         except ValueError as exc:
             raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
+        notify_origins = getattr(self.composite, "notify_thread_origins_changed", None)
+        if (notify_origins is not None and
+                (action in {"tag.add", "tag.remove", "thread.merge", "thread.merge.undo", "rebuild"}
+                 or action == "setting.set" and msg.get("name") in {tags.PROTECTED_HOME, tags.KINDS})):
+            await notify_origins()
         return {"type": msg["type"] + ".ok", **result}
 
     async def read_brief_facts(self, target, auth, now):
@@ -1385,11 +1429,17 @@ class ThreadLedger:
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
                                      tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
                                      tags.STATUS_ENFORCEMENT)
-                if name in (*operator_settings, tags.EVOLUTION) and role != "operator":
-                    raise ValueError(UNAUTHORIZED)
-                if name in operator_settings:
-                    thread_record.operator(self, auth)
                 value = args.get("value")
+                if name == tags.STATUS_ENFORCEMENT and role == "desk":
+                    if not thread_status_enforcement.authorize_desk_setting(conn, self, args, actor, generation):
+                        return {"name": name, "value": value, "text": f"{name} {value}"}
+                else:
+                    if name in (*operator_settings, tags.EVOLUTION) and role != "operator":
+                        raise ValueError(UNAUTHORIZED)
+                    if name in operator_settings:
+                        thread_record.operator(self, auth)
+                    if name == tags.STATUS_ENFORCEMENT and value != tags.setting(conn, name):
+                        thread_status_enforcement.record_setting(conn, actor, generation, tags.setting_value(name, value))
                 if name == tags.PROTECTED_HOME:
                     value = thread_home.configure(conn, self, tags.setting_value(name, value), args, actor, external)
                 if name == tags.SHARED_HOME_HISTORY and value == "on" and tags.setting(conn, tags.PROTECTED_HOME) == "off":
@@ -1619,6 +1669,31 @@ class ThreadLedger:
                     role, actor, generation = self._authorize(conn, action, auth)
                     thread_status.confirm(conn, self, identity, role, actor, generation, auth, result)
                 await self.store.read_feature(confirm, slow=True)
+            if (action == "thread.list" and args.get("overview") is True
+                    and args.get("include_context") is True and auth.get("operator_authenticated") is True):
+                def read_previews(conn):
+                    role, actor, _ = self._authorize(conn, action, auth)
+                    return thread_status.list_previews(conn, self, result["threads"], role, actor, auth)
+
+                def confirm_previews(conn):
+                    role, actor, _ = self._authorize(conn, action, auth)
+                    return thread_status.confirm_list_previews(conn, self, result["threads"], candidates,
+                                                               role, actor, auth)
+
+                try:
+                    candidates = await self.store.read_feature(read_previews, slow=True, deadline_s=1.0)
+                    if candidates:
+                        previews = await self.store.read_feature(confirm_previews, slow=True, deadline_s=1.0)
+                        thread_status.attach_list_previews(result, previews, args)
+                except (FeatureReadTimeout, RuntimeError, *thread_status.SOURCE_ERRORS):
+                    # Optional historical proof must never discard the ordinary list.
+                    pass
+                # Even an attention-only row can reveal an open question.
+                # Confirm the current operator after every optional read, before returning.
+                try:
+                    thread_record.operator(self, auth)
+                except ValueError as exc:
+                    raise ValueError(UNAUTHORIZED) from exc
             if action == "timeline" and "anchor_key" in args:
                 # Re-run the same exact full read on a fresh snapshot. A still
                 # visible compact source does not retain full-body authority.

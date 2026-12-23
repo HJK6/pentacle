@@ -27,6 +27,7 @@ OUTSTANDING = "Keep this exact first line.\n\n" + "middle phrase " * 15 + "Criti
 
 
 def full_native(page, sid, key, text):
+    assert all(value is not None for entry in page["entries"] for value in entry.values())
     row, = [r for r in page["entries"] if r["subject_stream"] == sid and r["subject_id"] == key]
     assert row["opening_words"] == " ".join(text.split())[:160]
     assert row.get("text") == text and row["full_text"] is True

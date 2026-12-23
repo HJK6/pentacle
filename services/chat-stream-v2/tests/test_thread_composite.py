@@ -128,7 +128,7 @@ def test_overview(tmp_path, monkeypatch):
         a = await turn(h, SEAT_B, "first")
         view = await ledger.request("thread.list", {"overview": True, "include_context": True}, OPERATOR)
         (row,) = view["threads"]
-        assert "revision" not in row and row["last_visible_at"] and row["waiting"] is False
+        assert "revision" not in row and row["last_visible_at"] and "waiting" not in row
         detail = await ledger.request(
             "thread.show", {"thread_id": a["thread_id"], "include_context": True}, OPERATOR
         )

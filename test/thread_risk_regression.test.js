@@ -3,7 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const { mountThreadComposer } = require('../renderer/next/thread_composer');
-const { renderThreadHistory } = require('../renderer/next/thread_history');
+const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
+const { renderLedgerHistory } = require('../renderer/next/chat');
 const { createThreadRpc } = require('../server/thread_rpc');
 const { createThreadOutbox } = require('../renderer/next/thread_outbox');
 const { createThreadActions } = require('../renderer/next/thread_actions');
@@ -120,17 +121,16 @@ test('two replies retain request IDs without visible quotations even in reverse 
     happenedAt: '2026-01-01T00:00:00Z', author: 'fixture', pointer: {}, preview: false, sourceMissing: false });
   const entries = [item('r2','reply','answer two','req-2'), item('r1','reply','answer one','req-1'),
     item('i1','input','first input','req-1'), item('i2','input','second input','req-2')];
-  const renderer = { renderTranscriptTimelineHtml({ transcriptItems }) { return transcriptItems.map(row =>
-    `<div data-transcript-key='${JSON.stringify(['row', row.id])}'>${row.text}</div>`).join(''); } };
-  renderThreadHistory(host, entries, renderer);
+  installSharedChatView(dom.window);
+  renderLedgerHistory(host, entries);
   const rows = [...host.querySelectorAll('[data-transcript-key]')];
-  const first = rows.find(row => row.textContent === 'answer one'), second = rows.find(row => row.textContent === 'answer two');
+  const first = rows.find(row => row.querySelector('.slot-chat-line')?.textContent.trim() === 'answer one'), second = rows.find(row => row.querySelector('.slot-chat-line')?.textContent.trim() === 'answer two');
   assert.equal(first.dataset.threadRequestId, 'req-1');
   assert.equal(second.dataset.threadRequestId, 'req-2');
   assert.doesNotMatch(host.textContent, /Reply to:|fixture/);
-  renderThreadHistory(host, [entries[0]], renderer);
+  renderLedgerHistory(host, [entries[0]]);
   assert.equal(host.querySelector('.thread-reply-context'), null);
-  renderThreadHistory(host, [entries[0], entries[3], item('duplicate','input','different input','req-2')], renderer);
+  renderLedgerHistory(host, [entries[0], entries[3], item('duplicate','input','different input','req-2')]);
   assert.equal(host.querySelector('.thread-reply-context'), null);
   dom.window.close();
 });

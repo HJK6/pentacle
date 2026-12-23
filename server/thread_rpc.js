@@ -125,8 +125,8 @@ function createThreadRpc({ client, authority } = {}) {
       if (captured() && (!connected() || !isCurrentCommandTimeout(error))) shows.delete(sender);
       throw error;
     }
+    const decoded = decodeThreadShow(reply, threadId);
     if (captured()) {
-      const decoded = decodeThreadShow(reply, threadId);
       const closed = closedRevision(prior.show, threadId);
       const record = optedIn && (closed ? closedRevision(decoded, threadId) === closed
         : canWriteThreadRecord(decoded, threadId, true) && decoded.state === prior.show.state);
@@ -135,8 +135,14 @@ function createThreadRpc({ client, authority } = {}) {
       if ((prior.record ? record : legacy) && decoded.media_protocol === prior.show.media_protocol) return reply;
       shows.delete(sender);
     }
+    // A label can describe an independently writable destination without
+    // acquiring or replacing the selected conversation's actual Send grant.
+    const read_reply_route = optedIn && canWriteThreadRecord(decoded, threadId, true) ? { kind: 'record' }
+      : hasThreadAppendTarget(decoded, threadId, true) ? { kind: 'append', binding: {
+        stream_id: decoded.append_target.stream_id, generation: decoded.append_target.generation,
+      } } : null;
     // The caller may display an authorized read even without a Send grant.
-    return { ...reply, append_protocol: undefined, append_target: null, closed_protocol: undefined, media_protocol: undefined };
+    return { ...reply, append_protocol: undefined, append_target: null, closed_protocol: undefined, media_protocol: undefined, read_reply_route };
   }
   async function show(event, scope, threadId, protocol, mode) {
     if (!present(threadId)) throw new TypeError('Thread unavailable');

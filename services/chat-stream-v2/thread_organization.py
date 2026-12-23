@@ -1,6 +1,7 @@
 """Lane placement and review derived from existing thread events and live tags."""
 
 import json
+import sqlite3
 
 from _shared.lane_hues import resolve_hue
 from store_routing import _member_finalized_conn
@@ -15,8 +16,8 @@ VISIBLE_SOURCE = """NOT EXISTS (
     JOIN v2_thread_direct_turns d USING(turn_id)
     JOIN v2_thread_direct_starts s USING(thread_id)
     WHERE s.operator IS NOT ? AND a.stream_id IN
-        (e.subject_stream, e.author, json_extract(e.pointer_json,'$.asker'),
-         json_extract(e.pointer_json,'$.recipient_stream_id')))"""
+        (e.subject_stream, e.author, json_extract(CASE WHEN json_valid(e.pointer_json) THEN e.pointer_json END,'$.asker'),
+         json_extract(CASE WHEN json_valid(e.pointer_json) THEN e.pointer_json END,'$.recipient_stream_id')))"""
 
 
 def unanswered(conn, stream, actor):
@@ -69,13 +70,16 @@ def overview(conn, stream, state, actor, path, *, browse=False):
     direct = dict(conn.execute("SELECT thread_id,operator FROM v2_thread_direct_starts"))
     private = {key for key, owner in direct.items() if owner != actor}
     items, activity, placements, linked = [], {}, {}, {}
+    visible_sources = set()
     for row in conn.execute(registry.CURRENT + " AND " + thread_home.VISIBLE_THREAD + " ORDER BY t.rowid DESC", (stream,)):
-        if state is not None and state != row["state"]:
-            continue
         key = row["thread_id"]
         survivor = canonical.get(key, key)
         if not survivor:
             raise ValueError("thread_merge_record_incomplete")
+        if key not in private and survivor not in private:
+            visible_sources.add(key)
+        if state is not None and state != row["state"]:
+            continue
         item = dict(row, canonical_thread_id=survivor, merged_into=survivor if survivor != key else None)
         items.append(registry.shared_view(item) if key in private or survivor in private else item)
 
@@ -132,31 +136,36 @@ def overview(conn, stream, state, actor, path, *, browse=False):
             linked.setdefault(question, set()).add(key)
     waiting = set()
     browsing = browse and state is None
-    if path is not None and (linked or browsing):
-        with tags.open_questions(path) as db:
-            # Origin is recorded before the tagging pass. Respect the
-            # current work assignment if a merge has since been undone.
-            if browsing and any(r[1] == "origin_thread_id" for r in db.execute("PRAGMA table_info(agent_questions)")):
-                moved = {k.removeprefix("question:"): dest for k, dest in conn.execute(
-                    "SELECT work_id,thread_id FROM v2_thread_work_tags WHERE work_id GLOB 'question:*'")}
-                for qid, origin in db.execute("""SELECT question_id,origin_thread_id FROM agent_questions
-                        WHERE state='open' AND origin_thread_id IS NOT NULL"""):
-                    key = moved.get(qid, origin)
-                    if origin not in private and key not in private:
-                        waiting.add(canonical.get(key, key))
-            for row in db.execute(
-                f"""SELECT question_id FROM {tags.QUESTION_TABLE}
-                    WHERE question_id IN (SELECT value FROM json_each(?)) AND state='open'""",
-                (json.dumps(list(linked)),),
-            ):
-                waiting.update(linked[row[0]])
+    waiting_known = False
+    if path is not None:
+        try:
+            with tags.open_questions(path) as db:
+                # Origin is recorded before the tagging pass. Respect the
+                # current work assignment if a merge has since been undone.
+                origin_available = any(r[1] == "origin_thread_id" for r in db.execute("PRAGMA table_info(agent_questions)"))
+                if origin_available:
+                    moved = {k.removeprefix("question:"): dest for k, dest in conn.execute(
+                        "SELECT work_id,thread_id FROM v2_thread_work_tags WHERE work_id GLOB 'question:*'")}
+                    for qid, origin in db.execute("""SELECT question_id,origin_thread_id FROM agent_questions
+                            WHERE state='open' AND origin_thread_id IS NOT NULL"""):
+                        key = moved.get(qid, origin)
+                        if origin in visible_sources and key in visible_sources:
+                            waiting.add(canonical.get(key, key))
+                for row in db.execute(
+                    f"""SELECT question_id FROM {tags.QUESTION_TABLE}
+                        WHERE question_id IN (SELECT value FROM json_each(?)) AND state='open'""",
+                    (json.dumps(list(linked)),),
+                ):
+                    waiting.update(linked[row[0]])
+            waiting_known = origin_available
+        except (sqlite3.Error, OSError, ValueError):
+            waiting.clear()
     for item in items:
         identity, key = item["thread_id"], item["canonical_thread_id"]
         if key in private or identity in private:
             continue
         item.update(
             last_visible_at=activity.get(key),
-            waiting=key in waiting,
             filing=placements.get(identity)
             or dict(
                 sequence=0,
@@ -168,6 +177,8 @@ def overview(conn, stream, state, actor, path, *, browse=False):
                 mark=identity,
             ),
         )
+        if key in waiting or waiting_known:
+            item["waiting"] = key in waiting
     extras = {}
     if browsing:
         extras["view"] = "open_attention"
@@ -335,14 +346,45 @@ def _record_filing(conn, identity, actor, generation, lanes, goal):
     return filing(conn, identity)
 
 
-def _operator_reference(conn, ledger, reference):
+def _registered_operator(ledger, principal):
+    if not isinstance(principal, str) or not principal.startswith("operator:"):
+        return False
+    try:
+        record = ledger.server.operator_credential_registry.load().credentials.get(principal.removeprefix("operator:"))
+    except (OSError, ValueError):
+        return False
+    return bool(record and not record.get("scope") and not record.get("revoked_at"))
+
+
+def _registered_route_operator(ledger, route):
+    from _shared.advisor_rule import OPERATOR_ORIGIN
+
+    return (route and route["operator_origin"] == OPERATOR_ORIGIN
+            and _registered_operator(ledger, route["actor_stream_id"]))
+
+
+def _operator_reference(conn, ledger, reference, actor, *, thread_id=None, registered=False):
     """The caller supplies an ID, never the message, author or its ownership."""
     import assistant_owed
     import thread_public_append
 
     stream = ledger.composite_stream
     if assistant_owed.operator_route(conn, stream, reference):
-        return True
+        return not registered or _registered_route_operator(ledger, assistant_owed.route(conn, stream, reference))
+    if thread_id is not None:
+        import thread_composite
+        import thread_status
+
+        subject = ("operator_message", "thread:" + thread_id, reference)
+        try:
+            if thread_status.resolve_source(conn, ledger, thread_id, actor, subject):
+                route = thread_composite.route(conn, reference)
+                source = thread_composite.ThreadSource(ledger, thread_id, reference)
+                if (route and route["stream_id"] == source.stream and route["input_identity"] == reference
+                        and thread_composite._admission_proven(conn, route, source)):
+                    return not registered or _registered_route_operator(ledger, route)
+        except thread_status.SOURCE_ERRORS:
+            pass
     entry = tags.resolve(conn, "direct_message", reference)
     if not entry or entry.author != "operator" or not entry.pointer.get("receipt_rowid"):
         return False
@@ -355,6 +397,15 @@ def _operator_reference(conn, ledger, reference):
     if not row or row["state"] != "open":
         return False
     thread_public_append.desk_cleanup_sources(conn, ledger, origin)
+    if registered:
+        receipts = tags.receipt_rows(conn, entry.subject[2], entry.subject[1]).fetchall()
+        receipt = next((r for r in receipts if r["receipt_rowid"] == entry.pointer["receipt_rowid"]), None)
+        if not receipt or not tags.direct_receipt(receipt) or not receipt["submission_confirmed"]:
+            return False
+        metadata = json.loads(receipt["meta_json"])
+        proof = metadata.get("_input_proof") if isinstance(metadata, dict) else None
+        return (isinstance(proof, dict) and proof.get("sender_kind") == "operator"
+                and proof.get("sender_verified") is True and _registered_operator(ledger, receipt["actor_stream_id"]))
     return True
 
 
@@ -381,7 +432,8 @@ def desk_cleanup(conn, ledger, action, args, role, actor, generation):
     # The first transition can close the ruling's own thread. Only a stored
     # match for this actor, generation and exact request can reuse its proof.
     if not lifecycle.replay(conn, identity, action, args, actor, generation):
-        if not _operator_reference(conn, ledger, reference):
+        ruling_thread = identity if action in {"thread.finish", "thread.park"} else None
+        if not _operator_reference(conn, ledger, reference, actor, thread_id=ruling_thread):
             raise ValueError("thread_cleanup_unauthorized")
     # Publication-only promises have no input IDs. Preserve both forms in
     # place and return identifiers only, never private labels or content.

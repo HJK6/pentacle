@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { withThreadSends } = require('../renderer/next/thread_history');
+const { withThreadSends } = require('../renderer/next/chat');
 
 test('old retained send must be interleaved ahead of newer thread reply', () => {
   const recent = { kind: 'reply', text: 'Recent reply', happenedAt: '2026-12-23T00:41:22Z', identity: ['reply', 'new'] };
