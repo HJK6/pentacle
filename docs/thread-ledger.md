@@ -301,7 +301,20 @@ their titles match. A null lane, an absent filing and an unresolved lane ID
 have separate group identities. Resolve titles only from the current
 authorized lane inventory. Counts and attention totals cover received rows
 only, and a lane refresh reprojects the accepted list without a list fetch.
-Recent retains its own waiting-first order.
+Recent uses the shared waiting-first order and opens on first browse. Needs you
+counts only `waiting: true`; the other visible rows appear under Latest activity.
+Unknown attention stays unknown, and the Lanes view shows a positive count
+only when a member is proven waiting. Lane totals and expansions use the same
+received browse rows. Optional `status_preview` is the authorized newest progress
+fact from the list response, rendered as a single line when the shared decoder
+accepts its normalized text of at most 160 Unicode code points. A missing or
+malformed preview has no substitute. `threadMarks` resolves symbol collisions
+over the whole authorized browse population, independent of activity order,
+name or lane. The transient Web picker retains tab, expanded lane identities and
+scroll only within its authorized connection scope. Selecting a browse row
+opens the existing Chat face full width; Escape and outside dismissal restore
+trigger focus without changing the selected conversation or draft. Both tabs
+use the existing passive list refresh, with no separate per-row Status read.
 
 The Web conversation canvas uses the canonical `pentacle-chat-core/lane_hues.json`
 palette bundled with the renderer. A current contextual show with an assigned

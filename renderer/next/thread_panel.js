@@ -29,7 +29,7 @@ const filingBindingKey = show => show && JSON.stringify([show.state, bindingPair
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
 async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
-  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor,
+  icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor, browseStateFor,
   getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions } = {}) {
   if (!cc || !boundary || !(await boundary.open())) throw new Error('Threads unavailable');
   const initial = boundary.current(), namespace = initial.scope;
@@ -213,15 +213,20 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     try { await session.loadList({ onAccepted: enableOpening }); }
     finally { foregroundReads--; }
   }
-  function refreshRecent(epoch) {
+  function refreshBrowse(epoch) {
     const current = () => !disposed && epoch === refreshEpoch && !boundary.current().threadId
       && boundary.current().scope === namespace;
     if (!current()) return;
     const visible = () => current() && !foregroundReads && !host.ownerDocument.hidden;
     const read = visible() ? session.loadList({ passive: true, isCurrent: visible, onAccepted: enableOpening }) : Promise.resolve();
     void read.finally(() => {
-      if (current()) refreshTimer = env.setTimeout(() => refreshRecent(epoch), 5000);
+      if (current()) refreshTimer = env.setTimeout(() => refreshBrowse(epoch), 5000);
     });
+  }
+  function scheduleBrowse() {
+    if (disposed || boundary.current().threadId || refreshTimer != null) return;
+    const epoch = refreshEpoch;
+    refreshTimer = env.setTimeout(() => refreshBrowse(epoch), 5000);
   }
   function scheduleRefresh(threadId, epoch) {
     if (disposed || epoch !== refreshEpoch || boundary.current().threadId !== threadId) return;
@@ -543,7 +548,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     activeComposer = control; return control;
   }
   const markers = promiseMarkers(cc, env);
-  view = mountThreads(host, { summaryActions, icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
+  view = mountThreads(host, { summaryActions, browseState: browseStateFor?.(initial), icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
       renderThreadHistory(node, entries, transcriptView, { chat: true });
       activeComposer?.historyRendered(node);
       hydrateDesignPreviews(node, fetchBlob);
@@ -551,10 +556,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       markers.showHistory(node, 'thread', boundary.current().threadId, entries);
     },
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
-    onOrder(order) {
-      stopRefresh();
-      if (order === 'recent') refreshRecent(refreshEpoch);
-    },
+    onOrder: scheduleBrowse,
     onSelect(id) {
       stopRefresh(); markers.clear(); sends = new Map(); native = false; change = null;
       selectionLead = null; selectionRecord = false; selectionObserved = false; selectionLocked = false; preparationTail = Promise.resolve();
@@ -587,6 +589,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     refresh({ ...session.snapshot(), selected: initialThreadId });
     view.open(initialThreadId);
   }
+  if (!switchFrom && !initialThreadId) scheduleBrowse();
   void opening.restore().then(() => { if (boundary.current().threadId) refresh(session.snapshot()); });
   return { invalidateFiling: id => session.invalidateFiling(id), destroy() {
     if (disposed) return; disposed = true; unsubscribeInventory(); stopRefresh(); markers.clear(); opening.dispose(); boundary.invalidate();

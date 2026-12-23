@@ -7,10 +7,10 @@ const { createFilingFreshness } = require('./thread_filing');
 // Keep the first accepted namespace pinned for the shell lifetime. Selection,
 // scope invalidation and DOM teardown belong only to the current opening.
 function createThreadPopover(cc) {
-  let namespace, filingScope, filings;
+  let namespace, filingScope, filings, browseState;
   function filingsFor({ scope, connectionGeneration }) {
     const key = JSON.stringify([scope, connectionGeneration]);
-    if (key !== filingScope) { filingScope = key; filings = createFilingFreshness(); }
+    if (key !== filingScope) { filingScope = key; filings = createFilingFreshness(); browseState = {}; }
     return filings;
   }
   return function mount(popover, options) {
@@ -56,8 +56,8 @@ function createThreadPopover(cc) {
       disposed = true;
       root.removeEventListener('click', copyMessage);
       boundary.invalidate();
-      root.remove();
       control?.destroy();
+      root.remove();
     }
     function unavailable() {
       if (!current()) return;
@@ -68,9 +68,9 @@ function createThreadPopover(cc) {
     root.append(message('Loading threads…'));
     root.addEventListener('click', copyMessage);
     popover.replaceChildren(root);
-    void mountThreadPanel(root, { ...options, cc, boundary, filingsFor, onScopeLost: unavailable,
+    void mountThreadPanel(root, { ...options, cc, boundary, filingsFor, browseStateFor: initial => { filingsFor(initial); return browseState; }, onScopeLost: unavailable,
       onClose: () => { if (current()) onClose?.(); },
-      onNavigate: (id, picker) => { if (current()) options.onNavigate?.(handle, id, picker); },
+      onNavigate: (id, picker, browseChoice) => { if (current()) options.onNavigate?.(handle, id, picker, browseChoice); },
       onRevoke: id => { if (current()) options.onRevoke?.(handle, id); },
       onBinding: (id, chat, receipts) => { if (current()) options.onBinding?.(handle, id, chat, receipts); },
       onSummary: (id, model, actions) => { if (current()) options.onSummary?.(handle, id, model, actions); },

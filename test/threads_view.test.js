@@ -21,6 +21,7 @@ function find(root, predicate) {
   for (const child of root.children) { const found = find(child, predicate); if (found) return found; }
 }
 const text = (root, value) => find(root, n => n.textContent === value);
+function all(root, predicate) { return [...(predicate(root) ? [root] : []), ...root.children.flatMap(child => all(child, predicate))]; }
 const fixtures = [
   { id: 'one', title: 'First thread', lane: 'Family', preview: 'Earlier update', history: [{ kind: 'input', text: 'First input' }, { kind: 'reply', text: 'First reply' }] },
   { id: 'two', title: 'Second thread', lane: 'Work', history: [{ kind: 'reply', text: 'Second reply' }] },
@@ -52,7 +53,7 @@ test('updates retain an open thread draft, and recent order follows supplied tim
   const { root, view } = setup();
   view.update([{ ...fixtures[0], updatedAt: 1 }, { ...fixtures[1], updatedAt: 2 }]);
   text(root, 'Recent').fire('click');
-  const rows = root.children.filter(n => n.className === 'threads-row');
+  const rows = all(root, n => n.className === 'threads-row');
   assert.deepEqual(rows.map(row => row.attributes['aria-label']), ['Open Second thread', 'Open First thread']);
   rows[1].fire('click');
   const draft = find(root, n => n.tagName === 'textarea'); draft.value = 'Keep this'; draft.fire('input');
@@ -84,12 +85,13 @@ test('By lane keeps equal labels separate by identity and keeps Recent independe
     { id: 'three', title: 'Unknown A', lane: 'Lane unavailable', laneGroupKey: 'lane:a' },
     { id: 'four', title: 'Unknown B', lane: 'Lane unavailable', laneGroupKey: 'lane:b' },
   ]);
-  assert.deepEqual(root.children.filter(n => n.className === 'threads-group').map(n => n.textContent),
+  text(root, 'Lanes').fire('click');
+  assert.deepEqual(all(root, n => n.className === 'threads-group-name').map(n => n.textContent),
     ['No lane', 'No lane', 'Lane unavailable', 'Lane unavailable']);
   text(root, 'Recent').fire('click');
-  assert.equal(root.children.filter(n => n.className === 'threads-group').length, 0);
-  assert.deepEqual(root.children.filter(n => n.className === 'threads-row').map(n => n.attributes['aria-label']),
-    ['Open Second thread', 'Open First thread', 'Open Unknown B', 'Open Unknown A']);
+  assert.equal(all(root, n => n.className === 'threads-group').length, 0);
+  assert.deepEqual(all(root, n => n.className === 'threads-row').map(n => n.attributes['aria-label']),
+    ['Open Second thread, needs you', 'Open First thread', 'Open Unknown B', 'Open Unknown A']);
 });
 
 test('ordinary detail exposes the three tabs without remounting the conversation', () => {
@@ -103,4 +105,40 @@ test('ordinary detail exposes the three tabs without remounting the conversation
   text(root, 'Thread').fire('click');
   assert.equal(find(root, n => n.tagName === 'textarea'), draft);
   assert.equal(draft.value, 'Keep this draft');
+});
+
+test('Recent first, true waiting sections, separate stable lane expansions and ordinary row selection', t => {
+  const { JSDOM } = require('jsdom');
+  const { readThreadList } = require('../renderer/next/threads_read_model');
+  const fixture = require('../pentacle-chat-core/tests/fixtures/thread-list-preview-v1.json');
+  const dom = new JSDOM('<div id="threads"></div>');
+  t.after(() => dom.window.close());
+  const root = dom.window.document.querySelector('#threads');
+  const picked = [];
+  const view = mountThreads(root, { onSelect: id => picked.push(id) });
+  view.update(readThreadList(fixture.list, { inventory: fixture.inventory, inventoryCurrent: true }));
+  const tab = name => [...root.querySelectorAll('.threads-tabs button')].find(el => el.textContent === name);
+  const rows = () => [...root.querySelectorAll('.threads-row')];
+  assert.equal(tab('Recent').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual([...root.querySelectorAll('.threads-section-title')].map(el => el.textContent), ['Needs you · 2', 'Latest activity']);
+  assert.deepEqual(rows().map(row => row.dataset.threadId), ['waiting-a', 'waiting-b', 'activity-a', 'activity-b', 'unknown-filing', 'unknown-none']);
+  assert.equal(rows()[0].querySelector('.threads-preview').textContent, 'Review the Beat and Melody editor.');
+  assert.equal(new Set(rows().map(row => row.querySelector('.threads-mark path').getAttribute('d'))).size, rows().length);
+  assert.equal(rows()[0].querySelector('.threads-lane-label').textContent, 'Twin lane');
+  assert.equal(rows().at(-1).querySelector('.threads-preview'), null);
+  assert.equal(rows().at(-1).querySelector('.threads-time'), null);
+  tab('Lanes').click();
+  const groups = [...root.querySelectorAll('.threads-group')];
+  assert.equal(groups.length, 4);
+  assert.deepEqual(groups.map(el => el.querySelector('.threads-group-name').textContent), ['Twin lane', 'Twin lane', 'No lane', 'Lane unavailable']);
+  assert.match(groups[0].textContent, /1 needs you.*2/);
+  assert.doesNotMatch(groups[2].textContent, /0 needs you/);
+  const second = groups[1];
+  if (second.getAttribute('aria-expanded') !== 'true') second.click();
+  const target = rows().find(row => row.dataset.threadId === 'waiting-b');
+  assert.ok(target);
+  assert.equal(target.querySelector('.threads-waiting-label').textContent, 'Needs you');
+  target.click();
+  assert.deepEqual(picked, ['waiting-b']);
+  view.destroy();
 });

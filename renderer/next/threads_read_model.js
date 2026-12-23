@@ -7,6 +7,7 @@ const {
   hasThreadAppendTarget, threadEntryBody, threadEntryPresentation, decodeThreadMilestone,
 } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { groupThreadsByLane } = require('../../pentacle-chat-core/src/services/threadLaneGroups.ts');
+const { threadMarks } = require('../../pentacle-chat-core/src/services/threadMarks.ts');
 const { threadListStatusFacts, threadDetailStatusFacts } = require('../../pentacle-chat-core/src/services/threadStatusFacts.ts');
 const { readFiling, filingHue } = require('./thread_filing');
 const { parseDashboardLinkEvent } = require('../../pentacle-chat-core/src/services/dashboardLinks.ts');
@@ -34,6 +35,7 @@ function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
   if (!list) throw new TypeError('Invalid thread list response');
   const groups = groupThreadsByLane(list.threads, currentInventory(inventory, inventoryCurrent));
   const byRow = new Map(groups.flatMap(group => group.rows.map(row => [row, group])));
+  const marks = threadMarks(list.threads.map(row => row.thread_id));
   const counts = new Map();
   for (const row of list.threads) counts.set(row.thread_id, (counts.get(row.thread_id) || 0) + 1);
   return list.threads.map(row => {
@@ -42,11 +44,11 @@ function readThreadList(reply, { inventory, inventoryCurrent = false } = {}) {
     const filing = counts.get(row.thread_id) === 1 ? readFiling(row) : null;
     const updatedAt = facts.lastVisibleAt === null ? NaN : Date.parse(facts.lastVisibleAt);
     return {
-      id: row.thread_id, title: row.title, threadState: row.state,
+      id: row.thread_id, title: row.title, mark: marks.get(row.thread_id), threadState: row.state,
       canonicalThreadId: row.canonical_thread_id, mergedInto: row.merged_into,
       laneGroupKey: group.key, ...lanePresentation(row.filing, group),
       filing, hue: filingHue(filing, { inventory, inventoryCurrent }),
-      lastVisibleAt: facts.lastVisibleAt, waiting: facts.waiting,
+      lastVisibleAt: facts.lastVisibleAt, waiting: facts.waiting, preview: row.status_preview,
       state: facts.waiting === true ? 'ask' : '', listFacts: facts,
       updatedAt: Number.isFinite(updatedAt) ? updatedAt : null,
     };

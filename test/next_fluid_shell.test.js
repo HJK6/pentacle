@@ -1615,6 +1615,8 @@ test('Threads opens a chat pane, sends in its own scope and survives other menus
   assert.equal(sent.length, 0);
   s.$('[aria-label=Settings]').click();
   s.$('.stage').click();
+  assert.equal(s.$('.pane').hidden, true, 'selecting a row opens the full pane');
+  pane.querySelector('[aria-label="Leave full screen"]').click();
   pane.querySelector('[aria-label="Full screen"]').click();
   assert.equal(s.$('.pane').hidden, true);
   pane.querySelector('[aria-label="Leave full screen"]').click();
@@ -2273,7 +2275,7 @@ function filingShell(t, native, link = false) {
   const hue = () => canvas()?.getAttribute('data-thread-lane-hue') || null;
   const overview = async () => {
     s.$('[aria-label=Threads]').click();
-    return eventually(() => s.$('.popover:not([hidden]) .threads-row'));
+    return eventually(() => s.$(`.popover:not([hidden]) [data-thread-id="${id}"]`));
   };
   return { ...s, id, filed, pending, appends, canvas, hue, overview,
     async select() { if (!link) (await overview()).click();
@@ -2427,7 +2429,8 @@ test('Threads popover immediately reprojects lane titles from authorized shell i
   s.frame({ connected: true, state_version: 1, work_lanes: inventory('Original') });
   s.$('button[aria-label="Threads"]').click();
   for (let i = 0; i < 80 && !s.$('.threads-row'); i++) await flush();
-  const headings = () => [...s.window.document.querySelectorAll('.threads-group')].map(n => n.textContent);
+  s.$('.threads-tabs button:last-child').click();
+  const headings = () => [...s.window.document.querySelectorAll('.threads-group-name')].map(n => n.textContent);
   assert.deepEqual(headings(), ['Original', 'Original']);
   s.frame({ type: 'work_lanes.inventory', ...inventory('Renamed') });
   assert.deepEqual(headings(), ['Renamed', 'Original']);
@@ -2496,3 +2499,37 @@ for (const closed of [false, true]) {
     assert.equal(s.$('.design-card').hidden, false);
   });
 }
+
+test('ordinary thread picker dismisses with trigger focus, restores browse state, and opens a full pane without changing the other draft', async t => {
+  const s = filingShell(t, false);
+  await flush(); s.choose('b');
+  const original = draft(s, '[data-pane=chat]', 'Draft for the other chat');
+  const trigger = s.$('[aria-label=Threads]'), popup = s.$('.popover');
+  await s.overview();
+  assert.equal(popup.querySelector('.threads-tabs button:first-child').getAttribute('aria-pressed'), 'true');
+  popup.querySelector('.threads-tabs button:last-child').click();
+  const firstGroup = popup.querySelector('.threads-group');
+  if (firstGroup.getAttribute('aria-expanded') !== 'true') firstGroup.click();
+  popup.querySelector('.threads-list').scrollTop = 39;
+  s.$('.rail').dispatchEvent(new s.window.MouseEvent('click', { bubbles: true }));
+  assert.equal(popup.hidden, true);
+  assert.equal(s.window.document.activeElement, trigger);
+  assert.equal(original.value, 'Draft for the other chat');
+  await s.overview();
+  assert.equal(popup.querySelector('.threads-tabs button:last-child').getAttribute('aria-pressed'), 'true');
+  assert.equal(popup.querySelector('.threads-list').scrollTop, 39);
+  popup.querySelector('.threads-group').focus();
+  s.window.document.activeElement.dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(popup.hidden, true);
+  assert.equal(s.window.document.activeElement, trigger);
+  assert.equal(original.value, 'Draft for the other chat');
+  await s.select();
+  assert.equal(popup.hidden, true);
+  const face = s.$('.thread-card:not([hidden])');
+  assert.ok(face);
+  assert.equal(s.shown().length, 1);
+  assert.equal(s.$('.pane').hidden, true);
+  face.querySelector('[aria-label="Close"]').click();
+  await flush();
+  assert.equal(s.$('[data-pane=chat] [data-next-message]').value, 'Draft for the other chat');
+});

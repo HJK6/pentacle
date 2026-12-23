@@ -257,3 +257,21 @@ test('changed selected overview and rejected scope invalidate the in-flight show
   assert.equal(adapter.snapshot().context.detailFacts, null);
   assert.equal(adapter.snapshot().context.appendTarget, null);
 });
+
+test('a newer list without a progress preview retires its old preview and a delayed older list cannot restore it', async () => {
+  let reads = 0, release;
+  const adapter = createFixtureReadAdapter({ request: async () => {
+    if (++reads === 1) return list([{ ...row, status_preview: 'Visible old progress' }]);
+    if (reads === 2) return new Promise(resolve => { release = resolve; });
+    if (reads === 3) return list([row]);
+    throw new Error('scope denied');
+  } });
+  await adapter.loadList();
+  assert.equal(adapter.snapshot().list[0].preview, 'Visible old progress');
+  const late = adapter.loadList(); await flush();
+  await adapter.loadList(); assert.equal(adapter.snapshot().list[0].preview, undefined);
+  release(list([{ ...row, status_preview: 'Stale progress' }])); await late;
+  assert.equal(adapter.snapshot().list[0].preview, undefined);
+  await adapter.loadList(); assert.deepEqual(adapter.snapshot().list, []);
+  adapter.destroy();
+});
