@@ -457,9 +457,9 @@ def test_committed_direct_user_event_wakes_route_reconciliation():
         ids_seen = []
         reconcile = h.composite.reconcile_direct_delivery
 
-        async def observe(ids=None):
+        async def observe(ids=None, **kwargs):
             ids_seen.append(ids)
-            await reconcile(ids)
+            await reconcile(ids, **kwargs)
             reconciled.set()
 
         h.composite.reconcile_direct_delivery = observe
@@ -474,4 +474,157 @@ def test_committed_direct_user_event_wakes_route_reconciliation():
         assert ids_seen == [{dispatch_id}]
         assert (await h.store.find_assistant_composite_route_by_dispatch(dispatch_id))["delivery_state"] == "landed"
 
+    run(body)
+
+
+async def _queue_direct_route_proof(h, input_id):
+    """Persist one exact accepted direct receipt and its native queued USER."""
+    import hashlib
+
+    route = await h.route(input_id, delivery="committed_pending")
+    dispatch_id = route["dispatch_id"]
+    wire = json.loads(route["route_json"])["direct_envelope"]["wire_body"]
+    birth = (await h.store.fetch_open_session_lifecycle(ROOT, pane_pid="4242"))["session_created_at"]
+    proof = dict(
+        to_stream_id=ROOT, from_stream_id=ASSISTANT, sender_kind="unknown", sender_verified=False,
+        proof_generation=h.generation, proof_session_created_at=birth,
+        proof_watermark=await h.store.fetch_session_event_watermark(ROOT),
+        proof_watermark_state="reachable", wire_text=wire, wire_length=len(wire),
+        wire_sha256=hashlib.sha256(wire.encode()).hexdigest(),
+    )
+    await h.store.append_send_receipt(
+        to_stream_id=ROOT, request_id=dispatch_id, receipt_id="receipt-" + input_id,
+        state="accepted", delivery="committed_pending_proof", submission_confirmed=False,
+        wire_text=wire, display_text=wire, attachments=[], from_stream_id=ASSISTANT,
+        meta_json=json.dumps({"_input_proof": proof}), reason="submit_unconfirmed", attempts=1,
+    )
+    stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    [event] = normalize_claude_jsonl_record({
+        "type": "attachment", "uuid": "queued-" + input_id, "sessionId": SESSION, "timestamp": stamp,
+        "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                       "prompt": '<pasted_content id="4385">\n' + wire
+                                 + '\n</pasted_content id="4385">'},
+    }, host="fixture-root", session_name="visible")
+    await append_ingested_event(
+        h.store, h.broadcast, event, recent_limit=100,
+        lifecycle=await h.store.fetch_open_session_lifecycle(ROOT, pane_pid="4242"),
+    )
+    return route
+
+
+def test_direct_queued_receipt_landing_rolls_back_with_route_update():
+    """A failed route UPDATE must roll back the receipt landing in the same transaction."""
+    async def body(h):
+        route = await _queue_direct_route_proof(h, "atomic-queued")
+        dispatch_id = route["dispatch_id"]
+        route_id = route["route_id"]
+
+        def install(conn):
+            conn.execute(
+                "CREATE TRIGGER reject_direct_route_landing "
+                "BEFORE UPDATE OF delivery_state ON v2_assistant_composite_routes "
+                f"WHEN OLD.route_id='{route_id}' AND NEW.delivery_state='landed' "
+                "BEGIN SELECT RAISE(ABORT, 'injected route update failure'); END"
+            )
+        await h.store.submit(install)
+
+        await h.composite.reconcile_direct_delivery({dispatch_id})
+
+        current = await h.store.find_assistant_composite_route_by_dispatch(dispatch_id)
+        receipt = await h.store.get_send_receipt(ROOT, dispatch_id)
+        assert current["delivery_state"] == "committed_pending"
+        assert receipt["state"] == "accepted"
+        assert receipt["delivery"] == "committed_pending_proof"
+
+        await h.store.submit(lambda conn: conn.execute("DROP TRIGGER reject_direct_route_landing"))
+        await h.composite.reconcile_direct_delivery({dispatch_id})
+        current = await h.store.find_assistant_composite_route_by_dispatch(dispatch_id)
+        receipt = await h.store.get_send_receipt(ROOT, dispatch_id)
+        assert current["delivery_state"] == "landed"
+        assert receipt["state"] == "landed" and receipt["delivery"] == "landed"
+    run(body)
+
+
+def test_direct_delivery_reconciliation_skips_a_failed_row():
+    """A timed out proof row does not block a later route in the same targeted batch."""
+    async def body(h):
+        failed = await _queue_direct_route_proof(h, "timeout-first")
+        later = await _queue_direct_route_proof(h, "after-timeout")
+        real_read = h.store.read_feature
+        failed_once = {"value": False}
+        timed_out = asyncio.Event()
+
+        async def one_timeout(fn, *args, **kwargs):
+            if kwargs.get("slow") and not failed_once["value"]:
+                failed_once["value"] = True
+                timed_out.set()
+                raise TimeoutError("injected direct proof timeout")
+            return await real_read(fn, *args, **kwargs)
+
+        h.store.read_feature = one_timeout
+        worker = asyncio.create_task(h.composite.run_direct_delivery_reconciliation())
+        h.composite.observe_direct_delivery({"stream_id": ROOT, "kind": "USER", "request_id": failed["dispatch_id"]})
+        h.composite.observe_direct_delivery({"stream_id": ROOT, "kind": "USER", "request_id": later["dispatch_id"]})
+        try:
+            await asyncio.wait_for(timed_out.wait(), timeout=1)
+            deadline = asyncio.get_running_loop().time() + 0.1
+            while asyncio.get_running_loop().time() < deadline:
+                route = await h.store.find_assistant_composite_route_by_dispatch(later["dispatch_id"])
+                if route["delivery_state"] == "landed":
+                    break
+                await asyncio.sleep(0.005)
+            assert route["delivery_state"] == "landed"
+            route = await h.store.find_assistant_composite_route_by_dispatch(failed["dispatch_id"])
+            assert route["delivery_state"] == "committed_pending"
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+    run(body)
+
+
+def test_direct_delivery_periodic_sweep_survives_proof_timeout_and_unrelated_wakes():
+    """The absolute sweep deadline is not reset by unrelated USER events."""
+    async def body(h):
+        route = await _queue_direct_route_proof(h, "timeout-then-sweep")
+        real_read = h.store.read_feature
+        failed_once = {"value": False}
+        timed_out = asyncio.Event()
+
+        async def one_timeout(fn, *args, **kwargs):
+            if kwargs.get("slow") and not failed_once["value"]:
+                failed_once["value"] = True
+                timed_out.set()
+                raise TimeoutError("injected direct proof timeout")
+            return await real_read(fn, *args, **kwargs)
+
+        h.store.read_feature = one_timeout
+        h.composite._direct_delivery_sweep_interval_s = 0.15
+        wake = h.composite._direct_delivery_wake
+        real_wait = wake.wait
+
+        async def capped_wait(idle_s):
+            return await real_wait(min(idle_s, 0.15))
+
+        wake.wait = capped_wait
+        worker = asyncio.create_task(h.composite.run_direct_delivery_reconciliation())
+        h.composite.observe_direct_delivery({"stream_id": ROOT, "kind": "USER", "request_id": route["dispatch_id"]})
+        try:
+            await asyncio.wait_for(timed_out.wait(), timeout=1)
+            for index in range(5):
+                await asyncio.sleep(0.04)
+                h.composite.observe_direct_delivery({
+                    "stream_id": ROOT, "kind": "USER", "request_id": f"assistant-direct-unrelated-{index}",
+                })
+            deadline = asyncio.get_running_loop().time() + 0.05
+            while asyncio.get_running_loop().time() < deadline:
+                current = await h.store.find_assistant_composite_route_by_dispatch(route["dispatch_id"])
+                if current["delivery_state"] == "landed":
+                    break
+                await asyncio.sleep(0.005)
+            assert current["delivery_state"] == "landed"
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
     run(body)

@@ -1376,7 +1376,7 @@ def _retained_send_events(conn, anchor):
     return hot if hot is not None else archived
 
 
-def _insert_observed_send_landing(conn, latest, *, reason):
+def _insert_observed_send_landing(conn, latest, *, reason, commit=True):
     return _insert_send_receipt_row(
         conn, to_stream_id=latest["to_stream_id"], request_id=latest["request_id"], receipt_id=latest["receipt_id"],
         state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
@@ -1384,7 +1384,7 @@ def _insert_observed_send_landing(conn, latest, *, reason):
         attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
         reason=reason, attempts=latest["attempts"], created_at=iso_now(),
         from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
-        actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
+        actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"], commit=commit)
 
 
 def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False, direct_dispatch_id=None):

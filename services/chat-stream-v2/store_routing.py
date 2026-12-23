@@ -2927,7 +2927,8 @@ class _RoutingStoreMixin:
                     # has durable evidence of actual consumption. Pending
                     # physical receipts also settle in this transaction.
                     if latest["state"] == "accepted" and latest["delivery"] in PENDING_DELIVERIES:
-                        _insert_observed_send_landing(conn, latest, reason="provider_queued" if queued else None)
+                        _insert_observed_send_landing(
+                            conn, latest, reason="provider_queued" if queued else None, commit=False)
                     merged_payload["direct_delivery_proof"] = {
                         "event_id": occurrence.anchor, "receipt_id": latest["receipt_id"],
                     }
