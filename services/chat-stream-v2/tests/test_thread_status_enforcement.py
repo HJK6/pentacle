@@ -1025,6 +1025,30 @@ def test_delegated_native_final_requires_committed_reply(tmp_path, monkeypatch, 
                   for item in json.loads(row["metadata"])["items"]]
         assert claims == (["ask"] if state == "final" else [])
 
+        import answer_notices
+        import thread_reply_duty
+        from unittest.mock import patch
+        from test_assistant_composite_addressing import SENDER
+        from test_thread_answer import bind
+
+        landed = thread_reply_duty.landed_at(json.loads(route["route_json"]))
+        with patch("thread_reply_duty.time.time", return_value=landed + 301):
+            await thread_reply_duty.return_due(h.composite)
+        if state == "final":
+            assert not await notices(h, answer_notices.DUE)
+            return
+        due, = await notices(h, answer_notices.DUE)
+        assert due["recipient_stream_id"] == SEAT_B
+        await bind(h, identity, SENDER)
+        assert await queue.deliver_now(due["notice_id"])
+        with patch("thread_reply_duty.time.time", return_value=landed + 302):
+            await thread_reply_duty.return_due(h.composite)
+        await queue.drain_once(kinds=[answer_notices.DUE], force=True)
+        delivered, = await notices(h, answer_notices.DUE)
+        assert delivered["delivered_at"] and delivered["recipient_stream_id"] == SENDER
+        assert h.inputs_at(SEAT_B) == 1 and h.inputs_at(SENDER) == 1
+        assert "Exact delegated question" not in delivered["body"]
+
     _run(tmp_path, journey, front_desk=True)
 
 
