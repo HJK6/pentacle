@@ -58,6 +58,14 @@ def _plus(conn, identity):
           AND l.lead_stream_id=c.stream_id AND l.lead_generation=c.generation""", (identity,)).fetchone()
 
 
+def history_chat(conn, identity):
+    """The Chat whose filed turns a thread shows, opened by the operator or registered by the desk."""
+    return _plus(conn, identity) or conn.execute("""SELECT c.*,f.position AS started FROM v2_thread_chats c
+        JOIN v2_thread_filing_state f ON f.source='desk_chat_started'
+          AND f.subject_stream=c.stream_id AND f.subject_id=c.thread_id
+        WHERE c.thread_id=? AND c.spawn_key=?""", (identity, DESK_CHAT + identity)).fetchone()
+
+
 def session_row(conn, stream):
     """The stream's session and whether it was read from the archive. A live row always wins."""
     row = _seat_conn(conn, stream)
