@@ -371,3 +371,195 @@ def test_cleanup_checks_every_linked_source(tmp_path, linked_to, guard, error):
             assert (await command(h, "show", tid))["revision"] == args["expected_revision"]
 
     run(tmp_path, body)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("action", ["finish", "park"])
+def test_desk_cleanup_accepts_exact_same_thread_operator_ruling(tmp_path, action):
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+    from test_thread_answer import ANSWER, answer, bind, rpc, save, seat
+    from test_thread_direct import prepare
+    from test_thread_record import enable as append_enabled, opened
+
+    async def journey(h):
+        await prepare(h)
+
+        def scope_lane(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_lanes SET stream_id=? WHERE lane_id=?",
+                             (h.composite.config.stream_id, LANE))
+
+        await h.store.submit(scope_lane)
+        tid = await opened(h, "Cleanup target")
+        other = await opened(h, "Different thread")
+        desk = seat(h, SEAT_A)
+        for identity in (tid, other):
+            await command(h, "file", identity, caller=desk, home_lane=LANE, expected_filing=0)
+        await append_enabled(h)
+        await h.ledger.request("setting.set", {"name": tags.EVOLUTION, "value": "off"}, OPERATOR)
+        sequence = await bind(h, tid)
+        saved = await save(h, tid, "local-ruling", "Finish or park this thread")
+        args = dict(await request(h, tid), ruling_message_id="local-ruling")
+        if action == "park":
+            args["due_at"] = "2099-01-01T00:00:00Z"
+        with pytest.raises(ValueError, match="thread_pending_reply"):
+            await command(h, action, tid, caller=desk, **args)
+        await rpc(h, ANSWER, seat(h), request_id="ruling-answer", **answer(saved, sequence))
+        args = dict(await request(h, tid), **{k: v for k, v in args.items()
+                                             if k in ("ruling_message_id", "due_at")})
+        wrong = dict(args, expected_revision=(await command(h, "show", other))["revision"])
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await command(h, action, other, caller=desk, **wrong)
+        with pytest.raises(ValueError):
+            await command(h, action, tid, caller=seat(h, SEAT_B), **args)
+        with pytest.raises(ValueError):
+            await command(h, action, tid, caller=OPERATOR, **args)
+        before = await timeline(h, tid)
+        # A forged operator-looking row must not gain authority.
+        def set_origin(conn, origin):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_routes SET operator_origin=? WHERE input_identity='local-ruling'",
+                             (origin,))
+
+        await h.store.submit(lambda conn: set_origin(conn, None))
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await command(h, action, tid, caller=desk, **args)
+        assert await timeline(h, tid) == before
+        from _shared.advisor_rule import OPERATOR_ORIGIN
+        await h.store.submit(lambda conn: set_origin(conn, OPERATOR_ORIGIN))
+        result = await command(h, action, tid, caller=desk, **args)
+        assert result["state"] == ("finished" if action == "finish" else "parked")
+        assert (await command(h, action, tid, caller=desk, **args))["revision"] == result["revision"]
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await command(h, "reopen", tid, caller=desk,
+                          **dict(await request(h, tid, "reopen-with-old-ruling"), ruling_message_id="local-ruling"))
+        assert (await command(h, "show", other))["state"] == "open"
+        assert (await h.ledger.request("setting.get", {"name": tags.EVOLUTION}, OPERATOR))["value"] == "off"
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("action", ["finish", "park"])
+@pytest.mark.parametrize("fault", ["none", "delete_user", "move_user", "delete_receipt", "move_route"])
+def test_same_thread_cleanup_requires_retained_admission_proof(tmp_path, action, fault):
+    import thread_composite
+    import thread_record
+    from test_assistant_composite_addressing import SEAT_A, _run
+    from test_thread_answer import ANSWER, answer, bind, rpc, save, seat
+    from test_thread_direct import prepare
+    from test_thread_record import enable, opened
+
+    async def journey(h):
+        await prepare(h)
+        def scope(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_lanes SET stream_id=? WHERE lane_id=?",
+                             (h.composite.config.stream_id, LANE))
+        await h.store.submit(scope)
+        origin = await opened(h, "Original")
+        other = await opened(h, "Other")
+        desk = seat(h, SEAT_A)
+        for tid in (origin, other):
+            await command(h, "file", tid, caller=desk, home_lane=LANE, expected_filing=0)
+        await enable(h)
+        await h.ledger.request("setting.set", {"name": tags.EVOLUTION, "value": "off"}, OPERATOR)
+        sequence = await bind(h, origin)
+        key = "proof-ruling"
+        saved = await save(h, origin, key, "Close this thread")
+        await rpc(h, ANSWER, seat(h), request_id="proof-answer", **answer(saved, sequence))
+        source = thread_composite.ThreadSource(h.ledger, origin, key)
+        target = other if fault == "move_route" else origin
+        target_source = thread_composite.ThreadSource(h.ledger, target, key)
+        def check(conn):
+            with conn:
+                row = thread_record.lookup(conn, key)
+                assert thread_composite._admission_proven(conn, row, source)
+                if fault == "none":
+                    return
+                if fault == "delete_user":
+                    changed = conn.execute("DELETE FROM session_event_tail WHERE event_id=?", (row["event_id"],))
+                elif fault == "move_user":
+                    changed = conn.execute("UPDATE session_event_tail SET stream_id=? WHERE event_id=?", ("thread:"+other, row["event_id"]))
+                elif fault == "delete_receipt":
+                    changed = conn.execute("DELETE FROM v2_send_receipts WHERE request_id=? AND to_stream_id=?", (key, source.stream))
+                elif fault == "move_route":
+                    changed = conn.execute("UPDATE v2_assistant_composite_routes SET stream_id=? WHERE route_id=?", (target_source.stream, row["route_id"]))
+                assert changed.rowcount == 1, "Mutation did not apply"
+                assert not thread_composite._admission_proven(conn, thread_record.lookup(conn,key), target_source)
+
+        await h.store.submit(check)
+        args = dict(await request(h, target), ruling_message_id=key)
+        if action == "park":
+            args["due_at"] = "2099-01-01T00:00:00Z"
+        if fault == "none":
+            result = await command(h, action, target, caller=desk, **args)
+            assert result["state"] == ("finished" if action == "finish" else "parked")
+        else:
+            with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+                await command(h, action, target, caller=desk, **args)
+            assert (await command(h, "show", target))["state"] == "open"
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("removed", [False, True])
+def test_historical_thread_operator_ruling_follows_status_source_visibility(tmp_path, monkeypatch, removed):
+    import thread_composite
+    import thread_status
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+    from test_thread_answer import seat
+    from test_thread_direct import install_transcript, native_event, prepare
+    from test_thread_public_filing import turn
+    from test_thread_record import enable
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, filing = await prepare(h)
+        install_transcript(h, monkeypatch)
+
+        def scope(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_lanes SET stream_id=? WHERE lane_id=?",
+                             (h.composite.config.stream_id, LANE))
+
+        await h.store.submit(scope)
+        key = "historical-ruling"
+        args = await turn(h, SEAT_B, key)
+        identity = args["thread_id"]
+        desk = seat(h, SEAT_A)
+        await command(h, "file", identity, caller=desk, home_lane=LANE, expected_filing=0)
+        assert (await ledger.request("thread.append.v1", args, OPERATOR))["state"] == "admitted"
+        await filing.tick()
+        await native_event(h, SEAT_B, "Final answer", "assistant", "historical-final")
+        await filing.tick()
+        await filing.tick()
+        await enable(h)
+        await ledger.request("setting.set", {"name": tags.EVOLUTION, "value": "off"}, OPERATOR)
+
+        def check(conn):
+            with conn:
+                source = thread_composite.ThreadSource(h.ledger, identity, key)
+                route = thread_composite.route(conn, key)
+                assert route["answered_by_event_id"]
+                assert thread_composite._admission_proven(conn, route, source)
+                subject = ("operator_message", source.stream, key)
+                assert thread_status.resolve_source(conn, ledger, identity, SEAT_A, subject)
+                if removed:
+                    changed = conn.execute("""UPDATE v2_thread_tags SET retired_at=?
+                        WHERE subject_kind=? AND subject_stream=? AND subject_id=?
+                        AND target_kind='thread' AND target_id=? AND retired_at IS NULL""",
+                        (tags.timestamp(), *subject, identity))
+                    assert changed.rowcount == 1
+                    assert thread_status.resolve_source(conn, ledger, identity, SEAT_A, subject) is None
+
+        await h.store.submit(check)
+        cleanup = dict(await request(h, identity), ruling_message_id=key)
+        if removed:
+            with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+                await command(h, "finish", identity, caller=desk, **cleanup)
+        else:
+            assert (await command(h, "finish", identity, caller=desk, **cleanup))["state"] == "finished"
+
+    _run(tmp_path, journey, front_desk=True)

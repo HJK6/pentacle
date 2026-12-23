@@ -346,7 +346,7 @@ def _record_filing(conn, identity, actor, generation, lanes, goal):
     return filing(conn, identity)
 
 
-def _operator_reference(conn, ledger, reference):
+def _operator_reference(conn, ledger, reference, actor, *, thread_id=None):
     """The caller supplies an ID, never the message, author or its ownership."""
     import assistant_owed
     import thread_public_append
@@ -354,6 +354,20 @@ def _operator_reference(conn, ledger, reference):
     stream = ledger.composite_stream
     if assistant_owed.operator_route(conn, stream, reference):
         return True
+    if thread_id is not None:
+        import thread_composite
+        import thread_status
+
+        subject = ("operator_message", "thread:" + thread_id, reference)
+        try:
+            if thread_status.resolve_source(conn, ledger, thread_id, actor, subject):
+                route = thread_composite.route(conn, reference)
+                source = thread_composite.ThreadSource(ledger, thread_id, reference)
+                if (route and route["stream_id"] == source.stream and route["input_identity"] == reference
+                        and thread_composite._admission_proven(conn, route, source)):
+                    return True
+        except thread_status.SOURCE_ERRORS:
+            pass
     entry = tags.resolve(conn, "direct_message", reference)
     if not entry or entry.author != "operator" or not entry.pointer.get("receipt_rowid"):
         return False
@@ -392,7 +406,8 @@ def desk_cleanup(conn, ledger, action, args, role, actor, generation):
     # The first transition can close the ruling's own thread. Only a stored
     # match for this actor, generation and exact request can reuse its proof.
     if not lifecycle.replay(conn, identity, action, args, actor, generation):
-        if not _operator_reference(conn, ledger, reference):
+        ruling_thread = identity if action in {"thread.finish", "thread.park"} else None
+        if not _operator_reference(conn, ledger, reference, actor, thread_id=ruling_thread):
             raise ValueError("thread_cleanup_unauthorized")
     # Publication-only promises have no input IDs. Preserve both forms in
     # place and return identifiers only, never private labels or content.
