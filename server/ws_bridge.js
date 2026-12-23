@@ -51,6 +51,17 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
     }
   }
 
+  // A tab that missed a list would stay wrong until the next change. Dropping its
+  // socket makes the page reconnect and start with a complete list.
+  function sendList(socket, payload) {
+    const drop = (error) => {
+      if (!error) return;
+      logger.warn(`[web] session list send failed: ${error.message}`);
+      try { if (typeof socket.terminate === 'function') socket.terminate(); else socket.close(); } catch { /* already gone */ }
+    };
+    try { socket.send(JSON.stringify(payload), drop); } catch (error) { drop(error); }
+  }
+
   /** Per-connection sender interface used by the shared handlers. */
   function createSender(socket) {
     let destroyed = false;
@@ -189,7 +200,7 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse, auth
         if (list && connection.sessionListChanges) {
           const known = list.base !== null && connection.listVersion === list.base;
           connection.listVersion = list.version;
-          rawSend(socket, { event, args: [known ? list.changes : list.full] });
+          sendList(socket, { event, args: [known ? list.changes : list.full] });
           continue;
         }
         if (event === 'chat-stream:frame' && args[0]?.type === 'assistant.thread_origins.changed') {

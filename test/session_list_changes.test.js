@@ -75,3 +75,48 @@ test('each tab gets one complete list first, and a tab that did not ask keeps co
   assert.deepEqual(second.frames.map(frame => 'sessions' in frame), [true]);
   assert.deepEqual(second.frames.map(second.decode), wire([lists[2]]));
 });
+
+test('a tab whose last list could not be sent recovers although nothing changes afterwards', async (t) => {
+  const { WebSocketServer, WebSocket } = require('ws');
+  const { createTransport } = require('../renderer/web_cc');
+  const previous = global.WebSocket;
+  global.WebSocket = WebSocket;
+  const wire = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  let transport;
+  t.after(async () => { transport?.close(); for (const socket of wire.clients) socket.terminate();
+    await new Promise(done => wire.close(done)); global.WebSocket = previous; });
+  await new Promise(done => wire.once('listening', done));
+  for (const failure of ['throws', 'reports']) {
+    let current = list(row('a')), opened = 0, fail = false, shown = null;
+    const bridge = createWsBridge({ logger: { warn() {} }, table: { 'chat-stream:get-state': { mode: 'invoke', handler: () => current } } });
+    wire.removeAllListeners('connection');
+    const connected = () => new Promise(done => wire.once('connection', () => setImmediate(done)));
+    wire.on('connection', (socket) => {
+      opened += 1;
+      const send = socket.send.bind(socket);
+      socket.send = (text, done) => {
+        if (!fail || !text.includes('session.inventory')) return send(text, done);
+        fail = false;
+        if (failure === 'throws') throw new Error('injected');
+        done(new Error('injected'));
+      };
+      bridge.addSocket(socket, { sessionListChanges: true });
+      socket.on('message', raw => { bridge.handleMessage(socket, raw.toString()); });
+      socket.on('close', () => bridge.removeSocket(socket));
+    });
+    const first = connected();
+    transport = createTransport({ url: `ws://127.0.0.1:${wire.address().port}/cc?lists=changes`, logger: { warn() {} } });
+    transport.on('chat-stream:frame', frame => { shown = frame.sessions; });
+    transport.onReconnect(() => { void transport.call('chat-stream:get-state').then(state => { shown = state.sessions; }); });
+    const until = async (check) => { for (let i = 0; i < 300 && !check(); i++) await new Promise(done => setTimeout(done, 10)); assert.ok(check()); };
+    await first;
+    bridge.broadcast('chat-stream:frame', current);
+    await until(() => shown?.length === 1);
+    current = list(row('a'), row('b'));
+    fail = true;
+    bridge.broadcast('chat-stream:frame', current);
+    await until(() => shown?.length === 2);
+    assert.equal(opened, 2, failure);
+    transport.close();
+  }
+});
