@@ -870,3 +870,207 @@ test('reselecting an older retained revision checks changed screens before selec
   assert.equal(x.reader().selected('example').manifest.revision_id, old.revision_id);
   assert.deepEqual(checked, [['a', 'b'], ['a'], ['a'], ['a']]);
 });
+
+const twoScreens = extra => ({ views: { a: fixture.page('A'), b: fixture.page('B'), ...extra } });
+const selectedId = x => x.reader().selected('example').manifest.revision_id;
+
+test('a capture failure on a complete drop reports its own reason and keeps the selection', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const first = await x.publish();
+  await x.write('a.html', fixture.page('Changed'));
+  // A recorded flow on the failed screen must not hide why the screen failed.
+  x.edit(d => { d.flows = [{ id: 'tour', title: 'Tour', entry: 'a.html', view_ids: ['a'], viewport: { width: 800, height: 600 }, steps: [{ action: 'assert', name: 'Heading', selector: 'h1' }] }]; });
+  x.fake.hooks.capture = async () => { throw new Error('screenshot failed here'); };
+  await assert.rejects(x.publish(), /^Error: view a is incomplete: screenshot failed here$/);
+  assert.equal(selectedId(x), first.revision_id);
+  assert.deepEqual(x.revisions(), [first.revision_id]);
+});
+
+test('a capture failure leaves no orphan digest in the recorded draft', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  x.edit(d => { d.complete = false; d.missing_paths = ['missing.html']; });
+  const capture = x.fake.hooks.capture;
+  x.fake.hooks.capture = async options => { if (path.basename(options.file) === 'a.png') throw new Error('screenshot failed here'); return capture(options); };
+  const draft = await x.publish();
+  assert.equal(draft.current, false);
+  const [failed, passed] = x.revision(draft.revision_id).manifest.views;
+  assert.deepEqual(failed.compatibility, { status: 'incomplete', reason: 'screenshot failed here', fallback: null });
+  assert.equal(failed.prepared, undefined); assert.equal(failed.prepared_content_sha256, undefined);
+  assert.match(passed.prepared_content_sha256, /^[a-f0-9]{64}$/);
+});
+
+test('a screen that fails preparation cannot become part of the current design', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const first = await x.publish();
+  await x.write('b.html', '<img src="missing.png">');
+  await assert.rejects(x.publish(), /view b is incomplete: .*missing\.png/);
+  assert.equal(selectedId(x), first.revision_id);
+  assert.deepEqual(x.revisions(), [first.revision_id]);
+});
+
+test('a browser that goes away stops the recording at the first screen', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens({ c: fixture.page('C') }));
+  let connected = true, attempts = 0;
+  t.mock.method(require('playwright').chromium, 'launch', async () => ({ version: () => 'fake-1', isConnected: () => connected, close: async () => {} }));
+  x.fake.hooks.capture = async ({ launch }) => { await launch(); attempts++; connected = false; throw new Error('Target page, context or browser has been closed'); };
+  const error = await x.publish().then(() => null, caught => caught);
+  assert.equal(attempts, 1, 'no later screen was tried');
+  assert.equal(error.message, 'a: capture browser stopped: Target page, context or browser has been closed');
+  assert.equal(x.reader().catalog().projects.length, 0);
+});
+
+// A published revision rewritten and re-identified, then selected, as other code could have left it.
+async function alteredRevision(x, alter) {
+  const published = x.revision((await x.publish()).revision_id), dir = path.join(x.root, 'altered');
+  fs.cpSync(published.dir, dir, { recursive: true });
+  const manifest = L.readJson(path.join(dir, 'manifest.json'));
+  alter(manifest, dir);
+  delete manifest.revision_id; L.atomicJson(path.join(dir, 'manifest.json'), manifest);
+  const altered = L.finalize(dir);
+  fs.cpSync(dir, path.join(x.library, 'projects/example/revisions', altered.revision_id), { recursive: true });
+  L.atomicJson(path.join(x.library, 'projects/example/current.json'), { schema: 'design-current.v1', project_id: 'example', revision_id: altered.revision_id });
+  return { altered, dir, good: published.manifest.revision_id };
+}
+const markIncomplete = view => { view.compatibility = { status: 'incomplete', reason: 'it never loaded', fallback: null }; };
+// A complete revision holding a blank screen, as an earlier publisher selected it.
+async function blankRevision(x, id) {
+  const { altered, dir, good } = await alteredRevision(x, (manifest, dir) => {
+    const view = manifest.views.find(v => v.id === id);
+    for (const rel of [view.prepared, view.thumbnail.path, ...view.screenshots.map(shot => shot.path)]) fs.rmSync(path.join(dir, rel));
+    for (const key of ['prepared', 'prepared_content_sha256', 'generated', 'thumbnail', 'screenshots']) delete view[key];
+    markIncomplete(view);
+  });
+  return { blank: altered, dir, good };
+}
+
+test('an older revision with a blank screen stays readable but cannot be selected again', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const { blank, dir, good } = await blankRevision(x, 'b');
+  assert.equal(L.verifyRevision(dir).revision_id, blank.revision_id);
+  assert.equal(x.reader().selected('example').sync, 'verified');
+  assert.equal(selectedId(x), blank.revision_id);
+  const refused = /view b is incomplete: it never loaded/;
+  // Publishing the same drop finds that revision and must not report it as current.
+  fs.rmSync(path.join(x.library, 'projects/example/revisions', good), { recursive: true });
+  await assert.rejects(x.publish(), refused);
+  assert.throws(() => L.rollback({ library: x.library, project: 'example', revision: blank.revision_id }), refused);
+  const other = path.join(x.root, 'other-library');
+  assert.throws(() => L.publishRevision({ dir, library: other }), refused);
+  assert.equal(fs.existsSync(other), false);
+});
+
+function browsers(t) {
+  const cache = scratch(t), before = { PENTACLE_CHROME: process.env.PENTACLE_CHROME, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH };
+  delete process.env.PENTACLE_CHROME; process.env.PLAYWRIGHT_BROWSERS_PATH = cache;
+  t.after(() => { for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
+  return cache;
+}
+
+test('capture uses the named browser and never falls back to system Chrome', t => {
+  browsers(t);
+  assert.throws(() => R.launchOptions(), /PENTACLE_CHROME/);
+  assert.throws(() => R.pinnedBrowser('darwin-arm64'), /is missing at .*npx playwright@1\.63\.0 install chromium/);
+  assert.throws(() => R.pinnedBrowser('plan9-mips'), /No pinned capture browser .*PENTACLE_CHROME/);
+  process.env.PENTACLE_CHROME = '/named/chrome';
+  assert.equal(R.launchOptions().executablePath, '/named/chrome');
+});
+
+test('a browser in the cache is used only when its SHA-256 and version match the pin', { skip: process.platform === 'win32' }, t => {
+  const cache = browsers(t), { revision, version, builds } = R.PINNED_BROWSER, build = builds['darwin-arm64'];
+  const file = path.join(cache, 'chromium-' + revision, ...build.executable), pinned = build.sha256;
+  t.after(() => { build.sha256 = pinned; });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const fake = reported => { fs.writeFileSync(file, `#!/bin/sh\necho "Google Chrome for Testing ${reported}"\n`, { mode: 0o755 }); return L.sha256(fs.readFileSync(file)); };
+  fake(version);
+  assert.throws(() => R.pinnedBrowser('darwin-arm64'), /SHA-256 does not match/);
+  build.sha256 = fake('999.0.0.0');
+  assert.throws(() => R.pinnedBrowser('darwin-arm64'), /reports a different version/);
+  build.sha256 = fake(version);
+  assert.equal(R.pinnedBrowser('darwin-arm64'), file);
+});
+
+test('a failed re-capture makes the screen incomplete and leaves the earlier picture alone', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const first = await x.publish(), out = path.join(x.root, 'derived'), before = png(x, first.revision_id, 'a');
+  x.fake.hooks.capture = async ({ file }) => { fs.writeFileSync(file, 'half a picture'); throw new Error('page error after the picture'); };
+  await assert.rejects(x.cli('record', '--revision', first.revision_id, '--out', out), /view a is incomplete: page error after the picture/);
+  const shots = path.join(out, fs.readdirSync(out)[0], 'screenshots');
+  assert.deepEqual(fs.readFileSync(path.join(shots, 'a.png')), before);
+  assert.deepEqual(fs.readdirSync(shots).sort(), ['a.png', 'b.png']);
+});
+
+test('a failed re-capture of a draft lists no picture for the failed screen', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  x.edit(d => { d.complete = false; d.missing_paths = ['missing.html']; });
+  const draft = await x.publish();
+  x.fake.hooks.capture = async () => { throw new Error('page error'); };
+  const again = await x.cli('record', '--revision', draft.revision_id, '--out', path.join(x.root, 'derived'));
+  const view = L.readJson(path.join(again.dir, 'manifest.json')).views[0];
+  assert.equal(view.compatibility.status, 'incomplete');
+  assert.equal(view.screenshots, undefined); assert.equal(view.thumbnail, undefined);
+});
+
+test('source pictures named by preparation still publish', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: '<img src="missing.png">' }, files: { 'still.png': 'picture' } });
+  x.edit(d => { d.views[0].fallback = 'still.png'; d.views.push({ ...d.views[0], id: 'image', entry: 'still.png', fallback: undefined }); });
+  const published = await x.publish();
+  assert.equal(published.current, true);
+  assert.deepEqual(x.revision(published.revision_id).manifest.views.map(v => [v.compatibility.status, v.screenshots[0].path]),
+    [['screenshot/video-only', 'source/still.png'], ['screenshot/video-only', 'source/still.png']]);
+});
+
+test('a retained incomplete screen is captured and thumbnailed again, not copied', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens());
+  const { good } = await alteredRevision(x, manifest => markIncomplete(manifest.views[0]));
+  fs.rmSync(path.join(x.library, 'projects/example/revisions', good), { recursive: true });
+  x.edit(d => { d.views[0].title = 'Renamed'; });
+  const next = await x.publish();
+  assert.deepEqual(next.counts, { captured: 1, reused: 1 });
+  assert.deepEqual(next.thumbnails, { made: 1, reused: 1 });
+  assert.equal(next.current, true);
+});
+
+test('a browser that cannot start stops at the first screen after one attempt', async t => {
+  const x = lab(t); fixture.pages(x.drop, twoScreens({ c: fixture.page('C') }));
+  let starts = 0;
+  t.mock.method(require('playwright').chromium, 'launch', async () => { starts++; throw new Error('Browser closed during startup'); });
+  x.fake.hooks.capture = async ({ launch }) => { await launch(); };
+  const error = await x.publish().then(() => null, caught => caught);
+  assert.equal(starts, 1, 'no second start');
+  assert.equal(error.message, 'a: capture browser did not start: Browser closed during startup');
+});
+
+const closedDuringStartup = async () => { throw new Error('Browser closed during startup'); };
+const goneBrowser = async () => ({ version: () => 'fake-1', isConnected: () => false, close: async () => {} });
+for (const [when, profiled, launched] of [
+  ['cannot start before the first screen', false, closedDuringStartup],
+  ['cannot start at the first screen', true, closedDuringStartup],
+  ['goes away at the first screen', true, goneBrowser],
+]) {
+  test(`a re-record whose browser ${when} cannot be published`, async t => {
+    const x = lab(t); fixture.pages(x.drop, twoScreens());
+    const first = await x.publish(), out = path.join(x.root, 'derived'), before = png(x, first.revision_id, 'a');
+    t.mock.method(require('playwright').chromium, 'launch', launched);
+    if (!profiled) x.fake.hooks.captureProfile = undefined;
+    x.fake.hooks.capture = async ({ launch }) => { await launch(); throw new Error('Target closed'); };
+    await assert.rejects(x.cli('record', '--revision', first.revision_id, '--out', out), /^Error: a: capture browser (did not start|stopped): /);
+    const dir = path.join(out, fs.readdirSync(out)[0]);
+    L.finalize(dir);
+    assert.throws(() => L.publishRevision({ dir, library: path.join(x.root, 'other') }), /view a is incomplete/);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'screenshots/a.png')), before);
+  });
+}
+
+test('a prepared page that cannot be written still publishes the named source picture', async t => {
+  const x = lab(t); fixture.pages(x.drop, { views: { a: fixture.page('A') }, files: { 'still.png': 'picture' } });
+  x.edit(d => { d.views[0].fallback = 'still.png'; });
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+    if (String(file).endsWith(path.join('prepared', 'a.html'))) throw new Error('disk full');
+    return write(file, ...rest);
+  });
+  const published = await x.publish();
+  assert.equal(published.current, true);
+  const [view] = x.revision(published.revision_id).manifest.views;
+  assert.deepEqual([view.compatibility.status, view.screenshots[0].path, view.prepared], ['screenshot/video-only', 'source/still.png', undefined]);
+});
