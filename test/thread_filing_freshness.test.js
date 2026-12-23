@@ -69,7 +69,7 @@ for (const next of [filing(2, null, 'gray'), filing(2, 'lane-two', 'chartreuse')
     x.setList(next); await x.adapter.loadList();
     assert.equal(x.hue(), 'neutral', 'newer overview immediately neutralizes detail');
     x.pending[0](show(filing(1))); await late;
-    assert.equal(x.hue(), 'neutral', 'late stale show cannot revive tint');
+    assert.equal(x.hue(), 'neutral', 'late stale show cannot revive the hue');
     x.delay(false); x.setShow(next); await x.refresh();
     assert.equal(x.hue(), next.home_lane ? 'chartreuse' : 'neutral');
   });

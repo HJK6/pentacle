@@ -381,12 +381,12 @@ function updateThreadSummary(control, id, model, actions) {
     paintSourceMarkers(card.transcript, model.summary, source => nativeRow(card.transcript, stream, source));
   }
 }
-function tintThread(control, id, hue) {
+function colorThreadMark(control, id, hue) {
   if (control !== activeThread || id !== threadContext?.id) return 'neutral';
   const seat = threadSeat(), stream = threadStream();
   if (threadContext.chat && !stream) hue = 'neutral';
   threadContext.hue = hue;
-  if (seat && stream && cards[seat].id === stream) cards[seat].setFilingHue(hue);
+  if (seat && stream && cards[seat].id === stream) cards[seat].setThreadMarkHue(hue);
   return hue;
 }
 function navigateThread(control, id, picker) {
@@ -1042,7 +1042,7 @@ function renderPopover() {
         await questionNotifications.refreshIdentities();
         if (threadContext !== context || !questionNotifications.values().some(row => row.question?.question_id === id && row.question.state === 'open')) return;
         setLanesVisible(true, 'questions'); questionsControl?.showQuestion(id);
-      }, onFiling: tintThread, leadChange, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
+      }, onFiling: colorThreadMark, leadChange, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
       subscribeInventory: listener => { laneListeners.add(listener); return () => laneListeners.delete(listener); },
     });
@@ -1210,7 +1210,7 @@ function syncLayout(admitted = null) {
     else card.element.dataset.pane = key;
     const id = key === seat ? stream : state.layout[key];
     card.setStream(id, id && admitted?.stream_id === id ? admitted : null, key === seat && stream ? threadContext : null);
-    card.setFilingHue(key === seat && stream ? threadContext.hue : 'neutral');
+    card.setThreadMarkHue(key === seat && stream ? threadContext.hue : 'neutral');
     card.setVisible(!!id && visible.cards.includes(key), state.layout.solo === key, overlay);
   }
   if (!seat || stream) delete threadCard.dataset.pane;

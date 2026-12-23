@@ -2215,7 +2215,7 @@ function filingShell(t, native, link = false) {
   const inventory = (...lanes) => ({ lanes: lanes.map(lane => ({ title: 'Twin', state: 'active',
     ...(typeof lane === 'string' ? { lane_id: lane } : lane) })) });
   let listFiling = filed(5), showFiling = filed(5), poll, disconnect, delayed = false, epoch = 1, open = true;
-  let namespace = 'a'.repeat(64), nativeChat = binding;
+  let namespace = 'a'.repeat(64), nativeChat = binding, otherShown = false;
   const pending = [], appends = [], timelineRows = threadWire.timeline.entries.slice();
   const context = () => ({ ...threadWire.show, filing: showFiling,
     ...(native ? { ...(nativeChat ? { chat: nativeChat } : {}), lead: nativeChat, lead_qualifies: !!nativeChat,
@@ -2252,8 +2252,11 @@ function filingShell(t, native, link = false) {
           { ...row, thread_id: 'other-thread', canonical_thread_id: 'other-thread', title: 'Other', filing: filed(1, 'lane-two', 'rose') }] };
       },
       async threadShow(_scope, threadId) {
-        if (threadId !== id) return { ...threadWire.show, thread_id: threadId, canonical_thread_id: threadId,
-          title: 'Other', filing: filed(1, 'lane-two', 'rose') };
+        if (threadId !== id) {
+          otherShown = true;
+          return { ...threadWire.show, thread_id: threadId, canonical_thread_id: threadId,
+            title: 'Other', filing: filed(1, 'lane-two', 'rose') };
+        }
         const reply = context();
         return delayed ? new Promise(resolve => pending.push(() => resolve(reply))) : reply;
       },
@@ -2270,12 +2273,13 @@ function filingShell(t, native, link = false) {
     });
   });
   const canvas = () => s.$('.chat-card:not([hidden]) .thread');
-  const hue = () => canvas()?.getAttribute('data-thread-lane-hue') || null;
+  const headerMark = () => s.$('.chat-card:not([hidden]) :is(.next-chat-machine[data-hue],.threads-mark-wrap[data-hue])');
+  const hue = () => { const key = headerMark()?.getAttribute('data-hue'); return key && key !== 'neutral' ? key : null; };
   const overview = async () => {
     s.$('[aria-label=Threads]').click();
     return eventually(() => s.$('.popover:not([hidden]) .threads-row'));
   };
-  return { ...s, id, filed, pending, appends, canvas, hue, overview,
+  return { ...s, id, filed, pending, appends, canvas, headerMark, hue, overview, otherShown: () => otherShown,
     async select() { if (!link) (await overview()).click();
       await eventually(() => poll && canvas() && s.$('.chat-card:not([hidden]) [data-next-message]')); },
     setList(value) { listFiling = value; }, setShow(value) { showFiling = value; },
@@ -2299,7 +2303,7 @@ for (const native of [false, true]) {
       await eventually(() => s.pending.length);
       s.setList(clear ? s.filed(6, null, 'gray') : s.filed(6, 'lane-two', 'chartreuse'));
       const listRow = await s.overview();
-      assert.equal(listRow.hasAttribute('data-thread-lane-hue'), false);
+      assert.equal(listRow.getAttribute('data-hue'), clear ? 'neutral' : 'chartreuse');
       assert.equal(s.hue(), null, 'overview must neutralize the still-mounted detail');
       s.pending.shift()(); await pending;
       assert.equal(s.hue(), null, 'late N show cannot reintroduce a stale hue');
@@ -2326,7 +2330,7 @@ for (const native of [false, true]) {
     const pending = s.refresh(); await eventually(() => s.pending.length);
     await s.overview();
     s.$('.popover [data-thread-id=other-thread]').click();
-    await eventually(() => s.hue() === 'rose');
+    await eventually(() => s.otherShown() && s.hue() === 'rose');
     s.pending.shift()(); await pending;
     assert.equal(s.hue(), 'rose');
     assert.match(s.$('.chat-card:not([hidden]) .next-chat-title').textContent, /Other/);
@@ -2341,7 +2345,11 @@ for (const native of [false, true]) {
     for (const { key, hex } of palette) {
       s.setShow(s.filed(5, 'lane-one', key)); await s.refresh();
       assert.equal(s.hue(), key);
-      assert.equal(canvas.style.getPropertyValue('--thread-lane-color'), hex);
+      assert.equal(s.headerMark().style.getPropertyValue('--thread-lane-color'), hex);
+      for (const surface of s.window.document.querySelectorAll('.chat-card:not([hidden]) :is(.thread,.thread-summary-panel)')) {
+        assert.equal(surface.style.getPropertyValue('--thread-lane-color'), '');
+        assert.equal(surface.closest('[data-hue]'), null, 'surface must not inherit a thread lane hue');
+      }
       assert.equal(s.canvas(), canvas);
       assert.equal(s.$('.chat-card:not([hidden]) [data-next-message]'), input);
       assert.equal(input.value, 'One synthetic send');
@@ -2375,7 +2383,6 @@ for (const native of [false, true]) {
     const full = s.$('.chat-card:not([hidden]) .fullscreen'); full.click();
     assert.equal(s.hue(), 'sky'); assert.equal(s.canvas(), canvas);
     full.click(); assert.equal(s.hue(), 'sky');
-    assert.equal(s.$('[data-pane=assistant] .thread')?.hasAttribute('data-thread-lane-hue'), false);
     if (native) input.dispatchEvent(new s.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     else s.$('.chat-card:not([hidden]) [data-next-send]').click();
     await eventually(() => native ? s.calls.some(([kind]) => kind === 'send') : s.appends.length);
@@ -2387,12 +2394,11 @@ for (const native of [false, true]) {
     s.disconnect(); assert.equal(s.hue(), null);
     s.otherAccount(); s.pending.shift()(); await pending;
     assert.equal(s.hue(), null);
-    assert.equal(s.window.document.querySelector('[data-thread-lane-hue]'), null);
     s.choose('b'); assert.equal(s.hue(), null, 'standalone Chat is neutral');
   });
 }
 
-test('registered Chat binding loss immediately hides stale tint from both faces until a current show verifies the ledger route', async t => {
+test('registered Chat binding loss immediately hides stale header hue from both faces until a current show verifies the ledger route', async t => {
   const s = filingShell(t, true);
   await s.select(); await eventually(() => s.hue() === 'cyan');
   s.delay(true); const pending = s.refresh(); await eventually(() => s.pending.length);

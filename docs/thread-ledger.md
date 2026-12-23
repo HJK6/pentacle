@@ -303,21 +303,21 @@ authorized lane inventory. Counts and attention totals cover received rows
 only, and a lane refresh reprojects the accepted list without a list fetch.
 Recent retains its own waiting-first order.
 
-The Web conversation canvas uses the canonical `pentacle-chat-core/lane_hues.json`
-palette bundled with the renderer. A current contextual show with an assigned
-home lane and a known color key can tint the selected thread's transcript by 8%
-in sRGB over the theme surface. The same treatment applies to the registered
-Chat face and the ledger history face. A current authorized inventory must
-resolve the exact lane ID. List rows keep their ordinary background and use
-the authorized overview for lane accents.
+The Web thread list and header marks use the canonical
+`pentacle-chat-core/lane_hues.json` palette bundled with the renderer. A current
+contextual show with an assigned home lane and a known color key supplies the
+header mark hue in the registered Chat and ledger history faces. A current
+authorized inventory must resolve the exact lane ID. List marks use the
+authorized overview. Thread conversation, Status and Event log use the
+ordinary theme surface.
 
 For a connection scope, overview and contextual reads share a per-thread filing
 sequence watermark. Sequences must be nonnegative safe integers, and zero is
 reserved for an unfiled thread. A newer overview immediately clears a stale
-detail tint until a current contextual show catches up. Equal-sequence hue
+detail mark hue until a current contextual show catches up. Equal-sequence hue
 resolution follows request order, and conflicting lane IDs require another
 read. Missing inventory, invalid filings, and scope or binding invalidation
-clear the tint. The selected conversation rechecks filing on the existing
+clear the mark hue. The selected conversation rechecks filing on the existing
 detail refresh and browser focus paths while retaining draft and history state.
 Its passive `thread-ledger:show` Web bridge mode uses the same daemon read and
 can retire a withdrawn append grant. It cannot establish or replace a grant,

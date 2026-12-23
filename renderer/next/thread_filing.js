@@ -104,12 +104,9 @@ function createFilingFreshness() {
     publish() { for (const listener of listeners) listener(); } };
 }
 
-function setLaneHue(element, key, canvas = false) {
+function setLaneHue(element, key) {
   const hue = laneHue(key), color = colors.get(hue);
-  if (canvas) {
-    if (color) element.setAttribute('data-thread-lane-hue', hue);
-    else element.removeAttribute?.('data-thread-lane-hue');
-  } else element.setAttribute('data-hue', hue);
+  element.setAttribute('data-hue', hue);
   if (color) element.style?.setProperty('--thread-lane-color', color);
   else element.style?.removeProperty('--thread-lane-color');
 }
