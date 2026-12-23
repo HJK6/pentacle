@@ -2363,6 +2363,9 @@ class SpawnCtl:
         stage a token, create a pane, or otherwise begin dispatch.
         """
         host = str(msg.get("host") or local_host).strip()
+        if host != local_host and str(msg.get("provider") or "").strip() == "cursor":
+            # Refused first, as an immediate start does, so no host answer can hide the sentence.
+            raise VerbError("cursor_remote_unsupported", cursor_refusal("cursor_remote_unsupported"))
         # Everything up to the lane check is local, so a refused insert never
         # contacts the target; an unknown target is still refused first.
         self.require_known_host(host, local_host, "schedule.insert")
@@ -2658,6 +2661,9 @@ class SpawnCtl:
         # a dead host costs nothing and never stalls (spec item 2). Without a
         # `hosts` pool v2 stays localhost-only.
         if host != local_host:
+            if str(msg.get("provider") or "").strip() == "cursor":
+                # Refused before the peer probe, so an offline peer cannot hide the sentence.
+                raise VerbError("cursor_remote_unsupported", cursor_refusal("cursor_remote_unsupported"))
             if self.hosts is None:
                 raise VerbError("unsupported_host", "v2 spawn is localhost-only in this increment")
             if raw_resume_session_id is None:

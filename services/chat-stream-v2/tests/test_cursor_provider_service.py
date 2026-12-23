@@ -170,6 +170,45 @@ def test_scheduled_start_refusals_use_sentences(tmp_path, stub, case):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('path', ['spawn', 'schedule'])
+@pytest.mark.parametrize('provider,code', [('cursor', 'cursor_remote_unsupported'), ('codex', 'host_offline')])
+def test_remote_target_with_an_offline_peer(tmp_path, stub, path, provider, code):
+    """Cursor is refused as remote before the peer probe; other providers still probe."""
+    from test_account_schedule_journey import fixture
+    from test_qa_dispatch_counter import SPEC
+    from datetime import datetime, timedelta, timezone
+    probes = []
+
+    async def offline(host, verb):
+        probes.append((host, verb))
+        raise VerbError('host_offline', f'{host} is offline')
+
+    async def run():
+        store, runtime, pane, ctl, surface, message = await fixture(tmp_path)
+        try:
+            ctl.machine = machine_for(stub, tmp_path)
+            ctl.hosts = SimpleNamespace(peers={}, known=lambda host: True, ensure_reachable=offline)
+            template = ({'provider': 'cursor', 'model': 'auto', 'effort': 'default'} if provider == 'cursor'
+                        else {'provider': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high'})
+            with pytest.raises(VerbError) as refused:
+                if path == 'spawn':
+                    await ctl.spawn(message('spawn', host='peer', objective='Remote start', **template), 'localhost')
+                else:
+                    await surface.schedule_insert(message(
+                        'schedule.insert', fires_at_utc=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                        target_host='peer', spec_ids=[SPEC], objective='Remote start', initial_prompt='hello',
+                        **template))
+            return refused.value
+        finally:
+            store.stop()
+    refused = asyncio.run(run())
+    assert refused.code == code
+    if provider == 'cursor':
+        assert str(refused) == SENTENCES[code] and probes == []
+    else:
+        assert probes
+
+
 def fire_after_insert(tmp_path, template, before_fire):
     """Insert a valid local schedule, change the machine, fire it; return the refusal and receipt."""
     from test_account_schedule_journey import fixture
