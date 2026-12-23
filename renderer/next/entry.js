@@ -212,8 +212,7 @@ const chatWindow = createChatWindow({
     laneTargets: laneNameTargets,
     assistantLabels: assistantLabels.labels,
     paintMedia(element) {
-      markDesignLinks(element, designCard.hidden ? null : currentDesignPath);
-      markDashboardLinks(element, hostedMounted?.slot ?? null);
+      markLinks(element);
       pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
       hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
       imageAttachments.hydrate(element);
@@ -858,7 +857,7 @@ function renderPopover() {
     popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
       initialThreadId: ordinaryThreadLink,  env: window, recorderOptions: microphone.recorderOptions, onClose: closeThread, onReady: anchorPopover,
-      onNavigate: navigateThread, onBinding: bindThread, onSummary: updateThreadSummary, jumpNativeSource,
+      onNavigate: navigateThread, onBinding: bindThread, onSummary: updateThreadSummary, jumpNativeSource, markLinks,
       questionController: () => questionsControl,
       onQuestion: async (id, control, valid) => {
         const context = threadContext, seat = threadSeat(), stream = threadStream();
@@ -1119,13 +1118,16 @@ function syncLayout(admitted = null) {
   syncDesignLinkMarks();
 }
 
+// Every typed link is pressed while its Design path or catalog slot is on screen.
+function markLinks(transcript) {
+  markDesignLinks(transcript, designCard.hidden ? null : currentDesignPath);
+  markDashboardLinks(transcript, hostedMounted?.slot ?? null);
+}
+
 function syncDesignLinkMarks() {
-  const path = designCard.hidden ? null : currentDesignPath;
-  markDesignLinks(assistantInner, path);
-  markDesignLinks(threadCard, path);
-  for (const card of Object.values(cards)) markDesignLinks(card.transcript, path);
-  for (const transcript of [assistantInner, threadCard, ...Object.values(cards).map(card => card.transcript)]) {
-    markDashboardLinks(transcript, hostedMounted?.slot ?? null);
+  const open = earlierAssistantReader?.transcript;
+  for (const transcript of [assistantInner, threadCard, ...Object.values(cards).map(card => card.transcript), ...(open ? [open] : [])]) {
+    markLinks(transcript);
   }
 }
 
@@ -1283,6 +1285,12 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
   function matchesScope(current) {
     return current?.namespace === scope.namespace && current.connectionGeneration === scope.connectionGeneration;
   }
+  async function fetchBlob(key) {
+    if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return null;
+    const result = await cc.chatFetchBlob(key);
+    return dialog.open && matchesScope(await cc.threadScopeGet()) ? result : null;
+  }
+  const images = createImageAttachments(fetchBlob);
   async function checkScope() {
     if (!dialog.open || earlierAssistantReader !== reader || checkingScope) return;
     checkingScope = true;
@@ -1303,15 +1311,14 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
     if (stamp === rendered) return;
     rendered = stamp;
     renderLedgerHistory(transcript, rows.reverse());
-    hydrateDesignPreviews(transcript, async key => {
-      if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return null;
-      const result = await cc.chatFetchBlob(key);
-      return dialog.open && matchesScope(await cc.threadScopeGet()) ? result : null;
-    });
+    hydrateDesignPreviews(transcript, fetchBlob);
+    // A pictured link whose board is not in the catalog is an ordinary picture.
+    images.hydrate(transcript);
+    markLinks(transcript);
     markers.showHistory(transcript, 'home', streamId, rows);
     if (!rows.length && cursor === null) chatFor(transcript).clear('Earlier history unavailable');
   }
-  const reader = { streamId, refresh, checkScope, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
+  const reader = { streamId, transcript, refresh, checkScope, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
   earlierAssistantReader = reader;
   dialog.addEventListener('close', () => {
     markers.clear();
@@ -1324,11 +1331,13 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
   closeButton.onclick = reader.close;
   transcript.addEventListener('click', async event => {
     const link = event.target.closest('[data-next-dashboard-link]');
-    if (!link) return;
+    const thumbnail = !link && event.target.closest(pictures.selector);
+    if (!link && !thumbnail?.dataset.viewerSrc) return;
     try {
       if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return;
       reader.close();
-      followDashboardLink('assistant', link.dataset.nextDashboardLink);
+      if (link) followDashboardLink('assistant', link.dataset.nextDashboardLink);
+      else openPicture(assistantInner, thumbnail, 'assistant');
     } catch { reader.close(); }
   });
   async function load() {
@@ -1644,6 +1653,7 @@ cc.onChatStreamFrame(frame => {
 
   questionNotifications.frame(frame);
   questionsControl?.assetFrame(frame);
+  hostedDashboards.frame(frame);
   if (frame?.type === 'hosts.stats' && frame.hosts) { state.hosts = frame.hosts; render(); }
   if (state.popover === 'limits') renderPopover();
   if (frame?.connected === true || reconnected) {

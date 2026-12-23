@@ -57,6 +57,46 @@ test('concurrent reads share one request', async () => {
 
 const { dashboardChoices } = require('../renderer/next/dashboard_choices');
 
+test('catalog frames and a reconnect read again, and a change during a read queues one more read', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const pending = [];
+  const hosted = createHostedDashboards({ specId: 'spec', loader: { refresh: () => new Promise(resolve => pending.push(resolve)) } });
+  const frame = (type, extra = {}) => hosted.frame({ type, asset_id: 'dashboard-catalog', spec_id: 'spec', ...extra });
+  for (const other of [{ asset_id: 'other-asset' }, { spec_id: 'other-spec' }]) frame('asset.update', other);
+  hosted.frame({ type: 'asset.created', asset_id: 'dashboard-catalog', spec_id: 'spec' });
+  hosted.frame({ connected: false });
+  await settle();
+  assert.equal(pending.length, 0, 'other assets, other specs and other frames do not read');
+  frame('asset.update');
+  await settle();
+  assert.equal(pending.length, 1);
+  frame('asset.update'); frame('asset.removed');
+  await settle();
+  assert.equal(pending.length, 1, 'changes during a read wait for it');
+  pending.shift()({ status: 'ready', catalog: { boards: [] } });
+  await settle();
+  assert.equal(pending.length, 1, 'then exactly one more read');
+  pending.shift()({ status: 'ready', catalog });
+  await settle();
+  assert.deepEqual(hosted.state.entries.map(entry => entry.id), ['example-a', 'example-b'], 'the later answer wins');
+  assert.equal(pending.length, 0);
+  frame('asset.removed');
+  await settle();
+  pending.shift()({ status: 'unavailable', catalog: null });
+  await settle();
+  assert.deepEqual(hosted.state.entries, [], 'a removed catalog empties the entries');
+  hosted.frame({ type: '__reconnect' });
+  await settle();
+  assert.equal(pending.length, 1, 'a reconnect reads again');
+  pending.shift()({ status: 'ready', catalog });
+  await settle();
+  hosted.frame({ type: 'snapshot', connected: true });
+  await settle();
+  assert.equal(pending.length, 1, 'and so does a fresh connection');
+  createHostedDashboards({ specId: null, loader: { refresh: () => assert.fail('no catalog configured') } })
+    .frame({ type: 'asset.update', asset_id: 'dashboard-catalog', spec_id: null });
+});
+
 test('the menu lists Design and appends hosted entries in catalog order', () => {
   const hosted = { entries: hostedEntries(catalog), failed: false };
   const rows = dashboardChoices(1440, 'hosted:example-b', { hosted });

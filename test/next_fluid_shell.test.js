@@ -2921,7 +2921,8 @@ function catalogLinkShell(t, { items = [], thread = null } = {}) {
   const real = loaderModule.createLoader;
   const mounts = [], unmounts = [];
   let answer = null, catalog = null;
-  const ready = () => ({ status: 'ready', catalog });
+  // A removed catalog answers as the loader does when the host has no catalog asset.
+  const ready = () => catalog ? { status: 'ready', catalog } : { status: 'unavailable', catalog: null };
   loaderModule.createLoader = () => ({
     refresh: () => answer ? answer.promise : Promise.resolve(ready()),
     merge: result => ({ errors: [], boards: (result.catalog?.boards || []).filter(board => board.kind === 'web-adapter').map(board => ({
@@ -2948,7 +2949,15 @@ function catalogLinkShell(t, { items = [], thread = null } = {}) {
     thread?.(window);
   });
   return { ...s, mounts, unmounts, boards,
-    async publish(next) { catalog = { boards: next }; if (answer) await answer.resolve(); else { s.$('button[aria-label="Dashboards"]').click(); await flush(); s.$('button[aria-label="Dashboards"]').click(); } for (let i = 0; i < 5; i++) await flush(); },
+    // The first answer is the page's own load read; later changes arrive only as the catalog asset's frames,
+    // never through the Dashboards menu. `null` removes the catalog.
+    async publish(next) {
+      catalog = next && { boards: next };
+      if (answer) await answer.resolve();
+      else s.frame({ type: next ? 'asset.update' : 'asset.removed', asset_id: 'dashboard-catalog', spec_id: 'fixture__dashboard_catalog' });
+      for (let i = 0; i < 5; i++) await flush();
+      assert.equal(s.window.document.querySelector('.dashboard-choice'), null, 'the Dashboards menu was never opened');
+    },
     links: () => [...s.window.document.querySelectorAll('[data-pane=assistant] [data-next-dashboard-link]')],
     pressed: () => [...s.window.document.querySelectorAll('[data-pane=assistant] [data-next-dashboard-link][aria-pressed=true]')].map(link => link.dataset.nextDashboardLink) };
 }
@@ -2998,6 +3007,12 @@ test('catalog board links in the chat draw once the catalog arrives and follow, 
     'a board that leaves the catalog turns back into ordinary messages');
   assert.equal(s.$('.hosted-dashboard').hidden, true, 'and its open card closes');
   assert.match(s.$('[data-pane=assistant]').textContent, /Shelf a/);
+  await s.publish([{ ...s.boards.adapter, name: 'Fixture Renamed' }, s.boards.other]);
+  assert.equal(s.links().length, 4, 'a board that comes back draws its cards again');
+  assert.match(s.links()[0].textContent, /Fixture Renamed/, 'with the name the catalog now gives it');
+  await s.publish(null);
+  assert.equal(s.links().length, 0, 'a removed catalog turns every link back into an ordinary message');
+  assert.match(s.$('[data-pane=assistant]').textContent, /Dashboard: fixture-other/);
 });
 
 test('at phone width a catalog link opens its board full screen and closing returns to the chat', async t => {
@@ -3042,16 +3057,27 @@ test('a catalog board link in a thread card draws once the catalog arrives and o
   assert.equal(s.$('.hosted-dashboard').hidden, false);
   assert.equal(JSON.stringify(s.mounts.map(([board, ctx]) => [board, ctx.target])), JSON.stringify([['fixture-adapter', ['a']]]));
   assert.equal(s.$('.thread-card [data-next-dashboard-link]').getAttribute('aria-pressed'), 'true');
+  await s.publish([{ ...s.boards.adapter, name: 'Fixture Renamed' }]);
+  const renamed = await eventually(() => /Fixture Renamed/.test(s.$('.thread-card [data-next-dashboard-link]')?.textContent || '')
+    && s.$('.thread-card [data-next-dashboard-link]'));
+  assert.equal(renamed.getAttribute('aria-pressed'), 'true', 'the repainted card keeps the open link pressed');
+  assert.equal(s.$('.hosted-dashboard').hidden, false);
+  await s.publish(null);
+  await eventually(() => !s.$('.thread-card [data-next-dashboard-link]'));
+  assert.match(s.$('.thread-card').textContent, /Shelf a/, 'a removed catalog leaves the ordinary message');
+  assert.equal(s.$('.hosted-dashboard').hidden, true);
 });
 
-test('a catalog board link in the earlier-history dialog opens the board and closes the dialog', async t => {
-  const stream = 'fixture:assistant', source = 'thr-earlier', message = 'earlier-link';
-  const row = { subject_kind: 'publication', entry_kind: 'publication', subject_stream: stream, subject_id: message,
-    author: 'fixture:desk', happened_at: '2026-12-21T08:00:00Z', written_at: '2026-12-21T08:00:00Z',
-    opening_words: 'Dashboard: fixture-adapter', pointer: { publication_key: message }, detail: '', source_missing: false,
-    full_text: true, text: 'Dashboard: fixture-adapter', dashboard_link: { dashboard: 'fixture-adapter', target: { path: ['b'] } } };
-  const anchor = [row.happened_at, message, row.subject_kind, row.subject_stream];
-  const calls = [], resolutions = [];
+// The earlier-history dialog over these rows, opened the way a reader opens it: a thread link to a message
+// whose home is earlier than the loaded chat. `ready` runs after the shell starts and before the dialog opens.
+const earlierRow = (message, text, dashboardLink, attachments) => ({ subject_kind: 'publication', entry_kind: 'publication',
+  subject_stream: 'fixture:assistant', subject_id: message, author: 'fixture:desk', happened_at: '2026-12-21T08:00:00Z',
+  written_at: '2026-12-21T08:00:00Z', opening_words: text, pointer: { publication_key: message }, detail: '', source_missing: false,
+  full_text: true, text, dashboard_link: dashboardLink, ...(attachments && { attachments }) });
+async function earlierHistoryDialog(t, rows, ready = async () => {}) {
+  const stream = 'fixture:assistant', source = 'thr-earlier', message = rows[0].subject_id;
+  const anchor = [rows[0].happened_at, message, rows[0].subject_kind, rows[0].subject_stream];
+  const resolutions = [], fetches = [];
   let finish;
   const resolution = new Promise(resolve => { finish = resolve; });
   const s = catalogLinkShell(t, { thread: window => {
@@ -3059,27 +3085,84 @@ test('a catalog board link in the earlier-history dialog opens the board and clo
     window.PentacleChatStore.getState().sessions[0].capabilities = { protected_home_v1: true, shared_home_history_v1: true };
     window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event('close')); };
+    window.HTMLImageElement.prototype.decode = async () => {};
     Object.assign(window.cc, {
       async threadScopeGet() { return { namespace: 'a'.repeat(64), connectionGeneration: 1 }; },
       threadHomeResolve: (...args) => { resolutions.push(args); return resolution; },
-      async threadHomeHistory(...args) {
-        calls.push(args);
-        return { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream, source_thread_id: source, entries: [row], next_key: anchor };
+      async threadHomeHistory() {
+        return { type: 'thread_ledger.assistant.home.history.ok', stream_id: stream, source_thread_id: source, entries: rows, next_key: anchor };
       },
+      async chatFetchBlob(key) { fetches.push(key); return { ok: true, content_b64: 'YWJj' }; },
     });
   } });
-  await s.publish([s.boards.adapter]);
+  await ready(s);
   for (let turn = 0; turn < 20 && resolutions.length === 0; turn++) await flush();
   const scroll = reader(s, s.$('[data-pane=assistant] .thread'));
   scroll(1600);
   scroll(240);
   finish({ type: 'thread_ledger.assistant.home.resolve.ok', stream_id: stream, source_thread_id: source,
     message_id: message, earlier_history: true, ledger_anchor: anchor });
+  await eventually(() => s.$('.assistant-earlier-history [data-transcript-key]'));
+  for (let i = 0; i < 5; i++) await flush();
+  return { s, fetches, dialog: () => s.$('.assistant-earlier-history') };
+}
+
+test('a catalog board link in the earlier-history dialog opens the board and closes the dialog', async t => {
+  const { s, dialog } = await earlierHistoryDialog(t,
+    [earlierRow('earlier-link', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter', target: { path: ['b'] } })],
+    s => s.publish([s.boards.adapter]));
   const link = await eventually(() => s.$('.assistant-earlier-history [data-next-dashboard-link]'));
   assert.equal(link.dataset.nextDashboardLink, 'adapter:fixture-adapter/b');
   link.click();
   await eventually(() => s.mounts.length === 1);
   assert.equal(JSON.stringify(s.mounts[0][1].target), JSON.stringify(['b']));
   assert.equal(s.$('.hosted-dashboard').hidden, false);
-  assert.equal(s.$('.assistant-earlier-history'), null, 'the dialog closes');
+  assert.equal(dialog(), null, 'the dialog closes');
 });
+
+test('earlier-history links draw, change and leave with the catalog, and the open one is pressed', async t => {
+  const { s, dialog } = await earlierHistoryDialog(t, [
+    earlierRow('earlier-home', 'Dashboard: fixture-adapter', { dashboard: 'fixture-adapter' }),
+    earlierRow('earlier-shelf', 'Shelf b', { dashboard: 'fixture-adapter', target: { path: ['b'] } }),
+  ], async s => {
+    await s.publish([s.boards.adapter]);
+    // The board is already open, at home, before the dialog paints.
+    s.$('button[aria-label="Dashboards"]').click();
+    [...s.window.document.querySelectorAll('.dashboard-choice')].find(row => row.textContent === 'Fixture Adapter').click();
+    await eventually(() => s.mounts.length === 1);
+  });
+  const marks = () => [...dialog().querySelectorAll('[data-next-dashboard-link]')]
+    .map(link => [link.dataset.nextDashboardLink, link.getAttribute('aria-pressed')]);
+  assert.equal(JSON.stringify(marks()), JSON.stringify([['adapter:fixture-adapter', 'true'], ['adapter:fixture-adapter/b', 'false']]),
+    'a newly painted link to the open target starts pressed; another target does not');
+  await s.publish([{ ...s.boards.adapter, name: 'Fixture Renamed' }]);
+  await eventually(() => /Fixture Renamed/.test(dialog().textContent));
+  assert.equal(JSON.stringify(marks()), JSON.stringify([['adapter:fixture-adapter', 'true'], ['adapter:fixture-adapter/b', 'false']]),
+    'a repaint after a catalog change keeps the marks');
+  s.$('.hosted-dashboard [aria-label="Close dashboard"]').click();
+  assert.equal(JSON.stringify(marks().map(([, pressed]) => pressed)), '["false","false"]', 'closing the board unpresses the open dialog');
+  await s.publish(null);
+  await eventually(() => !dialog().querySelector('[data-next-dashboard-link]'));
+  assert.match(dialog().textContent, /Shelf b/, 'a removed catalog leaves ordinary messages');
+});
+
+for (const when of ['before the catalog arrives', 'after the board leaves the catalog']) {
+  test('a pictured earlier-history link is an ordinary picture that loads and opens ' + when, async t => {
+    const png = { key: 'e'.repeat(64), mime: 'image/png', bytes: 67 };
+    const { s, fetches, dialog } = await earlierHistoryDialog(t,
+      [earlierRow('earlier-picture', 'With picture', { dashboard: 'fixture-adapter', target: { path: ['a'] } }, [png])],
+      async s => { if (when.startsWith('after')) await s.publish([s.boards.adapter]); });
+    if (when.startsWith('after')) {
+      assert.ok(dialog().querySelector('[data-next-dashboard-link] img'), 'the card while the board is in the catalog');
+      await s.publish([]);
+      await eventually(() => !dialog().querySelector('[data-next-dashboard-link]'));
+    }
+    const thumbnail = await eventually(() => dialog().querySelector('.slot-chat-media-button[data-viewer-src]'));
+    assert.equal(thumbnail.querySelector('img').getAttribute('src'), 'data:image/png;base64,YWJj');
+    assert.ok(fetches.includes(png.key));
+    assert.equal(thumbnail.querySelector('.slot-chat-media-loading'), null, 'no lasting Loading image');
+    thumbnail.click();
+    await eventually(() => s.$('.picture-card:not([hidden]) .picture-image[src]'));
+    assert.equal(dialog(), null, 'the dialog closes and the picture opens beside the chat');
+  });
+}
