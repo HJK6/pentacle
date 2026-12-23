@@ -1235,7 +1235,7 @@ detail request takes no delta, event or member cursor or goal filter. It adds
 ID to slice ID) to the ordinary response. Member paging and the eight-goal
 inventory preview do not limit this read. Grouped CLI JSON has `lane_id`,
 `version`, `direct` and `slices`. Each slice includes its `goals`, possibly empty.
-Groups sort by folded name. Goals retain full detail order and fields including
+Slices come in the order they were created; a renamed slice keeps its place. Goals retain full detail order and fields including
 parking and waits. Older daemons lack the extension. Use `work-lane show` for
 ordinary detail until both components are upgraded.
 

@@ -158,6 +158,22 @@ def test_completed_charter_keeps_slice_and_lane_closes_only_on_reconcile(tmp_pat
     run(body)
 
 
+def test_slices_read_in_creation_order(tmp_path):
+    async def body(env):
+        a, _ = await setup(env, tmp_path)
+        # Created out of name order; a rename keeps its place and a later slice comes last.
+        first = await edit(env, a, "create", name="Zinc")
+        middle = await edit(env, a, "create", name="Moss")
+        third = await edit(env, a, "create", name="Amber")
+        await edit(env, a, "rename", slice_id=first, name="Basalt")
+        await edit(env, a, "remove", slice_id=middle)
+        fourth = await edit(env, a, "create", name="Coral")
+        shown = (await detail(env, a))["slices"]
+        assert [(s["slice_id"], s["name"]) for s in shown] == [
+            (first, "Basalt"), (third, "Amber"), (fourth, "Coral")]
+    run(body)
+
+
 def test_index_writes_during_rollback_cannot_restore_a_link(tmp_path):
     db = str(tmp_path / "fixture.db")
     identity = []
@@ -241,18 +257,23 @@ def test_grouped_socket_read_and_mutations_preserve_work(tmp_path, monkeypatch):
             await change("set-slice", wire, "--slice-id", chat)
             grouped = await read()
             assert grouped["direct"] == original[:-1]
-            assert [s["name"] for s in grouped["slices"]] == ["Build", "Chat"]
-            assert [s["goals"] for s in grouped["slices"]] == [[], original[-1:]]
+            # Slices come in creation order: Chat before Build, and a rename keeps the place.
+            assert [(s["slice_id"], s["name"]) for s in grouped["slices"]] == [(chat, "Chat"), (empty, "Build")]
+            assert [s["goals"] for s in grouped["slices"]] == [original[-1:], []]
             assert await change("slice-rename", chat, "Design") == chat
             await change("set-slice", wire, "--slice-id", empty)
-            assert [s["goals"] for s in (await read())["slices"]] == [original[-1:], []]
+            renamed = (await read())["slices"]
+            assert [(s["slice_id"], s["name"]) for s in renamed] == [(chat, "Design"), (empty, "Build")]
+            assert [s["goals"] for s in renamed] == [[], original[-1:]]
             await change("set-slice", wire, "--clear")
             assert (await read())["direct"] == original
             await change("set-slice", wire, "--slice-id", chat)
             await change("slice-remove", chat)
-            assert await change("slice-create", "Design") != chat
+            again = await change("slice-create", "Design")
+            assert again != chat
             final = await read()
             assert final["direct"] == original and not any(s["goals"] for s in final["slices"])
+            assert [(s["slice_id"], s["name"]) for s in final["slices"]] == [(empty, "Build"), (again, "Design")]
             deep = await cli_call(port, tmp_path, "show", a, "--goal-id", wire, "--json")
             assert deep["projection"]["selected_goal"]["goal_id"] == wire
         after = await env.store.get_work_lane(a)
