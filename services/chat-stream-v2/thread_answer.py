@@ -162,11 +162,15 @@ def select(conn, args, kind, anchor):
     return sorted(routing.select_reply_members(group, anchor, args)), snapshot
 
 
-def _delegated(conn, ledger, writer, message_id):
+def _require_reply_mode(conn, ledger):
     stream = ledger.composite_stream
     if (tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "reply"
             or not ledger.store._strict_publication_state_conn(conn, stream)["enabled"]):
         raise ValueError("thread_lead_publish_off")
+
+
+def _delegated(conn, ledger, writer, message_id):
+    stream = ledger.composite_stream
     decision = conn.execute("""SELECT thread_id FROM v2_thread_lead_deliveries
         WHERE stream_id=? AND message_id=? AND duty='lead'""", (stream, message_id)).fetchone()
     if not decision:
@@ -229,6 +233,8 @@ def pending(conn, ledger, args, auth):
     held = [] if delegated_after is None else conn.execute(f"""SELECT d.message_id,r.rowid
         {duty.open_inputs()} AND {duty.HELD} AND d.thread_id=? AND r.rowid>?
         ORDER BY r.rowid LIMIT ?""", (stream, thread, delegated_after, PAGE)).fetchall()
+    if held:
+        _require_reply_mode(conn, ledger)
     for row in held:
         route, origin, targets = _delegated(conn, ledger, writer, row[0])
         add("delegated", origin, assignment, route, targets)
@@ -253,11 +259,16 @@ def answer(conn, ledger, args, auth, *, delegated=False):
         if args.get("next_final") is True:
             import thread_native
             return thread_native.declare(conn, ledger, fields, writer)
-        anchor, message = args.get("message_id"), args.get("message")
-        if (fields.keys() - {"message_id", "message", "state", "reply_set"}
-                or state not in ("acknowledged", "final") or not isinstance(anchor, str)
-                or not isinstance(message, str) or not message):
-            raise ValueError("thread_reply_invalid")
+        _require_reply_mode(conn, ledger)
+        for name in ("message_id", "state", "message"):
+            if not isinstance(fields.get(name), str) or (name == "message" and not fields[name]):
+                raise ValueError("thread_reply_invalid: " + name)
+        if state not in ("acknowledged", "final"):
+            raise ValueError("thread_reply_invalid: state")
+        extra = fields.keys() - {"message_id", "message", "state", "reply_set"}
+        if extra:
+            raise ValueError("thread_reply_invalid: " + min(extra))
+        anchor, message = fields["message_id"], fields["message"]
     else:
         anchor = thread_direct._key(args.get("original_request_id"))
         message = record.text(args.get("message"))

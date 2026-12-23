@@ -686,8 +686,11 @@ DISPATCH_PENDING = pending_input(member="r.dispatch_id", dispatch=True)
 
 _ACTIVITY = f"""(r.route_id IN (SELECT route_id FROM v2_assistant_composite_routes
                              WHERE stream_id=? ORDER BY created_at DESC LIMIT 2000)
-               OR (r.routing_state!='routing_failed' AND COALESCE(r.delivery_state,'')!='failed'
-                   AND {pending_input()}))"""
+               OR ({pending_input()} AND (
+                   (r.routing_state!='routing_failed' AND COALESCE(r.delivery_state,'')!='failed')
+                   OR EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
+                              WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
+                              AND json_extract(p.canonical_payload_json,'$.response_state')='acknowledged'))))"""
 
 
 def _member_answered_conn(conn: sqlite3.Connection, stream_id: str, member_id: str) -> bool:

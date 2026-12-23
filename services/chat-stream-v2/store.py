@@ -3345,6 +3345,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.report_accepted_projection = None
         self.attachment_intent_check = None
         self.subscriber_role_binding = None
+        # One policy shared by authenticated ingress, reservation and physical input.
+        self.registered_chat = None
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
@@ -9617,8 +9619,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             meta = _send_metadata({"meta_json": meta_json}) or {}
             chat = meta.get("_registered_chat")
             if thread_public_claim is None and actor_trusted and str(actor).startswith("operator:"):
-                from thread_chat import verify_binding
-                verify_binding(conn, target, chat, actor)
+                if self.registered_chat is not None:
+                    self.registered_chat.verify_binding(conn, target, chat, actor)
+                elif chat:
+                    raise ValueError("thread_chat_stale")
             identity = (target, actor, actor_trusted, opt or None, str(display_text or ""), encoded_attachments)
 
             def require_same_chat(admission):

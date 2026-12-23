@@ -2414,8 +2414,7 @@ class Comms:
                         self.store, plan.message, target, plan.qa_commission, continuing=entered)
                     entered = True
                 if plan.meta.get("_registered_chat"):
-                    from thread_chat import check_operator
-                    check_operator(self, plan.message["_auth_context"])
+                    self.store.registered_chat.check_operator(self, plan.message["_auth_context"])
                 yield
 
         before: str | None = None
@@ -2439,8 +2438,7 @@ class Comms:
             if plan.receiver is not None:
                 await plan.receiver.arm()
             if plan.meta.get("_registered_chat"):
-                from thread_chat import check_operator
-                check_operator(self, plan.message["_auth_context"])
+                self.store.registered_chat.check_operator(self, plan.message["_auth_context"])
 
         # load-buffer can yield after the account guard. Recheck just before paste-buffer.
         staged = {"before_body": before_body} if plan.receiver is not None or plan.meta.get("_registered_chat") else {}
@@ -2698,8 +2696,8 @@ class Comms:
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
             input_fence = delivery.fence(public, receipt_id) if public is not None else nullcontext()
             if chat:
-                from thread_chat import input_guard
-                input_fence = input_guard(self, target, request_id, self._send_provenance(plan.message)[1], chat)
+                input_fence = self.store.registered_chat.input_guard(
+                    self, target, request_id, self._send_provenance(plan.message)[1], chat)
             async with binding_gate, lifecycle, self._pane_input_lock(target), input_fence as receiver:
                 plan.receiver = receiver
                 if public is not None:
@@ -3086,9 +3084,10 @@ class Comms:
         if public_claim is not None:
             plan.meta["_thread_public_append"] = public_claim
         elif actor_trusted and str(actor_stream_id).startswith("operator:") and not msg.get("_thread_direct_delivery"):
-            from thread_chat import ingress
-            binding = (msg["_registered_chat"] if "_registered_chat" in msg else
-                       await ingress(self.store, target, actor_stream_id, msg.get("expected_session_generation")))
+            binding = msg.get("_registered_chat")
+            if "_registered_chat" not in msg and self.store.registered_chat is not None:
+                binding = await self.store.registered_chat.ingress(
+                    self.store, target, actor_stream_id, msg.get("expected_session_generation"))
             if (binding and binding["stream_id"] != target or
                     "_voice_chat_assignment" in msg and msg["_voice_chat_assignment"] != binding):
                 raise VerbError("thread_chat_stale", "The registered Chat assignment changed", phase="not_started")
