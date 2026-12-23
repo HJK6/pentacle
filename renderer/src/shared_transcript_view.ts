@@ -499,6 +499,62 @@ function groupMembers(el: HTMLElement): string[] {
   try { return JSON.parse(el.dataset.groupMembers || '[]'); } catch { return []; }
 }
 
+const renderedTranscriptMarkup = new WeakMap<Node, string>();
+
+function transcriptChildKey(node: Node): string | null {
+  if (node.nodeType !== 1) return null;
+  const row = node as HTMLElement;
+  if (row.dataset.transcriptKey) return row.dataset.transcriptKey;
+  if (row.dataset.chatControlKey) return 'control:' + row.dataset.chatControlKey;
+  if (row.classList.contains('slot-chat-v3-turn')) {
+    const first = row.querySelector<HTMLElement>('[data-transcript-key]')?.dataset.transcriptKey;
+    return first ? 'turn:' + first : null;
+  }
+  return null;
+}
+
+function uniqueTranscriptChildren(nodes: Node[]): Map<string, Node | null> {
+  const rows = new Map<string, Node | null>();
+  for (const child of nodes) {
+    const key = transcriptChildKey(child);
+    if (key) rows.set(key, rows.has(key) ? null : child);
+  }
+  return rows;
+}
+
+function reconcileTranscriptChildren(host: Node & ParentNode, next: Node & ParentNode): void {
+  const incoming = [...next.childNodes];
+  const previous = uniqueTranscriptChildren([...host.childNodes]);
+  const expected = uniqueTranscriptChildren(incoming);
+  let position = host.firstChild;
+  for (const child of incoming) {
+    const key = transcriptChildKey(child);
+    const markup = child.nodeType === 1 ? (child as Element).outerHTML : child.nodeValue || '';
+    const matched = key && expected.get(key) === child ? previous.get(key)
+      : !key && position && !transcriptChildKey(position) && renderedTranscriptMarkup.get(position) === markup ? position : null;
+    const current = matched?.nodeName === child.nodeName ? matched : null;
+    const row = current ?? child;
+    if (current && renderedTranscriptMarkup.get(current) !== markup) {
+      if (current.nodeType === 1 && (current as Element).classList.contains('slot-chat-v3-turn')) {
+        reconcileTranscriptChildren(current as Element, child as Element);
+      } else if (current.nodeType === 1 && child.nodeType === 1) {
+        const before = current as Element, after = child as Element;
+        for (const name of before.getAttributeNames()) if (!after.hasAttribute(name)) before.removeAttribute(name);
+        for (const { name, value } of after.attributes) before.setAttribute(name, value);
+        before.replaceChildren(...after.childNodes);
+      }
+    }
+    renderedTranscriptMarkup.set(row, markup);
+    if (row !== position) host.insertBefore(row, position);
+    position = row.nextSibling;
+  }
+  while (position) {
+    const following = position.nextSibling;
+    host.removeChild(position);
+    position = following;
+  }
+}
+
 // Keys survive same-stream HTML refreshes; a different stream has a separate namespace.
 // A group is a run of consecutive items, so it also stays open while it shares a
 // member with an open group, as items join at either end. A row opened on its own
@@ -508,7 +564,9 @@ export function replaceTranscriptHtml(container: HTMLElement, html: string): voi
   const open = new Set(opened.map(el => el.dataset.disclosureKey));
   const alone = new Set(opened.filter(el => !el.parentElement?.closest('details')).map(el => el.dataset.disclosureKey));
   const members = new Set(opened.flatMap(groupMembers));
-  container.innerHTML = html;
+  const template = container.ownerDocument.createElement('template');
+  template.innerHTML = html;
+  reconcileTranscriptChildren(container, template.content);
   for (const el of container.querySelectorAll<HTMLDetailsElement>('details[data-disclosure-key]')) {
     el.open = open.has(el.dataset.disclosureKey) || groupMembers(el).some(member => members.has(member));
   }
@@ -692,8 +750,10 @@ export function renderTranscriptItemHtml(
   }
   const response = item.assistantPublication?.responseState;
   const description = response === 'acknowledged' ? 'Acknowledgment' : response === 'final' ? 'Final reply' : undefined;
-  return html.replace(/^(<(?:article|div)\b[^>]*)(>)/, (_match, open, close) =>
-    `${open} data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}"${item.timestamp ? ` title="${escapeHtml(item.timestamp)}"` : ''}${description ? ` aria-description="${description}"` : ''}${close}`);
+  const rendered = html.replace(/^(<(?:article|div)\b[^>]*)(>)/, (_match, open, close) =>
+    `${open} data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}"${item.timestamp ? ` title="${escapeHtml(item.timestamp)}"` : ''}${description ? ` aria-description="${description}"` : ''}${item.threadRequestId ? ` data-thread-request-id="${escapeHtml(item.threadRequestId)}"` : ''}${close}`);
+  const note = item.threadSourceMissing ? 'Source unavailable' : item.threadPreview ? 'Preview' : '';
+  return rendered + (note ? `<div class="threads-entry-label">${note}</div>` : '');
 }
 
 type DisplayedRow = { item: PentacleTranscriptItem; display: WebTranscriptDisplayBody };

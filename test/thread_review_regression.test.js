@@ -2,7 +2,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
-const { mountThreadPanel } = require('../renderer/next/thread_panel');
+const { mountThreadPanel: rawMountThreadPanel } = require('../renderer/next/thread_panel');
+const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
+function mountThreadPanel(host, options) { installSharedChatView(host.ownerDocument.defaultView); return rawMountThreadPanel(host, options); }
 const { createThreadShellBoundary } = require('../renderer/next/thread_shell_boundary');
 const { createThreadOutbox } = require('../renderer/next/thread_outbox');
 const { createThreadRpc } = require('../server/thread_rpc');
@@ -29,8 +31,7 @@ function reviewHarness({ namespace, store = storeFixture(), show, append, timeli
       state: 'admitted', dispatch_id: 'dispatch' }; },
     async threadStatus(_scope, id, original, request) { return { type: 'thread_ledger.thread.append.status.ok',
       thread_id: id, original_request_id: original, request_id: request, state: 'unknown' }; } };
-  const options = { cc, boundary, env: dom.window, openStore: async () => store,
-    transcriptView: { renderTranscriptTimelineHtml: () => '' } };
+  const options = { cc, boundary, env: dom.window, openStore: async () => store };
   return { dom, sent, store, cc, options };
 }
 async function openReview(x) {
@@ -118,8 +119,6 @@ test('review: an active thread receives a passive external arrival without a cli
   const x = reviewHarness({ namespace: '6'.repeat(64), timeline: () => { reads++; return latest; } });
   x.dom.window.setTimeout = callback => { timers.push(callback); return timers.length; };
   x.dom.window.clearTimeout = () => {};
-  x.options.transcriptView = { renderTranscriptTimelineHtml({ transcriptItems }) { return transcriptItems.map(item =>
-    `<div data-transcript-key='${JSON.stringify(['', item.id])}'>${item.text}</div>`).join(''); } };
   const { panel } = await openReview(x); t.after(async () => { await panel.destroy(); x.dom.window.close(); });
   const entry = { ...wire.timeline.entries[1], subject_id: 'phone-request', request_id: 'phone-request',
     text: 'Phone arrival', opening_words: 'Phone arrival' };
@@ -141,8 +140,6 @@ test('review: two unresolved sends and a phone input gain their correlated final
   x.cc.threadStatus = async (_scope, id, original, request) => { statusReads++; return {
     type: 'thread_ledger.thread.append.status.ok', thread_id: id, original_request_id: original, request_id: request,
     state: answered ? 'answered' : 'delivered', dispatch_id: `dispatch-${original}` }; };
-  x.options.transcriptView = { renderTranscriptTimelineHtml({ transcriptItems }) { return transcriptItems.map(item =>
-    `<div data-transcript-key='${JSON.stringify(['', item.id])}'>${item.text}</div>`).join(''); } };
   const { panel, input, send } = await openReview(x); t.after(async () => { await panel.destroy(); x.dom.window.close(); });
   for (const text of ['first input', 'second input']) {
     input.value = text; input.dispatchEvent(new x.dom.window.Event('input', { bubbles: true })); send.click();
@@ -160,9 +157,9 @@ test('review: two unresolved sends and a phone input gain their correlated final
   answered = true; assert.ok(timers.length); timers.shift()();
   for (let i = 0; i < 8; i++) await flush();
   const rows = [...x.dom.window.document.querySelectorAll('[data-transcript-key]')];
-  assert.ok(rows.some(row => row.textContent === 'Phone input'));
-  assert.equal(rows.find(row => row.textContent === 'answer 1').dataset.threadRequestId, x.sent[0].request_id);
-  assert.equal(rows.find(row => row.textContent === 'answer 2').dataset.threadRequestId, x.sent[1].request_id);
+  assert.ok(rows.some(row => row.querySelector('.slot-chat-user-bubble')?.textContent.trim() === 'Phone input'));
+  assert.equal(rows.find(row => row.querySelector('.slot-chat-line')?.textContent.trim() === 'answer 1').dataset.threadRequestId, x.sent[0].request_id);
+  assert.equal(rows.find(row => row.querySelector('.slot-chat-line')?.textContent.trim() === 'answer 2').dataset.threadRequestId, x.sent[1].request_id);
   assert.ok(statusReads >= 2); assert.equal(x.sent.length, 2);
 });
 
@@ -185,7 +182,7 @@ test('review: answered status retires the recovery row and clears stale live pen
   await flush(); await flush(); await flush(); await flush(); answer = true;
   [...x.dom.window.document.querySelectorAll('button')].find(item => item.textContent === 'Check status').click();
   await flush(); await flush();
-  assert.equal(x.dom.window.document.querySelectorAll('[data-thread-request-id]').length, 0);
+  assert.equal(x.dom.window.document.querySelectorAll('[aria-label="Pending thread inputs"] [data-thread-request-id]').length, 0);
   assert.doesNotMatch(x.dom.window.document.querySelector('[aria-live="polite"]').textContent, /Pending|unresolved/);
 });
 

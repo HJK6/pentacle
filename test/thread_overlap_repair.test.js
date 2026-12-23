@@ -2,7 +2,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
-const { mountThreadPanel } = require('../renderer/next/thread_panel');
+const { mountThreadPanel: rawMountThreadPanel } = require('../renderer/next/thread_panel');
+const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
+function mountThreadPanel(host, options) { installSharedChatView(host.ownerDocument.defaultView); return rawMountThreadPanel(host, options); }
 const { createThreadShellBoundary } = require('../renderer/next/thread_shell_boundary');
 const { createThreadOutbox } = require('../renderer/next/thread_outbox');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
@@ -29,7 +31,7 @@ async function setup(t, { namespace, store = makeStore(), scopeGet, show, append
       type: 'thread_ledger.thread.append.v1.ok', thread_id: payload.thread_id, request_id: payload.request_id,
       state: 'admitted', dispatch_id: `dispatch-${payload.request_id}` }; } };
   const panel = await mountThreadPanel(dom.window.document.querySelector('#host'), { cc, boundary, env: dom.window,
-    openStore: async () => store, transcriptView: { renderTranscriptTimelineHtml: () => '' } });
+    openStore: async () => store });
   t.after(async () => { await panel.destroy(); dom.window.close(); });
   dom.window.document.querySelector('[aria-label="Open Existing"]').click(); await ticks();
   return { dom, sent, scope, store, boundary, panel };

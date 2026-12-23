@@ -838,6 +838,16 @@ function createQuestions(options = {}) {
     current.phase = 'sending';
     current.notification = item.notification;
     renderAll(); emit();
+    if (item.threadGuard) {
+      let valid = false;
+      try { valid = await item.threadGuard(); } catch (_) {}
+      if (!valid) {
+        current.phase = 'not_sent';
+        current.retryMessage = 'Question no longer available in this thread.';
+        renderAll(); emit();
+        return;
+      }
+    }
     try {
       const result = await cc.notificationResolve(notificationId, questionActionKind(item.notification), payload);
       if (!result || result.ok === false) throw new Error(result?.error || 'Question answer failed.');
@@ -908,8 +918,11 @@ function createQuestions(options = {}) {
   // `target` is the board, with the review's screens as `view_ids` when it opens as a set. Design keeps the
   // card's question as the owner of what it shows (`showing().owner`) until it goes Home, to another board or
   // to another set.
+  const threadReviewGuards = new Map();
   function designOpen(item, target, viewId) {
     if (!options.design?.open) return;
+    if (item.threadGuard) threadReviewGuards.set(item.id, item.threadGuard);
+    else threadReviewGuards.delete(item.id);
     options.design.open({ ...target, ...(viewId ? { view_id: viewId } : {}) }, { review: item.id });
   }
 
@@ -930,11 +943,12 @@ function createQuestions(options = {}) {
   // mounted (the Questions card, a lane, a spec page, the Later list) does not matter.
   let designPick = null;
   function pickDesign(item) {
-    designPick = { id: item.id, place: questionPlace(item.id) };
+    designPick = { id: item.id, place: questionPlace(item.id), ...(item.threadGuard && { revision: item.card?.design?.revision_id }) };
     return designPick;
   }
   function pickStands(pick) {
-    return pick === designPick && pick.place !== null && questionPlace(pick.id) === pick.place;
+    return pick === designPick && pick.place !== null && questionPlace(pick.id) === pick.place
+      && (pick.revision === undefined || getSnapshot().list.find(item => item.id === pick.id)?.card?.design?.revision_id === pick.revision);
   }
   // 'open' or 'later' while the question waits, null once it is answered, dismissed or gone.
   function questionPlace(id) {
@@ -948,6 +962,7 @@ function createQuestions(options = {}) {
   function releaseDesign(onlyId) {
     const owner = options.design?.showing?.()?.owner;
     if (owner?.origin !== 'card' || (onlyId && owner.id !== onlyId)) return;
+    threadReviewGuards.delete(owner.id);
     options.design.close?.();
   }
 
@@ -1036,7 +1051,8 @@ function createQuestions(options = {}) {
 
   // The question as the page has it now, or the one given once it has left the list.
   function latestItem(item) {
-    return getSnapshot().list.find(candidate => candidate.id === item.id) ?? item;
+    const latest = getSnapshot().list.find(candidate => candidate.id === item.id) ?? item;
+    return item.threadGuard ? { ...latest, threadGuard: item.threadGuard } : latest;
   }
 
   // The card's design flag read again from the daemon at the click. The page's notification store
@@ -1046,6 +1062,11 @@ function createQuestions(options = {}) {
   // question's after the store took the read, the read's own without a store (null when the record has none),
   // or undefined when nothing was read, so the latest question stands.
   async function rereadDesign(item) {
+    if (item.threadGuard) {
+      let valid = false;
+      try { valid = await item.threadGuard(); } catch (_) {}
+      if (!valid) { designPick = null; return undefined; }
+    }
     const id = durableQuestionNotificationId(item.notification);
     if (!id || typeof cc.notificationList !== 'function') return undefined;
     const store = options.notificationStore;
@@ -1074,8 +1095,12 @@ function createQuestions(options = {}) {
 
   // The bar is drawn for the question's one draft: it repaints with every place that draws the question.
   function mountDesignAnswer(host, id, handlers = {}) {
-    const item = getSnapshot().list.find(candidate => candidate.id === id);
+    let item = getSnapshot().list.find(candidate => candidate.id === id);
     if (!item?.card?.design) return null;
+    const owner = options.design?.showing?.()?.owner;
+    if (owner?.id === id && owner.origin === 'card' && threadReviewGuards.has(id)) {
+      item = { ...item, threadGuard: threadReviewGuards.get(id) };
+    }
     stateFor(id).notification = item.notification;
     // The bar reads the question as the card has it now: a later list can bring its date, its current flag
     // or its source.
@@ -1243,11 +1268,21 @@ function createQuestions(options = {}) {
     if (level === 'lane') items = snapshot.byLane.get(text(context.laneId)) || [];
     else if (level === 'goal') items = snapshot.byGoal.get(text(context.laneId))?.get(text(context.goalId)) || [];
     else if (level === 'spec') items = snapshot.bySpec.get(text(context.specId)) || [];
+    else if (level === 'thread') {
+      const targets = new Map((context.questions || []).map(question => [question.id, question]));
+      items = snapshot.list.flatMap(item => {
+        const target = targets.get(item.id);
+        if (!target || durableQuestionNotificationId(item.notification) !== target.notificationId
+          || (item.card?.design?.revision_id ?? null) !== target.revisionId) return [];
+        return [{ ...item, threadGuard: () => context.verify(target, context.threadId) }];
+      });
+    }
     if (context?.noGoal) items = items.filter((item) => item.placement.kind === 'lane');
     return items;
   }
 
   function scopeKey(context) {
+    if (context?.level === 'thread') return `thread:${text(context.threadId)}`;
     if (context?.level === 'lane') return `lane:${text(context.laneId)}${context.noGoal ? ':no-goal' : ''}`;
     if (context?.level === 'goal') return `goal:${text(context.laneId)}:${text(context.goalId)}`;
     return `spec:${text(context?.specId)}`;
@@ -1655,6 +1690,16 @@ function createQuestions(options = {}) {
     return registerMount(container, { kind: 'cards', container, context: { ...context }, formIds: new Set(), formRefs: new Map() });
   }
 
+  function selectContextQuestion(context, id) {
+    if (!itemsForContext(getSnapshot(), context).some(item => item.id === id)) return false;
+    const key = scopeKey(context);
+    pageByScope.set(key, id);
+    for (const mount of mounts.values()) {
+      if (mount.kind === 'cards' && scopeKey(mount.context) === key) renderMount(mount);
+    }
+    return true;
+  }
+
   function mountYouSaid(container, specId) {
     const id = text(specId);
     const unmount = registerMount(container, { kind: 'said', container, specId: id, formIds: new Set(), formRefs: new Map() });
@@ -1711,7 +1756,7 @@ function createQuestions(options = {}) {
   const reportClosed = () => { reports.closed(); for (const id of reportCards.keys()) syncForms(id); };
 
   return {
-    update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose,
+    update, getSnapshot, mountList, mountCards, selectContextQuestion, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose,
     designReviews, mountDesignAnswer, picture: (blob, title, className) => pictures.frame(blob, title, className),
     assetFrame, reportClosed, captureFocus: captureEditableFocus, restoreFocus: restoreEditableFocus,
   };

@@ -55,7 +55,9 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
   }
   class Addon { fit() {} onContextLoss() {} }
   window.PentacleChatCore = { ...laneCore, MAX_CHAT_ATTACHMENTS: 5 };
+  const sharedView = require('./fixtures/shared_chat_view.cjs').installSharedChatView(window);
   window.PentacleChatView = {
+    replaceTranscriptHtml: sharedView.replaceTranscriptHtml,
     renderTranscriptTimelineHtml: (id, unused, options) =>
       `<p>Transcript for ${id}</p>` + (sendStage ? `<div class="slot-chat-send-status is-${sendStage}">${sendStage === 'sending' ? 'sending…' : 'Queued'}${sendStage === 'queued' && options?.allowQueuedSendNow ?
         `<button class="slot-chat-send-now" data-stream-id="${id}" data-optimistic-id="receipt">Send now</button>`: ''}</div>` : ''),

@@ -1112,7 +1112,7 @@ html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-
 .thread-summary-record-toggle:hover{color:var(--accent)}.thread-summary-record b{font-weight:550;margin-top:3px}
 .thread-summary-record.superseded b{text-decoration:line-through}.thread-summary-record-detail{color:var(--dim);margin-top:7px}
 .thread-summary-filters{display:flex;gap:8px;margin-bottom:16px}.thread-summary-filters button{padding:5px 12px;border-radius:8px;color:var(--dim)}.thread-summary-filters button[aria-pressed=true]{color:var(--accent);background:var(--accent-soft)}
-.thread-summary-source{white-space:pre-wrap;margin-top:12px!important}
+.thread-summary-source{margin-top:12px!important}
 @media(max-width:599px){.thread-summary-tabs{padding:0 12px;gap:12px}.thread-summary-content{padding:16px}.thread-summary-tabs button{flex:1}}
 
 .thread-source-marker{margin-top:7px;color:var(--dim);font-size:12px}.thread-source-marker summary{color:var(--accent);cursor:pointer}.thread-source-highlight{outline:2px solid var(--accent);outline-offset:3px}.thread-summary-back{margin-left:auto}
@@ -1121,3 +1121,6 @@ html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-
 
 .thread-summary-day{margin:16px 0 7px!important;color:var(--dim);font:11px/1.5 var(--mono)}
 .thread-summary-record time{margin-left:10px;color:var(--dim);font:inherit}
+
+.chat-inline-questions{width:min(100% - 32px,var(--read,720px));margin:0 auto 12px}
+.chat-inline-questions:empty{display:none}

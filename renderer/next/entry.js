@@ -28,7 +28,6 @@ const { mountLimitsView } = require('./limits_view');
 const { createUpdateCheck } = require('./update_notice');
 const hostPresentation = require('../host_presentation');
 const { createLaneReads } = require('./lane_reads');
-const { linkAssistantNames } = require('./lane_links');
 const { createQuestions } = require('./questions');
 const { createQuestionNotifications } = require('./question_notifications');
 const { mountLanesCard, renderLaneIcon } = require('./lanes');
@@ -36,18 +35,17 @@ const { applyVersionedConnectionState } = require('../chat_stream_connection_sta
 const { mountChatList, PENCIL, TRASH } = require('./chat_list');
 const { isProtectedAssistant } = require('../chat_presentation');
 const { configuredAssistantRole } = require('../assistant_role');
-const { isWorking, hasConfirmedWork, workingClock, createSeenMarks, mountWorkingRow, decorateSendLines, decorateAgentRows } = require('./chat_status');
+const { isWorking, hasConfirmedWork, workingClock, createSeenMarks, mountWorkingRow } = require('./chat_status');
 const { createReadingWidth } = require('./reading_width');
 const { createMicrophonePreference } = require('./microphone');
 const { mountSettingsFields } = require('./settings_fields');
 const { trackScroll } = require('./scroll_activity');
 const { createShellBridge } = require('./shell_bridge');
-const { promiseMarkers, withPromiseReceipts } = require('./promise_markers');
+const { promiseMarkers } = require('./promise_markers');
 const { createThreadPopover } = require('./thread_popover');
 const { decodeThreadTimelineKey, readAssistantHistoryPage } = require('./threads_read_model');
-const { nativeSourceId, renderedSourceRow, paintSourceMarkers } = require('./thread_sources');
-const { renderThreadHistory } = require('./thread_history');
-const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, createChatHistory } = require('./chat_history');
+const { createChatWindow, chatFor, renderLedgerHistory, paneFor, selecting, atLatest, moveTo, transcriptPlace, restoreTranscriptPlace } = require('./chat');
+const { createChatHistory } = require('./chat_history');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
 const core = window.PentacleChatCore;
@@ -59,7 +57,6 @@ const config = window.__PENTACLE_CONFIG__ || {};
 const catalogLoader = createSpawnCatalogLoader(() => cc.chatSpawnCatalog());
 const root = document.getElementById('app');
 const drafts = new Map();
-const panes = new WeakMap();
 let laneInventory = core.emptyWorkLanesInventory();
 let laneInventoryCurrent = false;
 let pendingLaneLink = new URLSearchParams(location.search).get('lane');
@@ -179,6 +176,30 @@ const showAssistantWorking = mountWorkingRow(assistantComposer);
 const chatHistory = new Map();
 const usePane = key => { state.layout = layout.markUsed(state.layout, key); };
 const historyReads = createChatHistory({ cc, store, onChange: () => render(), setTimer: (fn, ms) => window.setTimeout(fn, ms) });
+let layingOut = false;
+const chatWindow = createChatWindow({
+  env: window,
+  source: {
+    store, historyReads, layingOut: () => layingOut,
+    context(element, id) {
+      const seat = threadSeat();
+      const bound = seat && element === cards[seat].transcript && threadContext?.id && threadStream() === id;
+      return { home: element === assistantInner, hidden: !!bound && cards[seat].summaryView.tab !== 'thread',
+        thread: bound ? { id: threadContext.id, receipts: threadContext.receipts, summary: threadContext.summaryModel?.summary } : null };
+    },
+  },
+  actions: { cc },
+  extras: {
+    laneTargets: laneNameTargets,
+    paintMedia(element) {
+      markDesignLinks(element, designCard.hidden ? null : currentDesignPath);
+      pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
+      hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
+      imageAttachments.hydrate(element);
+      void view.hydrateFileAttachments(element);
+    },
+  },
+});
 const cards = Object.fromEntries(['chat', 'chat2'].map((key, slot) => [key, mountChatCard(stage, {
   key, slot, icons, node, button, sessions, store, cc, config, drafts, history: chatHistory,
   paintTranscript, attachTranscript, transcriptPlace, catalogLoader, hostPresentation,
@@ -305,18 +326,11 @@ const THREAD_PANE = Symbol('thread');
 const threadCard = node('section', 'card chat-card thread-card', stage);
 threadCard.hidden = true;
 let threadsControl = null, activeThread = null, threadContext = null, reconnectThread = null;
-const nativeSourceItems = new WeakMap();
-function nativeRow(host, stream, source) {
-  return renderedSourceRow(host, stream, nativeSourceId(nativeSourceItems.get(host) || [], stream, source));
-}
 async function jumpNativeSource(id, source, control, valid) {
   const seat = threadSeat(), stream = threadStream(), context = threadContext;
   if (!seat || context?.id !== id || !stream || cards[seat].id !== stream) return false;
-  const host = cards[seat].transcript;
-  if (!nativeRow(host, stream, source)) return false;
-  const pane = paneFor(host);
-  pane.fillDone = true; pane.pinned = false; pane.touched = Date.now();
-  return control.jump(() => nativeRow(host, stream, source), () => valid() && threadContext === context && threadStream() === stream && cards[seat].id === stream);
+  const current = () => valid() && threadContext === context && threadStream() === stream && cards[seat].id === stream;
+  return chatWindow.revealNativeSource(cards[seat].transcript, stream, source, control, current);
 }
 const threadSeat = () => Object.keys(cards).find(key => state.layout[key] === THREAD_PANE);
 function threadStream() {
@@ -378,7 +392,8 @@ function updateThreadSummary(control, id, model, actions) {
   const seat = threadSeat(), stream = threadStream();
   if (seat && stream && cards[seat].id === stream) {
     const card = cards[seat]; card.updateThreadSummary(model, actions);
-    paintSourceMarkers(card.transcript, model.summary, source => nativeRow(card.transcript, stream, source));
+    chatFor(card.transcript).setQuestions(questionsControl, { threadId: id, questions: model.questions, verify: actions.verifyQuestion });
+    chatWindow.updateNativeSummary(card.transcript, stream, model.summary);
   }
 }
 function colorThreadMark(control, id, hue) {
@@ -622,370 +637,10 @@ function openLaneTarget(laneId, goalId) {
   setSeatFace('lanes');
   state.layout = layout.show(state.layout, 'lanes', true, innerWidth); syncLayout();
 }
-function paneFor(element) {
-  let pane = panes.get(element);
-  if (!pane) panes.set(element, pane = { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0 });
-  return pane;
-}
-function selecting(element) {
-  const selection = document.getSelection?.();
-  return !!selection && !selection.isCollapsed && (element.contains(selection.anchorNode) || element.contains(selection.focusNode));
-}
-const atLatest = scroller => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-// A move made here is not the reader's, so it is not later read as them scrolling up.
-function moveTo(scroller, pane, top) { scroller.scrollTop = top; pane.lastTop = scroller.scrollTop; }
-// The line above the messages: why there are none yet, or the way to earlier ones.
-function historyNote(id, detail, status) {
-  if (status.message) return `<div class="next-history-note" role="status">${status.message}${status.retry
-    ? '<button type="button" class="next-history-retry">Retry</button>' : ''}</div>`;
-  if (!(detail?.remainingCount > 0) && !historyReads.hasOlder(id)) return '';
-  return historyReads.loadingOlder(id) ? '<div class="next-history-note" role="status">Loading earlier messages…</div>'
-    : '<button type="button" class="next-history-earlier">Show earlier messages</button>';
-}
-// Measure real rows, not the thread's synthetic minimum height or its status line.
-function transcriptRows(element) {
-  return [...element.querySelectorAll('[data-transcript-key]')].filter(row => {
-    const rect = row.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && !row.parentElement.closest('[data-transcript-key]');
-  });
-}
-function normalBoundary(element) {
-  const rows = transcriptRows(element), scroller = element.parentElement;
-  if (!rows.length || !scroller.clientHeight) return null;
-  const bottom = rows.at(-1).getBoundingClientRect().bottom;
-  const padding = scroller.scrollHeight - (bottom - scroller.getBoundingClientRect().top + scroller.scrollTop);
-  const leading = rows[0].getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
-  const limit = bottom + Math.max(0, padding) + Math.max(0, leading) - 8 * scroller.clientHeight;
-  return rows.find(row => row.getBoundingClientRect().top >= limit) || rows.at(-1);
-}
-function rowCountFor(element, id, key, max) {
-  let rowId;
-  try { rowId = JSON.parse(key)[1]; } catch { return max; }
-  const contains = count => store.selectSessionDetail(id, { visibleCount: count, includeDraft: false })
-    ?.transcriptItems?.some(item => item.id === rowId);
-  if (!contains(max)) return max; // Indivisible groups and synthetic rows stay whole.
-  let low = 1, high = max;
-  while (low < high) {
-    const mid = Math.floor((low + high) / 2);
-    if (contains(mid)) high = mid; else low = mid + 1;
-  }
-  return low;
-}
-// `place` is a saved scroll offset to return to: always for a chat just opened
-// here, and for one coming back into view only if its reader had moved up.
-// It is taken (true) once the stage has its final widths, since text reflows
-// with them, and once the chat's messages are there to return to.
-let layingOut = false;
-// Where a reader further up the chat is; null for one following the latest message.
-function transcriptPlace(element) {
-  if (paneFor(element).pinned) return null;
-  const scroller = element.parentElement, top = scroller.scrollTop;
-  const viewport = scroller.getBoundingClientRect();
-  if (!scroller.clientHeight || viewport.width <= 0 || viewport.height <= 0) return { top };
-  const rows = [...element.querySelectorAll('[data-transcript-key]')].map(row => ({ row, rect: row.getBoundingClientRect() }))
-    .filter(({ rect }) => rect.width > 0 && rect.height > 0);
-  const visible = rows.find(({ rect }) => rect.top >= viewport.top && rect.top < viewport.bottom)
-    || rows.find(({ rect }) => rect.top < viewport.top && rect.bottom > viewport.top);
-  return visible ? { top, key: visible.row.dataset.transcriptKey, offset: visible.rect.top - viewport.top } : { top };
-}
-function restoreTranscriptPlace(element, place) {
-  const scroller = element.parentElement, viewport = scroller.getBoundingClientRect();
-  if (place.key && scroller.clientHeight && viewport.width > 0 && viewport.height > 0) {
-    const row = [...element.querySelectorAll('[data-transcript-key]')].find(item => item.dataset.transcriptKey === place.key);
-    const rect = row?.getBoundingClientRect();
-    if (rect && rect.width > 0 && rect.height > 0) return scroller.scrollTop + rect.top - viewport.top - place.offset;
-  }
-  return place.top;
-}
-function updateBottom(element) {
-  const pane = paneFor(element), scroller = element.parentElement, control = pane.bottom;
-  if (!control) return;
-  control.hidden = !scroller.clientHeight || scroller.scrollHeight <= scroller.clientHeight || atLatest(scroller);
-  control.style.top = `${scroller.offsetTop + scroller.clientHeight - 40}px`;
-}
-function scheduleFill(element, id) {
-  const pane = paneFor(element), scroller = element.parentElement;
-  if (pane.fillDone || pane.fillPending || !id || !historyReads.canFill(id)) return;
-  if (pane.fillAwait) {
-    const retained = historyReads.retained(id);
-    if (!(retained.oldest < pane.fillAwait.oldest)) {
-      if (retained.count >= PENTACLE_PER_STREAM_MAX_EVENTS) pane.fillDone = true;
-      return;
-    }
-    pane.fillAwait = null;
-  }
-  const generation = pane.generation;
-  pane.fillPending = true;
-  window.requestAnimationFrame(async () => {
-    if (pane.generation !== generation) return;
-    pane.fillPending = false;
-    if (element.dataset.streamId !== id || pane.fillDone || !scroller.clientHeight) return;
-    const rows = transcriptRows(element);
-    if (rows.length && rows.at(-1).getBoundingClientRect().bottom - rows[0].getBoundingClientRect().top >= scroller.clientHeight) {
-      pane.fillDone = true; return;
-    }
-    const detail = store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false });
-    if (detail?.remainingCount > 0) {
-      pane.rows += Math.min(PAGE_ROWS, detail.remainingCount);
-      paintTranscript(element, id); return;
-    }
-    if (!historyReads.hasOlder(id)) { pane.fillDone = true; return; }
-    const retained = historyReads.retained(id);
-    pane.fillPending = true;
-    const result = await historyReads.loadOlderPage(id, () => pane.generation === generation && element.dataset.streamId === id && !pane.fillDone);
-    if (pane.generation !== generation || element.dataset.streamId !== id) return;
-    pane.fillPending = false;
-    const repeated = pane.lastFill?.before === result?.before && pane.lastFill?.next === result?.next;
-    pane.lastFill = result && { before: result.before, next: result.next };
-    if (!result?.ok || !result.received || result.before === result.next || repeated) { pane.fillDone = true; return; }
-    pane.fillAwait = { oldest: retained.oldest };
-    const waiting = pane.fillAwait;
-    window.setTimeout(() => {
-      if (pane.generation === generation && pane.fillAwait === waiting) { pane.fillDone = true; pane.fillAwait = null; }
-    }, 5000);
-    paintTranscript(element, id);
-    scheduleFill(element, id);
-  });
-}
-function paintTranscript(element, id, place = null) {
-  const pane = paneFor(element), scroller = element.parentElement;
-  paintRows(element, id);
-  if (!id || layingOut || pane.waiting) return false;
-  const opened = pane.opened;
-  pane.opened = false;
-  if (place === null) return false;
-  if (opened || !pane.pinned) {
-    moveTo(scroller, pane, restoreTranscriptPlace(element, place));
-    pane.pinned = atLatest(scroller);
-  } else moveTo(scroller, pane, scroller.scrollHeight);
-  return true;
-}
-const homeMarkers = promiseMarkers(cc, window);
-const boundMarkers = promiseMarkers(cc, window);
-function paintRows(element, id) {
-  const activeSeat = threadSeat();
-  if (activeSeat && element === cards[activeSeat].transcript && threadStream() === id && cards[activeSeat].summaryView.tab !== 'thread') return;
-  const pane = paneFor(element);
-  if (element.dataset.streamId !== (id || '')) {
-    nativeSourceItems.delete(element);
-    delete element.dataset.rendered;
-    Object.assign(pane, { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
-  }
-  element.dataset.streamId = id || '';
-  if (!id) {
-    if (element === assistantInner) homeMarkers.clear();
-    element.textContent = 'Loading chat…';
-    return;
-  }
-  // Repainting would drop a selection the reader is still making.
-  if (element.dataset.rendered !== undefined && selecting(element)) { pane.deferred = true; return; }
-  pane.deferred = false;
-  const scroller = element.parentElement;
-  // A pane out of view has no height to measure, so it keeps what its reader last chose.
-  // A live frame can paint after native scrolling moves the viewport but before
-  // its scroll event arrives. Respect that upward move before choosing to stick.
-  if (element.dataset.rendered !== undefined && pane.pinned && scroller.clientHeight > 0 && scroller.getBoundingClientRect().width > 0
-      && scroller.scrollTop < pane.lastTop && !atLatest(scroller)) pane.pinned = false;
-  const stick = !element.dataset.rendered || pane.pinned;
-  if (pane.holding && !stick) return;
-  if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; }
-  const oldHtml = element.dataset.rendered, oldRows = pane.rows, oldTail = pane.tail;
-  const place = !stick && oldHtml !== undefined ? transcriptPlace(element) : null;
-  const select = () => store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false });
-  let detail = select();
-  // Further up the chat, new messages extend the window instead of sliding it.
-  const arrived = stick ? 0 : newTailRows(store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false })?.transcriptItems, pane.tail);
-  if (arrived) { pane.rows += arrived; detail = select(); }
-  pane.tail = detail?.transcriptItems?.at(-1)?.id ?? null;
-  const seat = threadSeat();
-  const bound = seat && element === cards[seat].transcript && threadContext?.id && threadStream() === id;
-  if (bound) {
-    detail = withPromiseReceipts(detail, threadContext.id, threadContext.receipts);
-    nativeSourceItems.set(element, detail?.transcriptItems || []);
-  } else nativeSourceItems.delete(element);
-  const paintThreadMarkers = () => {
-    if (bound) paintSourceMarkers(element, threadContext.summaryModel?.summary, source => nativeRow(element, id, source));
-  };
-  const markers = element === assistantInner ? homeMarkers : bound ? boundMarkers : null;
-  if (markers) {
-    const publications = (detail?.transcriptItems || []).filter(item => item.messageId?.startsWith('publication:'));
-    markers.show(element, bound ? 'thread' : 'home', bound ? threadContext.id : id, publications.map(item => [item.id, item.messageId.slice(12)]));
-  }
-  const transcript = view.renderTranscriptTimelineHtml(detail, undefined, { showDashboardLinks: true, pictureCards: true, streamId: id, allowQueuedSendNow: true, allowFailedDiscard: true });
-  const status = historyReads.status(id);
-  pane.waiting = !!status.message;
-  const note = historyNote(id, detail, status);
-  const html = note + (transcript || (note ? '' : '<div class="empty">No messages yet.</div>'));
-  const targets = element === assistantInner ? laneNameTargets() : [];
-  const linkVersion = JSON.stringify(targets);
-  if (element.dataset.rendered === html && element.dataset.linkVersion === linkVersion) {
-    decorateSendLines(element, store); paintThreadMarkers();
-    pane.anchor = null;
-    updateBottom(element);
-    scheduleFill(element, id);
-    return;
-  }
-  // Open agent and tool rows stay open across a repaint.
-  if (view.replaceTranscriptHtml) view.replaceTranscriptHtml(element, html);
-  else element.innerHTML = html;
-  decorateSendLines(element, store);
-  decorateAgentRows(element);
-  element.dataset.rendered = html;
-  element.dataset.linkVersion = linkVersion;
-  markers?.paint();
-  paintThreadMarkers();
-  if (element === assistantInner) {
-    linkAssistantNames(element, targets);
-    for (const update of element.querySelectorAll('.slot-chat-lane-update[data-lane-id]')) {
-      update.tabIndex = 0;
-      update.setAttribute('role', 'button');
-    }
-  }
-  markDesignLinks(element, designCard.hidden ? null : currentDesignPath);
-  pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
-  hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
-  imageAttachments.hydrate(element);
-  void view.hydrateFileAttachments(element);
-  if (!pane.expanded && scroller.clientHeight && scroller.scrollHeight > 8 * scroller.clientHeight + 2) {
-    const boundary = normalBoundary(element);
-    const visible = place?.key && [...element.querySelectorAll('[data-transcript-key]')].find(row => row.dataset.transcriptKey === place.key);
-    const first = boundary && transcriptRows(element)[0];
-    const removed = first && boundary ? boundary.getBoundingClientRect().top - first.getBoundingClientRect().top : 0;
-    if (place?.key && (!visible || (boundary && (visible.getBoundingClientRect().top < boundary.getBoundingClientRect().top
-        || restoreTranscriptPlace(element, place) - removed < 0)))) {
-      // Preserve the reader if trimming removes the row or makes its offset unreachable.
-      if (view.replaceTranscriptHtml) view.replaceTranscriptHtml(element, oldHtml);
-      else element.innerHTML = oldHtml;
-      element.dataset.rendered = oldHtml; pane.rows = oldRows; pane.tail = oldTail; pane.holding = true;
-      decorateSendLines(element, store); decorateAgentRows(element);
-      if (element === assistantInner) linkAssistantNames(element, targets);
-      markDesignLinks(element, designCard.hidden ? null : currentDesignPath);
-      pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
-      hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
-      imageAttachments.hydrate(element); void view.hydrateFileAttachments(element);
-      moveTo(scroller, pane, restoreTranscriptPlace(element, place));
-      updateBottom(element);
-      return;
-    }
-    const count = boundary && rowCountFor(element, id, boundary.dataset.transcriptKey, pane.rows);
-    if (count && count < pane.rows) {
-      pane.rows = count;
-      paintRows(element, id);
-      if (place && !stick) moveTo(scroller, pane, restoreTranscriptPlace(element, place));
-      return;
-    }
-  }
-  if (pane.anchor) {
-    // Earlier messages were added above; keep the reader's place.
-    const top = pane.anchor.key ? restoreTranscriptPlace(element, pane.anchor)
-      : pane.anchor.top + scroller.scrollHeight - pane.anchor.height;
-    moveTo(scroller, pane, Math.max(0, top));
-    pane.anchor = null;
-  } else if (stick) moveTo(scroller, pane, scroller.scrollHeight);
-  pane.pinned = pane.expanded ? atLatest(scroller) : stick;
-  updateBottom(element);
-  scheduleFill(element, id);
-}
-async function showEarlier(element) {
-  const pane = paneFor(element), id = element.dataset.streamId, scroller = element.parentElement;
-  if (!id || pane.loading) return;
-  pane.fillDone = true;
-  if (pane.holding) {
-    const all = store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false });
-    pane.rows += newTailRows(all?.transcriptItems, pane.tail);
-    pane.holding = false;
-  }
-  const remaining = () => store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false })?.remainingCount || 0;
-  if (!remaining()) {
-    if (!historyReads.hasOlder(id)) return;
-    // A chat switch resets the pane; a request from before it must not touch the pane after it.
-    const request = pane.older = {};
-    pane.loading = true;
-    try { await historyReads.loadOlder(id, () => remaining() > 0, () => element.dataset.streamId === id); }
-    catch (error) { console.warn('[next] earlier messages failed:', error?.message || error); }
-    finally { if (pane.older === request) pane.loading = false; }
-    if (pane.older !== request || element.dataset.streamId !== id) return;
-    pane.older = null;
-  }
-  const more = remaining();
-  if (more && !selecting(element)) {
-    pane.anchor = { ...(transcriptPlace(element) || { top: scroller.scrollTop }), height: scroller.scrollHeight };
-    pane.rows += Math.min(PAGE_ROWS, more);
-    pane.expanded = true;
-  }
-  paintTranscript(element, id);
-}
-function attachTranscriptScroll(transcript, resetWindow, { counted = false } = {}) {
-  const scroller = transcript.parentElement;
-  const pane = paneFor(transcript);
-  const bottom = pane.bottom = button('Scroll to bottom', '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v15m-6-6 6 6 6-6"/></svg>', 'next-scroll-bottom');
-  bottom.hidden = true;
-  scroller.parentElement.insertBefore(bottom, scroller.nextSibling);
-  const count = counted ? node('span', 'next-scroll-bottom-count', bottom) : null;
-  let unread = 0;
-  if (count) { count.hidden = true; count.setAttribute('aria-hidden', 'true'); }
-  function syncBottom() {
-    updateBottom(transcript);
-    if (!count) return;
-    if (scroller.clientHeight && atLatest(scroller)) unread = 0;
-    count.hidden = unread === 0;
-    count.textContent = unread || '';
-    bottom.setAttribute('aria-label', unread ? 'Scroll to bottom, ' + unread + ' unread' : 'Scroll to bottom');
-  }
-  bottom.addEventListener('click', () => {
-    pane.fillDone = true; pane.expanded = false; pane.holding = false; pane.rows = FIRST_ROWS; pane.pinned = true;
-    resetWindow?.();
-    moveTo(scroller, pane, scroller.scrollHeight); unread = 0; syncBottom();
-  });
-  for (const type of ['wheel', 'touchstart']) scroller.addEventListener(type, () => { pane.fillDone = true; }, { passive: true });
-  scroller.addEventListener('keydown', event => {
-    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) pane.fillDone = true;
-  });
-  scroller.addEventListener('scroll', () => {
-    // Only the reader moving up lets go of the latest message; a pane that grows or narrows does not.
-    if (!scroller.clientHeight) return;
-    const top = scroller.scrollTop, up = top < pane.lastTop, down = top > pane.lastTop;
-    pane.lastTop = top;
-    if (up || down) pane.fillDone = true;
-    if (atLatest(scroller)) {
-      pane.pinned = true;
-      if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; paintTranscript(transcript, transcript.dataset.streamId); }
-    } else if (up) pane.pinned = false;
-    if (down && pane.expanded) {
-      const boundary = normalBoundary(transcript), viewport = scroller.getBoundingClientRect();
-      if (boundary && viewport.top >= boundary.getBoundingClientRect().top) {
-        const place = transcriptPlace(transcript);
-        pane.expanded = false; pane.rows = rowCountFor(transcript, transcript.dataset.streamId, boundary.dataset.transcriptKey, pane.rows);
-        paintTranscript(transcript, transcript.dataset.streamId, place);
-      }
-    }
-    syncBottom();
-  }, { passive: true });
-  // Late pictures, a new width or a returning card change the height; a reader at the latest message stays there.
-  // A row the reader just opened is theirs to read, so that growth does not move them.
-  const observer = window.ResizeObserver && new ResizeObserver(() => {
-    syncBottom();
-    if (!pane.fillDone && !pane.fillPending) scheduleFill(transcript, transcript.dataset.streamId);
-    if (!pane.pinned || pane.anchor || !scroller.clientHeight) return;
-    if (Date.now() - pane.touched < 500) pane.pinned = atLatest(scroller);
-    else moveTo(scroller, pane, scroller.scrollHeight);
-  });
-  observer?.observe(transcript);
-  observer?.observe(scroller);
-  transcript.addEventListener('click', event => {
-    if (event.target.closest('summary')) pane.touched = Date.now();
-  });
-  return {
-    atLatest: () => scroller.clientHeight ? atLatest(scroller) : pane.pinned,
-    sync(pinned, added, reset) {
-      pane.pinned = pinned;
-      pane.lastTop = scroller.scrollTop;
-      unread = reset ? 0 : unread + added;
-      syncBottom();
-    },
-    dispose() { observer?.disconnect(); bottom.remove(); },
-  };
-}
+function paintTranscript(...args) { return chatWindow.paintTranscript(...args); }
+function paintRows(...args) { return chatWindow.paintRows(...args); }
+function showEarlier(...args) { return chatWindow.showEarlier(...args); }
+function attachTranscriptScroll(...args) { return chatWindow.attachTranscriptScroll(...args); }
 function openPicture(transcript, thumbnail, source) {
   const picture = pictures.pictureFrom(transcript, thumbnail);
   state.layout = layout.follow(state.layout, source, picture.id, innerWidth);
@@ -1037,13 +692,17 @@ function renderPopover() {
   if (state.popover === 'threads') {
     popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
-      initialThreadId: ordinaryThreadLink, transcriptView: view, env: window, recorderOptions: microphone.recorderOptions, onClose: closeThread, onReady: anchorPopover,
+      initialThreadId: ordinaryThreadLink,  env: window, recorderOptions: microphone.recorderOptions, onClose: closeThread, onReady: anchorPopover,
       onNavigate: navigateThread, onBinding: bindThread, onSummary: updateThreadSummary, jumpNativeSource,
-      onQuestion: async id => {
-        const context = threadContext;
+      questionController: () => questionsControl,
+      onQuestion: async (id, control, valid) => {
+        const context = threadContext, seat = threadSeat(), stream = threadStream();
+        if (!control || !seat || !stream || !valid() || cards[seat].id !== stream) return false;
         await questionNotifications.refreshIdentities();
-        if (threadContext !== context || !questionNotifications.values().some(row => row.question?.question_id === id && row.question.state === 'open')) return;
-        setLanesVisible(true, 'questions'); questionsControl?.showQuestion(id);
+        if (threadContext !== context || !valid() || cards[seat].id !== stream) return false;
+        const chat = chatFor(cards[seat].transcript);
+        if (!chat.openQuestion(id)) return false;
+        return control.jump(() => chat.findQuestion(id), () => valid() && threadContext === context && cards[seat].id === stream);
       }, onFiling: colorThreadMark, leadChange, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
       subscribeInventory: listener => { laneListeners.add(listener); return () => laneListeners.delete(listener); },
@@ -1186,7 +845,7 @@ function syncLayout(admitted = null) {
     threadContext.hue = 'neutral';
     activeThread?.invalidateFiling(threadContext.id);
   }
-  if (!stream || stream === NEW_CHAT || cards[seat].id !== stream) boundMarkers.clear();
+  if (!stream || stream === NEW_CHAT || cards[seat].id !== stream) chatWindow.clearBoundMarkers();
   if (stream && stream !== NEW_CHAT) {
     const other = seat === 'chat' ? 'chat2' : 'chat';
     if (state.layout[other] === stream) state.layout = layout.shut(state.layout, other, innerWidth);
@@ -1211,7 +870,10 @@ function syncLayout(admitted = null) {
     if (key === seat && !stream) delete card.element.dataset.pane;
     else card.element.dataset.pane = key;
     const id = key === seat ? stream : state.layout[key];
-    card.setStream(id, id && admitted?.stream_id === id ? admitted : null, key === seat && stream ? threadContext : null);
+    const bound = key === seat && stream ? threadContext : null;
+    card.setStream(id, id && admitted?.stream_id === id ? admitted : null, bound);
+    if (bound) chatFor(card.transcript).setQuestions(questionsControl, { threadId: bound.id, questions: bound.summaryModel?.questions, verify: bound.summaryActions?.verifyQuestion });
+    else chatFor(card.transcript).clearQuestions();
     card.setThreadMarkHue(key === seat && stream ? threadContext.hue : 'neutral');
     card.setVisible(!!id && visible.cards.includes(key), state.layout.solo === key, overlay);
   }
@@ -1465,19 +1127,20 @@ function openEarlierAssistantHistory(streamId, sourceId, scope, place, anchorKey
     const stamp = JSON.stringify(rows.map(row => row.identity));
     if (stamp === rendered) return;
     rendered = stamp;
-    renderThreadHistory(transcript, rows.reverse(), view);
+    renderLedgerHistory(transcript, rows.reverse());
     hydrateDesignPreviews(transcript, async key => {
       if (!dialog.open || !matchesScope(await cc.threadScopeGet())) return null;
       const result = await cc.chatFetchBlob(key);
       return dialog.open && matchesScope(await cc.threadScopeGet()) ? result : null;
     });
     markers.showHistory(transcript, 'home', streamId, rows);
-    if (!rows.length && cursor === null) transcript.textContent = 'Earlier history unavailable';
+    if (!rows.length && cursor === null) chatFor(transcript).clear('Earlier history unavailable');
   }
   const reader = { streamId, refresh, checkScope, close: () => { entries.clear(); if (dialog.open) dialog.close(); } };
   earlierAssistantReader = reader;
   dialog.addEventListener('close', () => {
     markers.clear();
+    chatFor(transcript).destroy();
     dialog.remove();
     if (earlierAssistantReader !== reader) return;
     earlierAssistantReader = null;
@@ -1570,26 +1233,11 @@ async function openProtectedThreadLink(session) {
     if (!messageId && typeof resolved.message_id === 'string') messageId = resolved.message_id;
     if (assistant.hidden) showAssistant();
     const place = transcriptPlace(assistantInner) || { top: assistantThread.scrollTop };
-    const pane = paneFor(assistantInner);
     const sameReader = () => assistantSession()?.stream_id === session.stream_id
       && assistantInner.dataset.streamId === session.stream_id && !assistant.hidden;
-    let oldest;
-    while (messageId && sameReader()) {
-      const detail = store.selectSessionDetail(session.stream_id, { visibleCount: 'all', includeDraft: false });
-      const index = detail?.transcriptItems.findIndex(item => item.messageId === messageId) ?? -1;
-      if (index >= 0) {
-        pane.rows = detail.transcriptItems.length;
-        pane.expanded = true;
-        paintRows(assistantInner, session.stream_id);
-        const key = JSON.stringify([session.stream_id, detail.transcriptItems[index].id]);
-        transcriptRows(assistantInner).find(row => row.dataset.transcriptKey === key)?.scrollIntoView({ block: 'center' });
-        return;
-      }
-      const retained = historyReads.retained(session.stream_id).oldest;
-      if (!historyReads.hasOlder(session.stream_id) || retained === oldest) break;
-      oldest = retained;
-      const page = await historyReads.loadOlderPage(session.stream_id, sameReader);
-      if (!page?.ok || !page.received) break;
+    if (messageId) {
+      const row = await chatWindow.revealNativeMessage(assistantInner, session.stream_id, messageId, sameReader);
+      if (row) { row.scrollIntoView?.({ block: 'center' }); return; }
     }
     if (sameReader() && resolved.earlier_history === true && assistantSession()?.capabilities?.shared_home_history_v1 === true) {
       openEarlierAssistantHistory(session.stream_id, threadId, scope, place, messageId ? anchor : anchor ?? undefined);
@@ -1854,8 +1502,7 @@ async function loadSnapshot() {
   } finally { recoveryPending = false; if (recoveryEpoch !== null && readySignals !== signal && cc.webConnectionState?.()?.open) void loadSnapshot().catch(() => {}); }
 }
 cc.onDisconnect?.(({ epoch }) => {
-  homeMarkers.clear();
-  boundMarkers.clear();
+  chatWindow.clearMarkers();
   earlierAssistantReader?.close();
   if (state.popover === 'threads') closePopover();
   const id = threadContext?.id, namespace = activeThread?.getNamespace?.();

@@ -156,6 +156,10 @@ export type PentacleTranscriptItem = {
   daemonSeq?: number;
   /** Proven request identity carried by a saved USER occurrence. */
   threadSourceRequestId?: string;
+  /** Exact ledger receipt identity and source-read presentation, supplied by the ledger adapter. */
+  threadRequestId?: string;
+  threadSourceMissing?: boolean;
+  threadPreview?: boolean;
   optimisticId?: string;
   correlatedDaemonSeq?: number | null;
   messageId?: string;

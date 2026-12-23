@@ -1080,3 +1080,38 @@ test('a malformed card is drawn with today\'s form and stays answerable', async 
   await flush();
   assert.deepEqual(s.calls[0][2], { selections: ['approve'], submit: true });
 });
+
+test('shared thread Chat mounts only exact current-thread question cards and checks authority before answering', async t => {
+  const { mountChat } = require('../renderer/next/chat');
+  const review = notice('review'), unrelated = plain('elsewhere', 'Another thread');
+  const s = setup([review, unrelated]);
+  t.after(() => s.dispose());
+  const host = s.document.createElement('div');
+  s.document.getElementById('lane').append(host);
+  const chat = mountChat(host);
+  t.after(() => chat.destroy());
+  const target = { id: review.question.question_id, notificationId: review.notification_id, revisionId: review.question.card.design.revision_id };
+  let authorized = false, checks = 0;
+  const verify = async (candidate, threadId) => { assert.deepEqual(candidate, target); assert.equal(threadId, 'fixture-thread'); checks++; return authorized; };
+  const context = questions => ({ threadId: 'fixture-thread', questions, verify });
+  chat.setQuestions(s.control, context([{ ...target, notificationId: 'mismatch' }]));
+  assert.equal(s.$('#lane .next-question-card'), null);
+  chat.setQuestions(s.control, context([]));
+  assert.equal(s.$('#lane .next-question-card'), null);
+  chat.setQuestions(s.control, context([target]));
+  assert.equal(s.$('#lane .next-question-card').dataset.questionId, target.id);
+  assert.equal(s.$$('#lane .next-question-card').length, 1);
+  assert.doesNotMatch(s.$('#lane').textContent, /Another thread/);
+  s.$('#lane .nq-approve').click(); await flush();
+  assert.equal(checks, 1);
+  assert.equal(s.calls.length, 0, 'lost binding refuses the same existing card action');
+  authorized = true;
+  s.$('#lane .nq-approve').click(); await flush();
+  assert.equal(checks, 2);
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.calls[0][0], review.notification_id);
+  assert.deepEqual(s.calls[0][2], { selections: ['approve'], submit: true });
+  chat.clearQuestions();
+  assert.equal(s.$('#lane .next-question-card'), null);
+  assert.ok(s.$('#card'), 'the existing Questions surface keeps its own context');
+});

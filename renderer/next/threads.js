@@ -1,17 +1,15 @@
 'use strict';
 
-const { ledgerSourceId, renderedSourceRow, paintSourceMarkers } = require('./thread_sources');
+const { mountChat } = require('./chat');
 const { mountThreadSummary } = require('./thread_summary_view');
 const { orderThreadsByRecent } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const createFrame = typeof module !== 'undefined' ? require('./chat_frame').mountChatFrame : window.mountChatFrame;
-const chatEntryKey = typeof module !== 'undefined' ? require('./thread_history').threadChatEntryKey
-  : entry => JSON.stringify(entry.identity);
 const setLaneHue = typeof module !== 'undefined' ? require('./thread_filing').setLaneHue
   : element => element.setAttribute('data-hue', 'neutral');
 
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
-function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOrder, onOlder = () => {}, renderHistory, mountDraftComposer, composerNote, opening, onLink, summaryActions = {}, browseState = {} } = {}) {
+function mountThreads(root, { questionController, icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose = () => {}, onSelect = () => {}, onOrder, onOlder = () => {}, conversation = {}, mountDraftComposer, composerNote, opening, onLink, summaryActions = {}, browseState = {} } = {}) {
   const doc = root.ownerDocument;
   const hostClass = root.className || '';
   const rowIds = new WeakMap(), groupKeys = new WeakMap();
@@ -21,9 +19,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
   const composerDrafts = new Map();
   let threads = [], selected = null, order = switchFrom ? 'recent' : (browseState.order || 'recent'), maximized = false;
   let listBody = null, tabButtons = new Map();
-  let composer = null, composerHost = null, historyHost = null, historyContent = null, historyStatus = null;
-  let olderControl = null, pendingHistory = null, paintedHistory = [], scrollControl;
-  let currentSummary = null;
+  let composer = null, composerHost = null, historyHost = null, historyChat = null;
   let detailMark = null, detailTitle = null, detailSubtitle = null, summaryView = null;
   const el = (tag, cls, text) => {
     const n = doc.createElement(tag);
@@ -49,7 +45,6 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     else image.textContent = '∿';
     wrap.append(image);
     if (thread.state === 'working') wrap.append(el('span', 'threads-working'));
-    if (!browse && thread.state === 'ask') wrap.append(el('span', 'threads-ask', '?'));
     wrap.setAttribute('aria-hidden', 'true');
     return wrap;
   }
@@ -185,84 +180,6 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     host.append(row);
     if (thread.id === focusedId) row.focus?.({ preventScroll: true });
   }
-  function paintHistory(thread, preservePlace = false) {
-    if (!historyHost) return;
-    if (historyHost.hidden && !thread.historyRevoked) { pendingHistory = thread; return; }
-    const selection = doc.defaultView?.getSelection?.();
-    if (!thread.historyRevoked && selection && !selection.isCollapsed
-      && (historyHost.contains(selection.anchorNode) || historyHost.contains(selection.focusNode))) {
-      pendingHistory = thread;
-      return;
-    }
-    pendingHistory = null;
-    const previousTop = historyHost.scrollTop;
-    const previousHeight = historyHost.scrollHeight;
-    const pinned = scrollControl?.atLatest() ?? (previousHeight - historyHost.clientHeight - previousTop <= 2);
-    const history = thread.history || [];
-    const paintedKeys = paintedHistory.map(chatEntryKey);
-    const oldIds = paintedHistory.map(entry => JSON.stringify(entry.identity));
-    const newIds = history.map(entry => JSON.stringify(entry.identity));
-    // The shared transcript renderer exposes a stable key on each rendered row.
-    // Remember a visible row's viewport position across the repaint.
-    const rows = [...(historyContent.querySelectorAll?.('[data-transcript-key]') || [])];
-    const top = historyHost.getBoundingClientRect?.().top ?? 0;
-    const anchor = rows.find(row => row.getBoundingClientRect().bottom > top);
-    const anchorKey = anchor?.getAttribute('data-transcript-key');
-    const anchorTop = anchor?.getBoundingClientRect().top;
-    // A newly loaded page can disambiguate a saved subject that shared an
-    // outgoing key. Keep its position using the original ledger identity.
-    const anchorIndex = anchorKey ? paintedKeys.findIndex(key => JSON.stringify(['', key]) === anchorKey) : -1;
-    const anchorEntry = anchorIndex >= 0 ? history[newIds.indexOf(oldIds[anchorIndex])] : null;
-    olderControl.hidden = !thread.hasOlder;
-    olderControl.disabled = thread.loadingOlder === true;
-    if (typeof renderHistory === 'function') {
-      renderHistory(historyContent, history);
-    } else {
-      historyContent.replaceChildren();
-      for (const entry of history) {
-        const kind = ['input', 'event', 'day'].includes(entry.kind) ? entry.kind : 'reply';
-        const row = el('div', `threads-entry ${kind}`);
-        if (entry.label) row.append(el('div', 'threads-entry-label', entry.label));
-        row.append(el('div', 'threads-entry-text', entry.text || ''));
-        if (entry.sourceMissing) row.append(el('div', 'threads-entry-label', 'Source unavailable'));
-        else if (entry.preview) row.append(el('div', 'threads-entry-label', 'Preview'));
-        historyContent.append(row);
-      }
-    }
-    historyStatus.hidden = !thread.historyError;
-    paintedHistory = history;
-    paintSourceMarkers(historyContent, currentSummary, ledgerRow);
-    if (preservePlace) {
-      const retainedKey = anchorEntry ? JSON.stringify(['', chatEntryKey(anchorEntry)]) : anchorKey;
-      const replacement = retainedKey && [...historyContent.querySelectorAll('[data-transcript-key]')]
-        .find(row => row.getAttribute('data-transcript-key') === retainedKey);
-      if (pinned) historyHost.scrollTop = Math.max(0, historyHost.scrollHeight - historyHost.clientHeight);
-      else if (replacement) {
-        const offset = replacement.getBoundingClientRect().top - anchorTop;
-        historyHost.scrollTop += offset;
-      }
-      else {
-        // Fallback for renderers without row keys when only older rows were added.
-        const first = oldIds.length ? newIds.indexOf(oldIds[0]) : -1;
-        const last = oldIds.length ? newIds.indexOf(oldIds[oldIds.length - 1]) : -1;
-        const prepended = first > 0 && last === newIds.length - 1;
-        historyHost.scrollTop = previousTop + (prepended ? historyHost.scrollHeight - previousHeight : 0);
-      }
-    }
-    if (scrollControl) {
-      const existing = new Set(oldIds);
-      const shownKeys = new Set(paintedKeys);
-      const added = pinned ? 0 : history.filter((entry, index) => entry.arrived && !entry.sourceMissing
-        && (entry.kind === 'input' || entry.kind === 'reply') && !existing.has(newIds[index])
-        && !shownKeys.has(chatEntryKey(entry))).length;
-      scrollControl.sync(pinned, added, thread.historyRevoked);
-    }
-  }
-  const selectionChanged = () => {
-    if (pendingHistory && selected === pendingHistory.id) paintHistory(pendingHistory, true);
-  };
-  doc.addEventListener?.('selectionchange', selectionChanged);
-  function ledgerRow(source) { return historyContent && renderedSourceRow(historyContent, '', ledgerSourceId(paintedHistory, source)); }
   let links;
   function showLinks(thread) {
     links.replaceChildren();
@@ -297,20 +214,19 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
       frame.closeButton.textContent = '×';
       frame.fullButton.setAttribute('aria-label', maximized ? 'Restore thread' : 'Maximize thread');
     }
-    olderControl = button('next-history-earlier threads-older', 'Show earlier messages', () => onOlder(thread.id));
     historyHost = frame.body; historyHost.className += ' threads-history';
     historyHost.setAttribute('aria-label', 'Thread history');
-    historyContent = frame.inner;
-    historyHost.prepend?.(olderControl);
-    historyStatus = el('div', 'threads-entry-label', 'History unavailable.');
-    historyStatus.setAttribute('role', 'status');
-    historyHost.append(historyStatus);
-    scrollControl = attachTranscriptScroll?.(historyContent, undefined, { counted: true });
-    currentSummary = thread.summary;
-    paintHistory(thread);
+    historyChat = mountChat(frame.inner, {
+      source: { threadId: thread.id },
+      actions: { ...conversation.actions, older: () => onOlder(thread.id) },
+      extras: conversation.extras,
+    });
+    historyChat.setScroll(attachTranscriptScroll?.(frame.inner, undefined, { counted: true }));
+    historyChat.ledger(thread, false);
+    historyChat.setQuestions(questionController?.(), { threadId: thread.id, questions: thread.questions, verify: summaryActions.verifyQuestion });
     const compose = composerHost = frame.composerMount; compose.className += ' threads-compose';
     summaryView = mountThreadSummary(root, { body: historyHost, composer: compose, ...summaryActions, onTab(tab, filter) {
-      if (tab === 'thread' && pendingHistory) paintHistory(pendingHistory, true);
+      if (tab === 'thread') historyChat?.resume();
       summaryActions.onTab?.(tab, filter);
     }, onOlder: () => onOlder(thread.id) });
     summaryView.update(thread);
@@ -329,9 +245,8 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
   }
   function paint() {
     rememberScroll(); listBody = null; tabButtons = new Map();
-    void composer?.dispose?.(); composer = null; composerHost = null; historyHost = null; historyContent = null;
-    historyStatus = null; olderControl = null; pendingHistory = null; paintedHistory = [];
-    scrollControl?.dispose(); scrollControl = null;
+    void composer?.dispose?.(); composer = null; composerHost = null; historyHost = null;
+    historyChat?.destroy(); historyChat = null;
     detailMark = null; detailTitle = null; detailSubtitle = null; summaryView?.destroy(); summaryView = null;
     root.replaceChildren();
     const thread = threads.find(item => item.id === selected);
@@ -339,8 +254,12 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     if (thread) paintThread(thread); else { selected = null; maximized = false; paintList(); }
   }
   return {
-    updateSummary(model) { currentSummary = model.summary; summaryView?.update(model); if (historyContent) paintSourceMarkers(historyContent, currentSummary, ledgerRow); },
-    jumpSource(source, control, valid) { const id = selected; return control.jump(() => ledgerRow(source), () => !!id && selected === id && valid()); },
+    updateSummary(model) { summaryView?.update(model); historyChat?.updateSummary(model.summary); historyChat?.setQuestions(questionController?.(), { threadId: selected, questions: model.questions, verify: summaryActions.verifyQuestion }); },
+    jumpSource(source, control, valid) { const id = selected; if (valid()) historyChat?.prepare(); return control.jump(() => historyChat?.findSource(source), () => !!id && selected === id && valid()); },
+    jumpQuestion(id, control, valid) {
+      if (!historyChat?.openQuestion(id)) return false;
+      return control.jump(() => historyChat?.findQuestion(id), valid);
+    },
     open(id) {
       if (threads.some(row => row.id === id)) select(id);
     },
@@ -355,7 +274,6 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
           detailSubtitle.hidden = !detailSubtitle.textContent;
         }
         if (filingOnly) return;
-        currentSummary = current.summary;
         summaryView?.setEnabled(!current.historyRevoked);
         summaryView?.update(current);
         showLinks(current);
@@ -364,15 +282,16 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
           composerHost.replaceChildren();
           composerHost.hidden = true;
         }
-        paintHistory(current, true);
+        historyChat?.ledger(current);
+        historyChat?.setQuestions(questionController?.(), { threadId: selected, questions: current.historyRevoked ? [] : current.questions, verify: summaryActions.verifyQuestion });
       } else if (!selected && !switchFrom && listBody) paintList();
       else if (!filingOnly) paint();
     },
     destroy() {
       rememberScroll();
       summaryView?.destroy();
-      scrollControl?.dispose();
-      const cleanup = composer?.dispose?.(); doc.removeEventListener?.('selectionchange', selectionChanged);
+      historyChat?.destroy();
+      const cleanup = composer?.dispose?.();
       drafts.clear(); composerDrafts.clear(); threads = []; selected = null; root.replaceChildren();
       return cleanup;
     },

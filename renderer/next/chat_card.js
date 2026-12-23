@@ -1,6 +1,7 @@
 'use strict';
 
 const { mountChatFrame, setChatFullScreen } = require('./chat_frame');
+const { chatFor } = require('./chat');
 const { mountComposer } = require('./composer');
 const { mountNewChatForm } = require('./new_chat');
 const { statusRollup, nextMode } = require('./status_card');
@@ -345,7 +346,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
     title.hidden = !id || id === NEW_CHAT;
     model.hidden = true;
     showWorking(false, '');
-    inner.replaceChildren();
+    chatFor(inner).clear();
     delete inner.dataset.rendered;
     delete inner.dataset.linkVersion;
     inner.dataset.streamId = '';

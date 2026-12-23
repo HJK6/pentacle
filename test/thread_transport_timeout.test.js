@@ -56,7 +56,9 @@ test('a silent timeline or status reply cannot stall the mounted panel on an ope
   const { buildCc } = require('../renderer/web_cc');
   const { createThreadShellBoundary } = require('../renderer/next/thread_shell_boundary');
   const { createThreadOutbox } = require('../renderer/next/thread_outbox');
-  const { mountThreadPanel } = require('../renderer/next/thread_panel');
+  const { mountThreadPanel: rawMountThreadPanel } = require('../renderer/next/thread_panel');
+  const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
+  function mountThreadPanel(host, options) { installSharedChatView(host.ownerDocument.defaultView); return rawMountThreadPanel(host, options); }
   const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
   const { transport, socket, expire } = harness(t);
   const browser = buildCc(transport, {});
@@ -79,7 +81,7 @@ test('a silent timeline or status reply cannot stall the mounted panel on an ope
     cc: { threadScopeGet: scope, threadList: async () => wire.list, threadShow: async () => wire.show,
       threadTimeline: (...args) => opening ? empty : browser.threadTimeline(...args),
       threadStatus: (...args) => opening ? Promise.reject(new Error('unavailable')) : browser.threadStatus(...args) },
-    transcriptView: { renderTranscriptTimelineHtml: ({ transcriptItems }) => transcriptItems.map(i => i.text).join(' ') },
+
   });
   t.after(async () => { await panel.destroy(); env.close(); });
   env.document.querySelector('[aria-label="Open Existing"]').click();

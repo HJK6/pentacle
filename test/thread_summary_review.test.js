@@ -2,9 +2,12 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { JSDOM } = require('jsdom');
-const { mountThreadSummary } = require('../renderer/next/thread_summary_view');
+const { mountThreadSummary: rawMountThreadSummary } = require('../renderer/next/thread_summary_view');
+function mountThreadSummary(root, options) { require('./fixtures/shared_chat_view.cjs').installSharedChatView(root.ownerDocument.defaultView); return rawMountThreadSummary(root, options); }
 const { readTimelinePage } = require('../renderer/next/threads_read_model');
-const { mountThreadPanel } = require('../renderer/next/thread_panel');
+const { mountThreadPanel: rawMountThreadPanel } = require('../renderer/next/thread_panel');
+const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
+function mountThreadPanel(host, options) { installSharedChatView(host.ownerDocument.defaultView); return rawMountThreadPanel(host, options); }
 const { createThreadShellBoundary } = require('../renderer/next/thread_shell_boundary');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -54,7 +57,7 @@ for (const loseAccess of [false, true]) test('denied optional source read after 
   };
   const doc = dom.window.document;
   const panel = await mountThreadPanel(doc.getElementById('host'), { cc, boundary, env: dom.window,
-    openStore: async () => storeFixture(), transcriptView: { renderTranscriptTimelineHtml: () => '' }, onScopeLost: () => lost++ });
+    openStore: async () => storeFixture(), onScopeLost: () => lost++ });
   t.after(async () => { await panel.destroy(); dom.window.close(); });
   const button = label => [...doc.querySelectorAll('button')].find(b => b.textContent === label && !b.hidden);
   doc.querySelector('.threads-row').click(); await flush(); await flush(); await flush();
@@ -78,7 +81,7 @@ test('read-only source Back restores position captured at tap despite an asynchr
     const root = dom.window.document.querySelector('section');
     let deliver;
     const v = mountThreadSummary(root, { body: root.firstElementChild, composer: root.lastElementChild,
-      onSource(_source, control) { deliver = () => control.showSource({ text: 'Exact reply' }); } });
+      onSource(_source, control) { deliver = () => control.showSource({ identity: ['reply', 'exact'], kind: 'reply', text: 'Exact reply' }); } });
     const stamp = '2026-12-22T17:30:00Z', source = { happened_at: stamp, subject_id: 'one', subject_kind: 'direct_message', subject_stream: 'synthetic:chat' };
     const objective = { sequence: 1, kind: 'objective', text: 'Original objective', saved_at: stamp, source };
     v.update({ generation: 1, summary: { current: { objective, checks: [], decisions: [], progress: null },
@@ -126,7 +129,7 @@ test('Event log marks incomplete history when the independent timeline read time
   };
   const doc = dom.window.document;
   const panel = await mountThreadPanel(doc.getElementById('host'), { cc, boundary, env: dom.window,
-    openStore: async () => storeFixture(), transcriptView: { renderTranscriptTimelineHtml: () => '' } });
+    openStore: async () => storeFixture() });
   t.after(async () => { await panel.destroy(); dom.window.close(); });
   doc.querySelector('.threads-row').click(); await flush(); await flush(); await flush();
   [...doc.querySelectorAll('button')].find(b=>b.textContent==='Event log').click(); await flush(); await flush();
@@ -174,7 +177,7 @@ for (const loseAccess of [false, true]) test('denied accepted review after ' + (
     async threadSummary(_scope, thread, request_id) { return {type:'thread_ledger.thread.status.ok',thread_id:thread,request_id,current:{objective:null,checks:[],decisions:[],progress:null},freshness:{objective_present:false,last_visible_save_at:null,progress_at:null,operator_messages_since_save:null},events:[],next_before:null}; },
     async threadQuestion() { promptReads++; if (loseAccess) available = false; throw Object.assign(new Error('Refused'), {code:'thread_unavailable'}); } };
   const doc = dom.window.document;
-  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc, boundary, env:dom.window, openStore:async()=>storeFixture(), transcriptView:{renderTranscriptTimelineHtml:()=>''}, onScopeLost:()=>lost++ });
+  const panel = await mountThreadPanel(doc.querySelector('#host'), { cc, boundary, env:dom.window, openStore:async()=>storeFixture(), onScopeLost:()=>lost++ });
   t.after(async()=>{await panel.destroy();dom.window.close();});
   const button = text => [...doc.querySelectorAll('button')].find(b=>b.textContent===text);
   doc.querySelector('.threads-row').click(); await flush(); await flush(); await flush(); button('Status').click(); await flush(); await flush();
@@ -190,7 +193,7 @@ test('source Back restores the original visible row and offset after a reflow', 
   const dom = new JSDOM('<section><div class="chat"></div><div class="composer"></div></section>');
   try {
     const doc=dom.window.document, root=doc.querySelector('section'); let deliver, position=120;
-    const v=mountThreadSummary(root,{body:root.firstElementChild,composer:root.lastElementChild,onSource(_source,control){deliver=()=>control.showSource({text:'Exact source'});}});
+    const v=mountThreadSummary(root,{body:root.firstElementChild,composer:root.lastElementChild,onSource(_source,control){deliver=()=>control.showSource({identity:['reply','exact'],kind:'reply',text:'Exact source'});}});
     const stamp='2026-12-22T17:30:00Z', source={happened_at:stamp,subject_id:'one',subject_kind:'direct_message',subject_stream:'example:chat'};
     const decision={sequence:1,kind:'decision',choice:'Choice',active:true,source,saved_at:stamp};
     v.update({generation:1,summary:{current:{objective:null,checks:[],decisions:[decision],progress:null},freshness:{objective_present:false,last_visible_save_at:stamp,progress_at:null,operator_messages_since_save:1},events:[decision]}});
@@ -221,7 +224,7 @@ test('design refusal followed by actual thread-show denial clears hidden supplem
     async threadSummary(_scope,thread,request_id){return {type:'thread_ledger.thread.status.ok',thread_id:thread,request_id,current:{objective,checks:[],decisions:[],progress:null},freshness:{objective_present:true,last_visible_save_at:date,progress_at:null,operator_messages_since_save:0},events:[objective],next_before:null};},
     async threadQuestion(){denyShow=true;throw Object.assign(new Error('Review refused'),{code:'thread_unavailable'});} };
   const doc=dom.window.document;
-  const panel=await mountThreadPanel(doc.querySelector('#host'),{cc,boundary,env:dom.window,openStore:async()=>storeFixture(),transcriptView:{renderTranscriptTimelineHtml:()=>''},onRevoke:()=>revoked++});
+  const panel=await mountThreadPanel(doc.querySelector('#host'),{cc,boundary,env:dom.window,openStore:async()=>storeFixture(),onRevoke:()=>revoked++});
   t.after(async()=>{await panel.destroy();dom.window.close();});
   const button = (label,parent=doc) => [...parent.querySelectorAll('button')].find(b=>b.textContent===label && !b.hidden);
   doc.querySelector('.threads-row').click();await flush();await flush();await flush();button('Event log').click();await flush();await flush();

@@ -17,34 +17,7 @@ function mountSharedThreadsFixture(root, { threads, readPage, transcriptView, en
   const rows = () => [...byId.values()].map(thread => ({
     ...thread, history: thread.entries.slice().reverse(), hasOlder: thread.started && thread.nextKey !== null,
   }));
-  function renderHistory(host, entries) {
-    const transcriptItems = entries.map(entry => ({
-      id: identity(entry), timestamp: entry.happenedAt, timestampLabel: '', label: entry.author || '',
-      text: entry.text, kind: entry.kind === 'input' ? 'USER' : entry.kind === 'event' ? 'SYSTEM' : 'ASSIST_TEXT',
-      tone: entry.kind === 'input' ? 'user' : entry.kind === 'event' ? 'system' : 'assistant', isUser: entry.kind === 'input',
-      displayRule: entry.kind === 'input' ? 'bubble:user' : entry.kind === 'event' ? 'activity:thread-event' : 'bubble:assistant',
-      eventCase: '', provider: '', source: '', threadAuthor: entry.author,
-      threadSourcePointer: entry.pointer, threadRequestId: entry.requestId,
-    }));
-    host.innerHTML = transcriptView.renderTranscriptTimelineHtml({ transcriptItems }, undefined,
-      { allowReplies: false, allowQueuedSendNow: false, allowFailedDiscard: false });
-    const metadata = new Map(entries.map(entry => [identity(entry), entry]));
-    for (const row of host.querySelectorAll('[data-transcript-key]')) {
-      let key;
-      try { key = JSON.parse(row.getAttribute('data-transcript-key'))[1]; } catch { continue; }
-      const entry = metadata.get(key);
-      if (entry?.author) {
-        const author = host.ownerDocument.createElement('div'); author.className = 'threads-entry-label';
-        author.textContent = entry.author === 'unknown' ? 'Author unavailable' : entry.author;
-        row.before(author);
-      }
-      const label = entry?.sourceMissing ? 'Source unavailable' : entry?.preview ? 'Preview' : '';
-      if (label) {
-        const note = host.ownerDocument.createElement('div'); note.className = 'threads-entry-label';
-        note.textContent = label; row.after(note);
-      }
-    }
-  }
+  env.PentacleChatView = transcriptView;
   function mountDraftComposer(host, thread, drafts) {
     return mountComposer({ host, streamId: '', draftKey: `thread:${thread.id}`, drafts,
       draftOnly: true, placeholder: `Message ${thread.title}`, env, cc: {},
@@ -74,7 +47,7 @@ function mountSharedThreadsFixture(root, { threads, readPage, transcriptView, en
       if (!disposed) view.update(rows());
     }
   }
-  view = mountThreads(root, { renderHistory, mountDraftComposer,
+  view = mountThreads(root, { mountDraftComposer,
     onSelect: id => { if (!byId.get(id)?.started) void loadPage(id); },
     onOlder: id => { void loadPage(id); } });
   view.update(rows());

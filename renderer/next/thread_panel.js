@@ -3,15 +3,16 @@ const { threadRecordAppend, closedRevision } = require('../../pentacle-chat-core
 const { decodeThreadShow } = require('../../pentacle-chat-core/src/services/threadTimeline.ts');
 const { createImageAttachments } = require('./image_attachments');
 const { acceptedDesign, reviewDesign, retainedScreens } = require('./thread_design');
+const { ledgerSourceId } = require('./thread_sources');
 const { createThreadSummarySession } = require('./thread_summary_session');
 const { decodeThreadSource, sourceKey } = require('../../pentacle-chat-core/src/services/threadSummary.ts');
 const { mountThreads } = require('./threads');
 const { createFixtureReadAdapter } = require('./thread_read_session');
+const { readTimelinePage } = require('./threads_read_model');
 const { openThreadIndexedStore } = require('./thread_indexed_store');
 const { createThreadOutbox } = require('./thread_outbox');
 const { createThreadActions } = require('./thread_actions');
 const { mountThreadComposer } = require('./thread_composer');
-const { renderThreadHistory, threadChatEntries, withThreadSends } = require('./thread_history');
 const { hydrateDesignPreviews } = require('./design_links');
 const { promiseMarkers } = require('./promise_markers');
 const { createThreadDraftQueue } = require('./thread_draft_queue');
@@ -27,7 +28,17 @@ const filingBindingKey = show => show && JSON.stringify([show.state, bindingPair
   bindingPair(show.append_target ?? show.lead), show.lead_qualifies]);
 
 // All IO is scoped to the authenticated host. Losing scope tears down the panel.
-async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host.ownerDocument.defaultView,
+function questionRevision(question) { return question?.envelope?.card?.design?.revision_id ?? null; }
+function exactThreadQuestion(reply, requestId, threadId, candidate) {
+  const question = reply?.question;
+  return reply?.type === 'prompt.status.ok' && reply.request_id === requestId
+    && question?.question_id === candidate.question_id && question.current_thread_id === threadId
+    && question.state === 'open' && typeof candidate.notification_id === 'string' && !!candidate.notification_id
+    && question.notification_id === candidate.notification_id && questionRevision(question) === questionRevision(candidate)
+    ? question : null;
+}
+
+async function mountThreadPanel(host, { cc, boundary, questionController, env = host.ownerDocument.defaultView,
   leadChange = () => ({ name: 'A new agent' }),
   icons, initialThreadId, switchFrom, onFullScreen, onNavigate, onBinding, onFiling, onRevoke, onSummary, onQuestion, jumpNativeSource, onSwitch, attachTranscriptScroll, onClose = () => {}, onScopeLost = () => {}, openStore = openThreadIndexedStore, filingsFor, browseStateFor,
   getInventory = () => ({}), subscribeInventory = () => () => {}, recorderOptions } = {}) {
@@ -77,7 +88,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     return { generation: summaryGeneration, design: candidate && !hiddenDesigns.has(candidate.questionId) ? candidate : null, summary: summarySession.snapshot(), eventHistory: state.history.filter(row => row.kind === 'event'), hasOlder: state.started && state.nextKey !== null,
       timelineStarted: state.started, timelineLoading: state.loading, timelineError: !!state.error,
       waiting: state.list.find(row => row.id === state.selected)?.waiting === true,
-      questions: questionRows.filter(row => ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1).map(row => ({ id: row.question_id, title: row.envelope?.title || row.title })),
+      questions: questionRows.filter(row => ids.includes(row.question_id) && questionRows.filter(q => q.question_id === row.question_id).length === 1).map(row => ({ id: row.question_id, title: row.envelope?.title || row.title, notificationId: row.notification_id, revisionId: questionRevision(row) })),
       title: state.context?.title, lane: state.context?.lane, threadState: state.context?.threadState };
   }
   function publishSummary() {
@@ -106,11 +117,21 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     const id = boundary.current().threadId, ticket = ++questionEpoch;
     if (!selectedAuthorized(id)) return;
     try {
-      const [shown, reply] = await Promise.all([refreshShow ? session.readShow(id, true) : lastShow, cc.promptList({ open: true })]); await checkScope();
+      const [shown, reply] = await Promise.all([refreshShow ? session.readShow(id, true) : questionShow || lastShow, cc.promptList({ open: true })]); await checkScope();
       if (ticket !== questionEpoch || !selectedAuthorized(id)) return;
-      questionShow = shown;
-      questionRows = reply?.type === 'prompt.list.ok' && Array.isArray(reply.questions) ? reply.questions.filter(q => q?.state === 'open' && Array.isArray(shown?.waiting_for_operator) && shown.waiting_for_operator.includes(q.question_id)) : [];
-    } catch (_) { if (ticket === questionEpoch) { questionRows = []; questionShow = null; } }
+      const candidates = reply?.type === 'prompt.list.ok' && Array.isArray(reply.questions) ? reply.questions.filter(q => q?.state === 'open'
+        && Array.isArray(shown?.waiting_for_operator) && shown.waiting_for_operator.includes(q.question_id)
+        && reply.questions.filter(other => other.question_id === q.question_id).length === 1) : [];
+      const verified = await Promise.all(candidates.map(async candidate => {
+        try {
+          const requestId = env.crypto.randomUUID();
+          const exact = await cc.threadQuestion(namespace, candidate.question_id, requestId);
+          return exactThreadQuestion(exact, requestId, id, candidate);
+        } catch (_) { return null; }
+      }));
+      await checkScope();
+      if (ticket === questionEpoch && selectedAuthorized(id)) questionRows = verified.filter(Boolean);
+    } catch (_) { if (ticket === questionEpoch) questionRows = []; }
     if (ticket === questionEpoch) publishSummary();
   }
   async function checkTapAccess(id, valid) {
@@ -122,7 +143,35 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     catch (_) { return valid(); } // The existing show path revokes actual refusal.
     return valid();
   }
+  async function verifyQuestion(target, id) {
+    const captured = boundary.captureRead();
+    const valid = () => captured() && selectedAuthorized(id);
+    if (!valid()) return false;
+    try {
+      const candidate = questionRows.find(q => q.question_id === target.id && q.notification_id === target.notificationId
+        && questionRevision(q) === target.revisionId);
+      const shown = await session.readShow(id, true);
+      if (!candidate || !valid() || !shown?.waiting_for_operator?.includes(candidate.question_id)) return false;
+      const requestId = env.crypto.randomUUID();
+      const reply = await cc.threadQuestion(namespace, candidate.question_id, requestId);
+      await checkScope();
+      return valid() && !!exactThreadQuestion(reply, requestId, id, candidate);
+    } catch (_) { return false; }
+  }
+  async function revealLedgerSource(source, valid) {
+    while (valid()) {
+      const before = session.snapshot();
+      if (ledgerSourceId(before.history, source)) return true;
+      if (!before.started || !before.nextKey || before.loading || before.error) return false;
+      const cursor = JSON.stringify(before.nextKey);
+      await session.loadOlder();
+      const after = session.snapshot();
+      if (!valid() || after.error || JSON.stringify(after.nextKey) === cursor) return false;
+    }
+    return false;
+  }
   const summaryActions = {
+    verifyQuestion,
     onTab(tab, decisions) {
       actionEpoch++;
       if (tab === 'thread') return;
@@ -132,12 +181,14 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     onBack: () => { actionEpoch++; },
     onMore: decisions => summarySession.load({ decisions, more: true }),
     onOlder: () => session.loadOlder(),
-    async onQuestion(id) {
+    async onQuestion(id, control) {
       const current = boundary.current().threadId, ticket = ++actionEpoch;
-      try { questionEpoch++; questionPending = null; await refreshQuestions(true); } catch (_) { return; }
-      const freshIds = questionShow?.waiting_for_operator;
-      if (ticket === actionEpoch && selectedAuthorized(current) && Array.isArray(freshIds) && freshIds.includes(id)
-        && questionRows.some(q => q.question_id === id)) onQuestion?.(id);
+      const valid = () => ticket === actionEpoch && selectedAuthorized(current);
+      try { questionEpoch++; questionPending = null; await refreshQuestions(true); } catch (_) { return false; }
+      if (!valid() || !questionRows.some(q => q.question_id === id)) return false;
+      if (!native && control && await view.jumpQuestion?.(id, control, valid)) return true;
+      if (valid()) return onQuestion?.(id, control, valid);
+      return false;
     },
     async onDesign(target, control) {
       const id = boundary.current().threadId, ticket = ++actionEpoch;
@@ -181,7 +232,10 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       try {
         const reply = await cc.threadSource(namespace, id, requestId, key); await checkScope();
         const exact = decodeThreadSource(reply, key, requestId);
-        if (exact && valid()) control.showSource(exact);
+        if (exact && valid()) {
+          if (!native && await revealLedgerSource(source, valid) && await view.jumpSource?.(source, control, valid)) return;
+          if (valid()) control.showSource(readTimelinePage(reply).entries[0]);
+        }
         else if (await checkTapAccess(id, valid)) control.showSource(null);
       } catch (_) { if (await checkTapAccess(id, valid)) control.showSource(null); }
     },
@@ -346,6 +400,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
           if (filingTicket >= filingBindingTicket) {
             if (filingBinding !== null && signature !== filingBinding) { session.invalidateFiling(payload.thread_id); clearSummary(payload.thread_id); }
             filingBinding = signature; filingBindingTicket = filingTicket;
+            questionShow = decoded ? result : null;
+            if (selectedAuthorized(payload.thread_id)) publishSummary();
           }
         }
         // Ledger filing refresh uses the authorized contextual read without
@@ -443,7 +499,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
       ...summaryModel(state), hue: markHue, title: state.context?.title || (state.error ? 'Thread unavailable' : row.title),
       linkedFrom: state.context && lastShow?.linked_from,
       canLink: state.context && selectionRecord && opening.canLink(),
-      history: withThreadSends(threadChatEntries(state.history), sends, state.latestAccepted), historyError: !!state.error,
+      history: state.history, sends, latestAccepted: state.latestAccepted, writable: !!state.context && !selectionLocked && !native && !!state.context.appendProtocol,
+      historyError: !!state.error,
       historyRevoked: state.denied, hasOlder: state.started && state.nextKey !== null, loadingOlder: state.loading,
     }), { filingOnly });
     if (state.selected && selectedAuthorized(state.selected)) onSummary?.(state.selected, summaryModel(state), summaryActions);
@@ -548,12 +605,13 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     activeComposer = control; return control;
   }
   const markers = promiseMarkers(cc, env);
-  view = mountThreads(host, { summaryActions, browseState: browseStateFor?.(initial), icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
-      renderThreadHistory(node, entries, transcriptView, { chat: true });
-      activeComposer?.historyRendered(node);
-      hydrateDesignPreviews(node, fetchBlob);
-      images.hydrate(node);
-      markers.showHistory(node, 'thread', boundary.current().threadId, entries);
+  view = mountThreads(host, { summaryActions, questionController, browseState: browseStateFor?.(initial), icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, conversation: {
+      actions: { historyRendered(node) { activeComposer?.historyRendered(node); } },
+      extras: { paintMedia(node, entries) {
+        hydrateDesignPreviews(node, fetchBlob);
+        images.hydrate(node);
+        markers.showHistory(node, 'thread', boundary.current().threadId, entries);
+      } },
     },
     mountDraftComposer: mountComposer, composerNote: '', onOlder: () => { void session.loadOlder(); },
     onOrder: scheduleBrowse,

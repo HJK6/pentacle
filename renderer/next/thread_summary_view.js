@@ -1,4 +1,5 @@
 'use strict';
+const { chatFor, renderLedgerHistory, revealChatRow } = require('./chat');
 
 function statusDate(value) {
   if (!value) return '';
@@ -40,8 +41,9 @@ function mountThreadSummary(root, { body, composer, onTab = () => {}, onMore = (
   const panel = node('div', 'thread-summary-panel'); panel.setAttribute('aria-label', 'Thread details');
   const content = node('div', 'thread-summary-content'); panel.append(content);
   let model = {}, tab = 'thread', filter = false, enabled = true, source = null, expanded = new Set();
-  let tapPlace = null, returnPlace = null, highlighted = null, bodyTop = 0;
+  let tapPlace = null, returnPlace = null, highlighted = null, bodyTop = 0, sourceReader = null;
   function clearSource() {
+    sourceReader?.destroy(); sourceReader = null;
     for (const screen of source?.review?.screens || []) doc.defaultView?.URL.revokeObjectURL(screen.url);
     source = null;
   }
@@ -126,7 +128,7 @@ function mountThreadSummary(root, { body, composer, onTab = () => {}, onMore = (
       }
       if (model.waiting || model.questions?.length) {
         box.append(node('h4', 'thread-summary-warning', 'Needs you'));
-        for (const q of model.questions || []) box.append(action('thread-summary-link thread-summary-warning', q.title || 'Open question', () => onQuestion(q.id)));
+        for (const q of model.questions || []) box.append(action('thread-summary-link thread-summary-warning', q.title || 'Open question', () => tap(() => onQuestion(q.id, api))));
       }
       content.append(box);
     }
@@ -195,6 +197,7 @@ function mountThreadSummary(root, { body, composer, onTab = () => {}, onMore = (
     const selecting = doc.defaultView?.getSelection?.();
     if (!force && selecting && !selecting.isCollapsed && panel.contains?.(selecting.anchorNode)) return;
     const scrolled = panel.scrollTop;
+    sourceReader?.destroy(); sourceReader = null;
     content.replaceChildren();
     if (source?.review) {
       content.append(action('thread-summary-link', '‹ Back', () => back()), node('h3', '', source.review.title));
@@ -205,7 +208,10 @@ function mountThreadSummary(root, { body, composer, onTab = () => {}, onMore = (
       }
     } else if (source) {
       content.append(action('thread-summary-link', '‹ Back', () => back()), node('h3', '', source.text ? 'Source' : 'Source unavailable'));
-      if (source.text) content.append(node('p', 'thread-summary-source', source.text));
+      if (source.text) {
+        const reader = node('div', 'thread-summary-source thread-inner'); content.append(reader);
+        sourceReader = chatFor(reader); renderLedgerHistory(reader, [source]);
+      }
     } else if (tab === 'status' || tab === 'events') {
       if (tab === 'events' && filter ? model.summary?.decisionsError : model.summary?.error) content.append(node('p', 'thread-summary-warning', 'Status unavailable'), action('thread-summary-link', 'Retry', () => onTab(tab, filter)));
       else if ((model.summary?.loading || model.summary?.loadingDecisions) && !model.summary.current) content.append(node('p', 'thread-summary-age', 'Loading status…'));
@@ -247,17 +253,8 @@ function mountThreadSummary(root, { body, composer, onTab = () => {}, onMore = (
     if (!findRow() || !current()) return false;
     const place = tapPlace || capturePlace(); returnPlace = place;
     tab = 'thread'; sync();
-    const frame = () => new Promise(resolve => doc.defaultView?.requestAnimationFrame ? doc.defaultView.requestAnimationFrame(resolve) : setTimeout(resolve, 0));
-    await frame();
-    if (!current()) { if (returnPlace === place) back(false); return false; }
-    const row = findRow();
-    if (row) row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
-    await frame();
-    if (!current()) { if (returnPlace === place) back(false); return false; }
-    const checked = findRow(), viewport = body.getBoundingClientRect?.(), bounds = checked?.getBoundingClientRect?.();
-    if (!checked || !viewport || !bounds || bounds.height <= 0 || viewport.height <= 0 || bounds.bottom <= viewport.top || bounds.top >= viewport.bottom) {
-      if (returnPlace === place) back(false); return false;
-    }
+    const checked = await revealChatRow(body, findRow, current);
+    if (!checked) { if (returnPlace === place) back(false); return false; }
     highlighted = checked; highlighted.classList.add('thread-source-highlight'); return true;
   }
   const api = { update(value) {

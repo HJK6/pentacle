@@ -48,7 +48,9 @@ function start({ decode = async () => {} } = {}) {
     emptyWorkLanesInventory: () => ({ lanes: [] }), applyWorkLanesFrame: old => old,
     buildDesignPath: () => '/next/design',
   };
+  const sharedView = require('./fixtures/shared_chat_view.cjs').installSharedChatView(window);
   window.PentacleChatView = {
+    replaceTranscriptHtml: sharedView.replaceTranscriptHtml,
     renderTranscriptTimelineHtml: (_id, _chrome, options) => {
       const data = options.pictureCards ? 'data-next-picture="event-wide"' : '';
       return `<div class="slot-chat-media-grid"><button type="button" class="slot-chat-media-button" ${data} aria-label="wide.png" data-attachment-key="${'a'.repeat(64)}" data-attachment-mime="image/png"><img data-needs-blob="1"><span class="slot-chat-media-loading">Loading image</span></button></div>`;
