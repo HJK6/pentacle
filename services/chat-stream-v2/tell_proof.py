@@ -655,9 +655,11 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
     return SendUserOccurrence(chosen, min(members), frozenset(members), owned[chosen])
 
 
-# Only inputs can be an occurrence. A row SQLite cannot read as an object stays for Python to refuse.
+# Only inputs can be an occurrence. A row SQLite cannot read as an object, or whose kind is a list or
+# an object, stays for Python to refuse.
 _INPUT_EVENT = ("CASE WHEN json_valid(event_json) AND json_type(event_json)='object' "
-                "THEN json_extract(event_json,'$.kind') IN ('USER','TELL') ELSE 1 END")
+                "THEN json_extract(event_json,'$.kind') IN ('USER','TELL') "
+                "OR json_type(event_json,'$.kind') IN ('array','object') ELSE 1 END")
 
 
 def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests, generation):
