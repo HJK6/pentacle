@@ -2914,3 +2914,24 @@ for (const unknownDelivery of [false,true]) test(unknownDelivery ? 'QA addressed
   assert.equal(writes.length,1);
   assert.match(s.$('.assistant-thread-address').textContent,/unavailable|saved/i);
 });
+
+test('the bound Chat draws a saved decision after its source message and opens to his words', async t => {
+  const s = filingShell(t, true);
+  const said = { id: 'said', kind: 'USER', isUser: true, tone: 'user', displayRule: 'bubble:user',
+    text: 'Use one shared tempo for the whole set.', messageId: 'send-7', daemonSeq: 7 };
+  const select = s.window.PentacleChatStore.selectSessionDetail;
+  s.window.PentacleChatStore.selectSessionDetail = (stream, ...args) => stream === binding.stream_id
+    ? { streamId: stream, transcriptItems: [said] } : select(stream, ...args);
+  const decision = { kind: 'decision', sequence: 4, saved_at: '2026-12-23T12:00:00Z', choice: 'One shared tempo', active: true,
+    source: { happened_at: '2026-12-23T11:59:00Z', subject_kind: 'operator_message', subject_stream: binding.stream_id, subject_id: 'send-7' } };
+  s.window.cc.threadSummary = async (_scope, threadId, requestId) => ({ type: 'thread_ledger.thread.status.ok', thread_id: threadId,
+    request_id: requestId, current: { objective: null, checks: [], decisions: [decision], progress: null },
+    freshness: { objective_present: false, last_visible_save_at: null, progress_at: null, operator_messages_since_save: null },
+    events: [decision], next_before: null });
+  await s.select();
+  const line = await eventually(() => s.canvas().querySelector('.thread-event-line'));
+  assert.equal(line.querySelector('small').textContent, 'Decision');
+  assert.equal(line.querySelector('.thread-event-number').textContent, 'P4');
+  assert.match(line.previousElementSibling.textContent, /Use one shared tempo for the whole set/);
+  assert.equal(line.querySelector('.thread-event-words').textContent, said.text);
+});
