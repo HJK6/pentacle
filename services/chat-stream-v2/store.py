@@ -2431,6 +2431,39 @@ CREATE TABLE IF NOT EXISTS v2_tell_deliveries (
 )
 """
 
+# Every v2_tell_deliveries change moves this counter in the same transaction, so a
+# history reader keeps its delivery lookup across commits to other tables. The
+# value only has to differ after a change. Restoring a database is an offline
+# step followed by a restart, which drops every reader's lookup.
+TELL_DELIVERY_REVISION_DDL = (
+    """CREATE TABLE IF NOT EXISTS v2_tell_delivery_revision (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        revision INTEGER NOT NULL
+    )""",
+    "INSERT OR IGNORE INTO v2_tell_delivery_revision (singleton, revision) VALUES (1, 0)",
+    *(f"CREATE TRIGGER IF NOT EXISTS v2_tell_delivery_revision_{action} "
+      f"AFTER {action.upper()} ON v2_tell_deliveries BEGIN "
+      "UPDATE v2_tell_delivery_revision SET revision=revision+1 WHERE singleton=1; END"
+      for action in ("insert", "update", "delete")),
+)
+
+
+def _history_delivery_key(conn) -> tuple[str, int]:
+    """Key the history reader's delivery lookup inside the caller's read snapshot.
+
+    Without a readable revision row this falls back to main.data_version, which
+    any commit moves. The tags keep the two kinds of value from ever matching.
+    """
+    try:
+        row = conn.execute(
+            "SELECT revision FROM main.v2_tell_delivery_revision WHERE singleton=1").fetchone()
+    except sqlite3.Error:
+        row = None
+    if row is not None and type(row[0]) is int:
+        return ("revision", row[0])
+    return ("data_version", conn.execute("PRAGMA main.data_version").fetchone()[0])
+
+
 # The delete boundary also applies to the prior binary's retention query.
 # Keep only the protected key's retry identity when its delivery expires.
 TELL_ADVISOR_RULE_TOMBSTONE_DDL = """
@@ -3249,6 +3282,9 @@ _AFTER_READY_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_v2_outbound_active_routing "
     "ON v2_outbound_notices(source_stream_id) "
     "WHERE kind='routing_integrity' AND terminal_at IS NULL",
+    # Token checks match the presented hash on open and closed seats alike. The
+    # version column makes the open-seat lookup prefer this over idx_sessions_open.
+    "CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash, token_hash_version)",
     *store_usage.LOOKUP_INDEX_DDL,
 )
 
@@ -3624,6 +3660,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute(SPAWN_OUTCOME_REQUEST_INDEX_DDL)
             conn.execute(TELL_DELIVERY_DDL)
             conn.execute(TELL_ADVISOR_RULE_TOMBSTONE_DDL)
+            for ddl in TELL_DELIVERY_REVISION_DDL:
+                conn.execute(ddl)
             conn.execute(SESSION_ROLE_DDL)
             conn.execute(NUDGE_STATE_DDL)
             conn.execute(SESSION_REAP_DDL)
@@ -10341,8 +10379,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         ``after_daemon_seq`` filters raw rows before that bound and projection;
         it preserves filtering the returned newest page by the same watermark.
 
-        The connection keeps its delivery lookup across unrelated local writes.
-        A caller's outer transaction always gets a private lookup instead.
+        The connection keeps its delivery lookup across unrelated local writes,
+        and a history reader across unrelated commits. A caller's outer transaction always gets a private lookup instead.
 
         The result is a ``SessionEventPage`` carrying the lifecycle this same
         snapshot read. A zero-limit history read reads only that lifecycle.
@@ -10365,7 +10403,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                             session_generation=session_generation)
                 if conn.history_reader:
                     from tell_proof import ProjectionDeliveries, ProjectionReuse
-                    version = conn.execute("PRAGMA main.data_version").fetchone()[0]
+                    version = _history_delivery_key(conn)
                     if getattr(conn, "projection_version", None) != version:
                         conn.projection_deliveries = ProjectionDeliveries()
                         conn.projection_version = version
