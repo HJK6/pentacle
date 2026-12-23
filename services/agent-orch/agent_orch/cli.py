@@ -5473,16 +5473,55 @@ def send_design_link(args: argparse.Namespace) -> int:
     if args.request_id is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", args.request_id):
         print("agent-orch send-design-link: invalid request ID", file=sys.stderr)
         return 2
+    thread = getattr(args, "thread", None)
+    if thread is not None and (not re.fullmatch(r"thr-[0-9a-f]{32}", thread)
+            or any(getattr(args, name, None) for name in ("to", "note_type", "ref", "why", "tags", "none_reason", "from_stream_id"))):
+        print("agent-orch send-design-link: --thread requires an exact thread ID and its own posting options", file=sys.stderr)
+        return 2
     try:
         path, expected_sha, link = _resolve_design_preview(args.project, args.design, args.view)
     except ValueError as exc:
         print(f"agent-orch send-design-link: {exc}", file=sys.stderr)
         return 2
+    if thread is not None:
+        return _send_thread_design_link(args, path, expected_sha, link)
     return _send_local_image(argparse.Namespace(
         **{**vars(args), "path": path, "dashboard_link": link, "expected_image_sha": expected_sha,
            "request_id": "send-design-link:" + (args.request_id or str(uuid.uuid4())),
            "tags": getattr(args, "tags", None)},
     ))
+
+
+def _send_thread_design_link(args, path, expected_sha, link):
+    from .file_delivery import (ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENT_PURPOSE, AttachmentError,
+                                bounded_read, checked_receipt, sanitized_filename, validated_media_type)
+
+    # Use the same verified local Design resolution and managed PNG upload as
+    # desk publications. A retry key is scoped to the thread, including upload.
+    key = "design:" + hashlib.sha256((args.request_id or str(uuid.uuid4())).encode()).hexdigest()
+    try:
+        data = bounded_read(path, ATTACHMENT_MAX_BYTES)
+        filename = sanitized_filename(path.name)
+        if (validated_media_type(filename, data[:16]) != "image/png"
+                or hashlib.sha256(data).hexdigest() != expected_sha):
+            raise AttachmentError("dashboard_link_png_required")
+        upload = asyncio.run(upload_blob_once(load_config(), data, timeout=args.timeout,
+            purpose=CHAT_ATTACHMENT_PURPOSE, filename=filename, request_id=f"{args.thread}:{key}"))
+        if upload.get("type") != "upload_blob.ok":
+            print("agent-orch send-design-link: preview upload failed", file=sys.stderr)
+            return 1
+        receipt = checked_receipt(upload, data, filename, "image/png")
+    except ServiceCredentialUnavailable:
+        raise
+    except (OSError, ValueError, AttachmentError):
+        print("agent-orch send-design-link: recorded PNG could not be verified or uploaded", file=sys.stderr)
+        return 2
+    except Exception:  # noqa: BLE001 - keep transport details local
+        print("agent-orch send-design-link: preview upload failed", file=sys.stderr)
+        return 1
+    return _assistant_call(args, {"type": "thread_ledger.thread.post", "thread_id": args.thread,
+        "key": key, "message": args.caption.strip(), "dashboard_link": link,
+        "attachment_ids": [receipt["upload_id"]]})
 
 
 def send_image(args: argparse.Namespace) -> int:
@@ -6947,6 +6986,7 @@ def build_parser() -> argparse.ArgumentParser:
     design_link_parser.add_argument("design", help="Design board ID.")
     design_link_parser.add_argument("view", nargs="?", help="Screen ID. Defaults to the first board screen for the preview.")
     design_link_parser.add_argument("--caption", default="", help="Optional plain caption.")
+    design_link_parser.add_argument("--thread", help="Post to this exact thread as its current lead or desk.")
     design_link_parser.add_argument("--request-id", help="Reuse this ID when resuming the same send.")
     design_link_parser.add_argument("--from-stream-id", help="Caller stream ID (defaults to your seat).")
     design_link_parser.add_argument("--to", help="Front desk assistant composite.")

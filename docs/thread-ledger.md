@@ -915,6 +915,10 @@ and `issue` means an operator-reported problem with a product or delivered
 work. These three tags take no ID and can join other tags. Follow-up messages
 use the places they continue.
 
+The current lead and desk can use [send-design-link --thread](../services/agent-orch/README.md#send-a-design-link)
+to post a verified Design preview directly in an open thread. The daemon files
+the publication to that exact thread.
+
 When enabled, `general_question` stands alone for a knowledge question
 unrelated to existing work. It takes no ID. A question about work keeps
 that work's tags.

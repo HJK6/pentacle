@@ -9,6 +9,7 @@ const { createThreadOutbox } = require('./thread_outbox');
 const { createThreadActions } = require('./thread_actions');
 const { mountThreadComposer } = require('./thread_composer');
 const { renderThreadHistory, threadChatEntries, withThreadSends } = require('./thread_history');
+const { hydrateDesignPreviews } = require('./design_links');
 const { promiseMarkers } = require('./promise_markers');
 const { createThreadDraftQueue } = require('./thread_draft_queue');
 const { createThreadChat } = require('./thread_chat');
@@ -116,7 +117,8 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
     return result;
   };
   const media = {chatUploadBlob: scoped('chatUploadBlob'), chatTranscribeBlob: scoped('chatTranscribeBlob')};
-  const images = createImageAttachments(scoped('chatFetchBlob'));
+  const fetchBlob = scoped('chatFetchBlob');
+  const images = createImageAttachments(fetchBlob);
   const scopedStore = { async transact(work) {
     await checkScope(); const result = await store.transact(work); await checkScope(); return result;
   } };
@@ -351,6 +353,7 @@ async function mountThreadPanel(host, { cc, boundary, transcriptView, env = host
   const markers = promiseMarkers(cc, env);
   view = mountThreads(host, { icons, switchFrom, onFullScreen, onNavigate, onSwitch, attachTranscriptScroll, onClose, opening: opening.node, onLink: opening.setSource, renderHistory(node, entries) {
       renderThreadHistory(node, entries, transcriptView, { chat: true });
+      hydrateDesignPreviews(node, fetchBlob);
       images.hydrate(node);
       markers.showHistory(node, 'thread', boundary.current().threadId, entries);
     },
