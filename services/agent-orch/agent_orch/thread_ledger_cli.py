@@ -171,6 +171,8 @@ def register(subparsers, handler):
     setter = verb(settings, "set", "Change a setting", "setting.set")
     setter.add_argument("name")
     setter.add_argument("value")
+    setter.add_argument("--ruling-message-id", help="Original operator message authorizing the desk's status enforcement setting")
+    setter.add_argument("--reason", help="Operator's reason for changing status enforcement")
 
     subscriptions = actions.add_parser("subscription", help="Manage the primary desk's lane subscriptions")
     commands = subscriptions.add_subparsers(required=True)

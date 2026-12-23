@@ -36,6 +36,24 @@ def initialize(conn):
         reminder_claim TEXT,
         PRIMARY KEY(thread_id,subject_kind,subject_stream,subject_id)
     )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS v2_thread_status_setting_audit (
+        audit_id INTEGER PRIMARY KEY, actor TEXT NOT NULL, actor_generation TEXT NOT NULL,
+        old_value TEXT NOT NULL, new_value TEXT NOT NULL, ruling_message_id TEXT NOT NULL,
+        reason TEXT NOT NULL, created_at TEXT NOT NULL)""")
+
+
+def authorize_desk_setting(conn, ledger, args, actor, generation):
+    """Record the bound desk's cited operator ruling in the setting transaction."""
+    reference, reason = args.get("ruling_message_id"), args.get("reason")
+    if (not isinstance(reference, str) or not reference.strip()
+            or not isinstance(reason, str) or not reason.strip()
+            or not organization._operator_reference(conn, ledger, reference, actor)):
+        raise ValueError("thread_ledger_unauthorized")
+    value = tags.setting_value(tags.STATUS_ENFORCEMENT, args.get("value"))
+    conn.execute("""INSERT INTO v2_thread_status_setting_audit
+        (actor,actor_generation,old_value,new_value,ruling_message_id,reason,created_at)
+        VALUES (?,?,?,?,?,?,?)""", (actor, generation, tags.setting(conn, tags.STATUS_ENFORCEMENT),
+                                    value, reference, reason.strip(), tags.timestamp()))
 
 
 def enabled(conn):

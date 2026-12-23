@@ -1167,3 +1167,103 @@ async def test_off_hint_refusal_matches_base(tmp_path, monkeypatch, tags, disabl
                             error="assistant_classify_tags_invalid")
         assert not await h.store.submit(lambda conn: conn.execute(
             "SELECT 1 FROM v2_assistant_classification_passes").fetchone())
+
+
+@pytest.mark.asyncio
+async def test_desk_setting_requires_operator_ruling_and_audits_both_directions(tmp_path, monkeypatch):
+    from test_assistant_recovery_command import NEW, SPEC
+    from test_thread_lead_moves import seat
+    from websockets.asyncio.client import connect
+    import thread_tags as tags
+
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        from thread_filing import ThreadLedgerFiling
+        from store_lifecycle_authority import front_desk_spec
+        h.store.lifecycle_front_desk = front_desk_spec(h.composite)
+        await h.ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
+        await ThreadLedgerFiling(h.ledger).tick()
+        await desk_input(h, "operator-switch-ruling", "Enable status coverage")
+        await h.composite.accept_input({"message": "Enable", "msg_id": "desk-dispatch"},
+                                       operator_principal="operator:fixture", desk_dispatch=True)
+        desk_token = await grant(h, (desk["stream_id"], desk["session_generation"]))
+        other = await seat(h, "not-desk")
+        other_token = await grant(h, other)
+        name = tags.STATUS_ENFORCEMENT
+        fields = {"name": name, "value": "on", "ruling_message_id": "operator-switch-ruling",
+                  "reason": "Operator requested enforcement"}
+
+        async def raw(actor, token, **args):
+            async with connect(h.url) as ws, asyncio.timeout(15):
+                await ws.recv()
+                await ws.send(json.dumps({"type": "hello", "client": "fixture-ledger",
+                    "from_stream_id": actor, "stream_token": token,
+                    "subscribe": {"mode": "rpc", "snapshot": False}}))
+                while json.loads(await ws.recv())["type"] != "ready":
+                    pass
+                await ws.send(json.dumps({"type": "thread_ledger.setting.set", "request_id": "check", **args}))
+                while True:
+                    response = json.loads(await ws.recv())
+                    if response.get("request_id") == "check":
+                        return response
+
+        for args in ({"name": name, "value": "on"}, fields | {"ruling_message_id": "missing"},
+                     fields | {"ruling_message_id": "desk-dispatch"}, fields | {"reason": "  "},
+                     fields | {"name": tags.EVOLUTION},
+                     fields | {"name": tags.APPEND_V2}):
+            response = await raw(OLD, desk_token, **args)
+            assert response["error_code"] == "thread_ledger_unauthorized", response
+        for actor, token in [(other[0], other_token), (h.source[0], h.token)]:
+            response = await raw(actor, token, **fields)
+            assert response["error_code"] == "thread_ledger_unauthorized", response
+        assert (await h.ledger.request("setting.get", {"name": name}, OPERATOR))["value"] == "off"
+        response = await raw(OLD, desk_token, **fields)
+        assert response["type"] == "thread_ledger.setting.set.ok", response
+        assert response["value"] == "on"
+        await desk_input(h, "operator-switch-off", "Disable status coverage")
+        env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ["PYTHONPATH"],
+               "HOME": os.environ["HOME"], "AGENT_ORCH_STREAM_ID": OLD,
+               "AGENT_ORCH_STREAM_TOKEN": desk_token, "AGENT_ORCH_WS_URL": h.url,
+               "AGENT_ORCH_HOST_ID": "node-a"}
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "agent_orch.cli", "thread-ledger", "setting", "set", name, "off",
+            "--ruling-message-id", "operator-switch-off", "--reason", "Operator requested pause", "--json",
+            env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), 15)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        assert proc.returncode == 0, (out, err)
+        assert json.loads(out)["value"] == "off"
+        rows = await h.store.read_feature(lambda c: [tuple(row) for row in c.execute("""
+            SELECT actor,actor_generation,old_value,new_value,ruling_message_id,reason
+            FROM v2_thread_status_setting_audit ORDER BY audit_id""")])
+        assert rows == [(OLD, desk["session_generation"], "off", "on", "operator-switch-ruling", fields["reason"]),
+                        (OLD, desk["session_generation"], "on", "off", "operator-switch-off", "Operator requested pause")]
+        # A failing activation rolls back the setting and its prospective audit.
+        import thread_status
+        with monkeypatch.context() as patch:
+            patch.setattr(thread_status, "_frontier", lambda conn: None)
+            refused = await raw(OLD, desk_token, **fields)
+            assert refused["error_code"] == "thread_status_enforcement_source_unavailable"
+        assert (await h.ledger.request("setting.get", {"name": name}, OPERATOR))["value"] == "off"
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_status_setting_audit").fetchone()[0]) == 2
+        # The original operator path still works without an approval reference.
+        assert (await h.ledger.request("setting.set", {"name": name, "value": "on"}, OPERATOR))["value"] == "on"
+        assert (await h.ledger.request("setting.get", {"name": tags.EVOLUTION}, OPERATOR))["value"] == "off"
+        # A live former desk must lose the grant when the binding changes.
+        replacement = await h.store.fetch_session(*NEW.split(":"))
+        generation = replacement["session_generation"]
+        new_token = h.gateway.token
+        await h.store.rebind_assistant(env_binding=h.composite._env_binding(), actor_stream_id=NEW,
+            actor_generation=generation, target_stream_id=NEW, target_generation=generation,
+            request_id="setting-rotate", expected_revision=0, authorized_spec_ids=frozenset({SPEC}),
+            name=h.composite.config.name)
+        off = fields | {"value": "off", "ruling_message_id": "operator-switch-off", "reason": "Approved pause"}
+        assert (await raw(OLD, desk_token, **off))["error_code"] == "thread_ledger_unauthorized"
+        assert (await raw(NEW, new_token, **off))["type"] == "thread_ledger.setting.set.ok"
+        assert await h.store.read_feature(lambda c: c.execute(
+            "SELECT count(*) FROM v2_thread_status_setting_audit").fetchone()[0]) == 3

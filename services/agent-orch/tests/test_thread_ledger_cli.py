@@ -92,6 +92,10 @@ def test_publish_parser_supports_repeated_tag(tail):
       "--message", "Done.\nTwo lines.", "--stay-active-reason", "Review pending"], "thread.answer.v2",
      {"thread_id": "key", "original_request_id": "sent-1", "assignment_sequence": 27,
       "dispatch_id": "route-1", "state": "final", "message": "Done.\nTwo lines.", "stay_active_reason": "Review pending"}),
+    (["setting", "set", "thread.status.enforcement.enabled", "on",
+      "--ruling-message-id", "operator-input", "--reason", "Operator approved"], "setting.set",
+     {"name": "thread.status.enforcement.enabled", "value": "on",
+      "ruling_message_id": "operator-input", "reason": "Operator approved"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
