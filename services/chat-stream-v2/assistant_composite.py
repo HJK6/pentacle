@@ -1634,7 +1634,7 @@ class AssistantComposite:
                         return ({"schema_version": "assistant-direct/v1", "admission_mode": "direct_primary",
                                  "disposition": "conversation", "lane_id": None,
                                  "depends_on_message_id": None, "reason": "configured_direct_primary",
-                                 **({"home_reply": True} if home_reply and enforcing else {}),
+                                 **({"home_reply": True} if home_reply else {}),
                                  "direct_envelope": direct_envelope},
                                 batch["batch_head_dispatch_id"] if batch else None)
 

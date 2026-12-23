@@ -817,3 +817,26 @@ def test_a_mark_is_accepted_and_stored_as_a_label_while_off(tmp_path, monkeypatc
         assert await saved(h, "one") is None and not await copies(h)
         assert direction(await history(client, include_thread_origins=True))["one"]["thread_id"] == h.thread
     journey_of(tmp_path, monkeypatch, body, "off")
+
+
+def test_open_case_joins_a_digest_that_is_due_anyway(tmp_path, monkeypatch):
+    async def body(h, client):
+        from message_envelopes import match_message_envelope
+        await hand_over(h, client)
+        await tick(h, 301)
+        digest = h.composite.front_desk_digest
+        digest.thread_ledger, digest.mode = h.ledger, "on"
+        await digest.ingress(target_stream_id=SEAT_A, body="Routine context", msg={"tell_id": "routine"}, verb="tell")
+        await digest.tick()
+        offer, = digest.offers.values()
+        item, = match_message_envelope(offer["body"])["open_message_cases"]
+        assert (item["message_id"], item["causes"]) == ("one", ["not_landed"])
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_label_corrected_before_the_first_pass_can_still_be_marked(tmp_path, monkeypatch):
+    async def body(h, client):
+        row, own = await say(h, client, "one")
+        assert (await correct_mark(h, {"about_thread_ids": []}, revision=0)).get("revision") == 1
+        assert (await classify(h, row, own, mark(h.thread)))["delegated"]
+    journey_of(tmp_path, monkeypatch, body)

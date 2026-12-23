@@ -3131,7 +3131,7 @@ class _RoutingStoreMixin:
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                 # Admission and custody own these fields, even across stale retries.
-                for key in ("input_meta", "turn_reply", "home_thread_id", *(("home_reply",) if direct_batch is None else ())):
+                for key in ("input_meta", "turn_reply", "home_thread_id"):
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                     else:
