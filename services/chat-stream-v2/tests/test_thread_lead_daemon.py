@@ -34,7 +34,9 @@ async def exercise(root, *, reuse=False):
         composite.thread_ledger = h.ledger
         inputs = []
 
-        async def paste(name, text):
+        async def paste(name, text, *, before_body=None):
+            if before_body is not None:
+                await before_body()
             inputs.append((name, text))
             identity = f"input-{len(inputs)}"
             event, = normalize_codex_rollout_record({

@@ -172,6 +172,9 @@ class RemotePresence:
         self.tracker = tracker or WorkingStateTracker()
         #: Called with the stream id after each tracker emit for that stream.
         self.turn_listeners: list[Callable[[str], Awaitable[None]]] = []
+        # Direct chat timers must observe the bound generation even when its
+        # transcript is lagging and the previous captured turn was idle.
+        self.bound_turn_targets: Callable[[], set[tuple[str, str]]] = set
         #: Rotating start index so the per-pass cap never starves the tail rows.
         self._offset = 0
         #: The last host observations are consumed by the durable reconciler.
@@ -869,6 +872,7 @@ class RemotePresence:
         priming capture per never-observed live generation after boot. Offline
         hosts and dead panes are skipped so the fast cadence stays cheap."""
         ttl = self.cfg.working_active_ttl_s
+        bound = self.bound_turn_targets()
         targets: list[tuple[str, dict[str, Any]]] = []
         for row in self.sessions.list_open():
             if str(row.get("provider") or "") == "composite":
@@ -895,7 +899,7 @@ class RemotePresence:
             # An attempted capture records liveness (including failure), so
             # idle/failed generations do not become a new polling workload.
             unobserved = state is None or not state.capture_liveness
-            if unobserved or recent or (state is not None and (state.working or state.reply)):
+            if key in bound or unobserved or recent or (state is not None and (state.working or state.reply)):
                 targets.append((host, row))
         return targets
 

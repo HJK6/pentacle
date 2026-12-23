@@ -88,6 +88,20 @@ def test_publish_parser_supports_repeated_tag(tail):
       '["2026-12-13T05:00:00Z","id","operator_message","thread:key"]'], "thread.read.v2",
      {"thread_id": "key", "original_request_id": "sent-1", "assignment_sequence": 27, "limit": 5,
       "after_key": ["2026-12-13T05:00:00Z", "id", "operator_message", "thread:key"]}),
+    (["thread", "reconcile-replies", "--cursor", "31", "--limit", "15"], "thread.reconcile-replies",
+     {"mode": "preview", "cursor": 31, "limit": 15}),
+    (["thread", "answer", "key", "a", "--assignment-sequence", "1", "--dispatch-id", "dispatch",
+      "--message", "Done", "--reply-set", "rs-123"], "thread.answer.v2",
+     {"thread_id": "key", "original_request_id": "a", "assignment_sequence": 1, "dispatch_id": "dispatch",
+      "message": "Done", "state": "final", "reply_set": "rs-123"}),
+    (["thread", "pending-replies", "key"], "thread.pending-replies", {"thread_id": "key"}),
+    (["thread", "pending-replies", "key", "--cursor", "[41, null]"], "thread.pending-replies",
+     {"thread_id": "key", "cursor": [41, None]}),
+    (["thread", "reply", "a", "--reply-set", "rs-123", "--next-final", "--reply-subset", "a",
+      "--reply-subset", "b"], "thread.reply", {"message_id": "a", "reply_set": "rs-123",
+      "next_final": True, "reply_subset": ["a", "b"]}),
+    (["thread", "reply", "a", "--reply-set", "rs-123", "--final", "--message", "Done"], "thread.reply",
+     {"message_id": "a", "reply_set": "rs-123", "state": "final", "message": "Done"}),
     (["thread", "answer", "key", "sent-1", "--assignment-sequence", "27", "--dispatch-id", "route-1",
       "--message", "Done.\nTwo lines.", "--stay-active-reason", "Review pending"], "thread.answer.v2",
      {"thread_id": "key", "original_request_id": "sent-1", "assignment_sequence": 27,
@@ -107,6 +121,17 @@ def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     assert args.func(args) == 0
     assert seen == [{"type": "thread_ledger." + verb, **fields}]
     assert capsys.readouterr().out == "ledger output\n"
+
+
+def test_reconciliation_reads_only_a_bounded_manifest(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "review.json"
+    path.write_text('{"members":[]}')
+    tail = ["thread", "reconcile-replies", "--mode", "apply", "--manifest", str(path)]
+    test_thread_ledger_request(monkeypatch, capsys, tail, "thread.reconcile-replies",
+                               {"mode": "apply", "manifest": {"members": []}})
+    path.write_text("{}" + " " * (128 * 1024))
+    args = cli.build_parser().parse_args(["thread-ledger", *tail])
+    assert args.func(args) == 2
 
 
 @pytest.mark.parametrize("tail", [
@@ -243,7 +268,12 @@ def test_timeline_after_key_must_be_the_printed_next_key():
                                        "--after-key", "2026-12-13T05:00:00Z"])
 
 
-@pytest.mark.parametrize("action", ["finish", "park"])
+def test_pending_cursor_must_be_the_printed_next_cursor():
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["thread-ledger", "thread", "pending-replies", "key", "--cursor", "41"])
+
+
+@pytest.mark.parametrize("action", ["finish", "park", "reopen"])
 def test_desk_cleanup_cli_carries_operator_ruling(monkeypatch, capsys, action):
     seen = []
 

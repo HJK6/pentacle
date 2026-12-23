@@ -37,8 +37,14 @@ def initialize(conn):
     thread_home.initialize(conn)
 
 
+def evolution_writes():
+    # thread.evolution.writes is retired at off. General filing and private direct starts and
+    # relaunches were reachable only with it on and stay refused until they are deleted.
+    return False
+
+
 def require_evolution(conn):
-    if tags.setting(conn, tags.EVOLUTION) != "on":
+    if not evolution_writes():
         raise ValueError("thread_evolution_disabled")
 
 
@@ -305,7 +311,7 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
             if action == "thread.finish":
                 from store_work_lanes import require_accountable_source_retained
                 require_accountable_source_retained(conn, identity)
-                lifecycle.check_close(conn, identity, questions_path, report_error)
+                lifecycle.check_close(conn, identity, questions_path, report_error, return_delegations=True)
 
     event = conn.execute("""INSERT INTO v2_thread_events
         (thread_id,operation,title,actor,actor_generation,created_at) VALUES (?,?,?,?,?,?)""",

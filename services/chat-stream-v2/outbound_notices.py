@@ -641,6 +641,10 @@ class OutboundNoticeQueue:
                 check = (work_lane_vacancy.check_input if row["notice_id"].startswith(work_lane_vacancy.PREFIX)
                          else thread_work_notice.check_input)
                 message["_thread_work_check"] = partial(check, self.thread_ledger, self.owner)
+            if (kind in {"thread_lead_return", "dispatch_no_reply"}
+                    or kind == "thread_delivery" and metadata.get("delivery_path") == "thread_lead"):
+                from thread_reply_duty import check_notice
+                message["_thread_work_check"] = partial(check_notice, self.owner)
             if kind in {"account_cap_reminder","account_cap_blocker"}:
                 from account_pool_control import NOTICE_TOKEN
                 message.update(_pool_notice_token=NOTICE_TOKEN,_pool_notice_metadata=metadata,_pool_notice_kind=kind)
@@ -824,6 +828,14 @@ class OutboundNoticeQueue:
                     error=code, next_attempt_at=time.time() + NOTICE_INTERVAL_S,
                     next_action="recheck card eligibility", count_attempt=False)
                 return "retry"
+            if code == "thread_reply_waiting":
+                await self.store.fail_outbound_notice(row["notice_id"], owner=self.owner,
+                    error=code, next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                    next_action="wait for the transferred dispatch to land", count_attempt=False)
+                return "retry"
+            if code == "thread_reply_superseded":
+                await self._terminal(row, code, "check the current reply duty", failure_code=code)
+                return "terminal"
             if status_reminder and code == status_reminders.STALE:
                 await self._terminal(row, code, "retain pending status references")
                 return "terminal"

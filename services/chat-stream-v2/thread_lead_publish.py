@@ -77,7 +77,7 @@ def design_destination(conn, stream, identity):
 
 def record(conn, *, stream, thread, writer, key, message, dispatch_id=None, message_id=None,
            state=None, classified_set=None, status=False, destination=None, stay_active_reason=None,
-           promise_flags=None, store=None, design=None):
+           promise_flags=None, store=None, design=None, members=None, selector=None):
     """Store on the caller's transaction after it has checked authority."""
     kind = "status" if status or state == "acknowledged" else "prose"
     payload = {"composite_stream_id": stream, "publish_kind": kind, "message": message,
@@ -93,6 +93,10 @@ def record(conn, *, stream, thread, writer, key, message, dispatch_id=None, mess
         raw["response_state"] = state
         payload.update(dispatch_id=dispatch_id, reply_to_message_id=message_id, reply_to_question_id=None,
                        response_state=state, attachment_ids=[], evidence_refs=[])
+    if selector:
+        ids = sorted(member["input_identity"] for member in members)
+        payload.update(reply_set=selector, reply_to_message_ids=ids)
+        raw["reply_to_message_ids"] = ids
     if classified_set is not None:
         payload["classified_set"] = classified_set
     if stay_active_reason is not None:
@@ -102,6 +106,8 @@ def record(conn, *, stream, thread, writer, key, message, dispatch_id=None, mess
         "message_id": "publication:" + key, "reply_to_message_id": message_id, "reply_to_question_id": None,
         "publish_kind": kind, "attachments": [], "timestamp": _routing_iso_now(), "raw": raw,
     }
+    if selector:
+        event["reply_to_message_ids"] = ids
     attachment_ids = []
     if design is not None:
         link, attachments = design
@@ -119,7 +125,8 @@ def record(conn, *, stream, thread, writer, key, message, dispatch_id=None, mess
     stored = _record_publication_conn(
         conn, stream_id=stream, publication_key=key, dispatch_id=dispatch_id or "",
         reply_to_message_id=message_id, reply_to_question_id=None, publish_kind=kind,
-        attachment_ids=attachment_ids, evidence_refs=[], canonical_payload=payload, event=event, destination=destination)
+        attachment_ids=attachment_ids, evidence_refs=[], canonical_payload=payload, event=event, destination=destination,
+        thread_members=members)
     if action:
         promises.commit(conn, stored, action, promise_flags, writer["stream_id"], writer["generation"], owner=owner)
     return stored

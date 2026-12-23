@@ -9,12 +9,13 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "request", "rows.list", "rows.set", "rows.remove",
     "thread.open", "thread.rename", "thread.park", "thread.reopen", "thread.finish", "thread.show", "thread.list", "thread.file",
     "thread.lead.set", "thread.lead.clear", "thread.post", "thread.reply",
-    "thread.read.v2", "thread.answer.v2", "thread.update", "thread.status",
+    "thread.read.v2", "thread.answer.v2", "thread.pending-replies", "thread.reconcile-replies", "thread.update", "thread.status",
     "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
           "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
-          "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
+          "manifest", "mode", "journal_id", "cursor",
+          "reply_set", "reply_subset", "next_final", "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
           "original_request_id", "assignment_sequence", "dispatch_id", "stay_active_reason",
           "survivor_id", "expected_revision", "expected_survivor_revision", "reason", "work_tags", "ruling_message_id", "due_at",
           "owes", "owes_due", "owes_lane", "updates", "closes", "include_context", "filing_mode", "expected_filing", "home_lane", "decisions")
@@ -30,14 +31,20 @@ def _filing_sequence(value):
     return sequence
 
 
-def _after_key(value):
-    try:
-        key = json.loads(value)
-    except ValueError:
-        key = None
-    if not isinstance(key, list):
-        raise argparse.ArgumentTypeError("expected the JSON next_key list from a --json timeline page")
-    return key
+def _json_list(message):
+    def parse(value):
+        try:
+            key = json.loads(value)
+        except ValueError:
+            key = None
+        if not isinstance(key, list):
+            raise argparse.ArgumentTypeError(message)
+        return key
+    return parse
+
+
+_after_key = _json_list("expected the JSON next_key list from a --json timeline page")
+_cursor = _json_list("expected the JSON next_cursor list from a --json pending-replies page")
 
 
 def register(subparsers, handler):
@@ -87,7 +94,7 @@ def register(subparsers, handler):
         command.add_argument("thread_id")
         if action == "rename":
             command.add_argument("--title", required=True, help="One plain line")
-        if action in {"park", "finish"}:
+        if action in {"park", "reopen", "finish"}:
             command.add_argument("--request-id", help="Reuse this ID to retry the same cleanup")
             command.add_argument("--expected-revision", help="Current revision from thread show")
             command.add_argument("--reason", help="Operator's cleanup reason")
@@ -126,6 +133,16 @@ def register(subparsers, handler):
     status.add_argument("thread_id")
     status.add_argument("--decisions", action="store_true", default=None)
     status.add_argument("--before", type=int, help="Exclusive sequence cursor from next_before")
+    repair = verb(threads, "reconcile-replies", "Inspect or repair registered Chat receipts as desk",
+                  "thread.reconcile-replies")
+    repair.add_argument("--mode", choices=("preview", "apply", "reverse", "hold", "restore"), default="preview")
+    repair.add_argument("--manifest", help="Reviewed JSON file for explicit historical evidence")
+    repair.add_argument("--cursor", type=int)
+    repair.add_argument("--limit", type=int)
+    repair.add_argument("--journal-id", type=int)
+    pending = verb(threads, "pending-replies", "Freeze the current answerable inputs", "thread.pending-replies")
+    pending.add_argument("thread_id")
+    pending.add_argument("--cursor", type=_cursor, help="JSON next_cursor from the previous page; repeat until null")
     read = verb(threads, "read", "Read a pending request and its thread history", "thread.read.v2")
     answer = verb(threads, "answer", "Publish a final answer to a saved thread request", "thread.answer.v2")
     for command in (read, answer):
@@ -143,7 +160,11 @@ def register(subparsers, handler):
     state = reply.add_mutually_exclusive_group(required=True)
     state.add_argument("--ack", dest="state", action="store_const", const="acknowledged")
     state.add_argument("--final", dest="state", action="store_const", const="final")
-    reply.add_argument("--message", required=True)
+    state.add_argument("--next-final", action="store_true", default=None, help="Bind the next native final")
+    reply.add_argument("--message")
+    reply.add_argument("--reply-subset", action="append", help="Include a native input ID, repeat for each")
+    for command in (answer, reply):
+        command.add_argument("--reply-set", help="Frozen digest from thread pending-replies")
     post = verb(threads, "post", "Post to the assistant chat as this thread's lead", "thread.post")
     post.add_argument("thread_id")
     post.add_argument("--key", required=True, help="Retry key for this thread, 1 to 120 characters without whitespace")

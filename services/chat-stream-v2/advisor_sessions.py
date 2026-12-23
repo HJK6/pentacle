@@ -83,6 +83,7 @@ class AdvisorSessions:
         self.rulings, self.store, self.server = rulings, rulings.store, rulings.server
         self.lock = asyncio.Lock()
         self.tasks = {}
+        self.failing = set()
 
     async def owns(self, row):
         return await self.store.submit(lambda c: owns_conn(c, row))
@@ -305,7 +306,12 @@ class AdvisorSessions:
             elif task.done():
                 await self.finish(record, "spawn_refused", failed=True)
 
-    async def failed_notice(self, request):
+    async def failed_notice(self, request, kind="failed"):
+        """One notice of each kind per request and exact recipient generation.
+
+        `kind` is `denied` for a permanent admission denial, else `failed`. A
+        later failure of the same kind leaves the first notice as it is.
+        """
         from assistant_lane_rulings import _canonical
         rid = request["ruling_request_id"]
         composite = self.rulings._composite()
@@ -314,11 +320,44 @@ class AdvisorSessions:
         recipients = {(request["requester_stream_id"], request["requester_generation"]),
                       (composite.config.direct_primary_stream_id, composite.config.direct_primary_generation)}
         for stream, generation in recipients:
-            notice_id = f"advisor-session-failed:{rid}:{stream}"
-            await self.store.enqueue_outbound_notice(notice_id=notice_id, kind="assistant_lane_ruling_result",
+            notice_id = f"advisor-session-failed:{rid}:{kind}:{stream}:{generation}"
+            notice = dict(notice_id=notice_id, kind="assistant_lane_ruling_result",
                 dedupe_key=notice_id, recipient_stream_id=stream, tell_id=notice_id, source_stream_id="",
-                body="[Advisor session failed] " + _canonical({"ruling_request_id": rid, "attempts": attempts}),
+                episode_id=None, created_at=None,
+                body=f"[Advisor session {kind}] " + _canonical({"ruling_request_id": rid, "attempts": attempts}),
                 metadata={"authority_generation": generation})
+            def write(c, notice=notice):
+                with c:
+                    # Any row with this identity stands, even one since readdressed.
+                    if not c.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=? OR dedupe_key=? OR tell_id=?",
+                                     (notice["notice_id"],) * 3).fetchone():
+                        coalesce_notice_conn(c, notice, None)
+            await self.store.submit(write)
+
+    def _isolated(self, stage, rid):
+        """Log one request's tick error once; the next pass retries it."""
+        if (stage, rid) not in self.failing:
+            self.failing.add((stage, rid))
+            log.exception("advisor tick %s failed request=%s; serving the rest", stage, rid)
+
+    async def _serve(self, row, now, history):
+        """Start or skip one waiting request. True when it took a slot."""
+        rid = row["ruling_request_id"]
+        failures = [r for r in history if r["failed"]]
+        if any((r["end_reason"] or "").startswith(HARD_DENIAL) for r in failures):
+            await self.failed_notice(row, "denied")
+            if not row["covered"]:
+                await self.rulings._expire(rid, "authority_unavailable")
+            return False
+        if not row["covered"] and (row["deadline"] <= now or failures and (len(failures) >= 2 or row["deadline"] - now < 300)):
+            await self.rulings._expire(rid, "deadline" if row["deadline"] <= now else "authority_unavailable")
+            return False
+        if row["covered"] and len(failures) >= 2:
+            await self.failed_notice(row)
+            if now - failures[-1]["ended_at"] < 900:
+                return False
+        await self._start(row, 1 + (history[-1]["attempt"] if history else 0))
+        return True
 
     async def tick(self, *, periodic: bool = False) -> bool:
         def ruling_rows(c):
@@ -352,7 +391,12 @@ class AdvisorSessions:
             records = await self.store.submit(lambda c: [dict(r) for r in c.execute(
                 "SELECT * FROM v2_advisor_sessions WHERE ended_at IS NULL")])
             for record in records:
-                await self._reconcile(record, now)
+                try:
+                    await self._reconcile(record, now)
+                except Exception:
+                    self._isolated("reconcile", record["ruling_request_id"])
+                else:
+                    self.failing.discard(("reconcile", record["ruling_request_id"]))
             async with self.server.sessions.assistant.authority_lock, self.rulings._authority_lock:
                 binding = await self.rulings.binding()
                 if binding["state"] == "disabled":
@@ -364,33 +408,36 @@ class AdvisorSessions:
                         bool(c.execute("SELECT 1 FROM v2_host_transfers WHERE state='preparing' LIMIT 1").fetchone())):
                     return bool(records)
                 kinds = await self.store.submit(lambda c: json_record(c, KINDS_KEY, []))
-                active = await self.store.submit(lambda c: [dict(r) for r in c.execute(
-                    "SELECT r.work_item FROM v2_advisor_sessions s JOIN v2_assistant_lane_rulings r "
-                    "ON s.ruling_request_id=r.ruling_request_id WHERE s.ended_at IS NULL")])
-                slots = 4 - len(active)
-                busy = {r["work_item"] for r in active if r["work_item"]}
+
+                def capacity(c):
+                    active = c.execute(
+                        "SELECT s.ruling_request_id, r.work_item FROM v2_advisor_sessions s "
+                        "JOIN v2_assistant_lane_rulings r ON s.ruling_request_id=r.ruling_request_id "
+                        "WHERE s.ended_at IS NULL").fetchall()
+                    return 4 - len(active), {r["work_item"] for r in active if r["work_item"]}, {r[0] for r in active}
+
+                slots, busy, running = await self.store.submit(capacity)
                 rows = await self.store.submit(ruling_rows)
+                live = running | {r["ruling_request_id"] for r in rows}
+                self.failing = {key for key in self.failing if key[1] in live}
                 for row in sorted(candidates(rows, kinds, busy), key=lambda r: bool(r["covered"])):
                     if slots <= 0:
                         break
                     rid = row["ruling_request_id"]
-                    history = await self.store.submit(lambda c: [dict(r) for r in c.execute(
-                        "SELECT * FROM v2_advisor_sessions WHERE ruling_request_id=? ORDER BY attempt", (rid,))])
-                    failures = [r for r in history if r["failed"]]
-                    if any((r["end_reason"] or "").startswith(HARD_DENIAL) for r in failures):
-                        await self.failed_notice(row)
-                        if not row["covered"]:
-                            await self.rulings._expire(rid, "authority_unavailable")
+                    if row["work_item"] and row["work_item"] in busy:
                         continue
-                    if not row["covered"] and (row["deadline"] <= now or failures and (len(failures) >= 2 or row["deadline"] - now < 300)):
-                        await self.rulings._expire(rid, "deadline" if row["deadline"] <= now else "authority_unavailable")
+                    try:
+                        history = await self.store.submit(lambda c: [dict(r) for r in c.execute(
+                            "SELECT * FROM v2_advisor_sessions WHERE ruling_request_id=? ORDER BY attempt", (rid,))])
+                        started = await self._serve(row, now, history)
+                    except Exception:
+                        self._isolated("serve", rid)
+                        # The failed request may have reserved an attempt first. A store
+                        # that cannot answer this read ends the pass.
+                        slots, busy, _ = await self.store.submit(capacity)
                         continue
-                    if row["covered"] and len(failures) >= 2:
-                        await self.failed_notice(row)
-                        if now - failures[-1]["ended_at"] < 900:
-                            continue
-                    await self._start(row, 1 + (history[-1]["attempt"] if history else 0))
-                    slots -= 1
+                    self.failing.discard(("serve", rid))
+                    slots -= started
                 return bool(records)
 
     async def stop(self):

@@ -254,7 +254,10 @@ class QueuedSendNow:
         generation = str(msg.get("expected_session_generation") or "")
         if not all([host, name, request, optimistic, generation]):
             raise VerbError("queued_send_now_identity_required", "Selected queued identity required")
-        async with self.sessions._lifecycle_lock(host, name), self.comms._pane_input_lock(sid):
+        from thread_chat import input_guard, check_operator
+        actor = self.comms._send_provenance(msg)[1]
+        async with (self.sessions._lifecycle_lock(host, name), self.comms._pane_input_lock(sid),
+                    input_guard(self.comms, sid, request, actor, queued=True) as chat):
             row = await self.store.fetch_session(host, name) or {}
             if row.get("status") != "open" or row.get("session_generation") != generation:
                 raise VerbError("stale_session_generation", "Selected generation changed")
@@ -327,11 +330,15 @@ class QueuedSendNow:
                 if account_runtime is not None:
                     try:
                         async with account_runtime.input_guard(row,message={'_auth_context':auth,'request_id':request},claim=True):
+                            if chat:
+                                check_operator(self.comms, auth, chat)
                             result = await tmux.run("send-keys", "-t", f"={name}:", *keys)
                     except AccountError as exc:
                         await self._record(key, expected={"dispatch_claimed"},update={"state":"cancelled","reason":str(exc)})
                         raise VerbError(str(exc),str(exc),phase="not_started",**exc.context) from None
                 else:
+                    if chat:
+                        check_operator(self.comms, auth, chat)
                     result = await tmux.run("send-keys", "-t", f"={name}:", *keys)
                 if result and result[0] != 0:
                     raise VerbError("queued_send_now_key_uncertain", "Native control dispatch is unconfirmed")

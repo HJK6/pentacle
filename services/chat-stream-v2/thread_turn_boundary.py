@@ -178,3 +178,86 @@ def prior_failure_uncertain(conn, stream, generation, *, skip=None):
         and previous["reply_state"] == "failed_after_delivery"
         and failed_input(conn, previous) is None
     )
+
+
+INPUT = "json_extract(event_json,'$.kind') IN ('USER','TELL')"
+FINAL = """(json_extract(event_json,'$.kind')='ASSIST_TEXT' AND
+    ((json_extract(event_json,'$.raw.transport')='claude-jsonl' AND json_extract(event_json,'$.raw.stop_reason')='end_turn')
+    OR (json_extract(event_json,'$.raw.transport')='codex-rollout' AND json_extract(event_json,'$.raw.phase')='final_answer')))"""
+CONTROL = "json_extract(event_json,'$.raw.subtype') IN ('provider-turn-error','provider-turn-control')"
+
+
+def events(conn, stream, birth, predicate, limit, *, through=2**63-1):
+    tables = ["main.session_event_tail"]
+    archived = tags.archived_event_table(conn)
+    if archived:
+        tables.append(archived)
+    rows = {}
+    for table in tables:
+        for row in conn.execute(f"""SELECT * FROM {table} WHERE stream_id=? AND session_created_at=?
+                AND event_id<=? AND ({predicate}) AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0
+                ORDER BY event_id DESC LIMIT ?""", (stream, birth, through, limit)):
+            prior = rows.setdefault(row["event_id"], row)
+            if any(prior[field] != row[field] for field in ("event_json", "event_key", "identity")):
+                raise ValueError("thread_status_event_proof_conflict")
+    return sorted(rows.values(), key=lambda row: row["event_id"], reverse=True)[:limit]
+
+
+def _kind(row):
+    return json.loads(row["event_json"])["kind"]
+
+
+def _is_final(row):
+    return tags.is_turn_final(json.loads(row["event_json"]))
+
+
+def _transcript(row):
+    return (json.loads(row["event_json"]).get("raw") or {}).get("source_session_identity")
+
+
+def _control_turn(row, state):
+    event = json.loads(row["event_json"])
+    raw = event.get("raw") or {}
+    if (event["kind"] == "SYSTEM" and raw.get("transport") == "codex-rollout"
+            and raw.get("subtype") == "provider-turn-control" and raw.get("native_turn_state") == state
+            and isinstance(raw.get("turn_id"), str) and raw["turn_id"]):
+        return raw["turn_id"]
+    return None
+
+
+def input_window(conn, stream, birth, *, final=None, same_transcript=False):
+    """All mainline inputs since the preceding final, or no proof for an incomplete interval."""
+    frontier = final["event_id"] - 1 if final else 2**63 - 1
+    rows = events(conn, stream, birth, f"{INPUT} OR {FINAL} OR {CONTROL}", 105, through=frontier)
+    if not rows:
+        return None
+    transcript = _transcript(final or rows[0])
+    if not transcript:
+        return None
+    inputs, started, prior_completion, previous = [], None, None, None
+    for row in rows:
+        if _transcript(row) != transcript:
+            if same_transcript:
+                continue
+            return None
+        if _is_final(row):
+            previous = row
+            break
+        if prior_completion:
+            return None
+        if _kind(row) in ("USER", "TELL"):
+            inputs.append(row)
+        elif _control_turn(row, "task_started") and not started:
+            started = row
+        elif _control_turn(row, "task_complete") and inputs:
+            prior_completion = row
+        else:
+            return None
+    if (not inputs or len(inputs) > 100 or prior_completion and not previous
+            or previous is None and len(rows) == 105):
+        return None
+    ordered = [r for r in (previous, *reversed(inputs), final) if r is not None]
+    if any(not r["event_ts"] for r in ordered) or any(
+            tags.instant(a["event_ts"]) > tags.instant(b["event_ts"]) for a, b in zip(ordered, ordered[1:])):
+        return None
+    return list(reversed(inputs)), previous

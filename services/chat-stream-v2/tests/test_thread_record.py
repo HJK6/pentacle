@@ -204,6 +204,7 @@ def test_pending_pages_are_independent_of_history_and_terminal_rows(tmp_path, mo
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.retired_evolution_path
 def test_legacy_routes_cannot_consume_a_saved_request(tmp_path, monkeypatch):
     from test_thread_direct import install_fake_launcher, start_args
 
@@ -345,6 +346,7 @@ def test_public_v1_history_audience(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.retired_evolution_path
 def test_private_thread_is_never_a_public_source(tmp_path, monkeypatch):
     from test_thread_direct import install_fake_launcher, start_args
 
@@ -550,7 +552,8 @@ def test_media_refusal_precedes_new_thread_and_closed_decision(tmp_path, monkeyp
         await decide(h, source, "finish", "close", evidence="Done")
         await enable(h)
         current = await show(h, source, append_protocol="composite_v2")
-        assert current["media_protocol"] == "thread_media_v1"
+        # The client presents the decision itself; advertising waits for the Web control's removal.
+        assert "closed_protocol" not in current and "media_protocol" not in current
         decision = dict(route="new", expected_revision=current["revision"])
         request = dict(thread_id=source, input="Caption", request_id="closed", closed_decision=decision)
         photos = [dict(key=test_send_semantics.SHA, mime="image/png")]

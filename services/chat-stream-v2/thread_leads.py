@@ -15,12 +15,13 @@ class ThreadLeadError(ValueError):
 
 # Only a set that is still the last binding decision counts. Keep broken
 # records visible even in a reverse lookup, where the seat cannot be known.
+BINDING_DECISION = f"""b.operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
+        AND (b.operation<>'parked' OR json_extract(d.decision_json,'$.retains_staffing') IS NOT 1)"""
 _RETAINED = f"""SELECT t.thread_id, l.lead_stream_id, l.lead_generation, e.sequence
     FROM v2_threads t JOIN v2_thread_events e ON e.sequence=(
         SELECT b.sequence FROM v2_thread_events b
         LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
-        WHERE b.thread_id=t.thread_id AND b.operation IN ('lead_set','lead_cleared',{LEAD_RELEASE_EVENTS})
-        AND (b.operation<>'parked' OR json_extract(d.decision_json,'$.retains_staffing') IS NOT 1)
+        WHERE b.thread_id=t.thread_id AND {BINDING_DECISION}
         ORDER BY b.sequence DESC LIMIT 1)
     LEFT JOIN v2_thread_lead_events l ON l.sequence=e.sequence
     WHERE e.operation='lead_set'"""

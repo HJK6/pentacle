@@ -585,7 +585,8 @@ class ErrorAlerts:
             raise ValueError("operation_forbidden")
         await self.store.voice_bind_send(principal, oid, msg["request_id"])
         result = await handler(
-            {**msg, "_voice_operation_generation": op["origin_generation"]}
+            {**msg, "_voice_operation_generation": op["origin_generation"],
+             "_voice_chat_assignment": op["data"].get("chat_assignment")}
         )
         if send_committed(result):
             await self.store.voice_milestone(
