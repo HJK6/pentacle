@@ -1,33 +1,8 @@
 'use strict';
 const { chatFor, renderLedgerHistory, revealChatRow } = require('./chat');
 
-function statusDate(value) {
-  if (!value) return '';
-  const date = new Date(value);
-  return date.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric',
-    ...(date.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) });
-}
-function eventText(row) {
-  switch (row.kind) {
-    case 'objective': return row.text;
-    case 'check': return row.text;
-    case 'decision': return row.choice;
-    case 'progress': return row.outcome ?? row.result;
-    default: return row.text;
-  }
-}
-function historyLabel(row) {
-  if (row.milestone?.kind === 'design_review') return 'Design review';
-  if (row.milestone?.kind === 'design_result') return row.milestone.outcome === 'approved' ? 'Design approved' : 'Design response';
-  if (row.milestone?.kind === 'goal_linked' || row.detail === 'filed') return 'Filing changed';
-  if (row.subjectKind === 'question') return 'Question';
-  if (row.subjectKind === 'answer') return 'Answer';
-  if (row.subjectKind === 'thread_event') return ({ opened: 'Thread opened', renamed: 'Title changed', title_set: 'Title changed',
-    closed: 'Thread closed', reopened: 'Thread reopened', parked: 'Thread parked', finished: 'Thread finished',
-    merged: 'Thread merged', merge_undo_open: 'Merge undone · Thread reopened', merge_undo_finished: 'Merge undone · Thread finished', returned: 'Thread returned',
-    held: 'Thread held', resolved: 'Thread resolved', lead_set: 'Lead changed', lead_cleared: 'Lead removed' })[row.detail];
-  return null;
-}
+const { statusDate, eventText, historyLabel } = require('./thread_status_content');
+
 function mountThreadSummary(root, { body, composer, onTab = () => {}, onMore = () => {}, onOlder = () => {},
   onSource = () => {}, onQuestion = () => {}, onDesign = () => {}, onBack = () => {} } = {}) {
   const doc = root.ownerDocument;
