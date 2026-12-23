@@ -22,13 +22,15 @@ async function summaryFallbackFormatting(ctx) {
       let phase = 'before-backfill';
       const mutations = [];
       const sample = () => ({ phase, rows: container.querySelectorAll('.slot-chat-row').length,
+        working: store.getState().sessions.find(item => item.stream_id === stream)?.working === true,
         headings: [...container.querySelectorAll('.slot-chat-md-heading')].map(node => node.textContent),
         listItems: [...container.querySelectorAll('.slot-chat-md-list li')].map(node => node.textContent),
         code: container.querySelector('.slot-chat-md-code code')?.textContent || '',
         text: container.textContent,
         fallbacks: store.selectSessionDetail(stream, {visibleCount:'all'}).transcriptItems.filter(item => item.eventKey === 'uncorrelated_fallback').length });
       const observer = new MutationObserver(() => mutations.push(sample()));
-      observer.observe(container, {childList:true, subtree:true, characterData:true});
+      observer.observe(container, {childList:true, subtree:true, characterData:true,
+        attributes:true, attributeFilter:['data-transcript-key']});
       const render = async (events, working) => {
         store.applyFrame({type:'snapshot', sessions:[{...fixture.session, working}], events, drafts:{}});
         window.PentacleChatView.renderStreamTranscript(stream, container, {visibleCount:'all'});
@@ -51,9 +53,14 @@ async function summaryFallbackFormatting(ctx) {
     // Record both outcomes before throwing, so one symptom cannot mask the other.
     const formattingPass = formatted(observation.before) && observation.held.every(formatted);
     const heldMutations = observation.mutations.filter(value => value.phase === 'held-transcript');
-    const flickerPass = heldMutations.length >= 3
+    // The shared renderer reconciles identical rows without DOM churn. Prove
+    // the fallback-to-transcript transition and every actual working tick,
+    // while checking every observed mutation for a transient duplicate.
+    const heldTicks = [false, true, false, true, false];
+    const flickerPass = observation.before.fallbacks === 1 && heldMutations.length >= 1
       && heldMutations.every(value => value.rows === 1 && value.fallbacks === 0)
-      && observation.held.every(value => value.rows === 1 && value.fallbacks === 0);
+      && observation.held.length === heldTicks.length
+      && observation.held.every((value, index) => value.rows === 1 && value.fallbacks === 0 && value.working === heldTicks[index]);
     fs.writeFileSync(path.join(report.dir, 'summary-fallback-predicates.json'), JSON.stringify({ formattingPass, flickerPass,
       classification: formattingPass && flickerPass ? 'PASS' : 'PRODUCT_FAIL' }, null, 2));
     report.ok('summary fallback keeps multiline Markdown and code before and after backfill', formattingPass, observation);

@@ -11,6 +11,80 @@ const { startModelerFixture } = require('./e2e/lib/modeler_fixture_server');
 const catalogFixtures = require('./e2e/lib/dashboard_catalog_fixture');
 const { writeProfile } = require('./e2e/web_gate');
 const fixtureUrl = 'http://127.0.0.1:9031/modeler_viewer.html';
+
+test('summary fallback probe accepts reconciled working ticks and still detects transient fallback rows', async t => {
+  const { summaryFallbackFormatting } = require('./e2e/lib/summary_fallback_scenario');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'summary-fallback-proof-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sample = (phase, fallbacks, working) => ({ phase, rows: 1, headings: ['Summary fallback probe'],
+    listItems: ['First item', 'Second item'], code: 'const first = 1;\n  const second = 2;', fallbacks, working });
+  const before = sample('before-backfill', 1, false);
+  const held = [false, true, false, true, false].map(working => sample('held-transcript', 0, working));
+  // Reconciliation can retain the same valid row across subsequent working ticks.
+  const observations = { before, held, mutations: [before, held[0]] };
+  async function verify(observation) {
+    const session = {
+      async send() { return { identifier: 'fixture-script' }; },
+      async waitFor() {},
+      async eval(source) { return source.includes('const fixture =') ? observation : true; },
+    };
+    await summaryFallbackFormatting({ session, cdp: { async sleep() {} }, report: {
+      dir, ok(label, pass) { assert.equal(pass, true, label); },
+    } });
+  }
+  await verify(observations);
+  await assert.rejects(verify({ ...observations, mutations: [...observations.mutations,
+    sample('held-transcript', 1, true)] }), /no transient fallback/);
+  await assert.rejects(verify({ ...observations, held: held.slice(0, 4) }), /no transient fallback/);
+  await assert.rejects(verify({ ...observations, held: [held[0], held[0], ...held.slice(2)] }), /no transient fallback/);
+});
+
+test('summary fallback probe exercises the actual shared store and reconciled renderer', async t => {
+  const { summaryFallbackFormatting } = require('./e2e/lib/summary_fallback_scenario');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'summary-fallback-renderer-'));
+  const dom = new JSDOM('<body></body>', { runScripts: 'outside-only', pretendToBeVisual: true });
+  t.after(() => { dom.window.PentacleChatStore?.dispose(); dom.window.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const source = require('esbuild').buildSync({ entryPoints: [path.join(__dirname, '../renderer/src/chat_core_entry.ts')],
+    bundle: true, platform: 'browser', format: 'iife', write: false }).outputFiles[0].text;
+  dom.window.eval(source);
+  await summaryFallbackFormatting({ session: {
+    async send() { return { identifier: 'fixture-script' }; },
+    async waitFor() {},
+    async eval(expression) { return expression.includes('const fixture =') ? dom.window.eval(expression) : true; },
+  }, cdp: { async sleep() {} }, report: { dir, ok(label, pass) { assert.equal(pass, true, label); } } });
+});
+
+test('hosted dashboard fixture closes cleanly after an upgraded upstream socket resets', { timeout: 5000 }, async t => {
+  const http = require('node:http');
+  const tls = require('node:tls');
+  const { startHostedModelerFixture } = require('./e2e/lib/hosted_modeler_fixture');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hosted-proxy-reset-'));
+  const upstream = http.createServer();
+  let upgraded;
+  upstream.on('upgrade', (_request, socket) => {
+    upgraded = socket;
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  let fixture, client;
+  t.after(async () => {
+    client?.destroy(); upgraded?.destroy(); await fixture?.close();
+    await new Promise(resolve => upstream.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fixture = await startHostedModelerFixture(dir, () => upstream.address().port);
+  let response = '';
+  client = tls.connect({ host: '127.0.0.1', port: Number(new URL(fixture.origin).port), rejectUnauthorized: false }, () => {
+    client.write('GET /ws HTTP/1.1\r\nHost: pentacle.example.ts.net\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+  });
+  client.on('error', () => client.destroy());
+  client.on('data', chunk => {
+    response += chunk.toString();
+    if (response.includes('\r\n\r\n')) upgraded.resetAndDestroy();
+  });
+  await new Promise(resolve => client.once('close', resolve));
+  assert.match(response, /^HTTP\/1\.1 101 /);
+});
 function observation() {
   return { visible: true, ids: ['shared-demo', 'modeler-3d'], state: 'unconfigured', text: 'Set dashboards.modeler3d.url',
     frameUrl: null, sandbox: null, open: true, reload: true };

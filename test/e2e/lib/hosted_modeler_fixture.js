@@ -37,10 +37,12 @@ async function startHostedModelerFixture(scratch, upstreamPort) {
   const sockets = new Set();
   proxy.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
   proxy.on('upgrade', (request, socket, head) => {
+    socket.on('error', () => socket.destroy());
     const upstream = http.request({ hostname: '127.0.0.1', port: upstreamPort(),
       path: request.url, headers: headers(request) });
     upstream.on('upgrade', (reply, remote, remoteHead) => {
       sockets.add(remote); remote.on('close', () => sockets.delete(remote));
+      remote.on('error', () => remote.destroy());
       socket.write(`HTTP/1.1 ${reply.statusCode} ${reply.statusMessage}\r\n`
         + Object.entries(reply.headers).map(([name, value]) => `${name}: ${value}\r\n`).join('') + '\r\n');
       if (head.length) remote.write(head);
