@@ -1,4 +1,6 @@
 'use strict';
+const { setLaneHue } = require('./thread_filing');
+const { threadFactLabel } = require('../../pentacle-chat-core/src/services/threadFactLabels.ts');
 
 function ledgerSourceId(entries, source) {
   const { threadChatEntryKey } = require('./chat');
@@ -26,19 +28,29 @@ function renderedSourceRow(host, stream, id) {
   const matches = [...(host.querySelectorAll?.('[data-transcript-key]') || [])].filter(row => row.getAttribute('data-transcript-key') === key);
   return matches.length === 1 ? matches[0] : null;
 }
+// The facts the client already holds. A replaced decision stays replaced in every held copy.
 function sourceRecords(summary) {
   const current = summary?.current;
   const rows = [current?.objective, ...(current?.checks || []), ...(current?.decisions || []), ...(summary?.events || []), ...(summary?.decisions || [])];
-  return [...new Map(rows.filter(row => row?.source && row.kind !== 'progress').map(row => [row.sequence, row])).values()];
+  const held = new Map();
+  for (const row of rows) {
+    if (!row?.source || row.kind === 'progress') continue;
+    held.set(row.sequence, held.get(row.sequence)?.active === false ? { ...row, active: false } : row);
+  }
+  return [...held.values()].sort((a, b) => a.sequence - b.sequence);
 }
-function paintSourceMarkers(host, summary, findRow) {
+function groupByRow(records, findRow) {
   const groups = new Map();
-  for (const record of sourceRecords(summary)) {
+  for (const record of records) {
     const row = findRow(record.source);
     if (!row) continue;
     const facts = groups.get(row) || [];
     facts.push(record); groups.set(row, facts);
   }
+  return groups;
+}
+function paintCheckMarkers(host, records, findRow) {
+  const groups = groupByRow(records, findRow);
   for (const old of host.querySelectorAll?.('.thread-source-marker') || []) {
     const facts = groups.get(old.parentElement);
     if (!facts || old.dataset.sequences !== facts.map(record => record.sequence).join(',')) old.remove();
@@ -49,13 +61,99 @@ function paintSourceMarkers(host, summary, findRow) {
     const marker = doc.createElement('details'); marker.className = 'thread-source-marker';
     marker.dataset.sequences = facts.map(record => record.sequence).join(',');
     const heading = doc.createElement('summary');
-    heading.textContent = facts.map(record => ({ objective: 'Objective recorded', check: record.state === 'met' ? 'Check met' : 'Check recorded', decision: 'Decision saved' })[record.kind]).join(' · ');
+    heading.textContent = facts.map(record => record.state === 'met' ? 'Check met' : 'Check recorded').join(' · ');
     marker.append(heading);
     for (const record of facts) {
-      const line = doc.createElement('div'); line.textContent = record.choice ?? record.text; marker.append(line);
+      const line = doc.createElement('div'); line.textContent = record.text; marker.append(line);
       if (record.reason) { const reason = doc.createElement('div'); reason.textContent = record.reason; marker.append(reason); }
     }
     row.append(marker);
   }
 }
-module.exports = { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceMarkers };
+
+// The Status chip's progress ring marks an objective; a decision's dot is drawn by the stylesheet.
+function eventMark(doc, kind) {
+  const mark = doc.createElement('span'); mark.className = 'thread-event-mark'; mark.setAttribute('aria-hidden', 'true');
+  if (kind !== 'objective') return mark;
+  const svg = (tag, attrs) => {
+    const element = doc.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [name, value] of Object.entries(attrs)) element.setAttribute(name, String(value));
+    return element;
+  };
+  const ring = svg('svg', { viewBox: '0 0 20 20' });
+  ring.append(svg('circle', { cx: 10, cy: 10, r: 8, class: 'thread-status-ring-track' }),
+    svg('circle', { cx: 10, cy: 10, r: 8, pathLength: 1, 'stroke-dasharray': '.5 1', transform: 'rotate(-90 10 10)', class: 'thread-status-ring-progress' }));
+  mark.append(ring);
+  return mark;
+}
+function eventLine(doc, record, words) {
+  const node = (tag, cls, text) => {
+    const element = doc.createElement(tag); element.className = cls;
+    if (text != null) element.textContent = text;
+    return element;
+  };
+  const superseded = record.kind === 'decision' && record.active === false;
+  const line = node(words ? 'details' : 'div', `thread-event-line is-${record.kind}${superseded ? ' superseded' : ''}`);
+  const head = node(words ? 'summary' : 'div', 'thread-event-head');
+  const copy = node('span', 'thread-event-copy');
+  copy.append(node('small', '', threadFactLabel(record)), node('b', '', record.kind === 'decision' ? record.choice : record.text));
+  head.append(eventMark(doc, record.kind), copy,
+    node('span', 'thread-event-number', record.kind === 'decision' ? `P${record.sequence}` : ''));
+  line.append(head);
+  if (words) line.append(node('div', 'thread-event-words', words));
+  return line;
+}
+const linePainted = new WeakMap();
+function paintEventLines(host, records, findRow, sourceWords, hue) {
+  const doc = host.ownerDocument;
+  const identity = (after, sequence) => JSON.stringify([after, sequence]);
+  const old = new Map([...host.querySelectorAll?.('.thread-event-line') || []].map(line => [identity(line.dataset.after, line.dataset.sequence), line]));
+  for (const [row, facts] of groupByRow(records, findRow)) {
+    let previous = row;
+    for (const record of facts) {
+      const words = sourceWords(record.source) || '';
+      const painted = JSON.stringify([threadFactLabel(record), record.choice ?? record.text, words]);
+      const sequence = String(record.sequence), after = row.getAttribute('data-transcript-key');
+      const key = identity(after, sequence);
+      let line = old.get(key);
+      old.delete(key);
+      if (!line || linePainted.get(line) !== painted) {
+        const next = eventLine(doc, record, words);
+        if (line?.open && words) next.open = true;
+        line?.remove();
+        line = next;
+        linePainted.set(line, painted);
+        line.dataset.sequence = sequence;
+      }
+      line.dataset.after = after;
+      if (hue) setLaneHue(line, hue);
+      if (previous.nextSibling !== line) previous.after(line);
+      previous = line;
+    }
+  }
+  for (const line of old.values()) line.remove();
+}
+
+// Objectives and decisions read as lines after their source message; checks keep their marker on it.
+function paintSourceMarkers(host, summary, findRow, sourceWords = () => null, hue = null) {
+  const records = sourceRecords(summary);
+  paintCheckMarkers(host, records.filter(record => record.kind === 'check'), findRow);
+  paintEventLines(host, records.filter(record => threadFactLabel(record)), findRow, sourceWords, hue);
+}
+
+// Lines are not part of the rendered transcript, so it is repainted without them
+// and no message row has to move around one.
+function repaintKeepingLines(host, repaint) {
+  const lines = [...host.querySelectorAll?.('.thread-event-line') || []];
+  for (const line of lines) line.remove();
+  repaint();
+  if (!lines.length) return;
+  const last = new Map([...host.querySelectorAll('[data-transcript-key]')].map(row => [row.getAttribute('data-transcript-key'), row]));
+  for (const line of lines) {
+    const previous = last.get(line.dataset.after);
+    if (!previous) continue;
+    previous.after(line);
+    last.set(line.dataset.after, line);
+  }
+}
+module.exports = { ledgerSourceId, nativeSourceId, renderedSourceRow, paintSourceMarkers, repaintKeepingLines };

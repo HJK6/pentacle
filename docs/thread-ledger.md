@@ -2719,6 +2719,16 @@ timeline still uses its own `after_key`. Unknown freshness and denied optional
 reads have explicit display states. Neither opening the panel nor reading a
 source initiates a turn.
 
+A saved objective or decision also reads as one line in the conversation,
+right after its source message: `Objective set`, `Decision` or `Superseded`,
+the title, and for a decision `P<sequence>`. Opening the line shows the source
+message's full text; a preview row's line does not open. Lines come only from
+facts the client already holds (the current values and the status pages it has
+loaded). The conversation sends no status request for them, so an older fact
+has no line until it is held. Checks keep their marker on the message. The
+line and the Event log take their labels from `threadFactLabels` in
+pentacle-chat-core.
+
 A source link matches the original rendered occurrence by its verified
 identity. A missing or unpositionable row requests a single full ordinary
 `thread_ledger.timeline` entry with `anchor_key` and `limit: 1`. The response
