@@ -11,7 +11,7 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
-- Show a thread's saved objective and decisions as small lines after the messages they came from, with the source words one click away. The Status event log now says Objective set and Superseded. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
+- Show a thread's saved objective and decisions as small lines after the messages they came from, with the source words one click away. The Status event log now says Objective set and Superseded, and an objective has a target mark there and on its line. See [ordinary thread detail](docs/thread-ledger.md#ordinary-thread-detail-on-web).
 
 - Show the answering agent's summary on a long or spoken message once one is saved, with the exact sent text one click away. See [chat history and message formatting](docs/WEB_NEXT.md#chat-history-and-message-formatting).
 

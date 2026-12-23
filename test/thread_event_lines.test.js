@@ -6,6 +6,7 @@ const { installSharedChatView } = require('./fixtures/shared_chat_view.cjs');
 const { readTimelinePage } = require('../renderer/next/threads_read_model');
 const { mountChat } = require('../renderer/next/chat');
 const { renderThreadStatusContent } = require('../renderer/next/thread_status_content');
+const { mountThreadStatus } = require('../renderer/next/thread_summary_view');
 const wire = require('../pentacle-chat-core/tests/fixtures/thread-wire-v1.json');
 
 const at = minute => `2026-12-23T12:${String(minute).padStart(2, '0')}:00Z`;
@@ -223,4 +224,31 @@ test('markup in a title or in the source words is shown as text', t => {
   assert.equal(line.querySelector('b').textContent, markup);
   assert.equal(line.querySelector('.thread-event-words').textContent, markup);
   assert.equal(line.querySelector('img'), null);
+});
+
+test('the objective line and its log row draw one target mark, and the Status button and sheet keep the ring', t => {
+  const view = mounted(t);
+  const aim = objective(2, 1), facts = [decision(9, 1), aim];
+  view.chat.ledger({ history: history(message(1)), summary: held({ events: facts }) });
+  const root = view.env.document.createElement('div');
+  renderThreadStatusContent(root, { summary: { ...held({ aim, events: facts }), eventsLoaded: true } });
+  const rows = [...root.querySelectorAll('.thread-status-event')];
+  const rowOf = label => rows.find(row => row.querySelector('small').textContent === label);
+  const lineOf = label => view.lines().find(line => view.read(line).label === label);
+  const target = lineOf('Objective set').querySelector('.thread-event-mark svg');
+  assert.ok(target, 'the line draws a mark');
+  assert.deepEqual(['viewBox', 'fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin'].map(name => target.getAttribute(name)),
+    ['0 0 24 24', 'none', 'currentColor', '1.6', 'round', 'round']);
+  assert.deepEqual([...target.children].map(circle => ['cx', 'cy', 'r', 'fill', 'stroke'].map(name => circle.getAttribute(name))),
+    [['12', '12', '9', null, null], ['12', '12', '5', null, null], ['12', '12', '1.6', 'currentColor', 'none']]);
+  assert.equal(rowOf('Objective set').querySelector('.thread-status-dot').innerHTML, target.outerHTML);
+  assert.equal(view.host.querySelector('.thread-event-mark [class*=ring]'), null);
+  assert.equal(lineOf('Decision').querySelector('.thread-event-mark svg'), null);
+  assert.equal(rowOf('Decision').querySelector('.thread-status-dot svg'), null);
+  assert.ok(root.querySelector('.thread-status-seal .thread-status-ring .thread-status-ring-track'), 'the sheet keeps its ring');
+
+  const panel = view.env.document.createElement('div');
+  const status = mountThreadStatus(panel, { body: view.env.document.createElement('div') });
+  t.after(() => status.destroy?.());
+  assert.ok(panel.querySelector('.thread-status-chip .thread-status-ring-track'), 'the Status button keeps its ring');
 });

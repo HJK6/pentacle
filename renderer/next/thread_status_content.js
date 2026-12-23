@@ -1,6 +1,7 @@
 'use strict';
 const { setLaneHue } = require('./thread_filing');
 const { threadFactLabel } = require('../../pentacle-chat-core/src/services/threadFactLabels.ts');
+const { objectiveMark } = require('./objective_mark');
 
 function statusDate(value) {
   if (!value) return '';
@@ -190,6 +191,7 @@ function renderThreadStatusContent(root, model, {
     const element = markPlace(node('article', `thread-status-event${item.keyEvent ? ' key-event' : ''}${item.question ? ' question-event' : ''}${isSuperseded ? ' superseded' : ''}${isOpen ? ' expanded' : ''}`), item.key);
     const dot = node('span', 'thread-status-dot');
     dot.setAttribute('aria-hidden', 'true');
+    if (row.kind === 'objective') { dot.className += ' is-objective'; dot.append(objectiveMark(doc)); }
     const toggle = row.reason || row.source;
     const copy = item.question
       ? button('thread-status-event-copy', '', () => onQuestion(item.question.id))
