@@ -228,7 +228,8 @@ test('hash addresses serve pictures and documents of verified revisions with imm
 });
 
 test('an unchanged listing is answered 304 without reading the library', async t => {
-  const lib = await libraryWith(t), s = await serveRoutes(t, lib.library, { pollMs: 3600000 });
+  // A queued file watcher scan would also reach the filesystem spy below.
+  const lib = await libraryWith(t), s = await serveRoutes(t, lib.library, { pollMs: 3600000, watchFiles: false });
   await verifiedAt(s, 'example', lib.r.manifest.revision_id);
   await s.routes.live.idle();
   const tag = (await s.get('/api/designs')).headers.get('etag'), touched = [];
