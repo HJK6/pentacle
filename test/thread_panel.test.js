@@ -1969,7 +1969,7 @@ test('mounted ledger refresh expires details while retaining draft, cursor and s
   assert.equal(page.doc.querySelector('[data-next-message]'), page.input);
   assert.equal(page.input.value, 'Keep this draft');
   assert.equal(page.button('Send').disabled, wasDisabled);
-  assert.equal(page.calls('thread_ledger.thread.show').length, 1);
+  assert.equal(page.calls('thread_ledger.thread.show').length, 2, 'filing refresh reuses the authorized contextual read');
   assert.equal(page.calls('thread_ledger.timeline').length, 2);
   assert.equal(page.frames.filter(f => /thread\.append\.v[12]$/.test(f.type)).length, 0);
 });

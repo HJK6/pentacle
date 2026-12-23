@@ -5,12 +5,13 @@ const { acceptsThreadMedia, canWriteThreadRecord, threadRecordLookup, threadPend
   closedRevision, matchesRecordTarget } = require('../pentacle-chat-core/src/services/threadRecord.ts');
 const { runScopedThreadOperation } = require('./thread_scope');
 const { dispatchAuthorizedAppend } = require('./thread_append_guard');
+const { isCurrentCommandTimeout } = require('../main/command_timeout');
 const present = value => typeof value === 'string' && value.length > 0;
 
 // Web-only scoped routes. The picker can only start an empty, daemon-bound Chat.
 function createThreadRpc({ client, authority } = {}) {
   if (!client || !authority?.isCurrent) throw new TypeError('Thread RPC dependencies required');
-  const shows = new WeakMap(), showEpoch = new WeakMap();
+  const shows = new WeakMap(), showEpoch = new WeakMap(), passiveShows = new WeakMap();
   const current = (sender, scope) => authority.isCurrent(sender, scope);
   const scoped = (sender, scope, operation) => runScopedThreadOperation({ authority, sender, namespace: scope, operation });
   const read = (sender, scope, payload, prefix, requestId) => scoped(sender, scope, () => client.sendCommand(payload, prefix, {
@@ -100,8 +101,46 @@ function createThreadRpc({ client, authority } = {}) {
       }
     });
   }
-  async function show(event, scope, threadId, protocol) {
+  // Filing refreshes read the same daemon projection without replacing a Send
+  // preflight. Only the exact captured grant can be retired by this check.
+  async function refreshShow(sender, scope, threadId, protocol) {
+    if (!current(sender, scope)) throw new Error('Thread scope unavailable');
+    const daemonSocket = client._ws, daemonGeneration = client._socketGeneration;
+    const connected = () => current(sender, scope) && daemonSocket === client._ws && daemonGeneration === client._socketGeneration;
+    let prior = shows.get(sender);
+    if (prior && (prior.scope !== scope || prior.daemonSocket !== daemonSocket || prior.daemonGeneration !== daemonGeneration)) {
+      shows.delete(sender); prior = null;
+    }
+    if (prior?.threadId !== threadId) prior = null;
+    const ticket = {};
+    if (prior) passiveShows.set(prior, ticket);
+    const captured = () => prior && shows.get(sender) === prior && passiveShows.get(prior) === ticket;
+    const optedIn = protocol === 'composite_v2';
+    let reply;
+    try {
+      reply = await read(sender, scope, { type: 'thread_ledger.thread.show', thread_id: threadId, include_context: true,
+        ...(optedIn ? { append_protocol: protocol } : {}) }, 'thread_ledger.thread.show');
+      if (!connected()) throw new Error('Thread scope unavailable');
+    } catch (error) {
+      if (captured() && (!connected() || !isCurrentCommandTimeout(error))) shows.delete(sender);
+      throw error;
+    }
+    if (captured()) {
+      const decoded = decodeThreadShow(reply, threadId);
+      const closed = closedRevision(prior.show, threadId);
+      const record = optedIn && (closed ? closedRevision(decoded, threadId) === closed
+        : canWriteThreadRecord(decoded, threadId, true) && decoded.state === prior.show.state);
+      const legacy = hasThreadAppendTarget(decoded, threadId, true) && decoded.append_target.stream_id === prior.lead?.stream_id
+        && decoded.append_target.generation === prior.lead?.generation;
+      if ((prior.record ? record : legacy) && decoded.media_protocol === prior.show.media_protocol) return reply;
+      shows.delete(sender);
+    }
+    // The caller may display an authorized read even without a Send grant.
+    return { ...reply, append_protocol: undefined, append_target: null, closed_protocol: undefined, media_protocol: undefined };
+  }
+  async function show(event, scope, threadId, protocol, mode) {
     if (!present(threadId)) throw new TypeError('Thread unavailable');
+    if (mode === 'refresh') return refreshShow(event.sender, scope, threadId, protocol);
     const sender = event.sender, epoch = (showEpoch.get(sender) || 0) + 1;
     showEpoch.set(sender, epoch); shows.delete(sender);
     const optedIn = protocol === 'composite_v2';

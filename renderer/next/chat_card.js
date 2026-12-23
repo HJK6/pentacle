@@ -7,6 +7,7 @@ const { statusRollup, nextMode } = require('./status_card');
 const { createTerminalView, disposeTerminalView } = require('../terminal_view');
 const { createTerminalPaste } = require('../terminal_paste');
 const { mountWorkingRow, modelAndEffort } = require('./chat_status');
+const { setLaneHue } = require('./thread_filing');
 let machineSigil;
 try { ({ machineSigil } = require('./machine_sigil.ts')); } catch (_) { /* jsdom can provide the already bundled component */ }
 const NEW_CHAT = '__new__';
@@ -317,6 +318,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   function setStream(id, seed, context = null) {
     if (id === selected && thread === context) return;
     thread = context;
+    setLaneHue(body, null, true);
     ++selection;
     resetCopy();
     if (editing) { const edit = editing; editing = null; edit.input.remove(); title.hidden = false; }
@@ -382,6 +384,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   });
 
   return { element: card, transcript: inner, title, render, setStream, setVisible, showWorking, session, saveHistory,
+    setFilingHue(hue) { setLaneHue(body, thread && selected !== NEW_CHAT ? hue : null, true); },
     // The working row is on screen only in a visible card whose composer shows.
     workingShown: () => !card.hidden && !composerMount.hidden,
     // After a layout pass: take a saved place that was waiting for final widths.
