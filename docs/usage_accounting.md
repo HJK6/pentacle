@@ -32,7 +32,8 @@ session id and the record's line number. A replay counts nothing again; a
 resumed seat writes a new transcript, so its line numbers count separately. A
 failed turn or a malformed usage vector adds nothing (the latter adds
 `invalid_usage`). Cursor reports no remaining allowance, so Cursor rows never
-enter a percent-of-limit, pricing or rollup calculation; read them
+enter a percent-of-limit, pricing or rollup calculation (including the
+rollup's `--attempt-manifest` test health); read them
 with `agent-orch inspect <stream> --json` under `session.usage.tokens`.
 
 ## Reading a snapshot

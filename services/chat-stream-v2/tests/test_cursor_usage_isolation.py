@@ -68,3 +68,23 @@ def test_store_snapshots_of_claude_and_codex_are_unchanged_by_cursor(tmp_path):
     plain, mixed = run(False), run(True)
     assert {k: v for k, v in mixed.items() if k != 'h:cu'} == plain
     assert json.loads(mixed['h:cu'][0]) == {'input': 7, 'output': 8, 'cache_read': 9, 'cache_write': 1}
+
+
+def test_test_health_usage_is_identical_with_a_cursor_stream(tmp_path):
+    """--attempt-manifest feeds only Claude and Codex records into test_health.usage."""
+    from test_test_attempt_metrics import attempt, manifest
+    results = []
+    for case, cursor in (('plain', False), ('mixed', True)):
+        root = tmp_path / case
+        root.mkdir()
+        fx = Fx(root)
+        path = manifest(root, [attempt(root, 'a')])
+        original = fx.run
+
+        def run(*args, path=path, original=original):
+            return original(*args, '--attempt-manifest', str(path))
+        fx.run = run
+        results.append(ledger(fx, cursor=cursor)['specs'][0]['test_health']['usage'])
+    plain, mixed = results
+    assert plain['unknown_records'] + plain['attributed_records'] > 0, 'the control counts Claude and Codex records'
+    assert mixed == plain
