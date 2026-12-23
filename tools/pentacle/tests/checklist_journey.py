@@ -604,7 +604,8 @@ os.execv({real_git!r},[{real_git!r},*args])
         self.stop_one("web"); self.commands["web"] = first_web
         self.start_one("web"); self.wait_ready()
         original_config = self.config.read_bytes()
-        self.config.write_bytes(b"module.exports.UNKNOWN_KEY_SEED='CONFIG_VALUE_SEED';\n" + original_config.replace(b"module.exports=", b"Object.assign(module.exports," ).replace(b";\n", b");\n"))
+        # Appended, so it works for the README's commented example config too.
+        self.config.write_bytes(original_config + b"\nmodule.exports.UNKNOWN_KEY_SEED='CONFIG_VALUE_SEED';\n")
         check("unknown config key", {"config.warnings": "warn"})
         self.config.write_bytes(original_config)
         self.token.chmod(0o644)
