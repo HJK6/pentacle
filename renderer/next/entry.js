@@ -355,6 +355,14 @@ function bindThread(control, id, chat, receipts) {
   if (seat && cards[seat].id !== threadStream()) syncLayout();
   else if (seat && chat && (prior || receipts)) paintRows(cards[seat].transcript, chat.stream_id);
 }
+function tintThread(control, id, hue) {
+  if (control !== activeThread || id !== threadContext?.id) return 'neutral';
+  const seat = threadSeat(), stream = threadStream();
+  if (threadContext.chat && !stream) hue = 'neutral';
+  threadContext.hue = hue;
+  if (seat && stream && cards[seat].id === stream) cards[seat].setFilingHue(hue);
+  return hue;
+}
 function navigateThread(control, id, picker) {
   if (control !== threadsControl && control !== activeThread) return;
   threadContext = { id, picker, chat: null };
@@ -991,7 +999,7 @@ function renderPopover() {
     popover.classList.toggle('next-chat-list-popover', !!threadSwitch);
     if (!threadsControl) threadsControl = mountThreadPopover(popover, {
       initialThreadId: ordinaryThreadLink, transcriptView: view, env: window, onClose: closeThread, onReady: anchorPopover,
-      onNavigate: navigateThread, onBinding: bindThread, leadChange, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
+      onNavigate: navigateThread, onBinding: bindThread, onFiling: tintThread, leadChange, onRevoke: revokeThreadPicture, onSwitch: openThreadSwitch, switchFrom: threadSwitch?.id, attachTranscriptScroll, onFullScreen: () => toggleChatFullScreen(threadSeat()), icons,
       getInventory: () => ({ inventory: laneInventory, inventoryCurrent: laneInventoryCurrent }),
       subscribeInventory: listener => { laneListeners.add(listener); return () => laneListeners.delete(listener); },
     });
@@ -1129,6 +1137,10 @@ function render() {
 function syncLayout(admitted = null) {
   const seat = threadSeat();
   const stream = seat && threadStream();
+  if (seat && !stream && threadContext?.chat && cards[seat].id === threadContext.chat.stream_id) {
+    threadContext.hue = 'neutral';
+    activeThread?.invalidateFiling(threadContext.id);
+  }
   if (!stream || stream === NEW_CHAT || cards[seat].id !== stream) boundMarkers.clear();
   if (stream && stream !== NEW_CHAT) {
     const other = seat === 'chat' ? 'chat2' : 'chat';
@@ -1155,6 +1167,7 @@ function syncLayout(admitted = null) {
     else card.element.dataset.pane = key;
     const id = key === seat ? stream : state.layout[key];
     card.setStream(id, id && admitted?.stream_id === id ? admitted : null, key === seat && stream ? threadContext : null);
+    card.setFilingHue(key === seat && stream ? threadContext.hue : 'neutral');
     card.setVisible(!!id && visible.cards.includes(key), state.layout.solo === key, overlay);
   }
   if (!seat || stream) delete threadCard.dataset.pane;

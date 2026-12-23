@@ -3,6 +3,8 @@
 const createFrame = typeof module !== 'undefined' ? require('./chat_frame').mountChatFrame : window.mountChatFrame;
 const chatEntryKey = typeof module !== 'undefined' ? require('./thread_history').threadChatEntryKey
   : entry => JSON.stringify(entry.identity);
+const setLaneHue = typeof module !== 'undefined' ? require('./thread_filing').setLaneHue
+  : (element, _key, canvas) => { if (!canvas) element.setAttribute('data-hue', 'neutral'); };
 
 // This view consumes already-authorized thread data supplied by its owner. It
 // deliberately has no transport: list/show do not establish a writable route.
@@ -16,8 +18,6 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
   let composer = null, composerHost = null, historyHost = null, historyContent = null, historyStatus = null;
   let olderControl = null, pendingHistory = null, paintedHistory = [], scrollControl;
   let detailTitle = null, detailSubtitle = null;
-  const hues = new Set(['violet', 'orange', 'ice', 'magenta', 'blue', 'bronze', 'purple', 'rose']);
-  const hue = thread => hues.has(thread.hue) ? thread.hue : 'neutral';
   const el = (tag, cls, text) => {
     const n = doc.createElement(tag);
     n.className = cls;
@@ -98,7 +98,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
         row.dataset.threadId = thread.id;
         const state = thread.state === 'working' ? ', working' : thread.state === 'ask' ? ', needs you' : '';
         row.setAttribute('aria-label', `Open ${thread.title}${state}`);
-        row.setAttribute('data-hue', hue(thread));
+        setLaneHue(row, thread.hue);
         const body = el('span', 'threads-row-body'); body.append(el('strong', '', thread.title), el('span', '', thread.preview || ''));
         row.append(mark(thread), body, el('span', 'threads-time', thread.timeLabel || '')); root.append(row);
         if (thread.id === focusedId) row.focus({ preventScroll: true });
@@ -214,6 +214,7 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     }
     olderControl = button('next-history-earlier threads-older', 'Show earlier messages', () => onOlder(thread.id));
     historyHost = frame.body; historyHost.className += ' threads-history';
+    setLaneHue(historyHost, thread.canvasHue, true);
     historyHost.setAttribute('aria-label', 'Thread history');
     historyContent = frame.inner;
     historyHost.prepend?.(olderControl);
@@ -243,23 +244,25 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
     root.replaceChildren();
     const thread = threads.find(item => item.id === selected);
     root.className = `${hostClass} threads-view ${thread ? 'threads-detail' : switchFrom ? 'threads-switch' : 'threads-list'}${thread && maximized ? ' threads-maximized' : ''}`.trim();
-    root.setAttribute('data-hue', thread ? hue(thread) : 'neutral');
+    setLaneHue(root, thread?.hue);
     if (thread) paintThread(thread); else { selected = null; maximized = false; paintList(); }
   }
   return {
     open(id) {
       if (threads.some(row => row.id === id)) select(id);
     },
-    update(value) {
+    update(value, { filingOnly = false } = {}) {
       threads = Array.isArray(value) ? value.slice() : [];
       const current = threads.find(item => item.id === selected);
       if (current && historyHost) {
-        root.setAttribute('data-hue', hue(current));
+        setLaneHue(root, current.hue);
+        setLaneHue(historyHost, current.canvasHue, true);
         if (detailTitle) detailTitle.textContent = current.title || '';
         if (detailSubtitle) {
           detailSubtitle.textContent = current.subtitle || current.lane || '';
           detailSubtitle.hidden = !detailSubtitle.textContent;
         }
+        if (filingOnly) return;
         showLinks(current);
         if (current.historyRevoked && composerHost) {
           void composer?.dispose?.(); composer = null;
@@ -267,6 +270,11 @@ function mountThreads(root, { icons, switchFrom, onFullScreen, onNavigate, onSwi
           composerHost.hidden = true;
         }
         paintHistory(current, true);
+      } else if (filingOnly) {
+        for (const row of root.querySelectorAll?.('.threads-row') || []) {
+          const thread = threads.find(item => item.id === rowIds.get(row));
+          setLaneHue(row, thread?.hue);
+        }
       } else if (!selected && !switchFrom && opening?.parentNode === root) paintList();
       else paint();
     },

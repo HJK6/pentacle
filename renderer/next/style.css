@@ -3,12 +3,7 @@
 @font-face{font-family:Rajdhani;src:url('fonts/Rajdhani_700Bold.woff2') format('woff2');font-weight:700;font-display:block}
 @font-face{font-family:'JetBrains Mono';src:url('fonts/JetBrainsMono_400Regular.woff2') format('woff2');font-weight:400;font-display:block}
 :root,.sw-dark{
-  --thread-neutral:#939d98;--thread-violet:#baa0ff;--thread-orange:#fd962c;
-  --thread-ice:#b9f4fd;--thread-magenta:#fd28be;--thread-azure:#1890c0;
-  --thread-bronze:#b07e3a;--thread-purple:#a561ff;--thread-rose:#e4bed2;
-  --thread-light-neutral:#5a655f;--thread-light-violet:#960ee7;--thread-light-orange:#753f30;
-  --thread-light-ice:#18505c;--thread-light-magenta:#a40585;--thread-light-azure:#023452;
-  --thread-light-bronze:#4e3500;--thread-light-purple:#5e11b7;--thread-light-rose:#580f33;
+  --thread-neutral:#939d98;--thread-light-neutral:#5a655f;
   --stop:#ff6b6b;--stop-ink:#fff;
   /* the count badge on a filled button, and a report part picked for a comment */
   --count-bg:rgba(0,0,0,.22);--pick:#6aa8ff;--pick-soft:rgba(106,168,255,.06);--pick-ink:#0d1117;
@@ -1039,10 +1034,11 @@ html[data-theme=light] :is(.rv-review,.nq-report-counts){--rv-info:color-mix(in 
 .popover.threads-popover .threads-compose>button:first-child{width:100%}
 .popover.threads-popover .threads-compose>button:disabled{color:var(--faint)}.threads-list .threads-compose textarea{display:block;width:100%;min-height:76px;resize:vertical;border:0;background:var(--raised);border-radius:14px;padding:12px;color:var(--text)}.threads-compose-note{color:var(--dim);font-size:12px}
 
-/* Lane hues follow the approved dark and light palette. An unknown lane stays neutral. */
-.threads-view,.threads-row{--thread-hue:var(--thread-neutral)}
-:is(.threads-view,.threads-row)[data-hue=violet]{--thread-hue:var(--thread-violet)}:is(.threads-view,.threads-row)[data-hue=orange]{--thread-hue:var(--thread-orange)}:is(.threads-view,.threads-row)[data-hue=ice]{--thread-hue:var(--thread-ice)}:is(.threads-view,.threads-row)[data-hue=magenta]{--thread-hue:var(--thread-magenta)}:is(.threads-view,.threads-row)[data-hue=blue]{--thread-hue:var(--thread-azure)}:is(.threads-view,.threads-row)[data-hue=bronze]{--thread-hue:var(--thread-bronze)}:is(.threads-view,.threads-row)[data-hue=purple]{--thread-hue:var(--thread-purple)}:is(.threads-view,.threads-row)[data-hue=rose]{--thread-hue:var(--thread-rose)}
-html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=neutral]{--thread-hue:var(--thread-light-neutral)}html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=violet]{--thread-hue:var(--thread-light-violet)}html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=orange]{--thread-hue:var(--thread-light-orange)}html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=ice]{--thread-hue:var(--thread-light-ice)}html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=magenta]{--thread-hue:var(--thread-light-magenta)}html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=blue]{--thread-hue:var(--thread-light-azure)}html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=bronze]{--thread-hue:var(--thread-light-bronze)}html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=purple]{--thread-hue:var(--thread-light-purple)}html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=rose]{--thread-hue:var(--thread-light-rose)}
+/* The canonical hue is supplied by the authorized thread read. Only the transcript is tinted. */
+.threads-view,.threads-row{--thread-hue:var(--thread-lane-color,var(--thread-neutral))}
+html[data-theme=light] :is(.threads-view,.threads-row){--thread-hue:color-mix(in srgb,var(--thread-lane-color,var(--thread-light-neutral)) 35%,black)}
+html[data-theme=light] :is(.threads-view,.threads-row)[data-hue=neutral]{--thread-hue:var(--thread-light-neutral)}
+.thread[data-thread-lane-hue]{background:color-mix(in srgb,var(--surface) 92%,var(--thread-lane-color) 8%);--faint:var(--dim)}
 .threads-list{align-self:flex-start;max-height:calc(100vh - 48px)}
 .threads-mark-wrap{position:relative;display:grid;flex:none;place-items:center}.threads-mark{color:var(--thread-hue);background:var(--clear)}
 .threads-working{position:absolute;inset:-4px;border:1.5px solid var(--clear);border-top-color:var(--thread-hue);border-right-color:var(--thread-hue);border-radius:50%;transform:rotate(20deg)}

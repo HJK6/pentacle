@@ -2,11 +2,17 @@
 
 const { createThreadShellBoundary } = require('./thread_shell_boundary');
 const { mountThreadPanel } = require('./thread_panel');
+const { createFilingFreshness } = require('./thread_filing');
 
 // Keep the first accepted namespace pinned for the shell lifetime. Selection,
 // scope invalidation and DOM teardown belong only to the current opening.
 function createThreadPopover(cc) {
-  let namespace;
+  let namespace, filingScope, filings;
+  function filingsFor({ scope, connectionGeneration }) {
+    const key = JSON.stringify([scope, connectionGeneration]);
+    if (key !== filingScope) { filingScope = key; filings = createFilingFreshness(); }
+    return filings;
+  }
   return function mount(popover, options) {
     const { env, onReady, onClose } = options;
     const doc = popover.ownerDocument;
@@ -17,7 +23,7 @@ function createThreadPopover(cc) {
     const handle = { destroy, moveTo(destination) {
       host = destination;
       host.replaceChildren(root);
-    } };
+    }, invalidateFiling(id) { control?.invalidateFiling(id); } };
     const boundary = createThreadShellBoundary({ async readScope() {
       const scope = await cc.threadScopeGet?.();
       if (!current() || !scope || (namespace && namespace !== scope.namespace)) return null;
@@ -62,11 +68,12 @@ function createThreadPopover(cc) {
     root.append(message('Loading threads…'));
     root.addEventListener('click', copyMessage);
     popover.replaceChildren(root);
-    void mountThreadPanel(root, { ...options, cc, boundary, onScopeLost: unavailable,
+    void mountThreadPanel(root, { ...options, cc, boundary, filingsFor, onScopeLost: unavailable,
       onClose: () => { if (current()) onClose?.(); },
       onNavigate: (id, picker) => { if (current()) options.onNavigate?.(handle, id, picker); },
       onRevoke: id => { if (current()) options.onRevoke?.(handle, id); },
       onBinding: (id, chat, receipts) => { if (current()) options.onBinding?.(handle, id, chat, receipts); },
+      onFiling: (id, hue) => current() ? options.onFiling?.(handle, id, hue) : 'neutral',
     }).then(panel => {
       if (!current()) { panel.destroy(); return; }
       control = panel;

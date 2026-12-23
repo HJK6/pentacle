@@ -256,3 +256,80 @@ test('passive lists never grant or restore opening permission and a denial retir
   await assert.rejects(spawn(), /unavailable/);
   assert.equal(starts, 1);
 });
+
+test('passive contextual show preserves only the captured append grant without changing the daemon request', async () => {
+  const sender = {}, other = {}, scope = 'a'.repeat(64), id = wire.show.thread_id, frames = [];
+  let reply = wire.show, namespace = scope;
+  const client = { _ws: {}, _socketGeneration: 1, async sendCommand(frame, prefix, options) {
+    options.beforeSend(); frames.push(frame);
+    if (frame.type === 'thread_ledger.thread.show') return reply;
+    return { type: prefix + '.ok', request_id: frame.request_id };
+  } };
+  const rpc = createThreadRpc({ client, authority: { isCurrent: (s, ns) => [sender, other].includes(s) && ns === namespace } });
+  const active = (s = sender) => rpc.show({ sender: s }, namespace, id, 'composite_v2');
+  const passive = (s = sender) => rpc.show({ sender: s }, namespace, id, 'composite_v2', 'refresh');
+  const append = (s = sender) => rpc.append({ sender: s }, namespace, wire.append_request);
+  const first = await passive();
+  assert.equal(first.append_protocol, undefined);
+  assert.equal(first.append_target, null);
+  await assert.rejects(append(), /authority/);
+  await active();
+  const activeFrame = frames.at(-1);
+  let resolve;
+  reply = new Promise(done => { resolve = done; });
+  const pending = passive();
+  assert.deepEqual(frames.at(-1), activeFrame, 'passive mode is local to the Web bridge');
+  await append(); // The display read is outstanding while Send reaches the bridge.
+  resolve(wire.show); assert.deepEqual((await pending).append_target, wire.show.append_target);
+  await append();
+  reply = wire.show;
+  await passive(other); await assert.rejects(append(other), /authority/);
+  // A late denial cannot retire a grant established by a newer active show.
+  let reject;
+  reply = new Promise((_, fail) => { reject = fail; });
+  const late = passive(); const failed = assert.rejects(late, /withdrawn/);
+  reply = wire.show; await active();
+  reject(Object.assign(new Error('withdrawn'), { error_code: 'thread_ledger_unauthorized' }));
+  await failed; await append();
+  // A current changed append destination retires the old grant without granting the new one.
+  reply = { ...wire.show, append_target: { stream_id: 'fixture:other', generation: 'next' } };
+  assert.equal((await passive()).append_target, null);
+  await assert.rejects(append(), /authority/);
+  reply = wire.show; await passive(); await assert.rejects(append(), /authority/);
+  await active();
+  reply = Promise.reject(Object.assign(new Error('withdrawn'), { error_code: 'thread_ledger_unauthorized' }));
+  await assert.rejects(passive(), /withdrawn/);
+  await assert.rejects(append(), /authority/);
+  reply = wire.show; await active();
+  reply = new Promise(done => { resolve = done; });
+  const oldScope = passive(); const refused = assert.rejects(oldScope, /scope/);
+  namespace = 'b'.repeat(64); reply = wire.show; await active();
+  resolve(wire.show); await refused; await append();
+  assert.equal(frames.filter(frame => frame.type === wire.append_request.type).length, 4);
+});
+
+test('passive contextual show cannot extend media, closed revisions or a reconnected grant', async () => {
+  const sender = {}, scope = 'scope', id = wire.show.thread_id;
+  const record = { ...wire.show, append_protocol: 'composite_v2', append_target: null, media_protocol: 'thread_media_v1' };
+  const frame = { type: 'thread_ledger.thread.append.v2', thread_id: id, request_id: 'record', input: 'Synthetic input' };
+  let reply = record, resolve;
+  const client = { _ws: {}, _socketGeneration: 1, async sendCommand(payload, prefix, options) {
+    options.beforeSend(); return payload.type === 'thread_ledger.thread.show' ? reply : { type: prefix + '.ok' };
+  } };
+  const rpc = createThreadRpc({ client, authority: { isCurrent: () => true } });
+  const read = mode => rpc.show({ sender }, scope, id, 'composite_v2', mode);
+  const append = () => rpc.append({ sender }, scope, frame);
+  await read(); await read('refresh'); await append();
+  reply = { ...record, media_protocol: undefined }; await read('refresh'); await assert.rejects(append(), /authority/);
+  reply = record; await read();
+  reply = new Promise(done => { resolve = done; });
+  const pending = read('refresh'); const rejected = assert.rejects(pending, /unavailable/);
+  client._socketGeneration++; resolve(record); await rejected;
+  await assert.rejects(append(), /authority/);
+  const closed = { ...record, state: 'finished', append_protocol: undefined, closed_protocol: 'composite_v2', revision: 'original' };
+  reply = closed; await read();
+  reply = { ...closed, revision: 'new' }; const result = await read('refresh');
+  assert.equal(result.closed_protocol, undefined);
+  const closedInput = { ...frame, closed_decision: { route: 'reopen', expected_revision: 'original' } };
+  await assert.rejects(rpc.append({ sender }, scope, closedInput), /authority/);
+});
