@@ -24,6 +24,9 @@ ACTIONS = frozenset({READ, UPDATE})
 MAX_BATCH_BYTES = 16 * 1024
 MAX_TEXT = 500
 PAGE_SIZE = 25
+PREVIEW_ROW_LIMIT = 64
+PREVIEW_BATCH_LIMIT = 12
+PREVIEW_CHARS = 160
 SOURCE_FIELDS = ("subject_kind", "subject_stream", "subject_id")
 TRANSPORT_FIELDS = {"type", "request_id", "msg_id", "client", "from_stream_id", "stream_token",
                     "_auth_context", "_client_websocket"}
@@ -148,12 +151,16 @@ def authorize_read(conn, ledger, identity, role, actor, generation, auth):
         _require_current_lead(conn, identity, actor, generation)
     elif role != "desk":
         raise ValueError(UNAUTHORIZED)
+    _authorize_read_scope(conn, identity)
+    registry._show(conn, ledger.composite_stream, identity)
+
+
+def _authorize_read_scope(conn, identity):
     if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
         raise ValueError("thread_id_invalid")
     thread_home.require_ordinary(conn, identity)
     if thread_direct.audience(conn, identity) is not None:
         raise ValueError(UNAUTHORIZED)
-    registry._show(conn, ledger.composite_stream, identity)
 
 
 def authorize_write(conn, ledger, identity, role, actor, generation):
@@ -247,6 +254,120 @@ def _fold(records):
 
 def _fact(record):
     return {key: value for key, value in record.items() if key not in {"sequence", "saved_at", "active"}}
+
+
+def _preview_text(record):
+    # Validate the stored progress fields through the authored update contract.
+    if "active" in record:
+        raise ValueError(INVALID)
+    fact = _fact(record)
+    source = record["source"]
+    if source is not None:
+        fact["source"] = {field: source[field] for field in SOURCE_FIELDS}
+    _validate([fact])
+    text = " ".join(fact.get("result", fact.get("outcome")).split())
+    return text if len(text) <= PREVIEW_CHARS else text[:PREVIEW_CHARS - 1] + "…"
+
+
+def _recent_progress(conn, identities):
+    """Select a bounded newest batch window per returned identity in one query."""
+    if not identities:
+        return {}
+    rows = conn.execute("""SELECT b.thread_id,b.first_sequence,b.last_sequence,b.saved_at,
+        CASE WHEN length(CAST(b.changes_json AS BLOB))<=? THEN b.changes_json END AS changes_json
+        FROM json_each(?) ids CROSS JOIN v2_thread_status_batches b
+        WHERE b.rowid IN (SELECT rowid FROM v2_thread_status_batches
+            WHERE thread_id=ids.value AND last_sequence IS NOT NULL
+            ORDER BY last_sequence DESC LIMIT ?)
+        ORDER BY b.thread_id,b.last_sequence DESC""",
+        (MAX_BATCH_BYTES * 2, _json(identities), PREVIEW_BATCH_LIMIT))
+    progress, next_last, finished = {}, {}, set()
+    for row in rows:
+        identity = row["thread_id"]
+        if identity in finished:
+            continue
+        try:
+            records = json.loads(row["changes_json"])
+            first, last, saved = row["first_sequence"], row["last_sequence"], row["saved_at"]
+            tags.instant(saved)
+            if (type(first) is not int or type(last) is not int or first < 1
+                    or not isinstance(records, list) or not records or len(records) != last - first + 1
+                    or identity in next_last and last != next_last[identity]
+                    or any(not isinstance(record, dict) or type(record.get("sequence")) is not int
+                           or record["sequence"] != first + index
+                           or record.get("saved_at") != saved
+                           or record.get("kind") not in {"objective", "check", "decision", "progress"}
+                           for index, record in enumerate(records))):
+                raise ValueError(INVALID)
+            next_last[identity] = first - 1
+            latest = next((record for record in reversed(records) if record["kind"] == "progress"), None)
+            if latest is not None:
+                finished.add(identity)
+                if _preview_text(latest):
+                    progress[identity] = latest
+        except (*SOURCE_ERRORS, RecursionError):
+            # Invalid or incomplete newer data cannot justify older progress.
+            finished.add(identity)
+    return progress
+
+
+def list_previews(conn, ledger, rows, role, actor, auth):
+    """Optional projection for the exact current operator and ordinary list rows."""
+    if role != "operator":
+        return {}
+    try:
+        registry.require_enabled(conn)
+        thread_record.operator(ledger, auth)
+        identities = []
+        for row in rows[:PREVIEW_ROW_LIMIT]:
+            identity = row["thread_id"]
+            if row["canonical_thread_id"] != identity:
+                continue
+            try:
+                _authorize_read_scope(conn, identity)
+                current = conn.execute(registry.CURRENT + " AND t.thread_id=?",
+                                       (ledger.composite_stream, identity)).fetchone()
+                if (current and current["state"] in ("open", "parked", "finished")
+                        and registry.canonical_thread_id(conn, identity) == identity):
+                    identities.append(identity)
+            except SOURCE_ERRORS:
+                continue
+        visible = {}
+        for identity, record in _recent_progress(conn, list(dict.fromkeys(identities))).items():
+            try:
+                source = record["source"]
+                if source is None or resolve_source(conn, ledger, identity, actor,
+                                                    tuple(source[field] for field in SOURCE_FIELDS)) == source:
+                    visible[identity] = record
+            except SOURCE_ERRORS:
+                continue
+        thread_record.operator(ledger, auth)
+        return visible
+    except SOURCE_ERRORS:
+        return {}
+
+
+def confirm_list_previews(conn, ledger, rows, candidates, role, actor, auth):
+    selected = [row for row in rows if row["thread_id"] in candidates]
+    fresh = list_previews(conn, ledger, selected, role, actor, auth)
+    return {identity: _preview_text(record) for identity, record in fresh.items()
+            if record == candidates[identity]}
+
+
+def attach_list_previews(result, previews, args):
+    from server import WS_MAX_SIZE
+
+    envelope = {"type": "thread_ledger.thread.list.ok", **result}
+    if args.get("request_id") is not None:
+        envelope["request_id"] = args["request_id"]
+    remaining = WS_MAX_SIZE - len(json.dumps(envelope).encode())
+    for row in result["threads"]:
+        text = previews.get(row["thread_id"])
+        if text:
+            cost = len(json.dumps({"status_preview": text}).encode())
+            if cost <= remaining:
+                row["status_preview"] = text
+                remaining -= cost
 
 
 def _frontier(conn):

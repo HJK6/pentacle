@@ -680,3 +680,277 @@ def test_exact_source_rechecks_full_authority_after_snapshot(tmp_path, monkeypat
         assert changed
 
     _run(tmp_path, journey, front_desk=True)
+
+
+async def list_status_row(h, *, caller=OPERATOR, view=None):
+    args = {"overview": True, "include_context": True}
+    if view is not None:
+        args["view"] = view
+    result = await command(h, "list", caller=caller, **args)
+    return next(row for row in result["threads"] if row["thread_id"] == h.thread)
+
+
+@pytest.mark.asyncio
+async def test_list_projects_only_current_proven_progress(tmp_path):
+    from test_thread_registry import tag
+
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        goal = await input_source(h, "list-goal")
+        progress = await input_source(h, "list-progress")
+        before = await list_status_row(h)
+        assert "status_preview" not in before
+        await update(h, "list-objective", [{"kind": "objective", "text": "Objective not a preview", "source": goal}])
+        await update(h, "list-result", [{"kind": "progress", "result": "  Waveform\u2003  ready  ",
+                                         "next": "Next private planning detail", "owner": "Owner", "source": progress}])
+        for view in (None, "open_attention"):
+            row = await list_status_row(h, view=view)
+            assert row["status_preview"] == "Waveform ready"
+            assert {key: value for key, value in row.items() if key != "status_preview"} == before
+        assert "status_preview" not in await list_status_row(h, caller=desk)
+        await update(h, "list-outcome", [{"kind": "progress", "outcome": "🎵" * 170}])
+        expected = "🎵" * 159 + "…"
+        assert (await list_status_row(h))["status_preview"] == expected
+        await update(h, "list-removed", [{"kind": "progress", "outcome": "Newest hidden", "source": progress}])
+        await tag(h, "list-progress", h.thread, "remove")
+        assert "status_preview" not in await list_status_row(h)
+        assert (await read(h))["current"]["progress"] is None
+
+
+@pytest.mark.asyncio
+async def test_list_unknown_questions_do_not_claim_false_attention(tmp_path):
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        h.ledger.questions_path = None
+        row = await list_status_row(h, view="open_attention")
+        assert "waiting" not in row
+        h.ledger.questions_path = tmp_path / "missing-questions.sqlite"
+        row = await list_status_row(h)
+        assert "waiting" not in row
+
+
+@pytest.mark.asyncio
+async def test_list_preview_source_is_rechecked_after_snapshot(tmp_path, monkeypatch):
+    from test_thread_registry import tag
+
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        goal = await input_source(h, "list-goal")
+        source = await input_source(h, "list-source")
+        await update(h, "objective", [{"kind": "objective", "text": "Goal", "source": goal}])
+        await update(h, "progress", [{"kind": "progress", "outcome": "Visible until correction", "source": source}])
+        assert (await list_status_row(h))["status_preview"] == "Visible until correction"
+        original = h.store.read_feature
+        checked = False
+
+        async def changed(fn, **kwargs):
+            nonlocal checked
+            result = await original(fn, **kwargs)
+            if not checked and isinstance(result, dict) and h.thread in result:
+                checked = True
+                await tag(h, "list-source", h.thread, "remove")
+            return result
+
+        monkeypatch.setattr(h.store, "read_feature", changed)
+        assert "status_preview" not in await list_status_row(h)
+        assert checked
+
+
+@pytest.mark.asyncio
+async def test_list_preview_private_owner_and_other_both_omit(tmp_path):
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        source = await input_source(h, "list-goal")
+        await update(h, "objective", [{"kind": "objective", "text": "Goal", "source": source}])
+        await update(h, "progress", [{"kind": "progress", "outcome": "Before private change"}])
+        assert (await list_status_row(h))["status_preview"] == "Before private change"
+
+        def make_private(conn):
+            with conn:
+                conn.execute("INSERT INTO v2_thread_direct_starts VALUES (?,?,?,?,?)",
+                             (h.thread, "private-list", "operator:fixture", "digest", "{}"))
+
+        await h.store.submit(make_private)
+        for caller in (OPERATOR, {"operator_authenticated": True, "operator_principal": "operator:other"}, desk):
+            assert "status_preview" not in await list_status_row(h, caller=caller)
+
+
+@pytest.mark.asyncio
+async def test_list_preview_batch_window_and_malformed_newest(tmp_path):
+    import thread_status as status
+
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        source = await input_source(h, "goal")
+        await update(h, "objective", [{"kind": "objective", "text": "Goal", "source": source}])
+        await update(h, "older-progress", [{"kind": "progress", "outcome": "Older progress"}])
+        for index in range(status.PREVIEW_BATCH_LIMIT):
+            await update(h, f"check-{index}", [{"kind": "check", "check_id": "repeated",
+                                               "text": f"Check {index}", "state": "open", "source": source}])
+        assert "status_preview" not in await list_status_row(h)
+        await update(h, "newest", [{"kind": "progress", "outcome": "New progress"}])
+        assert (await list_status_row(h))["status_preview"] == "New progress"
+        await update(h, "malformed", [{"kind": "progress", "outcome": "Will be corrupted"}])
+
+        def corrupt(conn):
+            with conn:
+                conn.execute("""UPDATE v2_thread_status_batches
+                    SET changes_json=json_set(changes_json,'$[0].outcome',NULL)
+                    WHERE thread_id=? AND retry_key='malformed'""", (h.thread,))
+
+        await h.store.submit(corrupt)
+        assert "status_preview" not in await list_status_row(h)
+
+
+@pytest.mark.asyncio
+async def test_list_preview_bounded_batch_query_across_rows(tmp_path, monkeypatch):
+    import thread_status as status
+
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        source = await input_source(h, "goal")
+        await update(h, "objective", [{"kind": "objective", "text": "Goal", "source": source}])
+        await update(h, "progress", [{"kind": "progress", "outcome": "Old row"}])
+        original = h.store.read_feature
+        candidate_queries = []
+
+        async def trace(fn, **kwargs):
+            if fn.__name__ not in {"read_previews", "confirm_previews"}:
+                return await original(fn, **kwargs)
+
+            def traced(conn):
+                queries = []
+                conn.set_trace_callback(queries.append)
+                try:
+                    return fn(conn)
+                finally:
+                    conn.set_trace_callback(None)
+                    candidate_queries.extend(q for q in queries if "CROSS JOIN v2_thread_status_batches b" in q)
+
+            return await original(traced, **kwargs)
+
+        monkeypatch.setattr(h.store, "read_feature", trace)
+        assert (await list_status_row(h))["status_preview"] == "Old row"
+        assert len(candidate_queries) == 2  # One bounded selection per fresh snapshot.
+        candidate_queries.clear()
+        for index in range(status.PREVIEW_ROW_LIMIT):
+            await command(h, "open", caller=desk, title=f"Other {index}")
+        result = await command(h, "list", overview=True, include_context=True)
+        assert len(result["threads"]) > status.PREVIEW_ROW_LIMIT
+        row, = [row for row in result["threads"] if row["thread_id"] == h.thread]
+        assert "status_preview" not in row
+        assert len(candidate_queries) == 1  # The first window contains no progress.
+
+
+@pytest.mark.asyncio
+async def test_list_keeps_rows_on_optional_reader_failure(tmp_path, monkeypatch):
+    from store import FeatureReadTimeout
+
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        source = await input_source(h, "goal")
+        await update(h, "objective", [{"kind": "objective", "text": "Goal", "source": source}])
+        await update(h, "progress", [{"kind": "progress", "outcome": "Visible"}])
+        assert (await list_status_row(h))["status_preview"] == "Visible"
+        original = h.store.read_feature
+
+        async def timeout(fn, **kwargs):
+            if fn.__name__ == "read_previews":
+                raise FeatureReadTimeout("preview reader stalled")
+            return await original(fn, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.store, "read_feature", timeout)
+            row = await list_status_row(h)
+            assert row["thread_id"] == h.thread and "status_preview" not in row
+        # A replica without the authored status table still returns its list.
+        await h.store.submit(lambda conn: conn.execute("DROP TABLE v2_thread_status_batches").fetchall())
+        row = await list_status_row(h)
+        assert row["thread_id"] == h.thread and "status_preview" not in row
+
+
+def test_list_preview_frame_budget_keeps_existing_rows(monkeypatch):
+    import server
+    import thread_status as status
+
+    result = {"threads": [{"thread_id": "first", "title": "One"},
+                          {"thread_id": "second", "title": "Two"}]}
+    baseline = len(json.dumps({"type": "thread_ledger.thread.list.ok", **result}).encode())
+    cost = len(json.dumps({"status_preview": "Visible"}).encode())
+    monkeypatch.setattr(server, "WS_MAX_SIZE", baseline + cost)
+    status.attach_list_previews(result, {"first": "Visible", "second": "Too much"}, {})
+    assert result["threads"] == [{"thread_id": "first", "title": "One", "status_preview": "Visible"},
+                                 {"thread_id": "second", "title": "Two"}]
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_list_preview_revoked_operator_clears_optional_projection(tmp_path, monkeypatch):
+    from test_advisor_rule_forward import operator
+    from test_assistant_composite_addressing import _run
+    from test_thread_answer import bind, seat
+    from test_thread_direct import prepare
+    from test_thread_record import APPEND, enable, opened, rpc
+    from test_thread_start import clients
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        ledger, _ = await prepare(h)
+        identity = await opened(h, "Credential proof")
+        await enable(h)
+        async with clients(h, tmp_path) as (_, (credential, phone)), operator(h, phone) as client:
+            await client.rpc("thread_ledger.setting.set", name="thread.evolution.writes", value="off")
+            await client.rpc("thread_ledger." + APPEND, thread_id=identity, request_id="goal", input="Goal")
+            await bind(h, identity)
+            source = {"subject_kind": "operator_message", "subject_stream": "thread:" + identity, "subject_id": "goal"}
+            await rpc(h, "thread.update", seat(h), thread_id=identity, key="goal", changes=[
+                {"kind": "objective", "text": "Goal", "source": source},
+                {"kind": "progress", "outcome": "Operator may see this", "source": source}])
+            options = {"overview": True, "include_context": True}
+            result = await client.rpc("thread_ledger.thread.list", **options)
+            row, = [row for row in result["threads"] if row["thread_id"] == identity]
+            assert row["status_preview"] == "Operator may see this"
+            original = h.store.read_feature
+            revoked = False
+
+            async def revoke(fn, **kwargs):
+                nonlocal revoked
+                result = await original(fn, **kwargs)
+                if not revoked and fn.__name__ == "read_previews" and identity in result:
+                    revoked = True
+                    h.server.operator_credential_registry.revoke(credential)
+                return result
+
+            with monkeypatch.context() as patch:
+                patch.setattr(h.store, "read_feature", revoke)
+                result = await client.rpc("thread_ledger.thread.list", **options)
+            assert revoked
+            row, = [row for row in result["threads"] if row["thread_id"] == identity]
+            assert "status_preview" not in row
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.asyncio
+async def test_list_preview_newer_progress_before_confirm_omits_stale_text(tmp_path, monkeypatch):
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        source = await input_source(h, "goal")
+        await update(h, "objective", [{"kind": "objective", "text": "Goal", "source": source}])
+        await update(h, "old", [{"kind": "progress", "outcome": "Old progress"}])
+        original = h.store.read_feature
+        changed = False
+
+        async def revise(fn, **kwargs):
+            nonlocal changed
+            result = await original(fn, **kwargs)
+            if not changed and fn.__name__ == "read_previews" and h.thread in result:
+                changed = True
+                await update(h, "new", [{"kind": "progress", "outcome": "New progress"}])
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.store, "read_feature", revise)
+            assert "status_preview" not in await list_status_row(h)
+        assert changed
+        assert (await list_status_row(h))["status_preview"] == "New progress"
