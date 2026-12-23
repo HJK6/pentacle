@@ -116,6 +116,9 @@ class _Hosts:
     def __init__(self, local, remote):
         self.transports = {"local": local, "remote": remote}
 
+    def known(self, host):
+        return host in self.transports
+
     async def ensure_reachable(self, host, operation):
         assert (host, operation) == ("remote", "spawn")
 

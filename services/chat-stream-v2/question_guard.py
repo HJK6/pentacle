@@ -304,10 +304,15 @@ class QuestionGuard:
         _save(conn, QUESTION_PREFIX + question_id, {"bindings": [k for k, _ in others] + [key]})
         return binding
 
-    async def bind_refusal(self, template: dict[str, Any], *, routed: bool = True) -> VerbError | None:
-        """bind_tx's refusal for a new key, read without binding; bind_tx checks again."""
-        return await self.write(lambda conn: _bind_refusal(
-            _bindings_tx(conn, template["question_id"]), template, routed=routed))
+    async def bind_refusal(self, template: dict[str, Any], *, routed: bool = True,
+                           key: str | None = None) -> VerbError | None:
+        """bind_tx's refusal for a new key, read without binding; bind_tx checks again.
+        A binding that appeared under ``key`` meanwhile is left to bind_tx."""
+        def op(conn: sqlite3.Connection) -> VerbError | None:
+            if key is not None and _load(conn, key) is not None:
+                return None
+            return _bind_refusal(_bindings_tx(conn, template["question_id"]), template, routed=routed)
+        return await self.write(op)
 
     @staticmethod
     def public(binding: dict[str, Any]) -> dict[str, Any]:
@@ -441,7 +446,7 @@ class QuestionGuard:
                 template = await self.prepare_binding(msg, actor=actor, generation=generation)
                 if early:
                     # Only the routed request binds, and its successor check needs that digest.
-                    refusal = await self.bind_refusal(template, routed=False)
+                    refusal = await self.bind_refusal(template, routed=False, key=key)
                     if refusal is not None:
                         raise refusal
                     return

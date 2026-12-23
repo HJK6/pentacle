@@ -54,6 +54,9 @@ class TargetHosts:
         self.tmux = tmux
         self.reachable: list[tuple[str, str]] = []
 
+    def known(self, host: str) -> bool:
+        return host in {LOCAL, REMOTE}
+
     async def ensure_reachable(self, host: str, what: str) -> None:
         self.reachable.append((host, what))
 

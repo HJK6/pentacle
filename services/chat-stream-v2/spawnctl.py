@@ -104,7 +104,7 @@ from _shared.spawn_profiles import (  # noqa: E402
 )
 from store_specs import EXPLICIT_GRANTS  # noqa: E402
 from work_attendance import CARRIED_KEYS, grant_class, settle_spawn_grants_conn, successor_grants_conn  # noqa: E402
-from store import STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
+from store import FeatureReadTimeout, StoreReadBusy, STREAM_TOKEN_HASH_VERSION, UNASSIGNED, carried_assignment, effective_assignment, normalize_spec_binding_provenance, normalize_spec_ids, spec_binding_source, SpecInputsUnavailable  # noqa: E402
 
 log = logging.getLogger("chat_streamd_v2.spawnctl")
 
@@ -1022,10 +1022,19 @@ class SpawnCtl:
     async def _refuse_before_contact(self, msg, host, local_host, name) -> None:
         """Refuse a start to another machine that local records already refuse, before
         that machine is contacted: lane reason first, question second, as admission
-        reports them (spec_pentacle__question_guard_before_reachability_probe_2026_12)."""
+        reports them (spec_pentacle__question_guard_before_reachability_probe_2026_12).
+
+        This check is an extra: a key with a record that can be replayed, or a busy
+        or late reader, leaves the start to today's path."""
+        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        if key and _replay_eligible(await self.store.spawn_record_for_key(host, key)):
+            return
         guard = getattr(self, "question_guard", None)
         if guard is not None:
-            refusal = await guard.early_refusal(msg)
+            try:
+                refusal = await guard.early_refusal(msg)
+            except (FeatureReadTimeout, StoreReadBusy):
+                return
         else:
             try:
                 await self._question_admission(msg)
@@ -1034,10 +1043,8 @@ class SpawnCtl:
                 refusal = exc
         if refusal is None:
             return
-        self.require_known_host(host, local_host, "spawn")
         # The guard refuses here only before a permit, so nothing was admitted for
-        # this key; a record that can still be replayed takes the full path anyway.
-        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+        # this key; a record that appeared meanwhile still takes the full path.
         if key and _replay_eligible(await self.store.spawn_record_for_key(host, key)):
             return
         binding = await self._resolve_spec_binding(msg, host, name)
@@ -2594,6 +2601,7 @@ class SpawnCtl:
                 raise VerbError("unsupported_host", "v2 spawn is localhost-only in this increment")
             if raw_resume_session_id is None:
                 # A resume's lane needs its old seat, confirmed on the target: today's order.
+                self.require_known_host(host, local_host, "spawn")
                 await self._refuse_before_contact(msg, host, local_host, name)
             await self.hosts.ensure_reachable(host, "spawn")
         tmux = self._tmux_for(host)

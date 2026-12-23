@@ -577,3 +577,98 @@ async def test_an_insert_into_a_parked_lane_is_accepted_and_held_without_a_start
     row = await qg.schedule_row(env.store, schedule_id)
     assert row["state"] == "pending" and row["last_error_code"] == "work_lane_parked"
     assert ctl.hosts.contacts == [] and tmux.created == 0
+
+
+# ---- review repairs ----------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["peer", "local"])
+async def test_a_padded_target_host_is_read_as_admission_reads_it(guarded_env, target):
+    env = guarded_env
+    ctl, surface, tmux, caller, spec, question = await scheduling(env)
+    host = f"  {PEER if target == 'peer' else HOST} "
+    reply = await surface.schedule_insert(insert(caller, spec, target_host=host, question_id=question["question_id"],
+                                                 question_permit_value="approve"))
+    assert reply["type"] == "schedule.insert.ok"
+    assert probes(ctl) == ([("probe", PEER, "schedule.insert")] if target == "peer" else [])
+
+
+@pytest.mark.asyncio
+async def test_a_host_removed_after_binding_is_refused_before_any_guard_work(guarded_env):
+    env = guarded_env
+    ctl, _sessions, tmux, guard = await remote(env)
+    caller, question = await asking(env)
+    msg = guarded(caller, question["question_id"])
+    await pending_bound(env, ctl, question, msg)
+    ctl.hosts.peers.pop(PEER)
+    # The answer is committed, and its copy onto the binding is still owed.
+    env.notify.question_guard = None
+    try:
+        assert (await qg.card_answer(env.notify, question, "approve"))["type"] == "notification.resolve.ok"
+    finally:
+        env.notify.question_guard = guard
+    unknown = await code(ctl, msg)
+    assert unknown.code == "unsupported_host" and str(unknown) == f"{PEER} is not a configured peer for v2 spawn"
+    assert (await bound(guard))["decision"] is None and ctl.hosts.contacts == [] and tmux.created == 0
+
+
+def _late_reader(env):
+    """The feature reader passes its deadline for every read, as when a long read holds it."""
+    from store import FeatureReadTimeout
+
+    async def late(*_args, **_kwargs):
+        raise FeatureReadTimeout("feature read passed its 5.0 s deadline")
+    env.monkeypatch.setattr(env.store, "read_feature", late)
+
+
+@pytest.mark.asyncio
+async def test_an_admitted_routed_start_replays_while_the_reader_is_late(guarded_env):
+    env = guarded_env
+    ctl, _sessions, tmux, _guard = await remote(env)
+    await enforce(ctl)
+    caller = await seat(env.store, "operator-chat", role=None, visibility="visible")
+    msg = agent(caller, name="routed", key="routed-key", host=PEER, routing={"version": 1, "complexity": "medium"})
+    msg.pop("command")
+    first = await ctl.spawn(dict(msg), HOST)
+    assert first["type"] == "spawn.ok" and tmux.created == 1
+    _late_reader(env)
+    replay = await ctl.spawn(dict(msg), HOST)
+    assert replay["type"] == "spawn.ok" and replay["stream_id"] == first["stream_id"] and tmux.created == 1
+
+
+@pytest.mark.asyncio
+async def test_an_admitted_handoff_replays_while_the_reader_is_late(guarded_env):
+    env = guarded_env
+    ctl, _sessions, tmux, _guard = await remote(env)
+    predecessor = await seat(env.store, "predecessor", role=None, visibility="visible")
+    msg = agent(predecessor, parent=False, name="successor", key="handoff-key", host=PEER, handoff=True,
+                handoff_from_stream_id=predecessor[0])
+    first = await ctl.spawn(dict(msg), HOST)
+    assert first["type"] == "spawn.ok" and tmux.created == 1
+    _late_reader(env)
+    replay = await ctl.spawn(dict(msg), HOST)
+    assert replay["type"] == "spawn.ok" and replay["stream_id"] == first["stream_id"] and tmux.created == 1
+
+
+@pytest.mark.asyncio
+async def test_a_guarded_pending_retry_while_the_reader_is_late_answers_as_today(guarded_env):
+    env = guarded_env
+    ctl, _sessions, tmux, _guard = await remote(env)
+    caller, question = await asking(env)
+    msg = guarded(caller, question["question_id"])
+    await pending_bound(env, ctl, question, msg)
+    _late_reader(env)
+    assert (await code(ctl, msg)).code == "question_pending" and tmux.created == 0
+
+
+@pytest.mark.asyncio
+async def test_a_binding_under_the_requests_own_key_is_left_to_the_full_path(guarded_env):
+    env = guarded_env
+    ctl, _sessions, tmux, guard = await remote(env)
+    caller, question = await asking(env)
+    msg = guarded(caller, question["question_id"])
+    await pending_bound(env, ctl, question, msg)
+    template = await guard.prepare_binding(msg, actor=caller[0], generation=caller[1])
+    key = g.SPAWN_PREFIX + "guarded-key"
+    assert (await guard.bind_refusal(template, routed=False)).code == "question_guard_conflict"
+    assert await guard.bind_refusal(template, routed=False, key=key) is None

@@ -910,7 +910,7 @@ class WindowSchedule:
             # (spec_pentacle__question_guard_before_reachability_probe_2026_12).
             known = getattr(self.spawnctl, "require_known_host", None)
             if known is not None:
-                known(admission_msg["host"], self.local_host, "schedule.insert")
+                known(str(admission_msg["host"]).strip(), self.local_host, "schedule.insert")
             refusal = await self.question_guard.bind_refusal(guard_template)
             if refusal is not None:
                 # An identical insert may have bound the question meanwhile.
