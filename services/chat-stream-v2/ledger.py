@@ -2391,7 +2391,7 @@ class NudgeJob:
             card_state = states.get((sid, NUDGE_KIND_CARD))
             if self._needs_card(row, now=now) and self._status_engaged(row, card_state, now=now):
                 if not self._within_cooldown(row, NUDGE_KIND_CARD, card_state, now=now):
-                    # A status update or reminder starts its own two-turn grace.
+                    # A status update, reminder, or quiet stretch restarts the two-turn grace.
                     # The session-lifetime check above still governs title nudges.
                     card_updated = _nudge_epoch(self._card_basis(row))
                     if card_updated is not None and card_updated.is_integer():
@@ -2399,8 +2399,10 @@ class NudgeJob:
                         # inside that second cannot prove which side they land on.
                         card_updated = math.nextafter(card_updated + 1, -math.inf)
                     last_nudge = _finite_epoch(card_state.get("last_nudged_at")) if card_state else None
-                    after = max((stamp for stamp in (card_updated, last_nudge) if stamp is not None), default=None)
-                    if after is None or await self._passes_user_turn_grace(row, after=after):
+                    after = max(stamp for stamp in (
+                        card_updated, last_nudge, now - self.config.engaged_window_s,
+                    ) if stamp is not None)
+                    if await self._passes_user_turn_grace(row, after=after):
                         due.append(NUDGE_KIND_CARD)
             if due:
                 candidates.append((sid, tuple(due), row))

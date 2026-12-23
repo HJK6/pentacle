@@ -215,6 +215,7 @@ def test_claude_nudges_wait_until_second_user_event() -> None:
 
             await h.open("second", user_event_count=2)
             await h.qualify("second")
+            await h.qualify("second")
             second = await h.job.run_pass()
             return first.sent, second.sent, list(h.tmux.pasted)
         finally:
@@ -475,6 +476,7 @@ def test_combined_nudge_atomicity_partial_cooldown_and_cap() -> None:
             h = Harness(store)
             await h.open("both")
             await h.qualify("both")
+            await h.qualify("both")
             result = await h.job.run_pass()
             states = await store.nudge_states()
             return result.sent, list(h.tmux.pasted), states
@@ -492,6 +494,7 @@ def test_combined_nudge_atomicity_partial_cooldown_and_cap() -> None:
             h = Harness(store)
             await h.open("partial")
             await h.qualify("partial")
+            await h.qualify("partial")
             await store.record_nudge("hosta:partial", "title", time.time(), "")
             await h.job.run_pass()
             return list(h.tmux.pasted)
@@ -506,6 +509,7 @@ def test_combined_nudge_atomicity_partial_cooldown_and_cap() -> None:
             h = Harness(store, NudgeConfig(max_per_pass=1))
             await h.open("a")
             await h.open("b", status_card=_card(time.time() - 60))
+            await h.qualify("a")
             await h.qualify("a")
             await h.qualify("b")
             result = await h.job.run_pass()
@@ -540,6 +544,7 @@ def test_combined_send_failure_stamps_both_kinds() -> None:
             h = Harness(store)
             await h.open("fail")
             await h.qualify("fail")
+            await h.qualify("fail")
 
             async def _fail(_msg: dict) -> None:
                 raise RuntimeError("forced tell failure")
@@ -560,6 +565,7 @@ def test_generation_reuse_clears_state_and_successor_needs_activity() -> None:
         try:
             h = Harness(store)
             await h.open("reuse", session_generation="old")
+            await h.qualify("reuse")
             await h.qualify("reuse")
             assert (await h.job.run_pass()).sent == 1
             assert set(await store.nudge_states()) == {
@@ -698,6 +704,38 @@ def test_quiet_chat_needs_two_operator_turns_after_latest_card_boundary(provider
             await h.qualify(name)
             second = await h.job.run_pass()
             assert second.sent == 1 and h.tmux.pasted == [NUDGE_CARD_TEXT]
+        finally:
+            store.stop()
+    _run(_go())
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_quiet_chat_needs_two_turns_in_current_engagement_window(provider):
+    async def _go():
+        store = _new_store()
+        try:
+            old_card = time.time() - 7 * 86400 - 60
+            h = Harness(store)
+            name = "quiet-week"
+            sid = f"{HOST}:{name}"
+            await h.open(name, provider=provider, title="Quiet chat", user_event_count=0,
+                         created_at=_iso(old_card - 60), status_card=_card(old_card))
+            # Both turns followed the old card while it was fresh, before a quiet week.
+            for index in range(2):
+                stamp = old_card + 10 + index
+                await store.append_session_event(sid, {
+                    "stream_id": sid, "provider": provider, "kind": "USER",
+                    "text": f"old question {index}",
+                    "timestamp": datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+                    "raw": {"jsonl_record_uuid": f"pre-quiet-{index}"},
+                }, identity=f"pre-quiet-{index}", limit=500)
+            await h.observe()
+            assert (await h.job.run_pass()).sent == 0 and h.tmux.pasted == []
+            await h.qualify(name)
+            assert (await h.job.run_pass()).sent == 0 and h.tmux.pasted == []
+            await h.qualify(name)
+            assert (await h.job.run_pass()).sent == 1
+            assert h.tmux.pasted == [NUDGE_CARD_TEXT]
         finally:
             store.stop()
     _run(_go())
