@@ -57,7 +57,8 @@ else `user@host`). It then asks the serving daemon, with the daemon user's
 local-admin file proof over loopback
 (`agent-orch restart-windows --record-override`), to raise one
 `restart_overrode_windows` error fact under the daemon's own principal, and
-records that result as `override_fact`. If the record or the fact fails, the
+records that result as `override_fact`. While a daemon that has just started has
+no alert store yet, the run asks again for up to a minute. If the record or the fact fails, the
 restart is never repeated: an otherwise clean release exits 7, and any other
 outcome (refusal, rollback, failure, interrupt, probe failure) keeps its own
 code with the missing evidence reported beside it. A restored prior may lack
@@ -97,8 +98,9 @@ the release record. PASS and PARTIAL for an offline optional host (which catches
 up from the pin when it returns) keep exit 0. A quota-limited canary skips the
 zero-gaps proof, so that PARTIAL counts as a failure. The pin step refuses before
 moving the pin while an online peer reports recovery gaps, because such a peer
-cannot self-update and would have its pushes refused. A failed pin leaves the daemon serving,
-exits 8 and may leave the pin staged; inspect it before any retry. A release whose
+cannot self-update and would have its pushes refused. While the new daemon still
+holds the database, the step waits and tries again for up to three minutes. A
+failed pin leaves the daemon serving, exits 8 and may leave the pin staged; inspect it before any retry. A release whose
 probe failed (exit 6) does not move the pin.
 
 The no-PID put-back rolls the pin back one release when the pin is at the commit

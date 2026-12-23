@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,10 @@ from store import (
 
 PREVIOUS = "a" * 40
 TARGET = "b" * 40
+
+
+async def _all_ready(store, participants, *args, **kwargs):
+    return {row["host"]: {"ready": True, "required": True} for row in participants}
 
 
 def test_stage_records_previous_before_target_and_reads_back() -> None:
@@ -304,3 +310,83 @@ def test_online_required_satellite_with_recovery_gaps_refuses_before_stage(tmp_p
         with pytest.raises(ValueError, match='workstation reports recovery gaps'):
             await event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / 'gate.json')
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_pin_waits_for_a_database_the_new_daemon_still_holds(tmp_path, monkeypatch, capsys, rollback):
+    """The lock is held at the opening and again at the write; each step is repeated and the pin moves once."""
+    db = str(tmp_path / "sessions.db")
+    monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", () if rollback else ("workstation",))
+    monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda path, sha: {"sha": sha})
+    monkeypatch.setattr(event_push_pin, "_observe", _all_ready)
+    monkeypatch.setattr(event_push_pin.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="{}", stderr="", returncode=0))
+    monkeypatch.setattr(event_push_pin, "_smoke_quota_note", lambda smoke: [])
+
+    async def seed():
+        store = Store(db)
+        store.start()
+        try:
+            await store.put(EVENT_PUSH_TARGET_SHA_KEY, PREVIOUS)
+            await store.put(EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY, "" if rollback else "c" * 40)
+            await store.put("event_push.runtime.workstation", json.dumps(prior_runtime(PREVIOUS)))
+        finally:
+            store.stop()
+    asyncio.run(seed())
+
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **{"timeout": 0.05, **k}))
+    holder = connect(db, isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    waits = []
+
+    async def released(_seconds):
+        waits.append(holder.in_transaction)
+        if holder.in_transaction:
+            holder.execute("COMMIT")
+    monkeypatch.setattr(event_push_pin.asyncio, "sleep", released)
+    step = "rollback_event_push_target_sha" if rollback else "stage_event_push_target_sha"
+    write = getattr(Store, step)
+
+    async def held_again(self, *args):
+        if len(waits) == 1:
+            holder.execute("BEGIN IMMEDIATE")
+        return await write(self, *args)
+    monkeypatch.setattr(Store, step, held_again)
+    try:
+        result = asyncio.run(event_push_pin._run(
+            db, stage=None if rollback else TARGET, rollback=rollback, gate_evidence=tmp_path / "gate.json"))
+    finally:
+        holder.close()
+    assert waits == [True, True]
+    assert capsys.readouterr().err.count("store busy") == 2
+    if rollback:
+        assert result == {"action": "rollback", "target_sha": None, "readback": ""}
+    else:
+        assert (result["status"], result["readback"], result["previous"]) == ("PASS", TARGET, PREVIOUS)
+
+
+def test_pin_gives_up_on_a_database_that_stays_locked_and_changes_nothing(tmp_path, monkeypatch):
+    db = str(tmp_path / "sessions.db")
+    monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", ("workstation",))
+    monkeypatch.setattr(event_push_pin, "STORE_BUSY_DEADLINE_SECONDS", 0)
+    store = Store(db)
+    store.start()
+    store.stop()
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **{"timeout": 0.05, **k}))
+    holder = connect(db, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            asyncio.run(event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / "gate.json"))
+    finally:
+        holder.close()
+    assert connect(db).execute("SELECT count(*) FROM kv WHERE k GLOB 'event_push.target_sha*'").fetchone() == (0,)
+
+
+def test_only_a_busy_database_is_tried_again():
+    async def broken():
+        raise sqlite3.OperationalError("no such table: kv")
+
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        asyncio.run(event_push_pin._when_free(broken, float("inf")))

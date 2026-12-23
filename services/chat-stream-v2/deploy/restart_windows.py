@@ -15,6 +15,7 @@ import tempfile
 READ_SECONDS = 15
 SERVICES = Path(__file__).resolve().parents[2]
 UNSUPPORTED = 4
+BUSY = 75
 
 
 def agent_orch():
@@ -117,6 +118,8 @@ def fact(target, preflight, reason):
     if done.returncode:
         detail = (done.stdout.strip().splitlines() or [""])[-1][-300:]
         print(f"restart windows: override fact exit {done.returncode}: {detail}", file=sys.stderr)
+        if "restart_override_sink_unavailable" in detail:
+            return BUSY  # nothing was recorded, and the fact is one per release: safe to ask again
     return done.returncode
 
 

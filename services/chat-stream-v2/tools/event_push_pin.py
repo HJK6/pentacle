@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -36,6 +37,9 @@ OPTIONAL_SATELLITE_HOSTS = tuple(machine.name for machine in load_machines() if 
 SATELLITE_READBACK_INTERVAL_SECONDS = 2
 SATELLITE_READBACK_DEADLINE_SECONDS = 420
 SATELLITE_ONLINE_SECONDS = 60
+# A daemon that has just started can hold the database's write lock well beyond SQLite's own 5 s wait.
+STORE_BUSY_RETRY_SECONDS = 2
+STORE_BUSY_DEADLINE_SECONDS = 180
 
 
 class DeployError(RuntimeError):
@@ -286,6 +290,25 @@ async def _observe(store, participants, target, since, deadline, *, useful):
         await asyncio.sleep(min(SATELLITE_READBACK_INTERVAL_SECONDS, remaining))
 
 
+def _store_busy(exc: BaseException) -> bool:
+    """Another process holds the database, or the store is still opening behind it."""
+    return isinstance(exc, TimeoutError) or (
+        isinstance(exc, sqlite3.OperationalError)
+        and (getattr(exc, "sqlite_errorcode", None) or 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+
+
+async def _when_free(step, deadline: float):
+    """Repeat one store step while the database is busy. Only for steps that are safe to repeat."""
+    while True:
+        try:
+            return await step()
+        except (TimeoutError, sqlite3.OperationalError) as exc:
+            if not _store_busy(exc) or asyncio.get_running_loop().time() >= deadline:
+                raise
+            print(f"store busy ({exc}); trying again in {STORE_BUSY_RETRY_SECONDS} s", file=sys.stderr)
+            await asyncio.sleep(STORE_BUSY_RETRY_SECONDS)
+
+
 async def _run(
     db: str, *, stage: str | None, rollback: bool, gate_evidence: Path | None = None,
     url: str = 'ws://127.0.0.1:7791', accounts: list[str] | None = None, settings_dir: Path | None = None,
@@ -295,8 +318,9 @@ async def _run(
     profile_directory = tempfile.TemporaryDirectory(prefix="pentacle-satellite-test-profile-")
     profile_path = Path(profile_directory.name) / "test-profile.json"
     store = Store(db)
-    store.start()
+    busy_deadline = asyncio.get_running_loop().time() + STORE_BUSY_DEADLINE_SECONDS
     try:
+        await _when_free(lambda: asyncio.to_thread(store.start), busy_deadline)
         target = await store.get('event_push.target_sha.previous') if rollback else stage
         if target:
             gate = _require_gate_evidence(gate_evidence, target)
@@ -315,13 +339,14 @@ async def _run(
             raise ValueError('a nonempty exact target is required')
         since = time.time()
         if rollback:
-            restored = await store.rollback_event_push_target_sha()
+            restored = await _when_free(store.rollback_event_push_target_sha, busy_deadline)
             if not target:
                 return {'action': 'rollback', 'target_sha': restored,
                         'readback': await store.get('event_push.target_sha')}
             previous = None
         else:
-            previous = await store.stage_event_push_target_sha(target)
+            # A repeated stage keeps the captured previous pin.
+            previous = await _when_free(lambda: store.stage_event_push_target_sha(target), busy_deadline)
         deadline = asyncio.get_running_loop().time() + SATELLITE_READBACK_DEADLINE_SECONDS
         booted = await _observe(store, participants, target, since, deadline, useful=False)
         quota = []

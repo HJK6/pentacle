@@ -452,7 +452,15 @@ os.replace(f.name, path)
   if [[ "$WINDOWS_OUTCOME" == overridden && -n "$STOP_TIME" ]]; then
     local missing=() fact_status=recorded
     [[ -n "$record_ok" ]] || missing+=("release record not written")
-    if ! "$PY" "$SCRIPT_DIR/restart_windows.py" fact "$TARGET" "$PREFLIGHT" "$OVERRIDE_WINDOWS"; then
+    local attempt fact_rc
+    for attempt in {1..12}; do
+      "$PY" "$SCRIPT_DIR/restart_windows.py" fact "$TARGET" "$PREFLIGHT" "$OVERRIDE_WINDOWS"; fact_rc=$?
+      # Right after the start the daemon answers before its alert store is ready.
+      (( fact_rc == 75 && attempt < 12 )) || break
+      say "restart windows: alert store not ready; retry $attempt of 11 in 5 s"
+      sleep 5
+    done
+    if (( fact_rc )); then
       fact_status=failed missing+=("restart_overrode_windows fact not recorded by the serving daemon")
     fi
     (( code == 0 && ${#missing} )) && code=7
