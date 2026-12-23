@@ -48,8 +48,7 @@ function statusHistory(model, decisionsOnly) {
   }));
   for (const row of model.eventHistory || []) {
     if (row.kind !== 'event' || row.sourceMissing || (decisionsOnly && !approvedDesign(row))) continue;
-    const label = historyLabel(row);
-    if (!label) continue;
+    const label = historyLabel(row) || 'Activity';
     const question = row.subjectKind === 'question' && model.questions?.find(q => q.id === row.subjectId);
     rows.push({
       row, key: 'timeline:' + JSON.stringify(row.identity), when: row.happenedAt,

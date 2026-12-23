@@ -35,7 +35,8 @@ const catalog = { schema: 'design-catalog.v1', projects: [
 const model = {
   mark: 'M2 10c2.5-6 4.5-6 6 0s3.5 6 6 0', hue: 'violet', waiting: true, questions: [{ id: 'pending', title: 'Which phone should I test first?' }],
   summary: { current, freshness: { last_visible_save_at: stamp, operator_messages_since_save: 0 }, events: [progress, decision, oldDecision], decisions: [decision, oldDecision], moreEvents: true, moreDecisions: true },
-  eventHistory: [...approvals, ...reviewRows, { kind: 'event', identity: ['question', '', 'pending'], subjectKind: 'question', subjectId: 'pending', happenedAt: stamp, text: 'Which phone should I test first?' }],
+  eventHistory: [...approvals, ...reviewRows, { kind: 'event', identity: ['question', '', 'pending'], subjectKind: 'question', subjectId: 'pending', happenedAt: stamp, text: 'Which phone should I test first?' },
+    { kind: 'event', identity: ['thread_event', '', 'blank'], subjectKind: 'thread_event', happenedAt: stamp, text: '' }],
   designs: acceptedDesigns([...approvals, ...reviewRows], catalog), hasOlder: true, timelineStarted: true,
 };
 function fixture(t) {
@@ -58,6 +59,7 @@ test('status ring, objective, progress, exact question, criteria and freshness r
   assert.deepEqual(questions, ['pending']);
   assert.equal(root.querySelectorAll('.thread-status-check.met').length, 1);
   assert.equal(root.querySelectorAll('.thread-status-event.question-event').length, 1);
+  assert.match(root.querySelector('[data-summary-row*=blank]').textContent, /Activity/);
   assert.match(root.lastElementChild.textContent, /0 messages since save/);
   assert.doesNotMatch(root.textContent, /Recent decisions|Accepted design/);
 });
