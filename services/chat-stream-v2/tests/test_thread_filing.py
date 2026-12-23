@@ -283,7 +283,7 @@ def test_direct_defaults_are_bound_at_filing_and_then_immutable(tmp_path):
     run(tmp_path, body)
 
 
-def test_shared_final_unions_corrected_tags_and_audit_counts_expired_waits(tmp_path):
+def test_undeclared_final_never_unions_corrected_tags_and_audit_counts_expired_waits(tmp_path):
     async def body(h):
         from datetime import datetime
         import thread_filing
@@ -317,12 +317,10 @@ def test_shared_final_unions_corrected_tags_and_audit_counts_expired_waits(tmp_p
         final_id = await h.store.submit(final)
         await filing.tick(now=datetime.fromisoformat("2026-01-03T06:00:00Z"))
         rows = (await ledger.request("timeline", {"stream": ROOT, "kind": "direct_reply"}, OPERATOR))["entries"]
-        assert [row["subject_id"] for row in rows] == [str(final_id)]
-        tags = (await ledger.request("tags", {"subject": "direct_reply:" + str(final_id)}, OPERATOR))["episodes"]
-        assert {row["target_id"] for row in tags} == {"epic_example", "epic_sibling"}
+        assert rows == []
         audit = (await ledger.request("audit", {}, OPERATOR))["categories"]
         assert audit["none"]["by_kind"] == {"direct_message": 2}
-        assert {row["subject_id"] for row in audit["no_reply"]["examples"]} == {"old-session", "unproved"}
+        assert {row["subject_id"] for row in audit["no_reply"]["examples"]} == {"first", "second", "old-session", "unproved"}
         assert audit["unknown_target"]["total"] == audit["missing_source"]["total"] == 0
     run(tmp_path, body)
 
@@ -1091,3 +1089,76 @@ def test_question_store_unavailable_retries_without_dropping_waiters(tmp_path, m
         assert opens and all(str(path).endswith("?mode=ro") and flags["timeout"] == 0 and flags["uri"]
                              for path, flags in opens)
     run_with_questions(tmp_path, body)
+
+
+@pytest.mark.parametrize("shape", ["exact", "different", "absent", "ambiguous"])
+def test_queued_native_send_needs_a_matching_user_before_filing(tmp_path, shape):
+    import thread_filing
+    from types import SimpleNamespace
+    from test_send_transcript_proof import SilentTmux, _new_comms, bare_ingest, QueueMap, HOST, NAME, STREAM
+    from test_thread_direct import native_event
+    import asyncio
+    import thread_tags as tags
+
+    async def body():
+        tmux = SilentTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        comms.ingest, comms.queue_map = bare_ingest(sessions), QueueMap()
+        tmux.on_paste = lambda text: comms.queue_map.add(STREAM, text)
+        request = "queued-native"
+        harness = SimpleNamespace(store=store)
+
+        def resolve(conn):
+            rows = tags.receipt_rows(conn, request, STREAM)
+            return thread_filing._proven_input(conn, rows, STREAM, tags.archived_event_table(conn))
+
+        try:
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
+            result = await comms.send(dict(stream_id=STREAM, message="Open the discussion", request_id=request,
+                                           _auth_context=dict(operator_authenticated=True, operator_principal="operator:fixture")))
+            assert result.get("provider_queued"), result
+            receipt = await store.read_history(lambda c: tags.receipt_rows(c, request, STREAM).fetchall()[-1])
+            assert tags.direct_receipt(receipt) and receipt["reason"] == "provider_queued"
+            assert json.loads(receipt["meta_json"])["_input_proof"].get("proof_event_id") is None
+            assert await store.read_history(resolve) is None
+            await native_event(harness, STREAM, "Prior final", "assistant", "before-input")
+            assert await store.read_history(resolve) is None
+            from claude_jsonl_norm import normalize_claude_jsonl_record
+            event, = normalize_claude_jsonl_record({
+                "type": "attachment", "timestamp": tags.timestamp(), "uuid": "input",
+                "sessionId": "native-" + NAME,
+                "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                               "prompt": tmux.pastes[0]}}, host=HOST, session_name=NAME)
+            event = await store.stamp_event_with_send_receipt(dict(event, stream_id=STREAM))
+            assert (event["request_id"], event["receipt_id"]) == (request, receipt["receipt_id"])
+            if shape == "absent":
+                event.pop("request_id")
+                event.pop("receipt_id")
+            if shape == "different":
+                event["receipt_id"] = "not-this-receipt"
+            await store.append_session_event(STREAM, event, identity="input", limit=50)
+            if shape == "ambiguous":
+                await store.append_session_event(STREAM, dict(event, timestamp=tags.timestamp(), raw={
+                    **event["raw"], "uuid": "second"}), identity="second", limit=50)
+            if shape != "exact":
+                assert await store.read_history(resolve) is None
+                return
+            from store import physical_send_user_occurrence
+            proof = json.loads(receipt["meta_json"])["_input_proof"]
+            pair = (request, receipt["receipt_id"])
+            scope = (proof["proof_session_created_at"], proof["proof_generation"])
+            for wire, lifecycle, enabled in [(tmux.pastes[0], scope, False),
+                                             ("different wire", scope, True),
+                                             (tmux.pastes[0], (scope[0], "other"), True)]:
+                assert await store.read_history(lambda c: physical_send_user_occurrence(
+                    c, STREAM, pair, wire, scope=lifecycle, allow_queued=enabled)) is None
+            event = await store.read_history(resolve)
+            assert event is not None and event["identity"] == "input"
+            await native_event(harness, STREAM, "Correct final", "assistant", "after-input")
+            final = await store.read_history(lambda conn: thread_filing.first_native_final(
+                conn, resolve(conn), tags.archived_event_table(conn)))
+            assert final["identity"] == "after-input"
+        finally:
+            store.stop()
+
+    asyncio.run(body())

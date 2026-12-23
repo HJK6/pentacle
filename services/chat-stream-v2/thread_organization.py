@@ -4,7 +4,7 @@ import json
 import sqlite3
 
 from _shared.lane_hues import resolve_hue
-from store_routing import _member_finalized_conn
+from store_routing import DIRECT_PENDING, pending_input
 import thread_lifecycle as lifecycle
 import thread_home
 import thread_registry as registry
@@ -37,6 +37,8 @@ def unanswered(conn, stream, actor):
           AND answered_by_event_id IS NULL
           AND (error_code IS NULL OR error_code NOT IN ('not_delivered','failed_after_delivery'))
     """)}
+    from thread_native import unfiled
+    result.update(unfiled(conn))
     # Acknowledgement is not a final. Keep the original audience predicates
     # on tagged assistant inputs and registered native Chat receipts.
     result.update(row[0] for row in conn.execute(f"""
@@ -44,13 +46,10 @@ def unanswered(conn, stream, actor):
         JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
         WHERE t.target_kind='thread' AND t.retired_at IS NULL
           AND {VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}
-          AND ((e.subject_kind='operator_message' AND e.subject_stream=? AND NOT EXISTS (
-            SELECT 1 FROM v2_assistant_composite_publications p
-            WHERE p.stream_id=e.subject_stream AND p.reply_to_message_id=e.subject_id
-              AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final')))
+          AND ((e.subject_kind='operator_message' AND e.subject_stream=? AND {pending_input("e.subject_stream", "e.subject_id")})
           OR (e.subject_kind='direct_message' AND EXISTS (
             SELECT 1 FROM v2_thread_filing_state f WHERE f.source='reply'
-              AND f.subject_stream=e.subject_stream AND f.subject_id=e.subject_id AND f.reply_state IN ('waiting','no_reply'))))
+              AND f.subject_stream=e.subject_stream AND f.subject_id=e.subject_id AND {DIRECT_PENDING})))
     """, (actor, stream)))
     return result
 
@@ -551,6 +550,7 @@ def review(conn, ledger, actor):
     from thread_direct import audience, _show
     stream, questions_path = ledger.composite_stream, ledger.questions_path
     titles, settled, overdue = {}, [], []
+    pending = unanswered(conn, stream, actor)
     now = ledger.composite.owed.stamp()
     promises = {}
     for row in conn.execute("""SELECT owed_id,source_ids,due_at FROM v2_assistant_owed
@@ -585,7 +585,14 @@ def review(conn, ledger, actor):
         overdue.extend(dict(thread_id=identity, owed_id=key, due_at=date) for key, date in due)
         if private and (private["pending"] or any(q["state"] == "open" for q in private["questions"])):
             continue
-        if ((inputs or private) and not outstanding and all(_member_finalized_conn(conn, stream, key) for key in inputs)
+        has_work = inputs or private or conn.execute(f"""SELECT 1 FROM v2_thread_tags t
+            JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
+            WHERE t.target_kind='thread' AND t.target_id IN (SELECT value FROM json_each(?))
+            AND t.retired_at IS NULL AND {VISIBLE_SOURCE} AND {thread_home.VISIBLE_SUBJECT}
+            AND (e.subject_kind='direct_message' OR
+                (e.subject_kind='operator_message' AND e.subject_stream GLOB 'thread:*')) LIMIT 1""",
+            (json.dumps(sources), actor)).fetchone()
+        if (has_work and not outstanding and pending.isdisjoint(sources)
                 and not waiting(conn, identity, questions_path)):
             item = {"thread_id": identity, "answered": inputs}
             if private:

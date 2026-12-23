@@ -149,13 +149,16 @@ def check_pending(conn, stream, thread_id, *, preserve_owed=False):
         raise ValueError("thread_commitment_pending")
 
 
-def check_close(conn, thread_id, questions_path, report_error):
+def check_close(conn, thread_id, questions_path, report_error, *, return_delegations=False):
     """Additional work that follows the thread through reassignment and deferral."""
-    from thread_record import pending_rows
     from thread_registry import thread_source_ids
 
     sources = thread_source_ids(conn, thread_id)
-    if pending_rows(conn, sources, 0, 1):
+    from thread_organization import unanswered
+    stream = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (thread_id,)).fetchone()
+    # Unmanaged finish returns the composite duty to the desk. Saved and native
+    # inputs have no such return path and still guard closure.
+    if stream and unanswered(conn, None if return_delegations else stream[0], None).intersection(sources):
         raise ValueError("thread_pending_reply")
     if questions_path:
         with tags.open_questions(questions_path) as db:

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import json
 
 from retention import history_query
+from store_routing import SAVED_PENDING as OUTSTANDING
 import thread_composite as composite
 import thread_direct
 import thread_home
@@ -19,10 +20,6 @@ READS = frozenset({STATUS, PENDING})
 PROTOCOL = "composite_v2"
 ENVELOPE = {"type", "request_id", "_auth_context", "msg_id", "_client_websocket", "client", "thread_id"}
 SAFE_INTEGER = 2**53 - 1
-# Routing ends at the thread. Only a correlated answer or an explicit drop ends the work.
-OUTSTANDING = """route_id GLOB 'thread-route-*'
-    AND CASE WHEN json_valid(route_json) THEN json_extract(route_json,'$.admission_mode') END='thread_v2'
-    AND answered_by_event_id IS NULL AND error_code IS NOT 'dropped'"""
 
 
 def initialize(conn):

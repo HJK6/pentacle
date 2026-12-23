@@ -31,7 +31,7 @@ def test_rebuild_keeps_tags_and_filing_state(tmp_path):
     run(tmp_path, body)
 
 
-def test_dispatch_and_pending_notice_are_independent(tmp_path):
+def test_answer_cancels_only_the_covered_pending_notice(tmp_path):
     async def body(h):
         from store_routing import _insert_outbound_notice_conn
         from thread_ledger import rollback_wait
@@ -49,12 +49,15 @@ def test_dispatch_and_pending_notice_are_independent(tmp_path):
                 _insert_outbound_notice_conn(conn, notice_id="dispatch_no_reply:" + dispatch,
                     kind="dispatch_no_reply", dedupe_key=dispatch, recipient_stream_id=ROOT,
                     tell_id="notice", body="No reply.\nFinal: agent-orch assistant publish" + TAG_ARGUMENT)
+                _insert_outbound_notice_conn(conn, notice_id="dispatch_no_reply:unrelated",
+                    kind="dispatch_no_reply", dedupe_key="unrelated", recipient_stream_id=ROOT,
+                    tell_id="other-notice", body="No reply.\nFinal: agent-orch assistant publish" + TAG_ARGUMENT)
         await h.store.submit(create)
         assert await h.store.submit(pending) == {
-            "dispatches": [dispatch], "notices": ["dispatch_no_reply:" + dispatch]}
+            "dispatches": [dispatch], "notices": sorted(["dispatch_no_reply:" + dispatch, "dispatch_no_reply:unrelated"])}
         await h.composite.publish(reply(h, route, tags=["none"], none_reason="No target in this fixture"), actor_stream_id=ROOT)
         assert await h.store.submit(pending) == {
-            "dispatches": [], "notices": ["dispatch_no_reply:" + dispatch]}
+            "dispatches": [], "notices": ["dispatch_no_reply:unrelated"]}
         def deliver(conn):
             with conn:
                 conn.execute("UPDATE v2_outbound_notices SET delivered_at=created_at WHERE kind='dispatch_no_reply'")

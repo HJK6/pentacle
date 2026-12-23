@@ -22,10 +22,12 @@ class Provider:
         self.stamp_send_echo = False
     async def capture(self, name):
         return 'OpenAI Codex\n─────────\n› \n  gpt-6-astra high'
-    async def paste(self, name, text):
+    async def paste(self, name, text, *, before_body=None):
         if self.pause_before:
             self.entered.set()
             await self.release.wait()
+        if before_body is not None:
+            await before_body()
         self.pastes.append(text)
         await self.user(text)
         if self.pause_after:

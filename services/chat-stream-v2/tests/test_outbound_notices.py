@@ -348,7 +348,9 @@ class _CodexNoticeTmux:
     async def capture(self, name: str) -> str:
         return self.screen
 
-    async def paste(self, name: str, text: str) -> None:
+    async def paste(self, name: str, text: str, *, before_body=None) -> None:
+        if before_body is not None:
+            await before_body()
         self.pastes.append(text)
         self.screen = (
             "OpenAI Codex\n─────────\n"
