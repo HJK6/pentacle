@@ -1376,18 +1376,18 @@ def _retained_send_events(conn, anchor):
     return hot if hot is not None else archived
 
 
-def _insert_provider_queued_send_receipt(conn, latest):
+def _insert_observed_send_landing(conn, latest, *, reason):
     return _insert_send_receipt_row(
         conn, to_stream_id=latest["to_stream_id"], request_id=latest["request_id"], receipt_id=latest["receipt_id"],
         state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
         display_text=latest["display_text"], content_kind=latest["content_kind"],
         attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
-        reason="provider_queued", attempts=latest["attempts"], created_at=iso_now(),
+        reason=reason, attempts=latest["attempts"], created_at=iso_now(),
         from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
         actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
 
 
-def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False):
+def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False, direct_dispatch_id=None):
     """A provider occurrence can settle exactly one physical send's proof window."""
     from receipt_proof import epoch
     from tell_proof import send_user_occurrence
@@ -1397,7 +1397,7 @@ def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False):
     occurrence = send_user_occurrence(
         conn, delivery, epoch(claim["created_at"]), claim["display_text"],
         lambda event: _send_event_matches_source(conn, target, event, source),
-        queued=queued,
+        queued=queued, direct_dispatch_id=direct_dispatch_id,
     )
     if occurrence is None:
         return None
@@ -9521,7 +9521,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     or len({r["receipt_id"] for r in rows}) != 1
                     or _send_attempt_lifecycle(conn, rows) != _history_lifecycle_conn(conn, target, None)):
                 return None
-            inserted = _insert_provider_queued_send_receipt(conn, latest)
+            inserted = _insert_observed_send_landing(conn, latest, reason="provider_queued")
             row = history_query(conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
                                (inserted["receipt_rowid"],)).fetchone()
             return _project_send_receipt_row(conn, row)
@@ -10145,7 +10145,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     else:
                         eligible = stamped
                     if (eligible and _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)):
-                        _insert_provider_queued_send_receipt(conn, latest)
+                        _insert_observed_send_landing(conn, latest, reason="provider_queued")
                         continue
                 occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
                 if occurrence is not None:

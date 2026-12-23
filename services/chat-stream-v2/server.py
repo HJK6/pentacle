@@ -2172,6 +2172,9 @@ class Server:
         chat_wake = getattr(self, "chat_commit_wake", None)
         if chat_wake is not None and frame_type == "chat.event":
             chat_wake.wake()
+        commit_observer = getattr(self, "chat_commit_observer", None)
+        if commit_observer is not None and frame_type == "chat.event":
+            commit_observer(frame.get("event") or {})
         if frame_type == 'notification' and str((frame.get('notification') or {}).get('producer') or '').startswith('consent.'):
             await self._publish_consent()
             return

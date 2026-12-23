@@ -1700,6 +1700,60 @@ def _assistant_actor_conn(conn, actor, generation):
     return dict(row)
 
 
+def direct_dispatch_user_proof(conn, route):
+    """Prove consumption of the exact direct operator dispatch in its current seat.
+
+    The dispatch envelope is daemon-owned. Ordinary send/tell proof deliberately
+    excludes these wires; only this route may opt in to the structured USER check.
+    """
+    from store import (_effective_send_receipt_row, _history_lifecycle_conn,
+                       _physical_send_rows, _proved_send_user_conn, _send_attempt_lifecycle)
+    from tell_proof import send_proofs
+
+    if (route["routing_state"] != "resolved" or route["delivery_state"] not in {"committed_pending", "uncertain"}
+            or not str(route["actor_stream_id"] or "").startswith("operator:")):
+        return None
+    payload = json.loads(route["route_json"] or "{}")
+    if payload.get("admission_mode") != "direct_primary" or payload.get("desk_dispatch"):
+        return None
+    dispatch, target, generation = route["dispatch_id"], route["route_target"], route["route_target_generation"]
+    envelope = payload.get("direct_envelope") or {}
+    wire = envelope.get("wire_body")
+    if (not isinstance(wire, str) or not wire or envelope.get("dispatch_id") != dispatch
+            or envelope.get("target_stream_id") != target or envelope.get("target_generation") != generation
+            or envelope.get("origin") != route["stream_id"]):
+        return None
+    try:
+        _assistant_actor_conn(conn, target, generation)
+    except ValueError:
+        return None
+    scope = _history_lifecycle_conn(conn, target, None)
+    if scope[1] != generation:
+        return None
+    deliveries = [data["delivery"] for data, _ in send_proofs(conn, target, wire, scope=scope)]
+    owned = [d for d in deliveries if d["_send_request_id"] == dispatch and d["text"] == wire
+             and d.get("from_stream_id") == route["stream_id"]]
+    if len(owned) != 1:
+        return None
+    delivery = owned[0]
+    receipt_id = delivery["_send_receipt_id"]
+    physical = _physical_send_rows(conn, target, (dispatch, receipt_id))
+    if not physical or _send_attempt_lifecycle(conn, physical) != scope:
+        return None
+    latest = _effective_send_receipt_row(conn, target, dispatch)
+    if (latest is None or latest["receipt_id"] != receipt_id or latest["from_stream_id"] != route["stream_id"]
+            or latest["state"] not in {"accepted", "landed"} or latest["reason"] == "front_desk_held"):
+        return None
+    occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True,
+                                        direct_dispatch_id=dispatch)
+    if occurrence is not None:
+        return occurrence, latest, True
+    occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, direct_dispatch_id=dispatch)
+    if occurrence is not None:
+        return occurrence, latest, False
+    return None
+
+
 def _closed_bound_target_conn(conn, target, generation):
     """Whether `target` is a closed seat still at the bound `generation`.
 
@@ -2800,6 +2854,7 @@ class _RoutingStoreMixin:
         transfer_successor: tuple[str, str] | None = None,
         predispatch_only: bool = False,
         decision_observation: dict[str, Any] | None = None,
+        require_direct_user_proof: bool = False,
     ) -> dict[str, Any] | None:
         """``direct_batch(open_dispatches, enforcing) -> (route_payload, batched_into_dispatch_id)``
         builds a direct route's payload from the target's other open dispatches
@@ -2837,6 +2892,12 @@ class _RoutingStoreMixin:
                         and str(row["route_target_generation"] or "") != expected_route_target_generation):
                     conn.commit()
                     return None
+                direct_proof = None
+                if require_direct_user_proof:
+                    direct_proof = direct_dispatch_user_proof(conn, row)
+                    if direct_proof is None or delivery_state != "landed":
+                        conn.commit()
+                        return None
                 existing = dict(row)
                 stamp = _routing_iso_now()
                 prior_payload = json.loads(row["route_json"] or "{}")
@@ -2858,6 +2919,18 @@ class _RoutingStoreMixin:
                     ]
                     payload, batched_into = direct_batch(members, enforcing)
                 merged_payload = dict(payload) if payload is not None else dict(prior_payload)
+                if direct_proof is not None:
+                    from receipt_proof import PENDING_DELIVERIES
+                    from store import _insert_observed_send_landing
+                    occurrence, latest, queued = direct_proof
+                    # A deadline stays a historical outcome, but the route now
+                    # has durable evidence of actual consumption. Pending
+                    # physical receipts also settle in this transaction.
+                    if latest["state"] == "accepted" and latest["delivery"] in PENDING_DELIVERIES:
+                        _insert_observed_send_landing(conn, latest, reason="provider_queued" if queued else None)
+                    merged_payload["direct_delivery_proof"] = {
+                        "event_id": occurrence.anchor, "receipt_id": latest["receipt_id"],
+                    }
                 origin = prior_payload.get("direct_binding_origin")
                 if binding_guard is not None:
                     if row["routing_state"] == "routing_failed" or row["delivery_state"] == "failed":

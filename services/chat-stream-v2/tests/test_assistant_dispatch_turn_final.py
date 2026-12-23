@@ -368,3 +368,110 @@ def test_later_explicit_final_publish_still_lands_after_projection():
         assert [r["text"] for r in await h.answers()] == [PROSE, "The full answer"]
         assert (await h.activity("operator-input-1"))["response_state"] == "answered"
     run(body)
+
+
+@pytest.mark.parametrize("case", ["exact", "wrong_wire", "wrong_generation", "no_receipt", "duplicate"])
+def test_recovery_of_consumed_queued_direct_dispatch(case):
+    """A late Claude queue attachment settles only its own proven direct input."""
+    import hashlib
+
+    async def body(h):
+        route = await h.route("late-queued", delivery="committed_pending")
+        dispatch_id = route["dispatch_id"]
+        wire = json.loads(route["route_json"])["direct_envelope"]["wire_body"]
+        birth = (await h.store.fetch_open_session_lifecycle(ROOT, pane_pid="4242"))["session_created_at"]
+        proof = dict(
+            to_stream_id=ROOT, from_stream_id=ASSISTANT, sender_kind="unknown", sender_verified=False,
+            proof_generation=h.generation if case != "wrong_generation" else "other",
+            proof_session_created_at=birth, proof_watermark=await h.store.fetch_session_event_watermark(ROOT),
+            proof_watermark_state="reachable", wire_text=wire, wire_length=len(wire),
+            wire_sha256=hashlib.sha256(wire.encode()).hexdigest(),
+        )
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        input_wire = wire if case != "wrong_wire" else wire.replace("Operator question", "Different question")
+        for identity in (["queued-one", "queued-two"] if case == "duplicate" else ["queued-one"]):
+            [event] = normalize_claude_jsonl_record({
+                "type": "attachment", "uuid": identity, "sessionId": SESSION, "timestamp": stamp,
+                "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                               "prompt": '<pasted_content id="4385">\n' + input_wire + '\n</pasted_content id="4385">'},
+            }, host="fixture-root", session_name="visible")
+            await append_ingested_event(h.store, h.broadcast, event, recent_limit=100,
+                                        lifecycle=await h.store.fetch_open_session_lifecycle(ROOT, pane_pid="4242"))
+        # Reproduce the late receipt race: native consumption was committed
+        # while the provider turn ran, before the daemon receives its reply.
+        if case != "no_receipt":
+            await h.store.append_send_receipt(
+                to_stream_id=ROOT, request_id=dispatch_id, receipt_id="late-direct-receipt",
+                state="accepted", delivery="committed_pending_proof", submission_confirmed=False,
+                wire_text=wire, display_text=wire, attachments=[], from_stream_id=ASSISTANT,
+                meta_json=json.dumps({"_input_proof": proof}), reason="submit_unconfirmed", attempts=1,
+            )
+        await h.composite.recover()
+        updated = await h.store.find_assistant_composite_route_by_dispatch(dispatch_id)
+        if case == "exact":
+            assert updated["delivery_state"] == "landed"
+        else:
+            assert updated["delivery_state"] in {"committed_pending", "uncertain"}
+        pending = await h.store.assistant_pending_replies(
+            stream_id=ASSISTANT, dispatch_id=dispatch_id, actor_stream_id=ROOT, actor_generation=h.generation,
+            defer_tag_filing=True,
+        )
+        assert ("late-queued" in pending["dispatches"]) == (case == "exact")
+        if case == "exact":
+            assert (await h.store.find_assistant_composite_route_by_dispatch(dispatch_id))["delivery_state"] == "landed"
+    run(body)
+
+
+def test_committed_direct_user_event_wakes_route_reconciliation():
+    """Only an exact direct route id wakes the scoped reconciliation worker."""
+    import hashlib
+
+    async def body(h):
+        route = await h.route("wake-direct", delivery="committed_pending")
+        dispatch_id = route["dispatch_id"]
+        wire = json.loads(route["route_json"])["direct_envelope"]["wire_body"]
+        birth = (await h.store.fetch_open_session_lifecycle(ROOT, pane_pid="4242"))["session_created_at"]
+        proof = dict(
+            to_stream_id=ROOT, from_stream_id=ASSISTANT, sender_kind="unknown", sender_verified=False,
+            proof_generation=h.generation, proof_session_created_at=birth,
+            proof_watermark=await h.store.fetch_session_event_watermark(ROOT),
+            proof_watermark_state="reachable", wire_text=wire, wire_length=len(wire),
+            wire_sha256=hashlib.sha256(wire.encode()).hexdigest(),
+        )
+        await h.store.append_send_receipt(
+            to_stream_id=ROOT, request_id=dispatch_id, receipt_id="wake-direct-receipt",
+            state="accepted", delivery="committed_pending_proof", submission_confirmed=False,
+            wire_text=wire, display_text=wire, attachments=[], from_stream_id=ASSISTANT,
+            meta_json=json.dumps({"_input_proof": proof}), reason="submit_unconfirmed", attempts=1,
+        )
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        [event] = normalize_claude_jsonl_record({
+            "type": "attachment", "uuid": "wake-queued-one", "sessionId": SESSION, "timestamp": stamp,
+            "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                           "prompt": '<pasted_content id="4385">\n' + wire + '\n</pasted_content id="4385">'},
+        }, host="fixture-root", session_name="visible")
+        await append_ingested_event(h.store, h.broadcast, event, recent_limit=100,
+                                    lifecycle=await h.store.fetch_open_session_lifecycle(ROOT, pane_pid="4242"))
+
+        reconciled = asyncio.Event()
+        ids_seen = []
+        reconcile = h.composite.reconcile_direct_delivery
+
+        async def observe(ids=None):
+            ids_seen.append(ids)
+            await reconcile(ids)
+            reconciled.set()
+
+        h.composite.reconcile_direct_delivery = observe
+        worker = asyncio.create_task(h.composite.run_direct_delivery_reconciliation())
+        h.composite.observe_direct_delivery({"stream_id": ROOT, "kind": "USER", "request_id": dispatch_id})
+        try:
+            await asyncio.wait_for(reconciled.wait(), timeout=1)
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        assert ids_seen == [{dispatch_id}]
+        assert (await h.store.find_assistant_composite_route_by_dispatch(dispatch_id))["delivery_state"] == "landed"
+
+    run(body)

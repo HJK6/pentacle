@@ -583,7 +583,8 @@ def queued_peer_wire_matches(event, delivery):
                 and header_markers(wire) == ["send:" + header["id"]])
 
 
-def _send_user_group_agreement(members, delivery, digests, claim_time, caption, owns, anchor, *, queued=False):
+def _send_user_group_agreement(members, delivery, digests, claim_time, caption, owns, anchor, *, queued=False,
+                               direct_dispatch_id=None):
     from receipt_proof import epoch
 
     target, wire = delivery["to_stream_id"], delivery["text"]
@@ -610,6 +611,10 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
                 or raw.get("daemon_notice")
                 or raw.get("bug_ref") == "ambiguous_delivery_span"):
             return None
+        if direct_dispatch_id is not None and (
+                provider != "claude" or raw.get("source") != "structured"
+                or raw.get("transport") != "claude-jsonl" or raw.get("is_sidechain")):
+            return None
         if queued:
             if not is_structured_claude_queued_user(event):
                 return None
@@ -621,6 +626,16 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
         occurrence = description
         owner = (event.get("request_id"), event.get("receipt_id"))
         if owner == (None, None):
+            # A direct Home dispatch can reach Claude's queue before the
+            # provider reply creates its send receipt. The route-owned ID and
+            # structured native queue event are the only unstamped exception;
+            # ordinary sends still need their normal stamp or peer envelope.
+            if (queued and direct_dispatch_id is not None
+                    and direct_dispatch_id == delivery.get("_send_request_id")
+                    and is_structured_claude_queued_user(event)
+                    and delivery_wire(event) == wire):
+                owned[local_id] = event["timestamp"]
+                continue
             if queued and queued_peer_wire_matches(event, delivery):
                 owned[local_id] = event["timestamp"]
             continue
@@ -637,7 +652,7 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
     return SendUserOccurrence(chosen, min(members), frozenset(members), owned[chosen])
 
 
-def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=False):
+def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=False, direct_dispatch_id=None):
     """Find the unique durable provider occurrence for a physical send."""
     from receipt_proof import ARCHIVE_USER_LIMIT, HOT_ROW_LIMIT, epoch, has_retained_event_tail
 
@@ -652,7 +667,14 @@ def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=Fa
             or delivery.get("proof_watermark_state") != "reachable"
             or (anchor is not None and (type(anchor) is not int or not watermark < anchor <= _SQLITE_MAX_INTEGER))):
         return None
-    if operator_dispatch(conn, target, wire, generation):
+    dispatch = operator_dispatch(conn, target, wire, generation)
+    if dispatch is not None:
+        # The route owns this wire. Only its own explicit delivery
+        # reconciliation may use the physical USER proof.
+        if (direct_dispatch_id != dispatch["dispatch_id"]
+                or direct_dispatch_id != delivery.get("_send_request_id")):
+            return None
+    elif direct_dispatch_id is not None:
         return None
     tables = [("session_event_tail", HOT_ROW_LIMIT)]
     if has_retained_event_tail(conn):
@@ -710,6 +732,7 @@ def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=Fa
                 return None
             winner = _send_user_group_agreement(
                 members, delivery, digests, claim_time, caption, owns, anchor, queued=queued,
+                direct_dispatch_id=direct_dispatch_id,
             )
             if winner is None:
                 return None

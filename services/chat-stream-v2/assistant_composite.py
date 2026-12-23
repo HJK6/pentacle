@@ -24,6 +24,7 @@ import uuid
 from typing import Any, Awaitable, Callable, Protocol
 
 from v2_runtime import primary_assistant_name
+from commit_wake import CommitWake
 
 from assistant_router import AssistantRouterProcessError
 import voice_answers as voice_answers_v1
@@ -428,6 +429,8 @@ class AssistantComposite:
         #: assistants with no scoped push subscribers.
         self.reply_push: Callable[..., Awaitable[None]] | None = None
         self._dispatch_tasks: set[asyncio.Task[None]] = set()
+        self._direct_delivery_wake = CommitWake(boot=False)
+        self._direct_delivery_ids: set[str] = set()
         self._owner = f"assistant-router-{uuid.uuid4().hex[:12]}"
         self._activity_lock = asyncio.Lock()
         self._activity = {"version": 1, "inputs": {}, "pending_count": 0, "waiting_for_operator_count": 0, "oldest_pending_at": None, "has_more": False}
@@ -775,9 +778,68 @@ class AssistantComposite:
         result = await self.store.recover_assistant_composite_routes(
             stream_id=self.config.stream_id,
         )
+        try:
+            await self.reconcile_direct_delivery()
+        except (TimeoutError, sqlite3.Error, ValueError):
+            log.warning("Direct delivery recovery unavailable stream=%s", self.config.stream_id)
         await self.refresh_activity()
         self._wake_worker()
         return result
+
+    def observe_direct_delivery(self, event):
+        """Wake only for a committed input to this bound native seat."""
+        request = event.get("request_id")
+        if (self.enabled and self.config.direct_primary
+                and event.get("stream_id") == self.config.direct_primary_stream_id
+                and event.get("kind") == "USER"
+                and isinstance(request, str) and request.startswith("assistant-direct-")):
+            self._direct_delivery_ids.add(request)
+            self._direct_delivery_wake.wake()
+
+    async def reconcile_direct_delivery(self, ids=None):
+        """Reconcile exact native consumption; never replay a physical send."""
+        if not self.enabled or not self.config.direct_primary:
+            return
+        from store_routing import direct_dispatch_user_proof
+
+        target, generation = self.config.direct_primary_stream_id, self.config.direct_primary_generation
+
+        def pending(conn):
+            query = ("SELECT * FROM v2_assistant_composite_routes WHERE stream_id=? "
+                     "AND route_target=? AND route_target_generation=? AND routing_state='resolved' "
+                     "AND delivery_state IN ('committed_pending','uncertain') "
+                     "AND json_extract(route_json,'$.admission_mode')='direct_primary'")
+            args = [self.config.stream_id, target, generation]
+            if ids is not None:
+                query += " AND dispatch_id IN (" + ",".join("?" for _ in ids) + ")"
+                args.extend(ids)
+            return [dict(row) for row in conn.execute(query, args)]
+
+        routes = await self.store.read_feature(pending)
+        changed = False
+        for route in routes:
+            def proved(conn):
+                return direct_dispatch_user_proof(conn, route) is not None
+
+            if await self.store.read_feature(proved, slow=True):
+                applied = await self.store.update_assistant_composite_route(
+                    route["route_id"], routing_state="resolved", delivery_state="landed",
+                    expected_dispatch_id=route["dispatch_id"], expected_routing_state="resolved",
+                    expected_delivery_state=route["delivery_state"], expected_route_target=target,
+                    expected_route_target_generation=generation, require_direct_user_proof=True,
+                )
+                changed |= applied is not None
+        if changed:
+            await self.refresh_activity()
+
+    async def run_direct_delivery_reconciliation(self):
+        while True:
+            await self._direct_delivery_wake.wait(120)
+            ids, self._direct_delivery_ids = self._direct_delivery_ids, set()
+            try:
+                await self.reconcile_direct_delivery(ids or None)
+            except (TimeoutError, sqlite3.Error, ValueError):
+                log.warning("Direct delivery evidence unavailable stream=%s", self.config.stream_id)
 
     def activity_snapshot(self):
         return deepcopy(self._activity)
@@ -1897,6 +1959,9 @@ class AssistantComposite:
                 str(route["route_id"]), routing_state=str(route["routing_state"]),
                 **fence, delivery_state=state, error_code=error_code,
             )
+            if state in {"committed_pending", "uncertain"} and admission.get("admission_mode") == "direct_primary":
+                self._direct_delivery_ids.add(str(route["dispatch_id"]))
+                self._direct_delivery_wake.wake()
             if applied is None:
                 log.info("assistant dispatch receipt stale custody route=%s dispatch=%s target=%s receipt=%s",
                          route.get("route_id"), route.get("dispatch_id"), route.get("route_target"), state)
