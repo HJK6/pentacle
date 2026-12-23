@@ -36,7 +36,7 @@ function publicSessionUsageFrame(frame) {
   }) };
 }
 
-function createWsBridge({ table, logger = console, authorizeScopedResponse } = {}) {
+function createWsBridge({ table, logger = console, authorizeScopedResponse, authorizeThreadOrigins } = {}) {
   const connections = new Map();
   const authorizedSenders = new WeakSet();
   let nextSenderId = 1;
@@ -137,7 +137,22 @@ function createWsBridge({ table, logger = console, authorizeScopedResponse } = {
       if (!entry) return rawSend(socket, errorPayload(id, 'unknown_method', `unknown method: ${method}`));
 
       try {
-        const result = await entry.handler(connection.event, ...args);
+        const history = method === 'chat-stream:request-stream-events';
+        const wantsOrigins = history && args[0]?.includeThreadOrigins === true;
+        // The host uses one daemon operator connection for all Web sockets.
+        // Only the requesting, currently authorized Web operator may opt in.
+        const originsCurrent = wantsOrigins ? authorizeThreadOrigins?.(connection.event) : null;
+        if (wantsOrigins && typeof originsCurrent !== 'function') {
+          args[0] = { ...args[0], includeThreadOrigins: false };
+        }
+        let result = await entry.handler(connection.event, ...args);
+        if (history && result && Object.hasOwn(result, 'originEvents')) {
+          if (connections.get(socket) !== connection || !authorizedSenders.has(connection.sender)) return undefined;
+          if (typeof originsCurrent !== 'function' || originsCurrent() !== true) {
+            const { originEvents: _privateOrigins, ...ordinary } = result;
+            result = ordinary;
+          }
+        }
         if (entry.mode === 'send') return undefined;  // fire-and-forget, like ipcRenderer.send
         if (method === 'thread-scope:get' || method.startsWith('thread-ledger:')) {
           if (connections.get(socket) !== connection || !authorizedSenders.has(connection.sender)) return undefined;

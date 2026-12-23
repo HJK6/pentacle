@@ -98,3 +98,57 @@ test('removal or rotation on an open sender suppresses in-flight scoped results 
     current = null; throw new Error('private daemon detail');
   } }), error => error.message === 'Thread scope unavailable');
 });
+
+test('assistant history associations are scoped to the requesting Web operator and rechecked before return', async () => {
+  const table = {}, viewers = new WeakMap(), operator = {};
+  const socket = () => ({frames:[],send(data){this.frames.push(JSON.parse(data));}});
+  let namespace='a'.repeat(64), release, delayed=false;
+  const calls=[];
+  let authority;
+  const bridge=createWsBridge({table,logger:{warn(){}},authorizeThreadOrigins:event=>{
+    const scope=authority.get(event);
+    return scope?.namespace ? ()=>authority.isCurrent(event.sender,scope.namespace) : null;
+  }});
+  authority=createThreadScopeAuthority({identityAuth:true,viewerForSender:sender=>viewers.get(sender),
+    isOperator:viewer=>viewer===operator,isAuthorizedSender:sender=>bridge.isAuthorizedSender(sender),readScope:()=>namespace});
+  const a=socket(),b=socket();
+  viewers.set(bridge.addSocket(a),operator);viewers.set(bridge.addSocket(b),{});
+  const evidence=[{daemon_seq:2,raw:{thread_origin:{direction:'from',thread_id:'thr-'+'a'.repeat(32)}}}];
+  table['chat-stream:request-stream-events']={mode:'invoke',async handler(_event,args){
+    calls.push(args);
+    if(delayed)await new Promise(resolve=>{release=resolve;});
+    return {ok:true,received:1,...(args.includeThreadOrigins===true&&{originEvents:evidence})};
+  }};
+  const request=(s,id,optIn=true)=>bridge.handleMessage(s,JSON.stringify({id,method:'chat-stream:request-stream-events',
+    args:[{streamId:'assistant:assistant',...(optIn&&{includeThreadOrigins:true})}]}));
+  await request(b,1);
+  assert.notEqual(calls[0].includeThreadOrigins,true,'nonoperator cannot ask the shared daemon connection for associations');
+  assert.deepEqual(b.frames[0].result,{ok:true,received:1});
+  await request(a,2);
+  assert.equal(calls[1].includeThreadOrigins,true);
+  assert.deepEqual(a.frames[0].result.originEvents,evidence);
+  assert.equal(b.frames.length,1);
+  await request(a,3,false);
+  assert.equal(a.frames[1].result.originEvents,undefined);
+  delayed=true;
+  const pending=request(a,4);
+  while(!release)await new Promise(resolve=>setImmediate(resolve));
+  namespace='b'.repeat(64);release();await pending;
+  assert.deepEqual(a.frames[2].result,{ok:true,received:1},'namespace rotation strips associations but keeps ordinary history');
+  release=null;
+  const disconnected=request(a,5);
+  while(!release)await new Promise(resolve=>setImmediate(resolve));
+  bridge.removeSocket(a);release();await disconnected;
+  assert.equal(a.frames.length,3,'removed socket receives no late result');
+});
+
+test('a bridge with no thread authority never forwards or returns association metadata', async () => {
+  const calls=[], socket={frames:[],send(data){this.frames.push(JSON.parse(data));}};
+  const bridge=createWsBridge({table:{'chat-stream:request-stream-events':{mode:'invoke',handler(_event,args){
+    calls.push(args);return {ok:true,originEvents:[{raw:{thread_origin:{thread_id:'private'}}}]};
+  }}},logger:{warn(){}}});
+  bridge.addSocket(socket);
+  await bridge.handleMessage(socket,JSON.stringify({id:1,method:'chat-stream:request-stream-events',args:[{streamId:'assistant:assistant',includeThreadOrigins:true}]}));
+  assert.notEqual(calls[0].includeThreadOrigins,true);
+  assert.deepEqual(socket.frames[0].result,{ok:true});
+});
