@@ -20,7 +20,6 @@ export interface DashboardLink {
 
 const designId = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const revisionId = /^[0-9a-f]{64}$/;
-const setLimit = 12;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -50,6 +49,14 @@ function parseDesignTarget(value: unknown): DesignTarget | null {
   if (!hasOwn(value, 'view_id')) return { project_id: project, design_id: design };
   const view = value.view_id;
   return isDesignId(view) ? { project_id: project, design_id: design, view_id: view } : null;
+}
+
+const MAX_SET = 12;
+
+/** A set is 1 to 12 distinct ids in the Design id grammar. */
+export function isDesignViewSet(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length >= 1 && value.length <= MAX_SET
+    && value.every(isDesignId) && new Set(value).size === value.length;
 }
 
 function displayText(value: unknown): string | undefined {
@@ -91,8 +98,7 @@ function parseAddressTarget(value: unknown): DesignTarget | null {
     parsed.revision_id = revision;
   }
   if (hasOwn(value, 'view_ids')) {
-    if (!Array.isArray(ids) || !ids.length || ids.length > setLimit ||
-      !ids.every(isDesignId) || new Set(ids).size !== ids.length) return null;
+    if (!isDesignViewSet(ids)) return null;
     parsed.view_ids = [...ids];
   }
   return parsed;
