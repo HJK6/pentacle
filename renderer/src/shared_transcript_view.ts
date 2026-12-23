@@ -196,7 +196,7 @@ export function renderAssistantThreadReply(label: AssistantThreadLabel, quote: A
     ? `${assistantThreadOpen(label)}<button type="button" class="assistant-thread-quote" data-assistant-thread-source="${escapeHtml(quote.sourceKey)}" title="${escapeHtml(quote.text)}" aria-label="${escapeHtml('Show original message in ' + label.title)}">“${escapeHtml(quote.text)}”</button>`
     : assistantThreadOpen(label, label.title);
   const reply = label.writable
-    ? `<button type="button" class="assistant-thread-reply-action" data-assistant-thread-reply="${escapeHtml(label.id)}" aria-label="${escapeHtml('Reply in ' + label.title)}" title="${escapeHtml('Reply in ' + label.title)}">↶</button>` : '';
+    ? `<button type="button" class="assistant-thread-reply-action" data-assistant-thread-reply="${escapeHtml(label.id)}" aria-label="${escapeHtml('Reply in ' + label.title)}" title="${escapeHtml('Reply in ' + label.title)}"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3L2.5 6.5 6 10M2.5 6.5H9a4.5 4.5 0 0 1 4.5 4.5V13"/></svg></button>` : '';
   return `<div class="assistant-thread-reply" style="--assistant-thread-lane:${assistantThreadColor(label.hue)}"><div class="assistant-thread-reply-header">${origin}${reply}</div><div class="assistant-thread-reply-body">${bodyHtml}</div></div>`;
 }
 

@@ -24,9 +24,14 @@ test('Assistant input has a name for a single thread, ordered accessible marks f
 test('Assistant reply shows an exact quote and separate writable reply action, with unquoted name fallback', () => {
   const html = renderAssistantThreadReply(music, parent, '<p>One grid makes it easy.</p>');
   const doc = read(html);
-  assert.equal(doc.querySelector('.assistant-thread-reply-header')?.textContent, '“' + parent.text + '”↶');
+  assert.equal(doc.querySelector('.assistant-thread-reply-header')?.textContent, '“' + parent.text + '”');
   assert.equal(doc.querySelector('[data-assistant-thread-source]')?.getAttribute('data-assistant-thread-source'), parent.sourceKey);
-  assert.equal(doc.querySelector('[data-assistant-thread-reply]')?.getAttribute('data-assistant-thread-reply'), music.id);
+  const action = doc.querySelector('[data-assistant-thread-reply]');
+  assert.equal(action?.getAttribute('data-assistant-thread-reply'), music.id);
+  assert.equal(action?.getAttribute('aria-label'), 'Reply in ' + music.title);
+  assert.equal(action?.querySelector('svg')?.getAttribute('viewBox'), '0 0 16 16');
+  assert.equal(action?.querySelector('svg')?.getAttribute('aria-hidden'), 'true');
+  assert.equal(action?.querySelector('path')?.getAttribute('d'), 'M6 3L2.5 6.5 6 10M2.5 6.5H9a4.5 4.5 0 0 1 4.5 4.5V13');
   assert.equal(doc.querySelector('.assistant-thread-reply-body')?.textContent, 'One grid makes it easy.');
   const fallback = read(renderAssistantThreadReply(trip, null, '<p>The cabin has Wi-Fi.</p>'));
   assert.equal(fallback.querySelector('.assistant-thread-reply-header')?.textContent, trip.title);
@@ -70,7 +75,7 @@ test('real disposable daemon history renders exact single, older quote, correcti
   const corrected = apply(7);
   assert.equal(corrected.querySelector('.assistant-thread-input-labels'), null);
   assert.equal(corrected.querySelector('[data-assistant-thread-source]'), null);
-  assert.equal(corrected.querySelector('.assistant-thread-reply-header')?.textContent, music.title + '↶');
+  assert.equal(corrected.querySelector('.assistant-thread-reply-header')?.textContent, music.title);
   assert.equal(apply(9).querySelector('.assistant-thread-reply'), null);
   const multi = apply(14);
   assert.deepEqual([...multi.querySelectorAll('.assistant-thread-input-labels [data-assistant-thread-open]')].map(node => node.getAttribute('data-assistant-thread-open')), [b, a]);

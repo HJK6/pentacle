@@ -1144,7 +1144,7 @@ html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-
 .thread-status-log:before{content:"";position:absolute;left:7.5px;top:10px;bottom:12px;width:1px;background:color-mix(in srgb,var(--status-lane) 60%,var(--clear))}
 .thread-status-day{padding:14px 0 3px 28px}
 .thread-status-event{position:relative;display:grid;align-items:start;grid-template-columns:16px minmax(0,1fr) auto;column-gap:12px;color:var(--dim);padding:7px 0;line-height:1.35}
-.thread-status-event.expanded{background:color-mix(in srgb,var(--text) 7%,var(--clear));border-radius:10px;padding:10px}
+.thread-status-event.expanded{background:color-mix(in srgb,var(--text) 7%,var(--clear));border-radius:10px;padding:10px 0}
 .thread-status-dot{width:16px;height:16px;margin-top:10px;display:grid;place-items:center;z-index:1;color:var(--faint);background:var(--float)}
 .thread-status-dot:before{content:"";border-radius:50%;width:5px;height:5px;background:currentColor}
 .thread-status-event.key-event,.thread-status-event.question-event{color:var(--text)}
@@ -1153,7 +1153,7 @@ html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-
 .thread-status-event.key-event .thread-status-dot:before,.thread-status-event.question-event .thread-status-dot:before{width:8px;height:8px}
 .thread-status-event.superseded .thread-status-dot:before{border:1px solid currentColor;background:var(--float)}
 .thread-status-event.superseded b{color:var(--faint);text-decoration:line-through}
-.thread-status-event-copy{min-width:0;color:inherit}
+.thread-status-event-copy{min-width:0;color:inherit;padding:0}
 .thread-status-event-copy small{display:block;color:var(--faint);font-size:11.5px;line-height:1;margin-bottom:4px}
 .thread-status-event-copy b{font-weight:400}
 .thread-status-event.key-event .thread-status-event-copy b,.thread-status-event.question-event .thread-status-event-copy b{font-weight:600}
@@ -1174,7 +1174,8 @@ html[data-theme=light] :is(.threads-row,.threads-mark-wrap[data-hue],.next-chat-
 .assistant-thread-reply-header .assistant-thread-open{flex:none;max-width:calc(100% - 28px)}
 .assistant-thread-quote{display:block;text-align:left;flex:1}
 .assistant-thread-open:hover,.assistant-thread-quote:hover,.assistant-thread-reply-action:hover{color:var(--text)}
-.assistant-thread-reply-action{justify-content:center;flex:none;margin-left:auto;min-width:24px;min-height:24px;font-size:18px}
+.assistant-thread-reply-action{justify-content:center;flex:none;margin-left:auto;min-width:24px;min-height:24px;padding:0}
+.assistant-thread-reply-action svg{flex:none}
 .assistant-thread-reply-body{overflow-wrap:anywhere}
 
 .assistant-thread-address { min-width: 0; }
