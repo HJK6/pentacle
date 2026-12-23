@@ -76,6 +76,9 @@ def land(state, root, identity):
                          if f"reply_to_message_id: {identity}\n" in row), None)
         return None
     wire = eventually(packet)
+    # The paste precedes the delivery receipt; a stop in between leaves the route uncertain.
+    eventually(lambda: query(root, "SELECT 1 FROM v2_assistant_composite_routes "
+                                   "WHERE input_identity=? AND delivery_state='landed'", (identity,)))
     return wire.split("dispatch_id: ", 1)[1].splitlines()[0]
 
 
