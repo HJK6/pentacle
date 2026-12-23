@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 
+from _shared.advisor_rule import OPERATOR_ORIGIN
 from retention import RetentionError
 import thread_direct
 import thread_home
@@ -133,28 +134,22 @@ def authorize_read(conn, ledger, identity, role, actor, generation, auth):
     return current
 
 
-def authorize_write(conn, ledger, identity, role, actor, generation, auth):
-    current = authorize_read(conn, ledger, identity, role, actor, generation, auth)
+def authorize_write(conn, ledger, identity, role, actor, generation):
+    registry.require_enabled(conn)
     if role != "seat":
         raise ValueError(UNAUTHORIZED)
-    if tags.setting(conn, tags.APPEND_V2) != "on" or tags.setting(conn, tags.EVOLUTION) != "off":
-        raise ValueError("thread_evolution_disabled")
-    if (current["state"] != "open" or current["canonical_thread_id"] != identity
-            or current["merged_into"] is not None):
-        raise ValueError("thread_not_open")
-    # This is the same provenance and standing check as the narrow filing write.
-    if organization._home_filing_sources(conn, ledger, identity) != [identity]:
+    if organization.require_home_filing_scope(conn, ledger, identity, actor, generation, role=role) != [identity]:
         raise ValueError(UNAUTHORIZED)
 
 
 def _rows(conn, identity, actor, *, subject=None, kinds=None):
     from thread_ledger import timeline_rows
 
-    return timeline_rows(conn, ("thread", identity), actor=actor, subject=subject,
+    return timeline_rows(conn, ("thread", identity), actor=actor, subject=subject, work=True,
                          kinds=kinds, limit=1 if subject else 2**63 - 1)
 
 
-def _resolve(conn, ledger, identity, actor, subject):
+def resolve_source(conn, ledger, identity, actor, subject):
     from thread_milestones import _visible
 
     rows = _rows(conn, identity, actor, subject=subject)
@@ -163,6 +158,11 @@ def _resolve(conn, ledger, identity, actor, subject):
     row = rows[0]
     kind, stream, key = subject
     try:
+        if kind == "operator_message":
+            route = _operator_route(conn, row)
+            if (not route or route["operator_origin"] != OPERATOR_ORIGIN
+                    or not str(route["actor_stream_id"] or "").removeprefix("operator:")):
+                return None
         questions = tags.open_questions(ledger.questions_path) if kind in tags.QUESTION_KINDS else nullcontext(None)
         with questions as question_db:
             entry = tags.resolve(conn, kind, key, stream, question_db=question_db, memory_root=ledger.memory_root)
@@ -215,6 +215,8 @@ def _fact(record):
 def _frontier(conn):
     """Physical admission order is independent of filing time and clock precision."""
     try:
+        if peer.activation(conn) is None or peer.direct_input_start(conn) is None:
+            return None
         route = tags.history_query(conn, f"SELECT coalesce(max(event_id),0) FROM {tags.ROUTE_TABLE}").fetchone()[0]
         tell = conn.execute(f"SELECT coalesce(max(rowid),0) FROM {peer.TELL_TABLE}").fetchone()[0]
         positions = dict(conn.execute("""SELECT source,position FROM v2_thread_filing_state
@@ -232,12 +234,13 @@ def _receipt(identity, row):
             "changed": last - first + 1 if first is not None else 0}
 
 
-def update(conn, ledger, args, role, actor, generation, auth):
+def update(conn, ledger, args, role, actor, generation):
     if set(args) - TRANSPORT_FIELDS != {"thread_id", "key", "changes"}:
         raise ValueError(INVALID)
     identity, key = args["thread_id"], args["key"]
-    authorize_write(conn, ledger, identity, role, actor, generation, auth)
-    if not isinstance(key, str) or not re.fullmatch(r"[^\s\x00-\x1f\x7f]{1,120}", key):
+    authorize_write(conn, ledger, identity, role, actor, generation)
+    if (not isinstance(key, str) or not re.fullmatch(r"[^\s]{1,120}", key)
+            or tags.REASON_CONTROL.search(key)):
         raise ValueError(INVALID)
     digest = _validate(args["changes"])
     prior = conn.execute("""SELECT * FROM v2_thread_status_batches
@@ -258,7 +261,7 @@ def update(conn, ledger, args, role, actor, generation, auth):
         fact = dict(change)
         source = fact.get("source")
         if source is not None:
-            fact["source"] = _resolve(conn, ledger, identity, actor, _source_identity(source))
+            fact["source"] = resolve_source(conn, ledger, identity, actor, _source_identity(source))
             if fact["source"] is None:
                 raise ValueError("thread_status_source_unavailable")
         else:
@@ -273,7 +276,7 @@ def update(conn, ledger, args, role, actor, generation, auth):
                     raise ValueError("thread_status_decision_invalid")
                 replaced = decisions[target]["source"]
                 subject = tuple(replaced[field] for field in SOURCE_FIELDS)
-                if _resolve(conn, ledger, identity, actor, subject) != replaced:
+                if resolve_source(conn, ledger, identity, actor, subject) != replaced:
                     raise ValueError("thread_status_source_unavailable")
                 superseded.add(target)
         else:
@@ -282,7 +285,7 @@ def update(conn, ledger, args, role, actor, generation, auth):
             if current is not None and _fact(current) == fact:
                 continue
         changes.append(dict(fact, sequence=previous + len(changes) + 1, saved_at=saved_at))
-    authorize_write(conn, ledger, identity, role, actor, generation, auth)
+    authorize_write(conn, ledger, identity, role, actor, generation)
     first = previous + 1 if changes else None
     last = previous + len(changes) if changes else None
     conn.execute("""INSERT INTO v2_thread_status_batches VALUES (?,?,?,?,?,?,?,?,?,?)""",
@@ -291,12 +294,16 @@ def update(conn, ledger, args, role, actor, generation, auth):
     return _receipt(identity, {"first_sequence": first, "last_sequence": last})
 
 
+def _operator_route(conn, row):
+    return tags.history_query(conn, f"""SELECT event_id,operator_origin,actor_stream_id FROM {tags.ROUTE_TABLE}
+        WHERE stream_id=? AND input_identity=? AND route_id=?""",
+        (row["subject_stream"], row["subject_id"], row["pointer"]["route_id"])).fetchone()
+
+
 def _input_position(conn, row):
     if row["subject_kind"] == "operator_message":
-        route = tags.history_query(conn, f"""SELECT event_id FROM {tags.ROUTE_TABLE}
-            WHERE stream_id=? AND input_identity=? AND route_id=?""",
-            (row["subject_stream"], row["subject_id"], row["pointer"]["route_id"])).fetchone()
-        return ("routes", route[0]) if route else None
+        route = _operator_route(conn, row)
+        return ("routes", route["event_id"]) if route else None
     pointer = row["pointer"]
     if type(pointer.get("tell_rowid")) is int:
         return peer.TELL_CURSOR, pointer["tell_rowid"]
@@ -314,6 +321,10 @@ def _message_count(conn, ledger, identity, actor, frontier):
             WHERE subject_stream='' AND subject_id=''"""))
         if current is None or any(positions.get(source, 0) < position for source, position in current.items()):
             return None
+        if conn.execute("SELECT 1 FROM v2_thread_filing_state WHERE source=? LIMIT 1", (peer.TELL_WAIT,)).fetchone():
+            return None
+        if conn.execute("SELECT 1 FROM v2_thread_public_filing_wait LIMIT 1").fetchone():
+            return None
         seen = set()
         for row in _rows(conn, identity, actor, kinds=("operator_message", "direct_message")):
             subject = tuple(row[field] for field in SOURCE_FIELDS)
@@ -324,7 +335,7 @@ def _message_count(conn, ledger, identity, actor, frontier):
                 return None
             source, sequence = position
             if sequence > frontier[source]:
-                if _resolve(conn, ledger, identity, actor, subject) is None:
+                if resolve_source(conn, ledger, identity, actor, subject) is None:
                     return None
                 seen.add(row["subject_id"])
         return len(seen)
@@ -352,7 +363,7 @@ def read(conn, ledger, args, role, actor, generation, auth):
         if source is not None:
             subject = tuple(source[field] for field in SOURCE_FIELDS)
             if subject not in resolved:
-                resolved[subject] = _resolve(conn, ledger, identity, actor, subject)
+                resolved[subject] = resolve_source(conn, ledger, identity, actor, subject)
             if resolved[subject] != source:
                 continue
         item = dict(record)
@@ -394,3 +405,21 @@ def read(conn, ledger, args, role, actor, generation, auth):
         raise ValueError("thread_status_frame_limit")
     authorize_read(conn, ledger, identity, role, actor, generation, auth)
     return result
+
+
+
+def confirm(conn, ledger, identity, role, actor, generation, auth, result):
+    authorize_read(conn, ledger, identity, role, actor, generation, auth)
+    current = result["current"]
+    records = [current["objective"], current["progress"], *current["checks"],
+               *current["decisions"], *result["events"]]
+    sources = {}
+    for record in records:
+        if record and record["source"] is not None:
+            source = record["source"]
+            subject = tuple(source[field] for field in SOURCE_FIELDS)
+            sources[subject] = source
+    for subject, saved in sources.items():
+        if resolve_source(conn, ledger, identity, actor, subject) != saved:
+            raise ValueError("thread_status_source_unavailable")
+    authorize_read(conn, ledger, identity, role, actor, generation, auth)

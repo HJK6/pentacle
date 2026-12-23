@@ -66,6 +66,9 @@ def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_p
         import io
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
             "spec_id": "spec_fixture__observation", "expected": {}, "revisions": {}, "next_action": "Compare."})))
+    if row["command"] == "thread-ledger thread update":
+        import io
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b'[{"kind":"progress","outcome":"Done"}]')))
     if row["command"] == "send-design-link":
         # Supply a local recorded image while the real command exercises its RPC boundary.
         digest = hashlib.sha256(png.read_bytes()).hexdigest()

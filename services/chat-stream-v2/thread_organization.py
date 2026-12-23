@@ -220,21 +220,14 @@ def _home_filing_sources(conn, ledger, identity):
     return native._public_sources(conn, ledger, identity, checker)
 
 
-def file_home_lane(conn, ledger, args, actor, generation, *, role):
-    """The marked route authorizes only a strict, current home-lane edit."""
+def require_home_filing_scope(conn, ledger, identity, actor, generation, *, role):
+    """Shared authority and source proof for ordinary thread metadata writes."""
     import thread_leads
 
-    registry.require_enabled(conn)
-    transport = {"type", "request_id", "msg_id", "client", "from_stream_id", "stream_token",
-                 "_auth_context", "_client_websocket"}
-    required = {"thread_id", "filing_mode", "expected_filing", "home_lane"}
-    if args.get("filing_mode") != "home_lane_v1" or set(args) - transport != required:
-        raise ValueError("thread_filing_invalid")
     if role not in {"desk", "seat"} or not generation or not thread_leads.seat_active(conn, actor, generation):
         raise ValueError("thread_ledger_unauthorized")
     if tags.setting(conn, tags.APPEND_V2) != "on" or tags.setting(conn, tags.EVOLUTION) != "off":
         raise ValueError("thread_evolution_disabled")
-    identity, home, expected = args["thread_id"], args["home_lane"], args["expected_filing"]
     if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
         raise ValueError("thread_id_invalid")
     thread_home.require_ordinary(conn, identity)
@@ -244,7 +237,19 @@ def file_home_lane(conn, ledger, args, actor, generation, *, role):
     if role == "seat" and (thread_leads.current_lead(conn, identity) != {"stream_id": actor, "generation": generation}
                            or not thread_leads.lead_may_read(conn, actor, generation, identity)):
         raise ValueError("thread_ledger_unauthorized")
-    _home_filing_sources(conn, ledger, identity)
+    return _home_filing_sources(conn, ledger, identity)
+
+
+def file_home_lane(conn, ledger, args, actor, generation, *, role):
+    """The marked route authorizes only a strict, current home-lane edit."""
+    registry.require_enabled(conn)
+    transport = {"type", "request_id", "msg_id", "client", "from_stream_id", "stream_token",
+                 "_auth_context", "_client_websocket"}
+    required = {"thread_id", "filing_mode", "expected_filing", "home_lane"}
+    if args.get("filing_mode") != "home_lane_v1" or set(args) - transport != required:
+        raise ValueError("thread_filing_invalid")
+    identity, home, expected = args["thread_id"], args["home_lane"], args["expected_filing"]
+    require_home_filing_scope(conn, ledger, identity, actor, generation, role=role)
     prior = filing(conn, identity)
     if prior["operator_override"]:
         raise ValueError("thread_filing_locked")

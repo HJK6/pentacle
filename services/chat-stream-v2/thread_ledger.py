@@ -995,7 +995,10 @@ class ThreadLedger:
         # Supplementary facts use the original socket without changing the
         # history read's existing authorization.
         auth = dict(msg.get("_auth_context") or {})
-        auth["milestone_operator"] = admit_operator() if admit_operator and msg.get("include_milestones") is True else None
+        auth["milestone_operator"] = admit_operator() if admit_operator and (
+            msg.get("include_milestones") is True or "anchor_key" in msg) else None
+        if "anchor_key" in msg:
+            auth["current_operator"] = auth["milestone_operator"]
         return await self.handle(dict(msg, _auth_context=auth))
 
     _handle_milestone_timeline.takes_operator_admission = True
@@ -1175,7 +1178,7 @@ class ThreadLedger:
             if action == thread_status.READ:
                 return thread_status.read(conn, self, args, role, actor, generation, auth)
             if action == thread_status.UPDATE:
-                return thread_status.update(conn, self, args, role, actor, generation, auth)
+                return thread_status.update(conn, self, args, role, actor, generation)
             if action.startswith("thread."):
                 thread_home.require_ordinary(conn, identity, args.get("survivor_id"))
             if action == thread_work.PREVIEW:
@@ -1409,13 +1412,27 @@ class ThreadLedger:
                 full = args.get("full", False)
                 if not isinstance(full, bool) or (full and target[0] != "thread"):
                     raise ValueError("thread_target_invalid")
+                anchor = None
+                subject = None
+                if "anchor_key" in args:
+                    if role != "operator":
+                        raise ValueError(UNAUTHORIZED)
+                    if (target[0] != "thread" or not full or type(args.get("limit")) is not int
+                            or args["limit"] != 1 or "before" in args or "after_key" in args):
+                        raise ValueError("thread_after_key_invalid")
+                    anchor = _after_key(args["anchor_key"])
+                    subject = (anchor[2], anchor[3], anchor[1])
+                    thread_status.authorize_read(conn, self, target[1], role, actor, generation, auth)
+                    source = thread_status.resolve_source(conn, self, target[1], actor, subject)
+                    if source is None or source["happened_at"] != anchor[0]:
+                        raise ValueError("thread_ledger_source_unavailable")
                 entry_kind = args.get("kind")
                 if entry_kind is not None and (not isinstance(entry_kind, str)
                                                or entry_kind not in tags.SUBJECT_KINDS | {
                                                    "lane_update", "delivery", "failure", "thread_event"}):
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
-                                     after_key=args.get("after_key"),
+                                     after_key=args.get("after_key"), anchor_key=anchor, subject=subject,
                                      kinds=(entry_kind,) if entry_kind else None, actor=actor,
                                      work=role == "seat" and target[0] == "thread")
                 public_operator = None
@@ -1426,6 +1443,9 @@ class ThreadLedger:
                     except SOURCE_READ_ERRORS:
                         pass  # Unverified public origin or audience keeps the compact projection.
                 enrich_timeline(conn, self, rows, target[1], role, auth, full, public_operator)
+                if anchor is not None and (len(rows) != 1 or tuple(timeline_key(rows[0])) != anchor
+                                           or rows[0].get("full_text") is not True):
+                    raise ValueError("thread_ledger_source_unavailable")
                 result["entries"] = rows
                 result["next_key"] = timeline_key(rows[-1]) if rows else None
                 lines = [entry_line(row) for row in rows]
@@ -1580,8 +1600,17 @@ class ThreadLedger:
             if action == thread_status.READ:
                 def confirm(conn):
                     role, actor, generation = self._authorize(conn, action, auth)
-                    thread_status.authorize_read(conn, self, identity, role, actor, generation, auth)
-                await self.store.read_feature(confirm)
+                    thread_status.confirm(conn, self, identity, role, actor, generation, auth, result)
+                await self.store.read_feature(confirm, slow=True)
+            if action == "timeline" and "anchor_key" in args:
+                def confirm_anchor(conn):
+                    role, actor, generation = self._authorize(conn, action, auth)
+                    thread_status.authorize_read(conn, self, args["thread"], role, actor, generation, auth)
+                    happened, key, kind, stream = _after_key(args["anchor_key"])
+                    source = thread_status.resolve_source(conn, self, args["thread"], actor, (kind, stream, key))
+                    if source is None or source["happened_at"] != happened:
+                        raise ValueError("thread_ledger_source_unavailable")
+                await self.store.read_feature(confirm_anchor, slow=True)
             if action == "audit" and not args.get("outbox"):
                 unread = await asyncio.to_thread(unread_spec_changes, self.memory_root, result.pop("memory_cursor"))
                 result["commits_not_yet_read"] = unread

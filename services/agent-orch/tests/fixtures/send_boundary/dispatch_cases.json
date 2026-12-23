@@ -267,6 +267,34 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger thread status",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "status",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--json"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger thread update",
+    "argv": [
+      "thread-ledger",
+      "thread",
+      "update",
+      "thr-0123456789abcdef0123456789abcdef",
+      "--json",
+      "--key",
+      "fixture-batch"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger thread file",
     "argv": [
       "thread-ledger",
