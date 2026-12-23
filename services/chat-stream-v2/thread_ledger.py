@@ -389,7 +389,7 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, public_opera
             elif row["subject_kind"] == "publication":
                 ref = conn.execute("""SELECT reply_to_message_id FROM v2_assistant_composite_publications
                     WHERE stream_id=? AND publication_key=?""", (row["subject_stream"], row["subject_id"])).fetchone()
-                if ref:
+                if ref and ref[0]:
                     row["request_id"] = ref[0]
             stream = row["subject_stream"]
             if stream not in checked and row.get("request_id") and thread_record.authorize_subject(

@@ -96,6 +96,13 @@ async def test_design_post_exact_thread_cli_and_reconnect(tmp_path, design_libra
                    error="thread_post_conflict")
         rows = await timeline(h, h.thread, full=True)
         row, = [entry for entry in rows if entry["subject_id"] == first["publication_key"]]
+        # A standalone post has no reply identity. Every present timeline field
+        # is typed; a null optional value must not invalidate the entire page.
+        assert "request_id" not in row
+        assert all(value is not None for entry in rows for value in entry.values())
+        compact = await timeline(h, h.thread)
+        assert all(value is not None for entry in compact for value in entry.values())
+        assert "request_id" not in next(entry for entry in compact if entry["subject_id"] == first["publication_key"])
         link = row["dashboard_link"]
         assert link["target"] == {"project_id": "example", "design_id": "orders", "view_id": "phone"}
         attachment, = row["attachments"]
