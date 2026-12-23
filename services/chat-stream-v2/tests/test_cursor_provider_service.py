@@ -557,6 +557,41 @@ def test_resume_refuses_a_broken_binding_of_any_shape(stored):
     assert str(refused.value) == 'No closed Cursor chat with that id is known here.'
 
 
+def cli_resume_payload(monkeypatch, tmp_path, **flags):
+    """The spawn payload the real agent-orch CLI sends for a Cursor resume."""
+    from agent_orch import cli
+    from agent_orch.config import Config
+    captured = {}
+    config = Config(ws_url='ws://unused', token='', host_id='local', runtime_dir=tmp_path / 'runtime',
+                    memory_repo_path=None)
+    monkeypatch.setattr(cli, 'load_config', lambda: config)
+    monkeypatch.setattr(cli, 'discover_leader_stream_id_short', lambda _config: None)
+
+    async def spawn_once(_config, payload, timeout):
+        captured['payload'] = dict(payload)
+        return {'type': 'spawn.ok', 'session': {'stream_id': 'local:cj-a'}}
+
+    monkeypatch.setattr(cli, 'spawn_once', spawn_once)
+    args = SimpleNamespace(objective='Resume the chat', provider='cursor', host=None, role=None, phase=None,
+                           spec_id=None, visibility=None, parent=None, handoff=False, resume=SID, top_level=True,
+                           at=None, delay=None, initial_prompt=None, initial_prompt_file=None, timeout=1.0,
+                           self_close_on_completion=True, **{'model': None, 'effort': None, **flags})
+    assert cli.spawn(args) == 0
+    return captured['payload']
+
+
+@pytest.mark.parametrize('flags,model', [({}, 'cursor-extra'), ({'effort': 'default'}, 'cursor-extra'),
+                                         ({'model': 'auto'}, 'auto'), ({'model': 'auto', 'effort': 'default'}, 'auto')])
+def test_cli_resume_keeps_the_stored_model_unless_model_is_given(stub, seats, monkeypatch, tmp_path, flags, model):
+    payload = cli_resume_payload(monkeypatch, tmp_path, **flags)
+    stored = {'chat_id': str(uuid.uuid4()), 'cwd': str(seats.resolve()), 'model': 'cursor-extra'}
+    ctl = ctl_for(machine_for(stub, seats))
+    command, resolution, _ = asyncio.run(ctl._resolve_launch({**payload, '_cursor_resume': stored}, 'local', 'cj-a'))
+    assert option(argv_of(command), '--model') == model
+    assert resolution['actual_launch_tuple']['model'] == model
+    assert payload['requested_model'] == flags.get('model'), 'the CLI says whether --model was given'
+
+
 def test_resume_uses_the_stored_model_unless_one_is_given(stub, seats):
     ctl = ctl_for(machine_for(stub, seats))
     stored = {'chat_id': str(uuid.uuid4()), 'cwd': str(seats.resolve()), 'model': 'cursor-extra'}
@@ -567,8 +602,8 @@ def test_resume_uses_the_stored_model_unless_one_is_given(stub, seats):
     assert not stub.calls('create-chat')
     command, _, _ = resolve(ctl, {'_cursor_resume': stored, 'model': 'auto'})
     assert option(argv_of(command), '--model') == 'auto'
-    # The CLI fills in the default when --model is omitted and says so.
-    command, _, _ = resolve(ctl, {'_cursor_resume': stored, 'model': 'auto', 'resolution_source': 'profile_default'})
+    # The CLI fills in the default when --model is omitted and sends requested_model null.
+    command, _, _ = resolve(ctl, {'_cursor_resume': stored, 'model': 'auto', 'requested_model': None})
     assert option(argv_of(command), '--model') == 'cursor-extra'
     command, _, _ = resolve(ctl, {'_cursor_resume': {**stored, 'model': None}})
     assert option(argv_of(command), '--model') == 'auto'

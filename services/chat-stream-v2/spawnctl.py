@@ -4419,9 +4419,9 @@ class SpawnCtl:
         if provider == "cursor":
             # The REPL always names its model: an explicit request, else the
             # resolved host or profile default, else on resume the stored one.
-            # A profile_default request names the default only because the
-            # client fills it in; it is not a chosen model.
-            chosen = requested_model is not None and msg.get("resolution_source") != "profile_default"
+            # The CLI always fills in a model, so it also sends requested_model
+            # (null when --model was omitted) to say whether one was chosen.
+            chosen = msg.get("requested_model", requested_model) is not None
             if cursor_resume and not chosen:
                 model = str(cursor_resume.get("model") or "auto")
             launch_model = model or "auto"

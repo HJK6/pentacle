@@ -1259,6 +1259,7 @@ def _derive_default_idempotency_key(
     if payload.get("provider") == "cursor" and payload.get("resume_session_id"):
         # Two different resumes never share a key; a retry of one does.
         canonical["resume_session_id"] = payload["resume_session_id"]
+        canonical["requested_model"] = payload.get("requested_model")
     digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()
@@ -1638,6 +1639,9 @@ def spawn(args: argparse.Namespace) -> int:
             payload["spec_ids"] = spec_ids
     if resume_session_id is not None:
         payload["resume_session_id"] = resume_session_id
+        if provider == "cursor":
+            # Null when --model was omitted: the daemon then keeps the chat's stored model.
+            payload["requested_model"] = model
     if handoff:
         payload["handoff"] = True
         if handoff_from_stream_id is not None:

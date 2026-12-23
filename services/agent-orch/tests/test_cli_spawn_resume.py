@@ -189,19 +189,28 @@ def test_spawn_help_lists_resume_flag(capsys) -> None:
     assert "--top-level" in out
 
 
-@pytest.mark.parametrize("model,sent,source", [(None, "auto", "profile_default"),
-                                               ("cursor-extra", "cursor-extra", "explicit_override")])
-def test_cursor_resume_leaves_the_stored_model_to_the_daemon(monkeypatch, tmp_path, capsys, model, sent, source) -> None:
+@pytest.mark.parametrize("model,effort,sent", [(None, None, "auto"), (None, "default", "auto"),
+                                               ("auto", None, "auto"), ("auto", "default", "auto")])
+def test_cursor_resume_says_whether_model_was_given(monkeypatch, tmp_path, capsys, model, effort, sent) -> None:
     captured = _install_capture(monkeypatch, tmp_path)
     args = _resume_args(tmp_path, provider="cursor", top_level=True)
-    args.model = model
-    if model:
-        monkeypatch.setattr(cli, "resolve_fresh_spawn", lambda **kw: {"provider": "cursor", "model": model,
-                                                                        "effort": "default",
-                                                                        "resolution_source": source})
+    args.model, args.effort = model, effort
     assert cli.spawn(args) == 0
     payload = captured["payload"]
     assert payload["resume_session_id"] == RESUME_ID
     assert payload.get("model") == sent
-    assert payload.get("resolution_source") == source  # the daemon reads profile_default as "no --model"
+    # Null when --model was omitted, even with --effort: the daemon keeps the stored model.
+    assert payload["requested_model"] == model
     assert "no --model given" not in capsys.readouterr().err
+
+
+def test_cursor_resume_with_and_without_model_use_different_keys(monkeypatch, tmp_path, capsys) -> None:
+    keys = []
+    for model in (None, "auto"):
+        captured = _install_capture(monkeypatch, tmp_path)
+        args = _resume_args(tmp_path, provider="cursor", top_level=True)
+        args.model, args.effort = model, None
+        assert cli.spawn(args) == 0
+        keys.append(captured["payload"]["idempotency_key"])
+    capsys.readouterr()
+    assert keys[0] != keys[1]
