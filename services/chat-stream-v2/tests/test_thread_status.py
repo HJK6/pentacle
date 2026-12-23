@@ -351,6 +351,7 @@ def test_registered_plus_pending_sources_and_live_operator_read(tmp_path, monkey
                                         key="native-initial", changes=[
                                             {"kind": "objective", "text": "Music composer", "source": sources["goal"]},
                                             {"kind": "decision", "choice": "Waveform", "source": sources["decision"]},
+                                            {"kind": "progress", "outcome": "Waveform selected", "source": sources["decision"]},
                                         ], **lead_auth)
                 assert result["type"] == "thread_ledger.thread.update.ok", result
                 live = await client.rpc("thread_ledger.thread.status", thread_id=identity)
@@ -358,6 +359,9 @@ def test_registered_plus_pending_sources_and_live_operator_read(tmp_path, monkey
                 assert live["current"]["objective"]["source"]["subject_id"] == "goal"
                 assert live["current"]["decisions"][0]["source"]["subject_id"] == "decision"
                 assert live["freshness"]["operator_messages_since_save"] == 0
+                overview = await client.rpc("thread_ledger.thread.list", overview=True, include_context=True)
+                row, = [row for row in overview["threads"] if row["thread_id"] == identity]
+                assert row["status_preview"] == "Waveform selected"
                 for checker, error in ((lambda c, s: True, "thread_public_append_unauthorized"),
                                        (lambda c, s: None, "thread_public_append_audience_unavailable")):
                     ledger.public_append_standing_checker = checker
@@ -925,8 +929,8 @@ def test_list_preview_revoked_operator_clears_optional_projection(tmp_path, monk
                 patch.setattr(h.store, "read_feature", revoke)
                 result = await client.rpc("thread_ledger.thread.list", **options)
             assert revoked
-            row, = [row for row in result["threads"] if row["thread_id"] == identity]
-            assert "status_preview" not in row
+            assert result["error_code"] == "thread_ledger_unauthorized"
+            assert "threads" not in result
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -954,3 +958,180 @@ async def test_list_preview_newer_progress_before_confirm_omits_stale_text(tmp_p
             assert "status_preview" not in await list_status_row(h)
         assert changed
         assert (await list_status_row(h))["status_preview"] == "New progress"
+
+
+def test_list_origin_attention_agrees_across_views(tmp_path):
+    from test_thread_filing import run_with_questions, seed_question
+    from test_thread_registry import configure, opened
+
+    async def journey(h, db):
+        await configure(h)
+        identity = await opened(h, "Origin only")
+        seed_question(db, "origin-only")
+        with db._conn:
+            db._conn.execute("UPDATE agent_questions SET origin_thread_id=? WHERE question_id='origin-only'", (identity,))
+        options = dict(overview=True, include_context=True)
+        for args in (options, dict(options, view="open_attention"), dict(options, state="open", view="open_attention")):
+            row, = (await command(h, "list", **args))["threads"]
+            assert row["waiting"] is True
+
+    run_with_questions(tmp_path, journey)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_list_revoked_attention_without_progress(tmp_path, monkeypatch):
+    from contextlib import closing
+    from _shared.notifications_store import NotificationStore
+    from test_advisor_rule_forward import operator
+    from test_assistant_composite_addressing import _run
+    from test_thread_direct import prepare
+    from test_thread_filing import seed_question
+    from test_thread_record import opened, rpc
+    from test_thread_start import clients
+
+    monkeypatch.chdir(tmp_path)
+
+    async def journey(h):
+        await prepare(h)
+        identity = await opened(h, "Attention only")
+        shown = await rpc(h, "thread.show", thread_id=identity)
+        finished = await rpc(h, "thread.finish", thread_id=identity, request_id="finish-attention",
+                             expected_revision=shown["revision"], reason="Operator decision", evidence="Complete")
+        assert finished["state"] == "finished"
+        h.ledger.questions_path = str(tmp_path / "proof.db")
+        with closing(NotificationStore(h.ledger.questions_path)) as db:
+            seed_question(db, "origin-only")
+            with db._conn:
+                db._conn.execute("UPDATE agent_questions SET origin_thread_id=? WHERE question_id='origin-only'", (identity,))
+        async with clients(h, tmp_path) as (_, (credential, phone)), operator(h, phone) as client:
+            options = dict(overview=True, include_context=True, view="open_attention")
+            before = await client.rpc("thread_ledger.thread.list", **options)
+            row, = [row for row in before["threads"] if row["thread_id"] == identity]
+            assert row["waiting"] is True and row["state"] == "finished"
+            original = h.store.read_feature
+            revoked = False
+
+            async def revoke(fn, **kwargs):
+                nonlocal revoked
+                result = await original(fn, **kwargs)
+                if not revoked and fn.__name__ == "read_previews":
+                    h.server.operator_credential_registry.revoke(credential)
+                    revoked = True
+                return result
+
+            with monkeypatch.context() as patch:
+                patch.setattr(h.store, "read_feature", revoke)
+                result = await client.rpc("thread_ledger.thread.list", **options)
+            assert revoked
+            assert result["error_code"] == "thread_ledger_unauthorized"
+            assert "threads" not in result
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.asyncio
+async def test_list_malformed_pointer_omits_only_its_progress(tmp_path):
+    async with daemon(tmp_path) as h:
+        desk = await public_thread(h)
+        source = await input_source(h, "progress-source")
+        await update(h, "one", [{"kind": "objective", "text": "Goal", "source": source},
+                               {"kind": "progress", "outcome": "Visible", "source": source}])
+        assert (await list_status_row(h))["status_preview"] == "Visible"
+        other = (await command(h, "open", caller=desk, title="Other"))["thread_id"]
+        baseline = await command(h, "list", overview=True, include_context=True)
+        identities = {row["thread_id"] for row in baseline["threads"]}
+        def sibling(conn):
+            stamp = "2026-12-22T10:00:00Z"
+            records = [{"kind": "objective", "text": "Other goal", "sequence": 1, "saved_at": stamp, "source": None},
+                       {"kind": "progress", "outcome": "Other visible", "sequence": 2, "saved_at": stamp, "source": None}]
+            with conn:
+                conn.execute("INSERT INTO v2_thread_status_batches VALUES (?,?, 'node:writer','g','digest',1,2,?,'null',?)",
+                             (other, "other-progress", stamp, json.dumps(records)))
+        await h.store.submit(sibling)
+        for malformed in ("[]", "not JSON"):
+            def corrupt(conn):
+                with conn:
+                    conn.execute("UPDATE v2_thread_entries SET pointer_json=? WHERE subject_kind='operator_message' AND subject_id='progress-source'", (malformed,))
+            await h.store.submit(corrupt)
+            result = await command(h, "list", overview=True, include_context=True)
+            assert {row["thread_id"] for row in result["threads"]} == identities
+            previews = {row["thread_id"]: row["status_preview"] for row in result["threads"] if "status_preview" in row}
+            assert previews == {other: "Other visible"}
+
+
+def test_list_question_source_batch_proof_does_not_scan_filing_history(tmp_path):
+    import thread_status as status
+    import thread_tags as tags
+    from test_thread_filing import run_with_questions, seed_question
+    from test_thread_registry import configure, opened
+
+    async def journey(h, db):
+        await configure(h)
+        identities = [await opened(h, f"Thread {index}") for index in range(12)]
+        keys = [f"list-proof-{index}" for index in range(len(identities))]
+        for key in keys:
+            seed_question(db, key)
+        sources = [tags.question_entry(tags.question_row(db._conn, key)) for key in keys]
+        stamp = "2026-12-22T10:00:00Z"
+
+        def seed(conn, pairs):
+            with conn:
+                for identity, entry in pairs:
+                    tags.ensure_entry(conn, entry)
+                    conn.execute("""INSERT INTO v2_thread_tags(subject_kind,subject_stream,subject_id,
+                        target_kind,target_id,origin,set_by,set_at) VALUES ('question','',?,'thread',?,'manual','operator:fixture',?)""",
+                        (entry.subject[2], identity, stamp))
+                    source = dict(zip(status.SOURCE_FIELDS, entry.subject), happened_at=tags.timestamp(tags.instant(entry.happened_at)))
+                    records = [{"kind": "objective", "text": "Goal", "sequence": 1, "saved_at": stamp, "source": source},
+                               {"kind": "progress", "outcome": "Proven", "sequence": 2, "saved_at": stamp, "source": source}]
+                    conn.execute("INSERT INTO v2_thread_status_batches VALUES (?,?, 'node:writer','g','digest',1,2,?,'null',?)",
+                                 (identity, "proof", stamp, json.dumps(records)))
+
+        async def measure():
+            original = h.store.read_feature
+            reads = {}
+
+            async def traced(fn, **kwargs):
+                if fn.__name__ not in {"read_previews", "confirm_previews"}:
+                    return await original(fn, **kwargs)
+                def wrapper(conn):
+                    statements, ticks = [], [0]
+                    conn.set_trace_callback(statements.append)
+                    def count():
+                        ticks[0] += 1
+                        return 0
+                    conn.set_progress_handler(count, 100)
+                    try:
+                        return fn(conn)
+                    finally:
+                        conn.set_trace_callback(None)
+                        conn.set_progress_handler(None, 0)
+                        assert not any("AS members CROSS JOIN" in sql or "AS title" in sql for sql in statements)
+                        reads[fn.__name__] = (len(statements), ticks[0])
+                return await original(wrapper, **kwargs)
+
+            h.store.read_feature = traced
+            try:
+                reply = await command(h, "list", overview=True, include_context=True, view="open_attention")
+            finally:
+                h.store.read_feature = original
+            return sum(row.get("status_preview") == "Proven" for row in reply["threads"]), reads
+
+        await h.store.submit(lambda conn: seed(conn, zip(identities[:1], sources[:1])))
+        one, cost_one = await measure()
+        await h.store.submit(lambda conn: seed(conn, zip(identities[1:], sources[1:])))
+        many, cost_many = await measure()
+        assert (one, many) == (1, len(identities))
+        assert {key: value[0] for key, value in cost_one.items()} == {key: value[0] for key, value in cost_many.items()}
+
+        def dense(conn):
+            with conn:
+                conn.executemany("INSERT INTO v2_thread_events(thread_id,operation,actor,created_at) VALUES (?,'filed','operator:fixture',?)",
+                                 ((identity, stamp) for identity in identities for _ in range(500)))
+        await h.store.submit(dense)
+        dense_count, dense_cost = await measure()
+        assert dense_count == many
+        assert {key: value[0] for key, value in dense_cost.items()} == {key: value[0] for key, value in cost_many.items()}
+        assert all(dense_cost[key][1] <= value[1] + 2 for key, value in cost_many.items())
+
+    run_with_questions(tmp_path, journey)

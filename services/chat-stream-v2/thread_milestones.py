@@ -40,6 +40,8 @@ def _matches(row, entry):
 
 
 def _visible(conn, row, actor):
+    if not isinstance(row.get("pointer"), dict):
+        return False
     for stream in (row["subject_stream"], row["author"], row["pointer"].get("asker")):
         if thread_direct.reserved_name(stream) or thread_direct.membership(conn, stream) is not None:
             return False

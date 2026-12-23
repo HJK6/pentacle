@@ -1638,6 +1638,12 @@ class ThreadLedger:
                 except (FeatureReadTimeout, RuntimeError, *thread_status.SOURCE_ERRORS):
                     # Optional historical proof must never discard the ordinary list.
                     pass
+                # Even an attention-only row can reveal an open question.
+                # Confirm the current operator after every optional read, before returning.
+                try:
+                    thread_record.operator(self, auth)
+                except ValueError as exc:
+                    raise ValueError(UNAUTHORIZED) from exc
             if action == "timeline" and "anchor_key" in args:
                 # Re-run the same exact full read on a fresh snapshot. A still
                 # visible compact source does not retain full-body authority.

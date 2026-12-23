@@ -309,12 +309,21 @@ a plain optional `status_preview` from the newest visible authored progress.
 Use its result or outcome only, collapse whitespace and truncate to 160
 Unicode codepoints including any ellipsis. No objective, next action, owner
 or earlier-progress fallback is returned. The service checks at most 64 rows
-and 12 recent changed batches per eligible row in a bounded indexed query,
-verifies each selected fact with the existing Status source resolver, and
-confirms on a fresh history read. Timeouts, uncertain or inaccessible facts,
-private or merged-away IDs and response-budget exhaustion omit the preview
-without dropping the row or changing its activity time. Older services may
-omit the field entirely.
+and 12 recent changed batches per eligible row. It selects the newest batch
+first, checking older batches only when needed. One batched scope check and
+one exact-subject membership read prove candidate visibility. Question and
+operator sources use batched source reads with the same Status proof; up to
+four other local source proofs use the exact resolver. The list omits Git
+sources. A fresh history read confirms the result. Timeouts, uncertain or
+inaccessible facts, private or merged-away IDs and response-budget exhaustion
+omit the preview without dropping the row or changing its activity time.
+Older services may omit the field entirely.
+
+All overview views prove waiting from both open linked questions and open
+question origins, including before their tagging pass. An unavailable origin
+store leaves absence unknown. The operator credential is checked again before
+returning an overview, including attention-only rows; a revoked credential
+receives the existing unauthorized response.
 
 The Web conversation canvas uses the canonical `pentacle-chat-core/lane_hues.json`
 palette bundled with the renderer. A current contextual show with an assigned
