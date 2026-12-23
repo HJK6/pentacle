@@ -322,8 +322,14 @@ def read_unit(path: Path) -> dict | None:
             data = plistlib.loads(raw)
             if b"Pentacle managed service" not in raw and data.get("Label") != "com.pentacle.chat-streamd-v2":
                 return None
-            return {"label": data["Label"], "path": str(path), "argv": data["ProgramArguments"],
+            unit = {"label": data["Label"], "path": str(path), "argv": data["ProgramArguments"],
                     "cwd": data.get("WorkingDirectory"), "env": data.get("EnvironmentVariables", {})}
+            # A property list can parse with values of the wrong type; treat that unit as malformed.
+            strings = isinstance(unit["argv"], list) and all(isinstance(v, str) for v in unit["argv"])
+            env = isinstance(unit["env"], dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in unit["env"].items())
+            if not (isinstance(unit["label"], str) and strings and env and isinstance(unit["cwd"], (str, type(None)))):
+                return None
+            return unit
         text = raw.decode()
         if "Pentacle managed service" not in text and path.name != "pentacle-chat-streamd-v2.service":
             return None

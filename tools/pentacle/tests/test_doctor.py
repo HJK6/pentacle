@@ -80,7 +80,7 @@ class DoctorTest(unittest.TestCase):
             python = str(venv / "bin/python")
             self.assertNotEqual(subprocess.run([python, "-c", "import pip"], capture_output=True).returncode, 0)
             site = next((venv / "lib").glob("python*/site-packages"))
-            for name, version in (("Demo_Pkg", "1.2.0"), ("other", "2.10.1")):
+            for name, version in (("Demo_Pkg", "1.2.0"), ("other", "2.10.1"), ("early", "1.0a2"), ("local-build", "1.0+local")):
                 info = site / f"{name}-{version}.dist-info"
                 info.mkdir()
                 (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
@@ -92,6 +92,12 @@ class DoctorTest(unittest.TestCase):
             self.assertNotEqual(check("demo-pkg==1.2.0\nmissing-pkg==1.0\n"), 0)
             self.assertNotEqual(check("demo-pkg==1.3.0\n"), 0)
             self.assertNotEqual(check("other>=2.11\n"), 0)
+            # Pre-release numbers count; epochs and local versions are refused without packaging.
+            self.assertEqual(check("early>=1.0a1,<1.0\n"), 0)
+            self.assertNotEqual(check("early>=1.0a10\n"), 0)
+            self.assertNotEqual(check("early>=1.0b1\n"), 0)
+            self.assertNotEqual(check("local-build==1.0\n"), 0)
+            self.assertNotEqual(check("demo-pkg>=1!1.0\n"), 0)
 
     def test_live_is_opt_in(self):
         facts = self.facts()

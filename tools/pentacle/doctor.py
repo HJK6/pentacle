@@ -100,16 +100,26 @@ except ImportError:
     except ImportError:
         Requirement = None  # An interpreter without pip or packaging, such as a uv environment.
 
+PRE = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2, "pre": 2, "preview": 2}
+
 def release(value):
-    found = re.match(r"v?(\d+(?:\.\d+)*)(.*)", value.strip().lower())
+    # PEP 440 ordering for release, pre, post and dev parts. Epochs and local versions are refused.
+    found = re.fullmatch(r"v?(\d+(?:\.\d+)*)(?:[-_.]?(a|alpha|b|beta|rc|c|preview|pre)[-_.]?(\d*))?"
+                         r"(?:-(\d+)|[-_.]?(?:post|rev|r)[-_.]?(\d*))?(?:[-_.]?dev[-_.]?(\d*))?", value.strip().lower())
     if not found:
         raise ValueError(value)
-    parts, rest = [int(v) for v in found.group(1).split(".")], found.group(2)
+    number, phase, pre, implicit_post, post, dev = found.groups()
+    parts = [int(v) for v in number.split(".")]
     while len(parts) > 1 and parts[-1] == 0:
         parts.pop()
-    # A pre-release or dev suffix sorts before its release, a post release after it.
-    suffix = rest.lstrip(".-_")
-    return (tuple(parts), 0.5 if not suffix else 1 if re.match(r"(post|rev|r(?!c))", suffix) else 0)
+    posted = implicit_post is not None or post is not None
+    if phase:
+        pre_key = (PRE[phase], int(pre or 0))
+    else:
+        pre_key = (-1, 0) if dev is not None and not posted else (3, 0)  # A bare dev release sorts first.
+    post_key = int(implicit_post or post or 0) if posted else -1
+    dev_key = (0, int(dev or 0)) if dev is not None else (1, 0)
+    return (tuple(parts), pre_key, post_key, dev_key)
 
 def compatible(version, specifiers):
     have = release(version)
