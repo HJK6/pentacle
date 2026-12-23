@@ -190,3 +190,20 @@ test('malformed optional visible time is omitted independently from the browse r
     assert.equal(decodeThreadList({ ...fixture.list, threads: [{ ...row, last_visible_at }] })?.threads[0].last_visible_at, last_visible_at);
   }
 });
+
+test('invalid optional publication request IDs do not remove a page or give it an input identity', () => {
+  const { entries, next_key } = fixture.timeline;
+  for (const request_id of [null, '', '  ', 0, false, [], {}]) {
+    const publication = Object.freeze({ ...entries[0], subject_kind: 'publication', entry_kind: 'publication', request_id });
+    const wire = { ...fixture.timeline, entries: [publication, ...entries.slice(1)] };
+    const page = decodeThreadTimeline(wire);
+    assert.ok(page);
+    assert.equal('request_id' in page.entries[0], false);
+    assert.deepEqual(page.entries[0], (({request_id, ...row}) => row)(publication));
+    assert.equal(page.entries[1], entries[1]);
+    assert.equal(page.next_key, next_key);
+    assert.equal(decodeThreadTimeline({ ...wire, next_key: null }), null);
+    assert.equal(decodeThreadTimeline({ ...wire, entries: [{ ...publication, subject_id: '' }, ...entries.slice(1)] }), null);
+  }
+  assert.equal(decodeThreadTimeline(fixture.timeline), fixture.timeline);
+});

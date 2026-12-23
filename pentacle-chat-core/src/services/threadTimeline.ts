@@ -156,15 +156,23 @@ export function decodeThreadTimeline(value: unknown): ThreadTimelinePage | null 
     || (value.paused !== undefined && typeof value.paused !== 'boolean')
     || (value.reached !== undefined && !record(value.reached))
     || (value.text !== undefined && typeof value.text !== 'string')) return null;
-  for (const row of value.entries) {
+  let entries: Record<string, unknown>[] | undefined;
+  for (let index = 0; index < value.entries.length; index++) {
+    const row = value.entries[index];
     if (!record(row) || !nonempty(row.subject_kind) || typeof row.subject_stream !== 'string'
       || !nonempty(row.subject_id) || !nonempty(row.entry_kind) || !nonempty(row.happened_at)
       || typeof row.author !== 'string' || typeof row.opening_words !== 'string' || typeof row.detail !== 'string'
       || typeof row.source_missing !== 'boolean' || !record(row.pointer)
       || (row.full_text !== undefined && typeof row.full_text !== 'boolean')
       || (row.text !== undefined && typeof row.text !== 'string')
-      || (row.full_text === true && typeof row.text !== 'string')
-      || (row.request_id !== undefined && !nonempty(row.request_id))) return null;
+      || (row.full_text === true && typeof row.text !== 'string')) return null;
+    // Publications may have no originating send. A malformed optional ID
+    // cannot correlate a receipt, but it does not invalidate the history.
+    if ('request_id' in row && (!nonempty(row.request_id) || !row.request_id.trim())) {
+      entries ??= [...value.entries];
+      const { request_id, ...entry } = row;
+      entries[index] = entry;
+    }
   }
   if (!value.entries.length) return value.next_key === null ? value as unknown as ThreadTimelinePage : null;
   const last = value.entries[value.entries.length - 1] as Record<string, unknown>;
@@ -172,7 +180,7 @@ export function decodeThreadTimeline(value: unknown): ThreadTimelinePage | null 
   const next = value.next_key;
   if (!Array.isArray(next) || next.length !== 4
     || !expected.every((part, index) => next[index] === part)) return null;
-  return value as unknown as ThreadTimelinePage;
+  return (entries ? { ...value, entries } : value) as unknown as ThreadTimelinePage;
 }
 
 /** Older daemons omit these optional proofs; malformed metadata grants no milestone. */
