@@ -399,8 +399,10 @@ async def run_drill(state_dir: Path, *, composite_stream: str, binding_name: str
         settings = {"PENTACLE_ASSISTANT_COMPOSITE_ENABLED": "1", "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": composite_stream,
             "PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID": holder, "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": generation}
         dispatched = []
+        dispatch_recorded = asyncio.Event()
         async def dispatch(route):
             dispatched.append(route["dispatch_id"])
+            dispatch_recorded.set()
             return {"delivery": "landed"}
         registry = operator_auth.OperatorCredentialRegistry(state_dir / "fixture-operator.json")
         registry.initialize()
@@ -493,11 +495,11 @@ async def run_drill(state_dir: Path, *, composite_stream: str, binding_name: str
                 sent = await operator_rpc("send", "send", stream_id=composite_stream, text="recovery drill ping",
                     optimistic_id="drill-input")
                 require(not sent.get("error_code"), "rpc:send")
-        route = None
+        # Route resolution commits before the dispatcher runs.
         async with asyncio.timeout(5):
-            while not route or route["routing_state"] != "resolved":
-                route = await store.get_assistant_composite_route(stream_id=composite_stream, input_identity="drill-input")
-                await asyncio.sleep(.01)
+            await dispatch_recorded.wait()
+            route = await store.get_assistant_composite_route(stream_id=composite_stream, input_identity="drill-input")
+        require(route is not None and route["routing_state"] == "resolved", "route:resolved")
         require(route["route_target"] == DRILL_STREAM and len(dispatched) == 1, "route:single_fixture_dispatch")
         async with _connection(port, DRILL_STREAM, drill_token) as rpc:
             fields = dict(composite_stream_id=composite_stream, dispatch_id=route["dispatch_id"],
@@ -521,6 +523,7 @@ async def run_drill(state_dir: Path, *, composite_stream: str, binding_name: str
             result["restart_rpc"] = await _projections(rpc, expected, composite_stream)
             binding = await rpc("assistant.binding", "restart-binding")
             require(binding.get("stream_id") == DRILL_STREAM, "restart:binding")
+        require(dispatched == [route["dispatch_id"]], "route:single_fixture_dispatch")
         result["foreign_stale_refused"] = True
         result["final_replies"] = 1
         result["external_dispatches"] = 0
