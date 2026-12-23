@@ -2332,3 +2332,42 @@ test('voice handoff waits for the actual row while conversation painting is held
   assert.equal(page.doc.querySelector('.threads-history [data-next-voice-pending]'), null);
   assert.equal(voiceOrderTexts(page).filter(row => row.includes('Selection held voice')).length, 1);
 });
+
+test('receipt-before-reload remains visible through failed latest pages, then exact echo', async t => {
+  let sent, phase = 'initial', attempted = 0;
+  const neighbor = voiceOrderReply('2026-12-23T00:37:00Z', 'Previous reply');
+  // The service has saved the input before returning saved. No successful
+  // post-receipt history response can omit it in this short ledger.
+  const first = await recordPanel(t, {reply(frame) {
+    if (frame.type === appendV2) { sent = frame; return savedMedia(); }
+    if (frame.type === lookupV2) return {original_request_id: frame.original_request_id, ...savedMedia()};
+  }, timeline() {
+    if (phase === 'initial') return timelinePage([neighbor]);
+    attempted++;
+    throw new Error('temporary timeline transport failure');
+  }});
+  phase = 'offline';
+  await first.send('Confirmed before failed reload');
+  assert.equal(attempted, 1);
+  assert.equal((await first.box.records.list(threadId))[0].state, 'saved');
+  assert.equal(voiceOrderTexts(first).filter(row => row.includes(sent.input)).length, 1,
+    'mounted confirmed row survives failure');
+  await first.close();
+
+  let onlineHistory = false, failedReads = 0;
+  const reopened = await recordPanel(t, {store: first.store, reply(frame) {
+    if (frame.type === lookupV2) return {original_request_id: frame.original_request_id, ...savedMedia()};
+  }, timeline() {
+    if (!onlineHistory) { failedReads++; throw new Error('temporary timeline transport failure after reload'); }
+    return timelinePage([voiceOrderEcho(sent, '2026-12-23T00:38:00Z'), neighbor]);
+  }});
+  assert.equal(failedReads, 1);
+  assert.equal((await reopened.box.records.list(threadId))[0].state, 'saved');
+  const afterFailedReload = voiceOrderTexts(reopened).filter(row => row.includes(sent.input)).length;
+  onlineHistory = true;
+  await reopened.refresh();
+  const afterSuccess = voiceOrderTexts(reopened).filter(row => row.includes(sent.input)).length;
+  assert.equal(afterSuccess, 1);
+  assert.equal(reopened.calls(appendV2).length, 0);
+  assert.equal(afterFailedReload, 1, 'a failed later page does not retire a confirmed send');
+});

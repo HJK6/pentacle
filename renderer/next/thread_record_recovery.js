@@ -30,10 +30,11 @@ function createThreadRecordRecovery({ host, threadId, records, actions, readable
       if (presentation.working) working.add(id);
       else if (presentation.state === 'sent') resolved.add(id);
       if (destinationThreadId && destinationThreadId !== threadId) continue;
-      // Do not append old saved messages from outside the loaded history.
+      // A cold confirmed record uses the initial read fence (zero). It
+      // stays projected until a successful newest read or its exact echo.
       if (presentation.state !== 'sent') visible.add(id);
       else if (visible.has(id) && !confirmationReads.has(id)) confirmationReads.set(id, latestRead());
-      sends.set(id, { local: visible.has(id), happenedAt, confirmedAfter: confirmationReads.get(id), text: intent.input, attachments: intent.attachments, voice: intent.voice,
+      sends.set(id, { local: true, happenedAt, confirmedAfter: confirmationReads.get(id), text: intent.input, attachments: intent.attachments, voice: intent.voice,
         ...(presentation.state === 'sent' ? { receiptCaption: 'sent' } : { sendState: presentation.state }),
         ...(presentation.retry && writable() && { optimisticId: id }) });
     }
