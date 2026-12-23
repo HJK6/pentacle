@@ -83,6 +83,10 @@ class Hosts:
 class Sessions:
     local_host = LOCAL
 
+    def get(self, stream_id):
+        # The live registry knows the local seat, so a local Stop reads no store row.
+        return {"provider": "claude"} if stream_id == f"{LOCAL}:{NAME}" else None
+
     def assert_local(self, host, what):
         if host != LOCAL:
             raise VerbError("unsupported_host", f"{host} is not local for {what}")

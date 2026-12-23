@@ -274,8 +274,12 @@ class UIVerbs:
         # mirror (lane 4); without it v2 reports the honest `interrupt_unconfirmed`
         # rather than claiming a confirmed landing. The Cursor REPL reads Escape
         # as the start of a paste; its interrupt key is Ctrl-C.
-        live = getattr(self.sessions, "get", lambda _sid: None)(f"{host}:{name}") or {}
-        key = "C-c" if live.get("provider") == "cursor" else "Escape"
+        provider = (self.sessions.get(f"{host}:{name}") or {}).get("provider")
+        if not provider:
+            # Boot starts serving before adoption rebuilds the registry; the
+            # stored row then decides, so a restored Cursor seat still gets Ctrl-C.
+            provider = (await self.store.fetch_session(host, name) or {}).get("provider")
+        key = "C-c" if provider == "cursor" else "Escape"
         async with self._maintenance_guard(host,name):
             await tmux.run("send-keys", "-t", f"={name}:", key)
         return {"type": "send.interrupt.ok", "request_id": rid, "host": host, "session_name": name,

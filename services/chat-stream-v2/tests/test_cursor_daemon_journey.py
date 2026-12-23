@@ -185,14 +185,24 @@ def test_turns_stop_refusals_usage_and_restart(cell):
     assert after['status'] == 'open'
     assert (after['session_generation'], after['claude_session_id']) == (seat['session_generation'], seat['claude_session_id'])
     assert cell.namespace.run('list-panes', '-t', '=cj-seat', '-F', '#{pane_id}|#{pane_pid}').stdout == pane_before
+    assert inspect_usage(cell, 'cj-seat')['tokens'] == totals, 'restart replay counted nothing again'
     send(cell, 'cj-seat', 'restarted delta')
     wait(lambda: 'OK delta' in texts(cell, 'cj-seat', 'ASSIST_TEXT'), what='turn after restart')
+    # W4 then W11: the restored seat still gets Ctrl-C, not Escape.
+    send(cell, 'cj-seat', 'again [stub:slow]')
+    wait(lambda: len(stub.calls('turn_child')) == 2, what='slow turn after restart')
+    stopped = rm.rpc(cell.daemon.url, {'type': 'send.interrupt', 'host': rm.LOCAL_HOST, 'session_name': 'cj-seat'})
+    assert stopped['type'] == 'send.interrupt.ok' and stopped['interrupted'] is True, stopped
+    wait(lambda: texts(cell, 'cj-seat').count('Cursor turn interrupted') == 2, what='interrupt after restart')
+    assert not pgid_alive(stub.calls('turn')[-1]['pgid'])
     ids = [event_id for event_id, _ in events(cell, 'cj-seat')]
     assert ids[:len(before_events)] == before_events, 'earlier events unchanged and in order'
     assert texts(cell, 'cj-seat').count(PLAN) == 1
     assert texts(cell, 'cj-seat').count(REFUSED) == 2
     assert texts(cell, 'cj-seat', 'ASSIST_TEXT').count('OK alpha') == 1
     wait(lambda: inspect_usage(cell, 'cj-seat')['tokens'] == plus(totals, AUTO), what='usage after restart')
+    send(cell, 'cj-seat', 'final eta')
+    wait(lambda: 'OK eta' in texts(cell, 'cj-seat', 'ASSIST_TEXT'), what='turn after the second Stop')
 
 
 def test_refusals_reach_the_spawn_frame(cell):
