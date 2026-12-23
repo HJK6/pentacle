@@ -372,12 +372,31 @@ def settle(conn, stream, message):
         _withdraw_unsent(conn, notice, "duty_closed")
 
 
+def follow_desk(conn, route):
+    """The route of a returning message at a live desk seat, or None while there is none.
+
+    A lead can hold a message for longer than the desk keeps its seat."""
+    from store_host_transfer import successor
+    from store_routing import _original_owner
+    from v2_runtime import primary_assistant_name
+
+    if leads.seat_active(conn, *successor(conn, *_original_owner(route))):
+        return route
+    desk = conn.execute("SELECT stream_id,generation FROM v2_assistant_direct_binding WHERE name=?",
+                        (primary_assistant_name(),)).fetchone()
+    if not desk or not leads.seat_active(conn, *desk):
+        return None
+    conn.execute(f"""UPDATE {tags.ROUTE_TABLE} SET route_target=?,route_target_generation=?,
+        route_json=json_remove(route_json,'$.carry') WHERE route_id=?""", (*desk, route["route_id"]))
+    return conn.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE route_id=?", (route["route_id"],)).fetchone()
+
+
 def give_back(conn, stream, message, reason, *, note=None):
     if note is not None:
         conn.execute("UPDATE v2_home_route_marks SET return_note=? WHERE stream_id=? AND message_id=?",
                      (note, stream, message))
     if not duty.give_back(conn, stream, message, reason, note=note):
-        raise ValueError("thread_duty_not_open")
+        raise ValueError("thread_desk_unavailable" if open_duty(conn, stream, message) else "thread_duty_not_open")
 
 
 def hand_back(conn, ledger, writer, message, reason):
@@ -420,7 +439,8 @@ def set_mode(conn, ledger, args, role, actor):
             {"value": value, "ruling_message_id": reference, "set_by": actor, "set_at": tags.timestamp()})))
     if value != "on":
         for current in open_duties(conn, ledger.composite_stream):
-            give_back(conn, ledger.composite_stream, current["message_id"], "route_off")
+            # The periodic check returns what no desk could take now.
+            duty.give_back(conn, ledger.composite_stream, current["message_id"], "route_off")
 
 
 # --- cases ------------------------------------------------------------------

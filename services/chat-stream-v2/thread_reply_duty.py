@@ -317,12 +317,15 @@ def give_back(conn, stream, message, reason, *, note=None):
         reason = reason(route, thread, acknowledged, now)
     if not reason:
         return False
+    marked = thread_home_route.marked(conn, stream, message)
+    if marked and (route := thread_home_route.follow_desk(conn, route)) is None:
+        return False
     conn.execute("""INSERT INTO v2_thread_lead_returns
         (stream_id,message_id,thread_id,returned_at,reason,acknowledged) VALUES (?,?,?,?,?,?)""",
         (stream, message, thread["thread_id"], timestamp(now), reason, acknowledged))
     project_turn(conn, route)
     _notify(conn, route, thread, reason, acknowledged, note)
-    if thread_home_route.marked(conn, stream, message):
+    if marked:
         thread_home_route.settle(conn, stream, message)
     return True
 

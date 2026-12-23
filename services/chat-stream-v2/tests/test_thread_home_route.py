@@ -9,13 +9,14 @@ import thread_home_route as route
 import thread_tags
 from outbound_notices import OutboundNoticeQueue
 from test_advisor_rule_forward import input_row, operator
-from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, _run
+from test_assistant_composite_addressing import ALIAS, COMPOSITE_CHAT, SEAT_A, SEAT_B, _run
 from test_assistant_home_protection import seat
 from test_assistant_thread_origins import direction, history
 from test_thread_cutover import cutoff
 from test_thread_direct import prepare
 from test_thread_record import enable, opened, rpc
 from test_thread_start import clients
+from thread_reply_duty import return_due
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 STRICT = "assistant.strict_publication.enabled"
@@ -388,6 +389,72 @@ def test_hand_back_and_take_back(tmp_path, monkeypatch, acknowledged):
     journey_of(tmp_path, monkeypatch, body)
 
 
+async def replace_desk(h, name="fixture:desk"):
+    """The desk moves to a new seat and its old one closes, as main.py reports every close."""
+    from test_thread_leads import seat as open_seat
+    created = await open_seat(h, name)
+    await h.store.recover_assistant_binding(name=ALIAS, target_stream_id=name,
+                                            target_generation=created["session_generation"])
+    await h.composite.load_binding()
+    host, session = h.desk["stream_id"].split(":")
+    await h.store.update_session(host, session, status="closed", closed_at="2026-12-23T00:00:00Z", pane_status="pane_dead")
+    await h.composite.target_closed(h.desk["stream_id"], h.desk["session_generation"])
+    h.desk = h.peer(stream_id=name, session_generation=created["session_generation"])
+
+
+@both
+@pytest.mark.parametrize("ending", ["final", "returned", "take_back"])
+def test_the_duty_outlives_the_desks_seat(tmp_path, monkeypatch, acknowledged, ending):
+    async def body(h, client):
+        await held(h, client, acknowledged)
+        await replace_desk(h)
+        shown = await rpc(h, "thread.show", thread_id=h.thread)
+        assert [item["message_id"] for item in shown["held"]] == ["one"]
+        if ending == "take_back":
+            await rpc(h, "thread.take-back", h.desk, message_id="one", reason="lead_unreachable")
+        else:
+            await reply(h, ending)
+        row = await input_row(h, "one")
+        assert row["delivery_state"] == "landed"
+        if ending != "final":
+            notice, = await query(h, "SELECT recipient_stream_id FROM v2_outbound_notices WHERE kind='thread_lead_return'")
+            assert notice["recipient_stream_id"] == h.desk["stream_id"]
+            if not acknowledged:
+                own = json.loads(row["route_json"])["home_thread_id"]
+                again = await h.composite.classify(
+                    dict(dispatch_id=row["dispatch_id"], request_id="again", inputs={"one": {"tags": ["thread:" + own]}},
+                         _auth_context=h.desk), actor_stream_id=h.desk["stream_id"])
+                assert again["status"] == "committed", again
+            await h.composite.publish(
+                dict(request_id="publish:" + row["dispatch_id"], composite_stream_id=COMPOSITE_CHAT,
+                     dispatch_id=row["dispatch_id"], reply_to_message_id="one", publish_kind="prose",
+                     response_state="final", message="From the desk.", owes="none", _auth_context=h.desk),
+                actor_stream_id=h.desk["stream_id"])
+        await rpc(h, "thread.finish", thread_id=h.thread)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_a_return_waits_for_a_live_desk(tmp_path, monkeypatch):
+    async def body(h, client):
+        from sessions import VerbError
+        await hand_over(h, client)
+        await replace_desk(h)
+        host, session = h.desk["stream_id"].split(":")
+        await h.store.update_session(host, session, status="closed", closed_at="2026-12-23T00:00:00Z", pane_status="pane_dead")
+        with pytest.raises(VerbError, match="thread_desk_unavailable"):
+            await reply(h, "returned")
+        assert await returned(h) is None
+        await switch(h, "off")
+        await return_due(h.composite)
+        assert await returned(h) is None
+        await replace_desk(h, "fixture:third")
+        await return_due(h.composite)
+        assert await returned(h) == "route_off"
+        notice, = await query(h, "SELECT recipient_stream_id FROM v2_outbound_notices WHERE kind='thread_lead_return'")
+        assert notice["recipient_stream_id"] == "fixture:third"
+    journey_of(tmp_path, monkeypatch, body)
+
+
 async def correct_mark(h, fields, key="one", revision=1):
     async with seat(h, SEAT_A) as desk:
         return await desk("assistant.classify", composite_stream_id=COMPOSITE_CHAT, correct_about=True,
@@ -524,7 +591,6 @@ class Turns:
 
 async def tick(h, age):
     now = time.time() + age
-    from thread_reply_duty import return_due
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(route.time, "time", lambda: now)
         await return_due(h.composite)

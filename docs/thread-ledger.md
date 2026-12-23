@@ -1150,6 +1150,9 @@ The duty ends only as follows. Silence alone never returns it.
 | The route mode leaves `on` | Returned (`route_off`) |
 
 Finishing and parking the thread fail with `thread_pending_reply` until then.
+Closing the desk's seat does not end the duty. A message returned after that
+goes to the desk's new seat. While no desk is live, the lead's `--return`
+fails with `thread_desk_unavailable` and the periodic check waits.
 A return is permanent and uses the notice described under
 [Return a message](#return-a-message-to-the-assistant). The desk can leave
 the mark out when it classifies a returned message.
