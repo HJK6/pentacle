@@ -648,3 +648,29 @@ def test_frozen_reply_rechecks_every_member_before_publication(tmp_path, monkeyp
         assert (await status(h, b))["state"] == ("answered" if change == "partial" else "saved")
 
     _run(tmp_path, journey, front_desk=True)
+
+
+def test_grouped_delegated_final_preserves_dated_promise_until_explicit_close(tmp_path, monkeypatch):
+    from test_thread_promises import SWITCH, pending, post, setup
+
+    monkeypatch.setenv(SWITCH, "1")
+    monkeypatch.setattr("thread_promises.ready", lambda conn, stream, store: True)
+
+    async def journey(h):
+        setup(h)
+        await delegated.prepare(h, commit=False)
+        await h.route("b")
+        await delegated.classify(h, inputs={key: {"tags": ["thread:" + h.thread]} for key in ("a", "b")})
+        promised = await post(h, "plan", owes="Send the build link", owes_due="+1h")
+        before, = await pending(h)
+        group, = (await h.ledger.request(PENDING, {"thread_id": h.thread}, h.lead))["reply_sets"]
+        assert group["members"] == ["a", "b"]
+        for state in ("acknowledged", "final"):
+            args = dict(message_id="a", state=state, message=state, reply_set=group["digest"])
+            await h.ledger.request("thread.reply", args, h.lead)
+            assert await pending(h) == [before]
+        assert not (await h.ledger.request(PENDING, {"thread_id": h.thread}, h.lead))["reply_sets"]
+        closed = await post(h, "link", "The link is ready.", closes=[promised["owed_id"]], expected_revision=1)
+        assert closed["closed_owed_ids"] == [promised["owed_id"]] and not await pending(h)
+
+    delegated.run(tmp_path, journey)
