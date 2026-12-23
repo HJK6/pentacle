@@ -147,3 +147,29 @@ for (const operation of ['append', 'status'] as const) {
     assert.equal(decode({ ...unknown, dispatch_id: null }), null);
   });
 }
+
+test('list status preview and attention are optional independent fields', () => {
+  const source = JSON.parse(readFileSync(new URL('./fixtures/thread-list-preview-v1.json', import.meta.url), 'utf8')).list;
+  const decoded = decodeThreadList(source);
+  assert.ok(decoded);
+  assert.deepEqual(decoded.threads.map(row => row.thread_id), source.threads.map((row: any) => row.thread_id));
+  assert.equal(decoded.threads[0].status_preview, 'The scroll fix is in review.');
+  assert.equal(decoded.threads[1].waiting, true);
+  assert.equal(decoded.threads[3].waiting, undefined);
+  assert.equal(decoded.threads[4].waiting, undefined);
+  assert.equal(decoded.threads[4].status_preview, undefined);
+  assert.equal(source.threads[4].waiting, 'true');
+});
+
+test('malformed or oversized preview alone is omitted and Unicode codepoint limits are exact', () => {
+  const row = fixture.list.threads[0];
+  const valid = '🎵'.repeat(159) + '…';
+  for (const status_preview of [null, false, 7, {}, [], '', '  ', 'a\nb', 'a\t b', 'a  b', 'a\u00a0b', '🎵'.repeat(161)]) {
+    const list = decodeThreadList({ ...fixture.list, threads: [{ ...row, status_preview }] });
+    assert.ok(list);
+    assert.equal(list.threads[0].status_preview, undefined);
+    assert.equal(list.threads[0].thread_id, row.thread_id);
+    assert.equal(list.threads[0].waiting, row.waiting);
+  }
+  assert.equal(decodeThreadList({ ...fixture.list, threads: [{ ...row, status_preview: valid }] })?.threads[0].status_preview, valid);
+});
