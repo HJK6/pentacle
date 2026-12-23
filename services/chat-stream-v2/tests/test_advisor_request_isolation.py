@@ -139,11 +139,11 @@ def test_unreadable_store_after_an_error_ends_the_pass(monkeypatch):
             serve, submit = sessions._serve, h.store.submit
             failed = []
 
-            async def broken(row, now):
+            async def broken(row, now, history):
                 if row["ruling_request_id"] == rows[0]["ruling_request_id"]:
                     failed.append(True)
                     raise sqlite3.OperationalError("fixture store failure")
-                return await serve(row, now)
+                return await serve(row, now, history)
 
             async def unreadable(fn, *args, **kwargs):
                 if failed and getattr(fn, "__name__", "") == "capacity":
@@ -163,7 +163,7 @@ def test_cancellation_passes_through(monkeypatch):
             rows = [await h.request(f"cancel-{i}") for i in range(2)]
             sessions = h.r.advisor_sessions
 
-            async def cancelled(row, now):
+            async def cancelled(row, now, history):
                 raise asyncio.CancelledError()
             monkeypatch.setattr(sessions, "_serve", cancelled)
             with pytest.raises(asyncio.CancelledError):
