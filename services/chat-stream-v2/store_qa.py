@@ -748,13 +748,16 @@ class QaStoreMixin:
                 if prior:
                     # An exact replay keeps the spec it was first commissioned
                     # on; actor, payload and routing are still compared below.
-                    # Naming another item is not a replay. A commission already
-                    # stored blank stays as it is.
+                    # Naming another item, also on one stored blank, is not
+                    # a replay.
                     spec = prior["spec_id"]
-                    if named and spec and named != spec:
+                    if named and named != spec:
                         raise QaError("qa_commission_conflict", "review commission cannot be rebound")
-                elif len(raw_candidates) > 1 and named_given and resolution_available:
-                    # A combined review keeps the work item it was sent for.
+                elif (raw_candidates and named_given and resolution_available
+                      and (len(raw_candidates) > 1 or "" not in candidates)):
+                    # A review keeps the work item it was sent for, which must
+                    # be one of the reviewer's. A single item that does not
+                    # resolve keeps admitting as before.
                     if not named or named not in candidates:
                         raise QaError("qa_spec_mismatch", "the named review spec is not one of the reviewer's specs")
                     spec = named
