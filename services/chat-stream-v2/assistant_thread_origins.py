@@ -8,6 +8,7 @@ from _shared.advisor_rule import OPERATOR_ORIGIN
 from retention import RetentionError
 import thread_direct
 import thread_home
+import thread_home_route
 import thread_record
 import thread_registry
 import thread_tags as tags
@@ -279,6 +280,9 @@ def _annotate(conn, stream, page):
             try:
                 if event.get("kind") == "USER":
                     origin = _input(conn, stream, identity, sequence)
+                    current = origin and thread_home_route.state_of(conn, stream, identity)
+                    if current and current["duty"]["state"] and origin.get("thread_id") == current["duty"]["thread_id"]:
+                        origin["duty"] = {key: current["duty"][key] for key in ("state", "revision")}
                 elif event.get("kind") == "ASSIST_TEXT":
                     origin = _publication(conn, stream, identity, sequence)
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,

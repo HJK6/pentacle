@@ -126,6 +126,8 @@ def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, acto
             WHERE source='desk_chat_started' AND subject_stream=? AND subject_id=?""",
             (tags.send_receipt_high_water(conn), stream_id, thread_id))
     sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation, handoff=handoff)
+    from thread_home_route import follow_lead
+    follow_lead(conn, thread_id, stream_id, generation)
     return sequence
 
 

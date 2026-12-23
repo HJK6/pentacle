@@ -35,8 +35,10 @@ def timestamp(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def admission(conn, route, *, classified, store):
-    """Called for admitted copies only, before either the copy or decision is written."""
+def admission(conn, route, *, classified, store, marked=False):
+    """Called for admitted copies only, before either the copy or decision is written.
+
+    A mark names its lead at any time, so the landing age does not apply to it."""
     import thread_tags as tags
 
     if tags.setting(conn, tags.LEAD_PUBLISH_MODE) != "reply":
@@ -52,7 +54,7 @@ def admission(conn, route, *, classified, store):
                     (route["stream_id"], dispatch, "dispatch_no_reply:" + dispatch)).fetchone():
         return "assistant", "already_handled"
     start = landed_at(json.loads(route["route_json"]))
-    if start is None or time.time() - start >= 120:
+    if not marked and (start is None or time.time() - start >= 120):
         return "assistant", "late"
     return "lead", None
 
@@ -62,12 +64,14 @@ def assistant_title():
     return os.environ.get("PENTACLE_ASSISTANT_COMPOSITE_TITLE", "").strip()[:120] or "The assistant"
 
 
-def instructions(message, start, acknowledged=False):
+def instructions(message, start, acknowledged=False, marked=False):
     command = shlex.join(["agent-orch", "thread-ledger", "thread", "reply", message])
     result = {"instruction": INSTRUCTION,
               "ack_command": command + ' --ack --message "<text>"',
               "final_command": command + ' --final --message "<text>"'}
-    if not acknowledged:
+    if marked:
+        result["return_command"] = command + ' --return --reason "<text>"'
+    elif not acknowledged:
         result["return_at"] = timestamp(start + UNANSWERED_AFTER_SECONDS)
     return result
 
@@ -77,7 +81,10 @@ def instruction_text(item):
              "THREAD_ID and add --reply-set DIGEST to the reply."]
     if "return_at" in item:
         lines.append(f"{assistant_title()} takes over at {item['return_at']} if you have not replied.")
-    return "\n".join([*lines, item["ack_command"], item["final_command"]])
+    lines += [item["ack_command"], item["final_command"]]
+    if "return_command" in item:
+        lines += ["If this message is not for you, hand it back.", item["return_command"]]
+    return "\n".join(lines)
 
 
 def _installed(conn):
@@ -145,6 +152,16 @@ def matches(targets, thread_id):
     return [value for kind, value in targets if kind == "thread"] == [thread_id]
 
 
+def selects(conn, stream, message, thread_id):
+    """Whether the message still belongs to this thread, by its mark or by its only thread tag."""
+    import thread_home_route
+    import thread_tags as tags
+
+    if thread_home_route.saved(conn, stream, message):
+        return thread_id in thread_home_route.ids_of(conn, stream, message)
+    return matches(tags.live_tags(conn, ("operator_message", stream, message)), thread_id)
+
+
 def open_inputs():
     from store_routing import pending_input
     return f"""FROM v2_thread_lead_deliveries d JOIN v2_assistant_composite_routes r
@@ -154,6 +171,7 @@ def open_inputs():
 
 def show(conn, stream, thread_id):
     from store_routing import _member_answered_conn
+    from thread_home_route import marked
 
     now = time.time()
     current, previous, lines = [], [], []
@@ -171,13 +189,14 @@ def show(conn, stream, thread_id):
             start = landed_at(json.loads(row["route_json"]))
             ack = _member_answered_conn(conn, stream, message)
             item = dict(message_id=message, age_s=max(0, int(now - start)), acknowledged=ack,
-                        **instructions(message, start, ack))
+                        **instructions(message, start, ack, marked(conn, stream, message)))
             current.append(item)
             lines.append(f"Held {message}, age {item['age_s']}s, acknowledged={ack}\n" + instruction_text(item))
     return {"held": current, "returned": previous}, lines
 
 
 def _reason(conn, store, route, thread, acknowledged, now):
+    import thread_home_route
     import thread_leads
     import thread_tags as tags
 
@@ -188,15 +207,17 @@ def _reason(conn, store, route, thread, acknowledged, now):
         return "mode_off"
     if not store._strict_publication_state_conn(conn, stream)["enabled"]:
         return "strict_off"
-    targets = tags.live_tags(conn, ("operator_message", stream, route["input_identity"]))
-    if not matches(targets, thread["thread_id"]):
+    marked = thread_home_route.marked(conn, stream, route["input_identity"])
+    if marked and thread_home_route.mode(conn) != "on":
+        return "route_off"
+    if not selects(conn, stream, route["input_identity"], thread["thread_id"]):
         return "retagged"
     if thread["state"] != "open":
         return "thread_not_open"
     if not thread_leads.qualifies(conn, thread["thread_id"]):
         return "no_lead"
     start = landed_at(json.loads(route["route_json"]))
-    if not acknowledged and start is not None and now - start >= UNANSWERED_AFTER_SECONDS:
+    if not marked and not acknowledged and start is not None and now - start >= UNANSWERED_AFTER_SECONDS:
         return "lead_silent"
 
 
@@ -219,13 +240,16 @@ def check_notice(owner, conn, tell_id, delivery):
     if not notice or not thread_leads.seat_active(conn, *recipient):
         stale()
     if notice["kind"] == "thread_delivery":
+        from thread_home_route import copy_of
         row = conn.execute("SELECT * FROM v2_thread_lead_deliveries WHERE notice_id=?", (tell_id,)).fetchone()
-        if (not row or "thread" not in tags.routing_kinds(conn)
+        copy = None if row else copy_of(conn, tell_id)
+        row = row or copy
+        if (not row or copy and copy["duty"] or "thread" not in tags.routing_kinds(conn)
                 or not thread_leads.lead_may_read(conn, *recipient, row["thread_id"])):
             stale()
         stream, key = row["stream_id"], row["message_id"]
-        if (not matches(tags.live_tags(conn, ("operator_message", stream, key)), row["thread_id"])
-                or row["duty"] == "lead" and (not held(conn, stream, key) or _member_finalized_conn(conn, stream, key))):
+        if (not selects(conn, stream, key, row["thread_id"])
+                or not copy and row["duty"] == "lead" and (not held(conn, stream, key) or _member_finalized_conn(conn, stream, key))):
             stale()
         return
     kind, _, dispatch = tell_id.partition(":")
@@ -249,7 +273,7 @@ def check_notice(owner, conn, tell_id, delivery):
         stale()
 
 
-def _notify(conn, route, thread, reason, acknowledged):
+def _notify(conn, route, thread, reason, acknowledged, note=None):
     from outbound_notices import ensure_notice_marker
     from store_host_transfer import successor
     from store_routing import (_insert_outbound_notice_conn, _requires_classification_conn,
@@ -261,7 +285,7 @@ def _notify(conn, route, thread, reason, acknowledged):
     notice = RETURN_KIND + ":" + dispatch
     lines = [f"Thread {thread['thread_id']}",
              f"Message {route['input_identity']} returned to you ({reason}). Lead acknowledged: "
-             + ("yes" if acknowledged else "no"), "A final answer is still due, even after acknowledgment."]
+             + ("yes" if acknowledged else "no"), *([f"The lead's reason: {note}"] if note else []), "A final answer is still due, even after acknowledgment."]
     if not acknowledged and _requires_classification_conn(conn, route):
         lines.append(pending_replies_command(stream, dispatch))
     else:
@@ -276,27 +300,37 @@ def _notify(conn, route, thread, reason, acknowledged):
                                  metadata={"root_generation": generation})
 
 
-def _return_one(conn, store, stream, message):
+def give_back(conn, stream, message, reason, *, note=None):
+    """Return one unfinished duty on the caller's transaction. The reason may be a check of its state."""
+    import thread_home_route
     import thread_registry
     from store_routing import _member_answered_conn
 
+    route = conn.execute(f"SELECT r.*,d.thread_id {open_inputs()} AND d.message_id=? AND {HELD}",
+                         (stream, message)).fetchone()
+    if not route:
+        return False
+    thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?", (stream, route["thread_id"])).fetchone()
+    acknowledged = _member_answered_conn(conn, stream, message)
+    now = time.time()
+    if callable(reason):
+        reason = reason(route, thread, acknowledged, now)
+    if not reason:
+        return False
+    conn.execute("""INSERT INTO v2_thread_lead_returns
+        (stream_id,message_id,thread_id,returned_at,reason,acknowledged) VALUES (?,?,?,?,?,?)""",
+        (stream, message, thread["thread_id"], timestamp(now), reason, acknowledged))
+    project_turn(conn, route)
+    _notify(conn, route, thread, reason, acknowledged, note)
+    if thread_home_route.marked(conn, stream, message):
+        thread_home_route.settle(conn, stream, message)
+    return True
+
+
+def _return_one(conn, store, stream, message):
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        route = conn.execute(f"SELECT r.*,d.thread_id {open_inputs()} AND d.message_id=? AND {HELD}",
-                             (stream, message)).fetchone()
-        if not route:
-            return
-        thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?",
-                              (stream, route["thread_id"])).fetchone()
-        acknowledged = _member_answered_conn(conn, stream, message)
-        now = time.time()
-        reason = _reason(conn, store, route, thread, acknowledged, now)
-        if reason:
-            conn.execute("""INSERT INTO v2_thread_lead_returns
-                (stream_id,message_id,thread_id,returned_at,reason,acknowledged) VALUES (?,?,?,?,?,?)""",
-                (stream, message, thread["thread_id"], timestamp(now), reason, acknowledged))
-            project_turn(conn, route)
-            _notify(conn, route, thread, reason, acknowledged)
+        give_back(conn, stream, message, lambda *state: _reason(conn, store, *state))
 
 
 async def return_due(composite):
@@ -318,6 +352,8 @@ async def return_due(composite):
         f"SELECT d.message_id {open_inputs()} AND {HELD} ORDER BY r.created_at,r.rowid", (stream,))])
     for message in messages:
         await ledger.write(lambda conn: _return_one(conn, ledger.store, stream, message))
+    import thread_home_route
+    await thread_home_route.tick(ledger)
     from thread_work_notice import tick
     from work_lane_vacancy import tick as tick_lane_vacancies
     await tick_lane_vacancies(ledger)

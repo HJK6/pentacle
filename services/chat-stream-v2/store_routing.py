@@ -784,7 +784,8 @@ _ORDINARY_INPUT = """
     r.routing_state='resolved' AND r.dispatch_id IS NOT NULL AND r.delivery_state='landed'
     AND json_extract(r.route_json,'$.admission_mode')='direct_primary'
     AND COALESCE(json_extract(r.route_json,'$.desk_dispatch'),0)=0
-    AND r.reply_to_message_id IS NULL AND r.reply_to_question_id IS NULL
+    AND (r.reply_to_message_id IS NULL OR json_extract(r.route_json,'$.home_reply')=1)
+    AND r.reply_to_question_id IS NULL
     AND json_extract(r.route_json,'$.input_meta.voice.context_v1') IS NULL
     AND COALESCE(r.actor_stream_id,'') LIKE 'operator:%'
     AND NOT EXISTS (SELECT 1 FROM v2_voice_answer_bindings v
@@ -976,10 +977,16 @@ def correct_about(conn, ledger, stream, request, inputs, expected, actor, genera
     if type(expected) is not int or expected < 0 or len(inputs) != 1:
         raise ValueError("assistant_about_invalid")
     message, spec = next(iter(inputs.items()))
-    if not isinstance(message, str) or not message or not isinstance(spec, dict) or set(spec) != {"about_thread_ids"}:
+    if (not isinstance(message, str) or not message or not isinstance(spec, dict) or "about_thread_ids" not in spec
+            or set(spec) - {"about_thread_ids", "answer", "answer_reason"}):
         raise ValueError("assistant_about_invalid")
+    import thread_home_route
     ids = about_ids(spec["about_thread_ids"], answer=message.startswith("publication:"))
-    digest = hashlib.sha256(json.dumps([message, ids, expected], separators=(",", ":")).encode()).hexdigest()
+    answer = thread_home_route.answer_fields(spec) if len(spec) > 1 else None
+    if answer and message.startswith("publication:"):
+        raise ValueError("assistant_about_invalid")
+    digest = hashlib.sha256(json.dumps([message, ids, expected, *([answer] if answer else [])], separators=(",", ":"),
+                                       sort_keys=True).encode()).hexdigest()
     prior = conn.execute("""SELECT digest,response_json FROM v2_assistant_thread_link_updates
         WHERE stream_id=? AND request_id=?""", (stream, request)).fetchone()
     if prior:
@@ -991,6 +998,7 @@ def correct_about(conn, ledger, stream, request, inputs, expected, actor, genera
     if expected != revision:
         raise ValueError("assistant_about_revision_conflict")
     _save_about(conn, stream, message, sequence, ids, revision + 1)
+    thread_home_route.correct(conn, ledger.store, stream, message, ids, spec)
     response = {"status": "corrected", "message_id": message, "daemon_seq": sequence,
                 "revision": revision + 1, "about_thread_ids": ids}
     conn.execute("INSERT INTO v2_assistant_thread_link_updates VALUES (?,?,?,?)",
@@ -999,7 +1007,8 @@ def correct_about(conn, ledger, stream, request, inputs, expected, actor, genera
 
 
 def _without_about(classification):
-    return {key: {field: value for field, value in spec.items() if field != "about_thread_ids"}
+    return {key: {field: value for field, value in spec.items()
+                  if field not in {"about_thread_ids", "answer", "answer_reason"}}
             for key, spec in classification.items()}
 
 
@@ -1010,11 +1019,12 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     invalid member so a classify request validates atomically. A correction passes the
     saved entries as ``previous`` so a tag-only edit keeps its Home decision."""
     import home_discussion
+    import thread_home_route
     import thread_tags
     from thread_status_enforcement import enabled
     fields = {"tags", "none_reason"}
     if not correction:
-        fields.add("about_thread_ids")
+        fields.update(("about_thread_ids", "answer", "answer_reason"))
     if replay or enabled(conn):
         fields.add("status_by_thread")
     discussions = not replay and home_discussion.enabled(conn)
@@ -1073,6 +1083,10 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             entry["status_by_thread"] = hints
         if "about_thread_ids" in spec:
             entry["about_thread_ids"] = about_ids(spec["about_thread_ids"])
+        if "answer" in spec or "answer_reason" in spec:
+            entry.update(thread_home_route.answer_fields(spec))
+        if input_id in required and not correction:
+            thread_home_route.require_mark(conn, stream, input_id, spec, unavailable=unavailable)
         prior = (previous or {}).get(input_id)
         if replay:
             if "home_decision" in spec:
@@ -1101,7 +1115,8 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
     classification = _without_about(classification)
     if deferred is None:
         file_tags(classification)
-    delegated = thread_reply_duty.delegated(conn, stream_id, members)
+    import thread_home_route
+    delegated = thread_reply_duty.delegated(conn, stream_id, [*members, *thread_home_route.preset(conn, stream_id)])
     removed = {item["message_id"] for item in delegated}
     remaining = [member for member in members if member not in removed]
     decisions = {member: classification[member] for member in remaining}
@@ -1151,8 +1166,12 @@ def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str
     pending_ids = {row["input_identity"]
                    for row in _pending_ordinary_inputs_conn(conn, stream_id, owner_stream_id, owner_generation)}
     if set(inputs) == pending_ids:
+        import thread_home_route
+        homes = {} if unavailable else _home_thread_tags(conn, stream_id, inputs)
         for message, spec in classification.items():
-            if "about_thread_ids" in spec:
+            if message in homes:
+                thread_home_route.classify(conn, ledger.store, stream_id, message, spec)
+            elif "about_thread_ids" in spec:
                 initial_about(conn, stream_id, message, spec["about_thread_ids"])
     return _record_classification_pass_conn(
         conn, stream_id=stream_id, owner_stream_id=owner_stream_id, owner_generation=owner_generation,
@@ -3112,7 +3131,7 @@ class _RoutingStoreMixin:
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                 # Admission and custody own these fields, even across stale retries.
-                for key in ("input_meta", "turn_reply", "home_thread_id"):
+                for key in ("input_meta", "turn_reply", "home_thread_id", *(("home_reply",) if direct_batch is None else ())):
                     if key in prior_payload:
                         merged_payload[key] = prior_payload[key]
                     else:
@@ -3148,6 +3167,10 @@ class _RoutingStoreMixin:
                                                        route_target_generation)
                 if existing.get("dispatch_id") and dispatch_id and existing["dispatch_id"] != dispatch_id:
                     raise ValueError("assistant_dispatch_id_conflict")
+                if delivery_state == "landed" and row["delivery_state"] != "landed":
+                    import thread_home_route
+                    if thread_home_route.landed(conn, self, updated):
+                        updated["home_reply_marked"] = True
                 conn.commit()
                 return updated
             except BaseException:
@@ -3190,6 +3213,9 @@ class _RoutingStoreMixin:
             required = _home_thread_tags(conn, stream_id, pending_ids)
             if required:
                 base["required_thread_tags"] = required
+            if not defer_tag_filing:
+                import thread_home_route
+                base.update(thread_home_route.pending_view(conn, stream_id, list(required)))
                 import home_discussion
                 classified = set(json.loads(unfinished["member_ids_json"])) if unfinished else set()
                 if home_discussion.enabled(conn) and (needed := sorted(required.keys() - classified)):

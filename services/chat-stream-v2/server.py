@@ -490,6 +490,8 @@ class ServerHooks:
     resolve_named_contact: Callable[[str, str, Any], Awaitable[str]] | None = None
 
 
+# Frames about threads in the assistant chat. Only an unscoped, registered operator receives them.
+ORIGIN_FRAMES = frozenset({"assistant.thread_origins.changed", "message.duty"})
 # Each client has a bounded broadcast queue drained by one writer task. Overflow
 # coalesces full state; append-only chat events on a stuck client disconnect it.
 CLIENT_SEND_QUEUE_MAX = int(os.environ.get("PENTACLE_CLIENT_SEND_QUEUE_MAX", "256"))
@@ -2257,7 +2259,7 @@ class Server:
             tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool], list[Any],
         ] = {}
         origin_credentials = None
-        if frame_type == "assistant.thread_origins.changed":
+        if frame_type in ORIGIN_FRAMES:
             try:
                 origin_credentials = (await asyncio.to_thread(self.operator_credential_registry.load)).credentials
             except (OSError, ValueError):
@@ -2465,7 +2467,7 @@ class Server:
                             # Projection may predate a proof rejection while
                             # this queued frame waits for the send lock.
                             if (websocket in self._operator_rejected or
-                                    (_frame_type == "assistant.thread_origins.changed"
+                                    (_frame_type in ORIGIN_FRAMES
                                      and not self._origin_invalidation_authorized(websocket))):
                                 continue
                             with self._diag_send(websocket, frame, _frame_type, broadcast=True):
@@ -4104,7 +4106,7 @@ class Server:
             ):
                 return None
         if frame_type in {"working.state", "completion.report", "session.died", "send.receipt.get.ok",
-                          "assistant.thread_origins.changed"}:
+                          *ORIGIN_FRAMES}:
             stream_id = str(payload.get("stream_id") or payload.get("from_stream_id") or "")
             if stream_id and not self._stream_is_visible_to_client(
                 stream_id, include_subagents, opened_by_host_ids,

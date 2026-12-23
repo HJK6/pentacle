@@ -54,21 +54,24 @@ import thread_work
 import thread_status
 import thread_status_enforcement
 import thread_status_reminders
+import thread_home_route
 
 ACTIONS = (frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief", "setting.get",
                       "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
            | thread_registry.ACTIONS | thread_direct.ACTIONS | thread_record.READS | thread_home.READS | thread_status.ACTIONS
            | {thread_work.PREVIEW, thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_start.STATUS, thread_answer.READ, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
+               thread_home_route.READ, thread_home_route.TAKE_BACK,
                "thread.proposal", "thread.file", "thread.review", "thread.post", "thread.reply", "thread.append", "thread.append.v1", "thread.append.status"})
 WRITES = (frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
           | thread_request.WRITES | thread_registry.WRITES | thread_direct.WRITES | {thread_status.UPDATE}
           | {thread_record.APPEND, thread_chat.SPAWN, thread_start.START, thread_answer.PENDING, thread_answer.ANSWER, thread_reconciliation.ACTION,
+              thread_home_route.TAKE_BACK,
               "thread.file", "thread.post", "thread.reply", "thread.append", "thread.append.v1"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "thread.append.status", "subscription.get",
                              "subscription.list", "rebuild", "rows.list", *thread_registry.READS, *thread_record.READS,
-                             thread_start.STATUS, thread_answer.READ, thread_status.READ, *thread_home.READS))
+                             thread_start.STATUS, thread_answer.READ, thread_status.READ, thread_home_route.READ, *thread_home.READS))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 #: kv key holding the episode of an announced initialize failure until a later boot recovers it.
@@ -787,6 +790,7 @@ class ThreadLedger:
         self.direct_lock = asyncio.Lock()
         self._public_fence_recovery_task = None
         self.available = False
+        self.duty_holders = {}
         self.thread_home = False
         self.protected_home = False
         self.shared_home_history = False
@@ -813,6 +817,12 @@ class ThreadLedger:
 
     async def proven_turn_ended(self, stream_id, generation, observed_start, observed_end):
         await thread_status_reminders.turn_ended(self, stream_id, generation, observed_start, observed_end)
+        await thread_home_route.turn_ended(self, stream_id, generation, observed_start)
+
+    async def publish_duties(self):
+        publish = getattr(self.composite, "publish_duties", None)
+        if publish is not None:
+            await publish()
 
     async def verify_home_history_operator(self, auth):
         await asyncio.to_thread(thread_record.operator, self, auth)
@@ -974,6 +984,7 @@ class ThreadLedger:
                 thread_subscription.initialize(conn, lead_delivery=True)
                 thread_lead_delivery.initialize(conn)
                 thread_reply_duty.initialize(conn)
+                thread_home_route.initialize(conn)
                 thread_request.initialize(conn)
                 # Item reminders resolve from these rows whether or not the shadow runs.
                 thread_subscription.add_defaults(conn, resolver.defaults(),
@@ -1277,6 +1288,12 @@ class ThreadLedger:
                 role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
                 return organization.file_home_lane(conn, self, args, actor, generation, role=role)
             role, actor, generation = self._authorize(conn, action, auth)
+            if action == thread_home_route.TAKE_BACK:
+                if role != "desk":
+                    raise ValueError(UNAUTHORIZED)
+                return thread_home_route.take_back(conn, self, args, actor, generation)
+            if action == thread_home_route.READ:
+                return thread_home_route.day(conn, self, args)
             if action == thread_status.READ:
                 return thread_status.read(conn, self, args, role, actor, generation, auth)
             if action == thread_status.UPDATE:
@@ -1348,6 +1365,8 @@ class ThreadLedger:
                                                  register_detached=(lambda c, source, assigned: thread_home.register_detached_source(
                                                      c, self, self.composite_stream, source, assigned)) if splitting else None,
                                                  questions_path=self.questions_path, report_error=report_error)
+                if action == "thread.lead.set" and role == "desk":
+                    thread_chat.register_lead(conn, dict(result, stream_id=self.composite_stream))
                 if cleanup is not None:
                     result["open_owed_ids"] = cleanup
                 read_promises = False
@@ -1501,6 +1520,8 @@ class ThreadLedger:
                     raise ValueError("assistant_home_unavailable")
                 activating_status = (name == tags.STATUS_ENFORCEMENT and value == "on"
                                      and not thread_status_enforcement.enabled(conn))
+                if name == tags.HOME_ROUTE:
+                    thread_home_route.set_mode(conn, self, args, role, actor)
                 value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
                 if activating_status:
                     thread_status_enforcement.activate(conn)
@@ -1702,6 +1723,10 @@ class ThreadLedger:
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
             if action == "thread.reply" and args.get("next_final") is True:
+                return result
+            if action in thread_home_route.CHANGES or action == "setting.set" and result["name"] == tags.HOME_ROUTE:
+                await self.publish_duties()
+            if action == "thread.reply" and args.get("state") == "returned":
                 return result
             if action in {"thread.post", "thread.reply"}:
                 if result["stream_id"] == self.composite_stream:

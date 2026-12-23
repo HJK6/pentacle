@@ -501,7 +501,7 @@ def legacy_singleton(conn, thread, final, *, read_only=False):
 
     A history read also covers a Chat the desk registered and every operator device."""
     stream = final["stream_id"]
-    chat = (thread_chat.history_chat if read_only else thread_chat._plus)(conn, thread)
+    chat = thread_chat.history_chat(conn, thread, stream) if read_only else thread_chat._plus(conn, thread)
     if not chat or conn.execute(
             "SELECT 1 FROM v2_thread_native_finals WHERE event_id=?", (final["event_id"],)).fetchone():
         return None

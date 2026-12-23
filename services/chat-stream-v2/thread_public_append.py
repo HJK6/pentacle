@@ -608,7 +608,7 @@ def _plus_body(conn, identity, row):
     from thread_chat import history_chat
 
     stream, key = row["subject_stream"], row["subject_id"]
-    chat = history_chat(conn, identity)
+    chat = history_chat(conn, identity, stream)
     if (not chat or chat["stream_id"] != stream or row["source_missing"] or stream in _binding_streams_conn(conn, None)):
         return None
     if row["subject_kind"] == "direct_message":

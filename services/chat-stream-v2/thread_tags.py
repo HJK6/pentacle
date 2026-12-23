@@ -31,6 +31,8 @@ PLANNER = "thread.new_idea.planner"
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
 LEAD_PUBLISH_MODE = "thread.lead.publish.mode"
+# Whether a marked Home message goes to its thread's lead. A write of observe or on names a ruling.
+HOME_ROUTE = "thread.home.route.mode"
 STATUS_ENFORCEMENT = "thread.status.enforcement.enabled"
 # Turning this off drains frozen passes and restores compatibility for new input.
 ENFORCE = "thread.first_reply_enforcement"
@@ -66,7 +68,7 @@ DEFAULTS = {
     EVOLUTION: "off",
     LANE_OWNERSHIP: "off",
     PLANNER: "claude/claude-fable-5-2/high",
-    LEAD_PUBLISH_MODE: "off",
+    LEAD_PUBLISH_MODE: "off", HOME_ROUTE: "off",
     STATUS_ENFORCEMENT: "off",
     REQUIRED: "off", KINDS: "goal,lane", ENFORCE: "off", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     LEAD_MODE: "off", SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
@@ -244,7 +246,7 @@ def setting_value(name, value):
         elif re.fullmatch(r"[1-9][0-9]{0,5}", value) and CHECK_INTERVAL_RANGE[0] <= int(value) <= CHECK_INTERVAL_RANGE[1]:
             return value
         raise ValueError("thread_setting_invalid")
-    if (name == LEAD_MODE and value == "observe" or name == LANE_OWNERSHIP and value == "prepare"
+    if (name in (LEAD_MODE, HOME_ROUTE) and value == "observe" or name == LANE_OWNERSHIP and value == "prepare"
             or name == PROTECTED_HOME and value == "paused"):
         return value
     if name != KINDS:

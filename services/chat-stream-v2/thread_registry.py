@@ -310,6 +310,10 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
                 return current
             if current["state"] not in allowed:
                 raise ValueError("thread_transition_invalid")
+            if action in {"thread.finish", "thread.park"}:
+                from thread_home_route import open_duties
+                if any(row["thread_id"] == identity for row in open_duties(conn, stream)):
+                    raise ValueError("thread_pending_reply")
 
             if action == "thread.finish":
                 from store_work_lanes import require_accountable_source_retained
