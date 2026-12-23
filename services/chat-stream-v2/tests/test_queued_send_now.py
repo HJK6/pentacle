@@ -375,3 +375,37 @@ def test_missing_registration_cannot_downgrade_a_stamped_send_to_ordinary():
         finally:
             await finish(h)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("intake_before_retry", [False, True])
+def test_denial_at_key_guard_allows_rechecked_retry(intake_before_retry):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def registered(*args, **kwargs):
+        yield {"registration": "thread-chat-fixture"}
+
+    async def run():
+        h = await setup()
+        try:
+            key = h.controller.operation_key(SID, GEN, "selected")
+            denied = VerbError("thread_chat_unauthorized", "Unavailable", phase="not_started")
+            with (patch("thread_chat.input_guard", registered),
+                  patch("thread_chat.check_operator", side_effect=[denied, None]) as check,
+                  patch("queued_send_now.claude_composer_empty", return_value=True)):
+                with pytest.raises(VerbError) as exc:
+                    await h.controller.send(message())
+                assert exc.value is denied
+                assert not h.tmux.keys and not h.tmux.pastes
+                operation, _ = await h.controller._record(key)
+                assert operation["state"] == "queued" and operation["receipt_id"] == "receipt"
+                if intake_before_retry:
+                    await intake(h)
+                await h.controller.send(message(request_id="retry"))
+                await h.controller.send(message(request_id="again"))
+                assert check.call_count == (1 if intake_before_retry else 2)
+                assert len(h.tmux.keys) == (0 if intake_before_retry else 1)
+                assert not h.tmux.pastes
+        finally:
+            await finish(h)
+    asyncio.run(run())

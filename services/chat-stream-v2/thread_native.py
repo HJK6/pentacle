@@ -139,7 +139,7 @@ def _at_admission(conn, chat, claim):
                 registration=chat["spawn_key"], parent=chat["parent"], assignment_sequence=active["sequence"])
 
 
-def admission(conn, stream, rows, *, claim=None, read_only=False):
+def admission(conn, stream, rows, *, claim=None, read_only=False, for_filing=False):
     chat = registration(conn, stream, rows)
     if not chat:
         return None
@@ -148,8 +148,13 @@ def admission(conn, stream, rows, *, claim=None, read_only=False):
     if not original or not winner or (winner is not rows[0] and _at_admission(conn, chat, winner) != original):
         return None
     if not read_only and not chat["spawn_key"].startswith(thread_chat.DESK_CHAT):
-        if not winner["actor_trusted"] or not thread_chat.plus_operator(
-                conn, chat["thread_id"], winner["actor_stream_id"]):
+        if not winner["actor_trusted"]:
+            return None
+        eligible = thread_chat.plus_operator(conn, chat["thread_id"], winner["actor_stream_id"])
+        if eligible is None and for_filing:
+            # Roll back the page with its receipt cursor. The next tick retries it.
+            raise ValueError("thread_chat_authority_unavailable")
+        if not eligible:
             return None
     return original
 
