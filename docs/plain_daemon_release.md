@@ -99,7 +99,7 @@ up from the pin when it returns) keep exit 0. A quota-limited canary skips the
 zero-gaps proof, so that PARTIAL counts as a failure. The pin step refuses before
 moving the pin while an online peer reports recovery gaps, because such a peer
 cannot self-update and would have its pushes refused. While the new daemon still
-holds the database, the step waits and tries again for up to three minutes. A
+holds the database, the step waits for it, for about three minutes, before it checks the peers. A
 failed pin leaves the daemon serving, exits 8 and may leave the pin staged; inspect it before any retry. A release whose
 probe failed (exit 6) does not move the pin.
 

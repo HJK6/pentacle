@@ -314,7 +314,7 @@ def test_online_required_satellite_with_recovery_gaps_refuses_before_stage(tmp_p
 
 @pytest.mark.parametrize("rollback", [False, True])
 def test_pin_waits_for_a_database_the_new_daemon_still_holds(tmp_path, monkeypatch, capsys, rollback):
-    """The lock is held at the opening and again at the write; each step is repeated and the pin moves once."""
+    """The opening is repeated until the lock is free; then the pin moves once."""
     db = str(tmp_path / "sessions.db")
     monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", () if rollback else ("workstation",))
     monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda path, sha: {"sha": sha})
@@ -340,25 +340,16 @@ def test_pin_waits_for_a_database_the_new_daemon_still_holds(tmp_path, monkeypat
     waits = []
 
     async def released(_seconds):
-        waits.append(holder.in_transaction)
-        if holder.in_transaction:
+        waits.append(await asyncio.to_thread(lambda: holder.in_transaction))
+        if len(waits) == 2:
             holder.execute("COMMIT")
     monkeypatch.setattr(event_push_pin.asyncio, "sleep", released)
-    step = "rollback_event_push_target_sha" if rollback else "stage_event_push_target_sha"
-    write = getattr(Store, step)
-
-    async def held_again(self, *args):
-        if len(waits) == 1:
-            holder.execute("BEGIN IMMEDIATE")
-        return await write(self, *args)
-    monkeypatch.setattr(Store, step, held_again)
     try:
         result = asyncio.run(event_push_pin._run(
             db, stage=None if rollback else TARGET, rollback=rollback, gate_evidence=tmp_path / "gate.json"))
     finally:
         holder.close()
-    assert waits == [True, True]
-    assert capsys.readouterr().err.count("store busy") == 2
+    assert waits == [True, True] and capsys.readouterr().err.count("store busy") == 2
     if rollback:
         assert result == {"action": "rollback", "target_sha": None, "readback": ""}
     else:
@@ -384,9 +375,47 @@ def test_pin_gives_up_on_a_database_that_stays_locked_and_changes_nothing(tmp_pa
     assert connect(db).execute("SELECT count(*) FROM kv WHERE k GLOB 'event_push.target_sha*'").fetchone() == (0,)
 
 
-def test_only_a_busy_database_is_tried_again():
-    async def broken():
+def test_only_a_busy_database_is_opened_again():
+    starts = []
+
+    def broken():
+        starts.append(1)
         raise sqlite3.OperationalError("no such table: kv")
 
     with pytest.raises(sqlite3.OperationalError, match="no such table"):
-        asyncio.run(event_push_pin._when_free(broken, float("inf")))
+        asyncio.run(event_push_pin._open(SimpleNamespace(start=broken)))
+    assert starts == [1]
+
+
+def test_peers_are_checked_after_the_wait(tmp_path, monkeypatch):
+    """A peer that reports gaps while the database is busy keeps the pin where it is."""
+    db = str(tmp_path / "sessions.db")
+    monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", ("workstation",))
+    monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda path, sha: {"sha": sha})
+    start, starts = Store.start, []
+
+    def busy_once(store, *args):
+        starts.append(1)
+        if len(starts) == 1:
+            raise TimeoutError("store worker still initializing after 10s")
+        start(store, *args)
+
+    async def seed(gaps):
+        store = Store(db)
+        start(store)
+        try:
+            await store.put("event_push.runtime.workstation",
+                            json.dumps({**prior_runtime(PREVIOUS), "recovery_gaps": gaps}))
+            return await store.get(EVENT_PUSH_TARGET_SHA_KEY)
+        finally:
+            store.stop()
+    asyncio.run(seed([]))
+    monkeypatch.setattr(Store, "start", busy_once)
+
+    async def gapped(_seconds):
+        await seed(["gap"])
+    monkeypatch.setattr(event_push_pin.asyncio, "sleep", gapped)
+    with pytest.raises(ValueError, match="recovery gaps"):
+        asyncio.run(event_push_pin._run(db, stage=TARGET, rollback=False, gate_evidence=tmp_path / "gate.json"))
+    monkeypatch.undo()
+    assert asyncio.run(seed([])) is None and len(starts) == 2

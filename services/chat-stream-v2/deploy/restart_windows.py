@@ -11,11 +11,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 READ_SECONDS = 15
 SERVICES = Path(__file__).resolve().parents[2]
 UNSUPPORTED = 4
-BUSY = 75
+FACT_SECONDS = 60
+FACT_RETRY_SECONDS = 5
 
 
 def agent_orch():
@@ -107,20 +109,35 @@ def record(outcome, reply, reason, deployer, restarted=""):
     return 0
 
 
-def fact(target, preflight, reason):
-    """Ask the serving daemon to raise restart_overrode_windows under its own principal."""
+def fact(target, preflight, reason, clock=time.monotonic):
+    """Ask the serving daemon to raise restart_overrode_windows under its own principal.
+
+    Right after its start the daemon answers before its alert store is ready. It has then
+    recorded nothing, and the fact is one per release, so ask again within FACT_SECONDS."""
+    end = clock() + FACT_SECONDS
+    for attempt in range(FACT_SECONDS // FACT_RETRY_SECONDS, 0, -1):
+        left = max(1, int(end - clock()))
+        try:
+            done = run_cli(["restart-windows", "--record-override", "--target", target,
+                            "--preflight", preflight, "--reason", reason, "--timeout", str(min(30, left))], left)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"restart windows: override fact not sent: {type(exc).__name__}", file=sys.stderr)
+            return 1
+        if not done.returncode:
+            return 0
+        detail = (done.stdout.strip().splitlines() or [""])[-1]
+        print(f"restart windows: override fact exit {done.returncode}: {detail[-300:]}", file=sys.stderr)
+        if attempt == 1 or not _sink_unavailable(detail) or end - clock() <= FACT_RETRY_SECONDS:
+            return done.returncode
+        print(f"restart windows: alert store not ready; asking again in {FACT_RETRY_SECONDS} s", file=sys.stderr)
+        subprocess.run(["sleep", str(FACT_RETRY_SECONDS)], check=False)
+
+
+def _sink_unavailable(reply):
     try:
-        done = run_cli(["restart-windows", "--record-override", "--target", target,
-                        "--preflight", preflight, "--reason", reason, "--timeout", "30"], 60)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"restart windows: override fact not sent: {type(exc).__name__}", file=sys.stderr)
-        return 1
-    if done.returncode:
-        detail = (done.stdout.strip().splitlines() or [""])[-1][-300:]
-        print(f"restart windows: override fact exit {done.returncode}: {detail}", file=sys.stderr)
-        if "restart_override_sink_unavailable" in detail:
-            return BUSY  # nothing was recorded, and the fact is one per release: safe to ask again
-    return done.returncode
+        return json.loads(reply).get("error_code") == "restart_override_sink_unavailable"
+    except (ValueError, AttributeError):
+        return False
 
 
 def mark(path, fact_status, exit_code):
