@@ -10,7 +10,7 @@ export interface DesignTarget {
 
 export type DesignPresentation = 'workspace' | 'embed';
 
-export interface DashboardLink {
+export interface DesignLink {
   dashboard: 'design';
   target?: DesignTarget;
   title?: string;
@@ -18,7 +18,27 @@ export interface DashboardLink {
   revision_id?: string;
 }
 
+/** One to three path segments a catalog board reads as its own target. */
+export interface CatalogDashboardTarget {
+  path: string[];
+}
+
+/** A link to a catalog board. Whether a reader can open it depends on that reader's catalog. */
+export interface CatalogDashboardLink {
+  dashboard: string;
+  target?: CatalogDashboardTarget;
+  title?: string;
+  subtitle?: string;
+}
+
+export type DashboardLink = DesignLink | CatalogDashboardLink;
+
 const designId = /^[a-z0-9][a-z0-9-]{0,79}$/;
+const boardId = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const segmentId = /^[a-z0-9][a-z0-9-]{0,79}$/;
+const MAX_SEGMENTS = 3;
+const catalogLinkKeys = new Set(['dashboard', 'target', 'title', 'subtitle']);
+const embedPrefix = '/next/embed/dashboard/';
 const revisionId = /^[0-9a-f]{64}$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -63,15 +83,57 @@ function displayText(value: unknown): string | undefined {
   return typeof value === 'string' ? value.trim() || undefined : undefined;
 }
 
-/** Read typed Design metadata. A null result leaves the event in the ordinary transcript. */
+/** A catalog board id. Design is bundled and has its own link and address. */
+export function isCatalogDashboardId(value: unknown): value is string {
+  return typeof value === 'string' && value !== 'design' && boardId.test(value);
+}
+
+function isSegmentList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length >= 1 && value.length <= MAX_SEGMENTS
+    && value.every(segment => typeof segment === 'string' && segmentId.test(segment));
+}
+
+function parseCatalogTarget(value: unknown): CatalogDashboardTarget | null {
+  if (!isRecord(value) || Object.keys(value).some(key => key !== 'path')) return null;
+  const path = ownValue(value, 'path');
+  return isSegmentList(path) ? { path: [...path] } : null;
+}
+
+function parseCatalogLink(link: Record<string, unknown>): CatalogDashboardLink | null {
+  const dashboard = ownValue(link, 'dashboard');
+  if (!isCatalogDashboardId(dashboard) || Object.keys(link).some(key => !catalogLinkKeys.has(key))) return null;
+
+  const result: CatalogDashboardLink = { dashboard };
+  if (hasOwn(link, 'target')) {
+    const target = parseCatalogTarget(link.target);
+    if (!target) return null;
+    result.target = target;
+  }
+  const title = displayText(ownValue(link, 'title'));
+  const subtitle = displayText(ownValue(link, 'subtitle'));
+  if (title !== undefined) result.title = title;
+  if (subtitle !== undefined) result.subtitle = subtitle;
+  return result;
+}
+
+/** A Design link, or a generic link a client draws only when its own catalog can open that board. */
+export function isDesignLink(link: DashboardLink): link is DesignLink {
+  return link.dashboard === 'design';
+}
+
+/**
+ * Read typed dashboard metadata. A null result leaves the event in the ordinary transcript.
+ * The core does not know the catalog: each client checks a generic link's board before drawing it.
+ */
 export function parseDashboardLinkEvent(event: unknown): DashboardLink | null {
   if (!isRecord(event)) return null;
   const raw = ownValue(event, 'raw');
   if (!isRecord(raw)) return null;
   const link = ownValue(raw, 'dashboard_link');
-  if (!isRecord(link) || ownValue(link, 'dashboard') !== 'design') return null;
+  if (!isRecord(link)) return null;
+  if (ownValue(link, 'dashboard') !== 'design') return parseCatalogLink(link);
 
-  const result: DashboardLink = { dashboard: 'design' };
+  const result: DesignLink = { dashboard: 'design' };
   if (hasOwn(link, 'target')) {
     const target = parseDesignTarget(link.target);
     if (!target) return null;
@@ -118,4 +180,21 @@ export function buildDesignPath(target: DesignTarget | undefined, presentation: 
   if (parsed.revision_id) query.push(`rev=${parsed.revision_id}`);
   if (parsed.view_ids) query.push(`set=${parsed.view_ids.join(',')}`);
   return query.length ? `${path}?${query.join('&')}` : path;
+}
+
+/** The app's page for one catalog board: `/next/embed/dashboard/<id>[/<segment>...]`. */
+export function buildDashboardEmbedPath(dashboard: string, target?: CatalogDashboardTarget): string | null {
+  if (!isCatalogDashboardId(dashboard)) return null;
+  if (target === undefined) return embedPrefix + dashboard;
+  const parsed = parseCatalogTarget(target);
+  return parsed ? `${embedPrefix}${dashboard}/${parsed.path.join('/')}` : null;
+}
+
+/** Read an embed address exactly as the builder writes it. Encoded, extra or empty segments, queries and fragments are unreadable. */
+export function parseDashboardEmbedPath(path: unknown): { dashboard: string; target?: CatalogDashboardTarget } | null {
+  if (typeof path !== 'string' || !path.startsWith(embedPrefix)) return null;
+  const [dashboard, ...segments] = path.slice(embedPrefix.length).split('/');
+  if (!isCatalogDashboardId(dashboard)) return null;
+  if (!segments.length) return { dashboard };
+  return isSegmentList(segments) ? { dashboard, target: { path: segments } } : null;
 }
